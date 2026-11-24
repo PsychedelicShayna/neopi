@@ -307,3 +307,171 @@ func TestRunTurnJournalFailureSkipsEngine(t *testing.T) {
 		t.Fatalf("engine invoked %d times after storage failure, want 0", eng.calls)
 	}
 }
+
+func scanRoom(t *testing.T, home, roomID string) []roomlog.Event {
+	t.Helper()
+	events, _, torn, err := roomlog.Scan(filepath.Join(home, "daemons", "default", "rooms", roomID, "room.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(torn) != 0 {
+		t.Fatalf("room log torn tail: %q", torn)
+	}
+	return events
+}
+
+func roomSpeechTexts(events []roomlog.Event) []string {
+	var out []string
+	for _, ev := range events {
+		if ev.Kind != "speech" {
+			continue
+		}
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(ev.Payload, &payload); err == nil {
+			out = append(out, payload.Text)
+		}
+	}
+	return out
+}
+
+// Two clients retrying one client operation at the same time produce one
+// room post and one turn: the receipt check and append share room.mu.
+func TestConcurrentDuplicatePostOnlyAppendsOnce(t *testing.T) {
+	d := startDaemon(t)
+	c1 := dialAuthed(t, d)
+	c2 := dialAuthed(t, d)
+	res := c1.call("room.create", "", "", map[string]string{"title": "t", "agentName": "Main", "cwd": "/tmp"})
+	if !res.OK {
+		t.Fatalf("create: %+v", res)
+	}
+	var created struct{ Room, Agent string }
+	if err := json.Unmarshal(res.Payload, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	results := make(chan frame, 2)
+	for _, c := range []*client{c1, c2} {
+		go func(c *client) {
+			<-start
+			results <- c.call("room.post", created.Room, "", map[string]string{"text": "same", "clientOpId": "shared-op"})
+		}(c)
+	}
+	close(start)
+	duplicates := 0
+	for range 2 {
+		got := <-results
+		if !got.OK {
+			t.Fatalf("concurrent post: %+v", got)
+		}
+		var out struct {
+			Seq       int64 `json:"seq"`
+			Duplicate bool  `json:"duplicate"`
+		}
+		if err := json.Unmarshal(got.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Duplicate {
+			duplicates++
+		}
+	}
+	if duplicates != 1 {
+		t.Fatalf("duplicates = %d, want exactly one duplicate response", duplicates)
+	}
+	// Let the single pulled turn finish and count durable rows.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := roomSpeechTexts(scanRoom(t, d.cfg.Home, created.Room)); len(got) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	events := scanRoom(t, d.cfg.Home, created.Room)
+	var posts int
+	for _, ev := range events {
+		if ev.Kind == "post" {
+			posts++
+		}
+	}
+	if posts != 1 {
+		t.Fatalf("post rows = %d, want 1", posts)
+	}
+	if got := roomSpeechTexts(events); len(got) != 1 {
+		t.Fatalf("speech rows = %v, want exactly one", got)
+	}
+}
+
+// A post appended while the daemon was down is pulled by cursor on the
+// next wake, in order, and its receipt is rebuilt from the room row so a
+// retry after restart deduplicates instead of posting again.
+func TestRestartPullsPendingPostAndRebuildsReceipt(t *testing.T) {
+	home := t.TempDir()
+	cfg := Config{Home: home, ID: "default", Sync: journal.SyncFull}
+	d, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialAuthed(t, d)
+	res := c.call("room.create", "", "", map[string]string{"title": "t", "agentName": "Main", "cwd": "/tmp"})
+	if !res.OK {
+		t.Fatalf("create: %+v", res)
+	}
+	var created struct{ Room, Agent string }
+	if err := json.Unmarshal(res.Payload, &created); err != nil {
+		t.Fatal(err)
+	}
+	c.nc.Close()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append a durable post directly while no daemon runs.
+	lg, err := roomlog.Open(filepath.Join(home, "daemons", "default", "rooms", created.Room, "room.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lg.Append(roomlog.Event{
+		Kind: "post", Principal: "operator", ClientOpID: "offline-op",
+		PayloadHash: sha256Hex([]byte("offline")), Timestamp: now(),
+		Payload: mustJSON(map[string]string{"text": "offline"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	c2 := dialAuthed(t, d2)
+	// Receipt rebuilt at start: retrying the offline op deduplicates and
+	// does not wake the parked agent by itself.
+	dup := c2.call("room.post", created.Room, "", map[string]string{"text": "offline", "clientOpId": "offline-op"})
+	var dupOut struct {
+		Duplicate bool `json:"duplicate"`
+	}
+	if err := json.Unmarshal(dup.Payload, &dupOut); err != nil || !dupOut.Duplicate {
+		t.Fatalf("offline retry = %+v err=%v, want duplicate", dup, err)
+	}
+	// A fresh post wakes the actor, which pulls in room order.
+	post := c2.call("room.post", created.Room, "", map[string]string{"text": "online", "clientOpId": "online-op"})
+	if !post.OK {
+		t.Fatalf("post: %+v", post)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if got := roomSpeechTexts(scanRoom(t, home, created.Room)); len(got) == 2 {
+			if got[0] != "fake reply: offline" || got[1] != "fake reply: online" {
+				t.Fatalf("speech order = %v, want offline then online", got)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("speech after restart = %v, want offline then online", roomSpeechTexts(scanRoom(t, home, created.Room)))
+}

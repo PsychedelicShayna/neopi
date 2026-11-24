@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -107,16 +108,23 @@ type agentView struct {
 
 type agentState struct {
 	id, name, roomID, engine string
-	jw                       *journal.Writer
-	journalPath              string
+	membershipID             string
+	// deliveredThrough is the actor's durable room-delivery cursor. It is
+	// advanced only by runAgent's goroutine after the turn marker syncs, and
+	// loaded during recovery before that goroutine can exist.
+	deliveredThrough int64
+	jw               *journal.Writer
+	journalPath      string
 	// lease is the native session lease on journalPath, held from recovery
 	// (or creation) until Close. While it is nil the daemon neither reads
 	// nor writes the journal.
 	lease    *lease.Lease
 	inflight projection.InFlight // the message being streamed; room.mu
-	mailbox  chan postReq
-	done     chan struct{}
-	state    string // parked, idle, running, interrupted, in_use, damaged, storage_failed
+	// wake is a coalesced one-slot hint. Durable posts live in the room log
+	// and are pulled by deliveredThrough; losing a hint loses no delivery.
+	wake  chan struct{}
+	done  chan struct{}
+	state string // parked, idle, running, interrupted, in_use, damaged, storage_failed
 }
 
 type postReq struct {
@@ -282,6 +290,25 @@ func (d *Daemon) recover() error {
 			return fmt.Errorf("recover room %s: %w", rm.ID, err)
 		}
 		d.rooms[rm.ID] = &roomState{id: rm.ID, title: rm.Title, log: lg, subs: map[*conn]*viewer{}}
+		// Rebuild the idempotency index from durable post rows. A crash
+		// between a room append and its receipt write (or a lost registry)
+		// must never make the client's retry a second post.
+		events, _, _, err := roomlog.Scan(d.roomLogPath(rm.ID))
+		if err != nil {
+			return fmt.Errorf("recover room %s receipts: %w", rm.ID, err)
+		}
+		for _, ev := range events {
+			if ev.Kind != "post" || ev.ClientOpID == "" {
+				continue
+			}
+			err := d.reg.PutReceipt(registry.Receipt{
+				Principal: ev.Principal, Target: rm.ID, OpID: ev.ClientOpID,
+				PayloadHash: ev.PayloadHash, Seq: ev.Seq,
+			})
+			if err != nil && !errors.Is(err, registry.ErrReceiptExists) {
+				return fmt.Errorf("recover room %s receipts: %w", rm.ID, err)
+			}
+		}
 	}
 	agents, err := d.reg.ListAgents()
 	if err != nil {
@@ -290,10 +317,36 @@ func (d *Daemon) recover() error {
 	for _, a := range agents {
 		st := &agentState{id: a.ID, name: a.Name, roomID: a.RoomID, engine: a.Engine, journalPath: d.journalPath(a.ID), state: "parked"}
 		d.agents[a.ID] = st
+		if err := d.loadMembership(st); err != nil {
+			return fmt.Errorf("recover agent %s membership: %w", a.ID, err)
+		}
 		if err := d.recoverAgent(st); err != nil {
 			return fmt.Errorf("recover agent %s: %w", a.ID, err)
 		}
 	}
+	return nil
+}
+
+// loadMembership resolves (or creates, for agents predating membership
+// rows) the agent's open stay in its room and loads its delivery cursor.
+// A created stay starts with every existing post undelivered; recoverAgent
+// then advances the cursor past deliveries its journal already proves.
+func (d *Daemon) loadMembership(st *agentState) error {
+	id, delivered, err := d.reg.OpenMembership(st.id, st.roomID)
+	if err == nil {
+		st.membershipID = id
+		st.deliveredThrough = delivered
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	id = newID("mem", d.seq.Add(1))
+	if err := d.reg.AddMembership(id, st.id, st.roomID, 0, 1); err != nil {
+		return err
+	}
+	st.membershipID = id
+	st.deliveredThrough = 0
 	return nil
 }
 
@@ -369,6 +422,15 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 		switch probe.CustomType {
 		case "neocore.turn":
 			openTurn = true
+			// The turn marker is synced before the engine runs, so its
+			// origin is proof this delivery was consumed into the journal
+			// even if the registry cursor update was lost in a crash.
+			if probe.Data.OriginSeq > st.deliveredThrough {
+				st.deliveredThrough = probe.Data.OriginSeq
+			}
+			if st.membershipID == "" && probe.Data.MembershipID != "" {
+				st.membershipID = probe.Data.MembershipID
+			}
 		case "neocore.turn_end", "neocore.interrupted":
 			openTurn = false
 		case "neocore.publish":
@@ -395,6 +457,9 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 			}
 			roomSpeech[pd.EntryID] = true
 		}
+	}
+	if st.membershipID != "" && st.deliveredThrough > 0 {
+		_ = d.reg.SetDeliveredThrough(st.membershipID, st.deliveredThrough)
 	}
 	if openTurn {
 		d.setAgentState(st, "interrupted")
@@ -714,12 +779,17 @@ func (d *Daemon) opRoomCreate(f frame) (any, error) {
 	if err := d.reg.CreateAgent(ag); err != nil {
 		return nil, err
 	}
-	if _, err := lg.Append(roomlog.Event{Kind: "membership", AgentID: agentID, Timestamp: ts, Payload: mustJSON(map[string]string{"action": "joined"})}); err != nil {
+	membershipID := newID("mem", d.seq.Add(1))
+	joined, err := lg.Append(roomlog.Event{Kind: "membership", AgentID: agentID, MembershipID: membershipID, Timestamp: ts, Payload: mustJSON(map[string]string{"action": "joined"})})
+	if err != nil {
+		return nil, err
+	}
+	if err := d.reg.AddMembership(membershipID, agentID, roomID, joined.Seq, joined.Seq); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
 	d.rooms[roomID] = &roomState{id: roomID, title: in.Title, log: lg, subs: map[*conn]*viewer{}}
-	d.agents[agentID] = &agentState{id: agentID, name: in.AgentName, roomID: roomID, engine: ag.Engine, journalPath: d.journalPath(agentID), lease: held, state: "parked"}
+	d.agents[agentID] = &agentState{id: agentID, name: in.AgentName, roomID: roomID, engine: ag.Engine, membershipID: membershipID, deliveredThrough: joined.Seq - 1, journalPath: d.journalPath(agentID), lease: held, state: "parked"}
 	created = true
 	d.mu.Unlock()
 	return map[string]string{"room": roomID, "agent": agentID}, nil
@@ -814,27 +884,36 @@ func (d *Daemon) opRoomPost(c *conn, f frame) (any, error) {
 	}
 	hash := sha256Hex([]byte(in.Text))
 	principal := c.principal
+
+	// Receipt check, room append and receipt write share room.mu: two
+	// concurrent retries of one client operation cannot both append.
+	room.mu.Lock()
 	if in.ClientOpID != "" {
 		if rc, err := d.reg.GetReceipt(principal, f.Room, in.ClientOpID); err == nil {
+			room.mu.Unlock()
 			if rc.PayloadHash != hash {
 				return nil, fmt.Errorf("client_id_conflict: op %s already used with different payload at seq %d", in.ClientOpID, rc.Seq)
 			}
 			return map[string]any{"seq": rc.Seq, "duplicate": true}, nil
 		}
 	}
-	ev, err := d.appendRoom(room, roomlog.Event{
+	ev, err := d.appendRoomLocked(room, roomlog.Event{
 		Kind: "post", Principal: principal, ClientOpID: in.ClientOpID,
 		PayloadHash: hash, Timestamp: now(),
 		Payload: mustJSON(map[string]string{"text": in.Text}),
 	})
+	if err == nil && in.ClientOpID != "" {
+		// A crash between append and receipt is rebuilt from the room row
+		// itself (principal, clientOpId and payloadHash ride on it), so a
+		// late receipt-write failure never makes the retry a second post.
+		_ = d.reg.PutReceipt(registry.Receipt{Principal: principal, Target: f.Room, OpID: in.ClientOpID, PayloadHash: hash, Seq: ev.Seq})
+	}
+	room.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if in.ClientOpID != "" {
-		_ = d.reg.PutReceipt(registry.Receipt{Principal: principal, Target: f.Room, OpID: in.ClientOpID, PayloadHash: hash, Seq: ev.Seq})
-	}
 	if ag := d.agentByRoom(room.id); ag != nil {
-		d.wakeAgent(ag, postReq{text: in.Text, originSeq: ev.Seq})
+		d.wakeAgent(ag)
 	}
 	return map[string]any{"seq": ev.Seq, "duplicate": false}, nil
 }
@@ -932,6 +1011,13 @@ func (d *Daemon) sendAgent(v *viewer, room *roomState, agentID string, frames []
 func (d *Daemon) appendRoom(room *roomState, ev roomlog.Event) (roomlog.Event, error) {
 	room.mu.Lock()
 	defer room.mu.Unlock()
+	return d.appendRoomLocked(room, ev)
+}
+
+// appendRoomLocked is appendRoom for callers already holding room.mu, so a
+// check that must be atomic with the append (post idempotency) can share
+// the same hold.
+func (d *Daemon) appendRoomLocked(room *roomState, ev roomlog.Event) (roomlog.Event, error) {
 	ev, err := room.log.Append(ev)
 	if err != nil {
 		return ev, err
@@ -1157,40 +1243,88 @@ func (d *Daemon) opRoomAttach(c *conn, f frame) error {
 	return nil
 }
 
-// wakeAgent starts the agent's actor if needed and queues a post.
-func (d *Daemon) wakeAgent(ag *agentState, pr postReq) {
+// wakeAgent starts the agent's actor if needed and leaves it a wake hint.
+// The hint carries no delivery: durable posts live in the room log and the
+// actor pulls them by deliveredThrough, so a coalesced or dropped hint can
+// never lose a post.
+func (d *Daemon) wakeAgent(ag *agentState) {
 	d.mu.Lock()
-	if ag.mailbox == nil {
-		ag.mailbox = make(chan postReq, 64)
+	if ag.wake == nil {
+		ag.wake = make(chan struct{}, 1)
 		ag.done = make(chan struct{})
 		d.actorsWG.Add(1)
 		// The actor is given its channels: Close clears ag.done under
 		// d.mu, and the actor must not read the field while it does.
-		go func(mailbox chan postReq, done chan struct{}) {
+		go func(wake chan struct{}, done chan struct{}) {
 			defer d.actorsWG.Done()
-			d.runAgent(ag, mailbox, done)
-		}(ag.mailbox, ag.done)
+			d.runAgent(ag, wake, done)
+		}(ag.wake, ag.done)
 	}
-	mb := ag.mailbox
+	wake := ag.wake
 	d.mu.Unlock()
 	select {
-	case mb <- pr:
+	case wake <- struct{}{}:
 	default:
-		// Mailbox full: the post is durable in the room log; delivery is
-		// re-derived from deliveredThrough on next wake. Dropping the hint
-		// here never loses the post.
+		// A hint is already pending; the pull it triggers drains every
+		// post currently in the room log, including this one.
 	}
 }
 
-func (d *Daemon) runAgent(ag *agentState, mailbox chan postReq, done chan struct{}) {
+func (d *Daemon) runAgent(ag *agentState, wake chan struct{}, done chan struct{}) {
 	for {
 		select {
 		case <-done:
 			return
-		case pr := <-mailbox:
-			d.runTurn(ag, pr)
+		case <-wake:
+			// Pull every undelivered post in room order. A storage failure
+			// holds the agent and stops the drain; the cursor only advances
+			// where runTurn durably recorded a delivery.
+			for {
+				pr, ok, err := d.nextUndelivered(ag)
+				if err != nil {
+					d.setAgentState(ag, "storage_failed")
+					break
+				}
+				if !ok {
+					break
+				}
+				d.runTurn(ag, pr)
+				d.mu.Lock()
+				st := ag.state
+				d.mu.Unlock()
+				if st == "storage_failed" || st == "damaged" || st == "in_use" {
+					break
+				}
+			}
 		}
 	}
+}
+
+// nextUndelivered returns the oldest room post beyond the agent's delivery
+// cursor. The cursor itself is advanced by runTurn once that delivery's
+// turn marker is durable, never here.
+func (d *Daemon) nextUndelivered(ag *agentState) (postReq, bool, error) {
+	room := d.roomByID(ag.roomID)
+	if room == nil {
+		return postReq{}, false, nil
+	}
+	events, _, _, err := roomlog.Scan(d.roomLogPath(room.id))
+	if err != nil {
+		return postReq{}, false, err
+	}
+	for _, ev := range events {
+		if ev.Kind != "post" || ev.Seq <= ag.deliveredThrough {
+			continue
+		}
+		var payload struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return postReq{}, false, fmt.Errorf("daemon: room %s post at seq %d does not parse: %w", room.id, ev.Seq, err)
+		}
+		return postReq{text: payload.Text, originSeq: ev.Seq}, true, nil
+	}
+	return postReq{}, false, nil
 }
 
 // runTurn executes one turn against the configured engine. Durability order
@@ -1289,7 +1423,7 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 		return
 	}
 	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn", "data": map[string]any{
-		"turnId": turnID, "roomId": ag.roomID, "membershipId": "", "originSeq": pr.originSeq,
+		"turnId": turnID, "roomId": ag.roomID, "membershipId": ag.membershipID, "originSeq": pr.originSeq,
 	}}); err != nil {
 		fail()
 		return
@@ -1300,6 +1434,15 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 		fail()
 		return
 	}
+	// The delivery is consumed into the journal at this point, so the
+	// durable cursor may advance (and must, before any provider call).
+	if ag.membershipID != "" {
+		if err := d.reg.SetDeliveredThrough(ag.membershipID, pr.originSeq); err != nil {
+			fail()
+			return
+		}
+	}
+	ag.deliveredThrough = pr.originSeq
 	texts := d.engine.Reply(ag.id, pr.text)
 	for _, text := range texts {
 		// Viewers of the preview see the text as provisional before it is
@@ -1316,7 +1459,7 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 			fail()
 			return
 		}
-		pd := publishData{EntryID: aid, RoomID: ag.roomID, OriginSeq: pr.originSeq, Projector: 1, Sha256: sha256Hex([]byte(text)), Text: text}
+		pd := publishData{EntryID: aid, RoomID: ag.roomID, MembershipID: ag.membershipID, OriginSeq: pr.originSeq, Projector: 1, Sha256: sha256Hex([]byte(text)), Text: text}
 		if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.publish", "data": pd}); err != nil {
 			fail()
 			return
@@ -1327,7 +1470,7 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 		}
 		if room != nil {
 			if _, err := d.appendRoom(room, roomlog.Event{
-				Kind: "speech", AgentID: ag.id, EntryID: aid, OriginSeq: pr.originSeq,
+				Kind: "speech", AgentID: ag.id, EntryID: aid, OriginSeq: pr.originSeq, MembershipID: ag.membershipID,
 				Timestamp: now(), Payload: mustJSON(map[string]string{"text": text}),
 			}); err != nil {
 				fail()
