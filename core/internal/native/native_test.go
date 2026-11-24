@@ -312,3 +312,24 @@ func TestReconstructUsesOnlyActiveBranch(t *testing.T) {
 		t.Fatalf("active branch messages = %v, want %v", got, want)
 	}
 }
+
+func TestReconstructRefusesExperimentalRolloverCompaction(t *testing.T) {
+	task := userEntry("task", "", "authoritative task")
+	kept := userEntry("kept", "task", "kept tail")
+	compaction := scannedEntry("rollover", "kept", "compaction", map[string]any{
+		"summary": "summary", "firstKeptEntryId": "kept", "tokensBefore": 100,
+		"method": "soft", "details": map[string]string{"kind": "experimental-context-rollover"},
+	})
+
+	_, err := Reconstruct(&journal.ScanResult{Entries: []journal.Scanned{task, kept, compaction}})
+	var unsupported *UnsupportedError
+	if !errors.As(err, &unsupported) {
+		t.Fatalf("rollover compaction error = %v, want UnsupportedError", err)
+	}
+	if unsupported.EntryID != "rollover" || unsupported.EntryType != "compaction" {
+		t.Fatalf("unsupported = %+v, want the rollover compaction entry", unsupported)
+	}
+	if !strings.Contains(unsupported.Reason, "experimental context rollover") {
+		t.Fatalf("unsupported reason = %q", unsupported.Reason)
+	}
+}

@@ -234,6 +234,22 @@ func validatePlainCompaction(entry journal.Scanned, env *entryEnvelope) error {
 			Reason: "provider-native or snapcompact compaction replay is not reconstructed by N1",
 		}
 	}
+	// Nightly restores the latest authoritative request verbatim when it
+	// predates the retained tail for this kind (session-context.ts). N1 does
+	// not reconstruct that restoration yet, so refuse it rather than silently
+	// dropping the user's task.
+	var details struct {
+		Kind string `json:"kind"`
+	}
+	if len(env.Details) > 0 {
+		_ = json.Unmarshal(env.Details, &details)
+	}
+	if details.Kind == "experimental-context-rollover" {
+		return &UnsupportedError{
+			EntryID: entry.Base.ID, EntryType: entry.Base.Type,
+			Reason: "experimental context rollover compaction is not reconstructed by N1",
+		}
+	}
 	switch env.Method {
 	case "", "soft":
 		return nil
