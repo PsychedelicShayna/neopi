@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import type { Socket } from "node:net";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { readJsonFrames } from "../publish/json-link";
 import type { SessionEntry } from "../../session/session-entries";
 import type { DaemonReply, HostRequest, SessionOpen, ToolGate, ToolGateReply } from "../hostproto";
@@ -9,6 +9,7 @@ import type { DeliveryAck, EngineInbound, EngineOutbound, EngineTransport } from
 
 export class FakeEngineDaemon implements EngineTransport {
 	readonly log: Array<EngineOutbound | DaemonReply> = [];
+	readonly deniedToolNames = new Set<string>();
 	readonly #deliveries = new Map<string, DeliveryAck>();
 	readonly #turns = new Map<string, string>();
 	readonly #journals = new Map<string, FakeDaemon>();
@@ -99,17 +100,37 @@ export class FakeEngineDaemon implements EngineTransport {
 				}
 				break;
 			}
-			case "tool_gate":
+			case "tool_gate": {
+				const journal = this.#journals.get(frame.agentId);
+				const parent = frame.nested?.parentToolCallId;
+				let decision: ToolGateReply["decision"];
+				if (journal?.epoch !== frame.epoch) {
+					decision = "stale_epoch";
+				} else if (this.deniedToolNames.has(frame.toolName)) {
+					decision = "denied";
+				} else if (
+					parent !== undefined &&
+					!(
+						await this.grants(frame.agentId).catch(error => {
+							if (isEnoent(error)) return [];
+							throw error;
+						})
+					).some(row => isRecord(row) && row.entryId === frame.entryId && row.toolCallId === parent)
+				) {
+					decision = "denied";
+				} else {
+					decision = (await this.gateDecision?.(frame)) ?? "allowed";
+				}
 				reply = {
 					kind: "tool_gate_reply",
 					re: frame.id,
 					entryId: frame.entryId,
 					toolCallId: frame.toolCallId,
-					decision: (await this.gateDecision?.(frame)) ?? "allowed",
+					decision,
 				};
-				if (reply.decision === "allowed") {
+				if (reply.decision === "allowed" && !frame.nested) {
 					reply.ticket = crypto.randomUUID();
-					const registry = await fs.open(`${this.#journals.get(frame.agentId)!.journal}.grants`, "a");
+					const registry = await fs.open(`${journal!.journal}.grants`, "a");
 					try {
 						await registry.writeFile(
 							`${JSON.stringify({
@@ -124,6 +145,7 @@ export class FakeEngineDaemon implements EngineTransport {
 					}
 				}
 				break;
+			}
 			case "request_licence":
 				reply = {
 					kind: "licence_reply",

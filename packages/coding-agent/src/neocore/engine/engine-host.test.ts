@@ -399,39 +399,123 @@ test("hosted delivery persists the same queued file mention and developer prefix
 	});
 }, 20_000);
 
-test("xd://ast_edit is refused because an outer write grant does not grant the device by name", async () => {
+for (const denied of [false, true]) {
+	test(`hosted xd://ast_edit ${denied ? "refuses a denied inner name" : "executes under one durable parent allow"}`, async () => {
+		await isolated(async ({ root, start, open, deliver, entries, daemon, session }) => {
+			if (denied) daemon.deniedToolNames.add("ast_edit");
+			const file = path.join(root, "legacy.ts");
+			await Bun.write(file, "legacyWrap(x, value)\n");
+			let calls = 0;
+			await start(
+				async () =>
+					++calls === 1
+						? anthropic("", [
+								{
+									id: "device-write",
+									name: "write",
+									args: {
+										path: "xd://ast_edit",
+										content: JSON.stringify({
+											ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+											paths: [file],
+										}),
+									},
+								},
+							])
+						: anthropic("Finished."),
+				undefined,
+				["write", "ast_edit"],
+			);
+			await open();
+			deliver(1);
+			await waitForTurn(daemon);
+			const result = await until(async () => toolResult(await entries(), "device-write"), "device result");
+			expect(result.isError).toBe(denied);
+			expect(JSON.stringify(result.content)).toContain(
+				denied ? 'NeoCore tool \\"ast_edit\\" refused: denied' : "modernWrap",
+			);
+			const gates = daemon.log.filter(row => row.kind === "tool_gate");
+			expect(gates).toHaveLength(2);
+			expect(gates[0]).toMatchObject({ toolName: "write", toolCallId: "device-write" });
+			expect(gates[0]?.nested).toBeUndefined();
+			expect(gates[1]).toMatchObject({
+				toolName: "ast_edit",
+				toolCallId: "device-write",
+				entryId: gates[0]!.entryId,
+				nested: { parentToolCallId: "device-write" },
+			});
+			expect(await daemon.grants(AGENT)).toEqual([
+				{
+					entryId: gates[0]!.entryId,
+					toolCallId: "device-write",
+					ticket: expect.any(String),
+				},
+			]);
+			const preview = session().toolChoiceQueue.peekPendingInvoker();
+			if (denied) expect(preview).toBeUndefined();
+			else expect(preview).toBeDefined();
+			expect(await Bun.file(file).text()).toBe("legacyWrap(x, value)\n");
+		});
+	}, 20_000);
+}
+
+test("a second top-level tool cannot reuse an already entered id in the same turn", async () => {
+	await isolated(async ({ start, open, deliver, entries, daemon, session }) => {
+		let executions = 0;
+		await start(
+			async () => anthropic("", [{ id: "reused", name: "probe" }]),
+			tool("probe", async () => {
+				executions++;
+				// Keep the original assistant and start in the current request's journal window.
+				daemon.refuseLicences();
+				return { content: DONE, details: null };
+			}),
+		);
+		await open();
+		deliver(1);
+		await waitForTurn(daemon);
+		const result = await until(async () => toolResult(await entries(), "reused"), "first tool result");
+		expect(result.isError).toBe(false);
+		// The agent loop repairs provider-duplicated wire IDs before they reach the gate.
+		// Replay that exact top-level wrapper call after the parent execution has returned.
+		const probe = session().getToolByName("probe")!;
+		await expect(probe.execute("reused", {})).rejects.toThrow(
+			'NeoCore tool "probe" refused: tool call has already entered the gate',
+		);
+		expect(executions).toBe(1);
+		expect(await daemon.grants(AGENT)).toHaveLength(1);
+	});
+}, 20_000);
+
+test("a JS eval cell's tool.read has no journaled start and is refused", async () => {
 	await isolated(async ({ root, start, open, deliver, entries, daemon }) => {
-		const file = path.join(root, "legacy.ts");
-		await Bun.write(file, "legacyWrap(x, value)\n");
+		await Bun.write(path.join(root, "note.txt"), "UNREAD-FIXTURE-CONTENT\n");
 		let calls = 0;
 		await start(
 			async () =>
 				++calls === 1
 					? anthropic("", [
 							{
-								id: "device-write",
-								name: "write",
+								id: "eval-parent",
+								name: "eval",
 								args: {
-									path: "xd://ast_edit",
-									content: JSON.stringify({
-										ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
-										paths: [file],
-									}),
+									language: "js",
+									code: 'await tool.read({ path: "note.txt" })',
 								},
 							},
 						])
 					: anthropic("Finished."),
 			undefined,
-			["write", "ast_edit"],
+			["eval", "read"],
 		);
 		await open();
 		deliver(1);
 		await waitForTurn(daemon);
-		const result = await until(async () => toolResult(await entries(), "device-write"), "device refusal");
+		const result = await until(async () => toolResult(await entries(), "eval-parent"), "eval result");
 		expect(result.isError).toBe(true);
-		expect(JSON.stringify(result.content)).toContain('NeoCore tool \\"ast_edit\\" refused: no journaled start');
-		expect(daemon.log.filter(row => row.kind === "tool_gate").map(row => row.toolName)).toEqual(["write"]);
-		expect(await Bun.file(file).text()).toBe("legacyWrap(x, value)\n");
+		expect(JSON.stringify(result.content)).toContain('NeoCore tool \\"read\\" refused: no journaled start');
+		expect(JSON.stringify(result.content)).not.toContain("UNREAD-FIXTURE-CONTENT");
+		expect(daemon.log.filter(row => row.kind === "tool_gate").map(row => row.toolName)).toEqual(["eval"]);
 	});
 }, 20_000);
 

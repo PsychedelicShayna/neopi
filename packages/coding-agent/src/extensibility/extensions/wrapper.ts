@@ -553,13 +553,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
 
-		const hostedGate = this.runner.checkHostedToolGate?.(this.tool.name, toolCallId, signal);
-		if (hostedGate) {
-			await hostedGate;
-			signal?.throwIfAborted();
-		}
+		const hostedGate = this.runner.checkHostedToolGate?.(this.tool.name, toolCallId, signal, context);
+		const leaveHostedExecution = hostedGate ? await hostedGate : undefined;
 
 		try {
+			if (hostedGate) signal?.throwIfAborted();
 			// Name the owning session for process-wide file-mutation fallbacks and
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
@@ -575,6 +573,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				content: [{ type: "text", text: executionError.message }],
 				details: undefined as TDetails,
 			};
+		} finally {
+			leaveHostedExecution?.();
 		}
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);

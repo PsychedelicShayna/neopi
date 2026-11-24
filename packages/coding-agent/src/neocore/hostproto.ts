@@ -83,6 +83,8 @@ export interface ToolGate extends EpochRequest {
 	entryId: string;
 	toolCallId: string;
 	toolName: string;
+	/** Recheck the inner tool grant under an already allowed parent execution; do not record a second allow. */
+	nested?: { parentToolCallId: string };
 }
 
 export interface ToolGateReply extends ReplyFrame {

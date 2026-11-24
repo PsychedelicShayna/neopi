@@ -1,4 +1,4 @@
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, StreamFn, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, MessageOrigin, Model } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
@@ -8,7 +8,7 @@ import type { AgentSession } from "../../session/agent-session";
 import { readToolExecutionStart } from "../../session/exit-diagnostics";
 import { SessionManager } from "../../session/session-manager";
 import { BUILTIN_TOOL_HELP, BUILTIN_TOOL_NAMES } from "../../tools/builtin-names";
-import { HOST_PROTOCOL_VERSION, type Hello, type SessionOpen } from "../hostproto";
+import { HOST_PROTOCOL_VERSION, type Hello, type SessionOpen, type ToolGate } from "../hostproto";
 import { bindNativeRpcSession, type KeyedRpcSession } from "../publish/native-mux";
 import { DaemonSessionStorage } from "../storage/daemon-session-storage";
 import type { Delivery, EngineInbound, EngineTransport, NativeRpc } from "./frames";
@@ -48,6 +48,13 @@ interface PendingDelivery {
 	markerEntryId: string;
 }
 
+interface ActiveToolExecution {
+	name: string;
+	entryId: string;
+	turnId: string;
+	call: ToolCallContext | undefined;
+}
+
 interface LiveSession {
 	open: SessionOpen;
 	session: AgentSession;
@@ -59,6 +66,8 @@ interface LiveSession {
 	pendingIds: Set<string>;
 	startIndex: number;
 	entered: Set<string>;
+	enteredTurnId?: string;
+	activeTools: Map<string, ActiveToolExecution>;
 	licence?: string;
 }
 
@@ -269,10 +278,13 @@ export class EngineHost {
 				pendingIds: new Set(),
 				startIndex: manager.getEntriesView().length,
 				entered: new Set(),
+				activeTools: new Map(),
 			};
 			const runner = session.extensionRunner;
 			if (!runner) throw new Error("Hosted session has no native tool wrapper");
-			runner.setHostedToolGate((name, callId, signal) => this.#gateTool(live, name, callId, signal));
+			runner.setHostedToolGate((name, callId, signal, context) =>
+				this.#gateTool(live, name, callId, signal, context),
+			);
 			this.#bindLicence(live);
 			const rpc = bindNativeRpcSession({ session, options: this.#options.rpcOptions }, frame => {
 				if (!this.#life.signal.aborted)
@@ -490,7 +502,6 @@ export class EngineHost {
 			if (!requestId) throw new Error("NeoCore model request has no licence");
 			live.licence = undefined;
 			live.startIndex = manager.getEntriesView().length;
-			live.entered.clear();
 			try {
 				const result = await stream(...args);
 				void result
@@ -511,13 +522,42 @@ export class EngineHost {
 		});
 	}
 
-	async #gateTool(live: LiveSession, name: string, callId: string, signal?: AbortSignal): Promise<void> {
+	async #gateTool(
+		live: LiveSession,
+		name: string,
+		callId: string,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<(() => void) | undefined> {
 		const refuse = (reason: string) => new Error(`NeoCore tool "${name}" refused: ${reason}`);
 		if (Object.hasOwn(UNSUPPORTED_TOOLS, name)) throw refuse("no hosted backend");
-		const { open, session } = live;
+		const { session } = live;
 		const manager = session.sessionManager;
 		const deadline = performance.now() + (this.#options.toolStartTimeoutMs ?? 5_000);
 		const waiting = signal ? AbortSignal.any([signal, live.stop.signal]) : live.stop.signal;
+		if (context?.xdevTierResolved) {
+			const parent = live.activeTools.get(callId);
+			if (parent?.name !== "write" || !parent.call || parent.call !== context.toolCall) {
+				throw refuse("no active parent execution for this device call");
+			}
+			try {
+				await this.#requestToolGate(
+					live,
+					{
+						turnId: parent.turnId,
+						entryId: parent.entryId,
+						toolCallId: callId,
+						toolName: name,
+						nested: { parentToolCallId: callId },
+					},
+					waiting,
+				);
+				if (live.activeTools.get(callId) !== parent) throw new Error("parent execution has ended");
+				return;
+			} catch (error) {
+				throw refuse(toError(error).message);
+			}
+		}
 		while (!waiting.aborted && !this.#life.signal.aborted) {
 			const entries = manager.getEntriesView();
 			let started = false;
@@ -551,35 +591,20 @@ export class EngineHost {
 					entryId = entry.id;
 			}
 			if (started && entryId && turnId) {
-				const key = `${entryId}:${callId}`;
-				if (live.entered.has(key)) throw refuse("tool call has already entered the gate");
-				live.entered.add(key);
+				if (live.enteredTurnId !== turnId) {
+					live.enteredTurnId = turnId;
+					live.entered.clear();
+				}
+				if (live.entered.has(callId) || live.activeTools.has(callId))
+					throw refuse("tool call has already entered the gate");
+				live.entered.add(callId);
 				try {
 					await untilAborted(waiting, () => manager.flush());
-					const id = crypto.randomUUID();
-					const reply = await untilAborted(waiting, () =>
-						this.#transport.request({
-							kind: "tool_gate",
-							id,
-							agentId: open.agentId,
-							epoch: open.epoch,
-							turnId,
-							entryId,
-							toolCallId: callId,
-							toolName: name,
-						}),
-					);
-					if (
-						reply.kind !== "tool_gate_reply" ||
-						reply.re !== id ||
-						reply.entryId !== entryId ||
-						reply.toolCallId !== callId
-					) {
-						throw new Error("invalid tool gate reply");
-					}
-					if (reply.decision !== "allowed") throw new Error(reply.decision);
-					if (signal?.aborted || live.stop.signal.aborted) throw new Error("tool call cancelled");
-					return;
+					await this.#requestToolGate(live, { turnId, entryId, toolCallId: callId, toolName: name }, waiting);
+					live.activeTools.set(callId, { name, entryId, turnId, call: context?.toolCall });
+					return () => {
+						live.activeTools.delete(callId);
+					};
 				} catch (error) {
 					throw refuse(toError(error).message);
 				}
@@ -588,5 +613,32 @@ export class EngineHost {
 			await Bun.sleep(5);
 		}
 		throw refuse("tool call cancelled");
+	}
+
+	async #requestToolGate(
+		live: LiveSession,
+		call: Pick<ToolGate, "turnId" | "entryId" | "toolCallId" | "toolName" | "nested">,
+		signal: AbortSignal,
+	): Promise<void> {
+		const id = crypto.randomUUID();
+		const reply = await untilAborted(signal, () =>
+			this.#transport.request({
+				kind: "tool_gate",
+				id,
+				agentId: live.open.agentId,
+				epoch: live.open.epoch,
+				...call,
+			}),
+		);
+		if (
+			reply.kind !== "tool_gate_reply" ||
+			reply.re !== id ||
+			reply.entryId !== call.entryId ||
+			reply.toolCallId !== call.toolCallId
+		) {
+			throw new Error("invalid tool gate reply");
+		}
+		if (reply.decision !== "allowed") throw new Error(reply.decision);
+		signal.throwIfAborted();
 	}
 }

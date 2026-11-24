@@ -603,6 +603,13 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
+type HostedToolGate = (
+	name: string,
+	callId: string,
+	signal?: AbortSignal,
+	context?: AgentToolContext,
+) => Promise<(() => void) | undefined>;
+
 export class ExtensionRunner {
 	#uiContext: ExtensionUIContext;
 	#chatMode = false;
@@ -797,15 +804,20 @@ export class ExtensionRunner {
 	 * delegated native call sees the ordinary session tool context (ui, cwd, snapshot state, etc.).
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
-	#hostedToolGate?: (name: string, callId: string, signal?: AbortSignal) => Promise<void>;
+	#hostedToolGate?: HostedToolGate;
 
-	/** A hosted tool must have its own journaled call before it can execute. */
-	setHostedToolGate(gate: (name: string, callId: string, signal?: AbortSignal) => Promise<void>): void {
+	/** Check a hosted grant before entering the tool and release its execution scope on exit. */
+	setHostedToolGate(gate: HostedToolGate): void {
 		this.#hostedToolGate = gate;
 	}
 
-	checkHostedToolGate(name: string, callId: string, signal?: AbortSignal): Promise<void> | undefined {
-		return this.#hostedToolGate?.(name, callId, signal);
+	checkHostedToolGate(
+		name: string,
+		callId: string,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<(() => void) | undefined> | undefined {
+		return this.#hostedToolGate?.(name, callId, signal, context);
 	}
 	#toolCallPreflight?: ToolCallPreflight;
 
