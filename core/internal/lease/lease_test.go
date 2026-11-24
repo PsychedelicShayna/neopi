@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"neocore/internal/jsprobe"
 )
 
 // Reference digests produced by Bun.hash.xxHash64 with the two gate seeds
@@ -129,53 +130,10 @@ func TestReleaseKeepsAnotherHoldersRecord(t *testing.T) {
 	}
 }
 
-func worktreeRoot(t *testing.T) string {
-	t.Helper()
-	wd, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := filepath.Clean(filepath.Join(wd, "..", "..", ".."))
-	if _, err := os.Stat(filepath.Join(root, "packages", "coding-agent", "src", "session", "session-lease.ts")); err != nil {
-		t.Skipf("NeoPi sources not found from %s: %v", wd, err)
-	}
-	return root
-}
-
-// bunCommand runs a script against the real session-lease module with a
-// temporary HOME and profile, so nothing of the owner's is read or written.
-func bunCommand(t *testing.T, script string, args ...string) *exec.Cmd {
-	t.Helper()
-	bun, err := exec.LookPath("bun")
-	if err != nil {
-		t.Skip("bun is not on PATH; the JS side of the lease is not exercised")
-	}
-	root := worktreeRoot(t)
-	home := t.TempDir()
-	scriptPath := filepath.Join(t.TempDir(), "lease-probe.ts")
-	module := filepath.Join(root, "packages", "coding-agent", "src", "session", "session-lease.ts")
-	body := strings.ReplaceAll(script, "__LEASE_MODULE__", module)
-	if err := os.WriteFile(scriptPath, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(bun, append([]string{scriptPath}, args...)...)
-	cmd.Dir = filepath.Join(root, "packages", "coding-agent")
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + home,
-		"PI_CODING_AGENT_DIR=" + filepath.Join(home, "agent"),
-		"XDG_STATE_HOME=" + filepath.Join(home, "state"),
-		"XDG_DATA_HOME=" + filepath.Join(home, "data"),
-		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
-		"XDG_CONFIG_HOME=" + filepath.Join(home, "config"),
-	}
-	return cmd
-}
-
 // NeoPi must refuse a journal the daemon has leased, and name the daemon.
 func TestNeoPiRefusesAJournalLeasedByGo(t *testing.T) {
 	const script = `
-import { acquireSessionLease, SessionInUseError } from "__LEASE_MODULE__";
+import { acquireSessionLease, SessionInUseError } from "@src/session/session-lease.ts";
 try {
 	acquireSessionLease(process.argv[2]);
 	console.log(JSON.stringify({ outcome: "acquired" }));
@@ -194,18 +152,14 @@ try {
 	}
 	defer l.Release()
 
-	out, err := bunCommand(t, script, file).Output()
-	if err != nil {
-		t.Fatalf("bun: %v\n%s", err, out)
-	}
+	out := jsprobe.LastLine(t, jsprobe.Command(t, script, file))
 	var got struct {
 		Outcome string `json:"outcome"`
 		PID     int    `json:"pid"`
 		Since   int64  `json:"since"`
 		Message string `json:"message"`
 	}
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &got); err != nil {
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("bun output %q: %v", out, err)
 	}
 	if got.Outcome != "in_use" {
@@ -220,7 +174,7 @@ try {
 // lease once that process is killed without a chance to clean up.
 func TestGoRefusesAJournalLeasedByNeoPiUntilItDies(t *testing.T) {
 	const script = `
-import { acquireSessionLease } from "__LEASE_MODULE__";
+import { acquireSessionLease } from "@src/session/session-lease.ts";
 acquireSessionLease(process.argv[2]);
 console.log("leased");
 await Bun.sleep(60_000);
@@ -229,7 +183,7 @@ await Bun.sleep(60_000);
 	if err := os.WriteFile(file, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := bunCommand(t, script, file)
+	cmd := jsprobe.Command(t, script, file)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
