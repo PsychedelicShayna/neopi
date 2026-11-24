@@ -250,3 +250,30 @@ func (r *Registry) HasGrant(principal, targetKind, targetID, kind string) (bool,
 func isUniqueViolation(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
 }
+
+// AddMembership records one agent stay in a room.
+func (r *Registry) AddMembership(id, agentID, roomID string, joinedSeq, historyFromSeq int64) error {
+	_, err := r.db.Exec(
+		`INSERT INTO memberships(id,agent_id,room_id,joined_seq,history_from_seq,delivered_through_seq) VALUES(?,?,?,?,?,?)`,
+		id, agentID, roomID, joinedSeq, historyFromSeq, historyFromSeq-1)
+	return err
+}
+
+// OpenMembership returns the id and deliveredThrough cursor of the agent's
+// current (not left) stay in the room, or sql.ErrNoRows.
+func (r *Registry) OpenMembership(agentID, roomID string) (string, int64, error) {
+	var id string
+	var delivered int64
+	err := r.db.QueryRow(
+		`SELECT id,delivered_through_seq FROM memberships WHERE agent_id=? AND room_id=? AND left_seq IS NULL ORDER BY joined_seq DESC LIMIT 1`,
+		agentID, roomID).Scan(&id, &delivered)
+	return id, delivered, err
+}
+
+// SetDeliveredThrough advances a membership's delivery cursor.
+func (r *Registry) SetDeliveredThrough(membershipID string, seq int64) error {
+	_, err := r.db.Exec(
+		`UPDATE memberships SET delivered_through_seq=? WHERE id=? AND delivered_through_seq<?`,
+		seq, membershipID, seq)
+	return err
+}
