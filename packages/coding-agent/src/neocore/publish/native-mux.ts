@@ -8,43 +8,59 @@ export interface KeyedRpcSession {
 	options?: Omit<RpcModeOptions, "input" | "exitOnInputClosed">;
 }
 
+/** Attach one route for as long as the outer session (not a viewer) owns it. */
+export function bindNativeRpcSession(
+	{ session, options }: KeyedRpcSession,
+	output: Parameters<typeof runRpcFramedSession>[1]["output"],
+): { receive(frame: unknown): void; close(): Promise<void>; done: Promise<void> } {
+	const closed = Promise.withResolvers<void>();
+	let receive: ((frame: unknown) => void) | undefined;
+	const done = runRpcFramedSession(
+		session,
+		{
+			readInput(onFrame) {
+				receive = onFrame;
+				return closed.promise;
+			},
+			output,
+			async finish(failure) {
+				if (failure) throw failure;
+			},
+		},
+		options,
+	).finally(() => {
+		receive = undefined;
+	});
+	return {
+		receive: frame => receive?.(frame),
+		close() {
+			closed.resolve();
+			return done;
+		},
+		done,
+	};
+}
+
 /** The outer socket routes already-framed native RPC input/output; session binding owns no shared stdio. */
 export async function runNativeMux(socket: Duplex, sessions: ReadonlyMap<string, KeyedRpcSession>): Promise<void> {
-	const routes = new Map<string, (frame: unknown) => void>();
-	const eof = new Map<string, () => void>();
-	const running = [...sessions].map(([key, { session, options }]) => {
-		const closed = Promise.withResolvers<void>();
-		eof.set(key, closed.resolve);
-		return runRpcFramedSession(
-			session,
-			{
-				readInput(onFrame) {
-					routes.set(key, onFrame);
-					return closed.promise;
-				},
-				output: frame => void socket.write(`${JSON.stringify({ key, frame })}\n`),
-				async finish(failure) {
-					routes.delete(key);
-					closed.resolve();
-					if (failure) throw failure;
-				},
-			},
-			options,
-		);
-	});
+	const routes = new Map(
+		[...sessions].map(([key, session]) => [
+			key,
+			bindNativeRpcSession(session, frame => void socket.write(`${JSON.stringify({ key, frame })}\n`)),
+		]),
+	);
 	try {
 		await Promise.all([
-			...running,
+			...[...routes.values()].map(route => route.done),
 			readJsonFrames(socket, input => {
 				if (!input || typeof input !== "object" || !("key" in input) || !("frame" in input)) return;
-				if (typeof input.key === "string") routes.get(input.key)?.(input.frame);
-			}).finally(() => {
-				for (const close of eof.values()) close();
+				if (typeof input.key === "string") routes.get(input.key)?.receive(input.frame);
+			}).finally(async () => {
+				await Promise.allSettled([...routes.values()].map(route => route.close()));
 			}),
 		]);
 	} finally {
-		for (const close of eof.values()) close();
-		await Promise.allSettled(running);
+		await Promise.allSettled([...routes.values()].map(route => route.close()));
 		socket.end();
 	}
 }

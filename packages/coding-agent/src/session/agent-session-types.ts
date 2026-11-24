@@ -372,6 +372,8 @@ export interface AgentSessionConfig {
 	createAdvisorTransformProviderContext?: () => (context: Context, model: Model) => Context | Promise<Context>;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
+	/** HTTP transport for provider-native maintenance endpoints that do not stream through the SDK. */
+	providerFetch?: SimpleStreamOptions["fetch"];
 	/** Stream wrapper for advisor requests. */
 	advisorStreamFn?: StreamFn;
 	/** Shared saved-reset coordinator; defaults process-wide so concurrent Codex/Claude sessions cannot double-spend. Inject a fresh one in tests. */

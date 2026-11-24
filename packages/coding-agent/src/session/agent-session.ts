@@ -3464,6 +3464,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			providerFetch: config.providerFetch,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -5378,6 +5379,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cache.anchor = this.#persistedMessageKeysAnchor();
 		}
 		return entryId;
+	}
+
+	/** Commit selected admitted input before a host grants its model request. Normal event
+	 * persistence sees the same message and reserved entry id and does not append it again. */
+	async commitTurnInputBeforeRequest(entryIds: ReadonlySet<string>): Promise<void> {
+		await this.#messageEndPersistenceTail;
+		for (const message of this.agent.turnInput ?? []) {
+			if (message.role !== "user") continue;
+			const id = getMessageEntryId(message);
+			if (id !== undefined && entryIds.has(id)) this.#persistSessionMessageIfMissing(message);
+		}
+		await this.sessionManager.flush();
 	}
 
 	#persistSessionMessageIfMissing(message: AgentMessage): void {

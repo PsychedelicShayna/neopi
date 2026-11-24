@@ -23,6 +23,7 @@ import type {
 	Context,
 	CredentialDisabledEvent,
 	Effort,
+	FetchImpl,
 	Message,
 	Model,
 	ModelUsageHealth,
@@ -678,6 +679,8 @@ function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
 
 // Types
 export interface CreateAgentSessionOptions extends ModelContextCaps {
+	/** Optional per-session HTTP transport shared by the primary and side model streams. */
+	fetch?: FetchImpl;
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
@@ -5551,9 +5554,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}
+			const transport = options.fetch;
+			const cancellation = transport ? new AbortController() : undefined;
+			const transportOptions: Partial<SimpleStreamOptions> | undefined = transport && cancellation
+				? {
+						signal: streamOptions?.signal
+							? AbortSignal.any([streamOptions.signal, cancellation.signal])
+							: cancellation.signal,
+						fetch: async (input, init) => {
+							try {
+								return await transport(input, init);
+							} catch (error) {
+								// Cancellation at the transport boundary must stop provider-level replays, too.
+								if (error instanceof Error && error.name === "AbortError") cancellation.abort(error);
+								throw error;
+							}
+						},
+					}
+				: undefined;
 			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
 				settingsBoundStreamFn(streamModel, context, {
 					...streamOptions,
+					...transportOptions,
 					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
 				}),
 			);
@@ -6226,6 +6248,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onPayload,
 			onResponse,
 			sideStreamFn,
+			providerFetch: options.fetch,
 			advisorStreamFn: sideStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,

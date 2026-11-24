@@ -377,6 +377,8 @@ export async function fetchWithRetry(
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
 			if (error instanceof CredentialScopeError) throw error;
+			// An injected transport can deliberately cancel an attempt without owning the caller's signal.
+			if (error instanceof Error && error.name === "AbortError") throw error;
 			const wrapped = wrapNetworkError(error);
 			if (attempt + 1 >= maxAttempts) throw wrapped;
 			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
