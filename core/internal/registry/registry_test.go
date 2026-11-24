@@ -75,3 +75,43 @@ func TestGateAllowAndGrants(t *testing.T) {
 		t.Fatalf("grant after = %v, %v", ok, err)
 	}
 }
+
+func TestRevokeRemovesOnlyThatGrant(t *testing.T) {
+	r := openTest(t)
+	for _, kind := range []string{"journal", "preview"} {
+		if err := r.Grant("guest", "agent", "a1", kind); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Revoke("guest", "agent", "a1", "preview"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.HasGrant("guest", "agent", "a1", "preview"); err != nil || ok {
+		t.Fatalf("preview after revoke = %v, %v", ok, err)
+	}
+	if ok, err := r.HasGrant("guest", "agent", "a1", "journal"); err != nil || !ok {
+		t.Fatalf("journal after revoking preview = %v, %v", ok, err)
+	}
+	if err := r.Revoke("guest", "agent", "a1", "preview"); err != nil {
+		t.Fatalf("revoking twice: %v", err)
+	}
+}
+
+func TestPrincipalIsFoundByTokenHashAndNamesAreUnique(t *testing.T) {
+	r := openTest(t)
+	if err := r.CreatePrincipal("guest", "hash-1", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if name, err := r.PrincipalByToken("hash-1"); err != nil || name != "guest" {
+		t.Fatalf("PrincipalByToken = %q, %v", name, err)
+	}
+	if _, err := r.PrincipalByToken("hash-2"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown token err = %v, want ErrNoRows", err)
+	}
+	if err := r.CreatePrincipal("guest", "hash-2", "t"); !errors.Is(err, ErrPrincipalExists) {
+		t.Fatalf("second principal of the same name: %v", err)
+	}
+	if ok, err := r.HasPrincipal("guest"); err != nil || !ok {
+		t.Fatalf("HasPrincipal = %v, %v", ok, err)
+	}
+}

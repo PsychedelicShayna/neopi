@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS gate_allows (
 	at TEXT NOT NULL,
 	PRIMARY KEY (agent_id, tool_call_id)
 );
+CREATE TABLE IF NOT EXISTS principals (
+	name TEXT PRIMARY KEY,
+	token_sha256 TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL
+);
 `
 
 // Open opens (creating if needed) the registry at path and applies the
@@ -244,6 +249,46 @@ func (r *Registry) HasGrant(principal, targetKind, targetID, kind string) (bool,
 	err := r.db.QueryRow(
 		`SELECT COUNT(*) FROM grants WHERE principal=? AND target_kind=? AND target_id=? AND kind=?`,
 		principal, targetKind, targetID, kind).Scan(&n)
+	return n > 0, err
+}
+
+// Revoke removes a grant. Revoking a grant that does not exist is not an
+// error.
+func (r *Registry) Revoke(principal, targetKind, targetID, kind string) error {
+	_, err := r.db.Exec(
+		`DELETE FROM grants WHERE principal=? AND target_kind=? AND target_id=? AND kind=?`,
+		principal, targetKind, targetID, kind)
+	return err
+}
+
+// ErrPrincipalExists reports a principal name that is already taken.
+var ErrPrincipalExists = errors.New("registry: principal already exists")
+
+// CreatePrincipal records a principal other than the daemon's owner. Only
+// the hash of its token is stored: the token itself is shown once, to
+// whoever created the principal.
+func (r *Registry) CreatePrincipal(name, tokenSHA256, createdAt string) error {
+	_, err := r.db.Exec(
+		`INSERT INTO principals(name,token_sha256,created_at) VALUES(?,?,?)`,
+		name, tokenSHA256, createdAt)
+	if isUniqueViolation(err) {
+		return ErrPrincipalExists
+	}
+	return err
+}
+
+// PrincipalByToken returns the principal a token hash belongs to, or
+// sql.ErrNoRows.
+func (r *Registry) PrincipalByToken(tokenSHA256 string) (string, error) {
+	var name string
+	err := r.db.QueryRow(`SELECT name FROM principals WHERE token_sha256=?`, tokenSHA256).Scan(&name)
+	return name, err
+}
+
+// HasPrincipal reports whether a principal of that name exists.
+func (r *Registry) HasPrincipal(name string) (bool, error) {
+	var n int
+	err := r.db.QueryRow(`SELECT COUNT(*) FROM principals WHERE name=?`, name).Scan(&n)
 	return n > 0, err
 }
 

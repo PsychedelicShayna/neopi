@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"neocore/internal/journal"
+	"neocore/internal/lease"
+	"neocore/internal/projection"
 	"neocore/internal/registry"
 	"neocore/internal/roomlog"
 
@@ -84,17 +86,37 @@ type roomState struct {
 	id    string
 	title string
 	log   *roomlog.Log
-	mu    sync.Mutex
-	subs  map[*conn]bool
+	// mu serializes appends to the room log and everything sent to the
+	// room's viewers, so viewers receive rows and frames in the order they
+	// were produced. It also guards subs and each agent's inflight.
+	mu   sync.Mutex
+	subs map[*conn]*viewer
+}
+
+// viewer is one connection's subscription to one room.
+type viewer struct {
+	c      *conn
+	agents map[string]*agentView // by agent id, built on first use
+}
+
+// agentView is what one viewer may receive of one agent.
+type agentView struct {
+	grants projection.Grants
+	stream *projection.AgentStream
 }
 
 type agentState struct {
 	id, name, roomID, engine string
 	jw                       *journal.Writer
 	journalPath              string
-	mailbox                  chan postReq
-	done                     chan struct{}
-	state                    string // parked, idle, running, interrupted
+	// lease is the native session lease on journalPath, held from recovery
+	// (or creation) until Close. While it is nil the daemon neither reads
+	// nor writes the journal.
+	lease    *lease.Lease
+	inflight projection.InFlight // the message being streamed; room.mu
+	mailbox  chan postReq
+	done     chan struct{}
+	state    string // parked, idle, running, interrupted, in_use, damaged, storage_failed
 }
 
 type postReq struct {
@@ -230,6 +252,10 @@ func (d *Daemon) Close() error {
 		if a.jw != nil {
 			_ = a.jw.Close()
 		}
+		if a.lease != nil {
+			_ = a.lease.Release()
+			a.lease = nil
+		}
 	}
 	for _, r := range d.rooms {
 		if r.log != nil {
@@ -255,7 +281,7 @@ func (d *Daemon) recover() error {
 		if err != nil {
 			return fmt.Errorf("recover room %s: %w", rm.ID, err)
 		}
-		d.rooms[rm.ID] = &roomState{id: rm.ID, title: rm.Title, log: lg, subs: map[*conn]bool{}}
+		d.rooms[rm.ID] = &roomState{id: rm.ID, title: rm.Title, log: lg, subs: map[*conn]*viewer{}}
 	}
 	agents, err := d.reg.ListAgents()
 	if err != nil {
@@ -271,16 +297,52 @@ func (d *Daemon) recover() error {
 	return nil
 }
 
+// holdLease takes the native session lease on the agent's journal, so no
+// NeoPi process can open that file as a session while the daemon owns it.
+// It returns *lease.InUseError when another process already holds it.
+func (d *Daemon) holdLease(ag *agentState) error {
+	if ag.lease != nil {
+		return nil
+	}
+	held, err := lease.Acquire(ag.journalPath)
+	if err != nil {
+		return err
+	}
+	ag.lease = held
+	return nil
+}
+
+func (d *Daemon) setAgentState(ag *agentState, state string) {
+	d.mu.Lock()
+	ag.state = state
+	d.mu.Unlock()
+}
+
 func (d *Daemon) recoverAgent(st *agentState) error {
+	// The lease comes first: recovery must not read a journal that another
+	// process may still be writing. An agent whose file is in use stays
+	// unrecovered until its first turn finds the file free.
+	if err := d.holdLease(st); err != nil {
+		var inUse *lease.InUseError
+		switch {
+		case errors.As(err, &inUse):
+			d.setAgentState(st, "in_use")
+			return nil
+		case errors.Is(err, os.ErrNotExist):
+			d.setAgentState(st, "damaged")
+			return nil
+		}
+		return err
+	}
 	res, err := journal.Scan(st.journalPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		st.state = "damaged"
+		d.setAgentState(st, "damaged")
 		return nil // readable state; turns refused until repaired
 	}
-	room := d.rooms[st.roomID]
+	room := d.roomByID(st.roomID)
 	var roomSpeech map[string]bool
 	if room != nil {
 		events, _, _, err := roomlog.Scan(d.roomLogPath(st.roomID))
@@ -323,21 +385,19 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 			if pd.Sha256 != "" && pd.Sha256 != hash {
 				continue // stored bytes do not verify; never republish altered text
 			}
-			ev, err := room.log.Append(roomlog.Event{
+			if _, err := d.appendRoom(room, roomlog.Event{
 				Kind: "speech", AgentID: st.id, EntryID: pd.EntryID,
 				OriginSeq: pd.OriginSeq, MembershipID: pd.MembershipID,
 				Recovered: true, Timestamp: now(),
 				Payload: mustJSON(map[string]string{"text": pd.Text}),
-			})
-			if err != nil {
+			}); err != nil {
 				return err
 			}
 			roomSpeech[pd.EntryID] = true
-			_ = ev
 		}
 	}
 	if openTurn {
-		st.state = "interrupted"
+		d.setAgentState(st, "interrupted")
 	}
 	return nil
 }
@@ -396,6 +456,11 @@ type conn struct {
 	nc   net.Conn
 	out  chan []byte
 	done chan struct{}
+	// principal is who authenticated at hello. The owner holds the daemon
+	// token and every grant; any other principal holds only what the
+	// registry grants it. Both are set once, before the first operation.
+	principal string
+	owner     bool
 
 	mu     sync.Mutex
 	closed bool
@@ -540,13 +605,15 @@ func (d *Daemon) handle(nc net.Conn) {
 			continue
 		}
 		if !authed {
-			if f.Op != "hello" || subtle.ConstantTimeCompare([]byte(f.Token), []byte(d.token)) != 1 {
+			principal, owner, ok := d.authenticate(f)
+			if !ok {
 				c.send(frame{Kind: "res", Re: f.ID, OK: false, Error: "unauthorized"})
 				return
 			}
 			authed = true
+			c.principal, c.owner = principal, owner
 			c.send(frame{Kind: "res", Re: f.ID, OK: true, Daemon: d.cfg.ID,
-				Payload: mustJSON(map[string]any{"protocol": 1, "incarnation": d.incarnaID, "capabilities": []string{"room.create", "room.list", "room.post", "room.attach", "agent.list", "daemon.info"}})})
+				Payload: mustJSON(map[string]any{"protocol": 1, "incarnation": d.incarnaID, "principal": principal, "capabilities": []string{"room.create", "room.list", "room.post", "room.attach", "agent.list", "daemon.info", "principal.create", "grant.set"}})})
 			continue
 		}
 		d.dispatch(c, f)
@@ -557,20 +624,29 @@ func (d *Daemon) dispatch(c *conn, f frame) {
 	res := frame{Kind: "res", Re: f.ID, Daemon: d.cfg.ID, Room: f.Room, Agent: f.Agent}
 	var payload any
 	var err error
+	if ownerOnly[f.Op] && !c.owner {
+		res.Error = errForbidden.Error()
+		c.send(res)
+		return
+	}
 	switch f.Op {
 	case "daemon.info":
-		payload = map[string]any{"daemon": d.cfg.ID, "incarnation": d.incarnaID, "engine": d.engine.Name()}
+		payload = map[string]any{"daemon": d.cfg.ID, "incarnation": d.incarnaID, "engine": d.engine.Name(), "principal": c.principal}
 	case "room.create":
 		payload, err = d.opRoomCreate(f)
 	case "room.list":
-		payload, err = d.opRoomList()
+		payload, err = d.opRoomList(c)
 	case "room.post":
 		payload, err = d.opRoomPost(c, f)
 	case "room.attach":
 		err = d.opRoomAttach(c, f) // sends its own frames, subscribes c
 		return
 	case "agent.list":
-		payload, err = d.opAgentList()
+		payload, err = d.opAgentList(c)
+	case "principal.create":
+		payload, err = d.opPrincipalCreate(f)
+	case "grant.set":
+		payload, err = d.opGrantSet(f)
 	default:
 		err = fmt.Errorf("unsupported op %q", f.Op)
 	}
@@ -615,6 +691,18 @@ func (d *Daemon) opRoomCreate(f frame) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The lease is taken before the journal exists, so the file is never
+	// seen unowned.
+	held, err := lease.Acquire(d.journalPath(agentID))
+	if err != nil {
+		return nil, err
+	}
+	created := false
+	defer func() {
+		if !created {
+			_ = held.Release()
+		}
+	}()
 	// Journal first, then registry row for the agent.
 	hdr := journal.Header{ID: "sess-" + agentID, Timestamp: ts, Cwd: in.Cwd}
 	jw, err := journal.Create(d.journalPath(agentID), hdr, in.Title, "auto", d.syncMode)
@@ -630,13 +718,14 @@ func (d *Daemon) opRoomCreate(f frame) (any, error) {
 		return nil, err
 	}
 	d.mu.Lock()
-	d.rooms[roomID] = &roomState{id: roomID, title: in.Title, log: lg, subs: map[*conn]bool{}}
-	d.agents[agentID] = &agentState{id: agentID, name: in.AgentName, roomID: roomID, engine: ag.Engine, journalPath: d.journalPath(agentID), state: "parked"}
+	d.rooms[roomID] = &roomState{id: roomID, title: in.Title, log: lg, subs: map[*conn]*viewer{}}
+	d.agents[agentID] = &agentState{id: agentID, name: in.AgentName, roomID: roomID, engine: ag.Engine, journalPath: d.journalPath(agentID), lease: held, state: "parked"}
+	created = true
 	d.mu.Unlock()
 	return map[string]string{"room": roomID, "agent": agentID}, nil
 }
 
-func (d *Daemon) opRoomList() (any, error) {
+func (d *Daemon) opRoomList(c *conn) (any, error) {
 	rooms, err := d.reg.ListRooms()
 	if err != nil {
 		return nil, err
@@ -657,13 +746,16 @@ func (d *Daemon) opRoomList() (any, error) {
 	d.mu.Unlock()
 	out := make([]map[string]any, 0, len(rooms))
 	for _, rm := range rooms {
+		if !d.mayRoom(c, rm.ID, "see") {
+			continue
+		}
 		out = append(out, map[string]any{"id": rm.ID, "title": rm.Title, "agents": byRoom[rm.ID]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
 	return map[string]any{"rooms": out}, nil
 }
 
-func (d *Daemon) opAgentList() (any, error) {
+func (d *Daemon) opAgentList(c *conn) (any, error) {
 	agents, err := d.reg.ListAgents()
 	if err != nil {
 		return nil, err
@@ -672,6 +764,9 @@ func (d *Daemon) opAgentList() (any, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for _, a := range agents {
+		if !d.mayRoom(c, a.RoomID, "see") {
+			continue
+		}
 		st := "parked"
 		if s := d.agents[a.ID]; s != nil {
 			st = s.state
@@ -711,11 +806,14 @@ func (d *Daemon) opRoomPost(c *conn, f frame) (any, error) {
 		return nil, err
 	}
 	room := d.roomByID(f.Room)
-	if room == nil {
+	if room == nil || !d.mayRoom(c, f.Room, "see") {
 		return nil, fmt.Errorf("unknown room %q", f.Room)
 	}
+	if !d.mayRoom(c, f.Room, "message") {
+		return nil, errForbidden
+	}
 	hash := sha256Hex([]byte(in.Text))
-	const principal = "operator"
+	principal := c.principal
 	if in.ClientOpID != "" {
 		if rc, err := d.reg.GetReceipt(principal, f.Room, in.ClientOpID); err == nil {
 			if rc.PayloadHash != hash {
@@ -724,36 +822,273 @@ func (d *Daemon) opRoomPost(c *conn, f frame) (any, error) {
 			return map[string]any{"seq": rc.Seq, "duplicate": true}, nil
 		}
 	}
-	room.mu.Lock()
-	ev, err := room.log.Append(roomlog.Event{
+	ev, err := d.appendRoom(room, roomlog.Event{
 		Kind: "post", Principal: principal, ClientOpID: in.ClientOpID,
 		PayloadHash: hash, Timestamp: now(),
 		Payload: mustJSON(map[string]string{"text": in.Text}),
 	})
-	room.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	if in.ClientOpID != "" {
 		_ = d.reg.PutReceipt(registry.Receipt{Principal: principal, Target: f.Room, OpID: in.ClientOpID, PayloadHash: hash, Seq: ev.Seq})
 	}
-	d.broadcast(room, frame{Kind: "event", Op: "room.event", Room: room.id, Payload: mustJSON(ev)})
 	if ag := d.agentByRoom(room.id); ag != nil {
 		d.wakeAgent(ag, postReq{text: in.Text, originSeq: ev.Seq})
 	}
 	return map[string]any{"seq": ev.Seq, "duplicate": false}, nil
 }
 
-func (d *Daemon) broadcast(room *roomState, f frame) {
+// ---- principals, grants and what each viewer is sent ----
+
+// ownerPrincipal names the holder of the daemon token in room rows and
+// receipts. No other principal can take the name.
+const ownerPrincipal = "operator"
+
+var errForbidden = errors.New("forbidden")
+
+// ownerOnly lists the operations a principal other than the owner is
+// refused before they are looked at.
+var ownerOnly = map[string]bool{"room.create": true, "principal.create": true, "grant.set": true}
+
+// authenticate resolves a hello frame to a principal.
+func (d *Daemon) authenticate(f frame) (principal string, owner, ok bool) {
+	if f.Op != "hello" || f.Token == "" {
+		return "", false, false
+	}
+	if subtle.ConstantTimeCompare([]byte(f.Token), []byte(d.token)) == 1 {
+		return ownerPrincipal, true, true
+	}
+	name, err := d.reg.PrincipalByToken(sha256Hex([]byte(f.Token)))
+	if err != nil {
+		return "", false, false
+	}
+	return name, false, true
+}
+
+// mayRoom reports whether the connection's principal holds a room grant
+// ("see" or "message"). A registry error denies.
+func (d *Daemon) mayRoom(c *conn, roomID, kind string) bool {
+	if c.owner {
+		return true
+	}
+	ok, err := d.reg.HasGrant(c.principal, "room", roomID, kind)
+	return err == nil && ok
+}
+
+// grantsFor reads what the connection's principal may receive of one
+// agent. A registry error grants nothing.
+func (d *Daemon) grantsFor(c *conn, agentID string) projection.Grants {
+	if c.owner {
+		return projection.Grants{Journal: true, Preview: true}
+	}
+	var g projection.Grants
+	if ok, err := d.reg.HasGrant(c.principal, "agent", agentID, "journal"); err == nil {
+		g.Journal = ok
+	}
+	if ok, err := d.reg.HasGrant(c.principal, "agent", agentID, "preview"); err == nil {
+		g.Preview = ok
+	}
+	return g
+}
+
+// viewOf returns the viewer's projection of one agent, built on first use
+// from the grants its principal holds at that moment. Caller holds room.mu.
+func (d *Daemon) viewOf(v *viewer, agentID string) *agentView {
+	if av := v.agents[agentID]; av != nil {
+		return av
+	}
+	g := d.grantsFor(v.c, agentID)
+	av := &agentView{grants: g, stream: projection.NewAgentStream(agentID, g)}
+	v.agents[agentID] = av
+	return av
+}
+
+// sendRow sends one room row to one viewer: unchanged to the owner and to
+// a viewer holding the journal grant for the row's agent, reduced to its
+// public fields for anyone else. Caller holds room.mu.
+func (d *Daemon) sendRow(v *viewer, room *roomState, ev roomlog.Event, raw []byte) {
+	g := projection.Grants{Journal: v.c.owner}
+	if !v.c.owner && ev.AgentID != "" {
+		g = d.viewOf(v, ev.AgentID).grants
+	}
+	out, err := projection.RoomEvent(raw, g)
+	if err != nil {
+		return
+	}
+	v.c.send(frame{Kind: "event", Op: "room.event", Room: room.id, Agent: ev.AgentID, Payload: out})
+}
+
+// sendAgent sends projected agent frames to one viewer. Caller holds
+// room.mu.
+func (d *Daemon) sendAgent(v *viewer, room *roomState, agentID string, frames [][]byte) {
+	for _, b := range frames {
+		v.c.send(frame{Kind: "event", Op: "agent.frame", Room: room.id, Agent: agentID, Payload: b})
+	}
+}
+
+// appendRoom appends one row and sends it to the room's viewers under one
+// hold of the room lock, so viewers receive rows in seq order.
+func (d *Daemon) appendRoom(room *roomState, ev roomlog.Event) (roomlog.Event, error) {
 	room.mu.Lock()
-	subs := make([]*conn, 0, len(room.subs))
-	for c := range room.subs {
-		subs = append(subs, c)
+	defer room.mu.Unlock()
+	ev, err := room.log.Append(ev)
+	if err != nil {
+		return ev, err
 	}
-	room.mu.Unlock()
-	for _, c := range subs {
-		c.send(f)
+	raw := mustJSON(ev)
+	for _, v := range room.subs {
+		d.sendRow(v, room, ev, raw)
 	}
+	return ev, nil
+}
+
+// agentFrame is the one path a live agent frame takes to viewers. raw is a
+// native frame (agent_start, message_update, agent_end, ...). A viewer
+// holding the journal grant receives it unchanged; any other viewer
+// receives only what the projection package builds for it. The frame is
+// also recorded, so a viewer that attaches in the middle of a message can
+// be given the text so far. The agent's single producer calls this, in
+// order.
+func (d *Daemon) agentFrame(ag *agentState, raw []byte) {
+	room := d.roomByID(ag.roomID)
+	if room == nil {
+		return
+	}
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	ag.inflight.Observe(raw)
+	for _, v := range room.subs {
+		out, err := d.viewOf(v, ag.id).stream.Project(raw)
+		if err != nil {
+			continue
+		}
+		d.sendAgent(v, room, ag.id, out)
+	}
+}
+
+// messageUpdate builds the native message_update frame for one assistant
+// stream event.
+func messageUpdate(kind, delta string) []byte {
+	ev := map[string]any{"type": kind}
+	if kind == "text_delta" {
+		ev["contentIndex"] = 0
+		ev["delta"] = delta
+	}
+	return mustJSON(map[string]any{
+		"type":                  "message_update",
+		"message":               map[string]string{"role": "assistant"},
+		"assistantMessageEvent": ev,
+	})
+}
+
+// opPrincipalCreate creates a principal that holds no grant. Its token is
+// returned once; the registry keeps only the hash.
+func (d *Daemon) opPrincipalCreate(f frame) (any, error) {
+	var in struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(f.Payload, &in); err != nil {
+		return nil, err
+	}
+	if in.Name == "" || in.Name == ownerPrincipal {
+		return nil, fmt.Errorf("principal name %q is not available", in.Name)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	token := hex.EncodeToString(raw)
+	if err := d.reg.CreatePrincipal(in.Name, sha256Hex([]byte(token)), now()); err != nil {
+		return nil, err
+	}
+	return map[string]string{"principal": in.Name, "token": token}, nil
+}
+
+// opGrantSet gives or takes one grant: "see" or "message" on a room,
+// "journal" or "preview" on an agent.
+func (d *Daemon) opGrantSet(f frame) (any, error) {
+	var in struct {
+		Principal  string `json:"principal"`
+		TargetKind string `json:"targetKind"`
+		Target     string `json:"target"`
+		Kind       string `json:"kind"`
+		On         bool   `json:"on"`
+	}
+	if err := json.Unmarshal(f.Payload, &in); err != nil {
+		return nil, err
+	}
+	if known, err := d.reg.HasPrincipal(in.Principal); err != nil {
+		return nil, err
+	} else if !known {
+		return nil, fmt.Errorf("unknown principal %q", in.Principal)
+	}
+	var room *roomState
+	switch in.TargetKind {
+	case "room":
+		if in.Kind != "see" && in.Kind != "message" {
+			return nil, fmt.Errorf("unknown room grant %q", in.Kind)
+		}
+		room = d.roomByID(in.Target)
+	case "agent":
+		if in.Kind != "journal" && in.Kind != "preview" {
+			return nil, fmt.Errorf("unknown agent grant %q", in.Kind)
+		}
+		d.mu.Lock()
+		ag := d.agents[in.Target]
+		d.mu.Unlock()
+		if ag != nil {
+			room = d.roomByID(ag.roomID)
+		}
+	default:
+		return nil, fmt.Errorf("unknown grant target %q", in.TargetKind)
+	}
+	if room == nil {
+		return nil, fmt.Errorf("unknown %s %q", in.TargetKind, in.Target)
+	}
+	// The change and its effect on attached viewers happen under the room
+	// lock, where everything a viewer receives is sent. When this returns,
+	// a viewer that lost a grant has been sent its last frame under it.
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	var err error
+	if in.On {
+		err = d.reg.Grant(in.Principal, in.TargetKind, in.Target, in.Kind)
+	} else {
+		err = d.reg.Revoke(in.Principal, in.TargetKind, in.Target, in.Kind)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for c, v := range room.subs {
+		if c.owner || c.principal != in.Principal {
+			continue
+		}
+		switch {
+		case in.TargetKind == "agent":
+			if av := v.agents[in.Target]; av != nil {
+				av.grants = d.grantsFor(c, in.Target)
+				d.sendAgent(v, room, in.Target, av.stream.SetGrants(av.grants))
+			}
+		case in.Kind == "see" && !in.On:
+			delete(room.subs, c)
+			c.send(frame{Kind: "event", Op: "room.detached", Room: room.id})
+		}
+	}
+	return map[string]any{"principal": in.Principal, "targetKind": in.TargetKind, "target": in.Target, "kind": in.Kind, "on": in.On}, nil
+}
+
+func (d *Daemon) agentsInRoom(roomID string) []*agentState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []*agentState
+	for _, a := range d.agents {
+		if a.roomID == roomID {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	return out
 }
 
 func (d *Daemon) unsubscribeAll(c *conn) {
@@ -770,9 +1105,10 @@ func (d *Daemon) unsubscribeAll(c *conn) {
 	}
 }
 
-// opRoomAttach sends the room-log delta after sinceSeq, then subscribes the
-// connection to live room events. Journal streaming for entitled viewers
-// lands with the window package; the spine serves room events.
+// opRoomAttach sends the room rows after sinceSeq, then subscribes the
+// connection to the room's rows and its agents' live frames, each reduced
+// to what the connection's principal may receive. The journal itself is
+// not streamed yet; that comes with the window package.
 func (d *Daemon) opRoomAttach(c *conn, f frame) error {
 	var in struct {
 		SinceSeq int64 `json:"sinceSeq"`
@@ -781,27 +1117,43 @@ func (d *Daemon) opRoomAttach(c *conn, f frame) error {
 		_ = json.Unmarshal(f.Payload, &in)
 	}
 	room := d.roomByID(f.Room)
-	if room == nil {
+	if room == nil || !d.mayRoom(c, f.Room, "see") {
 		c.send(frame{Kind: "res", Re: f.ID, OK: false, Error: "unknown room"})
 		return nil
 	}
+	agents := d.agentsInRoom(room.id)
+	// The scan, the subscription and the backlog happen under the room
+	// lock, where rows are appended: no row is missed and none is sent
+	// twice.
+	room.mu.Lock()
+	defer room.mu.Unlock()
 	events, _, _, err := roomlog.Scan(d.roomLogPath(room.id))
 	if err != nil {
 		c.send(frame{Kind: "res", Re: f.ID, OK: false, Error: err.Error()})
 		return nil
 	}
-	room.mu.Lock()
-	room.subs[c] = true
-	room.mu.Unlock()
+	v := &viewer{c: c, agents: map[string]*agentView{}}
+	room.subs[c] = v
 	c.subs[room.id] = true
 	var cut int64
 	for _, ev := range events {
 		if ev.Seq > in.SinceSeq {
-			c.send(frame{Kind: "event", Op: "room.event", Room: room.id, Payload: mustJSON(ev)})
+			d.sendRow(v, room, ev, mustJSON(ev))
 		}
 		cut = ev.Seq
 	}
 	c.send(frame{Kind: "res", Re: f.ID, OK: true, Room: room.id, Payload: mustJSON(map[string]any{"cutSeq": cut, "synced": true})})
+	// What each agent is doing right now, and for a viewer of the preview
+	// the text of a message that is being streamed.
+	for _, ag := range agents {
+		av := d.viewOf(v, ag.id)
+		state := "idle"
+		if ag.inflight.Running() {
+			state = "running"
+		}
+		d.sendAgent(v, room, ag.id, av.stream.State(state))
+		d.sendAgent(v, room, ag.id, av.stream.Snapshot(ag.inflight.Blocks()))
+	}
 	return nil
 }
 
@@ -812,7 +1164,12 @@ func (d *Daemon) wakeAgent(ag *agentState, pr postReq) {
 		ag.mailbox = make(chan postReq, 64)
 		ag.done = make(chan struct{})
 		d.actorsWG.Add(1)
-		go func() { defer d.actorsWG.Done(); d.runAgent(ag) }()
+		// The actor is given its channels: Close clears ag.done under
+		// d.mu, and the actor must not read the field while it does.
+		go func(mailbox chan postReq, done chan struct{}) {
+			defer d.actorsWG.Done()
+			d.runAgent(ag, mailbox, done)
+		}(ag.mailbox, ag.done)
 	}
 	mb := ag.mailbox
 	d.mu.Unlock()
@@ -825,12 +1182,12 @@ func (d *Daemon) wakeAgent(ag *agentState, pr postReq) {
 	}
 }
 
-func (d *Daemon) runAgent(ag *agentState) {
+func (d *Daemon) runAgent(ag *agentState, mailbox chan postReq, done chan struct{}) {
 	for {
 		select {
-		case <-ag.done:
+		case <-done:
 			return
-		case pr := <-ag.mailbox:
+		case pr := <-mailbox:
 			d.runTurn(ag, pr)
 		}
 	}
@@ -850,9 +1207,44 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 		ag.state = s
 		d.mu.Unlock()
 	}
+	room := d.roomByID(ag.roomID)
+	unrecovered := ag.lease == nil
+	if err := d.holdLease(ag); err != nil {
+		// Another process holds the session file. The journal is neither
+		// read nor written; the post stays in the room log, not delivered.
+		var inUse *lease.InUseError
+		if !errors.As(err, &inUse) {
+			setState("storage_failed")
+			return
+		}
+		setState("in_use")
+		if room != nil {
+			by := "another process"
+			if inUse.Holder.PID != 0 {
+				by = fmt.Sprintf("process %d", inUse.Holder.PID)
+			}
+			_, _ = d.appendRoom(room, roomlog.Event{
+				Kind: "notice", AgentID: ag.id, OriginSeq: pr.originSeq, Timestamp: now(),
+				Payload: mustJSON(map[string]string{"text": fmt.Sprintf("%s did not run: its session file is in use by %s", ag.name, by)}),
+			})
+		}
+		return
+	}
+	if unrecovered {
+		// The file was in use when the daemon started, so this agent's
+		// recovery was skipped then. It runs now, before anything is added.
+		if err := d.recoverAgent(ag); err != nil {
+			setState("storage_failed")
+			return
+		}
+	}
 	setState("running")
+	d.agentFrame(ag, []byte(`{"type":"agent_start"}`))
 	failed := false
 	defer func() {
+		// A message still shown as provisional when the run ends was never
+		// said: the end of the run withdraws it.
+		d.agentFrame(ag, []byte(`{"type":"agent_end"}`))
 		if failed {
 			setState("storage_failed")
 			return
@@ -909,8 +1301,12 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 		return
 	}
 	texts := d.engine.Reply(ag.id, pr.text)
-	room := d.roomByID(ag.roomID)
 	for _, text := range texts {
+		// Viewers of the preview see the text as provisional before it is
+		// committed. This engine returns whole messages, so each is one
+		// delta; a streaming engine passes its own frames to agentFrame.
+		d.agentFrame(ag, messageUpdate("start", ""))
+		d.agentFrame(ag, messageUpdate("text_delta", text))
 		aid, err := appendE(map[string]any{"type": "message", "message": map[string]any{
 			"role":      "assistant",
 			"content":   []map[string]any{{"type": "text", "text": text}},
@@ -930,18 +1326,17 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 			return
 		}
 		if room != nil {
-			room.mu.Lock()
-			ev, err := room.log.Append(roomlog.Event{
+			if _, err := d.appendRoom(room, roomlog.Event{
 				Kind: "speech", AgentID: ag.id, EntryID: aid, OriginSeq: pr.originSeq,
 				Timestamp: now(), Payload: mustJSON(map[string]string{"text": text}),
-			})
-			room.mu.Unlock()
-			if err != nil {
+			}); err != nil {
 				fail()
 				return
 			}
-			d.broadcast(room, frame{Kind: "event", Op: "room.event", Room: room.id, Agent: ag.id, Payload: mustJSON(ev)})
 		}
+		// The room row is the moment the message is said; the preview ends
+		// only after it.
+		d.agentFrame(ag, messageUpdate("done", ""))
 	}
 	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn_end", "data": map[string]any{"turnId": turnID}}); err != nil {
 		fail()

@@ -306,3 +306,76 @@ func (s *AgentStream) setState(state string) [][]byte {
 	s.state = state
 	return [][]byte{marshal(CoarseState{Type: "agent_state", AgentID: s.agentID, State: state})}
 }
+
+// InFlight keeps the text of the assistant message an agent is streaming,
+// so a viewer that attaches in the middle of it can be given a Snapshot.
+// The agent's single producer owns it.
+type InFlight struct {
+	running bool
+	blocks  []TextBlock
+	at      map[int]int // content index -> position in blocks
+}
+
+// Observe records one native agent frame, in production order.
+func (f *InFlight) Observe(frame []byte) {
+	var in struct {
+		Type    string `json:"type"`
+		Message struct {
+			Role string `json:"role"`
+		} `json:"message"`
+		Event struct {
+			Type         string `json:"type"`
+			ContentIndex *int   `json:"contentIndex"`
+			Delta        string `json:"delta"`
+		} `json:"assistantMessageEvent"`
+	}
+	if err := json.Unmarshal(frame, &in); err != nil {
+		return
+	}
+	switch in.Type {
+	case "agent_start":
+		f.running = true
+	case "agent_end":
+		f.running = false
+		f.blocks, f.at = nil, nil
+	case "message_update":
+		if in.Message.Role != "assistant" {
+			return
+		}
+		switch in.Event.Type {
+		case "start", "done", "error":
+			f.blocks, f.at = nil, nil
+		case "text_start", "text_delta":
+			if in.Event.ContentIndex == nil {
+				return
+			}
+			pos, known := f.at[*in.Event.ContentIndex]
+			if !known {
+				if f.at == nil {
+					f.at = map[int]int{}
+				}
+				pos = len(f.blocks)
+				f.at[*in.Event.ContentIndex] = pos
+				f.blocks = append(f.blocks, TextBlock{Index: *in.Event.ContentIndex})
+			}
+			f.blocks[pos].Text += in.Event.Delta
+		}
+	}
+}
+
+// Blocks returns a copy of the text streamed so far in the open message.
+func (f *InFlight) Blocks() []TextBlock {
+	return append([]TextBlock(nil), f.blocks...)
+}
+
+// Running reports whether a run is open: a start was observed and no end.
+func (f *InFlight) Running() bool { return f.running }
+
+// State tells a viewer that attaches what the agent is doing at that
+// moment. Viewers with the journal grant read it from the frames they get.
+func (s *AgentStream) State(state string) [][]byte {
+	if s.grants.Journal {
+		return nil
+	}
+	return s.setState(state)
+}

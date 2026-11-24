@@ -329,3 +329,75 @@ func TestUnreadableInputSendsNothingAndQuotesNothing(t *testing.T) {
 		t.Errorf("error text quotes the payload: %v", err)
 	}
 }
+
+// A viewer that attaches in the middle of a message is given the text so
+// far and then continues with the live deltas, as one preview.
+func TestInFlightSnapshotJoinsTheLiveStream(t *testing.T) {
+	frames := turn()
+	var inflight InFlight
+	cut := -1
+	for i, f := range frames {
+		inflight.Observe(f)
+		if !inflight.Running() {
+			t.Fatalf("frame %d: the run is open but Running() is false", i)
+		}
+		if len(inflight.Blocks()) > 0 && inflight.Blocks()[0].Text != "" {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		t.Fatal("the fixture turn never streamed text")
+	}
+	late := NewAgentStream("a1", Grants{Preview: true})
+	got := late.Snapshot(inflight.Blocks())
+	whole := NewAgentStream("a1", Grants{Preview: true})
+	var want [][]byte
+	for i, f := range frames {
+		out, err := whole.Project(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i > cut {
+			more, err := late.Project(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, more...)
+		}
+		want = append(want, out...)
+	}
+	text := func(frames [][]byte) string {
+		var s strings.Builder
+		for _, f := range frames {
+			var p SpeechPreview
+			if json.Unmarshal(f, &p) == nil && p.Type == "speech_preview" {
+				s.WriteString(p.Op + ":" + p.Text + "|")
+			}
+		}
+		return strings.ReplaceAll(s.String(), "start:|", "")
+	}
+	join := func(frames [][]byte) string {
+		var s strings.Builder
+		for _, f := range frames {
+			var p SpeechPreview
+			if json.Unmarshal(f, &p) == nil && p.Type == "speech_preview" && p.Op == PreviewDelta {
+				s.WriteString(p.Text)
+			}
+		}
+		return s.String()
+	}
+	if join(got) != join(want) || join(want) == "" {
+		t.Errorf("late viewer text = %q, whole stream text = %q", join(got), join(want))
+	}
+	if !strings.HasSuffix(text(got), "end:|") && !strings.Contains(text(got), "withdrawn:|") {
+		t.Errorf("late viewer's preview never closed: %s", text(got))
+	}
+	inflight = InFlight{}
+	for _, f := range frames {
+		inflight.Observe(f)
+	}
+	if n := len(inflight.Blocks()); n != 0 || inflight.Running() {
+		t.Errorf("after the run ended: %d block(s) in flight, running=%v", n, inflight.Running())
+	}
+}
