@@ -60,7 +60,10 @@ if (import.meta.main) {
 	await host.start();
 }
 
-export function anthropic(text: string, calls: ReadonlyArray<{ id: string; name: string }> = []): Response {
+export function anthropic(
+	text: string,
+	calls: ReadonlyArray<{ id: string; name: string; args?: Record<string, unknown> }> = [],
+): Response {
 	const events: Array<Record<string, unknown>> = [
 		{
 			type: "message_start",
@@ -74,10 +77,14 @@ export function anthropic(text: string, calls: ReadonlyArray<{ id: string; name:
 		},
 	];
 	if (calls.length) {
-		for (const [index, { id, name }] of calls.entries()) {
+		for (const [index, { id, name, args }] of calls.entries()) {
 			events.push(
 				{ type: "content_block_start", index, content_block: { type: "tool_use", id, name, input: {} } },
-				{ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: "{}" } },
+				{
+					type: "content_block_delta",
+					index,
+					delta: { type: "input_json_delta", partial_json: JSON.stringify(args ?? {}) },
+				},
 				{ type: "content_block_stop", index },
 			);
 		}

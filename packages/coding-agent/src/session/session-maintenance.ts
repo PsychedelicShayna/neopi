@@ -6335,9 +6335,7 @@ export class SessionMaintenance {
 									oneshotRetry: false,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = this.#host.providerFetch
-											? await (await this.#host.sideStreamFn(requestModel, requestContext, requestOptions)).result()
-											: await completeSimple(requestModel, requestContext, requestOptions);
+										const message = await completeSimple(requestModel, requestContext, requestOptions);
 										journal?.(message);
 										return message;
 									},

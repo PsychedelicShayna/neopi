@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { __resetDirsFromEnvForTests, isRecord } from "@oh-my-pi/pi-utils";
 import { type } from "@oh-my-pi/omptype";
@@ -13,11 +13,14 @@ import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import type { ToolDefinition } from "../../extensibility/extensions";
 import { AgentRegistry } from "../../registry/agent-registry";
+import { createAgentSession } from "../../sdk";
 import { AgentSession } from "../../session/agent-session";
 import { readToolExecutionStart } from "../../session/exit-diagnostics";
 import type { SessionOpenReply, ToolGateReply } from "../hostproto";
 import type { SessionEntry } from "../../session/session-entries";
-import { createDrainFetch } from "./drain-fetch";
+import { SessionManager } from "../../session/session-manager";
+import { generateFileMentionMessages } from "../../utils/file-mentions";
+import * as drainFetch from "./drain-fetch";
 import { EngineHost } from "./engine-host";
 import { anthropic, KEY, MODEL } from "./engine-fixture";
 import { FakeEngineDaemon } from "./fake-engine-daemon";
@@ -42,7 +45,8 @@ async function until<T>(
 interface Fixture {
 	root: string;
 	daemon: FakeEngineDaemon;
-	start(fetch: FetchImpl, tool?: ToolDefinition): Promise<EngineHost>;
+	start(fetch: FetchImpl, tool?: ToolDefinition, toolNames?: string[], model?: Model): Promise<EngineHost>;
+	unhosted(fetch: FetchImpl): Promise<AgentSession>;
 	open(epoch?: number, agentId?: string): Promise<void>;
 	deliver(roomSeq: number, text?: string, epoch?: number): void;
 	command(frame: Record<string, unknown>, epoch?: number, agentId?: string): void;
@@ -57,6 +61,7 @@ async function isolated(run: (fixture: Fixture) => Promise<void>): Promise<void>
 	const authStorage = createInMemoryAuthStorage();
 	let activeRegistry: AgentRegistry | undefined;
 	const hosts: EngineHost[] = [];
+	const unhosted: AgentSession[] = [];
 	const daemon = new FakeEngineDaemon();
 	const settings = Settings.isolated({
 		"async.enabled": false,
@@ -74,10 +79,26 @@ async function isolated(run: (fixture: Fixture) => Promise<void>): Promise<void>
 		authStorage.keys.setRuntime("anthropic", KEY);
 		authStorage.keys.setRuntime("openai", KEY);
 		const modelRegistry = new ModelRegistry(authStorage);
+		const sessionOptions = (cwd: string, agentRegistry: AgentRegistry) => ({
+			cwd,
+			agentDir: process.env.PI_CODING_AGENT_DIR!,
+			agentRegistry,
+			authStorage,
+			modelRegistry,
+			model: MODEL,
+			disableExtensionDiscovery: true,
+			enableLsp: false,
+			enableMCP: false,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		});
 		await run({
 			root,
 			daemon,
-			async start(fetch, tool) {
+			async start(fetch, tool, toolNames = tool ? [tool.name] : [], model = MODEL) {
 				const agentRegistry = new AgentRegistry();
 				activeRegistry = agentRegistry;
 				const host = new EngineHost(daemon, {
@@ -88,26 +109,28 @@ async function isolated(run: (fixture: Fixture) => Promise<void>): Promise<void>
 					accountFor: () => "fixture-account",
 					toolStartTimeoutMs: 250,
 					sessionOptions: ({ cwd }) => ({
-						agentDir: process.env.PI_CODING_AGENT_DIR!,
-						agentRegistry,
-						authStorage,
-						modelRegistry,
-						model: MODEL,
-						disableExtensionDiscovery: true,
-						enableLsp: false,
-						enableMCP: false,
-						toolNames: tool ? [tool.name] : [],
-						skills: [],
-						contextFiles: [],
-						promptTemplates: [],
-						slashCommands: [],
-						workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+						...sessionOptions(cwd, agentRegistry),
+						toolNames,
+						model,
 						extensions: tool ? [pi => pi.registerTool(tool)] : [],
 					}),
 				});
 				hosts.push(host);
 				await host.start();
 				return host;
+			},
+			async unhosted(fetch) {
+				const { session } = await createAgentSession({
+					...sessionOptions(root, new AgentRegistry()),
+					settings: settings.overlay(),
+					sessionManager: SessionManager.inMemory(root),
+					bindProcessState: false,
+					toolNames: [],
+				});
+				const stream = session.agent.streamFn;
+				session.agent.streamFn = (model, context, options) => stream(model, context, { ...options, fetch });
+				unhosted.push(session);
+				return session;
 			},
 			async open(epoch = 1, agentId = AGENT) {
 				const id = crypto.randomUUID();
@@ -145,6 +168,7 @@ async function isolated(run: (fixture: Fixture) => Promise<void>): Promise<void>
 	} finally {
 		try {
 			for (const host of hosts.reverse()) await host.close();
+			for (const session of unhosted) await session.dispose();
 		} finally {
 			mockedSettings.mockRestore();
 			authStorage.close();
@@ -315,6 +339,99 @@ test("idle and busy deliveries persist exactly one user after the marker, before
 			expect(daemon.log.slice(durableUser, ackOrder).some(row => row.kind === "storage_ack" && row.ok)).toBe(true);
 			expect(daemon.log.slice(ackOrder + 1).some(row => row.kind === "request_licence")).toBe(true);
 		}
+	});
+}, 20_000);
+
+test("hosted delivery persists the same queued file mention and developer prefix as native emission", async () => {
+	await isolated(async ({ root, start, open, deliver, entries, session, unhosted }) => {
+		const file = "queued-context.txt";
+		await Bun.write(path.join(root, file), "file mention body\n");
+		const directive = "queued developer context";
+		const post = "second user message";
+		const fixtures = await generateFileMentionMessages([file], root);
+		expect(fixtures).toHaveLength(1);
+		const order = (rows: SessionEntry[]) =>
+			rows.flatMap(row => {
+				if (row.type !== "message") return [];
+				const message = row.message;
+				if (message.role === "fileMention" && message.files.some(entry => entry.path.endsWith(file))) {
+					return ["fileMention"];
+				}
+				if (message.role !== "developer" && message.role !== "user") return [];
+				const content = JSON.stringify(message.content);
+				return content.includes(directive) || content.includes(post) ? [message.role] : [];
+			});
+		for (const hosted of [false, true]) {
+			const requested = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			let calls = 0;
+			const fetch: FetchImpl = async () => {
+				if (++calls === 1) {
+					requested.resolve();
+					await resume.promise;
+				}
+				return anthropic("Finished.");
+			};
+			if (hosted) {
+				await start(fetch);
+				await open();
+			}
+			const active = hosted ? session() : await unhosted(fetch);
+			const run = hosted ? (deliver(1), undefined) : active.prompt("First user message");
+			try {
+				await requested.promise;
+				active.agent.followUp(structuredClone(fixtures[0]!));
+				await active.followUp(directive, undefined, { synthetic: true });
+				if (hosted) {
+					deliver(2, post);
+					await until(() => active.agent.peekFollowUpQueue().length === 3 || undefined, "hosted follow-up batch");
+				} else {
+					await active.followUp(post);
+				}
+			} finally {
+				resume.resolve();
+			}
+			await run;
+			await active.waitForIdle();
+			const actual = order(hosted ? await entries() : active.sessionManager.getEntries());
+			expect(actual).toEqual(["fileMention", "developer", "user"]);
+		}
+	});
+}, 20_000);
+
+test("xd://ast_edit is refused because an outer write grant does not grant the device by name", async () => {
+	await isolated(async ({ root, start, open, deliver, entries, daemon }) => {
+		const file = path.join(root, "legacy.ts");
+		await Bun.write(file, "legacyWrap(x, value)\n");
+		let calls = 0;
+		await start(
+			async () =>
+				++calls === 1
+					? anthropic("", [
+							{
+								id: "device-write",
+								name: "write",
+								args: {
+									path: "xd://ast_edit",
+									content: JSON.stringify({
+										ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+										paths: [file],
+									}),
+								},
+							},
+						])
+					: anthropic("Finished."),
+			undefined,
+			["write", "ast_edit"],
+		);
+		await open();
+		deliver(1);
+		await waitForTurn(daemon);
+		const result = await until(async () => toolResult(await entries(), "device-write"), "device refusal");
+		expect(result.isError).toBe(true);
+		expect(JSON.stringify(result.content)).toContain('NeoCore tool \\"ast_edit\\" refused: no journaled start');
+		expect(daemon.log.filter(row => row.kind === "tool_gate").map(row => row.toolName)).toEqual(["write"]);
+		expect(await Bun.file(file).text()).toBe("legacyWrap(x, value)\n");
 	});
 }, 20_000);
 
@@ -540,12 +657,11 @@ test("manual summarization reaches the same HTTP drain gate without a request li
 
 for (const api of ["openai-responses", "openai-completions"] as const) {
 	test(`${api}: retry after 503 re-enters injected fetch; drain prevents the second wire attempt`, async () => {
-		await isolated(async () => {
-			const base = getBundledModel("openai", "gpt-4o-mini")!;
-			for (const drain of [false, true]) {
+		for (const drain of [false, true]) {
+			await isolated(async ({ daemon, start, open, deliver, session }) => {
+				const base = getBundledModel("openai", "gpt-4o-mini")!;
 				let attempts = 0;
 				let wire = 0;
-				let draining = false;
 				using server = Bun.serve({
 					hostname: "127.0.0.1",
 					port: 0,
@@ -554,7 +670,7 @@ for (const api of ["openai-responses", "openai-completions"] as const) {
 						if (request.method !== "POST" || new URL(request.url).pathname !== route)
 							return new Response("Unexpected route", { status: 400 });
 						if (++wire === 1) {
-							draining = drain;
+							if (drain) daemon.push({ kind: "drain" });
 							return Response.json(
 								{ error: { message: "Retry this fixture", type: "overloaded_error" } },
 								{ status: 503, headers: { "retry-after-ms": "1" } },
@@ -572,26 +688,36 @@ for (const api of ["openai-responses", "openai-completions"] as const) {
 						);
 					},
 				});
-				const fetch = createDrainFetch(
-					(input, init) => {
-						const url = new URL(input instanceof Request ? input.url : input);
-						if (url.origin !== server.url.origin) throw new Error("Refusing non-fixture URL");
-						return globalThis.fetch(input, init);
-					},
-					() => {
+				const create = drainFetch.createDrainFetch;
+				const observe = vi.spyOn(drainFetch, "createDrainFetch").mockImplementation((fetch, isDraining) =>
+					create(fetch, () => {
 						attempts++;
-						return draining;
-					},
+						return isDraining();
+					}),
 				);
-				const message = await streamSimple(
-					{ ...base, api, baseUrl: `${server.url.origin}/v1` },
-					{ messages: [{ role: "user", content: "Probe.", timestamp: 0 }] },
-					{ apiKey: KEY, fetch, maxHttpAttempts: 2, preferWebsockets: false },
-				).result();
-				expect([attempts, wire]).toEqual([2, drain ? 1 : 2]);
-				if (drain) expect(message.errorMessage).toContain("NeoCore engine host is draining");
-				else expect(JSON.stringify(message.content)).toContain("fixture succeeded");
-			}
-		});
+				try {
+					await start(
+						(input, init) => {
+							const url = new URL(input instanceof Request ? input.url : input);
+							if (url.origin !== server.url.origin) throw new Error("Refusing non-fixture URL");
+							return globalThis.fetch(input, init);
+						},
+						undefined,
+						[],
+						{ ...base, api, baseUrl: `${server.url.origin}/v1` },
+					);
+					await open();
+					deliver(1, "Probe.");
+					await waitForTurn(daemon);
+					expect([attempts, wire]).toEqual([2, drain ? 1 : 2]);
+					expect(daemon.log.filter(frame => frame.kind === "request_licence")).toHaveLength(1);
+					const assistant = session().messages.findLast(message => message.role === "assistant");
+					if (drain) expect(assistant?.stopReason).toBe("aborted");
+					else expect(JSON.stringify(assistant?.content)).toContain("fixture succeeded");
+				} finally {
+					observe.mockRestore();
+				}
+			});
+		}
 	}, 20_000);
 }
