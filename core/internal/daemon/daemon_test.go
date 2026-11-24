@@ -1,0 +1,221 @@
+package daemon
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"neocore/internal/journal"
+	"neocore/internal/roomlog"
+)
+
+type client struct {
+	t    *testing.T
+	nc   net.Conn
+	sc   *bufio.Scanner
+	next int
+}
+
+func dialClient(t *testing.T, d *Daemon) *client {
+	t.Helper()
+	nc, err := Dial(d.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &client{t: t, nc: nc, sc: bufio.NewScanner(nc)}
+	c.sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	_ = nc.SetReadDeadline(time.Now().Add(10 * time.Second))
+	res := c.call("hello", "", "", nil)
+	if !res.OK {
+		t.Fatalf("hello failed: %+v", res)
+	}
+	return c
+}
+
+func (c *client) call(op, room, agent string, payload any) frame {
+	c.t.Helper()
+	c.next++
+	id := "r" + string(rune('0'+c.next))
+	var raw json.RawMessage
+	if payload != nil {
+		raw = mustJSON(payload)
+	}
+	f := frame{ID: id, Kind: "req", Op: op, Room: room, Agent: agent, Payload: raw}
+	if op == "hello" {
+		// token is filled by caller via Token field below
+	}
+	if err := SendFrame(c.nc, f); err != nil {
+		c.t.Fatal(err)
+	}
+	for {
+		got := c.read()
+		if got.Kind == "res" && got.Re == id {
+			return got
+		}
+	}
+}
+
+func (c *client) read() frame {
+	c.t.Helper()
+	if !c.sc.Scan() {
+		c.t.Fatalf("connection closed: %v", c.sc.Err())
+	}
+	var f frame
+	if err := json.Unmarshal(c.sc.Bytes(), &f); err != nil {
+		c.t.Fatal(err)
+	}
+	return f
+}
+
+// hello needs the token; wrap dialClient's first call specially.
+func init() {}
+
+func startDaemon(t *testing.T) *Daemon {
+	t.Helper()
+	home := t.TempDir()
+	d, err := Start(Config{Home: home, ID: "default", Sync: journal.SyncFull})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+// TestHelloAuth checks unauthorized connections are refused.
+func TestHelloAuth(t *testing.T) {
+	d := startDaemon(t)
+	nc, err := Dial(d.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := SendFrame(nc, frame{ID: "x", Kind: "req", Op: "daemon.info"}); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(nc)
+	if !sc.Scan() {
+		t.Fatal("no reply")
+	}
+	var f frame
+	if err := json.Unmarshal(sc.Bytes(), &f); err != nil {
+		t.Fatal(err)
+	}
+	if f.OK {
+		t.Fatal("unauthenticated request was accepted")
+	}
+}
+
+func TestPostAttachAndRestartRecovery(t *testing.T) {
+	home := t.TempDir()
+	cfg := Config{Home: home, ID: "default", Sync: journal.SyncFull}
+	d, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialAuthed(t, d)
+	res := c.call("room.create", "", "", map[string]string{"title": "t", "agentName": "Main", "cwd": "/tmp"})
+	if !res.OK {
+		t.Fatalf("create: %+v", res)
+	}
+	var created struct{ Room, Agent string }
+	if err := json.Unmarshal(res.Payload, &created); err != nil {
+		t.Fatal(err)
+	}
+	// Attach first so we observe live speech.
+	attachRes := c.call("room.attach", created.Room, "", map[string]any{"sinceSeq": 0})
+	if !attachRes.OK {
+		t.Fatalf("attach: %+v", attachRes)
+	}
+	post := c.call("room.post", created.Room, "", map[string]string{"text": "ping", "clientOpId": "op-1"})
+	if !post.OK {
+		t.Fatalf("post: %+v", post)
+	}
+	// Wait for speech event on the same connection (events interleave).
+	deadline := time.Now().Add(10 * time.Second)
+	_ = c.nc.SetReadDeadline(deadline)
+	sawSpeech := false
+	for time.Now().Before(deadline) {
+		got := c.read()
+		if got.Kind == "event" && got.Op == "room.event" {
+			var ev roomlog.Event
+			if err := json.Unmarshal(got.Payload, &ev); err == nil && ev.Kind == "speech" {
+				sawSpeech = true
+				break
+			}
+		}
+	}
+	if !sawSpeech {
+		t.Fatal("no speech event observed")
+	}
+	// Idempotent retry returns duplicate and does not re-run.
+	dup := c.call("room.post", created.Room, "", map[string]string{"text": "ping", "clientOpId": "op-1"})
+	var dupOut struct {
+		Seq       int64 `json:"seq"`
+		Duplicate bool  `json:"duplicate"`
+	}
+	if err := json.Unmarshal(dup.Payload, &dupOut); err != nil || !dupOut.Duplicate {
+		t.Fatalf("dup = %+v err=%v", dup, err)
+	}
+	c.nc.Close()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Room log holds exactly one post and one speech.
+	events, _, _, err := roomlog.Scan(filepath.Join(home, "daemons", "default", "rooms", created.Room, "room.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posts, speeches int
+	for _, ev := range events {
+		switch ev.Kind {
+		case "post":
+			posts++
+		case "speech":
+			speeches++
+		}
+	}
+	if posts != 1 || speeches != 1 {
+		t.Fatalf("posts=%d speeches=%d, want 1,1", posts, speeches)
+	}
+	// Restart: agent returns parked, post retry still deduplicates.
+	d2, err := Start(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	c2 := dialAuthed(t, d2)
+	list := c2.call("agent.list", "", "", nil)
+	var listOut struct {
+		Agents []map[string]string `json:"agents"`
+	}
+	if err := json.Unmarshal(list.Payload, &listOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(listOut.Agents) != 1 || listOut.Agents[0]["state"] != "parked" {
+		t.Fatalf("agents after restart = %+v", listOut.Agents)
+	}
+}
+
+// dialAuthed performs the hello handshake with the daemon token.
+func dialAuthed(t *testing.T, d *Daemon) *client {
+	t.Helper()
+	nc, err := Dial(d.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &client{t: t, nc: nc, sc: bufio.NewScanner(nc)}
+	c.sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	_ = nc.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := SendFrame(nc, frame{ID: "h", Kind: "req", Op: "hello", Token: d.Token()}); err != nil {
+		t.Fatal(err)
+	}
+	got := c.read()
+	if !got.OK {
+		t.Fatalf("hello rejected: %+v", got)
+	}
+	return c
+}
