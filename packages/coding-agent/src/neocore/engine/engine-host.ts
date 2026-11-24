@@ -33,7 +33,7 @@ const NATIVE_DAEMON_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 export interface EngineHostOptions {
-	identity: Pick<Hello, "buildVersion" | "formatVersion" | "hostId" | "schemaHash">;
+	identity: Pick<Hello, "buildVersion" | "formatVersion" | "hostId" | "schemaHash" | "launchToken">;
 	settings: Settings;
 	sessionOptions?: (open: SessionOpen) => Omit<CreateAgentSessionOptions, "settings" | "sessionManager">;
 	/** Non-secret daemon account identity for the model selected by this hosted session. */
@@ -77,6 +77,7 @@ export class EngineHost {
 	readonly #transport: EngineTransport;
 	readonly #options: EngineHostOptions;
 	readonly #life = new AbortController();
+	readonly #closed = Promise.withResolvers<void>();
 	readonly #sessions = new Map<string, Promise<LiveSession>>();
 	readonly #fetch: FetchImpl;
 	#draining = false;
@@ -88,20 +89,37 @@ export class EngineHost {
 		this.#fetch = createDrainFetch(options.fetch ?? globalThis.fetch, () => this.#draining);
 	}
 
+	/** Run the hosted connection until disconnect or daemon shutdown. */
+	async run(): Promise<void> {
+		await this.start();
+		await this.#closed.promise;
+	}
+
 	async start(): Promise<void> {
+		let initialFrames: EngineInbound[] | undefined = [];
 		this.#transport.listen(
-			frame => this.#runFrame(frame),
+			frame => {
+				if (initialFrames) initialFrames.push(frame);
+				else this.#runFrame(frame);
+			},
 			error => void this.#stop(error).catch(error => logger.warn("NeoCore host cleanup failed", { error })),
 		);
 		const id = crypto.randomUUID();
 		try {
-			const reply = await this.#transport.request({
-				kind: "hello",
-				id,
-				protocolVersion: HOST_PROTOCOL_VERSION,
-				...this.#options.identity,
-			});
-			if (reply.kind !== "welcome" || reply.re !== id) throw new Error("Invalid NeoCore daemon welcome");
+			const reply = await untilAborted(AbortSignal.timeout(10_000), () =>
+				this.#transport.request({
+					kind: "hello",
+					id,
+					protocolVersion: HOST_PROTOCOL_VERSION,
+					...this.#options.identity,
+				}),
+			);
+			if (reply.kind !== "welcome" || reply.re !== id || typeof reply.daemon !== "string" || !reply.daemon) {
+				throw new Error("Invalid NeoCore daemon welcome");
+			}
+			const queued = initialFrames;
+			initialFrames = undefined;
+			for (const frame of queued) this.#runFrame(frame);
 		} catch (error) {
 			await this.close();
 			throw error;
@@ -130,6 +148,7 @@ export class EngineHost {
 			for (const result of results) {
 				if (result.status === "rejected") logger.warn("NeoCore session teardown failed", { error: result.reason });
 			}
+			this.#closed.resolve();
 		});
 		return this.#close;
 	}
@@ -144,6 +163,10 @@ export class EngineHost {
 	async #handle(frame: EngineInbound): Promise<void> {
 		if (frame.kind === "drain") {
 			this.#draining = true;
+			return;
+		}
+		if (frame.kind === "shutdown") {
+			await this.close();
 			return;
 		}
 		if (frame.kind === "session_open") {

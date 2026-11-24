@@ -21,6 +21,8 @@ export interface Hello extends RequestFrame {
 	schemaHash: string;
 	formatVersion: number;
 	hostId: string;
+	/** SHA-256 of the inherited host launch token; absent for in-process embeddings. */
+	launchToken?: string;
 }
 
 export interface Welcome extends ReplyFrame {

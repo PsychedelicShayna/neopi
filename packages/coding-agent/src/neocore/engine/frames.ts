@@ -33,6 +33,10 @@ interface Drain {
 	kind: "drain";
 }
 
+interface Shutdown {
+	kind: "shutdown";
+}
+
 interface SessionCloseAck {
 	kind: "session_close_ack";
 	re: string;
@@ -48,7 +52,7 @@ export interface NativeRpc {
 	frame: unknown;
 }
 
-export type EngineInbound = DaemonRequest | Delivery | AbortSession | Drain | NativeRpc;
+export type EngineInbound = DaemonRequest | Delivery | AbortSession | Drain | Shutdown | NativeRpc;
 export type EngineOutbound = HostRequest | HostReply | DeliveryAck | SessionCloseAck | NativeRpc;
 
 /** One private daemon connection. Request replies and pushed session frames are independently routed. */

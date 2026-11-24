@@ -56,6 +56,7 @@ import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
+import type * as NeoCoreHost from "./neocore/engine/host-main";
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -612,6 +613,13 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 
 /** Called synchronously by the recovery bootstrap, including worker re-entry. */
 export function startCli(isProcessEntry: boolean): void {
+	// The daemon owns this process's socket and lifetime; never enter ordinary CLI bootstrap.
+	if (isProcessEntry && process.argv[2] === "__omp_worker_neocore_host") {
+		declareWorkerHostEntry();
+		const host: typeof NeoCoreHost = require("./neocore/engine/host-main");
+		void host.runEngineHost(process.argv.slice(3));
+		return;
+	}
 	const postmortem: typeof Postmortem | undefined = isProcessEntry
 		? require("@oh-my-pi/pi-utils/postmortem.js")
 		: undefined;
