@@ -2978,15 +2978,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 }
 
 export async function runRpcMode(session: AgentSession, options: RpcModeOptions = {}): Promise<never> {
-	const {
-		setToolUIContext,
-		headless = false,
-		subagentEventBus,
-		input = claimRpcInput(),
-		launchModel,
-		createLiveSession,
-		createDictationController,
-	} = options;
+	const input = options.input ?? claimRpcInput();
 	// Signal to RPC clients that the server is ready to accept commands
 	// Suppress terminal notifications: they write \x07 (BEL) or OSC sequences directly to
 	// process.stdout with no newline, which the reader merges with the next JSON line and
@@ -3001,10 +2993,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// writes from the threadpool and reports backpressure, letting the writer spool.
 	const stdout = process.platform === "win32" ? fs.createWriteStream("", { fd: 1, autoClose: false }) : process.stdout;
 	// The writer can fail before the bridge is constructed.
-	let dictationBridge: RpcDictationBridge | undefined = undefined;
+	let stopOnOutputFailure: (() => void) | undefined;
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
-		dictationBridge?.dispose();
+		stopOnOutputFailure?.();
 		void session.dispose().finally(() => process.exit(1));
 	});
 	const readyFrame: RpcReadyFrame = {
@@ -3022,6 +3014,77 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
+	const transport: RpcFramedSessionTransport<never> = {
+		output,
+		readInput: (onFrame, onParseError) => readRpcInputFrames(input, onFrame, onParseError),
+		maxResponseBytes: () => frameEncoder.maxResponseBytes,
+		registerOutputFailureCleanup: stop => {
+			stopOnOutputFailure = stop;
+		},
+		fastDisconnect: options.exitOnInputClosed
+			? async teardown => {
+					const hardExit = setTimeout(
+						() => void postmortem.exitProcess(EXIT_WITH_PARENT_EXIT_CODE),
+						RPC_INPUT_CLOSED_TEARDOWN_MS,
+					);
+					try {
+						await teardown();
+					} finally {
+						clearTimeout(hardExit);
+					}
+				}
+			: undefined,
+		finish: async persistenceFailure => {
+			await outputWriter.close();
+			if (!persistenceFailure) return process.exit(0);
+			try {
+				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(persistenceFailure.message)}\n`)) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					const settle = (): void => {
+						process.stderr.off("drain", settle);
+						process.stderr.off("error", settle);
+						process.stderr.off("close", settle);
+						resolve();
+					};
+					process.stderr.on("drain", settle);
+					process.stderr.on("error", settle);
+					process.stderr.on("close", settle);
+					await promise;
+				}
+			} catch {
+				// A mirror that cannot be written must not cost the exit code.
+			}
+			return process.exit(1);
+		},
+	};
+	return runRpcFramedSession(session, transport, options);
+}
+
+/** Per-session, already-framed I/O; the outer transport owns negotiation and process lifetime. */
+export interface RpcFramedSessionTransport<T> {
+	output: RpcOutput;
+	readInput(onFrame: (frame: unknown) => void, onParseError: (message: string) => void): Promise<void>;
+	maxResponseBytes?: () => number;
+	registerOutputFailureCleanup?: (stop: () => void) => void;
+	fastDisconnect?: (teardown: () => Promise<void>) => Promise<void>;
+	finish(persistenceFailure?: Error): Promise<T>;
+}
+
+/** Bind one native RPC command/event/UI surface to a session, without using stdio. */
+export async function runRpcFramedSession<T>(
+	session: AgentSession,
+	transport: RpcFramedSessionTransport<T>,
+	options: Omit<RpcModeOptions, "input" | "exitOnInputClosed"> = {},
+): Promise<T> {
+	const {
+		setToolUIContext,
+		headless = false,
+		subagentEventBus,
+		launchModel,
+		createLiveSession,
+		createDictationController,
+	} = options;
+	const { output } = transport;
 	const emitRpcTitles = shouldEmitRpcTitles();
 
 	const success = <T extends RpcCommand["type"]>(
@@ -3079,7 +3142,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 		createDictationController,
 	);
-	dictationBridge = sessionDictationBridge;
+	transport.registerOutputFailureCleanup?.(() => sessionDictationBridge.dispose());
 	const stopDictationForSessionChange = async (): Promise<void> => {
 		const previousError = lastDictationError;
 		try {
@@ -3312,8 +3375,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	}
 
 	// Wire up UI context for tool execution (ask tool, etc.) and extensions.
-	// A single shared instance routes all responses received on stdin to the
-	// correct waiting promise regardless of which code path created the request.
+	// One pending map per session routes responses to the correct waiting tool or extension.
 	const rpcUiContext = new RpcExtensionUIContext(pendingExtensionRequests, output);
 	setToolUIContext?.(rpcUiContext, true);
 	const setAskDialog = (command: RpcCommand & { type: "set_ask_dialog" }): RpcResponse => {
@@ -3327,7 +3389,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
 		output(error(id, command, promptError.message));
 
-	// Read stdin before extension startup (issue #110): an extension that awaits
+	// Read input before extension startup (issue #110): an extension that awaits
 	// a dialog in `session_start` needs its `extension_ui_response` dispatched
 	// while `initializeExtensions` is still pending. Control frames dispatch on
 	// arrival; commands queue behind `startup` until the session is initialized.
@@ -3353,14 +3415,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		ready: startup.promise,
 		acceptInput: command => inputGate.accept(command),
 	});
-	// Keep the stdin reader moving: side-channel frames dispatch immediately,
-	// ordinary commands serialize through inputDispatcher, and bash/get_usage
-	// stay background-dispatched so later frames can overtake them. Frames are read
-	// line-by-line by readRpcInputFrames so a single malformed line is reported
-	// as an error frame and the loop keeps running instead of throwing out of
-	// the reader and killing the whole process (issue #5194).
-	const inputClosed = readRpcInputFrames(
-		input ?? Bun.stdin.stream(),
+	// Control frames dispatch immediately; ordinary commands serialize through inputDispatcher,
+	// and bash/get_usage stay background-dispatched so later frames can overtake them.
+	const inputClosed = transport.readInput(
 		parsed => {
 			if (isRecord(parsed) && parsed.type === "set_ask_dialog")
 				output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
@@ -3446,17 +3503,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	);
 
-	/**
-	 * Dispose the session, then end the process. A store failure still latched
-	 * at dispose makes `dispose()` reject, and the `notice` frame it emits is
-	 * queued on the asynchronous `outputWriter`: drain that writer before exiting
-	 * or the client never learns the failure (review 3983906393). The durability
-	 * loss is mirrored on stderr and the exit code is nonzero. A dispose
-	 * rejection with no latched store failure still surfaces to the caller.
-	 */
-	const disposeAndExit = async (): Promise<never> => {
+	/** Dispose session-owned work before the transport finishes or surfaces a persistence failure. */
+	let finishing: Promise<T> | undefined;
+	const disposeAndFinish = (): Promise<T> => (finishing ??= dispose());
+	const dispose = async (): Promise<T> => {
 		try {
-			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
+			// Report an unsaved side answer without skipping session disposal.
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;
 				logger.error(message);
@@ -3469,34 +3521,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			await session.dispose();
 		} catch (error) {
 			if (!persistenceFailure || error !== persistenceFailure) throw error;
-			// The notice frame this failure queued must reach the client before the
-			// process ends (review 3983906393).
-			await outputWriter.close();
-			try {
-				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(persistenceFailure.message)}\n`)) {
-					const { promise, resolve } = Promise.withResolvers<void>();
-					// A closed stream never emits `drain`; resolve on error/close too
-					// so an undeliverable mirror cannot strand the exit.
-					const settle = (): void => {
-						process.stderr.off("drain", settle);
-						process.stderr.off("error", settle);
-						process.stderr.off("close", settle);
-						resolve();
-					};
-					process.stderr.on("drain", settle);
-					process.stderr.on("error", settle);
-					process.stderr.on("close", settle);
-					await promise;
-				}
-			} catch {
-				// A mirror that cannot be written must not cost the exit code.
-			}
-			process.exit(1);
+			return transport.finish(persistenceFailure);
 		}
-		// A failure that already reported and then recovered still leaves its notice
-		// queued here, so the success path drains the same queue before it exits.
-		await outputWriter.close();
-		process.exit(0);
+		return transport.finish();
 	};
 
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
@@ -3581,7 +3608,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		sessionChangesInProgress: () => sessionChangesInProgress > 0,
 		mcpManager: options.mcpManager,
 		builtinCommandAborts,
-		maxResponseBytes: () => frameEncoder.maxResponseBytes,
+		maxResponseBytes: transport.maxResponseBytes,
 	});
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
@@ -3601,27 +3628,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// the process exits. dispose() also emits `session_shutdown`, so we
 			// must NOT emit it separately here or the event fires twice. Skipping
 			// dispose left NeoPi-owned Chromium alive after RPC shutdown (#5643).
-			await disposeAndExit();
+			await disposeAndFinish();
 		},
 	});
 
-	/** The host is gone: abort, stop owned work, and exit within the budget even if teardown hangs. */
-	const exitAfterInputClosed = async (): Promise<never> => {
-		const hardExit = setTimeout(
-			() => void postmortem.exitProcess(EXIT_WITH_PARENT_EXIT_CODE),
-			RPC_INPUT_CLOSED_TEARDOWN_MS,
+	const tearDownAfterInputClosed = async (): Promise<void> => {
+		await tearDownExitTarget(
+			{ session, mcpManager: options.mcpManager },
+			EXIT_WITH_PARENT_TEARDOWN_MS,
+			"RPC host closed its input",
 		);
-		try {
-			await tearDownExitTarget(
-				{ session, mcpManager: options.mcpManager },
-				EXIT_WITH_PARENT_TEARDOWN_MS,
-				"RPC host closed its input",
-			);
-			await liveBridge.stop().catch(() => {});
-		} finally {
-			clearTimeout(hardExit);
-		}
-		return disposeAndExit();
+		await liveBridge.stop().catch(() => {});
 	};
 
 	// Startup is complete: release commands queued behind extension init.
@@ -3642,9 +3659,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	sessionDictationBridge.dispose();
 	jobEvents.dispose();
 	await liveBridge.stop();
-	if (options.exitOnInputClosed) {
+	if (transport.fastDisconnect) {
 		abortBuiltinCommands("RPC client disconnected");
-		return exitAfterInputClosed();
+		await transport.fastDisconnect(tearDownAfterInputClosed);
+		return disposeAndFinish();
 	}
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
@@ -3653,11 +3671,5 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	if (session.isBackgroundCompacting) session.abortCompaction("RPC client disconnected");
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();
-	// Dispose the main session before exiting so the browser reaper and other
-	// bounded teardown run on the stdin-EOF path too (#5643). Idempotent: a
-	// prior pi.shutdown() through the coordinator makes this await settle
-	// immediately. Returned rather than awaited: `runRpcMode` is typed
-	// `Promise<never>`, and only returning the `Promise<never>` keeps this end
-	// point unreachable for the compiler.
-	return disposeAndExit();
+	return disposeAndFinish();
 }
