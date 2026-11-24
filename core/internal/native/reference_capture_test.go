@@ -68,11 +68,68 @@ func TestReconstructReferenceCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Run the plain fixture.", "Fixture turn complete."} {
+	firstUser, lastAssistant := captureBoundaryTexts(t, scan)
+	for _, want := range []string{firstUser, lastAssistant} {
+		if want == "" {
+			t.Fatalf("capture has no boundary text (user %q, assistant %q)", firstUser, lastAssistant)
+		}
 		if !bytes.Contains(body, []byte(want)) {
 			t.Fatalf("reconstructed request does not contain %q: %s", want, body)
 		}
 	}
+}
+
+func captureBoundaryTexts(t *testing.T, scan *journal.ScanResult) (string, string) {
+	t.Helper()
+	var firstUser, lastAssistant string
+	for _, entry := range scan.Entries {
+		var env struct {
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(entry.Raw, &env); err != nil {
+			t.Fatal(err)
+		}
+		text := contentText(t, env.Message.Content)
+		switch env.Message.Role {
+		case "user":
+			if firstUser == "" {
+				firstUser = text
+			}
+		case "assistant":
+			if text != "" {
+				lastAssistant = text
+			}
+		}
+	}
+	return firstUser, lastAssistant
+}
+
+func contentText(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		t.Fatal(err)
+	}
+	out := ""
+	for _, block := range blocks {
+		if block.Type == "text" {
+			out += block.Text
+		}
+	}
+	return out
 }
 
 func scannedFromRaw(raw json.RawMessage) (journal.Scanned, error) {
