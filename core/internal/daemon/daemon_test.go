@@ -219,3 +219,91 @@ func dialAuthed(t *testing.T, d *Daemon) *client {
 	}
 	return c
 }
+
+// countingEngine records how often the engine was invoked.
+type countingEngine struct{ calls int }
+
+func (e *countingEngine) Name() string { return "counting" }
+func (e *countingEngine) Reply(_, _ string) []string {
+	e.calls++
+	return []string{"must never be produced"}
+}
+
+// TestRunTurnJournalFailureSkipsEngine: a poisoned journal writer must
+// stop the turn before the engine (the future provider) is invoked, and
+// the agent must be held in storage_failed rather than returned to idle.
+func TestRunTurnJournalFailureSkipsEngine(t *testing.T) {
+	home := t.TempDir()
+	eng := &countingEngine{}
+	d, err := Start(Config{Home: home, ID: "default", Sync: journal.SyncProcess, Engine: eng})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	c := dialAuthed(t, d)
+	res := c.call("room.create", "", "", map[string]string{"title": "t", "agentName": "Main", "cwd": "/tmp"})
+	if !res.OK {
+		t.Fatalf("create: %+v", res)
+	}
+	var created struct{ Room, Agent string }
+	if err := json.Unmarshal(res.Payload, &created); err != nil {
+		t.Fatal(err)
+	}
+	// Poison the agent's journal writer: open it, close the underlying
+	// file behind the writer's back so Append/Sync fail.
+	ag := d.agentByRoom(created.Room)
+	if ag == nil {
+		t.Fatal("agent missing")
+	}
+	jw, err := d.openJournal(ag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = jw.Close()
+	post := c.call("room.post", created.Room, "", map[string]string{"text": "boom", "clientOpId": "op-fail"})
+	if !post.OK {
+		t.Fatalf("post: %+v", post)
+	}
+	// The post is durable in the room log; the turn must fail in the
+	// actor without ever invoking the engine.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		st := ag.state
+		d.mu.Unlock()
+		if st == "storage_failed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d.mu.Lock()
+	st := ag.state
+	d.mu.Unlock()
+	if st != "storage_failed" {
+		t.Fatalf("agent state = %q, want storage_failed", st)
+	}
+	if eng.calls != 0 {
+		t.Fatalf("engine invoked %d times on a failed journal write, want 0", eng.calls)
+	}
+	// The failure is visible through the wire, not only in-process.
+	list := c.call("agent.list", "", "", nil)
+	var listOut struct {
+		Agents []map[string]string `json:"agents"`
+	}
+	if err := json.Unmarshal(list.Payload, &listOut); err != nil {
+		t.Fatal(err)
+	}
+	if len(listOut.Agents) != 1 || listOut.Agents[0]["state"] != "storage_failed" {
+		t.Fatalf("agent.list after failure = %+v", listOut.Agents)
+	}
+	// A later post must not reach the engine either: the writer stays
+	// poisoned and the agent is held, not silently retried as idle.
+	post2 := c.call("room.post", created.Room, "", map[string]string{"text": "again", "clientOpId": "op-fail-2"})
+	if !post2.OK {
+		t.Fatalf("post2: %+v", post2)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if eng.calls != 0 {
+		t.Fatalf("engine invoked %d times after storage failure, want 0", eng.calls)
+	}
+}

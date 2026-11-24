@@ -706,33 +706,44 @@ func (d *Daemon) runAgent(ag *agentState) {
 	}
 }
 
-// runTurn executes one turn against the configured engine: journal the user
-// message and turn marker, journal each completed assistant message with its
-// publish marker, then append the room speech row. The room row's fsync is
-// the moment of publication.
+// runTurn executes one turn against the configured engine. Durability order
+// is load-bearing: the user entry and turn marker are journaled AND synced
+// before the engine is invoked, so a provider call never starts without a
+// durable turn record. Each completed assistant message is journaled with
+// its publish marker and synced before the room row appends; the room row's
+// fsync is the moment of publication. Any journal failure ends the turn
+// with the agent held in storage_failed — never silently returned to idle,
+// never half-continued.
 func (d *Daemon) runTurn(ag *agentState, pr postReq) {
-	d.mu.Lock()
-	ag.state = "running"
-	d.mu.Unlock()
-	defer func() {
+	setState := func(s string) {
 		d.mu.Lock()
-		if ag.state == "running" {
-			ag.state = "idle"
-		}
+		ag.state = s
 		d.mu.Unlock()
+	}
+	setState("running")
+	failed := false
+	defer func() {
+		if failed {
+			setState("storage_failed")
+			return
+		}
+		setState("idle")
 	}()
+	fail := func() { failed = true }
 
 	jw, err := d.openJournal(ag)
 	if err != nil {
+		fail()
 		return
 	}
 	res, err := journal.Scan(ag.journalPath)
 	if err != nil {
+		fail()
 		return
 	}
 	leaf := res.Leaf()
 	turnID := newID("turn", d.seq.Add(1))
-	appendE := func(entry map[string]any) string {
+	appendE := func(entry map[string]any) (string, error) {
 		id := newID("e", d.seq.Add(1))
 		entry["id"] = id
 		if leaf == "" {
@@ -741,28 +752,51 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 			entry["parentId"] = leaf
 		}
 		entry["timestamp"] = now()
-		raw := mustJSON(entry)
-		if _, err := jw.Append(raw); err == nil {
-			leaf = id
+		raw, merr := journal.MarshalJSON(entry)
+		if merr != nil {
+			return "", merr
 		}
-		return id
+		if _, err := jw.Append(raw); err != nil {
+			return "", err
+		}
+		leaf = id
+		return id, nil
 	}
-	userEntry := appendE(map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": pr.text, "timestamp": now()}})
-	_ = userEntry
-	appendE(map[string]any{"type": "custom", "customType": "neocore.turn", "data": map[string]any{
+	if _, err := appendE(map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": pr.text, "timestamp": now()}}); err != nil {
+		fail()
+		return
+	}
+	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn", "data": map[string]any{
 		"turnId": turnID, "roomId": ag.roomID, "membershipId": "", "originSeq": pr.originSeq,
-	}})
+	}}); err != nil {
+		fail()
+		return
+	}
+	// The turn record must be durable before the engine runs: under
+	// SyncProcess an Append alone would leave it only in the page cache.
+	if err := jw.Sync(); err != nil {
+		fail()
+		return
+	}
 	texts := d.engine.Reply(ag.id, pr.text)
 	room := d.roomByID(ag.roomID)
 	for _, text := range texts {
-		aid := appendE(map[string]any{"type": "message", "message": map[string]any{
+		aid, err := appendE(map[string]any{"type": "message", "message": map[string]any{
 			"role":      "assistant",
 			"content":   []map[string]any{{"type": "text", "text": text}},
 			"timestamp": now(), "stopReason": "stop",
 		}})
+		if err != nil {
+			fail()
+			return
+		}
 		pd := publishData{EntryID: aid, RoomID: ag.roomID, OriginSeq: pr.originSeq, Projector: 1, Sha256: sha256Hex([]byte(text)), Text: text}
-		appendE(map[string]any{"type": "custom", "customType": "neocore.publish", "data": pd})
+		if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.publish", "data": pd}); err != nil {
+			fail()
+			return
+		}
 		if err := jw.Sync(); err != nil {
+			fail()
 			return
 		}
 		if room != nil {
@@ -772,13 +806,21 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 				Timestamp: now(), Payload: mustJSON(map[string]string{"text": text}),
 			})
 			room.mu.Unlock()
-			if err == nil {
-				d.broadcast(room, frame{Kind: "event", Op: "room.event", Room: room.id, Agent: ag.id, Payload: mustJSON(ev)})
+			if err != nil {
+				fail()
+				return
 			}
+			d.broadcast(room, frame{Kind: "event", Op: "room.event", Room: room.id, Agent: ag.id, Payload: mustJSON(ev)})
 		}
 	}
-	appendE(map[string]any{"type": "custom", "customType": "neocore.turn_end", "data": map[string]any{"turnId": turnID}})
-	_ = jw.Sync()
+	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn_end", "data": map[string]any{"turnId": turnID}}); err != nil {
+		fail()
+		return
+	}
+	if err := jw.Sync(); err != nil {
+		fail()
+		return
+	}
 }
 
 func (d *Daemon) openJournal(ag *agentState) (*journal.Writer, error) {
