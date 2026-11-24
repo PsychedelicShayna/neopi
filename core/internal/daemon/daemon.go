@@ -27,6 +27,8 @@ import (
 	"neocore/internal/journal"
 	"neocore/internal/registry"
 	"neocore/internal/roomlog"
+
+	"golang.org/x/sys/unix"
 )
 
 // Config selects a daemon home and identity.
@@ -71,10 +73,11 @@ type Daemon struct {
 	syncMode  journal.SyncMode
 	incarnaID string
 
-	mu     sync.Mutex
-	rooms  map[string]*roomState
-	agents map[string]*agentState
-	seq    atomic.Uint64
+	mu       sync.Mutex
+	rooms    map[string]*roomState
+	agents   map[string]*agentState
+	seq      atomic.Uint64
+	actorsWG sync.WaitGroup
 }
 
 type roomState struct {
@@ -173,9 +176,20 @@ func Start(cfg Config) (*Daemon, error) {
 	return d, nil
 }
 
+// loadOrCreateToken creates the auth token only when the file is missing.
+// Any other read error, and an empty file, are fatal: silently rotating
+// the token would lock out every legitimate client and hide corruption.
 func loadOrCreateToken(path string) (string, error) {
-	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) > 0 {
-		return strings.TrimSpace(string(b)), nil
+	b, err := os.ReadFile(path)
+	if err == nil {
+		tok := strings.TrimSpace(string(b))
+		if tok == "" {
+			return "", fmt.Errorf("daemon: auth token file %s is empty; refusing to overwrite it", path)
+		}
+		return tok, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
@@ -194,8 +208,10 @@ func (d *Daemon) SocketPath() string { return filepath.Join(d.dir, "daemon.sock"
 // Token returns the daemon's auth token (for same-process clients/tests).
 func (d *Daemon) Token() string { return d.token }
 
-// Close stops serving and releases the lock. Open turns are not replayed on
-// the next start; recovery marks them interrupted.
+// Close stops serving, waits for actor goroutines to finish their current
+// step (so no append races a closing writer), then releases stores and
+// the instance lock. Open turns are not replayed on the next start;
+// recovery marks them interrupted.
 func (d *Daemon) Close() error {
 	if d.ln != nil {
 		_ = d.ln.Close()
@@ -206,6 +222,11 @@ func (d *Daemon) Close() error {
 			close(a.done)
 			a.done = nil
 		}
+	}
+	d.mu.Unlock()
+	d.actorsWG.Wait()
+	d.mu.Lock()
+	for _, a := range d.agents {
 		if a.jw != nil {
 			_ = a.jw.Close()
 		}
@@ -367,22 +388,102 @@ type frame struct {
 	Token   string          `json:"token,omitempty"`
 }
 
+// conn is one viewer connection. Outbound frames go through a bounded
+// queue drained by its own writer goroutine with a per-write deadline: a
+// viewer that stops reading can never block an agent or a room. Overflow
+// closes the connection; the client reconnects and resyncs by cursor.
 type conn struct {
 	nc   net.Conn
-	w    *bufio.Writer
-	mu   sync.Mutex
-	subs map[string]bool // room ids subscribed
+	out  chan []byte
+	done chan struct{}
+
+	mu     sync.Mutex
+	closed bool
+	subs   map[string]bool // room ids subscribed
 }
 
+const (
+	connQueueFrames = 256
+	connQueueBytes  = 4 << 20
+	connWriteWait   = 10 * time.Second
+)
+
+func newConn(nc net.Conn) *conn {
+	c := &conn{
+		nc:   nc,
+		out:  make(chan []byte, connQueueFrames),
+		done: make(chan struct{}),
+		subs: map[string]bool{},
+	}
+	go c.writeLoop()
+	return c
+}
+
+func (c *conn) writeLoop() {
+	defer close(c.done)
+	defer func() { _ = c.nc.Close() }()
+	w := bufio.NewWriter(c.nc)
+	for b := range c.out {
+		_ = c.nc.SetWriteDeadline(time.Now().Add(connWriteWait))
+		if _, err := w.Write(b); err != nil {
+			return
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+// close drops the connection immediately, discarding queued frames.
+func (c *conn) close() {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.out)
+	}
+	c.mu.Unlock()
+	_ = c.nc.Close()
+}
+
+// shutdown lets already-queued frames drain, then waits for the writer to
+// close the socket. It is the normal handler-exit path, so a final response
+// (including an auth refusal) cannot be lost to an immediate close.
+func (c *conn) shutdown() {
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.out)
+	}
+	c.mu.Unlock()
+	<-c.done
+}
+
+// send enqueues one frame without blocking. A full queue drops the
+// connection immediately (the client resyncs by cursor on reconnect).
 func (c *conn) send(f frame) {
 	b, err := journal.MarshalJSON(f)
 	if err != nil {
 		return
 	}
+	b = append(b, '\n')
+	if len(b) > connQueueBytes {
+		c.close()
+		return
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, _ = c.w.Write(append(b, '\n'))
-	_ = c.w.Flush()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	select {
+	case c.out <- b:
+		c.mu.Unlock()
+	default:
+		c.closed = true
+		close(c.out)
+		c.mu.Unlock()
+		_ = c.nc.Close()
+	}
 }
 
 func (d *Daemon) serve() {
@@ -395,11 +496,39 @@ func (d *Daemon) serve() {
 	}
 }
 
+// peerUIDRejected reports whether the Unix-socket peer is *provably* a
+// different uid. Token auth alone is not enough if socket permissions are
+// loosened by mistake; but when peer credentials cannot be read at all we
+// fall back to the token gate rather than refusing every connection.
+func peerUIDRejected(nc net.Conn) bool {
+	uc, ok := nc.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var cred *unix.Ucred
+	var cerr error
+	_ = raw.Control(func(fd uintptr) {
+		cred, cerr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	})
+	if cerr != nil || cred == nil {
+		return false
+	}
+	return cred.Uid != uint32(os.Getuid())
+}
+
 func (d *Daemon) handle(nc net.Conn) {
-	c := &conn{nc: nc, w: bufio.NewWriter(nc), subs: map[string]bool{}}
+	if peerUIDRejected(nc) {
+		_ = nc.Close()
+		return
+	}
+	c := newConn(nc)
 	defer func() {
 		d.unsubscribeAll(c)
-		_ = nc.Close()
+		c.shutdown()
 	}()
 	sc := bufio.NewScanner(nc)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -682,7 +811,8 @@ func (d *Daemon) wakeAgent(ag *agentState, pr postReq) {
 	if ag.mailbox == nil {
 		ag.mailbox = make(chan postReq, 64)
 		ag.done = make(chan struct{})
-		go d.runAgent(ag)
+		d.actorsWG.Add(1)
+		go func() { defer d.actorsWG.Done(); d.runAgent(ag) }()
 	}
 	mb := ag.mailbox
 	d.mu.Unlock()
