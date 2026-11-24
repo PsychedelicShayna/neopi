@@ -701,10 +701,11 @@ func (e *Engine) Step(ctx context.Context, scan *journal.ScanResult) (Result, er
 				Usage:   usage,
 			}, nil
 		case modelport.EventError:
-			result := Result{Preview: preview(), Failure: ev.Failure}
-			if ev.Failure != nil {
-				result.Usage = append(json.RawMessage(nil), ev.Failure.Usage...)
+			if ev.Failure == nil {
+				return Result{Preview: preview()}, errors.New("native: terminal error event carries no failure details")
 			}
+			result := Result{Preview: preview(), Failure: ev.Failure}
+			result.Usage = append(json.RawMessage(nil), ev.Failure.Usage...)
 			return result, nil
 		case modelport.EventTextDelta:
 			notePreview(ev.ContentIndex, ev.Delta)
@@ -717,6 +718,7 @@ func doneTextsAndUsage(message json.RawMessage) ([]string, json.RawMessage, erro
 		return nil, nil, errors.New("native: done event carries no message")
 	}
 	var decoded struct {
+		Role    string `json:"role"`
 		Content []struct {
 			Type string `json:"type"`
 			Text string `json:"text"`
@@ -725,6 +727,9 @@ func doneTextsAndUsage(message json.RawMessage) ([]string, json.RawMessage, erro
 	}
 	if err := json.Unmarshal(message, &decoded); err != nil {
 		return nil, nil, fmt.Errorf("native: done message does not parse: %w", err)
+	}
+	if decoded.Role != "assistant" {
+		return nil, nil, fmt.Errorf("native: done event carries %q message, want assistant", decoded.Role)
 	}
 	texts := make([]string, 0, len(decoded.Content))
 	for _, block := range decoded.Content {

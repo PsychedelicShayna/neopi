@@ -260,3 +260,55 @@ func TestReconstructCompactionResetAndUnsupportedEntries(t *testing.T) {
 		t.Fatalf("unsupported = %+v", unsupported)
 	}
 }
+
+func TestStepRejectsMalformedTerminalEvents(t *testing.T) {
+	scan := &journal.ScanResult{Entries: []journal.Scanned{userEntry("u1", "", "hello")}}
+	tests := []struct {
+		name   string
+		events []modelport.Event
+	}{
+		{
+			name:   "error without failure details",
+			events: []modelport.Event{{Type: modelport.EventError}},
+		},
+		{
+			name: "done with non-assistant message",
+			events: []modelport.Event{{
+				Type:    modelport.EventDone,
+				Message: json.RawMessage(`{"role":"user","content":[{"type":"text","text":"not an assistant reply"}]}`),
+			}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &Engine{Port: &modelport.Scripted{Replies: [][]modelport.Event{tc.events}}, ModelID: "m"}
+			result, err := engine.Step(context.Background(), scan)
+			if err == nil {
+				t.Fatal("malformed terminal event returned no error")
+			}
+			if len(result.Message) != 0 {
+				t.Fatalf("malformed terminal event produced a journalable message: %s", result.Message)
+			}
+		})
+	}
+}
+
+func TestReconstructUsesOnlyActiveBranch(t *testing.T) {
+	root := userEntry("root", "", "root question")
+	main := userEntry("main", "root", "main question")
+	sibling := userEntry("sibling", "root", "sibling question")
+	leaf := userEntry("leaf", "main", "leaf question")
+	messages, err := Reconstruct(&journal.ScanResult{Entries: []journal.Scanned{root, main, sibling, leaf}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := (&Engine{ModelID: "m"}).BuildRequest(messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := messageTexts(t, body)
+	want := []string{"user:root question", "user:main question", "user:leaf question"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("active branch messages = %v, want %v", got, want)
+	}
+}
