@@ -13,6 +13,8 @@
 // is live).
 package hostproto
 
+import "encoding/json"
+
 // Version is the host protocol version, checked at the host handshake
 // alongside the wire-schema hash and build stamp.
 const Version = 1
@@ -202,4 +204,63 @@ type RequestRelease struct {
 	ID        string `json:"id"`
 	AgentID   string `json:"agentId"`
 	RequestID string `json:"requestId"`
+}
+
+// Delivery asks a host session to consume one durable room post. The host
+// appends its delivery marker and the native user entry, in that order, and
+// replies only once both are durable (Ashgrove S1b as ruled).
+type Delivery struct {
+	Kind       string `json:"kind"` // "delivery"
+	ID         string `json:"id"`
+	AgentID    string `json:"agentId"`
+	Epoch      uint64 `json:"epoch"`
+	RoomSeq    int64  `json:"roomSeq"`
+	DeliveryID string `json:"deliveryId"`
+	Text       string `json:"text"`
+}
+
+// DeliveryAck confirms the marker/user-entry pair for one Delivery is
+// durable. Go advances deliveredThrough only on this acknowledgement.
+type DeliveryAck struct {
+	Kind          string `json:"kind"` // "delivery_ack"
+	Re            string `json:"re"`
+	AgentID       string `json:"agentId"`
+	Epoch         uint64 `json:"epoch"`
+	RoomSeq       int64  `json:"roomSeq"`
+	DeliveryID    string `json:"deliveryId"`
+	MarkerEntryID string `json:"markerEntryId"`
+	UserEntryID   string `json:"userEntryId"`
+}
+
+// Abort asks the host to abort one session's current turn.
+type Abort struct {
+	Kind    string `json:"kind"` // "abort"
+	ID      string `json:"id"`
+	AgentID string `json:"agentId"`
+	Epoch   uint64 `json:"epoch"`
+}
+
+// Drain tells every session in a host that no new model requests may start.
+// It is a broadcast control frame and intentionally has no request id.
+type Drain struct {
+	Kind string `json:"kind"` // "drain"
+}
+
+// SessionCloseAck answers SessionClose.
+type SessionCloseAck struct {
+	Kind    string `json:"kind"` // "session_close_ack"
+	Re      string `json:"re"`
+	AgentID string `json:"agentId"`
+	Epoch   uint64 `json:"epoch"`
+	Error   string `json:"error,omitempty"`
+}
+
+// NativeRPC carries one native RPC frame for a session without interpreting
+// it in the host protocol. The enclosing host connection routes replies and
+// pushed session frames independently.
+type NativeRPC struct {
+	Kind    string          `json:"kind"` // "native_rpc"
+	AgentID string          `json:"agentId"`
+	Epoch   uint64          `json:"epoch"`
+	Frame   json.RawMessage `json:"frame"`
 }
