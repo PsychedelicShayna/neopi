@@ -32,11 +32,12 @@ type Event struct {
 // Log appends events to one room's file. Not safe for concurrent use; the
 // room goroutine serializes appends.
 type Log struct {
-	path string
-	f    *os.File
-	seq  int64
-	size int64
-	err  error // poison, once set (a failed write or fsync)
+	path     string
+	f        *os.File
+	seq      int64
+	size     int64
+	err      error // poison, once set (a failed write or fsync)
+	syncFile func(*os.File) error
 }
 
 func (l *Log) poison(err error) error {
@@ -53,6 +54,16 @@ func (l *Log) Err() error { return l.err }
 // scanning. A torn final line is an error: callers truncate first (see
 // journal.TruncateTornTail semantics) — the room is damaged until then.
 func Open(path string) (*Log, error) {
+	return OpenWithSync(path, (*os.File).Sync)
+}
+
+// OpenWithSync is Open with an injected durability barrier. Production
+// callers use Open; fault/concurrency tests inject a blocked or failing
+// sync to prove no row becomes deliverable before that barrier succeeds.
+func OpenWithSync(path string, syncFile func(*os.File) error) (*Log, error) {
+	if syncFile == nil {
+		return nil, errors.New("roomlog: nil durability barrier")
+	}
 	seq, size, err := scanSeq(path)
 	if err != nil {
 		return nil, err
@@ -61,7 +72,7 @@ func Open(path string) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Log{path: path, f: f, seq: seq, size: size}, nil
+	return &Log{path: path, f: f, seq: seq, size: size, syncFile: syncFile}, nil
 }
 
 // Append assigns the next seq, writes the row and fsyncs before returning.
@@ -87,7 +98,7 @@ func (l *Log) Append(ev Event) (Event, error) {
 	if n != len(line) {
 		return Event{}, l.poison(fmt.Errorf("roomlog: short write %d of %d bytes", n, len(line)))
 	}
-	if err := l.f.Sync(); err != nil {
+	if err := l.syncFile(l.f); err != nil {
 		return Event{}, l.poison(err)
 	}
 	l.seq = ev.Seq

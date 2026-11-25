@@ -7,6 +7,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,6 +29,8 @@ import (
 
 	"neocore/internal/journal"
 	"neocore/internal/lease"
+	"neocore/internal/modelport"
+	"neocore/internal/native"
 	"neocore/internal/projection"
 	"neocore/internal/registry"
 	"neocore/internal/roomlog"
@@ -42,26 +46,110 @@ type Config struct {
 	ID string
 	// Sync is the journal sync mode ("full" default, or "process").
 	Sync journal.SyncMode
-	// Engine produces assistant replies. Nil selects the fake engine.
+	// Port is the model port the native engine streams through. Nil
+	// selects the deterministic fake port (agent rows then read "fake").
+	Port modelport.Port
+	// ModelID is sent in native request bodies. Empty defaults per port.
+	ModelID string
+	// SystemPrompt is the native engine's configured system prompt until
+	// the daemon service render endpoint supplies it (package 2).
+	SystemPrompt string
+	// Engine overrides the native engine for deterministic actor tests.
+	// Production config supplies Port, ModelID and SystemPrompt.
 	Engine Engine
 }
 
-// Engine is the seam between the actor (admission, durability, publication)
-// and whatever produces assistant messages.
+// Engine produces one native model step from the journal cut the actor has
+// made durable. It returns only a terminal whole message for journaling;
+// interim events are provisional and forwarded through onEvent in order.
 type Engine interface {
-	// Reply returns the completed assistant message texts for one user post.
-	// Each returned text is one completed assistant message and publishes
-	// separately (ORDER L1238: each completed message counts as speech).
-	Reply(agentID, userText string) []string
-	// Name identifies the engine on agent rows ("fake", "native", "hosted").
 	Name() string
+	StepWithEvents(context.Context, *journal.ScanResult, native.EventHandler) (native.Result, error)
 }
 
-type fakeEngine struct{}
+type namedNativeEngine struct {
+	*native.Engine
+	name string
+}
 
-func (fakeEngine) Name() string { return "fake" }
-func (fakeEngine) Reply(_, userText string) []string {
-	return []string{"fake reply: " + userText}
+func (e *namedNativeEngine) Name() string { return e.name }
+
+// fakePort is the deterministic modelport.Port used when no real port is
+// configured: it answers the last user message with one text reply, so
+// spine tests and staged smoke runs exercise the whole native path
+// (reconstruction, streaming, verbatim journaling) with no provider.
+type fakePort struct{}
+
+func (fakePort) Stream(ctx context.Context, body []byte) (modelport.Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	text := lastUserText(body)
+	return &fakeStream{ctx: ctx, events: modelport.TextReply("fake reply: " + text)}, nil
+}
+
+type fakeStream struct {
+	ctx    context.Context
+	events []modelport.Event
+	pos    int
+	ended  bool
+}
+
+func (s *fakeStream) Next() (modelport.Event, error) {
+	if err := s.ctx.Err(); err != nil {
+		return modelport.Event{}, err
+	}
+	if s.ended || s.pos >= len(s.events) {
+		return modelport.Event{}, io.EOF
+	}
+	ev := s.events[s.pos]
+	s.pos++
+	if ev.Terminal() {
+		s.ended = true
+	}
+	return ev, nil
+}
+
+func (s *fakeStream) Close() error { s.ended = true; return nil }
+
+// lastUserText extracts the last user message's text from a pi-native
+// request body, for the fake port's echo.
+func lastUserText(body []byte) string {
+	var req struct {
+		Context struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		} `json:"context"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return ""
+	}
+	for i := len(req.Context.Messages) - 1; i >= 0; i-- {
+		m := req.Context.Messages[i]
+		if m.Role != "user" {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(m.Content, &s); err == nil {
+			return s
+		}
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(m.Content, &blocks); err == nil {
+			var sb strings.Builder
+			for _, b := range blocks {
+				if b.Type == "text" {
+					sb.WriteString(b.Text)
+				}
+			}
+			return sb.String()
+		}
+	}
+	return ""
 }
 
 // Daemon is one running neocored instance.
@@ -77,6 +165,7 @@ type Daemon struct {
 	incarnaID string
 
 	mu       sync.Mutex
+	closing  bool
 	rooms    map[string]*roomState
 	agents   map[string]*agentState
 	seq      atomic.Uint64
@@ -125,6 +214,10 @@ type agentState struct {
 	wake  chan struct{}
 	done  chan struct{}
 	state string // parked, idle, running, interrupted, in_use, damaged, storage_failed
+	// turnCancel and lastErrorClass are guarded by d.mu. Abort cancels only
+	// this foreground turn; it does not terminate the agent or its links.
+	turnCancel     context.CancelFunc
+	lastErrorClass string
 }
 
 type postReq struct {
@@ -173,7 +266,17 @@ func Start(cfg Config) (*Daemon, error) {
 	}
 	eng := cfg.Engine
 	if eng == nil {
-		eng = fakeEngine{}
+		port, name, modelID := cfg.Port, "native", cfg.ModelID
+		if port == nil {
+			port, name = fakePort{}, "fake"
+			if modelID == "" {
+				modelID = "scripted"
+			}
+		}
+		eng = &namedNativeEngine{
+			Engine: &native.Engine{Port: port, ModelID: modelID, SystemPrompt: cfg.SystemPrompt},
+			name:   name,
+		}
 	}
 	inc := make([]byte, 8)
 	_, _ = rand.Read(inc)
@@ -247,7 +350,11 @@ func (d *Daemon) Close() error {
 		_ = d.ln.Close()
 	}
 	d.mu.Lock()
+	d.closing = true
 	for _, a := range d.agents {
+		if a.turnCancel != nil {
+			a.turnCancel()
+		}
 		if a.done != nil {
 			close(a.done)
 			a.done = nil
@@ -678,7 +785,7 @@ func (d *Daemon) handle(nc net.Conn) {
 			authed = true
 			c.principal, c.owner = principal, owner
 			c.send(frame{Kind: "res", Re: f.ID, OK: true, Daemon: d.cfg.ID,
-				Payload: mustJSON(map[string]any{"protocol": 1, "incarnation": d.incarnaID, "principal": principal, "capabilities": []string{"room.create", "room.list", "room.post", "room.attach", "agent.list", "daemon.info", "principal.create", "grant.set"}})})
+				Payload: mustJSON(map[string]any{"protocol": 1, "incarnation": d.incarnaID, "principal": principal, "capabilities": []string{"room.create", "room.list", "room.post", "room.attach", "agent.list", "agent.abort", "daemon.info", "principal.create", "grant.set"}})})
 			continue
 		}
 		d.dispatch(c, f)
@@ -708,6 +815,8 @@ func (d *Daemon) dispatch(c *conn, f frame) {
 		return
 	case "agent.list":
 		payload, err = d.opAgentList(c)
+	case "agent.abort":
+		payload, err = d.opAgentAbort(c, f)
 	case "principal.create":
 		payload, err = d.opPrincipalCreate(f)
 	case "grant.set":
@@ -837,11 +946,11 @@ func (d *Daemon) opAgentList(c *conn) (any, error) {
 		if !d.mayRoom(c, a.RoomID, "see") {
 			continue
 		}
-		st := "parked"
+		st, errorClass := "parked", ""
 		if s := d.agents[a.ID]; s != nil {
-			st = s.state
+			st, errorClass = s.state, s.lastErrorClass
 		}
-		out = append(out, map[string]string{"id": a.ID, "name": a.Name, "room": a.RoomID, "engine": a.Engine, "state": st})
+		out = append(out, map[string]string{"id": a.ID, "name": a.Name, "room": a.RoomID, "engine": a.Engine, "state": st, "errorClass": errorClass})
 	}
 	return map[string]any{"agents": out}, nil
 }
@@ -1053,21 +1162,6 @@ func (d *Daemon) agentFrame(ag *agentState, raw []byte) {
 	}
 }
 
-// messageUpdate builds the native message_update frame for one assistant
-// stream event.
-func messageUpdate(kind, delta string) []byte {
-	ev := map[string]any{"type": kind}
-	if kind == "text_delta" {
-		ev["contentIndex"] = 0
-		ev["delta"] = delta
-	}
-	return mustJSON(map[string]any{
-		"type":                  "message_update",
-		"message":               map[string]string{"role": "assistant"},
-		"assistantMessageEvent": ev,
-	})
-}
-
 // opPrincipalCreate creates a principal that holds no grant. Its token is
 // returned once; the registry keeps only the hash.
 func (d *Daemon) opPrincipalCreate(f frame) (any, error) {
@@ -1117,7 +1211,7 @@ func (d *Daemon) opGrantSet(f frame) (any, error) {
 		}
 		room = d.roomByID(in.Target)
 	case "agent":
-		if in.Kind != "journal" && in.Kind != "preview" {
+		if in.Kind != "journal" && in.Kind != "preview" && in.Kind != "control" {
 			return nil, fmt.Errorf("unknown agent grant %q", in.Kind)
 		}
 		d.mu.Lock()
@@ -1249,6 +1343,10 @@ func (d *Daemon) opRoomAttach(c *conn, f frame) error {
 // never lose a post.
 func (d *Daemon) wakeAgent(ag *agentState) {
 	d.mu.Lock()
+	if d.closing {
+		d.mu.Unlock()
+		return
+	}
 	if ag.wake == nil {
 		ag.wake = make(chan struct{}, 1)
 		ag.done = make(chan struct{})
@@ -1280,6 +1378,11 @@ func (d *Daemon) runAgent(ag *agentState, wake chan struct{}, done chan struct{}
 			// holds the agent and stops the drain; the cursor only advances
 			// where runTurn durably recorded a delivery.
 			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
 				pr, ok, err := d.nextUndelivered(ag)
 				if err != nil {
 					d.setAgentState(ag, "storage_failed")
@@ -1292,7 +1395,7 @@ func (d *Daemon) runAgent(ag *agentState, wake chan struct{}, done chan struct{}
 				d.mu.Lock()
 				st := ag.state
 				d.mu.Unlock()
-				if st == "storage_failed" || st == "damaged" || st == "in_use" {
+				if st == "storage_failed" || st == "damaged" || st == "in_use" || st == "interrupted" || st == "failed" {
 					break
 				}
 			}
@@ -1303,17 +1406,26 @@ func (d *Daemon) runAgent(ag *agentState, wake chan struct{}, done chan struct{}
 // nextUndelivered returns the oldest room post beyond the agent's delivery
 // cursor. The cursor itself is advanced by runTurn once that delivery's
 // turn marker is durable, never here.
+//
+// Delivery is capped at the room log's last *synced* seq, captured under
+// room.mu: roomlog.Append writes its line before fsyncing and only then
+// advances Seq(), so the file can briefly contain a complete-looking row
+// whose fsync has not finished (or will fail). Delivering past the synced
+// cut could start a model call for a post that never becomes durable.
 func (d *Daemon) nextUndelivered(ag *agentState) (postReq, bool, error) {
 	room := d.roomByID(ag.roomID)
 	if room == nil {
 		return postReq{}, false, nil
 	}
+	room.mu.Lock()
+	cut := room.log.Seq()
+	room.mu.Unlock()
 	events, _, _, err := roomlog.Scan(d.roomLogPath(room.id))
 	if err != nil {
 		return postReq{}, false, err
 	}
 	for _, ev := range events {
-		if ev.Kind != "post" || ev.Seq <= ag.deliveredThrough {
+		if ev.Kind != "post" || ev.Seq <= ag.deliveredThrough || ev.Seq > cut {
 			continue
 		}
 		var payload struct {
@@ -1325,170 +1437,6 @@ func (d *Daemon) nextUndelivered(ag *agentState) (postReq, bool, error) {
 		return postReq{text: payload.Text, originSeq: ev.Seq}, true, nil
 	}
 	return postReq{}, false, nil
-}
-
-// runTurn executes one turn against the configured engine. Durability order
-// is load-bearing: the user entry and turn marker are journaled AND synced
-// before the engine is invoked, so a provider call never starts without a
-// durable turn record. Each completed assistant message is journaled with
-// its publish marker and synced before the room row appends; the room row's
-// fsync is the moment of publication. Any journal failure ends the turn
-// with the agent held in storage_failed — never silently returned to idle,
-// never half-continued.
-func (d *Daemon) runTurn(ag *agentState, pr postReq) {
-	setState := func(s string) {
-		d.mu.Lock()
-		ag.state = s
-		d.mu.Unlock()
-	}
-	room := d.roomByID(ag.roomID)
-	unrecovered := ag.lease == nil
-	if err := d.holdLease(ag); err != nil {
-		// Another process holds the session file. The journal is neither
-		// read nor written; the post stays in the room log, not delivered.
-		var inUse *lease.InUseError
-		if !errors.As(err, &inUse) {
-			setState("storage_failed")
-			return
-		}
-		setState("in_use")
-		if room != nil {
-			by := "another process"
-			if inUse.Holder.PID != 0 {
-				by = fmt.Sprintf("process %d", inUse.Holder.PID)
-			}
-			_, _ = d.appendRoom(room, roomlog.Event{
-				Kind: "notice", AgentID: ag.id, OriginSeq: pr.originSeq, Timestamp: now(),
-				Payload: mustJSON(map[string]string{"text": fmt.Sprintf("%s did not run: its session file is in use by %s", ag.name, by)}),
-			})
-		}
-		return
-	}
-	if unrecovered {
-		// The file was in use when the daemon started, so this agent's
-		// recovery was skipped then. It runs now, before anything is added.
-		if err := d.recoverAgent(ag); err != nil {
-			setState("storage_failed")
-			return
-		}
-	}
-	setState("running")
-	d.agentFrame(ag, []byte(`{"type":"agent_start"}`))
-	failed := false
-	defer func() {
-		// A message still shown as provisional when the run ends was never
-		// said: the end of the run withdraws it.
-		d.agentFrame(ag, []byte(`{"type":"agent_end"}`))
-		if failed {
-			setState("storage_failed")
-			return
-		}
-		setState("idle")
-	}()
-	fail := func() { failed = true }
-
-	jw, err := d.openJournal(ag)
-	if err != nil {
-		fail()
-		return
-	}
-	res, err := journal.Scan(ag.journalPath)
-	if err != nil {
-		fail()
-		return
-	}
-	leaf := res.Leaf()
-	turnID := newID("turn", d.seq.Add(1))
-	appendE := func(entry map[string]any) (string, error) {
-		id := newID("e", d.seq.Add(1))
-		entry["id"] = id
-		if leaf == "" {
-			entry["parentId"] = nil
-		} else {
-			entry["parentId"] = leaf
-		}
-		entry["timestamp"] = now()
-		raw, merr := journal.MarshalJSON(entry)
-		if merr != nil {
-			return "", merr
-		}
-		if _, err := jw.Append(raw); err != nil {
-			return "", err
-		}
-		leaf = id
-		return id, nil
-	}
-	if _, err := appendE(map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": pr.text, "timestamp": now()}}); err != nil {
-		fail()
-		return
-	}
-	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn", "data": map[string]any{
-		"turnId": turnID, "roomId": ag.roomID, "membershipId": ag.membershipID, "originSeq": pr.originSeq,
-	}}); err != nil {
-		fail()
-		return
-	}
-	// The turn record must be durable before the engine runs: under
-	// SyncProcess an Append alone would leave it only in the page cache.
-	if err := jw.Sync(); err != nil {
-		fail()
-		return
-	}
-	// The delivery is consumed into the journal at this point, so the
-	// durable cursor may advance (and must, before any provider call).
-	if ag.membershipID != "" {
-		if err := d.reg.SetDeliveredThrough(ag.membershipID, pr.originSeq); err != nil {
-			fail()
-			return
-		}
-	}
-	ag.deliveredThrough = pr.originSeq
-	texts := d.engine.Reply(ag.id, pr.text)
-	for _, text := range texts {
-		// Viewers of the preview see the text as provisional before it is
-		// committed. This engine returns whole messages, so each is one
-		// delta; a streaming engine passes its own frames to agentFrame.
-		d.agentFrame(ag, messageUpdate("start", ""))
-		d.agentFrame(ag, messageUpdate("text_delta", text))
-		aid, err := appendE(map[string]any{"type": "message", "message": map[string]any{
-			"role":      "assistant",
-			"content":   []map[string]any{{"type": "text", "text": text}},
-			"timestamp": now(), "stopReason": "stop",
-		}})
-		if err != nil {
-			fail()
-			return
-		}
-		pd := publishData{EntryID: aid, RoomID: ag.roomID, MembershipID: ag.membershipID, OriginSeq: pr.originSeq, Projector: 1, Sha256: sha256Hex([]byte(text)), Text: text}
-		if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.publish", "data": pd}); err != nil {
-			fail()
-			return
-		}
-		if err := jw.Sync(); err != nil {
-			fail()
-			return
-		}
-		if room != nil {
-			if _, err := d.appendRoom(room, roomlog.Event{
-				Kind: "speech", AgentID: ag.id, EntryID: aid, OriginSeq: pr.originSeq, MembershipID: ag.membershipID,
-				Timestamp: now(), Payload: mustJSON(map[string]string{"text": text}),
-			}); err != nil {
-				fail()
-				return
-			}
-		}
-		// The room row is the moment the message is said; the preview ends
-		// only after it.
-		d.agentFrame(ag, messageUpdate("done", ""))
-	}
-	if _, err := appendE(map[string]any{"type": "custom", "customType": "neocore.turn_end", "data": map[string]any{"turnId": turnID}}); err != nil {
-		fail()
-		return
-	}
-	if err := jw.Sync(); err != nil {
-		fail()
-		return
-	}
 }
 
 func (d *Daemon) openJournal(ag *agentState) (*journal.Writer, error) {

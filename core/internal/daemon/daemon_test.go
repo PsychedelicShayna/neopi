@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"net"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"neocore/internal/journal"
+	"neocore/internal/modelport"
+	"neocore/internal/native"
 	"neocore/internal/roomlog"
 )
 
@@ -224,9 +227,12 @@ func dialAuthed(t *testing.T, d *Daemon) *client {
 type countingEngine struct{ calls int }
 
 func (e *countingEngine) Name() string { return "counting" }
-func (e *countingEngine) Reply(_, _ string) []string {
+func (e *countingEngine) StepWithEvents(ctx context.Context, scan *journal.ScanResult, onEvent native.EventHandler) (native.Result, error) {
 	e.calls++
-	return []string{"must never be produced"}
+	return (&native.Engine{
+		Port:    &modelport.Scripted{Replies: [][]modelport.Event{modelport.TextReply("must never be produced")}},
+		ModelID: "scripted",
+	}).StepWithEvents(ctx, scan, onEvent)
 }
 
 // TestRunTurnJournalFailureSkipsEngine: a poisoned journal writer must

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 
 	"neocore/internal/journal"
 	"neocore/internal/lease"
+	"neocore/internal/modelport"
+	"neocore/internal/native"
 )
 
 // Canaries sit where a viewer without the journal grant must never look.
@@ -219,12 +222,13 @@ func TestViewerWithoutJournalGrantGetsPublicRowsAndCoarseState(t *testing.T) {
 	// The owner's window gets the same turn unreduced, on the same path.
 	full := watcher.until(func(f frame) bool { return f.Op == "agent.frame" && decode(f).Type == "agent_end" })
 	assertTrace(t, "owner turn", full,
-		"row:post", "native:agent_start", "native:message_update", "native:message_update",
+		"row:post", "native:agent_start",
+		"native:message_update", "native:message_update", "native:message_update", "native:message_update", "native:message_update",
 		"row:speech", "native:message_update", "native:agent_end")
 	if raw := string(mustJSON(full[0])); !strings.Contains(raw, canaryOpID) {
 		t.Errorf("owner's post row lost its client operation id: %s", raw)
 	}
-	if raw := string(mustJSON(full[4])); !strings.Contains(raw, "entryId") {
+	if raw := string(mustJSON(full[7])); !strings.Contains(raw, "entryId") {
 		t.Errorf("owner's speech row lost its entry id: %s", raw)
 	}
 }
@@ -241,8 +245,8 @@ func TestPreviewGrantAndRevocationReachAnAttachedViewer(t *testing.T) {
 	w.post(t, "one", "op-1")
 	got := guest.until(isState("idle"))
 	assertTrace(t, "turn with preview", got,
-		"row:post", "state:running", "preview:start", "preview:delta", "row:speech", "preview:end", "state:idle")
-	if text := decode(got[3]).Text; text != "fake reply: one" {
+		"row:post", "state:running", "preview:start", "preview:delta", "preview:delta", "row:speech", "preview:end", "state:idle")
+	if text := decode(got[3]).Text + decode(got[4]).Text; text != "fake reply: one" {
 		t.Errorf("preview text = %q", text)
 	}
 
@@ -270,10 +274,29 @@ type gatedEngine struct {
 }
 
 func (e *gatedEngine) Name() string { return "gated" }
-func (e *gatedEngine) Reply(_, text string) []string {
-	e.entered <- struct{}{}
-	<-e.release
-	return []string{"late reply: " + text}
+func (e *gatedEngine) StepWithEvents(ctx context.Context, scan *journal.ScanResult, onEvent native.EventHandler) (native.Result, error) {
+	select {
+	case e.entered <- struct{}{}:
+	case <-ctx.Done():
+		return native.Result{}, ctx.Err()
+	}
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return native.Result{}, ctx.Err()
+	}
+	messages, err := native.Reconstruct(scan)
+	if err != nil {
+		return native.Result{}, err
+	}
+	body, err := (&native.Engine{ModelID: "scripted"}).BuildRequest(messages)
+	if err != nil {
+		return native.Result{}, err
+	}
+	return (&native.Engine{
+		Port:    &modelport.Scripted{Replies: [][]modelport.Event{modelport.TextReply("late reply: " + lastUserText(body))}},
+		ModelID: "scripted",
+	}).StepWithEvents(ctx, scan, onEvent)
 }
 
 func TestViewerAttachingMidRunLearnsTheAgentIsRunning(t *testing.T) {
@@ -344,7 +367,7 @@ func TestPrincipalsAreHeldToTheirGrants(t *testing.T) {
 	refused("taking the owner's name", w.owner.call("principal.create", "", "", map[string]string{"name": "operator"}), "not available")
 	refused("a second principal named guest", w.owner.call("principal.create", "", "", map[string]string{"name": "guest"}), "already exists")
 	refused("a grant for nobody", w.owner.call("grant.set", "", "", map[string]any{"principal": "nobody", "targetKind": "room", "target": w.room, "kind": "see", "on": true}), "unknown principal")
-	refused("a grant of an unknown kind", w.owner.call("grant.set", "", "", map[string]any{"principal": "guest", "targetKind": "agent", "target": w.agent, "kind": "control", "on": true}), "unknown agent grant")
+	refused("a grant of an unknown kind", w.owner.call("grant.set", "", "", map[string]any{"principal": "guest", "targetKind": "agent", "target": w.agent, "kind": "unknown-grant", "on": true}), "unknown agent grant")
 
 	// A token nobody was given opens nothing.
 	nc, err := Dial(w.d.SocketPath())

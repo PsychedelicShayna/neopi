@@ -654,7 +654,20 @@ func (e *Engine) BuildRequest(agentMessages []json.RawMessage) ([]byte, error) {
 // caller journals Result.Message verbatim. A broken or cancelled stream
 // returns an error and a zero Message, so partial output cannot be
 // journaled by accident.
+// EventHandler receives stream events in production order as Step pulls
+// them. It is called synchronously before Step processes each event, so a
+// caller may forward provisional previews; the terminal done event is
+// delivered here too, and callers that must not show "done" until their
+// own publication lands should defer it themselves.
+type EventHandler func(modelport.Event)
+
+// Step runs one step without interim event forwarding.
 func (e *Engine) Step(ctx context.Context, scan *journal.ScanResult) (Result, error) {
+	return e.StepWithEvents(ctx, scan, nil)
+}
+
+// StepWithEvents is Step with an event observer (nil allowed).
+func (e *Engine) StepWithEvents(ctx context.Context, scan *journal.ScanResult, onEvent EventHandler) (Result, error) {
 	if e.Port == nil {
 		return Result{}, errors.New("native: no model port configured")
 	}
@@ -703,6 +716,9 @@ func (e *Engine) Step(ctx context.Context, scan *journal.ScanResult) (Result, er
 				return Result{Preview: preview()}, errors.New("native: model stream ended before a terminal event")
 			}
 			return Result{Preview: preview()}, fmt.Errorf("native: model stream: %w", err)
+		}
+		if onEvent != nil {
+			onEvent(ev)
 		}
 		switch ev.Type {
 		case modelport.EventDone:
