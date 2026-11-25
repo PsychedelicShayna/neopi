@@ -749,7 +749,7 @@ async function handlePiNative(
 			.finally(settle);
 		streamOwnsLease = true;
 
-		const sseStream = piNative.encodeStream(events, parsed.modelId, parsed.options, {
+		const sseStream = (bootOpts.encodePiNative ?? piNative.encodeStream)(events, parsed.modelId, parsed.options, {
 			signal: controller.signal,
 			onCancel: reason => {
 				if (!controller.signal.aborted) {
