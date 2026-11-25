@@ -3,10 +3,9 @@
 // An engine hands the port one request body and pulls the reply as a
 // sequence of events. The body is the JSON the pi-native route accepts
 // (POST /v1/pi/stream: {modelId, context, options}); the port does not
-// interpret it. Events follow the slim pi-native wire, which is
-// ProxyAssistantMessageEvent in packages/agent/src/proxy.ts: deltas carry
-// an index and the new text only, and the whole assistant message arrives
-// once, in the terminal event.
+// interpret it. Events follow the slim wire of the daemon service
+// (core/service/slim.ts): deltas carry an index and the new text only, and
+// the whole assistant message arrives once, in the terminal event.
 //
 // The stream is pulled, not pushed: nothing is read from the model service
 // until the engine asks for the next event, so a slow engine holds the
@@ -49,11 +48,10 @@ const (
 	// ClassConsumerStalled: the reader stopped pulling and the service cut
 	// the stream. The one class a step may be retried for once.
 	ClassConsumerStalled = "consumer_stalled"
-	// ClassReplyTooLarge and ClassBlobStoreFailed: the provider completed a
-	// reply that could not be delivered. Never retried; usage is still owed.
-	ClassReplyTooLarge   = "reply_too_large"
-	ClassBlobStoreFailed = "blob_store_failed"
-	ClassFatal           = "fatal"
+	// ClassReplyTooLarge: the provider produced a reply larger than the
+	// service delivers. Never retried; usage is still owed.
+	ClassReplyTooLarge = "reply_too_large"
+	ClassFatal         = "fatal"
 )
 
 // Event is one step of a model reply.
@@ -68,9 +66,6 @@ type Event struct {
 	// ToolCallID and ToolName are set on toolcall_start.
 	ToolCallID string
 	ToolName   string
-	// Arguments is the provider's latest parse of a tool call's arguments,
-	// present on a toolcall_delta only when that parse changed.
-	Arguments json.RawMessage
 	// Reason is the stop reason of a terminal event.
 	Reason string
 	// Message is the whole assistant message of a done event, exactly as

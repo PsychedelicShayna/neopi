@@ -32,25 +32,22 @@ func Root(t *testing.T) string {
 	}
 }
 
-// Command prepares `bun <script> args...`. In the script, "@src/" is
-// replaced by the absolute path of packages/coding-agent/src/. The test is
-// skipped when bun is not on PATH.
-func Command(t *testing.T, script string, args ...string) *exec.Cmd {
+// Bun returns the bun executable, or skips the test when it is not on PATH.
+func Bun(t *testing.T) string {
 	t.Helper()
 	bun, err := exec.LookPath("bun")
 	if err != nil {
 		t.Skip("bun is not on PATH; JS contract not exercised")
 	}
-	root := Root(t)
+	return bun
+}
+
+// Env returns the environment every probe runs in: PATH, and a HOME and
+// profile under a directory that is removed with the test.
+func Env(t *testing.T) []string {
+	t.Helper()
 	home := t.TempDir()
-	src := filepath.Join(root, "packages", "coding-agent", "src") + string(filepath.Separator)
-	scriptPath := filepath.Join(t.TempDir(), "probe.ts")
-	if err := os.WriteFile(scriptPath, []byte(strings.ReplaceAll(script, "@src/", src)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(bun, append([]string{scriptPath}, args...)...)
-	cmd.Dir = filepath.Join(root, "packages", "coding-agent")
-	cmd.Env = []string{
+	return []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + home,
 		"PI_CODING_AGENT_DIR=" + filepath.Join(home, "agent"),
@@ -59,6 +56,23 @@ func Command(t *testing.T, script string, args ...string) *exec.Cmd {
 		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(home, "config"),
 	}
+}
+
+// Command prepares `bun <script> args...`. In the script, "@src/" is
+// replaced by the absolute path of packages/coding-agent/src/. The test is
+// skipped when bun is not on PATH.
+func Command(t *testing.T, script string, args ...string) *exec.Cmd {
+	t.Helper()
+	bun := Bun(t)
+	root := Root(t)
+	src := filepath.Join(root, "packages", "coding-agent", "src") + string(filepath.Separator)
+	scriptPath := filepath.Join(t.TempDir(), "probe.ts")
+	if err := os.WriteFile(scriptPath, []byte(strings.ReplaceAll(script, "@src/", src)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bun, append([]string{scriptPath}, args...)...)
+	cmd.Dir = filepath.Join(root, "packages", "coding-agent")
+	cmd.Env = Env(t)
 	return cmd
 }
 
