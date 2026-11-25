@@ -150,3 +150,26 @@ func TestSetTitleInPlace(t *testing.T) {
 		t.Fatalf("size changed by title rewrite: %d -> %d", before, res.AcceptedLength)
 	}
 }
+
+func TestTruncateEntireFileFragment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "first-append.jsonl")
+	fragment := []byte(`{"unfinished-first-record":`)
+	if err := os.WriteFile(path, fragment, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := TruncateTornTail(path); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := os.ReadFile(path)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("first-record tail left %q (%v)", remaining, err)
+	}
+	sidecars, _ := filepath.Glob(path + ".torn.*")
+	if len(sidecars) != 1 {
+		t.Fatalf("sidecars = %v, want one", sidecars)
+	}
+	preserved, err := os.ReadFile(sidecars[0])
+	if err != nil || string(preserved) != string(fragment) {
+		t.Fatalf("fragment evidence changed: %q (%v)", preserved, err)
+	}
+}

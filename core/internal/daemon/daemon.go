@@ -392,18 +392,26 @@ func (d *Daemon) recover() error {
 		return err
 	}
 	for _, rm := range rooms {
-		lg, err := roomlog.Open(d.roomLogPath(rm.ID))
+		path := d.roomLogPath(rm.ID)
+		events, accepted, torn, err := roomlog.Scan(path)
+		// Only bytes past the last newline are recoverable as a torn
+		// append. A malformed terminated row is accepted-history damage
+		// and is never silently skipped or truncated.
+		if len(torn) > 0 && (err == nil || accepted == 0) {
+			if err := journal.TruncateTornTail(path); err != nil {
+				return fmt.Errorf("recover room %s torn tail: %w", rm.ID, err)
+			}
+			events, _, _, err = roomlog.Scan(path)
+		}
+		if err != nil {
+			return fmt.Errorf("recover room %s: %w", rm.ID, err)
+		}
+		lg, err := roomlog.Open(path)
 		if err != nil {
 			return fmt.Errorf("recover room %s: %w", rm.ID, err)
 		}
 		d.rooms[rm.ID] = &roomState{id: rm.ID, title: rm.Title, log: lg, subs: map[*conn]*viewer{}}
-		// Rebuild the idempotency index from durable post rows. A crash
-		// between a room append and its receipt write (or a lost registry)
-		// must never make the client's retry a second post.
-		events, _, _, err := roomlog.Scan(d.roomLogPath(rm.ID))
-		if err != nil {
-			return fmt.Errorf("recover room %s receipts: %w", rm.ID, err)
-		}
+		// Rebuild receipts only from the recovered complete prefix.
 		for _, ev := range events {
 			if ev.Kind != "post" || ev.ClientOpID == "" {
 				continue
@@ -498,6 +506,12 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if res != nil && len(res.TornTail) > 0 && (err == nil || res.AcceptedLength == 0) {
+		if err := journal.TruncateTornTail(st.journalPath); err != nil {
+			return fmt.Errorf("recover agent %s torn tail: %w", st.id, err)
+		}
+		res, err = journal.Scan(st.journalPath)
+	}
 	if err != nil {
 		d.setAgentState(st, "damaged")
 		return nil // readable state; turns refused until repaired
@@ -505,17 +519,24 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 	room := d.roomByID(st.roomID)
 	var roomSpeech map[string]bool
 	if room != nil {
+		// Startup is not the only caller: a file held elsewhere at start
+		// can recover later. Keep its room snapshot and all derived
+		// publications under the same lock as live room appends.
+		room.mu.Lock()
+		defer room.mu.Unlock()
 		events, _, _, err := roomlog.Scan(d.roomLogPath(st.roomID))
 		if err == nil {
 			roomSpeech = make(map[string]bool)
 			for _, ev := range events {
-				if ev.Kind == "speech" && ev.EntryID != "" {
+				if ev.Kind == "speech" && ev.AgentID == st.id && ev.EntryID != "" {
 					roomSpeech[ev.EntryID] = true
 				}
 			}
 		}
 	}
-	openTurn := false
+	openTurn, interrupted := false, false
+	lastTurnID := ""
+	var lastOriginSeq int64
 	for _, e := range res.Entries {
 		var probe struct {
 			CustomType string      `json:"customType"`
@@ -528,7 +549,8 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 		_ = json.Unmarshal(e.Raw, &probe)
 		switch probe.CustomType {
 		case "neocore.turn":
-			openTurn = true
+			openTurn, interrupted = true, false
+			lastTurnID, lastOriginSeq = probe.Data.TurnID, probe.Data.OriginSeq
 			// The turn marker is synced before the engine runs, so its
 			// origin is proof this delivery was consumed into the journal
 			// even if the registry cursor update was lost in a crash.
@@ -538,8 +560,10 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 			if st.membershipID == "" && probe.Data.MembershipID != "" {
 				st.membershipID = probe.Data.MembershipID
 			}
-		case "neocore.turn_end", "neocore.interrupted":
-			openTurn = false
+		case "neocore.turn_end":
+			openTurn, interrupted = false, false
+		case "neocore.interrupted":
+			openTurn, interrupted = false, true
 		case "neocore.publish":
 			// Republishing requires the room log to be readable; a damaged
 			// room appends nothing until repaired.
@@ -554,7 +578,7 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 			if pd.Sha256 != "" && pd.Sha256 != hash {
 				continue // stored bytes do not verify; never republish altered text
 			}
-			if _, err := d.appendRoom(room, roomlog.Event{
+			if _, err := d.appendRoomLocked(room, roomlog.Event{
 				Kind: "speech", AgentID: st.id, EntryID: pd.EntryID,
 				OriginSeq: pd.OriginSeq, MembershipID: pd.MembershipID,
 				Recovered: true, Timestamp: now(),
@@ -569,12 +593,41 @@ func (d *Daemon) recoverAgent(st *agentState) error {
 		_ = d.reg.SetDeliveredThrough(st.membershipID, st.deliveredThrough)
 	}
 	if openTurn {
+		// Record the restart, not only its in-memory state. The next
+		// restart sees a closed/interrupted turn and cannot replay it.
+		w, err := journal.Open(st.journalPath, journal.SyncFull)
+		if err != nil {
+			return err
+		}
+		entry := map[string]any{
+			"type": "custom", "customType": "neocore.interrupted",
+			"id": newID("e", d.seq.Add(1)), "timestamp": now(), "parentId": nil,
+			"data": map[string]any{"turnId": lastTurnID, "originSeq": lastOriginSeq, "reason": "daemon_restart"},
+		}
+		if leaf := res.Leaf(); leaf != "" {
+			entry["parentId"] = leaf
+		}
+		raw, err := journal.MarshalJSON(entry)
+		if err == nil {
+			_, err = w.Append(raw)
+		}
+		closeErr := w.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		interrupted = true
+	}
+	if interrupted {
 		d.setAgentState(st, "interrupted")
 	}
 	return nil
 }
 
 type publishData struct {
+	TurnID       string `json:"turnId,omitempty"`
 	EntryID      string `json:"entryId"`
 	RoomID       string `json:"roomId"`
 	MembershipID string `json:"membershipId"`

@@ -448,10 +448,11 @@ func TruncateTornTail(path string) error {
 		return err
 	}
 	lastNL := bytes.LastIndexByte(data, '\n')
-	if lastNL < 0 || lastNL+1 == len(data) {
+	cut := lastNL + 1 // zero when the entire file is an uncommitted fragment
+	if cut == len(data) {
 		return nil
 	}
-	frag := data[lastNL+1:]
+	frag := data[cut:]
 	sidecar := fmt.Sprintf("%s.torn.%d", path, time.Now().UnixNano())
 	sf, err := os.OpenFile(sidecar, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -468,7 +469,7 @@ func TruncateTornTail(path string) error {
 	if err := sf.Close(); err != nil {
 		return err
 	}
-	if err := os.Truncate(path, int64(lastNL+1)); err != nil {
+	if err := os.Truncate(path, int64(cut)); err != nil {
 		return err
 	}
 	jf, err := os.OpenFile(path, os.O_WRONLY, 0o600)

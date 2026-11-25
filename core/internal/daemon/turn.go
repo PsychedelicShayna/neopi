@@ -43,6 +43,13 @@ func (d *Daemon) runTurn(ag *agentState, pr postReq) {
 			d.setAgentState(ag, "storage_failed")
 			return
 		}
+		// The pull may have used a stale registry cursor while this
+		// journal was held elsewhere. Recovery just derived its durable
+		// cursor; never process an already-consumed post a second time.
+		if pr.originSeq <= ag.deliveredThrough {
+			d.setAgentState(ag, "idle")
+			return
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
