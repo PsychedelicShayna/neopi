@@ -210,6 +210,9 @@ The harness system prompt already carries the general test filter (contract-leve
 - Smoke tests are acceptable only when they catch a failure mode narrower tests would miss. "Package boots" or "command starts" alone is not enough.
 - Don't duplicate coverage across abstraction levels; if an integration test proves the behavior, drop the unit test that restates it through mocks.
 - Prefer focused package-local verification for the changed area.
+- Run `bun run fmt` before every commit. Formatting must never be the reason a check fails; `oxfmt --check` in `check:tools` exists to catch a forgotten format, not to cost a CI cycle.
+- Focused checks (one package's `check:types`, a few test files, `oxlint`/`oxfmt` on changed files) take seconds: run them directly, not behind a shared lock or queue. Reserve exclusive workstation locks for builds and workspace-wide suites.
+- Remove your worktree and its build output once its PR is merged or abandoned.
 
 ## Fork maintenance
 
