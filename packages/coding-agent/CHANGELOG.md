@@ -388,6 +388,7 @@
 
 ### Changed
 
+- The NeoCore experiment builds and installs as `npic`, separately from stable and nightly.
 - The Alt+I IRC client separates messages with a blank line and marks each with a rail and name in the sender's Agent Hub colour, its body faintly tinted toward that colour.
 - The Alt+I IRC client and Traffic viewer mark the focused pane or popup with a heading marker and accent-colored borders.
 - The Alt+T side panel is usable from the keyboard: `Alt+T` opens it with focus and then switches focus between it and the transcript, arrows select agents or IRC messages, `→` opens the selection, `←`/`Esc` return to the transcript, `Tab` switches views, and `q` closes it. The `Alt+T` `t`/`a`/`i` chords are gone.

@@ -71,7 +71,7 @@
       "name": "@oh-my-pi/pi-coding-agent",
       "version": "19.0.0",
       "bin": {
-        "npi": "src/cli.ts",
+        "npic": "src/cli.ts",
       },
       "dependencies": {
         "@babel/parser": "catalog:",

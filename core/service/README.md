@@ -1,5 +1,21 @@
 # NeoCore daemon service
 
+## Building the experiment
+
+On `experimental/neocore`, run `bun install --frozen-lockfile` and `./build.sh`
+at the repository root. The build produces `packages/coding-agent/dist/npic`.
+The branch's `./install.sh` defaults to `~/.local/bin/npic` and rejects an
+`NPI_DEST` with any other basename. The executable still reports the NeoPi
+product version (`npi/<version>`); for test sessions, point
+`PI_CODING_AGENT_DIR` at a separate profile.
+
+The Go CLI is a separate build: from `core/`, run `go build ./cmd/neocored`.
+`neocored serve` uses a deterministic fake model by default. A live model
+port can be injected in Go, but the command does not yet start the service
+below or launch the private TypeScript engine host.
+
+## Model service
+
 One Bun process per `neocored`. It owns model access: credentials, the model catalog, provider adapters and their retries. The daemon reaches it over a Unix socket and never holds a credential itself.
 
 | File                                | What it is                                                                                                                               |

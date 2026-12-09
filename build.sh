@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build packages/coding-agent/dist/npi from this checkout.
+# Build packages/coding-agent/dist/npic from the NeoCore experiment checkout.
 #
 # The native addon (packages/natives/native/pi_natives.*.node) is gitignored,
 # per-checkout build output. Every upstream version bump invalidates it, and a
@@ -284,7 +284,7 @@ fi
 
 # install.sh refuses a binary built from other sources than the checkout holds,
 # so record the tree this build starts from; a failed build leaves no record.
-binary=packages/coding-agent/dist/npi
+binary=packages/coding-agent/dist/npic
 rm -f -- "$binary.source"
 source_id=$(source_id)
 
@@ -293,7 +293,7 @@ source_id=$(source_id)
 # as a side effect of building.
 started=$(mktemp)
 trap 'rm -f -- "$started"' EXIT
-# A host build only: an inherited cross target would write dist/npi-<target> instead.
+# A host build only: an inherited cross target would write dist/npic-<target> instead.
 env -u CROSS_TARGET OMP_BUILD_BYTECODE=0 bun --cwd=packages/coding-agent run build
 
 [[ $binary -nt $started ]] || die "$binary was not rewritten by this build"
@@ -301,6 +301,6 @@ git diff --quiet -- "$native_dir/embedded-addon.js" || die "$native_dir/embedded
 reported=$("$binary" --version)
 [[ $reported == "npi/$version" ]] || die "$binary reports '$reported', expected npi/$version"
 # The marker authenticates these exact bytes, not just the tree: install.sh refuses a
-# same-version binary copied over dist/npi afterwards.
+# same-version binary copied over dist/npic afterwards.
 printf '%s\n%s\n' "$source_id" "$(sha256sum -- "$binary" | cut -d' ' -f1)" >"$binary.source"
 say "built $binary ($reported)"
