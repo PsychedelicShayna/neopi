@@ -22,7 +22,7 @@ import { oauthAccountKey, type StoredAuthCredential } from "../auth/types";
 import * as AIError from "../error";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
-import type { Api, FetchImpl, Model, Usage } from "../types";
+import type { Api, AssistantMessageEventStream, FetchImpl, Model, SimpleStreamOptions, Usage } from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { extractProviderRetryHint } from "../utils/retry-after";
@@ -30,7 +30,7 @@ import type { AuthGatewayClientScope } from "./clients";
 import type { AuthGatewayRefusalLog } from "./refusals";
 import type { AuthGatewayDrainRecorder } from "./drain";
 import type { AuthGatewaySpendCharge, AuthGatewaySpendLedger, AuthGatewaySpendReservation } from "./spend";
-import type { AuthGatewayServerOptions } from "./types";
+import type { AuthGatewayServerOptions, AuthGatewayStreamControl } from "./types";
 
 /** What a route knows about a request beyond the model id it names. */
 export interface ModelResolveOptions {
@@ -106,6 +106,13 @@ export interface AuthGatewayRouteOptions {
 	refusals?: AuthGatewayRefusalLog;
 	/** Measure-only account drain meter; every settled request is reported to it, nothing reads it back. */
 	drain?: AuthGatewayDrainRecorder;
+	/** Encoder for a streamed `/v1/pi/stream` reply, for a host that needs another wire; absent, the verbatim pi-native encoder. */
+	encodePiNative?: (
+		events: AssistantMessageEventStream,
+		requestedModelId: string,
+		options: SimpleStreamOptions,
+		control: AuthGatewayStreamControl,
+	) => ReadableStream<Uint8Array>;
 }
 
 /** The route options settling a request's usage reads. */

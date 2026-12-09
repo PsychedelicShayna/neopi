@@ -603,6 +603,13 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
+type HostedToolGate = (
+	name: string,
+	callId: string,
+	signal?: AbortSignal,
+	context?: AgentToolContext,
+) => Promise<(() => void) | undefined>;
+
 export class ExtensionRunner {
 	#uiContext: ExtensionUIContext;
 	#chatMode = false;
@@ -797,6 +804,21 @@ export class ExtensionRunner {
 	 * delegated native call sees the ordinary session tool context (ui, cwd, snapshot state, etc.).
 	 */
 	#nativeToolResolver?: (name: string) => { tool: AgentTool; makeContext: () => AgentToolContext } | undefined;
+	#hostedToolGate?: HostedToolGate;
+
+	/** Check a hosted grant before entering the tool and release its execution scope on exit. */
+	setHostedToolGate(gate: HostedToolGate): void {
+		this.#hostedToolGate = gate;
+	}
+
+	checkHostedToolGate(
+		name: string,
+		callId: string,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+	): Promise<(() => void) | undefined> | undefined {
+		return this.#hostedToolGate?.(name, callId, signal, context);
+	}
 	#toolCallPreflight?: ToolCallPreflight;
 
 	/** Wires the native-tool resolver used by {@link invokeNativeTool}. */
@@ -865,6 +887,7 @@ export class ExtensionRunner {
 			callerContext?: AgentToolContext;
 		},
 	): Promise<AgentToolResult<TDetails>> {
+		if (this.#hostedToolGate) throw new Error(`invokeTool: native delegation to "${name}" is refused in hosted mode`);
 		const resolved = this.#nativeToolResolver?.(name);
 		if (!resolved) throw new Error(`invokeTool: no native built-in named "${name}" to delegate to`);
 		const depth = options?.depth ?? 0;

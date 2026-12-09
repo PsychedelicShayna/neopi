@@ -1515,6 +1515,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
+	#hostedCommittedInput?: WeakSet<AgentMessage>;
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 
@@ -3483,6 +3484,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			providerFetch: config.providerFetch,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -5408,6 +5410,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return entryId;
 	}
 
+	/** Commit the native emission prefix needed to make the last selected input durable. */
+	async commitTurnInputBeforeRequest(entryIds: ReadonlySet<string>): Promise<void> {
+		const generation = this.#promptGeneration;
+		const input = this.agent.turnInput;
+		const lastSelected =
+			input?.findLastIndex(message => {
+				const id = getMessageEntryId(message);
+				return id !== undefined && entryIds.has(id);
+			}) ?? -1;
+		await this.#messageEndPersistenceTail;
+		if (!input || this.#promptGeneration !== generation) return;
+		const committed = (this.#hostedCommittedInput ??= new WeakSet());
+		for (let index = 0; index <= lastSelected; index++) {
+			const message = input[index]!;
+			if (committed.has(message)) continue;
+			this.#persistMessageEnd(message, generation, true);
+			committed.add(message);
+		}
+		await this.sessionManager.flush();
+	}
+
 	#persistSessionMessageIfMissing(message: AgentMessage): void {
 		if (
 			message.role !== "user" &&
@@ -5507,7 +5530,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	#persistMessageEnd(message: AgentMessage, promptGeneration: number, precommit = false): void {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -5518,10 +5541,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
+		const alreadyCommitted = this.#hostedCommittedInput?.has(message) ?? false;
 		if (message.role === "hookMessage" || message.role === "custom") {
 			// One-run instructions must not return from persisted history: prewalk
 			// nudges are consumed once, and Vibe context is rebuilt only while active.
-			if (!isPrewalkPlanNudge(message) && message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE) {
+			if (
+				!alreadyCommitted &&
+				!isPrewalkPlanNudge(message) &&
+				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE
+			) {
 				setMessageEntryId(
 					message,
 					this.sessionManager.appendCustomMessageEntry(
@@ -5539,10 +5567,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				);
 			}
-			if (message.role === "custom" && message.customType === "ttsr-injection") {
+			if (!precommit && message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
 			}
-		} else {
+		} else if (!alreadyCommitted) {
 			// A refused turn stays out of the transcript (#persistSessionMessageIfMissing
 			// skips it); keep a non-context record of it instead. Recorded here, once per
 			// message_end, because mid-run compaction re-offers unpersisted turn messages.
@@ -5555,6 +5583,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// commit advances the run's reporting watermark and input cursor.
 			if (message.role === "assistant") this.#mixtureHost?.commitPersisted(message);
 		}
+		// Hosted precommit advances the journal, not the native message event stream.
+		if (precommit) return;
 		for (const listener of this.#messagePersistenceListeners) {
 			try {
 				listener(message);
