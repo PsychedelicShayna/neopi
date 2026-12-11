@@ -9,7 +9,7 @@ import { createAgentsHubDeps } from "../src/modes/agents-hub-deps";
 import { SessionManager } from "../src/session/session-manager";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { personaFeature } from "../src/neopi/persona";
+import { personaFeature, sessionPersonaLocation } from "../src/neopi/persona";
 
 let state: SettingsTestState | undefined;
 const cleanup: string[] = [];
@@ -50,6 +50,7 @@ async function fixture(
 		/** Custom session directory for the lazy transcript; defaults to one inside the fixture root. */
 		sessionsDir?: string;
 		root?: string;
+		owner?: SessionManager;
 	} = {},
 ) {
 	// Project discovery stops at HOME; keep the fixture beneath it.
@@ -58,6 +59,7 @@ async function fixture(
 	const project = path.join(root, "project");
 	let artifacts: string;
 	let ensureSessionTranscript: (() => Promise<void>) | undefined;
+	let owner: SessionManager | undefined;
 	if (options.sessionStorage === "separate custom") {
 		const active = SessionManager.create(root, path.join(root, "sessions-a"));
 		try {
@@ -73,10 +75,11 @@ async function fixture(
 				? path.join(getSessionsDir(), "-project-", path.basename(root))
 				: (options.sessionsDir ?? path.join(root, "sessions"));
 		if (options.sessionStorage === true) cleanup.push(sessionsDir);
-		const owner = SessionManager.create(root, sessionsDir);
-		owners.push(owner);
-		artifacts = owner.getArtifactsDir()!;
-		ensureSessionTranscript = () => owner.ensureOnDisk();
+		const manager = options.owner ?? SessionManager.create(root, sessionsDir);
+		owner = manager;
+		owners.push(manager);
+		artifacts = manager.getArtifactsDir()!;
+		ensureSessionTranscript = () => manager.ensureOnDisk();
 	}
 	// An explicit extension root stands in for every borrowed plugin or extension agents directory.
 	const extension = path.join(root, "extension");
@@ -113,6 +116,7 @@ async function fixture(
 		projectAgents: path.join(project, ".omp", "agents"),
 		sessionAgents: path.join(artifacts, "agents"),
 		artifacts,
+		owner,
 		extensionAgents: path.join(extension, "agents"),
 		cwd,
 		root,
@@ -355,6 +359,98 @@ describe("agents hub scoped definitions", () => {
 		b.deps.dispose?.();
 	});
 
+	it("keeps a fresh Session persona with its transcript and refuses a Project link into its artifacts", async () => {
+		const a = await fixture();
+		const b = await fixture({ root: a.root, sessionsDir: path.join(a.root, "sessions-b") });
+		const transcript = b.owner!.getSessionFile()!;
+		const location = sessionPersonaLocation(b.owner!);
+		expect(await exists(transcript)).toBe(false);
+		await personaFeature().create(
+			"private",
+			{ mode: "replace", source: { kind: "inline", content: "Session B" } },
+			{
+				...location,
+				scope: "session",
+			},
+		);
+		await b.owner!.close();
+		expect(await exists(transcript)).toBe(true);
+		expect((await personaFeature().data(location.sessionId, { ...location, scope: "session" })).items[0]?.name).toBe(
+			"private",
+		);
+
+		await fs.rmdir(a.projectAgents);
+		await fs.symlink(b.artifacts, a.projectAgents);
+		await expect(
+			a.deps.saveDefinition("project", { name: "dev", description: "dev agent", systemPrompt: "Changed." }),
+		).rejects.toThrow(/another session's storage/);
+		expect(await exists(path.join(b.artifacts, "dev.md"))).toBe(false);
+		a.deps.dispose?.();
+		b.deps.dispose?.();
+	});
+
+	it.each(["agent", "persona", "both"] as const)(
+		"keeps a resumed draft-only transcript and its Session definitions on empty exit (%s)",
+		async type => {
+			const first = await fixture();
+			await first.owner!.saveDraft("resume me");
+			const transcript = first.owner!.getSessionFile()!;
+			const resumed = SessionManager.create(first.cwd, path.dirname(transcript));
+			await resumed.setSessionFile(transcript);
+			const b = await fixture({ root: first.root, owner: resumed });
+			expect(await resumed.consumeDraft()).toBe("resume me");
+			await resumed.saveDraft("");
+			if (type !== "persona")
+				await b.deps.saveDefinition("session", { name: "dev", description: "dev agent", systemPrompt: "Private" });
+			if (type !== "agent")
+				await personaFeature().create(
+					"private",
+					{ mode: "replace", source: { kind: "inline", content: "Private" } },
+					{ ...sessionPersonaLocation(resumed), scope: "session" },
+				);
+
+			// The first manager still has the draft-only view; closing it must not erase B's definitions.
+			await first.owner!.close();
+			await resumed.close();
+			expect(await exists(transcript)).toBe(true);
+			if (type !== "persona")
+				expect(await Bun.file(path.join(b.sessionAgents, "dev.md")).text()).toContain("Private");
+			if (type !== "agent")
+				expect(await Bun.file(path.join(b.artifacts, "neopi-persona.json")).text()).toContain("Private");
+			first.deps.dispose?.();
+			b.deps.dispose?.();
+		},
+	);
+
+	it("refuses to publish a Session persona when draft cleanup removes its transcript before publication", async () => {
+		const first = await fixture();
+		await first.owner!.saveDraft("resume me");
+		const transcript = first.owner!.getSessionFile()!;
+		const resumed = SessionManager.create(first.cwd, path.dirname(transcript));
+		await resumed.setSessionFile(transcript);
+		owners.push(resumed);
+		expect(await resumed.consumeDraft()).toBe("resume me");
+		const location = sessionPersonaLocation(resumed);
+
+		await expect(
+			personaFeature().create(
+				"private",
+				{ mode: "replace", source: { kind: "inline", content: "Private" } },
+				{
+					...location,
+					scope: "session",
+					ensureSessionTranscript: async () => {
+						await location.ensureSessionTranscript?.();
+						await first.owner!.close();
+					},
+				},
+			),
+		).rejects.toThrow(/transcript on disk/);
+		expect(await exists(transcript)).toBe(false);
+		expect(await exists(location.sessionDir!)).toBe(false);
+		first.deps.dispose?.();
+	});
+
 	it("keeps the active session's own agents writable beneath the sessions root", async () => {
 		const f = await fixture({ sessionStorage: true });
 		await Bun.write(path.join(f.sessionAgents, "dev.md"), definition("dev"));
@@ -521,7 +617,7 @@ describe("agents hub scoped definitions", () => {
 		const personas = personaFeature();
 		const inline = (content: string) => ({ mode: "append" as const, source: { kind: "inline" as const, content } });
 		await personas.create("p", inline("PROJECT"), { cwd: f.cwd, scope: "project" });
-		await personas.create("p", inline("SESSION"), { cwd: f.cwd, sessionDir: f.artifacts, scope: "session" });
+		await personas.create("p", inline("SESSION"), { ...sessionPersonaLocation(f.owner!), scope: "session" });
 		const sources = (await f.deps.editor.listGenerationSources!()).filter(
 			source => source.kind === "persona" && source.name === "p",
 		);

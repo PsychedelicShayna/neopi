@@ -136,12 +136,16 @@ describe("NeoPi personas", () => {
 			...host(sessionId),
 			...extra,
 		});
+		const savedScope = async (sessionId: string, cwd: string): Promise<PersonaHost & { sessionDir: string }> => {
+			const sessionDir = path.join(dir, "sessions", sessionId);
+			await Bun.write(`${sessionDir}.jsonl`, `${JSON.stringify({ type: "session", id: sessionId })}\n`);
+			return { ...host(sessionId), cwd, sessionDir };
+		};
 
 		it("stores each scope in its own file and resolves session > project > global", async () => {
 			const statePath = path.join(dir, "neopi-persona.json");
 			const cwd = path.join(dir, "repo");
-			const sessionDir = path.join(dir, "sessions", "s1");
-			const h = scoped("s1", { cwd, sessionDir });
+			const h = await savedScope("s1", cwd);
 			const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
 			await personas.create("p", inline("USER"), h);
 			await personas.create("p", inline("PROJECT"), { ...h, scope: "project" });
@@ -153,7 +157,7 @@ describe("NeoPi personas", () => {
 			expect((await new PersonaStore(path.join(cwd, ".omp", "neopi-persona.json")).read()).personas).toEqual({
 				p: inline("PROJECT"),
 			});
-			expect((await new PersonaStore(path.join(sessionDir, "neopi-persona.json")).read()).personas).toEqual({
+			expect((await new PersonaStore(path.join(h.sessionDir, "neopi-persona.json")).read()).personas).toEqual({
 				p: inline("SESSION"),
 			});
 			const user = await new PersonaStore(statePath).read();
@@ -252,10 +256,7 @@ describe("NeoPi personas", () => {
 			it("leaves selections a Project or Session definition shadows when another process renames or deletes", async () => {
 				const cwd = path.join(dir, "repo");
 				const project = scoped("p", { cwd });
-				const session = scoped("s", {
-					cwd: path.join(dir, "elsewhere"),
-					sessionDir: path.join(dir, "sessions", "s"),
-				});
+				const session = await savedScope("s", path.join(dir, "elsewhere"));
 				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
 				await personas.create("old", inline("USER"));
 				await personas.create("old", inline("PROJECT"), { ...project, scope: "project" });
@@ -410,7 +411,7 @@ describe("NeoPi personas", () => {
 				const cwd = path.join(dir, "repo");
 				const elsewhere = path.join(dir, "elsewhere");
 				const b = scoped("b", { cwd });
-				const s = scoped("s", { cwd, sessionDir: path.join(dir, "sessions", "s") });
+				const s = await savedScope("s", cwd);
 				const d = scoped("d", { cwd: elsewhere });
 				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
 				await personas.create("old", inline("PROJECT"), { cwd, scope: "project" });
@@ -473,7 +474,7 @@ describe("NeoPi personas", () => {
 
 			it("clears a Project rename a Session definition shadows instead of following an unrelated User rename", async () => {
 				const cwd = path.join(dir, "repo");
-				const b = scoped("b", { cwd, sessionDir: path.join(dir, "sessions", "b") });
+				const b = await savedScope("b", cwd);
 				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
 				await personas.create("old", inline("USER"));
 				await personas.create("old", inline("PROJECT"), { cwd, scope: "project" });
@@ -493,7 +494,7 @@ describe("NeoPi personas", () => {
 
 			it("keeps a Session definition the session added after choosing the User persona", async () => {
 				const cwd = path.join(dir, "repo");
-				const b = scoped("b", { cwd, sessionDir: path.join(dir, "sessions", "b") });
+				const b = await savedScope("b", cwd);
 				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
 				await personas.create("old", inline("USER"));
 				await personas.use("old", b);
@@ -508,7 +509,7 @@ describe("NeoPi personas", () => {
 				const cwd = path.join(dir, "repo");
 				const b = scoped("b", { cwd });
 				const a = scoped("a", { cwd });
-				const shadow = scoped("shadow", { cwd, sessionDir: path.join(dir, "sessions", "shadow") });
+				const shadow = await savedScope("shadow", cwd);
 				const projectSave = { scope: "project", keepSelection: true } as const;
 				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
 				await personas.create("new", inline("USER NEW"));
@@ -613,6 +614,43 @@ describe("NeoPi personas", () => {
 				});
 			});
 
+			it.each(["apply", "save", "delete"] as const)(
+				"keeps X's settled User pin when Y settles its rename via %s",
+				async action => {
+					const x = path.join(dir, "repo-x");
+					const y = path.join(dir, "repo-y");
+					const bx = scoped("b", { cwd: x });
+					const by = scoped("b", { cwd: y });
+					const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+					const other = otherProcess();
+					await personas.create("old", inline("USER"));
+					await personas.create("old", inline("PROJECT OLD"), { cwd: x, scope: "project" });
+					await personas.use("old", bx);
+					await other.delete("old", scoped("a", { cwd: x }), "project");
+					expect(await personas.apply(BASE, bx)).toEqual(["USER"]);
+
+					await other.saveAll(
+						{ new: inline("USER"), extra: inline("EXTRA") },
+						new Map([["old", "new"]]),
+						undefined,
+						host("a"),
+					);
+					await other.create("new", inline("PROJECT NEW"), { cwd: x, scope: "project" });
+					if (action === "save")
+						await personas.saveAll({ new: inline("USER"), extra: inline("EDITED") }, new Map(), undefined, by, {
+							keepSelection: true,
+						});
+					else if (action === "delete") await personas.delete("extra", by, "global");
+					expect(await personas.apply(BASE, by)).toEqual(["USER"]);
+					expect(await personas.apply(BASE, bx)).toEqual(["USER"]);
+					expect((await stored()).sessionSources?.b).toEqual({
+						scope: "global",
+						project: path.join(x, ".omp"),
+						pinned: true,
+					});
+				},
+			);
+
 			it("keeps a User pin when the session saves or deletes unrelated User personas", async () => {
 				const cwd = path.join(dir, "repo");
 				const b = scoped("b", { cwd });
@@ -681,11 +719,10 @@ describe("NeoPi personas", () => {
 
 			it("resolve relative to the session's transcript artifacts, contained there", async () => {
 				const cwd = path.join(dir, "repo");
-				const sessionDir = path.join(dir, "sessions", "s1");
-				await Bun.write(path.join(sessionDir, "p.md"), "SESSION FILE");
+				const h = await savedScope("s1", cwd);
+				await Bun.write(path.join(h.sessionDir, "p.md"), "SESSION FILE");
 				await Bun.write(path.join(dir, "p.md"), "USER FILE");
 				await Bun.write(path.join(dir, "sessions", "outside.md"), "OUTSIDE");
-				const h = scoped("s1", { cwd, sessionDir });
 				const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
 
 				await personas.create("f", fileDefinition("p.md"), { ...h, scope: "session" });
@@ -696,6 +733,16 @@ describe("NeoPi personas", () => {
 				await expect(personas.fileInstructions("../outside.md", "session", h)).rejects.toThrow(
 					"escapes the session artifact directory",
 				);
+			});
+
+			it("does not create Session artifacts when the companion transcript is invalid", async () => {
+				const sessionDir = path.join(dir, "sessions", "broken");
+				await Bun.write(`${sessionDir}.jsonl`, "not a session\n");
+				const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
+				await expect(
+					personas.create("p", inline("PRIVATE"), { sessionDir, sessionId: "b", scope: "session" }),
+				).rejects.toThrow("is missing or invalid");
+				await expect(fs.stat(sessionDir)).rejects.toHaveProperty("code", "ENOENT");
 			});
 
 			it("are refused for a session without a transcript", async () => {

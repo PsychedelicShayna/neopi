@@ -32,7 +32,8 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { getAgentDir, getProjectAgentDir, getProjectDir, withFileLock } from "@oh-my-pi/pi-utils";
-import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
+import type { AgentSessionManagerHandle, AgentViewSessionManager } from "../session/agent-session-handle";
+import { PERSONA_STATE_FILE, writeSessionDefinition } from "../session/definition-artifacts";
 import { artifactsDirectoryFor } from "../session/session-manager";
 import { isRecord, isStringRecord, JsonStateStore } from "./json-state";
 
@@ -94,17 +95,35 @@ export interface PersonaLocation {
 	cwd?: string;
 	/** Session artifact directory; absent for a session without a transcript file. */
 	sessionDir?: string;
+	/** For a lazy on-disk destination, materialize the owning transcript before writing. */
+	ensureSessionTranscript?(): Promise<void>;
 }
 
 export type SessionPersonaLocation = PersonaLocation & { sessionId: string };
 
 /** Locate a session's persona scopes from its manager. */
-export function sessionPersonaLocation(manager: AgentSessionManagerHandle): SessionPersonaLocation {
+export function sessionPersonaLocation(
+	manager: AgentSessionManagerHandle & Partial<Pick<AgentViewSessionManager, "ensureOnDisk">>,
+): SessionPersonaLocation {
+	const sessionId = manager.getSessionId();
+	const sessionFile = manager.getSessionFile();
+	// Tasks may borrow their parent's artifact manager, not its private definitions.
+	const sessionDir = artifactsDirectoryFor(sessionFile) ?? undefined;
 	return {
-		sessionId: manager.getSessionId(),
+		sessionId,
 		cwd: manager.getCwd(),
-		// Tasks may borrow their parent's artifact manager, not its private definitions.
-		sessionDir: artifactsDirectoryFor(manager.getSessionFile()) ?? undefined,
+		sessionDir,
+		ensureSessionTranscript: sessionDir
+			? async () => {
+					const assertTarget = () => {
+						if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== sessionFile)
+							throw new Error("The Persona session changed; reopen /persona before saving.");
+					};
+					assertTarget();
+					await manager.ensureOnDisk?.();
+					assertTarget();
+				}
+			: undefined,
 	};
 }
 
@@ -165,7 +184,6 @@ export function validatePersonaState(v: unknown): PersonaState {
 	return v as unknown as PersonaState;
 }
 
-export const PERSONA_STATE_FILE = "neopi-persona.json";
 export const defaultPersonaStatePath = (): string => nodePath.join(getAgentDir(), PERSONA_STATE_FILE);
 
 export class PersonaStore extends JsonStateStore<PersonaState> {
@@ -315,9 +333,14 @@ export function createPersonaFeature(
 			memory.set(location?.sessionId ?? "", personas);
 			return;
 		}
-		const state = await scoped.read();
-		state.personas = personas;
-		await scoped.write(state);
+		const write = async () => {
+			const state = await scoped.read();
+			state.personas = personas;
+			await scoped.write(state);
+		};
+		if (scope === "session" && location?.sessionDir)
+			await writeSessionDefinition(location.sessionDir, write, location.ensureSessionTranscript);
+		else await write();
 	}
 
 	async function layers(location: PersonaLocation | undefined, override?: Override) {
@@ -387,7 +410,7 @@ export function createPersonaFeature(
 	async function data(id: string, options?: PersonaScopeOptions): Promise<PersonaData> {
 		const location = { ...options, sessionId: id };
 		const state = await store.read();
-		const active = await selected(state, location);
+		const { name: active } = await selected(state, location);
 		const all = await layers(location);
 		const effective = new Map<string, Resolved>();
 		for (const { scope, personas } of all) {
@@ -542,10 +565,10 @@ export function createPersonaFeature(
 
 	/**
 	 * Source to record for this session's `name` after an edit or settlement at
-	 * `location`. While the session keeps its stored name, a pin made in another
-	 * project stays while its User definition exists, and a source recorded in
-	 * another project stays while the name resolves nowhere here; each is judged
-	 * when the session is back there. A new pin here replaces either.
+	 * `location`. A pin made in another project stays while its User definition
+	 * exists, including after a followed User rename. An ordinary source recorded
+	 * in another project stays while the same name resolves nowhere here.
+	 * A new pin here replaces either.
 	 */
 	function sourceAt(
 		state: PersonaState,
@@ -553,15 +576,18 @@ export function createPersonaFeature(
 		name: string | undefined,
 		resolved: Resolved | undefined,
 		pinned: boolean,
+		followedUserRename = false,
 	): PersonaSelectionSource | undefined {
 		const recorded = state.sessionSources?.[location.sessionId];
 		if (
 			!pinned &&
 			name !== undefined &&
-			name === state.sessionPersonas[location.sessionId] &&
 			recorded?.project !== undefined &&
 			recorded.project !== projectRoot(location) &&
-			(recorded.pinned ? Object.hasOwn(state.personas, name) : !resolved)
+			(recorded.pinned
+				? (followedUserRename || name === state.sessionPersonas[location.sessionId]) &&
+					Object.hasOwn(state.personas, name)
+				: name === state.sessionPersonas[location.sessionId] && !resolved)
 		)
 			return recorded;
 		return sourceOf(resolved, location, pinned);
@@ -577,9 +603,17 @@ export function createPersonaFeature(
 		location: SessionPersonaLocation,
 		selection: string | undefined,
 		pinned = false,
+		followedUserRename = false,
 	) {
 		const id = location.sessionId;
-		const source = sourceAt(state, location, selection, await resolveSelection(selection, location, pinned), pinned);
+		const source = sourceAt(
+			state,
+			location,
+			selection,
+			await resolveSelection(selection, location, pinned),
+			pinned,
+			followedUserRename,
+		);
 		if (
 			state.sessionPersonas[id] === selection &&
 			pendingHere(state, location).length === 0 &&
@@ -702,26 +736,30 @@ export function createPersonaFeature(
 	 * or is cleared. A selection without a recorded source (state written before
 	 * sources existed) counts any same-named Project definition as its own.
 	 */
-	async function selected(state: PersonaState, location: SessionPersonaLocation): Promise<string | undefined> {
+	async function selected(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+	): Promise<{ name: string | undefined; followedUserRename?: true }> {
 		const name = state.sessionPersonas[location.sessionId];
 		const pending = pendingHere(state, location);
-		if (name === undefined || pending.length === 0) return name;
+		if (name === undefined || pending.length === 0) return { name };
 		const defines = await definer(location);
 		const source = state.sessionSources?.[location.sessionId];
 
 		const below = belowProjectRedirect(state, location);
-		if (below) return below.to !== null && defines("global", below.to) ? below.to : undefined;
+		if (below) return { name: below.to !== null && defines("global", below.to) ? below.to : undefined };
 		const user = pending.find(r => r.scope === "global");
 		// A pin here resolves from User only, so only User renames and deletions move it.
 		if (pinnedAt(source, location))
-			return !user ? name : user.to !== null && defines("global", user.to) ? user.to : undefined;
+			return { name: !user ? name : user.to !== null && defines("global", user.to) ? user.to : undefined };
 		const choseUser = source?.scope === "global" && source.project === projectRoot(location);
 		const project = pending.find(r => r.scope === "project" && !r.belowProject);
-		if (defines("session", name)) return name;
+		if (defines("session", name)) return { name };
 		if (project?.to && !choseUser)
-			return defines("project", project.to) && !defines("session", project.to) ? project.to : undefined;
-		if (!user) return name;
-		return followUser(name, user.to, defines, choseUser);
+			return { name: defines("project", project.to) && !defines("session", project.to) ? project.to : undefined };
+		if (!user) return { name };
+		const to = followUser(name, user.to, defines, choseUser);
+		return to !== undefined && to !== name ? { name: to, followedUserRename: true } : { name: to };
 	}
 
 	/** Which scopes define a name at `location`, with `override` standing in for one scope. */
@@ -774,8 +812,8 @@ export function createPersonaFeature(
 			const pinned =
 				belowProjectRedirect(current, location) !== undefined ||
 				pinnedAt(current.sessionSources?.[location.sessionId], location);
-			const name = await selected(current, location);
-			await persistSelection(current, location, name, pinned);
+			const { name, followedUserRename } = await selected(current, location);
+			await persistSelection(current, location, name, pinned, followedUserRename);
 			return name;
 		});
 	}
@@ -854,7 +892,7 @@ export function createPersonaFeature(
 				if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
 				delete remaining[name];
 				const override: Override = { scope, personas: remaining };
-				const currentSelection = await selected(state, host);
+				const { name: currentSelection, followedUserRename } = await selected(state, host);
 				const wasPinned =
 					pinnedAt(state.sessionSources?.[currentId], host) || belowProjectRedirect(state, host) !== undefined;
 				const before = await resolveSelection(currentSelection, host, wasPinned);
@@ -868,10 +906,17 @@ export function createPersonaFeature(
 				// A selection that resolved nowhere here was not this deletion's to clear.
 				const selection = after || !before ? kept : undefined;
 				const pinned = fallback && after?.scope === "global";
+				const carryPin = followedUserRename && selection === currentSelection;
 				if (scope === "global") {
 					redirectSelections(state, currentId, new Map([[name, null]]), { scope: "global" });
 					state.personas = remaining;
-					select(state, currentId, selection, sourceAt(state, host, selection, after, pinned), projectRoot(host));
+					select(
+						state,
+						currentId,
+						selection,
+						sourceAt(state, host, selection, after, pinned, carryPin),
+						projectRoot(host),
+					);
 					await store.write(state);
 				} else {
 					await writeScope(scope, remaining, host);
@@ -880,7 +925,7 @@ export function createPersonaFeature(
 						redirectProjectDeletions(state, currentId, new Set([name]), projectRoot(host))
 					)
 						await store.write(state);
-					await persistSelection(state, host, selection, pinned);
+					await persistSelection(state, host, selection, pinned, carryPin);
 				}
 				return { selection, before, after };
 			});
@@ -941,7 +986,7 @@ export function createPersonaFeature(
 				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
 			const { selection, previous, next } = await withUserState(async state => {
-				const previousName = await selected(state, host);
+				const { name: previousName, followedUserRename } = await selected(state, host);
 				const wasPinned =
 					pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
 				const previous = await resolveSelection(previousName, host, wasPinned);
@@ -971,10 +1016,17 @@ export function createPersonaFeature(
 				if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
 
 				const pinned = fallback && next?.scope === "global";
+				const carryPin = followedUserRename && keepSelection && selection === previousName;
 				if (scope === "global") {
 					redirectSelections(state, id, removed, { scope: "global" });
 					state.personas = personas;
-					select(state, id, selection, sourceAt(state, host, selection, next, pinned), projectRoot(host));
+					select(
+						state,
+						id,
+						selection,
+						sourceAt(state, host, selection, next, pinned, carryPin),
+						projectRoot(host),
+					);
 					await store.write(state);
 				} else {
 					await writeScope(scope, personas, host);
@@ -986,7 +1038,7 @@ export function createPersonaFeature(
 						const below = redirectProjectDeletions(state, id, deleted, project);
 						if ((renamed.size > 0 && state.redirects) || below) await store.write(state);
 					}
-					await persistSelection(state, host, selection, pinned);
+					await persistSelection(state, host, selection, pinned, carryPin);
 				}
 				return { selection, previous, next };
 			});

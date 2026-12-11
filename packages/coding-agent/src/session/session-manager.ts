@@ -91,6 +91,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import { PERSONA_STATE_FILE } from "./definition-artifacts";
 import { type SessionLease, SessionInUseError } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -3169,9 +3170,17 @@ export class SessionManager {
 		if (!this.#storage.deleteSessionWithArtifactsIf) return;
 		try {
 			const artifactsDir = this.getArtifactsDir();
+			const ownArtifactsDir = artifactsDirectoryFor(sessionFile);
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
+				// A resumed process may have saved definitions while this manager still sees only the draft.
+				if (
+					ownArtifactsDir &&
+					(this.#storage.existsSync(path.join(ownArtifactsDir, "agents")) ||
+						this.#storage.existsSync(path.join(ownArtifactsDir, PERSONA_STATE_FILE)))
+				)
+					return false;
 				const onDisk = parseSessionContent(content);
 				return (
 					!onDisk.invalidHeader &&

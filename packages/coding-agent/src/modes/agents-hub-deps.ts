@@ -25,7 +25,7 @@ import {
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import type { PersonaLocation } from "../neopi/persona";
-import { readSessionHeaderId } from "../session/session-loader";
+import { isSessionTranscript, writeSessionDefinition } from "../session/definition-artifacts";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
@@ -109,16 +109,6 @@ async function exists(target: string): Promise<boolean> {
 		if (isEnoent(error)) return false;
 		throw error;
 	}
-}
-
-async function isSessionTranscript(filePath: string): Promise<boolean> {
-	try {
-		if (!(await fs.stat(filePath)).isFile()) return false;
-	} catch (error) {
-		if (isEnoent(error)) return false;
-		throw error;
-	}
-	return (await readSessionHeaderId(filePath)) !== undefined;
 }
 
 export function createAgentsHubDeps(
@@ -492,13 +482,6 @@ export function createAgentsHubDeps(
 				editorContext?.assertTarget?.();
 				await editorContext?.ensureSessionTranscript?.();
 				editorContext?.assertTarget?.();
-				// Another session's guard recognizes this directory only by its companion transcript.
-				const artifacts = sessionDir();
-				const transcript = artifacts ? `${path.resolve(artifacts)}.jsonl` : undefined;
-				if (transcript && !(await isSessionTranscript(transcript)))
-					throw new Error(
-						`Session definitions need this conversation's transcript on disk: ${shortenPath(transcript)} is missing.`,
-					);
 			}
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
@@ -521,36 +504,40 @@ export function createAgentsHubDeps(
 					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
 				);
 			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
-			await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
-			if (!existing) {
-				const sidecar = frontmatterSidecarPath(filePath);
-				for (const target of [filePath, sidecar]) {
-					if (target && (await exists(target)))
-						throw new Error(`Agent file already exists: ${shortenPath(target)}`);
+			const write = async () => {
+				await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
+				if (!existing) {
+					const sidecar = frontmatterSidecarPath(filePath);
+					for (const target of [filePath, sidecar]) {
+						if (target && (await exists(target)))
+							throw new Error(`Agent file already exists: ${shortenPath(target)}`);
+					}
 				}
-			}
-			// Names come from frontmatter, not file names: only a definition the destination scope already owns
-			// collides, including one another scope shadows. The source of a copy lives elsewhere and never does.
-			const duplicate = (discovery.candidates ?? discovery.agents).find(
-				agent =>
-					agent.name === definition.name &&
-					agent.filePath !== undefined &&
-					path.isAbsolute(agent.filePath) &&
-					path.dirname(path.resolve(agent.filePath)) === path.resolve(targetDir) &&
-					path.resolve(agent.filePath) !== path.resolve(filePath),
-			);
-			if (duplicate?.filePath)
-				throw new Error(
-					`A ${scope} agent named ${definition.name} already exists: ${shortenPath(duplicate.filePath)}`,
+				// Names come from frontmatter, not file names: only a definition the destination scope already owns
+				// collides, including one another scope shadows. The source of a copy lives elsewhere and never does.
+				const duplicate = (discovery.candidates ?? discovery.agents).find(
+					agent =>
+						agent.name === definition.name &&
+						agent.filePath !== undefined &&
+						path.isAbsolute(agent.filePath) &&
+						path.dirname(path.resolve(agent.filePath)) === path.resolve(targetDir) &&
+						path.resolve(agent.filePath) !== path.resolve(filePath),
 				);
-			editorContext?.assertTarget?.();
-			await fs.mkdir(targetDir, { recursive: true });
-			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
-			await saveFrontmatterFile(filePath, {
-				frontmatter: agentDefinitionMetadata(definition),
-				body: definition.systemPrompt,
-				document: raw,
-			});
+				if (duplicate?.filePath)
+					throw new Error(
+						`A ${scope} agent named ${definition.name} already exists: ${shortenPath(duplicate.filePath)}`,
+					);
+				editorContext?.assertTarget?.();
+				await fs.mkdir(targetDir, { recursive: true });
+				// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
+				await saveFrontmatterFile(filePath, {
+					frontmatter: agentDefinitionMetadata(definition),
+					body: definition.systemPrompt,
+					document: raw,
+				});
+			};
+			if (scope === "session") await writeSessionDefinition(path.dirname(targetDir), write);
+			else await write();
 			await refresh();
 			return filePath;
 		},
