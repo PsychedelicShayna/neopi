@@ -91,7 +91,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { artifactsDirectoryFor, hasSessionDefinitions } from "./definition-artifacts";
+import { artifactsDirectoryFor, hasSessionDefinitions, writeSessionDefinition } from "./definition-artifacts";
 import { type SessionLease, SessionInUseError } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -2346,7 +2346,7 @@ export class SessionManager {
 	}
 
 	#draftOnlySessionMarkerPath(): string | null {
-		const artifactsDir = this.getArtifactsDir();
+		const artifactsDir = artifactsDirectoryFor(this.#sessionFile);
 		return artifactsDir ? path.join(artifactsDir, DRAFT_ONLY_SESSION_MARKER) : null;
 	}
 
@@ -2652,6 +2652,8 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		this.#draftOnlySessionCleanupArmed =
+			this.#entries.every(isDraftOnlyMetadataEntry) && this.#hasDraftOnlySessionMarker();
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -2995,6 +2997,25 @@ export class SessionManager {
 		await this.#rewriteAtomically();
 	}
 
+	/** Keep a definition-only transcript only while it has a draft, definitions or other durable content. */
+	async ensureDefinitionTranscript(): Promise<void> {
+		const sessionFile = this.#sessionFile;
+		const artifacts = artifactsDirectoryFor(sessionFile);
+		const arm =
+			this.#persist &&
+			sessionFile !== undefined &&
+			artifacts !== null &&
+			!this.#storage.existsSync(sessionFile) &&
+			this.#entries.every(isDraftOnlyMetadataEntry);
+		await this.ensureOnDisk();
+		if (arm && sessionFile === this.#sessionFile) {
+			await writeSessionDefinition(artifacts, async () => {
+				await this.#storage.writeText(path.join(artifacts, DRAFT_ONLY_SESSION_MARKER), "");
+				this.#draftOnlySessionCleanupArmed = true;
+			});
+		}
+	}
+
 	/** Persist this session's transcript as a newly identified NeoPi session. */
 	async persistCopy(
 		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
@@ -3141,8 +3162,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Drop only session files that this manager saw materialized for a draft and
-	 * that still contain no durable conversation or extension state. Explicit
+	 * Drop sessions materialized for a draft or definitions if they still
+	 * contain no durable conversation, definitions or extension state. Explicit
 	 * ensureOnDisk() records (ACP session/new, handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
@@ -3166,20 +3187,24 @@ export class SessionManager {
 		if (!this.#storage.deleteSessionWithArtifactsIf) return;
 		try {
 			const artifactsDir = this.getArtifactsDir();
+			let keptDefinitions = false;
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
 				// A resumed process may have saved definitions while this manager still sees only the draft.
-				if (hasSessionDefinitions(sessionFile, this.#storage)) return false;
+				keptDefinitions = hasSessionDefinitions(sessionFile);
+				if (keptDefinitions) return false;
 				const onDisk = parseSessionContent(content);
+				const header = onDisk.entries[0];
 				return (
 					!onDisk.invalidHeader &&
+					!(header?.type === "session" && header.title?.trim()) &&
 					onDisk.malformedRecords === 0 &&
 					(onDisk.entries.slice(1) as SessionEntry[]).every(isDraftOnlyMetadataEntry)
 				);
 			});
 			if (!deleted) {
-				await this.#clearDraftOnlySessionMarker();
+				if (!keptDefinitions) await this.#clearDraftOnlySessionMarker();
 				this.#draftOnlySessionCleanupArmed = false;
 				return;
 			}
@@ -4907,7 +4932,7 @@ export class SessionManager {
 							path.resolve(session.path) !== breadcrumbFile &&
 							session.cwd &&
 							path.resolve(session.cwd) === resolvedCwd &&
-							!isEmptySession(session, storage),
+							!isEmptySession(session),
 					);
 					if (localSession) {
 						newestInTargetDir = localSession.path;

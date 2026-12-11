@@ -2013,7 +2013,7 @@ export class SelectorController {
 						const manager = this.ctx.session.sessionManager;
 						const dir = this.ctx.session.getSessionDefinitionsDir();
 						if (dir !== undefined && dir === artifactsDirectoryFor(manager.getSessionFile()))
-							await manager.ensureOnDisk();
+							await manager.ensureDefinitionTranscript();
 					},
 					personaLocation,
 					externalEditor: text => {

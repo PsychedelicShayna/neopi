@@ -744,21 +744,22 @@ export async function listAllSessions(
  * prefix is never elided. The picker and `--continue` skip these; every other
  * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
  */
-export function isEmptySession(session: SessionInfo, storage?: SessionStorage): boolean {
+export function isEmptySession(session: SessionInfo): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;
 	if ((session.assistantTurns ?? 1) > 0) return false;
 	if (sanitizeSessionName(session.title)) return false;
 	if (sanitizeSessionName(session.firstMessage === "(no messages)" ? undefined : session.firstMessage)) return false;
-	return !hasSessionDefinitions(session.path, storage);
+	try {
+		return !hasSessionDefinitions(session.path);
+	} catch {
+		// An unreadable definition store isn't known to be empty; leave it reachable for recovery.
+		return false;
+	}
 }
 
 /** Picker-facing view of a session list: empties dropped, pinned sessions kept. */
-export function filterSessionsForPicker(
-	sessions: SessionInfo[],
-	pinnedIds: ReadonlySet<string>,
-	storage?: SessionStorage,
-): SessionInfo[] {
-	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session, storage));
+export function filterSessionsForPicker(sessions: SessionInfo[], pinnedIds: ReadonlySet<string>): SessionInfo[] {
+	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session));
 }
 
 /**
@@ -876,7 +877,7 @@ async function pickerListing(
 			bucketReadError !== undefined && transcriptReadError !== undefined
 				? `${bucketReadError}; ${transcriptReadError}`
 				: (bucketReadError ?? transcriptReadError);
-		return { sessions: filterSessionsForPicker(scanned, pinnedIds, storage), readError };
+		return { sessions: filterSessionsForPicker(scanned, pinnedIds), readError };
 	})();
 	if (sessions.length === 0) return { ...(await complete), complete };
 	// A caller can leave before observing the full scan (e.g. switch scope
@@ -961,9 +962,8 @@ export async function findMostRecentNonEmptySession(
 	// prefix is never skipped.
 	const sessions = await scanSessionDir(sessionDir, storage, true);
 	return (
-		sessions.find(
-			session => !session.inUse && !exclude?.has(path.resolve(session.path)) && !isEmptySession(session, storage),
-		)?.path ?? null
+		sessions.find(session => !session.inUse && !exclude?.has(path.resolve(session.path)) && !isEmptySession(session))
+			?.path ?? null
 	);
 }
 
@@ -1649,7 +1649,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 	for (const { file, stat } of files) {
 		if (sessions.length >= query.limit) break;
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (info && !isEmptySession(info, storage)) sessions.push(info);
+		if (info && !isEmptySession(info)) sessions.push(info);
 	}
 	return sessions;
 }
@@ -1690,7 +1690,7 @@ export async function listRecentProjects(
 		if (projects.length >= limit) break;
 		for (const { file, stat } of files) {
 			const info = await scanSessionFile(file, storage, true, stat);
-			if (!info || isEmptySession(info, storage)) continue;
+			if (!info || isEmptySession(info)) continue;
 			if (info.cwd && !listed.has(info.cwd)) {
 				listed.add(info.cwd);
 				projects.push({ cwd: info.cwd, sessionCount: files.length, latest: info });
@@ -1742,7 +1742,7 @@ export async function getRecentSessions(
 			continue;
 		}
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (!info || isEmptySession(info, storage)) continue;
+		if (!info || isEmptySession(info)) continue;
 		const title = sanitizeSessionName(info.title);
 		if (useIndex && title && info.id) recordSessionTitle(info.id, title);
 		recent.push({ path: file, name: sessionDisplayName(info), timeAgo: formatTimeAgo(info.modified) });

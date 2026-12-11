@@ -32,8 +32,14 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { getAgentDir, getProjectAgentDir, getProjectDir, withFileLock } from "@oh-my-pi/pi-utils";
-import type { AgentSessionManagerHandle, AgentViewSessionManager } from "../session/agent-session-handle";
-import { artifactsDirectoryFor, PERSONA_STATE_FILE, writeSessionDefinition } from "../session/definition-artifacts";
+import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
+import {
+	artifactsDirectoryFor,
+	PERSONA_STATE_FILE,
+	readSessionDefinitionDirectory,
+	writeSessionDefinition,
+} from "../session/definition-artifacts";
+import type { SessionManager } from "../session/session-manager";
 import { isRecord, isStringRecord, JsonStateStore } from "./json-state";
 
 export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";
@@ -102,7 +108,7 @@ export type SessionPersonaLocation = PersonaLocation & { sessionId: string };
 
 /** Locate a session's persona scopes from its manager. */
 export function sessionPersonaLocation(
-	manager: AgentSessionManagerHandle & Partial<Pick<AgentViewSessionManager, "ensureOnDisk">>,
+	manager: AgentSessionManagerHandle & Partial<Pick<SessionManager, "ensureDefinitionTranscript">>,
 ): SessionPersonaLocation {
 	const sessionId = manager.getSessionId();
 	const sessionFile = manager.getSessionFile();
@@ -119,7 +125,7 @@ export function sessionPersonaLocation(
 							throw new Error("The Persona session changed; reopen /persona before saving.");
 					};
 					assertTarget();
-					await manager.ensureOnDisk?.();
+					await manager.ensureDefinitionTranscript?.();
 					assertTarget();
 				}
 			: undefined,
@@ -316,6 +322,10 @@ export function createPersonaFeature(
 		location: PersonaLocation | undefined,
 	): Promise<Record<string, PersonaDefinition>> {
 		if (scope === "global") return (await store.read()).personas;
+		if (scope === "session" && location?.sessionDir) {
+			const owned = await readSessionDefinitionDirectory(location.sessionDir);
+			return owned ? (await new PersonaStore(nodePath.join(owned, PERSONA_STATE_FILE)).read()).personas : {};
+		}
 		const scoped = scopeStore(scope, location);
 		if (scoped) return (await scoped.read()).personas;
 		return { ...(memory.get(location?.sessionId ?? "") ?? {}) };
@@ -368,11 +378,13 @@ export function createPersonaFeature(
 		definition: PersonaDefinition,
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
+		forWrite = false,
 	): Promise<string> {
 		if (definition.source.kind === "inline") {
 			if (!definition.source.content.trim()) throw new Error("persona content is empty");
 			return definition.source.content;
 		}
+		if (forWrite && scope === "session") await location?.ensureSessionTranscript?.();
 		return fileInstructions(definition.source.path, scope, location);
 	}
 
@@ -390,7 +402,9 @@ export function createPersonaFeature(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
 	): Promise<string> {
-		const root = await fs.realpath(fileRoot(scope, location));
+		const scopeRoot = fileRoot(scope, location);
+		const root = scope === "session" ? await readSessionDefinitionDirectory(scopeRoot) : await fs.realpath(scopeRoot);
+		if (!root) throw new Error("Session persona files need their own saved transcript and artifact directory");
 		const candidate = await fs.realpath(nodePath.resolve(root, filePath));
 		const rel = nodePath.relative(root, candidate);
 		if (rel === "" || rel.startsWith("..") || nodePath.isAbsolute(rel))
@@ -942,7 +956,7 @@ export function createPersonaFeature(
 			validName(name);
 			await settleBeforeEdit(options);
 			const scope = options?.scope ?? "global";
-			await source(definition, scope, options);
+			await source(definition, scope, options, true);
 			await updateScope(scope, options, personas => {
 				if (Object.hasOwn(personas, name)) throw new Error(`Persona already exists: ${name}`);
 				personas[name] = definition;
@@ -953,7 +967,7 @@ export function createPersonaFeature(
 			validName(name);
 			await settleBeforeEdit(options);
 			const scope = options?.scope ?? "global";
-			await source(definition, scope, options);
+			await source(definition, scope, options, true);
 			await updateScope(scope, options, personas => {
 				if (!Object.hasOwn(personas, name)) throw new Error(`Unknown persona: ${name}`);
 				personas[name] = definition;
@@ -976,7 +990,7 @@ export function createPersonaFeature(
 			for (const [name, definition] of Object.entries(personas)) {
 				validName(name);
 				try {
-					await source(definition, scope, host);
+					await source(definition, scope, host, true);
 				} catch (error) {
 					throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
 				}

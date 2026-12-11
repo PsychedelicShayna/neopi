@@ -27,6 +27,7 @@ import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
 import { pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { listOmpExtensionRoots } from "../discovery/omp-extension-roots";
+import { readSessionDefinitionDirectory } from "../session/definition-artifacts";
 import { loadBundledAgents, parseAgent } from "./agents";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 import type { AgentDefinition } from "./types";
@@ -59,6 +60,7 @@ export function sessionAgentsDir(sessionDir: string): string {
 }
 
 interface AgentDirectory {
+	readDir?: string;
 	dir: string;
 	source: AgentSource;
 	ignoreModel?: boolean;
@@ -67,17 +69,24 @@ interface AgentDirectory {
 /**
  * Load agents from a directory.
  */
-async function loadAgentsFromDir({ dir, source, ignoreModel }: AgentDirectory): Promise<AgentDefinition[]> {
-	const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+async function loadAgentsFromDir({
+	dir,
+	readDir = dir,
+	source,
+	ignoreModel,
+}: AgentDirectory): Promise<AgentDefinition[]> {
+	const entries = await fs.readdir(readDir, { withFileTypes: true }).catch(() => []);
 	const files = entries
 		.filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
 		.sort((a, b) => a.name.localeCompare(b.name))
 		.map(file => {
 			const filePath = path.join(dir, file.name);
+			const readPath = readDir === dir ? filePath : path.join(readDir, file.name);
 			return fs
-				.readFile(filePath, "utf-8")
+				.readFile(readPath, "utf-8")
 				.then(content => {
-					const agent = parseAgent(filePath, content, source, "warn");
+					const agent = parseAgent(readPath, content, source, "warn");
+					agent.filePath = filePath;
 					if (ignoreModel) agent.model = undefined;
 					return agent;
 				})
@@ -125,7 +134,8 @@ export async function discoverAgents(
 
 	const orderedDirs: AgentDirectory[] = [];
 	const sessionDir = options.sessionDir ? sessionAgentsDir(options.sessionDir) : null;
-	if (sessionDir) orderedDirs.push({ dir: sessionDir, source: "session" });
+	const owned = options.sessionDir ? await readSessionDefinitionDirectory(options.sessionDir) : undefined;
+	if (sessionDir && owned) orderedDirs.push({ dir: sessionDir, readDir: sessionAgentsDir(owned), source: "session" });
 	const project = projectDirs[0];
 	if (project) orderedDirs.push({ dir: project.path, source: "project" });
 	const user = userDirs[0];

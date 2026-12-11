@@ -821,6 +821,7 @@ describe("controller menu timeline", () => {
 				const projectAStore = variant === "persona" ? personaStore() : undefined;
 				if (variant === "persona") {
 					settings.writeScopeValue(cfgSettingsDefaultScope, "session", "global");
+					await manager.ensureOnDisk();
 					await projectAStore!.write({
 						schemaVersion: 1,
 						personas: { alpha: { mode: "append", source: { kind: "inline", content: "A only" } } },
