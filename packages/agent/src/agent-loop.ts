@@ -509,13 +509,42 @@ function snapshotAssistantMessageIncremental(
 			content[openIndex] = snapshotAssistantContentBlock(liveContent[openIndex]!);
 		}
 	}
+	const liveUsage = live.usage;
+	const prevUsage = prev.usage;
+	const usage =
+		liveUsage.input === prevUsage.input &&
+		liveUsage.output === prevUsage.output &&
+		liveUsage.cacheRead === prevUsage.cacheRead &&
+		liveUsage.cacheWrite === prevUsage.cacheWrite &&
+		liveUsage.totalTokens === prevUsage.totalTokens &&
+		liveUsage.contextTokens === prevUsage.contextTokens &&
+		liveUsage.premiumRequests === prevUsage.premiumRequests &&
+		liveUsage.reasoningTokens === prevUsage.reasoningTokens &&
+		liveUsage.billedUsd === prevUsage.billedUsd &&
+		liveUsage.orchestration === undefined &&
+		prevUsage.orchestration === undefined &&
+		liveUsage.cttl === undefined &&
+		prevUsage.cttl === undefined &&
+		liveUsage.server === undefined &&
+		prevUsage.server === undefined &&
+		liveUsage.credits === undefined &&
+		prevUsage.credits === undefined &&
+		liveUsage.speech === undefined &&
+		prevUsage.speech === undefined &&
+		liveUsage.cost.input === prevUsage.cost.input &&
+		liveUsage.cost.output === prevUsage.cost.output &&
+		liveUsage.cost.cacheRead === prevUsage.cost.cacheRead &&
+		liveUsage.cost.cacheWrite === prevUsage.cost.cacheWrite &&
+		liveUsage.cost.total === prevUsage.cost.total
+			? prevUsage
+			: {
+					...liveUsage,
+					cost: { ...liveUsage.cost },
+				};
 	return {
 		...live,
 		content,
-		usage: {
-			...live.usage,
-			cost: { ...live.usage.cost },
-		},
+		usage,
 		disabledFeatures: live.disabledFeatures ? [...live.disabledFeatures] : undefined,
 		toolCallAbortMessages: live.toolCallAbortMessages ? { ...live.toolCallAbortMessages } : undefined,
 	};

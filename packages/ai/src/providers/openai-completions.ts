@@ -1089,6 +1089,7 @@ const streamOpenAICompletionsOnce = (
 			type OpenAIStreamBlock = TextContent | ThinkingContent | ToolCallStreamBlock;
 			const pendingToolCallBlocks: ToolCallStreamBlock[] = [];
 			const toolCallBlockByIndex = new Map<number, ToolCallStreamBlock>();
+			const toolCallBlockById = new Map<string, ToolCallStreamBlock>();
 			// Blocks born from an unkeyed multi-entry `tool_calls` array (no `id`,
 			// no `index`), tracked by array offset so continuation chunks that omit
 			// the entry name still route back to the sibling created earlier
@@ -1141,6 +1142,9 @@ const streamOpenAICompletionsOnce = (
 						toolCallBlockByIndex.delete(block.streamIndex);
 					}
 					delete block.streamIndex;
+				}
+				if (block.id && toolCallBlockById.get(block.id) === block) {
+					toolCallBlockById.delete(block.id);
 				}
 				const pendingIndex = pendingToolCallBlocks.indexOf(block);
 				if (pendingIndex >= 0) pendingToolCallBlocks.splice(pendingIndex, 1);
@@ -1632,9 +1636,7 @@ const streamOpenAICompletionsOnce = (
 							// a different id *and* a `function.name`. Some gateways (Gemini) stream every
 							// parallel call at `index: 0` with distinct ids; others mint a fresh id per
 							// argument fragment of one call, but only the opening fragment carries a name.
-							let block = toolCall.id
-								? pendingToolCallBlocks.find(candidate => candidate.id === toolCall.id)
-								: undefined;
+							let block = toolCall.id ? toolCallBlockById.get(toolCall.id) : undefined;
 							const indexedBlock = streamIndex !== undefined ? toolCallBlockByIndex.get(streamIndex) : undefined;
 							if (!block && indexedBlock && (!toolCall.id || !indexedBlock.id || !incomingName)) {
 								block = indexedBlock;
@@ -1665,6 +1667,7 @@ const streamOpenAICompletionsOnce = (
 									streamIndex,
 								};
 								if (streamIndex !== undefined) toolCallBlockByIndex.set(streamIndex, block);
+								if (block.id) toolCallBlockById.set(block.id, block);
 								pendingToolCallBlocks.push(block);
 								currentBlock = block;
 								pushContentBlock(block);
@@ -1688,7 +1691,13 @@ const streamOpenAICompletionsOnce = (
 								}
 							}
 
-							if (toolCall.id) block.id = toolCall.id;
+							if (toolCall.id && block.id !== toolCall.id) {
+								if (block.id && toolCallBlockById.get(block.id) === block) {
+									toolCallBlockById.delete(block.id);
+								}
+								block.id = toolCall.id;
+								toolCallBlockById.set(toolCall.id, block);
+							}
 							if (incomingName) block.name = incomingName;
 							const extraContent = getGeminiThoughtSignatureExtraContent(Reflect.get(toolCall, "extra_content"));
 							if (extraContent) {
