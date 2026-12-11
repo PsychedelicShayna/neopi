@@ -867,11 +867,17 @@ export class SessionChronicler {
 			if (gen !== this.#generation) return;
 			this.#blinded = hasOpenBlind(metadata);
 			const visible = chroniclerVisibleEntryIds(scan.orderedEntries, metadata);
-			scan = {
-				...scan,
-				entries: scan.entries.filter(entry => visible.has(entry.id)),
-				entryIds: new Set([...scan.entryIds].filter(id => visible.has(id))),
-			};
+			if (visible.size < scan.orderedEntries.length) {
+				const filteredIds = new Set<string>();
+				for (const id of scan.entryIds) {
+					if (visible.has(id)) filteredIds.add(id);
+				}
+				scan = {
+					...scan,
+					entries: scan.entries.filter(entry => visible.has(entry.id)),
+					entryIds: filteredIds,
+				};
+			}
 			if (this.#blinded) return;
 		} catch (error) {
 			if (gen !== this.#generation) return;
@@ -930,8 +936,10 @@ export class SessionChronicler {
 
 			if (
 				!scan.forceFlush &&
-				this.#serializedChars(unseen) <
-					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings)
+				!this.#meetsSerializedChars(
+					unseen,
+					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings),
+				)
 			)
 				return;
 
@@ -940,10 +948,14 @@ export class SessionChronicler {
 		}
 	}
 
-	#serializedChars(entries: readonly ChronicleEntry[]): number {
+	#meetsSerializedChars(entries: readonly ChronicleEntry[], threshold: number): boolean {
+		if (threshold <= 0) return true;
 		let total = 0;
-		for (const entry of entries) total += JSON.stringify(entry.message).length;
-		return total;
+		for (const entry of entries) {
+			total += JSON.stringify(entry.message).length;
+			if (total >= threshold) return true;
+		}
+		return false;
 	}
 
 	// ---- one capture pass -------------------------------------------------
@@ -1178,16 +1190,16 @@ export class SessionChronicler {
 			const storedLocal = tokenizer.countMessages(stored, { excludeEncryptedReasoning: true });
 			const storedProvider = estimateTranscriptTokens(stored, tokenizer, { excludeEncryptedReasoning: true });
 
-			let prefixCount = Math.min(
+			const maxPrefixCount = Math.min(
 				captureSettings.cfgChroniclerCapturePrefixEntries.get(this.#host.settings),
 				unseen.length,
 			);
-			let listingCount = Math.min(
+			const maxListingCount = Math.min(
 				captureSettings.cfgChroniclerCaptureBeatListing.get(this.#host.settings),
 				beats.length,
 			);
 
-			while (true) {
+			const measure = (prefixCount: number, listingCount: number) => {
 				const entries = unseen.slice(0, prefixCount);
 				const listing = beats.slice(beats.length - listingCount);
 				const framed = this.#renderFramed(binding, entries, listing, beats.length - listing.length, carry);
@@ -1199,20 +1211,58 @@ export class SessionChronicler {
 					content: [{ type: "text", text: requestText }],
 					timestamp: Date.now(),
 				});
-				const localTotal = systemTokens + toolTokens + storedLocal + incoming;
-				const providerTotal = storedProvider + incoming;
+				const fits = Math.max(systemTokens + toolTokens + storedLocal + incoming, storedProvider + incoming) <= budget;
+				return { fits, entries, requestText };
+			};
 
-				if (Math.max(localTotal, providerTotal) <= budget) return { kind: "ok", entries, requestText };
-				if (listingCount > 0) {
-					listingCount -= 1;
-					continue;
+			// Fast path: full prefix + full beat listing fits on the first try.
+			const full = measure(maxPrefixCount, maxListingCount);
+			if (full.fits) return { kind: "ok", entries: full.entries, requestText: full.requestText };
+
+			// Step 1: keep maxPrefixCount, binary-search largest fitting listingCount in [0, maxListingCount - 1].
+			if (maxListingCount > 0) {
+				const zeroListing = measure(maxPrefixCount, 0);
+				if (zeroListing.fits) {
+					let best = zeroListing;
+					let lo = 1;
+					let hi = maxListingCount - 1;
+					while (lo <= hi) {
+						const mid = (lo + hi) >>> 1;
+						const probe = measure(maxPrefixCount, mid);
+						if (probe.fits) {
+							best = probe;
+							lo = mid + 1;
+						} else {
+							hi = mid - 1;
+						}
+					}
+					return { kind: "ok", entries: best.entries, requestText: best.requestText };
 				}
-				if (!rebuilt && stored.length > 0) break;
-				if (prefixCount > 1) {
-					prefixCount -= 1;
-					continue;
+			}
+
+			// Step 2: if conversation can be rebuilt, try rebuilding before shrinking prefixCount.
+			if (!rebuilt && stored.length > 0) {
+				this.#rebuildConversation(binding);
+				rebuilt = true;
+				continue;
+			}
+
+			// Step 3: with listingCount = 0, binary-search largest fitting prefixCount in [1, maxPrefixCount - 1].
+			if (maxPrefixCount > 1) {
+				let best: { entries: ChronicleEntry[]; requestText: string } | undefined;
+				let lo = 1;
+				let hi = maxPrefixCount - 1;
+				while (lo <= hi) {
+					const mid = (lo + hi) >>> 1;
+					const probe = measure(mid, 0);
+					if (probe.fits) {
+						best = probe;
+						lo = mid + 1;
+					} else {
+						hi = mid - 1;
+					}
 				}
-				break;
+				if (best) return { kind: "ok", entries: best.entries, requestText: best.requestText };
 			}
 
 			if (!rebuilt && binding.agent.state.messages.length > 0) {

@@ -83,6 +83,17 @@ export function chroniclerVisibleEntryIds(
 	entries: readonly { readonly id: string }[],
 	metadata: ChroniclerBlindMetadata,
 ): ReadonlySet<string> {
+	if (metadata.spans.length === 0) {
+		const visible = new Set<string>();
+		for (let index = 0; index < entries.length; index++) {
+			const id = entries[index]!.id;
+			if (visible.has(id)) {
+				throw new ChroniclerBlindMetadataError("Duplicate session entry IDs; Chronicler capture is blocked");
+			}
+			visible.add(id);
+		}
+		return visible;
+	}
 	const positions = new Map<string, number>();
 	for (let index = 0; index < entries.length; index++) {
 		const id = entries[index]!.id;
@@ -97,5 +108,10 @@ export function chroniclerVisibleEntryIds(
 		if (start === undefined || (end !== undefined && end < start)) return new Set();
 		for (let index = start + 1; index <= (end ?? entries.length - 1); index++) hidden.add(entries[index]!.id);
 	}
-	return new Set(entries.filter(entry => !hidden.has(entry.id)).map(entry => entry.id));
+	const visible = new Set<string>();
+	for (let index = 0; index < entries.length; index++) {
+		const id = entries[index]!.id;
+		if (!hidden.has(id)) visible.add(id);
+	}
+	return visible;
 }

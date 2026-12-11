@@ -171,14 +171,31 @@ export async function outlineWindow(
 	const target = TARGET_SHARE * n;
 	// Unfold largest first: containers over OPEN_ALWAYS lines always open one level; others while the outline stays
 	// under twice the target (then the target).
+	// Maintain unfoldable candidates sorted descending by size so each step
+	// inserts newly exposed children in order instead of re-sorting all folded blocks.
+	const candidates = roots.filter(b => b.children.length > 0).sort((a, b) => size(b) - size(a));
 	for (;;) {
-		const candidates = [...folded].filter(b => b.children.length).sort((a, b) => size(b) - size(a));
 		let opened = false;
-		for (const b of candidates) {
+		for (let idx = 0; idx < candidates.length; idx++) {
+			const b = candidates[idx]!;
 			const after = visible + (size(b) - 1) - b.children.reduce((s, c) => s + size(c) - 1, 0);
 			if (after > (visible < target ? 2 * target : target) && size(b) <= OPEN_ALWAYS) continue;
 			folded.delete(b);
-			for (const c of b.children) folded.add(c);
+			candidates.splice(idx, 1);
+			for (const c of b.children) {
+				folded.add(c);
+				if (c.children.length > 0) {
+					const cSize = size(c);
+					let pos = candidates.length;
+					for (let k = 0; k < candidates.length; k++) {
+						if (size(candidates[k]!) < cSize) {
+							pos = k;
+							break;
+						}
+					}
+					candidates.splice(pos, 0, c);
+				}
+			}
 			visible = after;
 			opened = true;
 			break;

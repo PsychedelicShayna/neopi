@@ -119,17 +119,29 @@ export interface RunChainOptions {
  * most recent turns.
  */
 function fitTranscript(messages: readonly AgentMessage[], budget: number, tokenizer: Tokenizer): string {
+	if (messages.length === 0) return "";
 	const render = (start: number) =>
 		formatSessionHistoryMarkdown(messages.slice(start) as unknown[], TRANSCRIPT_FORMAT).trim();
+	// Fast path: when the full transcript already fits the budget, avoid log2(N) renders.
+	const full = render(0);
+	if (tokenizer.countTokens(full) <= budget) return full;
 	// Smallest start index whose rendering fits; rendering size only shrinks as start grows.
-	let low = 0;
+	let low = 1;
 	let high = messages.length;
+	let bestIndex = messages.length;
+	let bestRendered = "";
 	while (low < high) {
 		const mid = (low + high) >>> 1;
-		if (tokenizer.countTokens(render(mid)) <= budget) high = mid;
-		else low = mid + 1;
+		const rendered = render(mid);
+		if (tokenizer.countTokens(rendered) <= budget) {
+			bestIndex = mid;
+			bestRendered = rendered;
+			high = mid;
+		} else {
+			low = mid + 1;
+		}
 	}
-	return low < messages.length ? render(low) : "";
+	return bestIndex === low ? bestRendered : low < messages.length ? render(low) : "";
 }
 
 /** A boundary token that occurs in none of `texts`, so embedded tag-like text cannot close a block. */
