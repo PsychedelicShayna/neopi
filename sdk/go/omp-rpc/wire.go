@@ -497,6 +497,7 @@ type Usage struct {
 	Cttl            map[string]json.RawMessage `json:"cttl,omitempty"`
 	Server          map[string]json.RawMessage `json:"server,omitempty"`
 	Credits         map[string]json.RawMessage `json:"credits,omitempty"`
+	Speech          map[string]json.RawMessage `json:"speech,omitempty"`
 	BilledUsd       *float64                   `json:"billedUsd,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
@@ -523,6 +524,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("cttl", &out.Cttl)
 	d.optional("server", &out.Server)
 	d.optional("credits", &out.Credits)
+	d.optional("speech", &out.Speech)
 	d.optional("billedUsd", &out.BilledUsd)
 	out.Extra = d.rest()
 	if d.err != nil {

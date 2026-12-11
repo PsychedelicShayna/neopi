@@ -1,5 +1,5 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
-import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -193,7 +193,7 @@ export class STTController {
 	/** Transcribe a complete wake recording once, using the same dictation role. */
 	async transcribeRecording(audio: Float32Array, signal: AbortSignal): Promise<string> {
 		const model = this.#resolveCandidate()?.model;
-		if (model?.api === "openai-transcriptions" || model?.api === "xai-stt") {
+		if (model && isTranscriptionApi(model.api)) {
 			const file = new WavFileRecorder();
 			try {
 				file.append(audio);
@@ -311,7 +311,7 @@ export class STTController {
 			if (qualified) options.showWarning(`Dictation model ${qualified} not found; using the built-in local model`);
 		}
 		let model = first?.model;
-		if (model?.api === "openai-transcriptions" || model?.api === "xai-stt") {
+		if (model && isTranscriptionApi(model.api)) {
 			this.#startBuffered(editor, options, model);
 			return;
 		}
@@ -327,7 +327,7 @@ export class STTController {
 			options.showWarning("No dictation model matches the active session provider in offline mode.");
 			return;
 		}
-		if (model?.api === "openai-transcriptions" || model?.api === "xai-stt") {
+		if (model && isTranscriptionApi(model.api)) {
 			this.#startBuffered(editor, options, model);
 			return;
 		}

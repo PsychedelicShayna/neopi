@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added AssemblyAI, ElevenLabs and Soniox transcription and speech transports; each call reports the billed audio seconds or characters and its USD cost.
 - Auth-gateway scoped clients can carry money caps per day, week, month or all time, combined or split into input and output dollars, enforced before any upstream call with 429 `insufficient_quota`; capped clients are refused models without price data. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - Auth-gateway serves an owner-only `/admin` page for keys, grants, budgets, usage, refusal reasons, a would-allow check, and a measure-only account-drain report. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - The owner-only proxy drain API uses existing quota polls, distinguishes scheduled, partial, and model-family resets, and forecasts usage for current credentials. Carried or inferred quota values do not count as new readings. Interrupted requests and recovered video jobs are not mistaken for outside usage. Forecasts do not enforce quotas. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))

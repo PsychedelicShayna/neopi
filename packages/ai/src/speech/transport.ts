@@ -1,5 +1,5 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, SpeechUsage, Usage } from "@oh-my-pi/pi-catalog/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
@@ -9,6 +9,21 @@ const SPEECH_TIMEOUT_MS = 60_000;
 
 export class SpeechApiError extends AIError.ProviderHttpError {
 	override readonly name = "SpeechApiError";
+}
+
+/** Usage for a speech call billed by audio duration or characters, priced with the model's speech rates. */
+export function speechUsage(model: Model<Api>, speech: SpeechUsage): Usage {
+	const usage: Usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		speech,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	calculateCost(model, usage);
+	return usage;
 }
 
 export async function postSpeechRequest(

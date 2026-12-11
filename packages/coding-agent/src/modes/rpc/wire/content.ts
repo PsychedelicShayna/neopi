@@ -81,6 +81,7 @@ export const messageDefs = {
 		"cttl?": JSON_OBJECT,
 		"server?": JSON_OBJECT,
 		"credits?": JSON_OBJECT,
+		"speech?": JSON_OBJECT,
 		"billedUsd?": "number",
 		cost: "UsageCost",
 	},

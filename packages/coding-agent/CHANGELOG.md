@@ -17,6 +17,7 @@
 
 ### Added
 
+- Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.

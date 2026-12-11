@@ -1566,6 +1566,11 @@
 					"properties": {},
 					"additionalProperties": {}
 				},
+				"speech": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
 				"billedUsd": {
 					"type": "number"
 				}

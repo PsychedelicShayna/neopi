@@ -328,6 +328,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 			cacheRead: patch.cost.cacheRead ?? base.cost.cacheRead,
 			cacheWrite: patch.cost.cacheWrite ?? base.cost.cacheWrite,
 			...(longContext ? { longContext } : {}),
+			...(base.cost.speech ? { speech: base.cost.speech } : {}),
 		};
 	}
 	let compat: ModelSpec<Api>["compat"];
