@@ -304,6 +304,8 @@ export class LiveSessionController {
 	readonly #dictationRecording: () => boolean;
 	/** The live user turn that began while composer dictation recorded; latched through its final. */
 	#dictationTurnOpen = false;
+	/** Recognized text of the open dictation turn, assembled across chunks for the barge-in check. */
+	#dictationText = "";
 	readonly #handoffTranscript = new LiveHandoffTranscript();
 	readonly #codexInstructions: string | undefined;
 	#transcriptFlush: Promise<void> | undefined;
@@ -322,6 +324,12 @@ export class LiveSessionController {
 		| {
 				event: Extract<LiveServerEvent, { type: "delegation.created" }>;
 				directAnswerTurn?: number;
+				/** The voice agent's reply ended while this event was parked: on replay there is nothing to wait for. */
+				replyEnded?: boolean;
+				/** Last operator ledger turn when the event was parked; later turns with words can barge in. */
+				afterTurn?: number;
+				/** Last operator ledger turn when the reply ended; turns begun by then may still barge in. */
+				endTurn?: number;
 		  }
 		| undefined;
 	readonly #transcriptKeywords: (() => { submit: string; force: string; silenceMs: number }) | undefined;
@@ -797,7 +805,21 @@ export class LiveSessionController {
 			event.type === "output_audio.delta" ||
 			(event.type === "turn.done" && event.turn.role === "assistant");
 		if (event.type === "delegation.created" && this.#voiceTurnBlocked()) {
-			this.#deferredVoiceDelegation = { event };
+			const parked = this.#deferredVoiceDelegation;
+			const afterTurn = parked?.afterTurn ?? 0;
+			// A second delegate without new words keeps the parked one, as it would a held one.
+			if (parked?.event.item.id === event.item.id) return;
+			if (
+				parked &&
+				serverCreated &&
+				parked.directAnswerTurn === undefined &&
+				!this.#turnsWhere(turn => turn.turn > afterTurn && turn.claim === undefined && hasSpeechWords(turn.text))
+					.length
+			) {
+				this.#sendDelegationResult(event.item.id, false);
+				return;
+			}
+			this.#deferredVoiceDelegation = { event, afterTurn: this.#userLedgerTurn };
 			return;
 		}
 		if (assistantOutput && this.#voiceOutputBlocked()) {
@@ -814,6 +836,7 @@ export class LiveSessionController {
 			case "output_audio.delta":
 				// Remote calls report no output level; wire audio starts the voice agent's response
 				// as a loud output window does, until its turn.done.
+				this.#noteSpeechOnset();
 				this.#noteResponseStart();
 				break;
 			case "session.updated":
@@ -827,6 +850,7 @@ export class LiveSessionController {
 				break;
 			case "output_transcript.added":
 				this.#handoffTranscript.delta("assistant", event.item.text);
+				this.#noteSpeechOnset();
 				this.#noteResponseStart();
 				this.#addTranscript("assistant", event.item.text);
 				break;
@@ -928,8 +952,13 @@ export class LiveSessionController {
 		}
 
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
+		// While a handoff is held, only actual words can authorize taking it over; a finalized
+		// `[noise]` turn stays part of the exchange.
+		const held = this.#pendingDelegation?.speechHold !== undefined;
 		const newOperatorWork =
-			this.#turnsWhere(turn => this.#mayDelegateTurn(turn) && turn.claim === undefined).length > 0;
+			this.#turnsWhere(
+				turn => this.#mayDelegateTurn(turn) && turn.claim === undefined && (!held || hasSpeechWords(turn.text)),
+			).length > 0;
 		if (!newOperatorWork) {
 			// A delegation carries only the operator's words; the voice model's own text is never delivered.
 			this.#sendDelegationResult(event.item.id, false);
@@ -992,8 +1021,12 @@ export class LiveSessionController {
 		this.#refreshAudioPhase();
 		if (speechHold) {
 			if (speechHold === previousPending?.speechHold) this.#speechHoldGeneration = generation;
-			else if (speechHold === "onset") this.#armSpeechHold(generation, SPEECH_ONSET_GRACE_MS);
-			else this.#speechHoldGeneration = generation;
+			else {
+				// A fresh hold never inherits a timer left by a discarded handoff.
+				this.#clearSpeechHold();
+				if (speechHold === "onset") this.#armSpeechHold(generation, SPEECH_ONSET_GRACE_MS);
+				else this.#speechHoldGeneration = generation;
+			}
 			return;
 		}
 		// A forced or local handoff that superseded a held one leaves no hold behind.
@@ -1078,6 +1111,11 @@ export class LiveSessionController {
 
 	/** The voice agent's turn.done: release, or briefly settle when the operator may be talking over it. */
 	#noteUtteranceEnd(): void {
+		const parked = this.#deferredVoiceDelegation;
+		if (parked && !parked.replyEnded) {
+			parked.replyEnded = true;
+			parked.endTurn = this.#userLedgerTurn;
+		}
 		const pending = this.#pendingDelegation;
 		if (!pending?.speechHold || pending.speechHold === "settling") return;
 		const tail = this.#tailTurn();
@@ -1119,6 +1157,28 @@ export class LiveSessionController {
 			return;
 		}
 		if (final && pending.speechHold === "settling") this.#releaseSpeechHold();
+	}
+
+	/**
+	 * Barge-in on a server delegation still parked by Hold or the quiet floor: words in a turn begun
+	 * after it was parked and before the voice agent's reply ended cancel it as they would a held one.
+	 */
+	#noteParkedSpeech(turn: UserLedgerTurn): void {
+		const parked = this.#deferredVoiceDelegation;
+		if (
+			!parked ||
+			parked.directAnswerTurn !== undefined ||
+			turn.turn <= (parked.afterTurn ?? 0) ||
+			(parked.endTurn !== undefined && turn.turn > parked.endTurn) ||
+			this.#delegationTiming() !== "after-speech" ||
+			!this.#delegationBargeIn() ||
+			!this.#serverDelegationIds.has(parked.event.item.id) ||
+			!hasSpeechWords(turn.text)
+		)
+			return;
+		this.#deferredVoiceDelegation = undefined;
+		this.#seenDelegationIds.add(parked.event.item.id);
+		this.#sendDelegationResult(parked.event.item.id, true);
 	}
 
 	/** Tell the voice model that its delegation `id` delivered nothing: interrupted, or no new words. */
@@ -1469,7 +1529,6 @@ export class LiveSessionController {
 	 * handoff. Classified once per response, before output releases any held context.
 	 */
 	#noteResponseStart(): void {
-		this.#noteSpeechOnset();
 		if (this.#responding) return;
 		this.#responding = true;
 		// The response consumes the context sent before it; context sent during it counts for the next.
@@ -2007,7 +2066,9 @@ export class LiveSessionController {
 				this.#rejectDirectDelegation(delegation.event.item.id, turn.text);
 			}
 		} else if (delegation && this.#turnsWhere(turn => !turn.blocked && turn.claim === undefined).length > 0) {
-			void this.#handleDelegation(delegation.event, false, true).catch(cause => this.#reportFailure(toError(cause)));
+			void this.#handleDelegation(delegation.event, false, delegation.replyEnded === true).catch(cause =>
+				this.#reportFailure(toError(cause)),
+			);
 		} else if (this.#suppressedResponse) {
 			// Only speech addressed to Iris is hers to answer; other pending speech waits for a handoff.
 			const turns = this.#turnsWhere(
@@ -2270,9 +2331,12 @@ export class LiveSessionController {
 		// still hears them. Earlier pending speech is untouched.
 		const startsTurn = !this.#tailTurn() || this.#tailTurn()!.final;
 		if (this.#dictationTurnOpen || (normalized && startsTurn && this.#dictationRecording())) {
-			this.#dictationTurnOpen = !final;
 			// Dictated words land in the composer: they are the operator talking over the voice agent.
-			if (normalized) this.#noteHeldSpeech(normalized, final);
+			// Chunks are assembled first, so a token split across chunks (`[la`, `ugh]`) stays non-speech.
+			if (!this.#dictationTurnOpen) this.#dictationText = "";
+			this.#dictationTurnOpen = !final;
+			this.#dictationText = final ? normalized : this.#dictationText + text;
+			if (this.#dictationText.trim()) this.#noteHeldSpeech(this.#dictationText, final);
 			if (final) this.#handoffTranscript.userDiscard();
 			return;
 		}
@@ -2303,6 +2367,7 @@ export class LiveSessionController {
 		this.#latestUtterance = current;
 		// Only words beyond the held handoff's own claim can interrupt it.
 		if (current.claim === undefined) this.#noteHeldSpeech(current.text, final);
+		this.#noteParkedSpeech(current);
 		if (final) {
 			const block = stripLiveKeyword(current.text, this.#blockDelegateKeyword);
 			if (block.matched) {
@@ -2455,6 +2520,7 @@ export class LiveSessionController {
 			this.#delegationGeneration += 1;
 			this.#pendingDelegation = undefined;
 			this.#pendingDelivery = undefined;
+			this.#clearSpeechHold();
 			this.#refreshAudioPhase();
 			return;
 		}

@@ -2,6 +2,7 @@
 // 1145028, codex-api/src/endpoint/realtime_websocket/methods.rs and
 // core/src/context/realtime_delegation.rs (Apache-2.0).
 import { logger, prompt, resolvePromptAsset } from "@oh-my-pi/pi-utils";
+import { analyzePromptReferences } from "../prompts/analysis";
 import delegationEnvelopeTemplate from "./prompts/delegation-envelope.md" with { type: "text" };
 
 type Speaker = "user" | "assistant";
@@ -61,15 +62,34 @@ export function resolveDelegationEnvelopeTemplate(configured: string | undefined
 	return resolvePromptAsset(DELEGATION_ENVELOPE_ASSET_ID, delegationEnvelopeTemplate, { cwd }).text;
 }
 
+const ENVELOPE_VARIABLES = new Set(["input", "delta", "userdelta", "agentdelta"]);
+
+/**
+ * Names in an envelope template that are not one of its four variables. A misspelled variable
+ * would otherwise render empty and hand the agent an envelope without the request.
+ */
+export function unknownEnvelopeVariables(template: string): string[] {
+	const unknown = new Set<string>();
+	for (const reference of analyzePromptReferences(template)) {
+		if (reference.kind === "variable" && reference.path && !ENVELOPE_VARIABLES.has(reference.path)) {
+			unknown.add(reference.path);
+		}
+	}
+	return [...unknown];
+}
+
 let warnedTemplateFailure = false;
 
 /**
  * Render the handoff with the template verbatim: no prompt formatting runs afterwards, so
- * whitespace, Markdown and blank lines stay as written (only trailing whitespace is trimmed). Values arrive already escaped. A template
- * that fails to render falls back to the bundled envelope, so a handoff is never lost to a typo.
+ * whitespace, Markdown and blank lines stay as written (only trailing whitespace is trimmed).
+ * Values arrive already escaped. A template that fails to render or names an unknown variable,
+ * including a prompt override, falls back to the bundled envelope, so a handoff is never lost to a typo.
  */
 export function renderDelegationEnvelope(template: string, values: DelegationEnvelopeValues): string {
 	try {
+		const unknown = unknownEnvelopeVariables(template);
+		if (unknown.length) throw new Error(`unknown envelope variables: ${unknown.join(", ")}`);
 		return prompt
 			.compile(template)({ ...values })
 			.trimEnd();

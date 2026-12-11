@@ -7,8 +7,10 @@ import {
 	LiveHandoffTranscript,
 	renderDelegationEnvelope,
 	resolveDelegationEnvelopeTemplate,
+	unknownEnvelopeVariables,
 } from "../../src/live/handoff-transcript";
 import defaultEnvelope from "../../src/live/prompts/delegation-envelope.md" with { type: "text" };
+import { cfgLiveDelegationEnvelope } from "../../src/live/settings";
 import { SessionManager } from "../../src/session/session-manager";
 
 function exchange(): LiveHandoffTranscript {
@@ -73,6 +75,16 @@ describe("delegation envelope", () => {
 		expect(renderDelegationEnvelope("{{#if input}}unclosed", values)).toBe(
 			"<realtime_delegation>\n  <input>typed request</input>\n</realtime_delegation>",
 		);
+	});
+
+	it("falls back to the bundled envelope for a misspelled variable instead of dropping the request", () => {
+		const { values } = new LiveHandoffTranscript().snapshot("typed request");
+		expect(unknownEnvelopeVariables("<job>{{imput}}</job>{{#with x}}{{y}}{{/with}}")).toContain("imput");
+		expect(unknownEnvelopeVariables(defaultEnvelope)).toEqual([]);
+		expect(renderDelegationEnvelope("<job>{{imput}}</job>", values)).toBe(
+			"<realtime_delegation>\n  <input>typed request</input>\n</realtime_delegation>",
+		);
+		expect(() => cfgLiveDelegationEnvelope.definition.validate?.("<job>{{imput}}</job>")).toThrow("imput");
 	});
 
 	it("uses a configured template over the prompt asset, and the asset when the setting is blank", async () => {

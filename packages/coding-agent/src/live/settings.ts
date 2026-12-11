@@ -2,8 +2,8 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { parseTemplate } from "@oh-my-pi/pi-utils/template";
 import { register, type ScopeLike } from "../config/registry";
+import { unknownEnvelopeVariables } from "./handoff-transcript";
 import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
 import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
@@ -105,7 +105,11 @@ export const cfgLiveDelegationEnvelope = register({
 	type: "string",
 	default: undefined,
 	validate: value => {
-		if (typeof value === "string" && value.trim()) parseTemplate(value);
+		if (typeof value !== "string" || !value.trim()) return;
+		const unknown = unknownEnvelopeVariables(value);
+		if (unknown.length) {
+			throw new Error(`live.delegationEnvelope uses unknown variables: ${unknown.join(", ")}`);
+		}
 	},
 	ui: {
 		tab: "providers",
