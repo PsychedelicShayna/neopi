@@ -7,7 +7,7 @@ import {
 	LiveHandoffTranscript,
 	renderDelegationEnvelope,
 	resolveDelegationEnvelopeTemplate,
-	unknownEnvelopeVariables,
+	envelopeTemplateProblems,
 } from "../../src/live/handoff-transcript";
 import defaultEnvelope from "../../src/live/prompts/delegation-envelope.md" with { type: "text" };
 import { cfgLiveDelegationEnvelope } from "../../src/live/settings";
@@ -26,7 +26,7 @@ describe("delegation envelope", () => {
 	it("renders the default envelope byte for byte, with XML-escaped values", () => {
 		const { values } = exchange().snapshot("Use A & B");
 		expect(renderDelegationEnvelope(defaultEnvelope, values)).toBe(
-			"<realtime_delegation>\n  <input>Use A &amp; B</input>\n  <transcript_delta>user: Use A &amp; B\nassistant: I'll forward &lt;it&gt;.\nuser: thanks</transcript_delta>\n</realtime_delegation>",
+			"<realtime_delegation>\n  <input>Use A &amp; B</input>\n  <transcript_delta>user: Use A &amp; B\nassistant: I&apos;ll forward &lt;it&gt;.\nuser: thanks</transcript_delta>\n</realtime_delegation>",
 		);
 	});
 
@@ -42,7 +42,7 @@ describe("delegation envelope", () => {
 			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>{{input}}</input>\n<all>{{delta}}</all>\n<user>{{userdelta}}</user>\n<voice>{{agentdelta}}</voice>   \n";
 		const { values } = exchange().snapshot("Use A & B");
 		expect(renderDelegationEnvelope(template, values)).toBe(
-			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>Use A &amp; B</input>\n<all>user: Use A &amp; B\nassistant: I'll forward &lt;it&gt;.\nuser: thanks</all>\n<user>user: Use A &amp; B\nuser: thanks</user>\n<voice>assistant: I'll forward &lt;it&gt;.</voice>",
+			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>Use A &amp; B</input>\n<all>user: Use A &amp; B\nassistant: I&apos;ll forward &lt;it&gt;.\nuser: thanks</all>\n<user>user: Use A &amp; B\nuser: thanks</user>\n<voice>assistant: I&apos;ll forward &lt;it&gt;.</voice>",
 		);
 	});
 
@@ -63,7 +63,7 @@ describe("delegation envelope", () => {
 		const transcript = new LiveHandoffTranscript();
 		transcript.delta("assistant", "I will handle that step");
 		transcript.assistantDone("I'll handle it.");
-		expect(transcript.snapshot("x").values.agentdelta).toBe("assistant: I'll handle it.");
+		expect(transcript.snapshot("x").values.agentdelta).toBe("assistant: I&apos;ll handle it.");
 		const emptyFinal = new LiveHandoffTranscript();
 		emptyFinal.delta("assistant", "streamed only");
 		emptyFinal.assistantDone("");
@@ -79,12 +79,32 @@ describe("delegation envelope", () => {
 
 	it("falls back to the bundled envelope for a misspelled variable instead of dropping the request", () => {
 		const { values } = new LiveHandoffTranscript().snapshot("typed request");
-		expect(unknownEnvelopeVariables("<job>{{imput}}</job>{{#with x}}{{y}}{{/with}}")).toContain("imput");
-		expect(unknownEnvelopeVariables(defaultEnvelope)).toEqual([]);
+		expect(envelopeTemplateProblems("<job>{{imput}}</job>").join()).toContain("imput");
+		expect(envelopeTemplateProblems(defaultEnvelope)).toEqual([]);
 		expect(renderDelegationEnvelope("<job>{{imput}}</job>", values)).toBe(
 			"<realtime_delegation>\n  <input>typed request</input>\n</realtime_delegation>",
 		);
 		expect(() => cfgLiveDelegationEnvelope.definition.validate?.("<job>{{imput}}</job>")).toThrow("imput");
+	});
+
+	it.each([
+		["a helper", "<job>{{lookup this 'input'}}</job>", "helper lookup"],
+		["a non-if block", "{{#with input}}{{this}}{{/with}}<job>{{input}}</job>", "block {{#with}}"],
+		["a condition that never outputs the request", "{{#if input}}ack{{/if}}", "no {{input}}"],
+		["only the voice agent's lines", "<voice>{{agentdelta}}</voice>", "no {{input}}"],
+	])("rejects %s", (_label, template, problem) => {
+		expect(envelopeTemplateProblems(template).join()).toContain(problem);
+		expect(() => cfgLiveDelegationEnvelope.definition.validate?.(template)).toThrow();
+	});
+
+	it("escapes quotes in values so they stay inside attribute markup", () => {
+		const transcript = new LiveHandoffTranscript();
+		transcript.userFinal(`say "hi" and 'bye'`);
+		const rendered = renderDelegationEnvelope(
+			'<job q="{{input}}"/>',
+			transcript.snapshot(`say "hi" and 'bye'`).values,
+		);
+		expect(rendered).toBe('<job q="say &quot;hi&quot; and &apos;bye&apos;"/>');
 	});
 
 	it("uses a configured template over the prompt asset, and the asset when the setting is blank", async () => {

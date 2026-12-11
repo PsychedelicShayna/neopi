@@ -2195,16 +2195,59 @@ describe("AgentSession queued steer delivery", () => {
 		const requestText = (mock: MockModel, index: number) => JSON.stringify(mock.calls[index]?.context.messages ?? []);
 		const noticeCount = (text: string) => text.split(NOTICE).length - 1;
 
-		it("waits for the next ordinary prompt when the call starts idle and ends without a handoff", async () => {
+		it("tells the agent the call ended once the start notice is in its context", async () => {
 			const { session, mock } = await createSession([{ content: ["hello back"] }]);
 			const controller = liveController(session, () => {});
 			await controller.start();
+			// Idle, the notice is appended straight into context once accepted.
+			for (let i = 0; i < 50 && !session.messages.some(message => message.role === "custom"); i++) {
+				await Promise.resolve();
+			}
 			await controller.stop();
 			await session.waitForIdle();
 			expect(mock.calls).toHaveLength(0);
 			await session.prompt("hello");
 			expect(mock.calls).toHaveLength(1);
-			expect(noticeCount(requestText(mock, 0))).toBe(1);
+			const request = requestText(mock, 0);
+			expect(noticeCount(request)).toBe(1);
+			expect(request).toContain("**Live mode ended:**");
+		});
+
+		it("sends neither notice when the call stops before the start notice was accepted", async () => {
+			const { session, mock } = await createSession([{ content: ["hello back"] }]);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await controller.stop();
+			await session.waitForIdle();
+			await session.prompt("hello");
+			const request = requestText(mock, 0);
+			expect(noticeCount(request)).toBe(0);
+			expect(request).not.toContain("**Live mode ended:**");
+		});
+
+		it("withdraws a notice the agent never saw when the call ends during a run", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await controller.stop();
+			release.resolve();
+			await run;
+			await session.waitForIdle();
+			await session.prompt("anything else");
+			const request = requestText(mock, mock.calls.length - 1);
+			expect(noticeCount(request)).toBe(0);
+			expect(request).not.toContain("**Live mode ended:**");
 		});
 
 		it("reaches the model with the first handoff steered into a run that began before the call", async () => {

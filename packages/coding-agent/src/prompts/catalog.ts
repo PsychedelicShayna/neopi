@@ -169,6 +169,7 @@ import asset158 from "../live/prompts/operator-shared-message.md" with { type: "
 import asset159 from "../live/prompts/operator-typed-message.md" with { type: "text" };
 import asset160 from "../live/prompts/subagent-importance.md" with { type: "text" };
 import liveBackendNotice from "../live/prompts/backend-notice.md" with { type: "text" };
+import liveBackendNoticeEnded from "../live/prompts/backend-notice-ended.md" with { type: "text" };
 import liveDelegationEnvelope from "../live/prompts/delegation-envelope.md" with { type: "text" };
 import liveDelegationResult from "../live/prompts/delegation-result.md" with { type: "text" };
 import livePersonaGenerationSystem from "../live/prompts/generate-persona.md" with { type: "text" };
@@ -3665,6 +3666,19 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
+		id: "live/backend-notice-ended.md",
+		relPath: "live/backend-notice-ended.md",
+		bundled: liveBackendNoticeEnded,
+		scope: "feature:live/backend-notice-ended",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: [
+			"packages/coding-agent/src/live/prompts/backend-notice-ended.md",
+			"packages/coding-agent/src/live/controller.ts",
+		],
+	},
+	{
 		id: "live/delegation-envelope.md",
 		relPath: "live/delegation-envelope.md",
 		bundled: liveDelegationEnvelope,
@@ -3693,8 +3707,11 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: liveDelegationResult,
 		scope: "feature:live/delegation-result",
 		group: "feature",
-		keys: [{ path: "interrupted", type: "boolean", required: false, resolution: "session-dependent" }],
-		fixture: { interrupted: true },
+		keys: [
+			{ path: "cancelled", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "already", type: "boolean", required: false, resolution: "session-dependent" },
+		],
+		fixture: { cancelled: true },
 		consumerHints: [
 			"packages/coding-agent/src/live/prompts/delegation-result.md",
 			"packages/coding-agent/src/live/controller.ts",

@@ -13599,6 +13599,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Remove hidden next-turn messages still queued (not yet in context) that match `predicate`;
+	 * true when any was removed.
+	 */
+	withdrawNextTurnMessages(predicate: (message: CustomMessage) => boolean): boolean {
+		const kept = this.#pendingNextTurnMessages.filter(message => !predicate(message));
+		const removed = kept.length !== this.#pendingNextTurnMessages.length;
+		this.#pendingNextTurnMessages = kept;
+		return removed;
+	}
+
+	/**
 	 * Remove one queued user-authored message, by identity, together with its hidden companions
 	 * from whichever queue holds it, or keep its holder from putting it back (the editor took it
 	 * back); false when it is neither queued nor held, so it can never be delivered again.

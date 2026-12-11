@@ -3,7 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
-import { unknownEnvelopeVariables } from "./handoff-transcript";
+import { envelopeTemplateProblems } from "./handoff-transcript";
 import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
 import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
@@ -106,10 +106,8 @@ export const cfgLiveDelegationEnvelope = register({
 	default: undefined,
 	validate: value => {
 		if (typeof value !== "string" || !value.trim()) return;
-		const unknown = unknownEnvelopeVariables(value);
-		if (unknown.length) {
-			throw new Error(`live.delegationEnvelope uses unknown variables: ${unknown.join(", ")}`);
-		}
+		const problems = envelopeTemplateProblems(value);
+		if (problems.length) throw new Error(`live.delegationEnvelope is not a usable envelope: ${problems.join(", ")}`);
 	},
 	ui: {
 		tab: "providers",

@@ -2,7 +2,7 @@
 // 1145028, codex-api/src/endpoint/realtime_websocket/methods.rs and
 // core/src/context/realtime_delegation.rs (Apache-2.0).
 import { logger, prompt, resolvePromptAsset } from "@oh-my-pi/pi-utils";
-import { analyzePromptReferences } from "../prompts/analysis";
+import { type Node, parseTemplate } from "@oh-my-pi/pi-utils/template";
 import delegationEnvelopeTemplate from "./prompts/delegation-envelope.md" with { type: "text" };
 
 type Speaker = "user" | "assistant";
@@ -32,7 +32,12 @@ export interface DelegationEnvelopeValues {
 }
 
 function escapeXml(text: string): string {
-	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+	return text
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&apos;");
 }
 
 /** Details of a `live-delegation` session message. Older sessions may also carry `voice`/`noteId`; nothing reads them. */
@@ -65,17 +70,43 @@ export function resolveDelegationEnvelopeTemplate(configured: string | undefined
 const ENVELOPE_VARIABLES = new Set(["input", "delta", "userdelta", "agentdelta"]);
 
 /**
- * Names in an envelope template that are not one of its four variables. A misspelled variable
- * would otherwise render empty and hand the agent an envelope without the request.
+ * Why an envelope template cannot carry a handoff. It may output only the four variables and
+ * wrap sections in `{{#if variable}}…{{/if}}`; helpers, partials and other blocks are rejected,
+ * and it must output the request through `{{input}}`, `{{delta}}` or `{{userdelta}}`. A misspelled
+ * variable would otherwise render empty and hand the agent an envelope without the request.
  */
-export function unknownEnvelopeVariables(template: string): string[] {
-	const unknown = new Set<string>();
-	for (const reference of analyzePromptReferences(template)) {
-		if (reference.kind === "variable" && reference.path && !ENVELOPE_VARIABLES.has(reference.path)) {
-			unknown.add(reference.path);
+export function envelopeTemplateProblems(template: string): string[] {
+	const problems = new Set<string>();
+	let outputsRequest = false;
+	const walk = (nodes: Node[]): void => {
+		for (const node of nodes) {
+			if (node.kind === "text") continue;
+			const { name, args, hash } = node.expression;
+			const plain = args.length === 0 && Object.keys(hash).length === 0;
+			if (node.kind === "partial") problems.add(`partial ${name}`);
+			else if (node.kind === "block") {
+				const condition = args[0];
+				if (
+					name !== "if" ||
+					node.inverted ||
+					args.length !== 1 ||
+					Object.keys(hash).length > 0 ||
+					condition?.kind !== "path" ||
+					!ENVELOPE_VARIABLES.has(condition.value)
+				) {
+					problems.add(`block {{#${name}}}`);
+					continue;
+				}
+				walk(node.body);
+				walk(node.inverse);
+			} else if (!plain) problems.add(`helper ${name}`);
+			else if (!ENVELOPE_VARIABLES.has(name)) problems.add(`unknown variable ${name}`);
+			else if (name !== "agentdelta") outputsRequest = true;
 		}
-	}
-	return [...unknown];
+	};
+	walk(parseTemplate(template));
+	if (!outputsRequest) problems.add("no {{input}}, {{delta}} or {{userdelta}} output");
+	return [...problems];
 }
 
 let warnedTemplateFailure = false;
@@ -88,8 +119,8 @@ let warnedTemplateFailure = false;
  */
 export function renderDelegationEnvelope(template: string, values: DelegationEnvelopeValues): string {
 	try {
-		const unknown = unknownEnvelopeVariables(template);
-		if (unknown.length) throw new Error(`unknown envelope variables: ${unknown.join(", ")}`);
+		const problems = envelopeTemplateProblems(template);
+		if (problems.length) throw new Error(`invalid envelope template: ${problems.join(", ")}`);
 		return prompt
 			.compile(template)({ ...values })
 			.trimEnd();
