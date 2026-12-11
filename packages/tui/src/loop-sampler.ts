@@ -33,6 +33,8 @@ export interface LoopSampler {
 	start(): void;
 	/** Returns the samples taken since the previous drain, oldest first, and forgets them. */
 	drain(): LoopSample[];
+	/** Clears samples without converting their stacks to watchdog frames. */
+	discard?(): void;
 }
 
 /** What dominated a blocked window, from {@link summarizeBlock}. */
@@ -75,13 +77,19 @@ export function createJscLoopSampler(): LoopSampler | null {
 	return {
 		start(): void {
 			if (profilerStarted) return;
-			startSamplingProfiler();
+			// Sample every 10 ms instead of 1 ms: 10x lower ambient profiler overhead
+			// while still capturing dozens of stacks across any >250 ms stall.
+			startSamplingProfiler(undefined, 10_000);
 			profilerStarted = true;
 			lastDrainAt = performance.now();
 			const discard: Timer = setInterval(() => {
 				if (performance.now() - lastDrainAt >= IDLE_DISCARD_MS) samplingProfilerStackTraces();
 			}, IDLE_DISCARD_MS);
 			discard.unref();
+		},
+		discard(): void {
+			lastDrainAt = performance.now();
+			samplingProfilerStackTraces();
 		},
 		drain(): LoopSample[] {
 			lastDrainAt = performance.now();
