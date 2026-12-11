@@ -824,18 +824,14 @@ describe("task sibling prompt-cache routing", () => {
 			expect(fs.existsSync(newRoot)).toBe(false);
 
 			// Every refusal is checked before the root journal moves; an I/O
-			// failure placing the transcripts afterwards rolls the root back.
-			const mkdir = fs.promises.mkdir.bind(fs.promises);
-			const rejectMove = vi.spyOn(fs.promises, "mkdir").mockImplementation((async (folder, options) => {
-				if (
-					folder === newRoot &&
-					fs.existsSync(path.join(path.dirname(newRoot), path.basename(before.sessionFile!)))
-				) {
+			// failure moving the artifacts afterwards rolls the root back.
+			const rejectMove = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldRoot) {
 					grandchild.sessionManager.appendCustomEntry("during-failed-move", "exactly once");
 					throw Object.assign(new Error("artifact move denied"), { code: "EACCES" });
 				}
-				return mkdir(folder, options);
-			}) as typeof fs.promises.mkdir);
+				await moved(source, destination);
+			});
 			try {
 				await expect(manager.moveTo(project, directory.join("after"))).rejects.toThrow("artifact move denied");
 			} finally {

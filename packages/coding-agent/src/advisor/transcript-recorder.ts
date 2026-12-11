@@ -242,6 +242,9 @@ export class AdvisorTranscriptRecorder {
 	 * @param relocatedJournals Maps exact logical paths to the actual journal after a partial
 	 *   rollback. The owning session shares it with any replacement recorder.
 	 */
+	/** Journals with no route on disk as of the last check; cleared when a move settles. */
+	readonly #unroutedJournals = new Set<string>();
+
 	constructor(
 		private readonly resolveSessionFile: () => string | undefined,
 		private readonly resolveCwd: () => string,
@@ -357,6 +360,7 @@ export class AdvisorTranscriptRecorder {
 		const logicalFile = path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
 		const routed = this.relocatedJournals?.get(logicalFile);
 		if (routed) return routed;
+		if (this.#unroutedJournals.has(logicalFile)) return logicalFile;
 		// A failed move that could not put this journal back left a route on
 		// disk; a revived owner has no in-memory one. Trust it only while it
 		// names a journal of this same advisor that still exists.
@@ -364,6 +368,8 @@ export class AdvisorTranscriptRecorder {
 		try {
 			stranded = readFileSync(strandedTranscriptRoutePath(logicalFile), "utf8");
 		} catch {
+			// Routes appear only when a move fails; check again after the next one.
+			this.#unroutedJournals.add(logicalFile);
 			return logicalFile;
 		}
 		if (
@@ -430,6 +436,7 @@ export class AdvisorTranscriptRecorder {
 		const commit: FinishAdvisorTranscriptRelocation = (ownerMoved, stranded) => {
 			if (released) return;
 			released = true;
+			this.#unroutedJournals.clear();
 			const sourceFile = relocation.pinnedFile ?? logicalSource;
 			relocation.moved = stranded === undefined ? ownerMoved : !!sourceFile && stranded.includes(sourceFile);
 			const actualFile =

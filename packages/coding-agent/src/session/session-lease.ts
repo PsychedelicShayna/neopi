@@ -167,16 +167,22 @@ function sessionLeaseKey(resolvedSessionFile: string): string {
 	try {
 		return fs.realpathSync(resolvedSessionFile);
 	} catch {
-		// Missing (or dangling) file: fall back to the directory.
+		// Missing (or dangling) file: resolve the nearest existing ancestor, so a
+		// lease taken before its directory exists keys like one taken after.
 	}
-	try {
-		return path.join(fs.realpathSync(path.dirname(resolvedSessionFile)), path.basename(resolvedSessionFile));
-	} catch {
-		return resolvedSessionFile;
+	let existing = path.dirname(resolvedSessionFile);
+	for (;;) {
+		try {
+			return path.join(fs.realpathSync(existing), path.relative(existing, resolvedSessionFile));
+		} catch {
+			const parent = path.dirname(existing);
+			if (parent === existing) return resolvedSessionFile;
+			existing = parent;
+		}
 	}
 }
 
-function claimLease(key: string, sessionFile: string): HeldLease {
+function claimLease(key: string, sessionFile: string, create = true): HeldLease {
 	const recordPath = sessionLeasePath(key);
 	const deadline = Date.now() + SESSION_LEASE_SETTLE_MS;
 	for (;;) {
@@ -193,6 +199,9 @@ function claimLease(key: string, sessionFile: string): HeldLease {
 		}
 		if (gate.acquired) {
 			const since = Date.now();
+			// Without `create` the directory may not exist yet: the gate alone
+			// excludes other processes, and openers report an unknown holder.
+			if (!create) return { gate, recordPath, since, refs: 1 };
 			try {
 				writeLeaseRecord(recordPath, { pid: process.pid, since });
 			} catch (err) {
@@ -265,24 +274,37 @@ class ProcessSessionLease implements SessionLease {
 	}
 }
 
+export interface SessionLeaseOptions {
+	/**
+	 * `false`: claim the gate without creating the file's directory or the
+	 * holder record, so a lease can reserve a path a later rename will fill.
+	 * Linux abstract sockets and Windows named mutexes need no file; `flock(2)`
+	 * platforms still create the directory for their gate sidecar.
+	 */
+	create?: boolean;
+}
+
 /**
  * Take the lifetime lease on `sessionFile` for this process.
  *
  * @throws SessionInUseError when another live process holds it.
  */
-export function acquireSessionLease(sessionFile: string): SessionLease {
+export function acquireSessionLease(sessionFile: string, options?: SessionLeaseOptions): SessionLease {
 	const resolved = path.resolve(sessionFile);
-	try {
-		fs.mkdirSync(path.dirname(resolved), { recursive: true });
-	} catch (err) {
-		if (!isUnwritableFsError(err)) throw err;
+	const create = options?.create ?? true;
+	if (create || GATE_IS_SIDECAR_FILE) {
+		try {
+			fs.mkdirSync(path.dirname(resolved), { recursive: true });
+		} catch (err) {
+			if (!isUnwritableFsError(err)) throw err;
+		}
 	}
 	const key = sessionLeaseKey(resolved);
 	let held = heldLeases.get(key);
 	if (held) {
 		held.refs++;
 	} else {
-		held = claimLease(key, resolved);
+		held = claimLease(key, resolved, create);
 		heldLeases.set(key, held);
 	}
 	return new ProcessSessionLease(key, resolved, held);
