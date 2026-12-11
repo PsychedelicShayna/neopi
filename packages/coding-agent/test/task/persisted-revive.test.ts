@@ -28,7 +28,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsDirectoryFor, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	findRetryFallbackCandidates,
@@ -43,6 +43,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { trackSessionDefinitionsRoot } from "@oh-my-pi/pi-coding-agent/task/session-definitions";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -1085,6 +1086,59 @@ describe("persisted subagent revival", () => {
 			await lifecycle.dispose();
 			registry.unregister(childId);
 			registry.unregister(parentId);
+		}
+	});
+
+	it("cold-revives a child and its nested child into the conversation they were spawned in after the root moves and starts /new", async () => {
+		const cwd = makeTempDir("@pi-revive-relocated-root-");
+		const rootManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await rootManager.ensureOnDisk();
+		const tracker = trackSessionDefinitionsRoot(rootManager);
+		const conversation = rootManager.getSessionId();
+		const registry = AgentRegistry.global();
+		const childId = "persisted-relocated-child";
+		const nestedId = "persisted-relocated-nested";
+		const created: CreateAgentSessionOptions[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (options) created.push(options);
+			return {
+				session: Object.assign(createRevivedSession([]).session, {
+					dispose: async () => options?.sessionManager?.close(),
+				}),
+			} as CreateAgentSessionResult;
+		});
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			status: "idle",
+			session: {
+				sessionManager: rootManager,
+				getSessionDefinitionsRoot: tracker.root,
+			} as unknown as AgentSession,
+		});
+		registry.register({ ...createRef(await createPersistedSession(cwd)), id: childId, parentId: "Main" });
+		registry.register({ ...createRef(await createPersistedSession(cwd)), id: nestedId, parentId: childId });
+		const lifecycle = new AgentLifecycleManager(registry);
+		lifecycle.setPersistedSubagentReviverFactory(createFactory(cwd), () => 0);
+		try {
+			// Nothing reads the record between the move and `/new`.
+			fs.mkdirSync(path.join(cwd, "moved"));
+			await rootManager.moveTo(path.join(cwd, "moved"), path.join(cwd, "sessions-moved"));
+			const moved = { owner: conversation, dir: artifactsDirectoryFor(rootManager.getSessionFile()) };
+			await rootManager.newSession();
+			expect(rootManager.getSessionId()).not.toBe(conversation);
+			await lifecycle.ensureLive(childId);
+			await lifecycle.ensureLive(nestedId);
+			expect(created.map(options => options.sessionDefinitionsRoot?.())).toEqual([moved, moved]);
+			expect(tracker.root().dir).not.toBe(moved.dir);
+		} finally {
+			await lifecycle.dispose();
+			registry.unregister(nestedId);
+			registry.unregister(childId);
+			registry.unregister("Main");
+			tracker.dispose();
+			await rootManager.close();
 		}
 	});
 

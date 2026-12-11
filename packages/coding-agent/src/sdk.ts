@@ -2907,6 +2907,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
+			// The conversation its spawner pinned at dispatch; cold revival returns there.
+			sessionDefinitionsRoot: options.sessionDefinitionsRoot,
 		};
 		// Only an explicitly expected parked generation may be reused; any other
 		// registered id (live, under construction, or terminal) is never replaced.

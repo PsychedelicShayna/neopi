@@ -21,7 +21,12 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	MAIN_AGENT_ID,
+	registeredSessionDefinitionsRoot,
+} from "../registry/agent-registry";
 import { resolveRootSessionFile } from "../registry/persisted-agents";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
@@ -31,6 +36,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import {
 	extractSessionInit,
@@ -108,9 +114,11 @@ export interface PersistedReviveSpec {
 	readonly taskDepth: number;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
-	/** The ref's owning root conversation and transcript, resolved before placement. */
-	readonly ownerSessionId: string;
-	readonly ownerSessionFile: string | undefined;
+	/**
+	 * Session definitions of the ref's owning root conversation, resolved on main and read live on
+	 * every call (synchronously across a worker link), so relocations after revival are followed.
+	 */
+	readonly sessionDefinitionsRoot: () => SessionDefinitionsRoot;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	readonly costGate: CostGateApi;
@@ -220,8 +228,11 @@ export function createPersistedSubagentReviverFactory(
 			ref.ownerSessionFile ??
 			(inferredRoot && path.resolve(inferredRoot) !== path.resolve(sessionFile) ? inferredRoot : undefined);
 		const ownerSessionId = ref.ownerSessionId ?? ownerSessionFile ?? `${ref.id}:unowned`;
+		const registeredRoot = registeredSessionDefinitionsRoot(ref);
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
+			const definitionsRoot =
+				registeredRoot ?? reviveSessionDefinitionsRoot(ctx.session, ownerSessionId, ownerSessionFile);
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -233,8 +244,11 @@ export function createPersistedSubagentReviverFactory(
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
-				ownerSessionId,
-				ownerSessionFile,
+				// A worker reads main's record on every call instead of a copy taken at placement.
+				sessionDefinitionsRoot: rpcSync(() => {
+					const { owner, dir } = definitionsRoot();
+					return { owner, dir };
+				}),
 				preparedExtensions: ctx.session.preparedExtensions,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
@@ -253,22 +267,26 @@ export function createPersistedSubagentReviverFactory(
 }
 
 /**
- * Session definitions for a revived child: its owning conversation, followed live while that
- * conversation is still the root's foreground, else fixed at the transcript recorded at registration.
+ * Session definitions for a revived child no live root registered in this process: its owning
+ * conversation, followed live while that conversation is still the root's foreground, else fixed
+ * at the transcript recorded at registration. Runs on main, where the root's tracker lives.
  */
-function reviveSessionDefinitionsRoot(spec: PersistedReviveSpec): () => SessionDefinitionsRoot {
-	const live = (spec.root as Partial<Pick<AgentSession, "getSessionDefinitionsRoot">>).getSessionDefinitionsRoot;
+function reviveSessionDefinitionsRoot(
+	root: AgentSession,
+	ownerSessionId: string,
+	ownerSessionFile: string | undefined,
+): () => SessionDefinitionsRoot {
+	const live = (root as Partial<Pick<AgentSession, "getSessionDefinitionsRoot">>).getSessionDefinitionsRoot;
 	if (live) {
-		const current = live.call(spec.root);
+		const current = live.call(root);
 		if (
-			current.owner === spec.ownerSessionId ||
-			(current.dir !== null && current.dir === artifactsDirectoryFor(spec.ownerSessionFile))
+			current.owner === ownerSessionId ||
+			(current.dir !== null && current.dir === artifactsDirectoryFor(ownerSessionFile))
 		) {
-			return pinSessionDefinitionsRoot(() => live.call(spec.root))!;
+			return pinSessionDefinitionsRoot(() => live.call(root))!;
 		}
 	}
-	// Same value on every thread: the owner resolved on main before placement, never the child's own transcript.
-	return fixedSessionDefinitionsRoot(spec.ownerSessionId, spec.ownerSessionFile);
+	return fixedSessionDefinitionsRoot(ownerSessionId, ownerSessionFile);
 }
 
 /**
@@ -301,7 +319,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	using pendingManager = new PendingSessionManager(reopened);
 	const thinkingOptions = restoredSubagentThinkingOptions(reopened);
-	const definitionsRoot = reviveSessionDefinitionsRoot(spec);
+	const definitionsRoot = spec.sessionDefinitionsRoot;
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
