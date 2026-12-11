@@ -1226,7 +1226,10 @@ export class LiveSessionController {
 			this.#refreshAudioPhase();
 			return;
 		}
-		if (final && pending.speechHold === "settling") this.#releaseSpeechHold();
+		if (!final) return;
+		// The overlapping speech resolved without words; draining playback must not settle it again.
+		this.#speechHoldOverlap = false;
+		if (pending.speechHold === "settling") this.#releaseSpeechHold();
 	}
 
 	/**
@@ -1249,7 +1252,10 @@ export class LiveSessionController {
 		)
 			return;
 		if (!hasSpeechWords(turn.text)) {
-			if (turn.final) delete parked.settleUntil;
+			if (turn.final) {
+				delete parked.settleUntil;
+				delete parked.overlap;
+			}
 			return;
 		}
 		this.#deferredVoiceDelegation = undefined;

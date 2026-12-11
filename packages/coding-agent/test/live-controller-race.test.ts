@@ -3513,12 +3513,14 @@ describe("after-speech delegation timing", () => {
 		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
 		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
 		await parkedWithMicOverlap(h, "overlap-drain");
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noi" } });
 		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
 		await wait(80);
 		await settle();
 		expect(h.prompts).toEqual([]);
 		playbackQueue.queuedMs = 0;
-		await wait(SPEECH_SETTLE_MS + 400);
+		// Released once drained: the bracket-only final already resolved the overlap, so no second settle.
+		await wait(400);
 		await settle();
 		expect(h.prompts).toEqual(["fix the cache"]);
 		expect(results(h, "overlap-drain")).toEqual([]);
