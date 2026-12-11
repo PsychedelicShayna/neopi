@@ -327,8 +327,8 @@ export class LiveSessionController {
 	#deliveredThroughTurn = 0;
 	/** Newest ledger turn with words that left the ledger (delivered, answered or accepted). */
 	#retiredWordsTurn = 0;
-	/** The operator dictated words (no ledger text) since the last delivery: those never reached the agent. */
-	#dictatedSinceDelivery = false;
+	/** Position of the newest finalized dictation (between ledger turns); dictated text is never kept. */
+	#dictatedAt = 0;
 	/** Generation whose hold the pending timer belongs to; a stale timer never releases a newer hold. */
 	#speechHoldGeneration = 0;
 	readonly #dictationRecording: () => boolean;
@@ -861,27 +861,31 @@ export class LiveSessionController {
 				const afterTurn = parked.afterTurn ?? 0;
 				// New words count from the last takeover, so a third delegate can't steal the second's route.
 				const sinceTurn = parked.takeoverTurn ?? afterTurn;
+				// Only words a handoff may carry give a takeover authority; blocked or direct-address words don't.
 				const newWords = this.#turnsWhere(
-					turn => turn.turn > sinceTurn && turn.claim === undefined && hasSpeechWords(turn.text),
+					turn =>
+						turn.turn > sinceTurn &&
+						turn.claim === undefined &&
+						this.#mayDelegateTurn(turn) &&
+						hasSpeechWords(turn.text),
 				).length;
 				if (serverCreated && !newWords) {
 					this.#seenDelegationIds.add(event.item.id);
-					// The voice agent's delegate for words a parked force keyword already routes is that
-					// route. Only the first such delegate becomes its alias; a later one is told it is pending.
-					if (!this.#serverDelegationIds.has(parked.event.item.id)) {
-						if (this.#delegationAliases.has(parked.event.item.id)) {
-							this.#sendDelegationResult(event.item.id, "pending");
-							return;
-						}
+					// The parked delegate carries the same words once the floor opens, including a
+					// takeover's words still being recognized.
+					const outcome = this.#duplicateOutcome(parked.takeoverTurn ?? parked.claimThrough ?? afterTurn);
+					// The voice agent's delegate for words a parked force keyword routes is that route:
+					// the first such delegate becomes its alias, but only when those words are still its
+					// newest; any other is told where its words stand.
+					if (
+						!this.#serverDelegationIds.has(parked.event.item.id) &&
+						!this.#delegationAliases.has(parked.event.item.id) &&
+						outcome === "pending"
+					) {
 						this.#delegationAliases.set(parked.event.item.id, event.item.id);
 						return;
 					}
-					// The parked delegate carries the same words once the floor opens, including a
-					// takeover's words still being recognized.
-					this.#sendDelegationResult(
-						event.item.id,
-						this.#duplicateOutcome(parked.takeoverTurn ?? parked.claimThrough ?? afterTurn),
-					);
+					this.#sendDelegationResult(event.item.id, outcome);
 					return;
 				}
 				// A takeover keeps the parked overlap state: speech that could cancel the first still can.
@@ -889,7 +893,8 @@ export class LiveSessionController {
 				// window, or mic overlap before the reply ended), only finalized words are claimed now; the
 				// rest follow once final. Otherwise the takeover's still-open turn is its request.
 				let claimThrough = afterTurn;
-				const overlapPending = parked.overlap === true || this.#parkedSettleOpen(parked);
+				// After the reply ended, overlap only matters inside a settle window that hasn't expired.
+				const overlapPending = parked.replyEnded ? this.#parkedSettleOpen(parked) : parked.overlap === true;
 				for (const turn of this.#turnsWhere(turn => (overlapPending ? turn.final : true)))
 					claimThrough = Math.max(claimThrough, turn.turn);
 				this.#deferredVoiceDelegation = { ...parked, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
@@ -1037,7 +1042,12 @@ export class LiveSessionController {
 		if (!forced && latest?.forcedDelegationId && latest.forcedDelegationId !== event.item.id) {
 			if (latest.claim !== undefined || !this.#userTurns.has(latest.turn)) {
 				const localId = latest.forcedDelegationId;
-				if (!this.#serverDelegationIds.has(localId) && this.#serverDelegationIds.has(event.item.id)) {
+				// The keyword route's first server delegate owns it; a later one only learns where it stands.
+				if (this.#serverDelegationIds.has(localId) || this.#delegationAliases.has(localId)) {
+					this.#sendDelegationResult(event.item.id, this.#duplicateOutcome());
+					return;
+				}
+				if (this.#serverDelegationIds.has(event.item.id)) {
 					this.#delegationAliases.set(localId, event.item.id);
 					latest.forcedDelegationId = event.item.id;
 					if (this.#activeDelegationId === localId) this.#activeDelegationId = event.item.id;
@@ -1048,9 +1058,10 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		// After-speech barge-in: speech begun while parked either cancelled this handoff, is still being
-		// recognized and may yet, or came too late to decide it. None of it is new work or part of the
-		// request; it stays in the composer.
+		// After-speech barge-in: a partial begun while parked may still cancel this handoff, so it is
+		// neither new work nor part of the request until it finalizes; it stays in the composer. Words
+		// that finalized after parking without cancelling it are ordinary speech and ride along, as
+		// they would under immediate timing.
 		const overlapCutoff =
 			replayed &&
 			this.#delegationTiming() === "after-speech" &&
@@ -1058,7 +1069,8 @@ export class LiveSessionController {
 			this.#serverDelegationIds.has(event.item.id)
 				? (replayed.claimThrough ?? replayed.afterTurn)
 				: undefined;
-		const afterCutoff = (turn: UserLedgerTurn) => overlapCutoff !== undefined && turn.turn > overlapCutoff;
+		const afterCutoff = (turn: UserLedgerTurn) =>
+			overlapCutoff !== undefined && turn.turn > overlapCutoff && !turn.final;
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
 		// While a handoff is held, only actual words can authorize taking it over; a finalized
 		// `[noise]` turn stays part of the exchange.
@@ -1488,10 +1500,10 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * A delegate without new words, judged by the operator's latest words. `pending` when the held
-	 * handoff claims them, or the parked one (`parkedThrough`) will carry them; `already` when a
-	 * handoff delivered them and nothing was dictated since; otherwise `nothing`, including newer
-	 * words no handoff may carry (blocked, or addressed to the voice agent).
+	 * A delegate without new words, judged by the operator's newest utterance, finalized dictation
+	 * included. `pending` when the held handoff claims it, or the parked one (`parkedThrough`) will
+	 * carry it; `already` when a delivered handoff carried words at or after it; otherwise `nothing`,
+	 * including newer words no handoff may carry (blocked, addressed to the voice agent, or dictated).
 	 */
 	#duplicateOutcome(parkedThrough?: number): "already" | "pending" | "nothing" {
 		let latest: UserLedgerTurn | undefined;
@@ -1499,13 +1511,15 @@ export class LiveSessionController {
 			if (!latest || turn.turn > latest.turn) latest = turn;
 		// Words that already left the ledger after it (delivered or answered) are the newer ones.
 		if (latest && latest.turn < this.#retiredWordsTurn) latest = undefined;
+		// Dictation never rides a handoff: once it is the newest utterance, nothing carries it.
+		if (this.#dictatedAt > Math.max(latest?.turn ?? 0, this.#retiredWordsTurn)) return "nothing";
 		if (latest && this.#mayDelegateTurn(latest)) {
 			const pending = this.#pendingDelegation;
 			if (pending && latest.claim === pending.generation) return "pending";
 			if (parkedThrough !== undefined && latest.claim === undefined && latest.turn <= parkedThrough)
 				return "pending";
 		}
-		if (latest || this.#dictatedSinceDelivery) return "nothing";
+		if (latest) return "nothing";
 		return this.#deliveredThroughTurn > 0 && this.#deliveredThroughTurn >= this.#retiredWordsTurn
 			? "already"
 			: "nothing";
@@ -1514,7 +1528,6 @@ export class LiveSessionController {
 	/** A handoff carrying these turns was accepted by the main agent, directly or into its queue. */
 	#noteDelivered(turns: readonly UserLedgerTurn[]): void {
 		for (const turn of turns) this.#deliveredThroughTurn = Math.max(this.#deliveredThroughTurn, turn.turn);
-		this.#dictatedSinceDelivery = false;
 	}
 
 	/** Render this call's live-mode notice; it rides ahead of handoffs until its queued copy reaches context. */
@@ -2742,7 +2755,8 @@ export class LiveSessionController {
 			this.#dictationText = final ? normalized : this.#dictationText + text;
 			if (this.#dictationText.trim()) {
 				// Only finalized dictated words count; a partial the final corrects to noise does not.
-				if (final && hasSpeechWords(this.#dictationText)) this.#dictatedSinceDelivery = true;
+				// Finalized dictated words take a place after the newest ledger turn; the text isn't kept.
+				if (final && hasSpeechWords(this.#dictationText)) this.#dictatedAt = this.#userLedgerTurn + 0.5;
 				this.#noteHeldSpeech(this.#dictationText, final);
 				// Dictation has no ledger turn; it is speech begun after anything already parked.
 				this.#noteParkedSpeech({ turn: this.#userLedgerTurn + 1, text: this.#dictationText, final });
