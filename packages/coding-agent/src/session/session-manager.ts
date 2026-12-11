@@ -3671,6 +3671,11 @@ export class SessionManager {
 		};
 	}
 
+	/** Wait for the current continuation's inherited artifacts without flushing the journal. */
+	pendingArtifactCopyFor(sessionFile: string): Promise<void> | undefined {
+		return this.#pendingArtifactCopy?.sessionFile === sessionFile ? this.#pendingArtifactCopy.done : undefined;
+	}
+
 	/**
 	 * Set the session display name.
 	 * @param source "user" for explicit renames; "auto" for generated titles.

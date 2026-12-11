@@ -3667,6 +3667,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
+		this.addDisposer(
+			this.sessionManager.onPersistenceNotice(({ to }) => {
+				const copied = this.sessionManager.pendingArtifactCopyFor(to);
+				if (!copied) return;
+				void copied.then(() => {
+					if (!this.#isDisposed && this.sessionManager.getSessionFile() === to)
+						return this.#refreshTaskAgentDiscovery();
+				});
+			}),
+		);
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());

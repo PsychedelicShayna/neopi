@@ -11,6 +11,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
+import * as taskDiscovery from "@oh-my-pi/pi-coding-agent/task";
 import * as repoContext from "@oh-my-pi/pi-coding-agent/utils/active-repo-context";
 import type { WorkspaceTree } from "@oh-my-pi/pi-coding-agent/workspace-tree";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -189,6 +190,74 @@ describe("AgentSession context-file reload on session reset", () => {
 });
 
 describe("task agent roster across session transitions", () => {
+	async function prepareTaskRoster(tempDir: TempDir) {
+		const cwd = tempDir.join("project");
+		await fs.mkdir(cwd);
+		const manager = SessionManager.create(cwd, tempDir.join("sessions"));
+		manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		const artifacts = manager.getArtifactsDir();
+		if (!file || !artifacts) throw new Error("Expected a durable session");
+		await Bun.write(
+			path.join(artifacts, "agents", "startup-private.md"),
+			"---\nname: startup-private\ndescription: Private startup scout.\n---\nScout for startup.",
+		);
+		return { cwd, manager, file };
+	}
+
+	it("inlines the discovered task roster in the first system prompt", async () => {
+		using tempDir = TempDir.createSync("@pi-task-roster-");
+		const { cwd, manager } = await prepareTaskRoster(tempDir);
+		const { session, close } = await openReloadSession(tempDir, cwd, {
+			sessionManager: manager,
+			settings: { inlineToolDescriptors: true },
+		});
+		try {
+			expect(session.systemPrompt.join("\n")).toContain("startup-private");
+		} finally {
+			await close();
+		}
+	});
+
+	it("refreshes the retained task roster after the transcript automatically relocates", async () => {
+		using tempDir = TempDir.createSync("@pi-task-roster-");
+		const { cwd, manager, file } = await prepareTaskRoster(tempDir);
+		const { session, close } = await openReloadSession(tempDir, cwd, { sessionManager: manager });
+		try {
+			const task = session.getToolByName("task");
+			if (!task) throw new Error("Expected the task tool");
+			expect(task.description).toContain("startup-private");
+			const refreshed = Promise.withResolvers<void>();
+			const refresh = taskDiscovery.refreshSessionAgentDiscovery;
+			vi.spyOn(taskDiscovery, "refreshSessionAgentDiscovery").mockImplementation(async (...args) => {
+				try {
+					await refresh(...args);
+					refreshed.resolve();
+				} catch (error) {
+					refreshed.reject(error);
+					throw error;
+				}
+			});
+
+			const replacement = SessionManager.create(cwd, tempDir.join("sessions"));
+			replacement.appendMessage({ role: "user", content: "replacement", timestamp: 2 });
+			await replacement.ensureOnDisk();
+			const replacementFile = replacement.getSessionFile();
+			await replacement.close();
+			if (!replacementFile) throw new Error("Expected a replacement transcript");
+			await fs.rename(replacementFile, file);
+			await manager.rewriteEntries();
+			expect(manager.getSessionFile()).not.toBe(file);
+			await refreshed.promise;
+			expect(session.getToolByName("task")).toBe(task);
+			expect(task.description).toContain("startup-private");
+		} finally {
+			await close();
+		}
+	});
+
 	it("advertises the destination session's private agents from the retained task tool", async () => {
 		using tempDir = TempDir.createSync("@pi-task-roster-");
 		const cwd = tempDir.join("project");
