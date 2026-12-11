@@ -19,7 +19,11 @@ const FIELD_BYTES = 4096;
 
 export const DELEGATION_ENVELOPE_ASSET_ID = "live/delegation-envelope.md";
 
-/** XML-escaped values a delegation envelope template can place: `{{input}}`, `{{delta}}`, `{{userdelta}}`, `{{agentdelta}}`. */
+/**
+ * Values a delegation envelope template can place: `{{input}}`, `{{delta}}`, `{{userdelta}}`,
+ * `{{agentdelta}}`. They are escaped for XML element text (`&`, `<`, `>`) as the Codex format
+ * does, so they go only in element text, never in an attribute value.
+ */
 export interface DelegationEnvelopeValues {
 	/** The operator's claimed words; the combined delta when no words were claimed. */
 	input: string;
@@ -32,12 +36,7 @@ export interface DelegationEnvelopeValues {
 }
 
 function escapeXml(text: string): string {
-	return text
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("'", "&apos;");
+	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 /** Details of a `live-delegation` session message. Older sessions may also carry `voice`/`noteId`; nothing reads them. */
@@ -60,27 +59,48 @@ export function hasSpeechWords(text: string): boolean {
 
 /**
  * The envelope template in effect: the `live.delegationEnvelope` setting when it is not blank,
- * otherwise the `live/delegation-envelope.md` prompt asset (project, then user override, then bundled).
+ * otherwise the `live/delegation-envelope.md` prompt asset (project, then user override, then
+ * bundled). An override that cannot be read or parsed falls back to the bundled envelope with a
+ * warning: a broken file must not end the call.
  */
 export function resolveDelegationEnvelopeTemplate(configured: string | undefined, cwd: string): string {
 	if (configured?.trim()) return configured;
-	return resolvePromptAsset(DELEGATION_ENVELOPE_ASSET_ID, delegationEnvelopeTemplate, { cwd }).text;
+	try {
+		return resolvePromptAsset(DELEGATION_ENVELOPE_ASSET_ID, delegationEnvelopeTemplate, { cwd }).text;
+	} catch (error) {
+		logger.warn("Live delegation envelope override unusable; using the bundled envelope", { error: String(error) });
+		return delegationEnvelopeTemplate;
+	}
 }
 
 const ENVELOPE_VARIABLES = new Set(["input", "delta", "userdelta", "agentdelta"]);
 
 /**
  * Why an envelope template cannot carry a handoff. It may output only the four variables and
- * wrap sections in `{{#if variable}}…{{/if}}`; helpers, partials and other blocks are rejected,
- * and it must output the request through `{{input}}`, `{{delta}}` or `{{userdelta}}`. A misspelled
- * variable would otherwise render empty and hand the agent an envelope without the request.
+ * wrap sections in `{{#if variable}}…{{/if}}`; helpers, partials and other blocks are rejected.
+ * It must output `{{input}}` outside any section, so every handoff carries the request, and a
+ * value may not sit inside a tag (an attribute value), where element-text escaping is not enough.
+ * A misspelled variable would otherwise render empty and hand the agent an envelope without the request.
  */
 export function envelopeTemplateProblems(template: string): string[] {
 	const problems = new Set<string>();
-	let outputsRequest = false;
-	const walk = (nodes: Node[]): void => {
+	let outputsInput = false;
+	// Markup position after the text so far: inside a tag, and inside a quoted attribute value.
+	let state = { inTag: false, quote: "" };
+	const scan = (text: string): void => {
+		for (const char of text) {
+			if (!state.inTag) state = { inTag: char === "<", quote: "" };
+			else if (state.quote) state = { inTag: true, quote: char === state.quote ? "" : state.quote };
+			else if (char === '"' || char === "'") state = { inTag: true, quote: char };
+			else if (char === ">") state = { inTag: false, quote: "" };
+		}
+	};
+	const walk = (nodes: Node[], conditional: boolean): void => {
 		for (const node of nodes) {
-			if (node.kind === "text") continue;
+			if (node.kind === "text") {
+				scan(node.value);
+				continue;
+			}
 			const { name, args, hash } = node.expression;
 			const plain = args.length === 0 && Object.keys(hash).length === 0;
 			if (node.kind === "partial") problems.add(`partial ${name}`);
@@ -97,15 +117,23 @@ export function envelopeTemplateProblems(template: string): string[] {
 					problems.add(`block {{#${name}}}`);
 					continue;
 				}
-				walk(node.body);
-				walk(node.inverse);
+				// Both branches start where the block does and must leave markup in the same place.
+				const entry = state;
+				walk(node.body, true);
+				const afterBody = state;
+				state = entry;
+				walk(node.inverse, true);
+				if (state.inTag !== afterBody.inTag || state.quote !== afterBody.quote)
+					problems.add(`{{#${name}}} branches leave a tag open differently`);
+				state = afterBody;
 			} else if (!plain) problems.add(`helper ${name}`);
 			else if (!ENVELOPE_VARIABLES.has(name)) problems.add(`unknown variable ${name}`);
-			else if (name !== "agentdelta") outputsRequest = true;
+			else if (state.inTag) problems.add(`{{${name}}} inside a tag`);
+			else if (name === "input" && !conditional) outputsInput = true;
 		}
 	};
-	walk(parseTemplate(template));
-	if (!outputsRequest) problems.add("no {{input}}, {{delta}} or {{userdelta}} output");
+	walk(parseTemplate(template), false);
+	if (!outputsInput) problems.add("no {{input}} outside a section");
 	return [...problems];
 }
 

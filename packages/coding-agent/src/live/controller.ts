@@ -73,8 +73,8 @@ export const SPEECH_ONSET_GRACE_MS = 1_500;
 export const SPEECH_SETTLE_MS = 1_500;
 /** How often a held handoff rechecks local playback after the voice agent finished its reply. */
 const PLAYBACK_DRAIN_POLL_MS = 50;
-/** Longest a handoff waits for a reply's turn.done, so a lost one can't strand it behind a later reply. */
-export const SPEECH_HOLD_CEILING_MS = 30_000;
+/** A held reply with no wire output for this long counts as ended, so a lost turn.done can't strand it. */
+export const SPEECH_HOLD_IDLE_MS = 10_000;
 const LIVE_MODE_NOTICE_TYPE = "live-mode-notice";
 const LIVE_MODE_ENDED_TYPE = "live-mode-ended";
 
@@ -319,6 +319,14 @@ export class LiveSessionController {
 	#playbackEmptySince: number | undefined;
 	/** The overlap was decided (released, or its parked window lapsed); later speech can't reopen it. */
 	#settleClosed = false;
+	/** This hold's reply ended (turn.done, gap, idle ceiling or grace); from then on only finals decide. */
+	#holdReplyEnded = false;
+	/** Absolute end of a settle window a replayed parked delegate carried; a later window never outlasts it. */
+	#settleDeadline: number | undefined;
+	/** Newest ledger turn a handoff delivered to the main agent; 0 before any. */
+	#deliveredThroughTurn = 0;
+	/** Newest ledger turn with words that left the ledger (delivered, answered or accepted). */
+	#retiredWordsTurn = 0;
 	/** Generation whose hold the pending timer belongs to; a stale timer never releases a newer hold. */
 	#speechHoldGeneration = 0;
 	readonly #dictationRecording: () => boolean;
@@ -354,6 +362,10 @@ export class LiveSessionController {
 				settleUntil?: number;
 				/** The settle window lapsed without a final; it stays closed. */
 				settleLapsed?: boolean;
+				/** Newest turn the parked request carries: a takeover's own words, else {@link afterTurn}. */
+				claimThrough?: number;
+				/** Ledger position at the last takeover; a later delegate needs words after it. */
+				takeoverTurn?: number;
 		  }
 		| undefined;
 	readonly #transcriptKeywords: (() => { submit: string; force: string; silenceMs: number }) | undefined;
@@ -454,6 +466,8 @@ export class LiveSessionController {
 				 */
 				speechHold?: "onset" | "speaking" | "settling";
 				transcriptThrough?: number;
+				/** This handoff carries the live-mode notice ahead of its envelope. */
+				carriesNotice?: boolean;
 		  }
 		| undefined;
 	#pendingDelivery: CustomMessageDelivery | undefined;
@@ -720,6 +734,7 @@ export class LiveSessionController {
 		const pending = this.#pendingDelegation;
 		if (pending?.dispatching && this.#pendingDelivery && !this.#pendingDelivery.cancel()) {
 			if (pending.transcriptThrough !== undefined) this.#handoffTranscript.accept(pending.transcriptThrough);
+			if (pending.carriesNotice) this.#noticeCarried = true;
 			const turns = this.#deleteTurns(turn => turn.claim === pending.generation);
 			this.#acceptSpeech(
 				turns
@@ -735,8 +750,14 @@ export class LiveSessionController {
 		this.#pendingDelegation = undefined;
 		this.#pendingDelivery = undefined;
 		this.#clearSpeechHold();
-		this.#endLiveModeNotice();
 		this.#stopped = true;
+		// The notice is best-effort: nothing about it may keep the call from being torn down.
+		let announceEnd = false;
+		try {
+			announceEnd = this.#withdrawLiveModeNotice();
+		} catch (cause) {
+			logger.warn("Live mode notice withdrawal failed", { error: toError(cause).message });
+		}
 		if (
 			this.#phase === "connecting" ||
 			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
@@ -809,6 +830,7 @@ export class LiveSessionController {
 				cleanupError ??= toError(cause);
 			}
 		}
+		if (announceEnd) this.#announceLiveModeEnded();
 
 		if (cleanupError) this.#emitPhaseSafely("error");
 		this.#emitTerminal(cleanupError);
@@ -835,8 +857,10 @@ export class LiveSessionController {
 			if (parked && parked.directAnswerTurn === undefined && this.#delegationTiming() === "after-speech") {
 				if (parked.event.item.id === event.item.id || this.#seenDelegationIds.has(event.item.id)) return;
 				const afterTurn = parked.afterTurn ?? 0;
+				// New words count from the last takeover, so a third delegate can't steal the second's route.
+				const sinceTurn = parked.takeoverTurn ?? afterTurn;
 				const newWords = this.#turnsWhere(
-					turn => turn.turn > afterTurn && turn.claim === undefined && hasSpeechWords(turn.text),
+					turn => turn.turn > sinceTurn && turn.claim === undefined && hasSpeechWords(turn.text),
 				).length;
 				if (serverCreated && !newWords) {
 					this.#seenDelegationIds.add(event.item.id);
@@ -845,13 +869,26 @@ export class LiveSessionController {
 						this.#delegationAliases.set(parked.event.item.id, event.item.id);
 						return;
 					}
-					this.#sendDelegationResult(event.item.id, "nothing");
+					// The parked delegate carries the same words once the floor opens.
+					const parkedWords = this.#turnsWhere(
+						turn =>
+							turn.turn <= (parked.claimThrough ?? afterTurn) &&
+							turn.claim === undefined &&
+							this.#mayDelegateTurn(turn) &&
+							hasSpeechWords(turn.text),
+					).length;
+					this.#sendDelegationResult(event.item.id, parkedWords ? "pending" : this.#duplicateOutcome());
 					return;
 				}
 				// A takeover keeps the parked overlap state: speech that could cancel the first still can.
-				this.#deferredVoiceDelegation = { ...parked, event };
+				// It carries the finalized words that justified it; a partial still open can yet cancel.
+				let claimThrough = afterTurn;
+				for (const turn of this.#turnsWhere(turn => turn.final)) claimThrough = Math.max(claimThrough, turn.turn);
+				this.#deferredVoiceDelegation = { ...parked, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
 				return;
 			}
+			// A stale or rejected routing id never takes the parked slot from a fresh handoff.
+			if (this.#seenDelegationIds.has(event.item.id)) return;
 			this.#deferredVoiceDelegation = { event, afterTurn: this.#userLedgerTurn };
 			return;
 		}
@@ -975,6 +1012,7 @@ export class LiveSessionController {
 			settleUntil?: number;
 			settleLapsed?: boolean;
 			afterTurn?: number;
+			claimThrough?: number;
 		},
 	): Promise<void> {
 		if (this.#seenDelegationIds.has(event.item.id)) return;
@@ -1002,17 +1040,17 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		// After-speech barge-in: speech begun while parked that is still being recognized may yet
-		// cancel this handoff, so it is neither new work nor part of the request until its final.
+		// After-speech barge-in: speech begun while parked either cancelled this handoff, is still being
+		// recognized and may yet, or came too late to decide it. None of it is new work or part of the
+		// request; it stays in the composer.
 		const overlapCutoff =
 			replayed &&
 			this.#delegationTiming() === "after-speech" &&
 			this.#delegationBargeIn() &&
 			this.#serverDelegationIds.has(event.item.id)
-				? replayed.afterTurn
+				? (replayed.claimThrough ?? replayed.afterTurn)
 				: undefined;
-		const awaitingFinal = (turn: UserLedgerTurn) =>
-			overlapCutoff !== undefined && turn.turn > overlapCutoff && !turn.final;
+		const afterCutoff = (turn: UserLedgerTurn) => overlapCutoff !== undefined && turn.turn > overlapCutoff;
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
 		// While a handoff is held, only actual words can authorize taking it over; a finalized
 		// `[noise]` turn stays part of the exchange.
@@ -1022,16 +1060,12 @@ export class LiveSessionController {
 				turn =>
 					this.#mayDelegateTurn(turn) &&
 					turn.claim === undefined &&
-					!awaitingFinal(turn) &&
+					!afterCutoff(turn) &&
 					(!held || hasSpeechWords(turn.text)),
 			).length > 0;
 		if (!newOperatorWork) {
 			// A delegation carries only the operator's words; the voice model's own text is never delivered.
-			// Right after a delivered handoff, the duplicate is told those words already went through.
-			this.#sendDelegationResult(
-				event.item.id,
-				this.#activeDelegationId && !this.#pendingDelegation ? "already" : "nothing",
-			);
+			this.#sendDelegationResult(event.item.id, this.#duplicateOutcome());
 			return;
 		}
 
@@ -1048,7 +1082,9 @@ export class LiveSessionController {
 			if (previousPending?.transcriptThrough !== undefined) {
 				this.#handoffTranscript.accept(previousPending.transcriptThrough);
 			}
+			if (previousPending?.carriesNotice) this.#noticeCarried = true;
 			const accepted = this.#deleteTurns(turn => turn.claim === previousGeneration);
+			this.#noteDelivered(accepted);
 			this.#acceptSpeech(
 				accepted
 					.map(turn => turn.text)
@@ -1067,7 +1103,7 @@ export class LiveSessionController {
 			turn =>
 				this.#mayDelegateTurn(turn) &&
 				(turn.claim === undefined || turn.claim === this.#pendingDelegation?.generation) &&
-				!awaitingFinal(turn),
+				!afterCutoff(turn),
 		);
 		if (claimed.length === 0) {
 			this.#sendDelegationResult(event.item.id, "nothing");
@@ -1101,6 +1137,8 @@ export class LiveSessionController {
 				// Overlap heard while parked, or a settle window still open, counts at the end of the reply.
 				if (replayed?.overlap || replayed?.settleUntil !== undefined) this.#speechHoldOverlap = true;
 				if (replayed?.settleLapsed) this.#settleClosed = true;
+				// Draining first must not stretch the window the operator's overlap opened while parked.
+				this.#settleDeadline = replayed?.settleUntil;
 				if (speechHold === "onset")
 					this.#armSpeechHold(generation, SPEECH_ONSET_GRACE_MS, () => this.#finishUtterance());
 				else if (speechHold === "settling")
@@ -1210,25 +1248,33 @@ export class LiveSessionController {
 		this.#speechHoldTimer = undefined;
 		this.#speechHoldOverlap = false;
 		this.#settleClosed = false;
+		this.#holdReplyEnded = false;
+		this.#settleDeadline = undefined;
 		this.#playbackEmptySince = undefined;
 	}
 
-	/** A lost turn.done must not keep a handoff waiting for an unrelated later reply. */
+	/**
+	 * A lost turn.done must not keep a handoff waiting for an unrelated later reply: a reply with no
+	 * wire output for {@link SPEECH_HOLD_IDLE_MS} counts as ended. Every delta restarts the wait, so
+	 * a long reply is never cut off.
+	 */
 	#armSpeakingCeiling(generation: number): void {
-		this.#armSpeechHold(generation, SPEECH_HOLD_CEILING_MS, () => {
-			logger.info("Live held handoff: no turn.done for the voice agent's reply in time; treating it as ended", {
-				ceilingMs: SPEECH_HOLD_CEILING_MS,
+		this.#armSpeechHold(generation, SPEECH_HOLD_IDLE_MS, () => {
+			logger.info("Live held handoff: the voice agent's reply went quiet without turn.done; treating it as ended", {
+				idleMs: SPEECH_HOLD_IDLE_MS,
 			});
 			this.#replyOpen = false;
 			this.#finishUtterance();
 		});
 	}
 
-	/** The voice agent began speaking: a held handoff now waits for the end of that utterance. */
+	/** Wire output from the voice agent: a held handoff now waits for the end of that utterance. */
 	#noteSpeechOnset(): void {
 		const pending = this.#pendingDelegation;
-		if (pending?.speechHold !== "onset") return;
-		pending.speechHold = "speaking";
+		if (pending?.speechHold === "onset") {
+			pending.speechHold = "speaking";
+			this.#holdReplyEnded = false;
+		} else if (pending?.speechHold !== "speaking" || this.#holdReplyEnded) return;
 		this.#armSpeakingCeiling(pending.generation);
 	}
 
@@ -1255,10 +1301,18 @@ export class LiveSessionController {
 	#finishUtterance(): void {
 		const pending = this.#pendingDelegation;
 		if (!pending?.speechHold || pending.speechHold === "settling") return;
+		// Per hold: late or duplicate wire audio can't make this reply's partials decide again.
+		this.#holdReplyEnded = true;
 		if (this.#awaitingDrain(() => this.#finishUtterance())) return;
 		if (!this.#settleClosed && this.#operatorOverlapping(this.#speechHoldOverlap)) {
+			const deadline = this.#settleDeadline;
+			const ms = deadline === undefined ? SPEECH_SETTLE_MS : deadline - Date.now();
+			if (ms <= 0) {
+				this.#expireSettle();
+				return;
+			}
 			pending.speechHold = "settling";
-			this.#armSpeechHold(pending.generation, SPEECH_SETTLE_MS, () => this.#expireSettle());
+			this.#armSpeechHold(pending.generation, ms, () => this.#expireSettle());
 			return;
 		}
 		this.#releaseSpeechHold();
@@ -1315,17 +1369,25 @@ export class LiveSessionController {
 		const pending = this.#pendingDelegation;
 		// A decided overlap stays decided while playback drains.
 		if (!pending?.speechHold || this.#settleClosed) return;
+		// The settle window a parked delegate carried closes on time, even while playback still drains.
+		if (this.#settleDeadline !== undefined && Date.now() >= this.#settleDeadline) {
+			this.#settleClosed = true;
+			return;
+		}
 		// Once the reply ended (settling, or draining its playback), only a final transcript decides.
-		const replyEnded = pending.speechHold === "settling" || (pending.speechHold === "speaking" && !this.#replyOpen);
+		const replyEnded = pending.speechHold === "settling" || this.#holdReplyEnded;
 		if (!final && replyEnded) return;
 		if (this.#delegationBargeIn() && hasSpeechWords(text)) {
 			this.#clearSpeechHold();
 			this.#delegationGeneration += 1;
 			this.#pendingDelegation = undefined;
+			const released: number[] = [];
 			for (const turn of this.#userTurns.values()) {
-				if (turn.claim === pending.generation) turn.claim = undefined;
+				if (turn.claim !== pending.generation) continue;
+				turn.claim = undefined;
+				released.push(turn.turn);
 			}
-			this.#forgetAnsweredTurns();
+			this.#forgetAnsweredTurns(released);
 			this.#sendDelegationResult(pending.id, "cancelled");
 			this.#refreshAudioPhase();
 			return;
@@ -1338,11 +1400,12 @@ export class LiveSessionController {
 
 	/**
 	 * A cancelled handoff's words stay in the composer: the voice agent's reply must not retire them
-	 * at its turn.done as speech it answered.
+	 * at its turn.done as speech it answered. Other turns it answered still retire.
 	 */
-	#forgetAnsweredTurns(): void {
-		this.#answeredTurns = undefined;
-		this.#releasedReplyTurns = undefined;
+	#forgetAnsweredTurns(turns: readonly number[]): void {
+		if (this.#answeredTurns) this.#answeredTurns = this.#answeredTurns.filter(turn => !turns.includes(turn));
+		if (this.#releasedReplyTurns)
+			this.#releasedReplyTurns = this.#releasedReplyTurns.filter(turn => !turns.includes(turn));
 	}
 
 	/**
@@ -1372,23 +1435,49 @@ export class LiveSessionController {
 		}
 		this.#deferredVoiceDelegation = undefined;
 		this.#seenDelegationIds.add(parked.event.item.id);
-		this.#forgetAnsweredTurns();
+		const afterTurn = parked.afterTurn ?? 0;
+		this.#forgetAnsweredTurns(
+			this.#turnsWhere(
+				candidate =>
+					candidate.turn <= afterTurn && candidate.claim === undefined && this.#mayDelegateTurn(candidate),
+			).map(candidate => candidate.turn),
+		);
 		this.#sendDelegationResult(parked.event.item.id, "cancelled");
 	}
 
 	/**
 	 * Tell the voice model that its delegation `id` delivered nothing new: cancelled by the operator,
-	 * no new words, or words a delivered handoff already carried.
+	 * the same words already delivered or accepted, the same words held or parked for delivery
+	 * (`pending`), or no new words at all.
 	 */
-	#sendDelegationResult(id: string, outcome: "cancelled" | "nothing" | "already"): void {
+	#sendDelegationResult(id: string, outcome: "cancelled" | "nothing" | "already" | "pending"): void {
 		if (!this.#serverDelegationIds.has(this.#delegationAliases.get(id) ?? id)) return;
 		const text = renderPromptAsset(
 			"live/delegation-result.md",
 			delegationResultTemplate,
-			{ cancelled: outcome === "cancelled", already: outcome === "already" },
+			{ cancelled: outcome === "cancelled", already: outcome === "already", pending: outcome === "pending" },
 			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
 		);
 		void this.#queueSend(this.#voiceContext(id, text));
+	}
+
+	/**
+	 * A delegate without new words, judged by the operator's latest words: still on their way with
+	 * the pending handoff, already delivered or accepted into the agent's queue, or neither.
+	 */
+	#duplicateOutcome(): "already" | "pending" | "nothing" {
+		const pending = this.#pendingDelegation;
+		if (pending && this.#turnsWhere(turn => turn.claim === pending.generation && hasSpeechWords(turn.text)).length)
+			return "pending";
+		let latestWords = this.#retiredWordsTurn;
+		for (const turn of this.#turnsWhere(turn => hasSpeechWords(turn.text)))
+			latestWords = Math.max(latestWords, turn.turn);
+		return this.#deliveredThroughTurn > 0 && this.#deliveredThroughTurn >= latestWords ? "already" : "nothing";
+	}
+
+	/** A handoff carrying these turns was accepted by the main agent, directly or into its queue. */
+	#noteDelivered(turns: readonly UserLedgerTurn[]): void {
+		for (const turn of turns) this.#deliveredThroughTurn = Math.max(this.#deliveredThroughTurn, turn.turn);
 	}
 
 	/** Render this call's live-mode notice; it rides ahead of handoffs until its queued copy reaches context. */
@@ -1442,41 +1531,51 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * The call ended. A notice not yet accepted is cancelled and one still queued is withdrawn;
-	 * once the agent has seen it (in context, or carried ahead of an accepted handoff), a short
-	 * non-waking notice says the call ended.
+	 * The call ended: cancel a notice not yet accepted and withdraw one still queued or reserved by
+	 * a prompt being prepared. True when the agent has seen it (in context, carried ahead of an
+	 * accepted handoff, or taken where it can no longer be withdrawn), so the end must be announced.
 	 */
-	#endLiveModeNotice(): void {
+	#withdrawLiveModeNotice(): boolean {
 		const notice = this.#notice;
-		this.#notice = undefined;
-		if (!notice) return;
+		if (!notice) return false;
 		const ours = (message: { role?: string; customType?: string; details?: unknown }) =>
 			message.customType === LIVE_MODE_NOTICE_TYPE &&
 			(message.details as { id?: string } | undefined)?.id === notice.id;
-		this.#noticeDelivery?.cancel();
+		const staged = this.#noticeDelivery;
 		this.#noticeDelivery = undefined;
-		const delivered = this.#session.messages.some(message => message.role === "custom" && ours(message));
-		if (!delivered) this.#session.withdrawNextTurnMessages(ours);
-		// Only an agent that saw the start notice needs to hear that the call ended.
-		if (!delivered && !this.#noticeCarried) return;
-		const text = renderPromptAsset(
-			"live/backend-notice-ended.md",
-			backendNoticeEndedTemplate,
-			{},
-			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-		).trim();
-		const delivery = this.#session.sendCustomMessageWithReceipt(
-			{
-				customType: LIVE_MODE_ENDED_TYPE,
-				content: text,
-				display: true,
-				attribution: "agent",
-				details: { id: notice.id },
-			},
-			{ deliverAs: "nextTurn", triggerTurn: false },
-		);
-		void delivery.accepted.catch(cause => logger.warn("Live mode end notice failed", { error: String(cause) }));
-		void delivery.completed.catch(() => {});
+		const cancelled = staged?.cancel() === true;
+		if (this.#session.messages.some(message => message.role === "custom" && ours(message))) return true;
+		const withdrawn = this.#session.withdrawNextTurnMessages(ours);
+		return this.#noticeCarried || (staged !== undefined && !cancelled && !withdrawn);
+	}
+
+	/** Best-effort, after teardown: tell an agent that saw the start notice that the call ended. */
+	#announceLiveModeEnded(): void {
+		const notice = this.#notice;
+		this.#notice = undefined;
+		if (!notice) return;
+		try {
+			const text = renderPromptAsset(
+				"live/backend-notice-ended.md",
+				backendNoticeEndedTemplate,
+				{},
+				{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+			).trim();
+			const delivery = this.#session.sendCustomMessageWithReceipt(
+				{
+					customType: LIVE_MODE_ENDED_TYPE,
+					content: text,
+					display: true,
+					attribution: "agent",
+					details: { id: notice.id },
+				},
+				{ deliverAs: "nextTurn", triggerTurn: false },
+			);
+			void delivery.accepted.catch(cause => logger.warn("Live mode end notice failed", { error: String(cause) }));
+			void delivery.completed.catch(() => {});
+		} catch (cause) {
+			logger.warn("Live mode end notice failed", { error: toError(cause).message });
+		}
 	}
 
 	#flushHandoffTranscript(tail: boolean): Promise<void> | undefined {
@@ -1530,6 +1629,7 @@ export class LiveSessionController {
 			transcript.values,
 		);
 		const noticePrefix = this.#noticePrefix();
+		pending.carriesNotice = noticePrefix !== "";
 		const handoffContent = `${noticePrefix}${envelope}`;
 		const details: LiveDelegationDetails = { operator: merged };
 		if (pending.delivery !== "interrupt") details.delegationId = pending.id;
@@ -1556,7 +1656,7 @@ export class LiveSessionController {
 			if (noticePrefix) this.#noticeCarried = true;
 			accepted = true;
 			if (generation !== this.#delegationGeneration) return;
-			this.#deleteTurns(turn => turn.claim === generation);
+			this.#noteDelivered(this.#deleteTurns(turn => turn.claim === generation));
 			this.#pendingDelegation = undefined;
 			this.#pendingDelivery = undefined;
 			if (pending.delivery === "interrupt") {
@@ -2310,20 +2410,28 @@ export class LiveSessionController {
 			void this.#handleDelegation(delegation.event, false, delegation).catch(cause =>
 				this.#reportFailure(toError(cause)),
 			);
-		} else if (this.#suppressedResponse) {
-			// Only speech addressed to Iris is hers to answer; other pending speech waits for a handoff.
-			const turns = this.#turnsWhere(
-				turn =>
-					turn.final &&
-					!turn.blocked &&
-					turn.claim === undefined &&
-					this.#isDirectAddress(turn.routingText ?? turn.text),
-			);
-			this.#suppressedResponse = false;
-			if (turns.length) {
-				this.#answeredTurns = turns.map(turn => turn.turn);
-				void this.sendOperatorText(turns.map(turn => turn.text).join("\n\n"), "voice");
-			}
+		} else if (delegation && !this.#seenDelegationIds.has(delegation.event.item.id)) {
+			// Nothing left to hand off (the composer took the words, or a submit retired them): the voice
+			// model still gets an answer instead of silence.
+			this.#seenDelegationIds.add(delegation.event.item.id);
+			this.#sendDelegationResult(delegation.event.item.id, this.#duplicateOutcome());
+			if (this.#suppressedResponse) this.#answerSuppressedTurns();
+		} else if (this.#suppressedResponse) this.#answerSuppressedTurns();
+	}
+
+	/** Only speech addressed to Iris is hers to answer; other pending speech waits for a handoff. */
+	#answerSuppressedTurns(): void {
+		const turns = this.#turnsWhere(
+			turn =>
+				turn.final &&
+				!turn.blocked &&
+				turn.claim === undefined &&
+				this.#isDirectAddress(turn.routingText ?? turn.text),
+		);
+		this.#suppressedResponse = false;
+		if (turns.length) {
+			this.#answeredTurns = turns.map(turn => turn.turn);
+			void this.sendOperatorText(turns.map(turn => turn.text).join("\n\n"), "voice");
 		}
 	}
 
@@ -2484,6 +2592,8 @@ export class LiveSessionController {
 			else if (
 				parked &&
 				!parked.settleLapsed &&
+				// An expired window stays expired; only one still open (or none yet) is extended.
+				(parked.settleUntil === undefined || this.#parkedSettleOpen(parked)) &&
 				this.#delegationBargeIn() &&
 				(this.#transport?.playbackQueueStats?.()?.queuedMs ?? 0) > 0
 			)
@@ -2830,7 +2940,10 @@ export class LiveSessionController {
 		for (const turn of this.#userTurns.values()) {
 			if (predicate(turn)) removed.push(turn);
 		}
-		for (const turn of removed) this.#userTurns.delete(turn.turn);
+		for (const turn of removed) {
+			this.#userTurns.delete(turn.turn);
+			if (hasSpeechWords(turn.text)) this.#retiredWordsTurn = Math.max(this.#retiredWordsTurn, turn.turn);
+		}
 		if (this.#tailTurnNumber !== undefined && !this.#userTurns.has(this.#tailTurnNumber)) {
 			this.#tailTurnNumber = undefined;
 			for (const number of this.#userTurns.keys()) this.#tailTurnNumber = number;

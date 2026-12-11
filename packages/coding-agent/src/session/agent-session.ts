@@ -1338,6 +1338,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessages: CustomMessage[] = [];
+	/** Next-turn messages a prompt has taken into its own batch but not yet handed to the agent. */
+	readonly #reservedNextTurnMessages = new Set<CustomMessage>();
+	/** Reserved next-turn messages withdrawn before their prompt committed; that prompt drops them. */
+	readonly #withdrawnNextTurnMessages = new WeakSet<AgentMessage>();
 	/** Rows kept out of context that arrived while a run was live; drawn and saved once it ends or the next prompt starts. */
 	#pendingExcludedRows: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
@@ -11477,8 +11481,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const xdevMountNoticeIndex = messages.length;
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
+			// Reservations from a prompt that bailed before committing are dead; only this batch counts.
+			this.#reservedNextTurnMessages.clear();
 			for (const msg of this.#pendingNextTurnMessages) {
 				messages.push(msg);
+				this.#reservedNextTurnMessages.add(msg);
 			}
 			this.#pendingNextTurnMessages = [];
 
@@ -11650,6 +11657,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + messages.length,
 			});
+			// A hidden next-turn message withdrawn while this prompt was being prepared never reaches the model.
+			for (let index = messages.length - 1; index >= 0; index--) {
+				const reserved = messages[index] as CustomMessage;
+				if (this.#withdrawnNextTurnMessages.has(reserved)) messages.splice(index, 1);
+				else this.#reservedNextTurnMessages.delete(reserved);
+			}
 			// Commit the plan-reference delivery flag only now that the message is
 			// actually handed to agent.prompt. Every pre-send setup step above can
 			// return (generation-bail) or throw (@-mention reads, before_agent_start
@@ -13605,8 +13618,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	withdrawNextTurnMessages(predicate: (message: CustomMessage) => boolean): boolean {
 		const kept = this.#pendingNextTurnMessages.filter(message => !predicate(message));
-		const removed = kept.length !== this.#pendingNextTurnMessages.length;
+		let removed = kept.length !== this.#pendingNextTurnMessages.length;
 		this.#pendingNextTurnMessages = kept;
+		// A prompt still preparing has reserved some; it drops them before committing.
+		for (const reserved of this.#reservedNextTurnMessages) {
+			if (!predicate(reserved)) continue;
+			this.#reservedNextTurnMessages.delete(reserved);
+			this.#withdrawnNextTurnMessages.add(reserved);
+			removed = true;
+		}
 		return removed;
 	}
 

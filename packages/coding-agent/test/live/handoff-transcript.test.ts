@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { getProjectAgentDir } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,7 +27,7 @@ describe("delegation envelope", () => {
 	it("renders the default envelope byte for byte, with XML-escaped values", () => {
 		const { values } = exchange().snapshot("Use A & B");
 		expect(renderDelegationEnvelope(defaultEnvelope, values)).toBe(
-			"<realtime_delegation>\n  <input>Use A &amp; B</input>\n  <transcript_delta>user: Use A &amp; B\nassistant: I&apos;ll forward &lt;it&gt;.\nuser: thanks</transcript_delta>\n</realtime_delegation>",
+			"<realtime_delegation>\n  <input>Use A &amp; B</input>\n  <transcript_delta>user: Use A &amp; B\nassistant: I'll forward &lt;it&gt;.\nuser: thanks</transcript_delta>\n</realtime_delegation>",
 		);
 	});
 
@@ -42,7 +43,7 @@ describe("delegation envelope", () => {
 			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>{{input}}</input>\n<all>{{delta}}</all>\n<user>{{userdelta}}</user>\n<voice>{{agentdelta}}</voice>   \n";
 		const { values } = exchange().snapshot("Use A & B");
 		expect(renderDelegationEnvelope(template, values)).toBe(
-			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>Use A &amp; B</input>\n<all>user: Use A &amp; B\nassistant: I&apos;ll forward &lt;it&gt;.\nuser: thanks</all>\n<user>user: Use A &amp; B\nuser: thanks</user>\n<voice>assistant: I&apos;ll forward &lt;it&gt;.</voice>",
+			"The following is what the user said to the voice agent, who delegated it to you. It may contain words not meant for you.\n\n| field | value |\n|---|---|\n<input>Use A &amp; B</input>\n<all>user: Use A &amp; B\nassistant: I'll forward &lt;it&gt;.\nuser: thanks</all>\n<user>user: Use A &amp; B\nuser: thanks</user>\n<voice>assistant: I'll forward &lt;it&gt;.</voice>",
 		);
 	});
 
@@ -63,7 +64,7 @@ describe("delegation envelope", () => {
 		const transcript = new LiveHandoffTranscript();
 		transcript.delta("assistant", "I will handle that step");
 		transcript.assistantDone("I'll handle it.");
-		expect(transcript.snapshot("x").values.agentdelta).toBe("assistant: I&apos;ll handle it.");
+		expect(transcript.snapshot("x").values.agentdelta).toBe("assistant: I'll handle it.");
 		const emptyFinal = new LiveHandoffTranscript();
 		emptyFinal.delta("assistant", "streamed only");
 		emptyFinal.assistantDone("");
@@ -92,19 +93,39 @@ describe("delegation envelope", () => {
 		["a non-if block", "{{#with input}}{{this}}{{/with}}<job>{{input}}</job>", "block {{#with}}"],
 		["a condition that never outputs the request", "{{#if input}}ack{{/if}}", "no {{input}}"],
 		["only the voice agent's lines", "<voice>{{agentdelta}}</voice>", "no {{input}}"],
+		["the request only inside a section", "{{#if input}}<job>{{input}}</job>{{/if}}", "no {{input}}"],
+		["only the delta", "<all>{{delta}}</all>", "no {{input}}"],
+		["a value in an attribute", '<job q="{{input}}"/>', "{{input}} inside a tag"],
+		["a value after a literal > in an attribute", '<job q="a>b {{input}}"/>', "{{input}} inside a tag"],
+		["a section that opens a tag in one branch only", "<job>{{input}}</job>{{#if delta}}<x {{/if}}", "branches"],
 	])("rejects %s", (_label, template, problem) => {
 		expect(envelopeTemplateProblems(template).join()).toContain(problem);
 		expect(() => cfgLiveDelegationEnvelope.definition.validate?.(template)).toThrow();
 	});
 
-	it("escapes quotes in values so they stay inside attribute markup", () => {
+	it("escapes only &, < and > so values read naturally in element text", () => {
 		const transcript = new LiveHandoffTranscript();
-		transcript.userFinal(`say "hi" and 'bye'`);
+		transcript.userFinal(`don't say "hi" & <go>`);
 		const rendered = renderDelegationEnvelope(
-			'<job q="{{input}}"/>',
-			transcript.snapshot(`say "hi" and 'bye'`).values,
+			"<job>{{input}}</job>",
+			transcript.snapshot(`don't say "hi" & <go>`).values,
 		);
-		expect(rendered).toBe('<job q="say &quot;hi&quot; and &apos;bye&apos;"/>');
+		expect(rendered).toBe(`<job>don't say "hi" &amp; &lt;go&gt;</job>`);
+	});
+
+	it.each([
+		["malformed", (file: string) => fs.writeFile(file, "{{#if input}}unclosed")],
+		["unreadable", (file: string) => fs.mkdir(file)],
+	])("falls back to the bundled envelope for a %s prompt override", async (_label, plant) => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "live-envelope-"));
+		try {
+			const file = path.join(getProjectAgentDir(cwd), "builtin-prompts", "live", "delegation-envelope.md");
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await plant(file);
+			expect(resolveDelegationEnvelopeTemplate(undefined, cwd)).toBe(defaultEnvelope);
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it("uses a configured template over the prompt asset, and the asset when the setting is blank", async () => {

@@ -3710,6 +3710,7 @@ export const promptAssets: readonly PromptAsset[] = [
 		keys: [
 			{ path: "cancelled", type: "boolean", required: false, resolution: "session-dependent" },
 			{ path: "already", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "pending", type: "boolean", required: false, resolution: "session-dependent" },
 		],
 		fixture: { cancelled: true },
 		consumerHints: [
