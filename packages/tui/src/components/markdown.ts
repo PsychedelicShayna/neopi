@@ -4992,119 +4992,131 @@ export class Markdown implements Component {
 		}
 
 		const maxUnbrokenWordWidth = 30;
-
-		// Calculate natural column widths (what each column needs without constraints)
-		const naturalWidths: number[] = [];
-		const minWordWidths: number[] = [];
-		for (let i = 0; i < numCols; i++) {
-			const headerText = this.#renderInlineTokens(token.header[i].tokens || [], styleContext);
-			const headerLineWidths = this.#terminalLineWidths(headerText);
-			naturalWidths[i] = Math.max(...headerLineWidths, 0);
-			minWordWidths[i] = Math.max(1, this.#getLongestWordWidth(headerText, maxUnbrokenWordWidth));
-		}
-		// While streaming, the last row's open cell is still growing (an unclosed
-		// link even shows its whole URL): sizing columns by it would rewrap every
-		// row above it on each frame. Lay that cell out in the measured widths
-		// instead; it counts once a `|` or newline closes it. The row's closed
-		// cells are final and count already. The first data row has no finished
-		// rows to borrow from, so it counts whole.
 		const openCell =
 			this.#transientRenderCache && !this.#renderingStablePrefix && token.rows.length > 1
 				? growingTableCell(token.raw)
 				: -1;
 		const lastRow = token.rows.length - 1;
-		for (let rowIndex = 0; rowIndex <= lastRow; rowIndex++) {
-			const row = token.rows[rowIndex];
-			for (let i = 0; i < row.length; i++) {
-				if (rowIndex === lastRow && i === openCell) continue;
-				const cellText = this.#renderInlineTokens(row[i].tokens || [], styleContext);
-				const cellLineWidths = this.#terminalLineWidths(cellText);
-				naturalWidths[i] = Math.max(naturalWidths[i] || 0, ...cellLineWidths);
-				minWordWidths[i] = Math.max(
-					minWordWidths[i] || 1,
-					this.#getLongestWordWidth(cellText, maxUnbrokenWordWidth),
-				);
-			}
-		}
 
-		let minColumnWidths = minWordWidths;
-		let minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
-
-		if (minCellsWidth > availableForCells) {
-			// oxlint-disable-next-line unicorn/no-new-array -- column-width allocation
-			minColumnWidths = new Array(numCols).fill(1);
-			const remaining = availableForCells - numCols;
-
-			if (remaining > 0) {
-				const totalWeight = minWordWidths.reduce((total, width) => total + Math.max(0, width - 1), 0);
-				const growth = minWordWidths.map(width => {
-					const weight = Math.max(0, width - 1);
-					return totalWeight > 0 ? Math.floor((weight / totalWeight) * remaining) : 0;
-				});
-
-				for (let i = 0; i < numCols; i++) {
-					minColumnWidths[i] += growth[i] ?? 0;
-				}
-
-				const allocated = growth.reduce((total, width) => total + width, 0);
-				let leftover = remaining - allocated;
-				for (let i = 0; leftover > 0 && i < numCols; i++) {
-					minColumnWidths[i]++;
-					leftover--;
-				}
-			}
-
-			minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
-		}
-
-		// Calculate column widths that fit within available width
-		const totalNaturalWidth = naturalWidths.reduce((a, b) => a + b, 0) + borderOverhead;
-		let columnWidths: number[];
-
-		if (totalNaturalWidth <= availableWidth) {
-			// Everything fits naturally
-			columnWidths = naturalWidths.map((width, index) => Math.max(width, minColumnWidths[index]));
-		} else {
-			// Need to shrink columns to fit
-			const totalGrowPotential = naturalWidths.reduce((total, width, index) => {
-				return total + Math.max(0, width - minColumnWidths[index]);
-			}, 0);
-			const extraWidth = Math.max(0, availableForCells - minCellsWidth);
-			columnWidths = minColumnWidths.map((minWidth, index) => {
-				const naturalWidth = naturalWidths[index];
-				const minWidthDelta = Math.max(0, naturalWidth - minWidth);
-				let grow = 0;
-				if (totalGrowPotential > 0) {
-					grow = Math.floor((minWidthDelta / totalGrowPotential) * extraWidth);
-				}
-				return minWidth + grow;
-			});
-
-			// Adjust for rounding errors - distribute remaining space
-			const allocated = columnWidths.reduce((a, b) => a + b, 0);
-			let remaining = availableForCells - allocated;
-			while (remaining > 0) {
-				let grew = false;
-				for (let i = 0; i < numCols && remaining > 0; i++) {
-					if (columnWidths[i] < naturalWidths[i]) {
-						columnWidths[i]++;
-						remaining--;
-						grew = true;
-					}
-				}
-				if (!grew) {
-					break;
-				}
-			}
-		}
-
+		// Check tableLocks BEFORE running the O(R*C) column-width measurement pass:
+		// when widths are already pinned for this table and width, skip measurement completely.
 		const offset = this.#tableOffsets.get(token);
 		const key = offset === undefined ? undefined : tableLockKey(offset, token.raw);
 		const lock = key === undefined ? undefined : this.tableLocks?.get(key);
-		if (lock !== undefined) {
-			const pinned = lock.get(availableWidth);
-			if (pinned !== undefined && pinned.length === numCols) columnWidths = [...pinned];
-			else lock.set(availableWidth, columnWidths);
+		const pinned = lock?.get(availableWidth);
+		let columnWidths: number[];
+		let measuredHeaderTexts: string[] | undefined;
+		let measuredRowTexts: Array<Array<string | undefined>> | undefined;
+
+		if (pinned !== undefined && pinned.length === numCols) {
+			columnWidths = [...pinned];
+		} else {
+			// Calculate natural column widths (what each column needs without constraints)
+			const naturalWidths: number[] = [];
+			const minWordWidths: number[] = [];
+			measuredHeaderTexts = [];
+			for (let i = 0; i < numCols; i++) {
+				const headerText = this.#renderInlineTokens(token.header[i].tokens || [], styleContext);
+				measuredHeaderTexts[i] = headerText;
+				const headerLineWidths = this.#terminalLineWidths(headerText);
+				naturalWidths[i] = Math.max(...headerLineWidths, 0);
+				minWordWidths[i] = Math.max(1, this.#getLongestWordWidth(headerText, maxUnbrokenWordWidth));
+			}
+			// While streaming, the last row's open cell is still growing (an unclosed
+			// link even shows its whole URL): sizing columns by it would rewrap every
+			// row above it on each frame. Lay that cell out in the measured widths
+			// instead; it counts once a `|` or newline closes it. The row's closed
+			// cells are final and count already. The first data row has no finished
+			// rows to borrow from, so it counts whole.
+			measuredRowTexts = [];
+			for (let rowIndex = 0; rowIndex <= lastRow; rowIndex++) {
+				const row = token.rows[rowIndex];
+				const cachedRow: Array<string | undefined> = [];
+				measuredRowTexts[rowIndex] = cachedRow;
+				for (let i = 0; i < row.length; i++) {
+					if (rowIndex === lastRow && i === openCell) continue;
+					const cellText = this.#renderInlineTokens(row[i].tokens || [], styleContext);
+					cachedRow[i] = cellText;
+					const cellLineWidths = this.#terminalLineWidths(cellText);
+					naturalWidths[i] = Math.max(naturalWidths[i] || 0, ...cellLineWidths);
+					minWordWidths[i] = Math.max(
+						minWordWidths[i] || 1,
+						this.#getLongestWordWidth(cellText, maxUnbrokenWordWidth),
+					);
+				}
+			}
+
+			let minColumnWidths = minWordWidths;
+			let minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
+
+			if (minCellsWidth > availableForCells) {
+				// oxlint-disable-next-line unicorn/no-new-array -- column-width allocation
+				minColumnWidths = new Array(numCols).fill(1);
+				const remaining = availableForCells - numCols;
+
+				if (remaining > 0) {
+					const totalWeight = minWordWidths.reduce((total, width) => total + Math.max(0, width - 1), 0);
+					const growth = minWordWidths.map(width => {
+						const weight = Math.max(0, width - 1);
+						return totalWeight > 0 ? Math.floor((weight / totalWeight) * remaining) : 0;
+					});
+
+					for (let i = 0; i < numCols; i++) {
+						minColumnWidths[i] += growth[i] ?? 0;
+					}
+
+					const allocated = growth.reduce((total, width) => total + width, 0);
+					let leftover = remaining - allocated;
+					for (let i = 0; leftover > 0 && i < numCols; i++) {
+						minColumnWidths[i]++;
+						leftover--;
+					}
+				}
+
+				minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
+			}
+
+			// Calculate column widths that fit within available width
+			const totalNaturalWidth = naturalWidths.reduce((a, b) => a + b, 0) + borderOverhead;
+
+			if (totalNaturalWidth <= availableWidth) {
+				// Everything fits naturally
+				columnWidths = naturalWidths.map((width, index) => Math.max(width, minColumnWidths[index]));
+			} else {
+				// Need to shrink columns to fit
+				const totalGrowPotential = naturalWidths.reduce((total, width, index) => {
+					return total + Math.max(0, width - minColumnWidths[index]);
+				}, 0);
+				const extraWidth = Math.max(0, availableForCells - minCellsWidth);
+				columnWidths = minColumnWidths.map((minWidth, index) => {
+					const naturalWidth = naturalWidths[index];
+					const minWidthDelta = Math.max(0, naturalWidth - minWidth);
+					let grow = 0;
+					if (totalGrowPotential > 0) {
+						grow = Math.floor((minWidthDelta / totalGrowPotential) * extraWidth);
+					}
+					return minWidth + grow;
+				});
+
+				// Adjust for rounding errors - distribute remaining space
+				const allocated = columnWidths.reduce((a, b) => a + b, 0);
+				let remaining = availableForCells - allocated;
+				while (remaining > 0) {
+					let grew = false;
+					for (let i = 0; i < numCols && remaining > 0; i++) {
+						if (columnWidths[i] < naturalWidths[i]) {
+							columnWidths[i]++;
+							remaining--;
+							grew = true;
+						}
+					}
+					if (!grew) {
+						break;
+					}
+				}
+			}
+
+			lock?.set(availableWidth, columnWidths);
 		}
 
 		const t = this.#symbols.table;
@@ -5121,10 +5133,11 @@ export class Markdown implements Component {
 		const topBorderCells = columnWidths.map(w => h.repeat(w));
 		lines.push(`${t.topLeft}${h}${topBorderCells.join(`${h}${t.teeDown}${h}`)}${h}${t.topRight}`);
 
-		// Render header with wrapping
+		// Render header with wrapping (reuse measured header text when styleContext matches)
 		const headerStyleContext = this.#theme.tableHeader ? this.#proseFgExemptContext(styleContext) : styleContext;
+		const reuseHeaderTexts = headerStyleContext === styleContext ? measuredHeaderTexts : undefined;
 		const headerCellLines: string[][] = token.header.map((cell, i) => {
-			const text = this.#renderInlineTokens(cell.tokens || [], headerStyleContext);
+			const text = reuseHeaderTexts?.[i] ?? this.#renderInlineTokens(cell.tokens || [], headerStyleContext);
 			return this.#wrapCellText(text, columnWidths[i]);
 		});
 		const headerLineCount = Math.max(...headerCellLines.map(c => c.length));
@@ -5143,11 +5156,12 @@ export class Markdown implements Component {
 		const separatorLine = `${t.teeRight}${h}${separatorCells.join(`${h}${t.cross}${h}`)}${h}${t.teeLeft}`;
 		lines.push(separatorLine);
 
-		// Render rows with wrapping
+		// Render rows with wrapping (reuse measured inline cell text from width pass)
 		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
 			const row = token.rows[rowIndex];
+			const cachedRow = measuredRowTexts?.[rowIndex];
 			const rowCellLines: string[][] = row.map((cell, i) => {
-				const text = this.#renderInlineTokens(cell.tokens || [], styleContext);
+				const text = cachedRow?.[i] ?? this.#renderInlineTokens(cell.tokens || [], styleContext);
 				return this.#wrapCellText(text, columnWidths[i]);
 			});
 			let rowLineCount = Math.max(...rowCellLines.map(c => c.length));

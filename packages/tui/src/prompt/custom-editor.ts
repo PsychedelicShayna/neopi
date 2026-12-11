@@ -924,6 +924,19 @@ export class CustomEditor extends Editor {
 		) {
 			return cached.chips;
 		}
+		if (this.pendingImages.length === 0 && this.pendingTexts.length === 0) {
+			this.#composerChipsCache = {
+				textRevision: this.textRevision,
+				images: this.pendingImages,
+				imageCount: 0,
+				imageLinks: this.pendingImageLinks,
+				imageLinkCount: this.pendingImageLinks.length,
+				texts: this.pendingTexts,
+				textCount: 0,
+				chips: [],
+			};
+			return this.#composerChipsCache.chips;
+		}
 		const recorded = new Map<string, ChipKind>();
 		if (this.pendingImages.length > 0) {
 			for (const [label, expansion] of this.atoms) {
