@@ -6,6 +6,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentsHubDeps } from "../src/modes/agents-hub-deps";
+import { SessionManager } from "../src/session/session-manager";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { personaFeature } from "../src/neopi/persona";
@@ -40,17 +41,27 @@ async function fixture(
 		personaLocation?: boolean;
 		extension?: boolean;
 		/** Put the active conversation's artifacts beneath the sessions root, where real sessions live. */
-		sessionStorage?: boolean;
+		sessionStorage?: boolean | "separate custom";
 	} = {},
 ) {
 	// Project discovery stops at HOME; keep the fixture beneath it.
 	const root = await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-"));
 	cleanup.push(root);
 	const project = path.join(root, "project");
-	const artifacts = options.sessionStorage
-		? path.join(getSessionsDir(), "-project-", path.basename(root))
-		: path.join(root, "artifacts");
-	if (options.sessionStorage) cleanup.push(artifacts);
+	let artifacts =
+		options.sessionStorage === true
+			? path.join(getSessionsDir(), "-project-", path.basename(root))
+			: path.join(root, "artifacts");
+	if (options.sessionStorage === true) cleanup.push(artifacts);
+	if (options.sessionStorage === "separate custom") {
+		const active = SessionManager.create(root, path.join(root, "sessions-a"));
+		try {
+			await active.ensureOnDisk();
+			artifacts = active.getArtifactsDir()!;
+		} finally {
+			await active.close();
+		}
+	}
 	// An explicit extension root stands in for every borrowed plugin or extension agents directory.
 	const extension = path.join(root, "extension");
 	if (options.extension) await fs.mkdir(path.join(extension, "agents"), { recursive: true });
@@ -238,16 +249,26 @@ describe("agents hub scoped definitions", () => {
 		f.deps.dispose?.();
 	});
 
-	it.each(["default", "custom"] as const)(
+	it.each(["default", "custom sibling", "separate custom"] as const)(
 		"refuses edits through a Project link to an inactive agent in %s session storage",
 		async storage => {
-			const f = await fixture({ sessionStorage: storage === "default" });
+			const f = await fixture({ sessionStorage: storage === "separate custom" ? storage : storage === "default" });
 			// Session B is inactive and its agents directory is never passed to discovery.
-			const otherArtifacts =
-				storage === "default"
-					? path.join(getSessionsDir(), "-elsewhere-", `${path.basename(f.root)}-b`)
-					: path.join(f.root, "conversation-b");
-			if (storage === "custom") await Bun.write(`${otherArtifacts}.jsonl`, "{}\n");
+			let otherArtifacts = path.join(getSessionsDir(), "-elsewhere-", `${path.basename(f.root)}-b`);
+			let originalTranscript: string | undefined;
+			if (storage !== "default") {
+				const manager = SessionManager.create(
+					f.root,
+					storage === "separate custom" ? path.join(f.root, "sessions-b") : f.root,
+				);
+				try {
+					await manager.ensureOnDisk();
+					otherArtifacts = manager.getArtifactsDir()!;
+					originalTranscript = await Bun.file(manager.getSessionFile()!).text();
+				} finally {
+					await manager.close();
+				}
+			}
 			const otherAgents = path.join(otherArtifacts, "agents");
 			cleanup.push(otherArtifacts);
 			const theirs = path.join(otherAgents, "dev.md");
@@ -275,14 +296,14 @@ describe("agents hub scoped definitions", () => {
 			).rejects.toThrow(/another session's storage/);
 			expect(await exists(path.join(otherAgents, "late.md"))).toBe(false);
 
-			if (storage === "custom") {
+			if (originalTranscript !== undefined) {
 				const transcript = `${otherArtifacts}.jsonl`;
 				await fs.rm(late);
 				await fs.symlink(transcript, late);
 				await expect(f.deps.saveDefinition("project", loaded, loaded)).rejects.toThrow(/another session's storage/);
 				await expect(f.deps.deleteDefinition!(loaded)).rejects.toThrow(/another session's storage/);
 				await expect(f.deps.assertDefinitionWritable(late)).rejects.toThrow(/another session's storage/);
-				expect(await Bun.file(transcript).text()).toBe("{}\n");
+				expect(await Bun.file(transcript).text()).toBe(originalTranscript);
 			}
 			f.deps.dispose?.();
 		},
@@ -336,7 +357,7 @@ describe("agents hub scoped definitions", () => {
 		f.deps.dispose?.();
 	});
 
-	it("refuses an in-place save once a symlinked project directory is repointed", async () => {
+	it("refuses Save, Delete and an external open once a symlinked project directory is repointed", async () => {
 		const f = await fixture();
 		const first = path.join(f.root, "agents-a");
 		const second = path.join(f.root, "agents-b");
@@ -346,6 +367,7 @@ describe("agents hub scoped definitions", () => {
 		await fs.symlink(first, f.projectAgents);
 		const dev = (await f.deps.loadAgents()).find(agent => agent.name === "dev")!;
 		expect(dev.scope).toBe("project");
+		const pinned = f.deps.definitionDestinations();
 		// Unmoved, the linked directory saves in place.
 		expect(await f.deps.saveDefinition("project", { ...dev, systemPrompt: "Edited." }, dev)).toBe(dev.filePath!);
 		expect(await Bun.file(path.join(first, "dev.md")).text()).toContain("Edited.");
@@ -354,6 +376,11 @@ describe("agents hub scoped definitions", () => {
 		await expect(f.deps.saveDefinition("project", { ...dev, systemPrompt: "Again." }, dev)).rejects.toThrow(
 			/changed since dev was loaded/,
 		);
+		await expect(f.deps.deleteDefinition!(dev)).rejects.toThrow(/directory changed/);
+		await expect(f.deps.assertDefinitionWritable(dev.filePath!)).rejects.toThrow(/directory changed/);
+		await f.deps.loadAgents();
+		await expect(f.deps.deleteDefinition!(dev, pinned)).rejects.toThrow(/directory changed/);
+		await expect(f.deps.assertDefinitionWritable(dev.filePath!, pinned)).rejects.toThrow(/directory changed/);
 		expect(await Bun.file(path.join(second, "dev.md")).text()).toBe(definition("dev"));
 		expect(await Bun.file(path.join(first, "dev.md")).text()).toContain("Edited.");
 		f.deps.dispose?.();

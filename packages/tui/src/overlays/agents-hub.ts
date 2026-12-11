@@ -246,9 +246,9 @@ export interface AgentsHubDeps {
 	/** False when the session has no artifact directory to hold session definitions. */
 	sessionScopeAvailable?: () => boolean;
 	/** Delete the file backing a user, project or session definition. */
-	deleteDefinition?: (agent: HubAgent) => Promise<void>;
+	deleteDefinition?: (agent: HubAgent, destinations?: AgentDefinitionDestinations) => Promise<void>;
 	/** Edit the exact backing file in the configured external editor. */
-	openDefinitionFile?: (filePath: string) => Promise<void>;
+	openDefinitionFile?: (filePath: string, destinations?: AgentDefinitionDestinations) => Promise<void>;
 	/** Effective facts and findings for a draft; `original` is the definition being edited, if any. */
 	inspectDefinition?: (definition: AgentDefinitionDraft, original?: HubAgent) => AgentDefinitionInspection;
 	dispose?: () => void;
@@ -477,7 +477,10 @@ export class AgentsHubComponent implements Component, ScopeView {
 		return !!agent?.filePath && agent.scope !== undefined && !!this.#deps.deleteDefinition;
 	}
 
-	async #openConfigFile(agent = this.#selectedAgent()): Promise<void> {
+	async #openConfigFile(
+		agent = this.#selectedAgent(),
+		destinations = agent === this.#editingOriginal ? this.#draftDestinations : undefined,
+	): Promise<void> {
 		if (this.#draftPinned) return;
 		if (agent && !agent.scope) {
 			this.#notice =
@@ -493,7 +496,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 		this.#pendingOperations++;
 		this.#notice = null;
 		try {
-			await open(agent.filePath);
+			await open(agent.filePath, destinations);
 			await this.#reload();
 			if (this.#definitionEditor === editor && !this.#draftPinned) this.#clearCreateFlow();
 		} catch (error) {
@@ -941,7 +944,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 				...this.#deps.editor,
 				browserSource: this.#deps.browserSource,
 				getAvailableModels: this.#deps.editor.getAvailableModels ?? this.#deps.getAvailableModels,
-				openDefinitionFile: this.#canOpenDefinitionFile(agent) ? () => this.#openConfigFile(agent) : undefined,
+				openDefinitionFile: this.#canOpenDefinitionFile(agent)
+					? () => this.#openConfigFile(agent, destinations)
+					: undefined,
 				existing: this.#allAgents,
 				// A draft pinned without a Session directory never gains one: a root created later is not its target.
 				sessionUnavailableReason: () =>
@@ -972,7 +977,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 				},
 				remove: this.#canDeleteDefinition(agent)
 					? async () => {
-							await this.#deps.deleteDefinition!(agent);
+							await this.#deps.deleteDefinition!(agent, destinations);
 							this.#notice = t("overlays.agents_hub.agent_deleted", {
 								name: `${agent.name}`,
 								value: `${shortenPath(agent.filePath)}`,

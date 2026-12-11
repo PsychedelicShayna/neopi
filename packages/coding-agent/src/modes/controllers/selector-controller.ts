@@ -2021,8 +2021,8 @@ export class SelectorController {
 				{
 					...deps,
 					historyTarget,
-					openDefinitionFile: async filePath => {
-						await deps.assertDefinitionWritable(filePath);
+					openDefinitionFile: async (filePath, destinations) => {
+						await deps.assertDefinitionWritable(filePath, destinations);
 						const env = this.ctx.session.environment.snapshot();
 						await withExternalEditor(
 							this.ctx,

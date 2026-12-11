@@ -908,9 +908,11 @@ describe("AgentsHub definition editing", () => {
 
 	test("Ctrl+G opens the selected backing file and reloads it after the editor returns", async () => {
 		const filePath = "/project/.omp/agents/dev.md";
+		const pinned = { project: "/real/project/agents", session: "/sessions/active/agents" };
 		let name = "dev";
 		const opened = Promise.withResolvers<void>();
 		const paths: string[] = [];
+		const pins: unknown[] = [];
 		const { hub, strip } = await createHub(new TestSettings(), {
 			loadAgents: async () => [
 				{
@@ -924,7 +926,9 @@ describe("AgentsHub definition editing", () => {
 				},
 				{ name: "engineer", description: "Engineering", systemPrompt: "", source: "project", disabled: false },
 			],
-			openDefinitionFile: async path => {
+			definitionDestinations: () => pinned,
+			openDefinitionFile: async (path, destinations) => {
+				pins.push(destinations);
 				paths.push(path);
 				name = "external-dev";
 				opened.resolve();
@@ -935,6 +939,7 @@ describe("AgentsHub definition editing", () => {
 		await opened.promise;
 		await timers.setImmediate();
 		expect(paths).toEqual([filePath]);
+		expect(pins).toEqual([pinned]);
 		expect(prefsProps(hub).page).toBe("agent:project:external-dev");
 		hub.dispose();
 	});
@@ -976,6 +981,7 @@ describe("AgentsHub definition editing", () => {
 		"deleting a definition with a %s unsaved rename names and removes the saved agent",
 		async draft => {
 			const filePath = "/project/.omp/agents/dev.md";
+			const pinned = { project: "/real/project/agents", session: "/sessions/active/agents" };
 			const original: HubAgent = {
 				name: "dev",
 				description: "Development",
@@ -986,9 +992,12 @@ describe("AgentsHub definition editing", () => {
 				filePath,
 			};
 			const deleted: HubAgent[] = [];
+			const pins: unknown[] = [];
 			const { hub, strip } = await createHub(new TestSettings(), {
 				loadAgents: async () => (deleted.length ? [] : [{ ...original }]),
-				deleteDefinition: async agent => {
+				definitionDestinations: () => pinned,
+				deleteDefinition: async (agent, destinations) => {
+					pins.push(destinations);
 					deleted.push(agent);
 				},
 			});
@@ -1008,6 +1017,7 @@ describe("AgentsHub definition editing", () => {
 			hub.handleNativeEvent({ type: "activate", key: "", item: "confirm" });
 			await timers.setImmediate();
 			expect(deleted).toEqual([expect.objectContaining({ name: "dev", filePath })]);
+			expect(pins).toEqual([pinned]);
 			hub.dispose();
 		},
 	);

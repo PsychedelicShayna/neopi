@@ -85,7 +85,7 @@ The active persona is selected by name per session. Deleting its definition reve
 
 `/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Without a top-level transcript, Session remains visible but cannot store definitions; other scopes still resolve. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
 
-Agent drafts stay bound to the actual directory they opened from, even if the `agents` symlink is later repointed. Saving, deleting or opening an agent in the external editor never crosses into another scope's or conversation's definitions. A link to a dotfiles directory outside the definition and session roots can still be edited.
+Saving, deleting, and opening an agent in the external editor use the directory the draft opened from. If an `agents` symlink is repointed, reopen `/agents` before acting on the new target. Links into another scope's definitions or another conversation's transcript or artifacts are refused, including when the other conversation uses a custom `--session-dir`. A link to an unrelated dotfiles directory can still be edited.
 
 ### Loadouts
 

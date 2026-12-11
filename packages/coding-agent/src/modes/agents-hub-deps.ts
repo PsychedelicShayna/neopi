@@ -25,6 +25,7 @@ import {
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import type { PersonaLocation } from "../neopi/persona";
+import { readSessionHeaderId } from "../session/session-loader";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
@@ -97,7 +98,7 @@ export type ScopedAgentsHubDeps = Omit<AgentsHubDeps, "saveDefinition"> & {
 		destinations?: AgentDefinitionDestinations,
 	) => Promise<string>;
 	/** Throw unless Save and Delete could change `filePath`; call before opening it in an external editor. */
-	assertDefinitionWritable: (filePath: string) => Promise<void>;
+	assertDefinitionWritable: (filePath: string, destinations?: AgentDefinitionDestinations) => Promise<void>;
 };
 
 async function exists(target: string): Promise<boolean> {
@@ -108,6 +109,16 @@ async function exists(target: string): Promise<boolean> {
 		if (isEnoent(error)) return false;
 		throw error;
 	}
+}
+
+async function isSessionTranscript(filePath: string): Promise<boolean> {
+	try {
+		if (!(await fs.stat(filePath)).isFile()) return false;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+	return (await readSessionHeaderId(filePath)) !== undefined;
 }
 
 export function createAgentsHubDeps(
@@ -162,9 +173,14 @@ export function createAgentsHubDeps(
 	 * Nothing beneath the sessions root is exterior: there only the active conversation's own agents directory
 	 * is writable, so no link reaches another conversation's definitions or transcripts.
 	 * Discovery follows symlinked entries, so this stops a scoped link from changing another scope's, a plugin's
-	 * or an extension's definition. Returns the owning scope.
+	 * or an extension's definition.
 	 */
-	const writableScope = async (filePath: string, discovery: DiscoveryResult): Promise<AgentDefinitionScope> => {
+	const writableScope = async (
+		filePath: string,
+		discovery: DiscoveryResult,
+		destinations = lastRealDirs,
+		name?: string,
+	): Promise<void> => {
 		const dirs = scopeDirs(discovery);
 		const resolved = path.resolve(filePath);
 		const scope = SCOPES.find(
@@ -176,6 +192,11 @@ export function createAgentsHubDeps(
 			);
 		const ownDir = path.resolve(dirs[scope]!);
 		const ownRoot = await realTarget(ownDir);
+		const pinned = destinations[scope];
+		if (pinned !== undefined && pinned !== ownRoot)
+			throw new Error(
+				`The ${scope} agents directory changed since ${name ? `${name} was loaded` : "this draft started"}; reopen /agents and try again.`,
+			);
 		// Foreign roots are chosen by their listed path, before canonicalizing: a scope directory that is itself
 		// a link to another scope's directory must still count as that other scope.
 		const foreignRoots = new Set<string>();
@@ -190,19 +211,28 @@ export function createAgentsHubDeps(
 			container && artifacts && dirs.session
 				? path.join(container, path.basename(artifacts), path.basename(dirs.session))
 				: undefined;
-		// Delete and create change the directory holding the entry as well as the entry's target: guard all three.
-		const otherSession = async (real: string) => {
-			if (activeSessionAgents && isWithin(real, activeSessionAgents)) return false;
-			if (isWithin(real, sessionsRoot)) return true;
-			if (!container || !isWithin(real, container)) return false;
-			// A custom session container can also hold ordinary project/dotfiles directories.
-			// Sibling artifacts are the ones whose basename has a matching transcript.
-			const relative = path.relative(container, real);
-			const sibling = relative.split(path.sep, 1)[0];
-			if (sibling === relative && sibling?.endsWith(".jsonl")) return true;
-			return !!sibling && (await Bun.file(path.join(container, `${sibling}.jsonl`)).exists());
+		const probes = new Map<string, Promise<boolean>>();
+		const transcript = (file: string): Promise<boolean> => {
+			let pending = probes.get(file);
+			if (!pending) {
+				pending = isSessionTranscript(file);
+				probes.set(file, pending);
+			}
+			return pending;
 		};
-		if (await otherSession(ownRoot))
+		// An inactive conversation can live under any custom --session-dir. Walk the real
+		// ancestors rather than trusting a spelling or the active session's container.
+		const otherSession = async (real: string, directory = false): Promise<boolean> => {
+			const withinActive = activeSessionAgents !== undefined && isWithin(real, activeSessionAgents);
+			if (!withinActive && isWithin(real, sessionsRoot)) return true;
+			if (!directory && real.endsWith(".jsonl") && (await transcript(real))) return true;
+			for (let dir = directory ? real : path.dirname(real); ; dir = path.dirname(dir)) {
+				if (withinActive && dir === activeSessionAgents) return false;
+				if (path.dirname(dir) === dir) return false;
+				if (await transcript(`${dir}.jsonl`)) return true;
+			}
+		};
+		if (await otherSession(ownRoot, true))
 			throw new Error(
 				`Refusing to write outside the ${scope} agents directory: ${shortenPath(ownDir)} resolves into another session's storage.`,
 			);
@@ -229,7 +259,6 @@ export function createAgentsHubDeps(
 					`Refusing to write ${shortenPath(target)}: another agent definition links to the same file.`,
 				);
 		}
-		return scope;
 	};
 	const ownedScope = (filePath: string | undefined): AgentDefinitionScope | undefined => {
 		if (!filePath || !path.isAbsolute(filePath)) return undefined;
@@ -431,10 +460,10 @@ export function createAgentsHubDeps(
 				maxRecursionDepth: cfgTaskMaxRecursionDepth.get(settings),
 			});
 		},
-		deleteDefinition: async agent => {
+		deleteDefinition: async (agent, destinations) => {
 			if (agent.source === "bundled" || !agent.filePath)
 				throw new Error("Only user, project and session definitions can be deleted.");
-			await writableScope(agent.filePath, await discover());
+			await writableScope(agent.filePath, await discover(), destinations, agent.name);
 			// The sidecar goes with its Markdown; an orphan would resurrect old fields on recreate.
 			const sidecar = frontmatterSidecarPath(agent.filePath);
 			editorContext?.assertTarget?.();
@@ -443,8 +472,8 @@ export function createAgentsHubDeps(
 			await refresh();
 		},
 		definitionDestinations: () => lastRealDirs,
-		assertDefinitionWritable: async filePath => {
-			await writableScope(filePath, await discover());
+		assertDefinitionWritable: async (filePath, destinations) => {
+			await writableScope(filePath, await discover(), destinations);
 			editorContext?.assertTarget?.();
 		},
 		dispose: () => generator.dispose(),
@@ -473,17 +502,8 @@ export function createAgentsHubDeps(
 				throw new Error(
 					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
 				);
-			// Every save goes where its draft started, in place or not: a directory that moved since then (a nearer
-			// project `.omp/agents` appeared, or a symlinked scope directory was repointed) is refused, never
-			// silently retargeted.
-			const pinned = destinations[scope];
-			if (pinned !== undefined && (await realTarget(targetDir)) !== pinned)
-				throw new Error(
-					existing
-						? `The ${scope} agents directory changed since ${original!.name} was loaded; reopen /agents before saving.`
-						: `The ${scope} agents directory changed since this draft started; reopen /agents before saving.`,
-				);
 			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
+			await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
 			if (!existing) {
 				const sidecar = frontmatterSidecarPath(filePath);
 				for (const target of [filePath, sidecar]) {
@@ -505,7 +525,6 @@ export function createAgentsHubDeps(
 				throw new Error(
 					`A ${scope} agent named ${definition.name} already exists: ${shortenPath(duplicate.filePath)}`,
 				);
-			await writableScope(filePath, discovery);
 			editorContext?.assertTarget?.();
 			await fs.mkdir(targetDir, { recursive: true });
 			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
