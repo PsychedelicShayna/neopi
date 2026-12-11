@@ -821,6 +821,7 @@ export class SnapcompactInlineTransformer {
 
 		let changed = false;
 		const savings: Array<{ toolCallId: string; savedTokens: number }> = [];
+		let defaultToolResultNote: string | undefined;
 		for (const swap of plan.toolResults) {
 			const target = targets.get(swap.id);
 			if (!target) continue;
@@ -829,12 +830,12 @@ export class SnapcompactInlineTransformer {
 			const frames = await this.#framesFor(this.#toolCache, swap.id, target.frameText, shape, shapeKey);
 			const note =
 				target.read?.note ??
-				renderPromptAsset(
+				(defaultToolResultNote ??= renderPromptAsset(
 					"system/snapcompact-toolresult-note.md",
 					toolResultNote,
 					{},
 					{ cwd: options.cwd, kind: "notice" },
-				);
+				));
 			const content: (TextContent | ImageContent)[] = [{ type: "text", text: note }, ...frames];
 			let sourceImageIndex = 0;
 			for (const block of message.content) {
