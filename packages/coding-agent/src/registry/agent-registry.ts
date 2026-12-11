@@ -11,6 +11,7 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { SessionDefinitionsRoot } from "../task/session-definitions";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -23,6 +24,29 @@ import {
 import { noteAgentArrival } from "@oh-my-pi/pi-tui/overlays/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
+
+/**
+ * Root conversation each sub ref was registered under, kept live on the registering thread:
+ * the record follows that conversation through moves and relocations and stays with it after
+ * the root's `/new`. A ref restored from disk under no live root has none.
+ */
+const registeredDefinitionsRoots = new WeakMap<AgentRef, () => SessionDefinitionsRoot>();
+
+/** The originating root conversation retained for `ref` at registration, if any. */
+export function registeredSessionDefinitionsRoot(ref: AgentRef): (() => SessionDefinitionsRoot) | undefined {
+	return registeredDefinitionsRoots.get(ref);
+}
+
+/** Pin the conversation a top-level session tracks now, when it tracks one. */
+function pinRootDefinitions(
+	session: AgentSessionHandle | null | undefined,
+): (() => SessionDefinitionsRoot) | undefined {
+	const live = (session as { getSessionDefinitionsRoot?: () => SessionDefinitionsRoot } | null | undefined)
+		?.getSessionDefinitionsRoot;
+	if (typeof live !== "function") return undefined;
+	const record = live.call(session);
+	return () => record;
+}
 
 /**
  * - `main`/`sub`: the user-facing agent tree (driving agent + task subagents).
@@ -164,6 +188,12 @@ export interface RegisterInput {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones restored from persisted history, when known. */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Root conversation the agent was dispatched under (already pinned by its spawner), retained
+	 * for its cold revival. Defaults to the parent's: a nested ref inherits its parent's, a root's
+	 * direct child pins the conversation the root tracks now.
+	 */
+	sessionDefinitionsRoot?: () => SessionDefinitionsRoot;
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -281,6 +311,14 @@ export class AgentRegistry implements AgentRegistryApi {
 			lifecycle: input.lifecycle,
 		};
 		Object.defineProperty(ref, kMintedRef, { value: true });
+		const root =
+			input.sessionDefinitionsRoot ??
+			(parent?.kind === "sub"
+				? registeredDefinitionsRoots.get(parent)
+				: parent?.kind === "main"
+					? pinRootDefinitions(parent.session)
+					: undefined);
+		if (root) registeredDefinitionsRoots.set(ref, root);
 		this.#refs.set(ref.id, ref);
 		this.#runGenerations.set(ref, 0);
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
@@ -322,6 +360,8 @@ export class AgentRegistry implements AgentRegistryApi {
 			status: "parked",
 			createdAt: current.createdAt,
 			history: current.history,
+			// The fresh generation revives into the conversation the killed one belonged to.
+			sessionDefinitionsRoot: registeredDefinitionsRoots.get(current),
 		});
 	}
 

@@ -3,10 +3,14 @@ import * as path from "node:path";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
 import type { AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
-import type { AgentDefinitionDraft, NamedAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+import type {
+	AgentDefinitionDraft,
+	AgentDefinitionScope,
+	NamedAgentAdvisor,
+} from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { listNamedAdvisors } from "../advisor/config";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -20,6 +24,8 @@ import {
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { PersonaLocation } from "../neopi/persona";
+import { createSessionPathGuard, isWithin, realTarget, writeSessionDefinition } from "../session/definition-artifacts";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
@@ -29,7 +35,8 @@ import {
 	serializeAgentDefinitionDocument,
 } from "../task/agent-definition-document";
 import { inspectAgentDefinition } from "../task/agent-definition-inspection";
-import { discoverAgents } from "../task/discovery";
+import { loadBundledAgents } from "../task/agents";
+import { type DiscoveryResult, discoverAgents, sessionAgentsDir } from "../task/discovery";
 import { resolveAgentPrewalkDefault } from "../task/prewalk";
 import { READ_ONLY_TOOL_NAMES } from "../task/read-only-policy";
 import { listAgentDefinitionTools } from "../tools/tool-catalog";
@@ -43,6 +50,35 @@ import {
 } from "../task/settings";
 import { createModelBrowserSource } from "./model-browser-source";
 import { isJTDSchema } from "../tools/jtd-to-json-schema";
+
+const SCOPES: readonly AgentDefinitionScope[] = ["user", "project", "session"];
+
+/** Real scope directories captured when a draft starts; Save refuses once the destination's has moved. */
+export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string>>>;
+
+export type ScopedAgentsHubDeps = Omit<AgentsHubDeps, "saveDefinition"> & {
+	/** The real scope directories of the last roster load, for a draft to pin when it starts. */
+	definitionDestinations: () => AgentDefinitionDestinations;
+	/** `destinations` defaults to the last roster load's directories. */
+	saveDefinition: (
+		scope: AgentDefinitionScope,
+		definition: AgentDefinitionDraft,
+		original?: Parameters<AgentsHubDeps["saveDefinition"]>[2],
+		destinations?: AgentDefinitionDestinations,
+	) => Promise<string>;
+	/** Throw unless Save and Delete could change `filePath`; call before opening it in an external editor. */
+	assertDefinitionWritable: (filePath: string, destinations?: AgentDefinitionDestinations) => Promise<void>;
+};
+
+async function exists(target: string): Promise<boolean> {
+	try {
+		await fs.lstat(target);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
 
 export function createAgentsHubDeps(
 	cwd: string,
@@ -61,8 +97,15 @@ export function createAgentsHubDeps(
 		author?: AuthorGenerationDeps;
 		assertTarget?: () => void;
 		sessionProvider?: () => string | undefined;
+		/**
+		 * Write the transcript that owns `sessionDir()` to disk. A Session save calls it after validation, then
+		 * requires that transcript, so other sessions' guards recognize the new definitions as this session's.
+		 */
+		ensureSessionTranscript?: () => Promise<void>;
+		/** The foreground session's persona scopes from `sessionPersonaLocation`; absent means no Session personas. */
+		personaLocation?: () => PersonaLocation;
 	},
-): AgentsHubDeps {
+): ScopedAgentsHubDeps {
 	const tools = () => listAgentDefinitionTools(editorContext?.tools() ?? []);
 	const skills = () => editorContext?.skills?.() ?? [];
 	const roles = () =>
@@ -70,6 +113,103 @@ export function createAgentsHubDeps(
 			const info = getRoleInfo(id, settings);
 			return info.hidden ? [] : [{ id, label: info.name, description: info.description }];
 		});
+	const sessionDir = () => editorContext?.sessionDir() ?? undefined;
+	const discover = () => discoverAgents(cwd, undefined, extensionRoots(), { sessionDir: sessionDir() });
+	const refresh = () => refreshAgentDiscovery(cwd, extensionRoots(), sessionDir());
+	/** The directory each scope writes to: discovery's nearest project directory wins over the cwd's. */
+	const scopeDirs = (discovery?: DiscoveryResult): Record<AgentDefinitionScope, string | undefined> => {
+		const omp = (options: { user: boolean; project: boolean }) =>
+			getConfigDirs("agents", { ...options, cwd }).find(dir => dir.source === ".omp")?.path;
+		const session = sessionDir();
+		return {
+			user: discovery?.userAgentsDir ?? omp({ user: true, project: false }),
+			project: discovery?.projectAgentsDir ?? omp({ user: false, project: true }),
+			session: session ? sessionAgentsDir(session) : undefined,
+		};
+	};
+	let lastDirs = scopeDirs();
+	/** Real scope directories of the last roster load: the destinations a draft started then pins. */
+	let lastRealDirs: AgentDefinitionDestinations = {};
+	/**
+	 * The one write rule shared by Save, Delete and the external editor. Only a definition that a user, project
+	 * or session directory lists can change. Its Markdown and its TOML sidecar must each resolve into that
+	 * directory, or to an exterior file (a dotfiles link) that no other agents directory or definition reaches.
+	 * Nothing beneath the sessions root is exterior: there only the active conversation's own agents directory
+	 * is writable, so no link reaches another conversation's definitions or transcripts.
+	 * Discovery follows symlinked entries, so this stops a scoped link from changing another scope's, a plugin's
+	 * or an extension's definition.
+	 */
+	const writableScope = async (
+		filePath: string,
+		discovery: DiscoveryResult,
+		destinations = lastRealDirs,
+		name?: string,
+	): Promise<void> => {
+		const dirs = scopeDirs(discovery);
+		const resolved = path.resolve(filePath);
+		const scope = SCOPES.find(
+			candidate => dirs[candidate] !== undefined && path.resolve(dirs[candidate]!) === path.dirname(resolved),
+		);
+		if (!scope)
+			throw new Error(
+				`Plugin, extension and bundled definitions are read-only; save a copy in a scope instead: ${shortenPath(filePath)}`,
+			);
+		const ownDir = path.resolve(dirs[scope]!);
+		const ownRoot = await realTarget(ownDir);
+		const pinned = destinations[scope];
+		if (pinned !== undefined && pinned !== ownRoot)
+			throw new Error(
+				`The ${scope} agents directory changed since ${name ? `${name} was loaded` : "this draft started"}; reopen /agents and try again.`,
+			);
+		// Foreign roots are chosen by their listed path, before canonicalizing: a scope directory that is itself
+		// a link to another scope's directory must still count as that other scope.
+		const foreignRoots = new Set<string>();
+		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])])
+			if (dir && path.resolve(dir) !== ownDir) foreignRoots.add(await realTarget(dir));
+		// The active conversation owns its artifact directory's `agents` by name, never by where links there lead:
+		// an artifact or agents directory linked into another conversation grants no authority over that one.
+		const artifacts = dirs.session ? path.dirname(path.resolve(dirs.session)) : undefined;
+		const container = artifacts ? await realTarget(path.dirname(artifacts)) : undefined;
+		const activeSessionAgents =
+			container && artifacts && dirs.session
+				? path.join(container, path.basename(artifacts), path.basename(dirs.session))
+				: undefined;
+		const otherSession = await createSessionPathGuard(activeSessionAgents);
+		if (await otherSession(ownRoot, true))
+			throw new Error(
+				`Refusing to write outside the ${scope} agents directory: ${shortenPath(ownDir)} resolves into another session's storage.`,
+			);
+		const shared = new Set<string>();
+		for (const agent of discovery.candidates ?? discovery.agents) {
+			if (!agent.filePath || !path.isAbsolute(agent.filePath) || path.resolve(agent.filePath) === resolved) continue;
+			for (const target of [agent.filePath, frontmatterSidecarPath(agent.filePath)])
+				if (target) shared.add(await realTarget(target));
+		}
+		for (const target of [resolved, frontmatterSidecarPath(resolved)]) {
+			if (!target) continue;
+			const real = await realTarget(target);
+			if ([...foreignRoots].some(root => isWithin(real, root)))
+				throw new Error(
+					`Refusing to write outside the ${scope} agents directory: ${shortenPath(target)} links into another agents directory.`,
+				);
+			if (await otherSession(real))
+				throw new Error(
+					`Refusing to write outside the ${scope} agents directory: ${shortenPath(target)} resolves into another session's storage.`,
+				);
+			if (path.dirname(real) === ownRoot) continue;
+			if (shared.has(real))
+				throw new Error(
+					`Refusing to write ${shortenPath(target)}: another agent definition links to the same file.`,
+				);
+		}
+	};
+	const ownedScope = (filePath: string | undefined): AgentDefinitionScope | undefined => {
+		if (!filePath || !path.isAbsolute(filePath)) return undefined;
+		const dir = path.dirname(path.resolve(filePath));
+		return (Object.keys(lastDirs) as AgentDefinitionScope[]).find(
+			scope => lastDirs[scope] !== undefined && path.resolve(lastDirs[scope]!) === dir,
+		);
+	};
 	// Inspection runs on every keystroke; it reads the last discovery and advisor catalog instead of rescanning.
 	let knownAgents: readonly (AgentDefinitionDraft & { source: string })[] = [];
 	let advisorCache: readonly NamedAgentAdvisor[] | undefined;
@@ -122,8 +262,22 @@ export function createAgentsHubDeps(
 	});
 	return {
 		browserSource: createModelBrowserSource(settings, sessionServiceTier),
+		sessionScopeAvailable: () => sessionDir() !== undefined,
 		loadAgents: async () => {
-			const { agents } = await discoverAgents(cwd, undefined, extensionRoots());
+			const discovery = await discover();
+			lastDirs = scopeDirs(discovery);
+			lastRealDirs = Object.fromEntries(
+				await Promise.all(
+					SCOPES.flatMap(scope =>
+						lastDirs[scope] ? [realTarget(lastDirs[scope]!).then(real => [scope, real] as const)] : [],
+					),
+				),
+			);
+			const effective = new Map(discovery.agents.map(agent => [agent.name, agent]));
+			// Every candidate in precedence order, then bundled definitions, so a hidden definition stays editable.
+			const agents = [...(discovery.candidates ?? discovery.agents), ...loadBundledAgents()].filter(
+				(agent, index, all) => all.indexOf(agent) === index,
+			);
 			const disabled = new Set(cfgTaskDisabledAgents.get(settings));
 			const overrides = cfgTaskAgentModelOverrides.get(settings);
 			const prewalkOverrides = cfgTaskAgentPrewalk.get(settings);
@@ -135,9 +289,18 @@ export function createAgentsHubDeps(
 						agent.source !== "bundled" && agent.filePath
 							? parseAgentDefinitionDocument(await Bun.file(agent.filePath).text(), agent.filePath)
 							: agent;
+					const winner = effective.get(agent.name);
+					const scope = agent.source === "bundled" ? undefined : ownedScope(agent.filePath);
+					const winnerScope = winner && winner.source !== "bundled" ? ownedScope(winner.filePath) : undefined;
 					return {
 						...agent,
 						...definition,
+						scope,
+						plugin: agent.source !== "bundled" && scope === undefined,
+						overriddenBy:
+							winner && winner !== agent
+								? (winnerScope ?? (winner.source === "bundled" ? ("bundled" as const) : ("plugin" as const)))
+								: undefined,
 						disabled: disabled.has(agent.name),
 						overrideModel: (Array.isArray(override) ? override.join(",") : override)?.trim() || undefined,
 						prewalkOverride: prewalkOverrides[agent.name]?.trim() || undefined,
@@ -196,7 +359,8 @@ export function createAgentsHubDeps(
 					cwd,
 					settings,
 					extensionRoots: extensionRoots(),
-					agents: async () => (await discoverAgents(cwd, undefined, extensionRoots())).agents,
+					personaLocation: editorContext?.personaLocation?.() ?? { cwd },
+					agents: async () => (await discover()).agents,
 					advisors: listAdvisors,
 					promptTemplates: editorContext?.promptTemplates?.() ?? [],
 					skills: skills(),
@@ -239,39 +403,90 @@ export function createAgentsHubDeps(
 				maxRecursionDepth: cfgTaskMaxRecursionDepth.get(settings),
 			});
 		},
-		deleteDefinition: async agent => {
-			if (agent.source === "bundled" || !agent.filePath) throw new Error("Bundled agents have no file to delete.");
+		deleteDefinition: async (agent, destinations) => {
+			if (agent.source === "bundled" || !agent.filePath)
+				throw new Error("Only user, project and session definitions can be deleted.");
+			await writableScope(agent.filePath, await discover(), destinations, agent.name);
+			// The sidecar goes with its Markdown; an orphan would resurrect old fields on recreate.
+			const sidecar = frontmatterSidecarPath(agent.filePath);
+			editorContext?.assertTarget?.();
 			await fs.rm(agent.filePath);
-			await refreshAgentDiscovery(cwd, extensionRoots());
+			if (sidecar) await fs.rm(sidecar, { force: true });
+			await refresh();
+		},
+		definitionDestinations: () => lastRealDirs,
+		assertDefinitionWritable: async (filePath, destinations) => {
+			await writableScope(filePath, await discover(), destinations);
+			editorContext?.assertTarget?.();
 		},
 		dispose: () => generator.dispose(),
-		saveDefinition: async (scope, definition, original) => {
+		saveDefinition: async (scope, definition, original, destinations = lastRealDirs) => {
 			if (/[\\/\0]/.test(definition.name))
 				throw new Error("Agent names cannot contain path separators or NUL characters.");
 			const raw = serializeAgentDefinitionDocument(definition);
 			parseAgentDefinitionDocument(raw);
-			const existing = original?.source !== "bundled" ? original?.filePath : undefined;
-			const targetDir = getConfigDirs("agents", { user: scope === "user", project: scope === "project", cwd }).find(
-				dir => dir.source === ".omp",
-			)?.path;
-			if (!existing && !targetDir) throw new Error(`Cannot resolve ${scope} agents directory.`);
-			const filePath = existing ?? path.join(targetDir!, `${definition.name}.md`);
-			if (!existing) {
-				try {
-					await fs.stat(filePath);
-					throw new Error(`Agent file already exists: ${shortenPath(filePath)}`);
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
-				}
+			if (scope === "session") {
+				// Materialize before authorizing: the checks below then see the transcript's final layout.
+				editorContext?.assertTarget?.();
+				await editorContext?.ensureSessionTranscript?.();
+				editorContext?.assertTarget?.();
 			}
-			editorContext?.assertTarget?.();
-			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
-			await saveFrontmatterFile(filePath, {
-				frontmatter: agentDefinitionMetadata(definition),
-				body: definition.systemPrompt,
-				document: raw,
-			});
-			await refreshAgentDiscovery(cwd, extensionRoots());
+			const discovery = await discover();
+			lastDirs = scopeDirs(discovery);
+			const targetDir = lastDirs[scope];
+			if (!targetDir)
+				throw new Error(
+					scope === "session"
+						? "This session has no artifact directory for session definitions."
+						: `Cannot resolve ${scope} agents directory.`,
+				);
+			// An in-place save rewrites the file it loaded, never a fresh path: if that file's scope directory
+			// moved (e.g. a nearer project `.omp/agents` appeared), refuse rather than create a second definition.
+			const existing =
+				original && original.source !== "bundled" && original.scope === scope ? original.filePath : undefined;
+			if (
+				original?.scope === scope &&
+				(!existing || path.dirname(path.resolve(existing)) !== path.resolve(targetDir))
+			)
+				throw new Error(
+					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
+				);
+			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
+			const write = async () => {
+				await writableScope(filePath, discovery, destinations, existing ? original?.name : undefined);
+				if (!existing) {
+					const sidecar = frontmatterSidecarPath(filePath);
+					for (const target of [filePath, sidecar]) {
+						if (target && (await exists(target)))
+							throw new Error(`Agent file already exists: ${shortenPath(target)}`);
+					}
+				}
+				// Names come from frontmatter, not file names: only a definition the destination scope already owns
+				// collides, including one another scope shadows. The source of a copy lives elsewhere and never does.
+				const duplicate = (discovery.candidates ?? discovery.agents).find(
+					agent =>
+						agent.name === definition.name &&
+						agent.filePath !== undefined &&
+						path.isAbsolute(agent.filePath) &&
+						path.dirname(path.resolve(agent.filePath)) === path.resolve(targetDir) &&
+						path.resolve(agent.filePath) !== path.resolve(filePath),
+				);
+				if (duplicate?.filePath)
+					throw new Error(
+						`A ${scope} agent named ${definition.name} already exists: ${shortenPath(duplicate.filePath)}`,
+					);
+				editorContext?.assertTarget?.();
+				await fs.mkdir(targetDir, { recursive: true });
+				// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.
+				await saveFrontmatterFile(filePath, {
+					frontmatter: agentDefinitionMetadata(definition),
+					body: definition.systemPrompt,
+					document: raw,
+				});
+			};
+			if (scope === "session") await writeSessionDefinition(path.dirname(targetDir), write);
+			else await write();
+			await refresh();
 			return filePath;
 		},
 	};

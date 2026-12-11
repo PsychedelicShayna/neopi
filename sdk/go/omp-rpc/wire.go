@@ -3847,6 +3847,7 @@ const (
 	AgentSourceBundled AgentSource = "bundled"
 	AgentSourceUser    AgentSource = "user"
 	AgentSourceProject AgentSource = "project"
+	AgentSourceSession AgentSource = "session"
 )
 
 func (v *AgentSource) UnmarshalJSON(data []byte) error {
@@ -3855,7 +3856,7 @@ func (v *AgentSource) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AgentSource(s); value {
-	case AgentSourceBundled, AgentSourceUser, AgentSourceProject:
+	case AgentSourceBundled, AgentSourceUser, AgentSourceProject, AgentSourceSession:
 		*v = value
 		return nil
 	}

@@ -51,6 +51,7 @@ import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { ArtifactManagerApi } from "../session/artifacts";
+import type { SessionDefinitionsRoot } from "../task/session-definitions";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import type { AsyncNotifyEntry, AsyncNotifySource } from "../session/async-notify";
 import type { ClientBridge } from "../session/client-bridge";
@@ -485,6 +486,11 @@ export interface ToolSession {
 	agentLifecycle?: () => AgentLifecycleApi;
 	/** The session directory (`<session>` beside `<session>.jsonl`); `local://` resolves under it. */
 	getArtifactsDir?: () => string | null;
+	/**
+	 * Root conversation owning Session-scope definitions: its id and own transcript's artifact
+	 * directory, never an adopted artifact manager's. Subagents inherit their root's.
+	 */
+	getSessionDefinitionsRoot?: () => SessionDefinitionsRoot;
 	/** Get the ArtifactManager backing this session (shared across parent + subagents). */
 	getArtifactManager?: () => ArtifactManagerApi | null;
 	/** Claim a spill id and file (`local://<id>.log`) for session-scoped truncated output. */

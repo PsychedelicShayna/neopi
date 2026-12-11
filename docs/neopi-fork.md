@@ -54,7 +54,7 @@ Before extension discovery, startup runs a one-time migration in the active agen
 
 | Command | State file (agent dir) |
 | --- | --- |
-| `/persona` | `neopi-persona.json` |
+| `/persona` | `neopi-persona.json` in the chosen configuration scope |
 | `/live configure` | `neopi-live-personas.json` (selection: `live.persona` setting) |
 | `/loadout` | `neopi-loadout.json` |
 | `/repl`, `/kernel` | none (per TUI session) |
@@ -64,16 +64,32 @@ Each store is schema-v1 JSON written atomically with a `.bak` of the previous fi
 
 ### Personas
 
-`/persona` opens a fullscreen editor in the style of `/chain configure`: personas on the left, the highlighted definition on the right. Keys are listed in the footer: Enter edits, Space makes the highlighted persona active (again to turn it off), Delete twice removes, `s` saves and applies, and Esc closes (it asks once before discarding unsaved changes). A persona has a mode (replace, prepend, append, or literal-substitute), an inline text or a file path inside the agent directory, and an inherit-to-tasks flag.
+`/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.
 
-`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The editor's active entry is the `live.persona` setting in the scope shown in its title (user, project, or session); press Ctrl+S to change scope. The same setting appears in `/settings` as **Live Persona**, and session overrides project, which overrides user. A selection naming a persona that no longer exists falls back to the default with a warning.
+Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
+
+Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the highlighted definition, `s` saves, and Esc closes (confirming unsaved changes). A definition-only save leaves the selection alone; seeing the active name in the editor isn't a new selection. A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
+
+When a User or Project persona is renamed, other sessions resolve their selection at their live location the next time they apply it. Project renames don't change selections in a different project, and a Session definition that shadows the old name stays selected.
+A pending Project rename remains pending when the session visits a different project. Deleting a Project persona lets affected selections fall back below Project, or turns them off if there is no fallback; a later Project replacement with the same name does not take over.
+A User fallback follows its definition's new name even if the session applies or makes the rename from a different project.
+
+`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects the write target for `live.persona`; definitions remain shared. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
 
 Choose **Generate live persona** to select a generator model, then reference prompts with Space, then describe the persona and press Enter. The reference pool includes the default live template, all custom live and session personas, and discovered prompt templates. Nothing is selected automatically. Use the default template alone, existing prompts alone, or both. Generation opens the new entry in the existing editor with Name selected. Its instructions and context sources remain editable, and Save & apply persists it without changing any running voice session. Esc cancels generation or returns to the preceding step.
 
 The live pane's Sources settings include **Seed primary transcript on call start**, off by default, and **History seed token budget**, default 8000 tokens with a range of 128 to 64000. Both persist per persona, including the bundled default, and apply on the next call. Seeding copies the current session's recent authored prose in chronological order, retaining role/provenance labels and summaries but excluding tool output, image payloads, and private reasoning. Whole recent blocks are preferred; an oversized latest block keeps its beginning and end with a truncation marker. Each transport chunk is labelled as silent history, is not spoken, and does not request delegation. Labels count toward the token budget.
 `/persona` takes these subcommands: `set <name>`, `off`, `list`, `show <name>`, `status`, `clone <source> <name>`, and `delete <name>`. For example, `/persona set reviewer`. Changing the active persona invalidates the prompt cache, so switch deliberately.
 
-The session persona is selected per session id. `AgentSession` applies it while preparing each turn, before extension `before_agent_start` handlers, so extensions see and may further change the persona prompt. A persona that cannot apply (missing file, literal not found) leaves the base prompt in place and shows a warning.
+The active persona is selected by name per session. Deleting its definition reveals any lower-priority definition with that name; it does not change other sessions' selections. `AgentSession` applies the resolved persona before extension `before_agent_start` handlers, so extensions see and may further change the persona prompt. If a selection cannot resolve or apply, NeoPi leaves the base prompt in place and shows a warning.
+
+### Agent definitions
+
+`/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Saving a Session agent before the first turn creates the transcript first. In sessions configured not to save a transcript, Session stays visible but can't store agent definitions. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
+
+Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn. A session with saved definitions but no messages appears in `/resume` and is eligible for `--continue`. Removing the last definition can make an otherwise empty session eligible for cleanup when you quit; user files such as notes or Markdown persona sources prevent that cleanup. Session definitions cannot be read or saved through links into another conversation's artifacts, including links to individual definition files. Links to unrelated dotfiles still work.
+
+Saving, deleting, and opening an agent in the external editor use the directory the draft opened from. If an `agents` symlink is repointed, reopen `/agents` before acting on the new target. Links into another scope's definitions or another conversation's transcript or artifacts are refused, including when the other conversation uses a custom `--session-dir`. A link to an unrelated dotfiles directory can still be edited.
 
 ### Loadouts
 

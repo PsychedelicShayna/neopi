@@ -39,11 +39,12 @@ Use `ScopeSection` for menus that edit **User → Project → Session** configur
 - Preflight history jumps with `MenuHistoryParticipant.menuHistoryBlockedReason` before the cursor moves. Keep pending operations attached and reject jumps that would discard a draft or leave a nested flow. Show why in the active menu on both ANSI and native, not just in the transcript the fullscreen view covers. Pages of the same pinned target may restore navigation without rewinding edits; a clean editor can return to its same-scope roster.
 - Native pickers use the horizontal tabs and footer actions from `ScopeSection`; native compositions use its row and place a rule beneath it. Both feed `handleNativeEvent`; pass `PICKER_KEY` for `dockedPicker`, or the host's own local picker keypath. For async hosts, commit new rows and scope together only on success; ignore stale results after close or target change.
 - Keep Session visible without a durable session. Explain unavailable writes or explicitly temporary settings; never redirect to another scope. Keep owned definitions, built-ins, and effective/inherited state distinct. Show legacy Project files as labeled paths, not extra scopes. Scope navigation must not migrate files, implicitly copy a definition, or change what is active.
+- Agents, Persona, and Personality reserve Tab for roster and detail/preview movement. Do not add a focus stop or arrow navigation for the strip in these menus. A linked Settings editor keeps its scope pinned.
 
 ## Prompt generation
 
 Use `AuthorGeneration` for attended prompt authorship. The host pins the definition destination and supplies reference and generation adapters; the panel owns the brief, selections, optional one-run author target, and cancellation. Keep the destination locked until the editable draft is explicitly saved or discarded. The author target is separate from the definition's runtime settings, and generation never writes or activates a definition.
-Persona history may cross entries for saved or discarded generated drafts, but it rebuilds their roster from the current document instead of restoring draft data.
+Persona history can cross retired entries for a saved or discarded draft, or an earlier project or session. It rebuilds the roster from the current document rather than replaying the old definition or selection. A dirty editor blocks jumps out of its current destination.
 
 ## TUI Sanitization
 

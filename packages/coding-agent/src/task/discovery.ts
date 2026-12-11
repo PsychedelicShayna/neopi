@@ -20,13 +20,19 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, logger } from "@oh-my-pi/pi-utils";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
 import { pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { listOmpExtensionRoots } from "../discovery/omp-extension-roots";
+import {
+	createSessionPathGuard,
+	readSessionDefinitionDirectory,
+	realTarget,
+	type SessionPathGuard,
+} from "../session/definition-artifacts";
 import { loadBundledAgents, parseAgent } from "./agents";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 import type { AgentDefinition } from "./types";
@@ -35,39 +41,69 @@ const TASK_AGENT_CONFIG_SOURCE = ".omp";
 
 /** Result of agent discovery */
 export interface DiscoveryResult {
+	/** Effective definitions: the first definition of each name in precedence order. */
 	agents: AgentDefinition[];
+	/** Every loaded file definition in precedence order, including ones hidden by an earlier same-named definition. */
+	candidates?: AgentDefinition[];
 	projectAgentsDir: string | null;
+	/** The user scope's NeoPi agents directory, whether or not it exists yet. */
+	userAgentsDir?: string | null;
+	/** The session scope's agents directory, when the session has an artifact directory. */
+	sessionAgentsDir?: string | null;
 	/** Agent directories searched, in precedence order (for "unknown agent" diagnostics). */
 	searchedDirs?: string[];
 }
 
+export interface DiscoverAgentsOptions {
+	/** Session artifact directory; its `agents/` subdirectory is the session scope. */
+	sessionDir?: string;
+}
+
+/** Session-scoped agent definitions live beside the session's other artifacts. */
+export function sessionAgentsDir(sessionDir: string): string {
+	return path.join(path.resolve(sessionDir), "agents");
+}
+
 interface AgentDirectory {
+	readDir?: string;
 	dir: string;
 	source: AgentSource;
 	ignoreModel?: boolean;
+	foreignSessionPath?: SessionPathGuard;
 }
 
 /**
  * Load agents from a directory.
  */
-async function loadAgentsFromDir({ dir, source, ignoreModel }: AgentDirectory): Promise<AgentDefinition[]> {
-	const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+async function loadAgentsFromDir({
+	dir,
+	readDir = dir,
+	source,
+	ignoreModel,
+	foreignSessionPath,
+}: AgentDirectory): Promise<AgentDefinition[]> {
+	const entries = await fs.readdir(readDir, { withFileTypes: true }).catch(() => []);
 	const files = entries
 		.filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
 		.sort((a, b) => a.name.localeCompare(b.name))
-		.map(file => {
+		.map(async file => {
 			const filePath = path.join(dir, file.name);
-			return fs
-				.readFile(filePath, "utf-8")
-				.then(content => {
-					const agent = parseAgent(filePath, content, source, "warn");
-					if (ignoreModel) agent.model = undefined;
-					return agent;
-				})
-				.catch(error => {
-					logger.warn("Failed to read agent file", { filePath, error });
-					return null;
-				});
+			const readPath = readDir === dir ? filePath : path.join(readDir, file.name);
+			try {
+				const real = foreignSessionPath ? await fs.realpath(readPath) : readPath;
+				if (foreignSessionPath) {
+					if (await foreignSessionPath(real)) return null;
+					const sidecar = frontmatterSidecarPath(readPath);
+					if (sidecar && (await foreignSessionPath(await realTarget(sidecar)))) return null;
+				}
+				const agent = parseAgent(readPath, await fs.readFile(real, "utf-8"), source, "warn");
+				agent.filePath = filePath;
+				if (ignoreModel) agent.model = undefined;
+				return agent;
+			} catch (error) {
+				logger.warn("Failed to read agent file", { filePath, error });
+				return null;
+			}
 		});
 
 	return (await Promise.all(files)).filter(Boolean) as AgentDefinition[];
@@ -75,18 +111,20 @@ async function loadAgentsFromDir({ dir, source, ignoreModel }: AgentDirectory): 
 
 /**
  * Discover agents from filesystem and merge with bundled agents.
- * Precedence (highest wins): project `.omp/agents`, user `.omp/agents`,
- * NeoPi extension-package agents from the effective `extensions` setting,
- * installed npm/link plugins, Claude marketplace plugin agents (project scope
- * before user), then bundled.
+ * Precedence (highest wins): session `<artifacts>/agents`, project
+ * `.omp/agents`, user `.omp/agents`, NeoPi extension-package agents from the
+ * effective `extensions` setting, installed npm/link plugins, Claude
+ * marketplace plugin agents (project scope before user), then bundled.
  * @param cwd - Current working directory for project agent discovery
  * @param home - Home directory for user and marketplace discovery
  * @param extensionRoots - Session-local extension roots (explicit + mode + configured)
+ * @param options - Session artifact directory for session-scoped definitions
  */
 export async function discoverAgents(
 	cwd: string,
 	home: string = os.homedir(),
 	extensionRoots?: EffectiveExtensionRoots,
+	options: DiscoverAgentsOptions = {},
 ): Promise<DiscoveryResult> {
 	const resolvedCwd = path.resolve(cwd);
 
@@ -105,6 +143,15 @@ export async function discoverAgents(
 		}));
 
 	const orderedDirs: AgentDirectory[] = [];
+	const sessionDir = options.sessionDir ? sessionAgentsDir(options.sessionDir) : null;
+	const owned = options.sessionDir ? await readSessionDefinitionDirectory(options.sessionDir) : undefined;
+	if (sessionDir && owned) {
+		const ownAgents = sessionAgentsDir(owned);
+		const readDir = await realTarget(ownAgents);
+		const foreignSessionPath = await createSessionPathGuard(ownAgents);
+		if (!(await foreignSessionPath(readDir, true)))
+			orderedDirs.push({ dir: sessionDir, readDir, source: "session", foreignSessionPath });
+	}
 	const project = projectDirs[0];
 	if (project) orderedDirs.push({ dir: project.path, source: "project" });
 	const user = userDirs[0];
@@ -154,8 +201,9 @@ export async function discoverAgents(
 		});
 	});
 
+	const candidates = (await Promise.all(orderedDirs.map(loadAgentsFromDir))).flat();
 	const seen = new Set<string>();
-	const loadedAgents = (await Promise.all(orderedDirs.map(loadAgentsFromDir))).flat().filter(agent => {
+	const loadedAgents = candidates.filter(agent => {
 		if (seen.has(agent.name)) return false;
 		seen.add(agent.name);
 		return true;
@@ -171,7 +219,10 @@ export async function discoverAgents(
 
 	return {
 		agents: [...loadedAgents, ...bundledAgents],
+		candidates,
 		projectAgentsDir,
+		userAgentsDir: user?.path ?? null,
+		sessionAgentsDir: sessionDir,
 		searchedDirs: orderedDirs.map(entry => entry.dir),
 	};
 }

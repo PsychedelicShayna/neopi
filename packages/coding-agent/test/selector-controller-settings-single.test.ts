@@ -600,7 +600,7 @@ describe("single-instance menus", () => {
 		frame();
 		const parent = component.navigationSnapshot();
 		action("edit", "personality");
-		expect(await waitForFrame("Esc back to Settings")).toContain("Personalities · project");
+		expect(await waitForFrame("Esc back to Settings")).toContain("[ Project ]");
 		expect(component.nativeSheet(prefsContext)).toBe(false);
 		press(component, "\x13", "\x1b[115;6u", "a");
 		await waitForFrame("remains active from a higher scope");

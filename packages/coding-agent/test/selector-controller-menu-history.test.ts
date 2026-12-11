@@ -12,6 +12,7 @@ import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/c
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
+import { cfgSettingsDefaultScope } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AdvisorScopeOverlayComponent, type AdvisorConfigFile } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
 import {
 	SelectorController,
@@ -21,6 +22,7 @@ import {
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import type { DescribeContext, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
+import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
@@ -33,6 +35,9 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import * as personaGeneration from "@oh-my-pi/pi-coding-agent/live/persona-generation";
 import { BUILTIN_PERSONALITIES } from "@oh-my-pi/pi-coding-agent/neopi/personalities";
+import { PersonaStore } from "@oh-my-pi/pi-coding-agent/neopi/persona";
+import { PERSONA_STATE_FILE } from "@oh-my-pi/pi-coding-agent/neopi/persona-state";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { listCustomPersonalitiesForScope } from "@oh-my-pi/pi-coding-agent/neopi/personality-settings";
 import { cfgCustomPersonalities } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -48,7 +53,7 @@ const theme: SettingsListTheme = {
 	hint: text => text,
 };
 
-function harness(session?: SessionOverrides) {
+function harness(session?: SessionOverrides, sessionManager?: SessionManager, settings?: Settings) {
 	const overlayStack: TUI["overlayStack"] = [];
 	let focused: Component | null = null;
 	const status: string[] = [];
@@ -81,6 +86,8 @@ function harness(session?: SessionOverrides) {
 	};
 	const ctx = createInteractiveModeContext({
 		session,
+		sessionManager,
+		settings,
 		statusLine: { updateSettings: () => {} },
 		ui: {
 			overlayStack,
@@ -790,6 +797,120 @@ describe("controller menu timeline", () => {
 		},
 	);
 
+	it.each(["persona", "personality"] as const)(
+		"Ctrl+O retires a saved %s snapshot when the concrete destination changes",
+		async variant => {
+			using temp = piUtils.TempDir.createSync("@pi-scoped-menu-history-");
+			const projectA = temp.join("project-a");
+			const projectB = temp.join("project-b");
+			await fs.mkdir(projectA);
+			await fs.mkdir(projectB);
+			const manager = SessionManager.create(projectA, temp.join("sessions"));
+			const settings = await Settings.loadIsolated({ cwd: projectA, agentDir: temp.join("agent") });
+			const h = harness(undefined, manager, settings);
+			h.ctx.refreshSlashCommandState = async () => {};
+			const errors = Promise.withResolvers<never>();
+			h.ctx.showError = message => errors.reject(new Error(message));
+			const scope = variant === "persona" ? "session" : "project";
+			const personaStore = () => {
+				const artifacts = manager.getArtifactsDir();
+				if (!artifacts) throw new Error("Expected a saved session");
+				return new PersonaStore(path.join(artifacts, PERSONA_STATE_FILE));
+			};
+			try {
+				const projectAStore = variant === "persona" ? personaStore() : undefined;
+				if (variant === "persona") {
+					settings.writeScopeValue(cfgSettingsDefaultScope, "session", "global");
+					await manager.ensureOnDisk();
+					await projectAStore!.write({
+						schemaVersion: 1,
+						personas: { alpha: { mode: "append", source: { kind: "inline", content: "A only" } } },
+						sessionPersonas: {},
+					});
+				} else settings.writeScopeValue(cfgCustomPersonalities, { alpha: "A only" }, "project");
+				const mounted = h.nextMount();
+				if (variant === "persona") h.controller.showPersonaConfigure("persona");
+				else h.controller.showPersonalityManager();
+				const first = await Promise.race([mounted, errors.promise]);
+				if (!(first instanceof PersonaConfigOverlayComponent)) throw new Error("Editor did not mount");
+				const save = async (editor: PersonaConfigOverlayComponent) => {
+					const settled = Promise.withResolvers<void>();
+					h.ctx.ui.requestRender = () => {
+						if (!editor.blocksMenuHistory) settled.resolve();
+					};
+					editor.handleInput("s");
+					await settled.promise;
+					h.ctx.ui.requestRender = () => {};
+				};
+				expect(first.navigationSnapshot().scope).toBe(scope);
+				await save(first);
+				if (variant === "persona") await manager.newSession();
+				else {
+					await manager.moveTo(projectB, temp.join("project-b-sessions"));
+					await settings.reloadForCwd(projectB);
+					settings.writeScopeValue(cfgCustomPersonalities, { beta: "B only" }, "project");
+				}
+				h.open("settings");
+				const returning = h.nextMount();
+				expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+				const restored = await Promise.race([returning, errors.promise]);
+				if (!(restored instanceof PersonaConfigOverlayComponent))
+					throw new Error("History did not reopen the editor");
+				expect(restored.navigationSnapshot().doc.entries.map(entry => entry.name)).not.toContain("alpha");
+				await save(restored);
+				if (variant === "persona") {
+					expect((await personaStore().read()).personas).toEqual({});
+					expect(Object.keys((await projectAStore!.read()).personas)).toEqual(["alpha"]);
+				} else {
+					expect(settings.readScopeValue(cfgCustomPersonalities, "project")).toEqual({ beta: "B only" });
+					await settings.reloadForCwd(projectA);
+					expect(settings.readScopeValue(cfgCustomPersonalities, "project")).toEqual({ alpha: "A only" });
+				}
+			} finally {
+				await manager.close();
+				await settings.flush();
+			}
+		},
+	);
+
+	it("does not reopen or save a private Session agent from the previous conversation after /new", async () => {
+		using temp = piUtils.TempDir.createSync("@pi-agent-menu-history-");
+		const manager = SessionManager.create(temp.path(), temp.join("sessions"));
+		await manager.ensureOnDisk();
+		const h = harness({ getAllToolInfos: () => [] }, manager, Settings.isolated());
+		const oldDir = manager.getArtifactsDir();
+		if (!oldDir) throw new Error("Expected a persisted session");
+		const privateFile = path.join(oldDir, "agents", "history-private.md");
+		const source = "---\nname: history-private\ndescription: Private history agent.\n---\nPrivate instructions.";
+		await Bun.write(privateFile, source);
+		try {
+			const firstMount = h.nextMount();
+			await h.controller.showAgentsDashboard();
+			const first = await firstMount;
+			if (!(first instanceof AgentsHubComponent)) throw new Error("Agents did not mount");
+			first.handleInput("\x13");
+			first.handleNativeEvent({ type: "select", key: "", item: "agent:session:history-private" });
+			first.handleNativeEvent({ type: "action", key: "", act: "edit-definition", mods: [] });
+			expect(first.navigationSnapshot().create?.original?.name).toBe("history-private");
+
+			await manager.newSession();
+			h.open("settings");
+			const nextMount = h.nextMount();
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			const reopened = await nextMount;
+			if (!(reopened instanceof AgentsHubComponent)) throw new Error("Agents history did not reopen");
+			expect(reopened.navigationSnapshot()).toMatchObject({ scope: "session", create: undefined });
+			expect(Bun.stripANSI(reopened.render(138).join("\n"))).not.toContain("history-private");
+			reopened.handleNativeEvent({ type: "action", key: "", act: "edit", value: "save", mods: [] });
+			const newDir = manager.getArtifactsDir();
+			if (!newDir) throw new Error("Expected a new persisted session");
+			expect(await Bun.file(path.join(newDir, "agents", "history-private.md")).exists()).toBe(false);
+			expect(await Bun.file(privateFile).text()).toBe(source);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("keeps an unregistered blocking overlay mounted without changing history", () => {
 		const h = harness();
 		h.open("settings");
@@ -860,9 +981,8 @@ it.each(["Back and Forward before Save", "Ctrl+O immediately after detail Save"]
 			const press = (...keys: string[]) => {
 				for (const key of keys) editor.handleInput(key);
 			};
-			const rendered = () => Bun.stripANSI(editor.render(120).join("\n"));
-			expect(rendered()).toContain("[project]");
-			const session = until(() => !editor.blocksMenuHistory && rendered().includes("[session]"));
+			expect(editor.navigationSnapshot().scope).toBe("project");
+			const session = until(() => !editor.blocksMenuHistory && editor.navigationSnapshot().scope === "session");
 			press("\x13");
 			await session;
 			const rows = BUILTIN_PERSONALITIES.length + listCustomPersonalitiesForScope(settings, "session").length;
@@ -877,7 +997,7 @@ it.each(["Back and Forward before Save", "Ctrl+O immediately after detail Save"]
 			press("\r");
 			await generated;
 
-			expect(rendered()).toContain("[session]");
+			expect(editor.navigationSnapshot().scope).toBe("session");
 			let active = editor;
 			if (scenario === "Back and Forward before Save") {
 				expect(h.controller.navigateMenuHistory(-1)).toBe(true);

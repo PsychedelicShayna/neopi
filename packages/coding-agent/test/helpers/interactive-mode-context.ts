@@ -41,7 +41,7 @@ import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-containe
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsDirectoryFor, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type Component, Container } from "@oh-my-pi/pi-tui";
 
@@ -98,6 +98,7 @@ export function createSessionStub(
 	if (overrides !== undefined && !isPlainObject(overrides)) return overrides as AgentSession;
 	const stub = {
 		sessionManager,
+		getSessionDefinitionsDir: () => artifactsDirectoryFor(sessionManager.getSessionFile()) ?? undefined,
 		settings: sessionSettings,
 		isStreaming: false,
 		isCompacting: false,

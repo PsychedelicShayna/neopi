@@ -298,6 +298,11 @@ import {
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
+import {
+	inheritedSessionDefinitionsRoot,
+	type SessionDefinitionsRoot,
+	trackSessionDefinitionsRoot,
+} from "./task/session-definitions";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -338,7 +343,7 @@ import {
 	withoutAgentsMd,
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
-import { refreshAgentDiscovery } from "./task";
+import { refreshAgentDiscovery, retainAgentDiscovery } from "./task";
 import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
@@ -1121,6 +1126,11 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	 * top-level "Main" session, which has no parent.
 	 */
 	parentAgentId?: string;
+	/**
+	 * Root conversation owning this session's Session-scope definitions. Subagents receive their
+	 * root's, pinned at dispatch; top-level sessions omit it and own their transcript's.
+	 */
+	sessionDefinitionsRoot?: () => SessionDefinitionsRoot;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2783,6 +2793,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
 	let session!: AgentSession;
 	let hasSession = false;
+	let releaseAgentDiscovery: (() => void) | undefined;
+	let releaseSessionDefinitionsRoot: (() => void) | undefined;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
 	const goalToolGranted = !restrictToolNames || options.toolNames?.includes("goal") === true;
@@ -2895,6 +2907,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
+			// The conversation its spawner pinned at dispatch; cold revival returns there.
+			sessionDefinitionsRoot: options.sessionDefinitionsRoot,
 		};
 		// Only an explicitly expected parked generation may be reused; any other
 		// registered id (live, under construction, or terminal) is never replaced.
@@ -3259,6 +3273,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			LocalProtocolHandler.setOverride(options.localProtocolOptions);
 		}
 		toolSession.getArtifactsDir = getArtifactsDir;
+		if (options.sessionDefinitionsRoot) {
+			toolSession.getSessionDefinitionsRoot = inheritedSessionDefinitionsRoot(options.sessionDefinitionsRoot);
+		} else {
+			const tracker = trackSessionDefinitionsRoot(sessionManager);
+			toolSession.getSessionDefinitionsRoot = tracker.root;
+			releaseSessionDefinitionsRoot = tracker.dispose;
+		}
+		// Task-agent discovery keeps only live sessions' keys; retain before the first scan.
+		releaseAgentDiscovery = retainAgentDiscovery(toolSession);
 		toolSession.localProtocolOptions = localProtocolOptions;
 		// Child ids are scoped by their spawner: a subagent nests children under
 		// its own id, and a top-level root other than the default "Main" nests
@@ -3273,6 +3296,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			parentPrefix: childIdPrefix,
 			isReserved: id => agentRegistry.get(id)?.kind === "main",
 		});
+
+		// Provider, never a stored value: inherited child policy remains linked to
+		// the owning session, while top-level sessions materialize their own live
+		// settings on every discovery call.
+		const buildSessionExtensionRoots =
+			options.extensionRoots ??
+			((): EffectiveExtensionRoots => ({
+				explicit: options.additionalExtensionPaths ?? [],
+				mode: options.disableExtensionDiscovery ? "explicit-only" : "merge",
+				configured: cfgExtensions.get(settings),
+				configuredLevel: settings.extensionsSourceLevel(),
+			}));
+		// Task discovery and the first prompt must use the same roots.
+		toolSession.effectiveExtensionRoots = buildSessionExtensionRoots;
 
 		// Create built-in tools (already wrapped with meta notice formatting)
 		await logger.time("createAllTools", createTools, toolSession, options.toolNames);
@@ -3303,17 +3340,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (event.type === "connecting" && event.serverNames.length === 0) return;
 			eventBus.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event);
 		};
-		// Provider, never a stored value: inherited child policy remains linked to
-		// the owning session, while top-level sessions materialize their own live
-		// settings on every discovery call.
-		const buildSessionExtensionRoots =
-			options.extensionRoots ??
-			((): EffectiveExtensionRoots => ({
-				explicit: options.additionalExtensionPaths ?? [],
-				mode: options.disableExtensionDiscovery ? "explicit-only" : "merge",
-				configured: cfgExtensions.get(settings),
-				configuredLevel: settings.extensionsSourceLevel(),
-			}));
 		const mcpDiscoverOptions = {
 			onStatus: onMCPStatus,
 			startupTimeoutMs: cfgMcpStartupTimeoutMs.get(settings),
@@ -3520,7 +3546,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Forward the source-path list (NOT the loaded instances) so subagents
 		// rebuild their own session-scoped extensions.
 		toolSession.extensionPaths = extensionPaths;
-		toolSession.effectiveExtensionRoots = buildSessionExtensionRoots;
 
 		// Inline source ids must remain stable when caller factories are rebound in
 		// child sessions. Start after any prepared inline sources so SDK-provided
@@ -5208,9 +5233,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							: "default",
 				customPersonalityPrompt:
 					personalityPreview ??
-					(agentKind === "sub" || isBuiltinPersonality(selectedPersonality)
-						? undefined
-						: cfgCustomPersonalities.get(settings)[selectedPersonality]),
+					(agentKind === "sub" ? undefined : cfgCustomPersonalities.get(settings)[selectedPersonality]),
 				subagent: agentKind === "sub",
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
@@ -5992,11 +6015,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames: undefined,
 		});
 		// Advisor rosters build synchronously; `task` is the one built-in that
-		// discovers asynchronously, so resolve its agents once up front.
-		const advisorTaskAgents = await TaskTool.discoverAgents(createAdvisorToolSession());
+		// discovers asynchronously, so publish its agents once up front. The
+		// advisor's task roster then follows the live session's discovery key.
+		await TaskTool.discoverAgents(createAdvisorToolSession());
 		const advisorBuiltinNames = Object.keys(BUILTIN_TOOLS) as Array<keyof typeof BUILTIN_TOOLS>;
 		const buildAdvisorTool = (name: keyof typeof BUILTIN_TOOLS, advisorSession: ToolSession): Tool | null => {
-			if (name === "task") return TaskTool.withAgents(advisorSession, advisorTaskAgents);
+			if (name === "task") return TaskTool.fromDiscovery(advisorSession);
 			if (name === "irc" && advisorSession.enableIrcTool === false) return null;
 			const tool = BUILTIN_TOOLS[name](advisorSession);
 			if (tool instanceof Promise) throw new Error(`Advisor tool "${name}" must build synchronously`);
@@ -6388,6 +6412,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
+		// The session now owns its task-agent discovery retention until dispose.
+		if (releaseAgentDiscovery) session.addDisposer(releaseAgentDiscovery);
+		if (releaseSessionDefinitionsRoot) session.addDisposer(releaseSessionDefinitionsRoot);
 		session.attachMixtureHost(sessionMixtureHost);
 		sessionMixtureHost.restoreConversation();
 		// Tool state belongs to one conversation: /new and switchSession fire the
@@ -6803,7 +6830,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				queueProjectScopeReconcile().then(() => session.refreshSkillsAndCommands()),
 			);
 			session.setProjectScopeRefresher(async () => {
-				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
+				await refreshAgentDiscovery(
+					sessionManager.getCwd(),
+					buildSessionExtensionRoots(),
+					session.getSessionDefinitionsDir(),
+				);
 				await queueProjectScopeReconcile();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.
@@ -7326,6 +7357,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		releaseAgentDiscovery?.();
+		releaseSessionDefinitionsRoot?.();
 		try {
 			if (hasSession) {
 				await session.dispose();

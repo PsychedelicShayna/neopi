@@ -17,6 +17,7 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { removeDisposableDraftArtifacts } from "./draft-artifacts";
 import { acquireSessionLease, inspectSessionLease, type SessionLease, type SessionLeaseHolder } from "./session-lease";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
@@ -1388,19 +1389,9 @@ export class FileSessionStorage implements SessionStorage {
 	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
 		const deleted = this.withSessionFileLockSync(sessionPath, () => {
 			const content = fs.readFileSync(sessionPath, "utf-8");
-			if (!shouldDelete(content)) return false;
-
+			if (!shouldDelete(content) || !fs.lstatSync(sessionPath).isFile()) return false;
+			if (!removeDisposableDraftArtifacts(sessionPath.slice(0, -".jsonl".length))) return false;
 			fs.unlinkSync(sessionPath);
-			const artifactsDir = sessionPath.slice(0, -6);
-			try {
-				fs.rmSync(artifactsDir, { recursive: true, force: true });
-			} catch (err) {
-				const error = toError(err);
-				throw new Error(
-					`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
-					{ cause: error },
-				);
-			}
 			return true;
 		});
 		return Promise.resolve(deleted);

@@ -44,6 +44,10 @@ import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import {
+	pinSessionDefinitionsRoot,
+	trackSessionDefinitionsRoot,
+} from "@oh-my-pi/pi-coding-agent/task/session-definitions";
+import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -467,6 +471,75 @@ describe("structured subagent primitive", () => {
 			Effort.Low,
 		]);
 		expect(create.mock.calls[0]?.[0]?.thinkingLevelCeiling).toBeUndefined();
+	});
+	it.each([
+		["with", true],
+		["without", false],
+	] as const)(
+		"resolves the root conversation's Session agents %s an adopted artifact manager",
+		async (_label, adopted) => {
+			const rootDir = "/tmp/omp-root-conversation";
+			const borrowedDir = "/tmp/omp-root-conversation/Worker";
+			vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async (_cwd, _home, _roots, options) => ({
+				agents: [
+					...(options?.sessionDir === rootDir
+						? [{ ...AGENT, name: "root-only", source: "session" as const }]
+						: []),
+					...(options?.sessionDir === borrowedDir
+						? [{ ...AGENT, name: "child-only", source: "session" as const }]
+						: []),
+				],
+				projectAgentsDir: null,
+			}));
+			const dispatched: executorModule.ExecutorOptions[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				dispatched.push(options);
+				return result();
+			});
+			const childSession = {
+				...session(),
+				getArtifactsDir: () => borrowedDir,
+				getArtifactManager: adopted ? () => ({ sessionDir: borrowedDir }) as never : undefined,
+				getSessionDefinitionsRoot: () => ({ owner: "root", dir: rootDir }),
+			} as ToolSession;
+
+			await runStructuredSubagent(request({ session: childSession, agent: "root-only" }));
+			expect(dispatched[0]?.sessionDefinitionsRoot?.()).toEqual({ owner: "root", dir: rootDir });
+			await expect(runStructuredSubagent(request({ session: childSession, agent: "child-only" }))).rejects.toThrow();
+		},
+	);
+
+	it("a child spawned before /move dispatches its next child using the moved root's Session definitions", async () => {
+		using temp = TempDir.createSync("@npi-structured-root-move-");
+		const first = temp.join("project-a");
+		const second = temp.join("project-b");
+		await fs.mkdir(first);
+		await fs.mkdir(second);
+		const root = SessionManager.create(first, temp.join("sessions-a"));
+		const tracker = trackSessionDefinitionsRoot(root);
+		try {
+			await root.ensureOnDisk();
+			const before = tracker.root().dir;
+			const pinned = pinSessionDefinitionsRoot(tracker.root);
+			if (!before || !pinned) throw new Error("The root conversation did not start");
+			const child = { ...session(), getSessionDefinitionsRoot: pinned } as ToolSession;
+			await root.moveTo(second, temp.join("sessions-b"));
+			const moved = root.getArtifactsDir();
+			if (!moved || moved === before) throw new Error("The root conversation did not move");
+			const discover = vi
+				.spyOn(discoveryModule, "discoverAgents")
+				.mockImplementation(async (_cwd, _home, _roots, options) => ({
+					agents: options?.sessionDir === moved ? [{ ...AGENT, name: "moved-agent", source: "session" }] : [],
+					projectAgentsDir: null,
+				}));
+			const launch = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+			await runStructuredSubagent(request({ session: child, agent: "moved-agent" }));
+			expect(discover.mock.calls.some(call => call[3]?.sessionDir === moved)).toBe(true);
+			expect(launch.mock.calls[0]?.[0].sessionDefinitionsRoot).toBe(pinned);
+		} finally {
+			tracker.dispose();
+			await root.close();
+		}
 	});
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();

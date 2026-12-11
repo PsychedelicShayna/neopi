@@ -44,7 +44,11 @@ import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
 import { MenuKeyReader, isMenuHistoryParticipant, type MenuNavAction } from "../components/menu-navigation";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
+import { adjacentScope, ScopeSection, scopeLabel, type ScopeView } from "../components/scope-section";
+import { formatKeyHint } from "../app-keybindings";
+import type { SettingsFileScope } from "./settings-defs";
 import type { SelectListNavigationState } from "../components/select-list";
+import { col, node } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 
 export type PersonaConfigVariant = "persona" | "live" | "personality";
@@ -92,6 +96,8 @@ export interface PersonaConfigEntry {
 	definitionScope?: string;
 	/** Immutable bundled entry (the live `default`); may be cloned, never edited. */
 	builtin?: boolean;
+	/** Personality preset text, retained when a scope overrides the preset. */
+	builtinContent?: string;
 	/** A bundled entry whose identity is permanent but whose fields can be edited. */
 	editableBuiltin?: boolean;
 	liveModel?: string;
@@ -118,6 +124,8 @@ export interface PersonaConfigDoc {
 	active?: string;
 	/** The active value previews inheritance; do not write it back when saving definitions. */
 	inheritSelection?: true;
+	/** Only an explicit ordinary Persona selection (including Off) is persisted as a new selection. */
+	selectionChanged?: true;
 }
 
 export interface PersonaConfigCallbacks {
@@ -126,9 +134,13 @@ export interface PersonaConfigCallbacks {
 	inherit?: () => Promise<{ active?: string; message: string }>;
 	preview?: (entry: PersonaConfigEntry) => Promise<string>;
 	name?: (initial: string) => Promise<string | undefined>;
-	scopeLabel?: () => string;
-	editingScope?: () => string;
-	cycleScope?: () => Promise<PersonaConfigDoc>;
+	editingScope?: () => SettingsFileScope;
+	loadScope?: (scope: SettingsFileScope) => Promise<PersonaConfigDoc>;
+	readFileSource?: (path: string, scope: SettingsFileScope) => Promise<string>;
+	/** Identity of the project and session whose data was loaded. */
+	historyTarget?: string;
+	/** Ordinary personas in a transcript-less Session exist only in memory. */
+	temporarySession?: boolean;
 	/** This child closes back to Settings instead of to the composer. */
 	returnToSettings?: boolean;
 	/**
@@ -195,7 +207,7 @@ type Screen =
 interface PersonaNavigationContext {
 	screen: Screen;
 	entryIndex?: number;
-	creation?: { content: string; from?: string; sourceIndex?: number };
+	creation?: { content: string; from?: string; sourceIndex?: number; copy?: PersonaConfigEntry };
 }
 
 interface PersonaListState {
@@ -208,7 +220,8 @@ interface PersonaNavigationSnapshot {
 	context: PersonaNavigationContext;
 	/** Editor variant and scope the doc was read from; a snapshot never restores into another. */
 	variant: PersonaConfigVariant;
-	scope: string | undefined;
+	scope: SettingsFileScope | undefined;
+	target?: string;
 	/** Pending generated draft, pinned to the editor that produced it until saved or discarded. */
 	generatedDraft: number | undefined;
 	doc: PersonaConfigDoc;
@@ -226,6 +239,8 @@ export class PersonaConfigOverlayComponent implements Component {
 	#deps: PersonaConfigDeps;
 	#cb: PersonaConfigCallbacks;
 	#doc: PersonaConfigDoc;
+	readonly #scopeSection: ScopeSection | undefined;
+	#disposed = false;
 	#dirty = false;
 	#saving = false;
 	/** First Esc on a dirty list arms close; the second discards. */
@@ -252,7 +267,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	#navigationContext: PersonaNavigationContext = { screen: "list" };
 	#creation: PersonaNavigationContext["creation"];
 	#restoringNavigation = false;
-	#yankedPersonality?: PersonaConfigEntry;
+	#yankedEntry?: { entry: PersonaConfigEntry; scope?: SettingsFileScope };
 	/** Mounted over the current page; never a history page, so open and cancel record no visit. */
 	#author: AuthorGeneration<string> | undefined;
 	/** Unsaved generated draft: history cannot leave or rewind it, and Save keeps the scope it was generated for. */
@@ -283,12 +298,14 @@ export class PersonaConfigOverlayComponent implements Component {
 		suffix: () => ` ${theme.fg("border", theme.boxRound.vertical)}`,
 	});
 	readonly #frameTop = new PanelRows();
+	readonly #frameScope = new PanelRows();
 	readonly #frameDivider = new PanelRows();
 	readonly #frameFooter = new PanelRows();
 	readonly #frameBottom = new PanelRows();
 	readonly #frame = new Stack({
 		children: [
 			{ content: this.#frameTop, height: 1 },
+			{ content: this.#frameScope },
 			{ content: this.#split, grow: 1 },
 			{ content: this.#frameDivider, height: 1 },
 			{ content: this.#frameFooter },
@@ -301,6 +318,28 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#deps = deps;
 		this.#cb = callbacks;
 		this.#doc = doc;
+		const editingScope = callbacks.editingScope;
+		if (editingScope) {
+			const host = this;
+			const view: ScopeView = {
+				get scope() {
+					return editingScope();
+				},
+				get isLocked() {
+					return host.#scopeLocked();
+				},
+				get lockReason() {
+					return this.isLocked && callbacks.loadScope
+						? t("overlaysModel.personaConfig.saveBeforeScope")
+						: undefined;
+				},
+				requestScope: scope => this.#requestScope(scope),
+				cycleScope(delta) {
+					this.requestScope(adjacentScope(this.scope, delta));
+				},
+			};
+			this.#scopeSection = new ScopeSection(view);
+		}
 		this.#showList();
 	}
 
@@ -328,8 +367,8 @@ export class PersonaConfigOverlayComponent implements Component {
 			active instanceof HookEditorComponent ||
 			("filterFocused" in active && active.filterFocused === true);
 		const scopeHint =
-			this.#cb.cycleScope && this.#screen === "list" && !textFocused && !this.#dirty && this.#pendingDelete === null
-				? t("overlaysModel.personaConfig.scopeHint")
+			this.#scopeSection && !this.#scopeSection.view.isLocked
+				? ` · ${formatKeyHint("ctrl+s")}/${formatKeyHint("ctrl+shift+s")} ${t("tui.scope.label")}`
 				: "";
 		// The mounted author panel carries its own key hints; the list's hints would advertise blocked keys.
 		const footerLines = menuHintLines(
@@ -340,17 +379,15 @@ export class PersonaConfigOverlayComponent implements Component {
 			Math.max(1, width - 4),
 			textFocused || this.#author ? "" : undefined,
 		);
-		const bodyRows = Math.max(3, height - 3 - footerLines.length);
+		if (this.#temporaryPersonaScope() && !this.#author) footerLines.unshift(this.#destination());
+		const scopeRows = this.#scopeSection ? 2 : 0;
+		const bodyRows = Math.max(3, height - 3 - scopeRows - footerLines.length);
 		this.#bodyRowsLast = bodyRows;
 		const heading =
 			this.#deps.variant === "personality"
-				? t("overlaysModel.personaConfig.personalityHeading", {
-						scope: this.#cb.scopeLabel?.() ?? t("overlaysModel.personaConfig.project"),
-					})
+				? t("overlaysModel.personaConfig.personalityHeading")
 				: this.#deps.variant === "live"
-					? t("overlaysModel.personaConfig.liveHeading", {
-							scope: this.#cb.scopeLabel?.() ?? t("overlaysModel.personaConfig.project"),
-						})
+					? t("overlaysModel.personaConfig.liveHeading")
 					: t("overlaysModel.personaConfig.personasHeading");
 		const title =
 			t("overlaysModel.personaConfig.title", {
@@ -368,14 +405,20 @@ export class PersonaConfigOverlayComponent implements Component {
 		const isSplit = geometry.mode === "split";
 		const leftWidth = geometry.left?.width ?? 0;
 		this.#frameTop.setLines([
-			isSplit && this.#deps.variant !== "personality" && !this.#cb.returnToSettings
-				? topBorderSplit(width, title, leftWidth)
-				: topBorder(width, title),
+			isSplit && !this.#scopeSection ? topBorderSplit(width, title, leftWidth) : topBorder(width, title),
 		]);
+		this.#frameScope.setLines(
+			this.#scopeSection
+				? [
+						row(this.#scopeSection.render(Math.max(1, width - 4), false), width),
+						isSplit ? dividerSplit(width, leftWidth) : divider(width),
+					]
+				: [],
+		);
 		this.#frameDivider.setLines([isSplit ? dividerSplit(width, leftWidth) : divider(width)]);
 		this.#frameFooter.setLines(footerLines.map(line => row(theme.fg(this.#footerNote?.tone ?? "dim", line), width)));
 		this.#frameBottom.setLines([bottomBorder(width)]);
-		this.#frame.setHeight(bodyRows + 3 + footerLines.length);
+		this.#frame.setHeight(bodyRows + 3 + scopeRows + footerLines.length);
 		return this.#help.render(this.#frame.render(width), width);
 	}
 
@@ -388,6 +431,47 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	// ───────────────────────────── input ─────────────────────────────
 
+	#scopeLocked(): boolean {
+		return (
+			!this.#cb.loadScope ||
+			this.#disposed ||
+			this.#screen !== "list" ||
+			this.#saving ||
+			this.#dirty ||
+			this.#author !== undefined ||
+			this.#help.open ||
+			this.#pendingDelete !== null ||
+			(this.#active instanceof SelectList && this.#active.filterFocused)
+		);
+	}
+
+	#requestScope(scope: SettingsFileScope): void {
+		if (!this.#cb.loadScope || !this.#scopeSection || scope === this.#scopeSection.view.scope) return;
+		if (this.#scopeLocked()) {
+			const reason = this.#scopeSection.view.lockReason;
+			if (reason) this.#flash(reason);
+			return;
+		}
+		this.#saving = true;
+		this.#keys.reset();
+		void this.#cb
+			.loadScope(scope)
+			.then(doc => {
+				if (this.#disposed) return;
+				this.#doc = doc;
+				this.#listStates.clear();
+				this.#previewFocused = false;
+				this.#showList();
+			})
+			.catch(error => {
+				if (!this.#disposed) this.#flash(String(error));
+			})
+			.finally(() => {
+				this.#saving = false;
+				if (!this.#disposed) this.#cb.requestRender();
+			});
+	}
+
 	handleInput(data: string): void {
 		if (this.#author) {
 			// Frame-relative pointer routing; everything else, including scope and history keys, belongs to the panel.
@@ -396,33 +480,6 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		if (this.#saving) return;
-		if (
-			this.#cb.cycleScope &&
-			this.#screen === "list" &&
-			!this.#help.open &&
-			this.#pendingDelete === null &&
-			!(this.#active instanceof SelectList && this.#active.filterFocused) &&
-			matchesKey(data, "ctrl+s")
-		) {
-			if (this.#dirty) {
-				this.#flash(t("overlaysModel.personaConfig.saveBeforeScope"));
-				return;
-			}
-			this.#saving = true;
-			void this.#cb
-				.cycleScope()
-				.then(doc => {
-					this.#doc = doc;
-					this.#listStates.clear();
-					this.#showList();
-				})
-				.catch(error => this.#flash(String(error)))
-				.finally(() => {
-					this.#saving = false;
-					this.#cb.requestRender();
-				});
-			return;
-		}
 		if (data.startsWith("\x1b[<")) {
 			this.#keys.reset();
 			routeSgrMouseInput(data, event => this.#routeMouseEvent(event));
@@ -444,6 +501,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			this.#cb.requestRender();
 			return;
 		}
+		if (this.#scopeSection?.handleInput(data)) return;
 		let cancelledDelete = false;
 		if (
 			this.#screen === "list" &&
@@ -457,6 +515,19 @@ export class PersonaConfigOverlayComponent implements Component {
 			active = this.#active;
 			cancelledDelete = true;
 		}
+		if (this.#screen === "list" && this.#deps.variant !== "live" && active instanceof SelectList) {
+			const match = /^entry:(\d+)$/.exec(active.getSelectedItem()?.value ?? "");
+			const entry = match ? this.#doc.entries[Number(match[1])] : undefined;
+			if (entry && matchesKey(data, "y")) {
+				this.#yankedEntry = { entry: structuredClone(entry), scope: this.#cb.editingScope?.() };
+				this.#flash(t("overlaysModel.personaConfig.yanked", { name: entry.name }), "success");
+				return;
+			}
+			if (matchesKey(data, "p") && this.#yankedEntry) {
+				this.#pasteEntry(this.#yankedEntry.entry, this.#yankedEntry.scope);
+				return;
+			}
+		}
 		if (this.#deps.variant === "personality" && this.#screen === "list" && active instanceof SelectList) {
 			const match = /^entry:(\d+)$/.exec(active.getSelectedItem()?.value ?? "");
 			const index = match ? Number(match[1]) : undefined;
@@ -468,12 +539,10 @@ export class PersonaConfigOverlayComponent implements Component {
 					.externalEditor(entry.content)
 					.then(text => {
 						if (text === null || text === entry.content) return;
-						if (entry.builtin) this.#showNewEntryEditor(text, entry.name, index);
-						else {
-							entry.content = text;
-							this.#dirty = true;
-							this.#showList(`entry:${index}`);
-						}
+						entry.content = text;
+						if (entry.builtinContent !== undefined) entry.builtin = false;
+						this.#dirty = true;
+						this.#showList(`entry:${index}`);
 					})
 					.catch(error => this.#flash(String(error)))
 					.finally(() => {
@@ -510,20 +579,11 @@ export class PersonaConfigOverlayComponent implements Component {
 				);
 				return;
 			}
-			if (entry && matchesKey(data, "y")) {
-				this.#yankedPersonality = { ...entry };
-				this.#flash(t("overlaysModel.personaConfig.yanked", { name: entry.name }), "success");
-				return;
-			}
-			if (matchesKey(data, "p") && this.#yankedPersonality) {
-				this.#showNewEntryEditor(this.#yankedPersonality.content, this.#yankedPersonality.name);
-				return;
-			}
 			if (entry && matchesKey(data, "c")) {
 				this.#showNewEntryEditor(entry.content, entry.name, index);
 				return;
 			}
-			if (entry && matchesKey(data, "e") && (!entry.builtin || entry.editableBuiltin)) {
+			if (entry && matchesKey(data, "e")) {
 				this.#showContentEditor(index!);
 				return;
 			}
@@ -649,7 +709,12 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	#routeMouseEvent(event: SgrMouseEvent): boolean {
 		const hit = this.#frame.locate(event.row, event.col);
-		if (hit && hit.index === 1) {
+		if (hit?.content === this.#frameScope) {
+			if (hit.line === 0 && event.leftClick && !this.#scopeSection?.view.isLocked)
+				this.#scopeSection?.handleClick(hit.col);
+			return true;
+		}
+		if (hit?.content === this.#split) {
 			const pane = this.#split.locate(hit.line, hit.col);
 			if (this.#author) {
 				if (pane?.pane === "left") this.#author.routeMouse(event, pane.line, pane.col);
@@ -859,6 +924,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	#isActive(entry: PersonaConfigEntry): boolean {
+		if (this.#deps.variant === "persona" && this.#doc.inheritSelection) return false;
 		if (this.#doc.active === undefined)
 			return this.#deps.variant === "live" && entry.builtin === true && !entry.editableBuiltin;
 		return this.#doc.active === entry.name;
@@ -866,19 +932,21 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	/** Space on an entry: make it active, or deactivate it when it already is. */
 	#toggleActive(entry: PersonaConfigEntry): void {
+		const wasActive = this.#isActive(entry);
 		delete this.#doc.inheritSelection;
 		this.#doc.active =
 			this.#deps.variant === "personality"
 				? entry.name
-				: this.#isActive(entry) || (entry.builtin && !entry.editableBuiltin)
+				: wasActive || (entry.builtin && !entry.editableBuiltin)
 					? undefined
 					: entry.name;
+		if (this.#deps.variant === "persona") this.#doc.selectionChanged = true;
 		this.#dirty = true;
 	}
 
 	#entrySummary(entry: PersonaConfigEntry): string {
 		if (entry.editableBuiltin) return t("overlaysModel.personaConfig.defaultTranscript");
-		if (entry.builtin) return t("overlaysModel.personaConfig.builtInDefault");
+		if (entry.builtin && this.#deps.variant !== "personality") return t("overlaysModel.personaConfig.builtInDefault");
 		if (this.#deps.variant === "personality")
 			return entry.builtin
 				? t("overlaysModel.personaConfig.builtInPreset")
@@ -940,6 +1008,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			message => {
 				this.#saving = false;
 				for (const entry of this.#doc.entries) if (!entry.builtin) entry.originalName = entry.name;
+				delete this.#doc.selectionChanged;
 				this.#dirty = false;
 				this.#generatedDraft = undefined;
 				reshow();
@@ -1029,7 +1098,12 @@ export class PersonaConfigOverlayComponent implements Component {
 				? t("overlaysModel.personaConfig.confirmDeleteHint")
 				: this.#deps.variant === "personality"
 					? t("overlaysModel.personaConfig.personalityListHint", { cancel })
-					: t("overlaysModel.personaConfig.listHint", { cancel }),
+					: t(
+							this.#deps.variant === "persona" && this.#scopeSection
+								? "overlaysModel.personaConfig.scopedPersonaListHint"
+								: "overlaysModel.personaConfig.listHint",
+							{ cancel },
+						),
 		);
 	}
 
@@ -1058,8 +1132,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		if (this.#pendingDelete === index) {
-			this.#doc.entries.splice(index, 1);
-			if (this.#doc.active === entry.name) this.#doc.active = undefined;
+			this.#removeEntry(index, entry);
 			this.#pendingDelete = null;
 			this.#dirty = true;
 			this.#showList();
@@ -1067,6 +1140,45 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 		this.#pendingDelete = index;
 		this.#showList(`entry:${index}`);
+	}
+
+	#pasteEntry(copy: PersonaConfigEntry, from: SettingsFileScope | undefined): void {
+		if (copy.sourceKind !== "file" || !from || from === this.#cb.editingScope?.() || !this.#cb.readFileSource) {
+			this.#showNewEntryEditor(copy.content, copy.name, undefined, copy);
+			return;
+		}
+		// File paths are scoped to their origin. Copy the instructions, not a path
+		// that could point to a different file or escape the destination's root.
+		this.#saving = true;
+		void this.#cb
+			.readFileSource(copy.path, from)
+			.then(content => {
+				if (!this.#disposed)
+					this.#showNewEntryEditor(content, copy.name, undefined, { ...copy, sourceKind: "inline", path: "" });
+			})
+			.catch(error => {
+				if (!this.#disposed) this.#flash(String(error));
+			})
+			.finally(() => {
+				this.#saving = false;
+				if (!this.#disposed) this.#cb.requestRender();
+			});
+	}
+
+	#removeEntry(index: number, entry: PersonaConfigEntry): void {
+		if (entry.builtinContent !== undefined) {
+			entry.content = entry.builtinContent;
+			entry.builtin = true;
+			delete entry.definitionScope;
+			delete entry.originalName;
+		} else {
+			this.#doc.entries.splice(index, 1);
+			if (this.#isActive(entry)) {
+				this.#doc.active = undefined;
+				if (this.#deps.variant === "persona" && this.#scopeSection) this.#doc.inheritSelection = true;
+				delete this.#doc.selectionChanged;
+			}
+		}
 	}
 
 	#onListSelect(value: string): void {
@@ -1113,11 +1225,22 @@ export class PersonaConfigOverlayComponent implements Component {
 		for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
 	}
 
-	#showNewEntryEditor(content = this.#deps.newEntryContent ?? "", from?: string, sourceIndex?: number): void {
+	#showNewEntryEditor(
+		content = this.#deps.newEntryContent ?? "",
+		from?: string,
+		sourceIndex?: number,
+		copy?: PersonaConfigEntry,
+	): void {
+		const baseName =
+			from === undefined
+				? `${this.#deps.variant === "personality" ? "personality" : "persona"}-${this.#doc.entries.length + 1}`
+				: copy && !this.#doc.entries.some(entry => entry.name === from)
+					? from
+					: `${from}-copy`;
 		if (this.#cb.name) {
 			this.#saving = true;
 			void this.#cb
-				.name(this.#uniqueName(from ? `${from}-copy` : `personality-${this.#doc.entries.length + 1}`))
+				.name(this.#uniqueName(baseName))
 				.then(name => {
 					if (!name) return;
 					if (!NAME_PATTERN.test(name) || this.#doc.entries.some(entry => entry.name === name)) {
@@ -1144,11 +1267,11 @@ export class PersonaConfigOverlayComponent implements Component {
 			return;
 		}
 		this.#entryIndex = undefined;
-		this.#creation = { content, from, sourceIndex };
-		const sourceEntry = sourceIndex === undefined ? undefined : this.#doc.entries[sourceIndex];
+		this.#creation = { content, from, sourceIndex, copy };
+		const sourceEntry = copy ?? (sourceIndex === undefined ? undefined : this.#doc.entries[sourceIndex]);
 		const fresh = sourceEntry ? undefined : this.#deps.newEntrySources?.();
 		const input = new Input();
-		input.setValue(this.#uniqueName(from ? `${from}-copy` : `persona-${this.#doc.entries.length + 1}`));
+		input.setValue(this.#uniqueName(baseName));
 		input.onSubmit = value => {
 			const name = value.trim();
 			if (!name) {
@@ -1177,17 +1300,26 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#setScreen("name", input, t("overlaysModel.personaConfig.newEntryHint", { noun: this.#getNoun() }));
 	}
 
-	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
-	#destination(): string {
-		if (this.#deps.variant === "persona") return t("overlaysModel.personaConfig.destinationPersona");
-		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
-		return t("overlaysModel.personaConfig.destinationPersonality", {
-			scope: this.#scopeName(this.#cb.editingScope?.() ?? "project"),
-		});
+	#temporaryPersonaScope(): boolean {
+		return (
+			this.#deps.variant === "persona" &&
+			this.#cb.temporarySession === true &&
+			this.#cb.editingScope?.() === "session"
+		);
 	}
 
-	#scopeName(scope: string): string {
-		return t(`overlaysModel.controller.scope.${scope === "global" ? "user" : scope}`);
+	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
+	#destination(): string {
+		if (this.#deps.variant === "persona") {
+			if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
+			return t("overlaysModel.personaConfig.destinationPersona", {
+				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
+			});
+		}
+		if (this.#deps.variant === "live") return t("overlaysModel.personaConfig.destinationLive");
+		return t("overlaysModel.personaConfig.destinationPersonality", {
+			scope: scopeLabel(this.#cb.editingScope?.() ?? "project"),
+		});
 	}
 
 	#openAuthor(): void {
@@ -1288,9 +1420,13 @@ export class PersonaConfigOverlayComponent implements Component {
 						: t("overlaysModel.personaConfig.disabled"),
 				},
 				{
-					value: "view",
-					label: t("overlaysModel.personaConfig.instructions"),
-					description: t("overlaysModel.personaConfig.readOnlyHint"),
+					value: entry.builtinContent === undefined ? "view" : "content",
+					label:
+						entry.builtinContent === undefined
+							? t("overlaysModel.personaConfig.instructions")
+							: t("overlaysModel.personaConfig.overrideBuiltin"),
+					description:
+						entry.builtinContent === undefined ? t("overlaysModel.personaConfig.readOnlyHint") : undefined,
 				},
 			);
 			if (this.#deps.variant === "live") {
@@ -1306,7 +1442,9 @@ export class PersonaConfigOverlayComponent implements Component {
 			);
 		} else {
 			items.push(
-				{ value: "name", label: t("overlaysModel.personaConfig.name"), description: entry.name },
+				...(entry.builtinContent === undefined
+					? [{ value: "name", label: t("overlaysModel.personaConfig.name"), description: entry.name }]
+					: []),
 				{
 					value: "active",
 					label: t("overlaysModel.personaConfig.active"),
@@ -1318,7 +1456,13 @@ export class PersonaConfigOverlayComponent implements Component {
 			if (this.#deps.variant === "persona") {
 				items.push(
 					{ value: "mode", label: t("overlaysModel.personaConfig.mode"), description: entry.mode },
-					{ value: "source", label: t("overlaysModel.personaConfig.source"), description: entry.sourceKind },
+					{
+						value: "source",
+						label: t("overlaysModel.personaConfig.source"),
+						description: this.#temporaryPersonaScope()
+							? t("overlaysModel.personaConfig.temporaryInlineOnly")
+							: entry.sourceKind,
+					},
 				);
 				if (entry.sourceKind === "file") {
 					items.push({
@@ -1423,6 +1567,10 @@ export class PersonaConfigOverlayComponent implements Component {
 				this.#showModePicker(index);
 				return;
 			case "source":
+				if (entry.sourceKind === "inline" && this.#temporaryPersonaScope()) {
+					this.#flash(t("overlaysModel.personaConfig.temporaryInlineOnly"));
+					return;
+				}
 				entry.sourceKind = entry.sourceKind === "inline" ? "file" : "inline";
 				this.#dirty = true;
 				this.#showDetail(index, field);
@@ -1459,7 +1607,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				return;
 			}
 			case "path":
-				this.#showFieldEditor(index, "path", t("overlaysModel.personaConfig.pathHint"));
+				this.#showFieldEditor(index, "path", this.#pathHint());
 				return;
 			case "liveModel":
 			case "liveVoice":
@@ -1474,8 +1622,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			case "delete":
 				this.#previousNavigationSnapshot = this.navigationSnapshot();
 				this.#pendingDelete = null;
-				this.#doc.entries.splice(index, 1);
-				if (this.#doc.active === entry.name) this.#doc.active = undefined;
+				this.#removeEntry(index, entry);
 				this.#dirty = true;
 				this.#showList();
 				return;
@@ -1575,7 +1722,7 @@ export class PersonaConfigOverlayComponent implements Component {
 					this.#flash(t("overlaysModel.personaConfig.invalidNamedEntry", { name }));
 					return;
 				}
-				if (this.#doc.active === entry.name) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
+				if (this.#isActive(entry)) this.#doc.active = this.#doc.inheritSelection ? undefined : name;
 				entry.name = name;
 				this.#dirty = true;
 			}
@@ -1583,6 +1730,17 @@ export class PersonaConfigOverlayComponent implements Component {
 		};
 		input.onEscape = () => this.#showDetail(index, "name");
 		this.#setScreen("name", input, t("overlaysModel.personaConfig.nameHint"));
+	}
+
+	#pathHint(): string {
+		const scope = this.#cb.editingScope?.();
+		return t(
+			scope === "project"
+				? "overlaysModel.personaConfig.projectPathHint"
+				: scope === "session"
+					? "overlaysModel.personaConfig.sessionPathHint"
+					: "overlaysModel.personaConfig.pathHint",
+		);
 	}
 
 	#showFieldEditor(index: number, field: "path" | "literal" | "liveModel" | "liveVoice", hint: string): void {
@@ -1633,8 +1791,9 @@ export class PersonaConfigOverlayComponent implements Component {
 				: `${label} — ${entry.name}`,
 			entry.content,
 			value => {
-				if (!readOnly) {
+				if (!readOnly && value !== entry.content) {
 					entry.content = value;
+					if (entry.builtinContent !== undefined) entry.builtin = false;
 					this.#dirty = true;
 				}
 				this.#showDetail(index, field);
@@ -1660,7 +1819,12 @@ export class PersonaConfigOverlayComponent implements Component {
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
 		const state =
 			typeof snapshot === "object" && snapshot !== null ? (snapshot as PersonaNavigationSnapshot) : undefined;
-		if (this.#generatedDraft === undefined && state?.generatedDraft !== undefined) return undefined;
+		if (this.#dirty && this.#generatedDraft === undefined && (!state || state.target !== this.#cb.historyTarget))
+			return t("overlaysModel.personaConfig.historyUnsavedChanges");
+		if (state && state.variant !== this.#deps.variant) return t("overlaysModel.personaConfig.historyOtherEditor");
+		// A clean menu can cross a retired target or generated draft using its own roster.
+		if (!this.#dirty && state && (state.target !== this.#cb.historyTarget || state.generatedDraft !== undefined))
+			return undefined;
 		const otherScope = state && this.#otherScopeReason(state);
 		if (otherScope) return otherScope;
 		if (this.#generatedDraft === undefined) return undefined;
@@ -1677,13 +1841,20 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#flash(reason);
 	}
 
-	/** Keep /persona and /live configure history separate even though they share a menu kind. */
+	#isRetiredSnapshot(state: PersonaNavigationSnapshot): boolean {
+		return (
+			state.target !== this.#cb.historyTarget ||
+			(state.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft) ||
+			(state.dirty && !this.#dirty) ||
+			!Bun.deepEquals(state.doc, this.#doc)
+		);
+	}
+
 	#otherScopeReason(state: PersonaNavigationSnapshot): string | undefined {
-		if (state.variant !== this.#deps.variant) return t("overlaysModel.personaConfig.historyOtherEditor");
 		if (state.scope === this.#cb.editingScope?.()) return undefined;
 		return state.scope === undefined
 			? t("overlaysModel.personaConfig.historyOtherEditor")
-			: t("overlaysModel.personaConfig.historyOtherScope", { scope: this.#scopeName(state.scope) });
+			: t("overlaysModel.personaConfig.historyOtherScope", { scope: scopeLabel(state.scope) });
 	}
 
 	navigationSnapshot(): PersonaNavigationSnapshot {
@@ -1691,6 +1862,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			context: structuredClone(this.#navigationContext),
 			variant: this.#deps.variant,
 			scope: this.#cb.editingScope?.(),
+			target: this.#cb.historyTarget,
 			generatedDraft: this.#generatedDraft,
 			doc: structuredClone(this.#doc),
 			dirty: this.#dirty,
@@ -1722,16 +1894,13 @@ export class PersonaConfigOverlayComponent implements Component {
 		try {
 			this.#pendingDelete = null;
 			this.#closeArmed = false;
-			if (state.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft) {
+			if (this.#isRetiredSnapshot(state)) {
 				// Move through the retired history entry using the current document, never its old fields or indexes.
 				this.#showList();
 				return;
 			}
-			this.#doc = structuredClone(state.doc);
-			this.#generatedDraft = state.generatedDraft;
 			this.#listStates.clear();
 			for (const [key, value] of state.lists ?? []) this.#listStates.set(key, structuredClone(value));
-			this.#dirty = state.dirty;
 			this.#entryIndex = state.context.entryIndex;
 			this.#creation = state.context.creation;
 			const index = state.context.entryIndex;
@@ -1751,6 +1920,7 @@ export class PersonaConfigOverlayComponent implements Component {
 							state.context.creation?.content,
 							state.context.creation?.from,
 							state.context.creation?.sourceIndex,
+							state.context.creation?.copy,
 						);
 					break;
 				case "mode":
@@ -1766,7 +1936,7 @@ export class PersonaConfigOverlayComponent implements Component {
 							index,
 							state.context.screen,
 							state.context.screen === "path"
-								? t("overlaysModel.personaConfig.pathHint")
+								? this.#pathHint()
 								: state.context.screen === "literal"
 									? t("overlaysModel.personaConfig.literalHint")
 									: t("overlaysModel.personaConfig.codexDefaultHint"),
@@ -1777,7 +1947,9 @@ export class PersonaConfigOverlayComponent implements Component {
 					if (index !== undefined)
 						this.#showContentEditor(
 							index,
-							this.#doc.entries[index]?.builtin && !this.#doc.entries[index]?.editableBuiltin,
+							this.#doc.entries[index]?.builtin &&
+								!this.#doc.entries[index]?.editableBuiltin &&
+								this.#doc.entries[index]?.builtinContent === undefined,
 						);
 					else this.#showList();
 					break;
@@ -1796,12 +1968,21 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 	}
 
-	/** Native terminals see the mounted author panel; otherwise the editor keeps its row rendering. */
-	describe(_cx: DescribeContext): NativeNode | null {
-		return this.#author?.describe() ?? null;
+	describe(cx: DescribeContext): NativeNode | null {
+		if (this.#author) return this.#author.describe();
+		if (this.#help.open) return this.#help.describe();
+		if (!this.#scopeSection) return null;
+		const frame = this.render(cx.cols);
+		return col([
+			node("rows", { cols: cx.cols, lines: frame.slice(0, 1) }),
+			this.#scopeSection.describe(),
+			node("rule"),
+			node("rows", { cols: cx.cols, lines: frame.slice(3) }),
+		]);
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {
+		if (!this.#author && this.#scopeSection?.handleNativeEvent(event)) return;
 		this.#author?.handleNativeEvent(event);
 	}
 
@@ -1819,6 +2000,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	dispose(): void {
+		this.#disposed = true;
 		this.#disposeAuthor();
 	}
 }

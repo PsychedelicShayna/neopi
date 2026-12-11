@@ -20,6 +20,7 @@ import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
+import { trackSessionDefinitionsRoot } from "../src/task/session-definitions";
 import { SPAWN_COMMAND } from "../src/slash-commands/builtin-agent-launcher";
 import { lookupBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "../src/slash-commands/types";
@@ -147,6 +148,8 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 		for (const id of ids) await AgentLifecycleManager.global().release(id);
 	});
 	const getMcpTools = vi.fn(() => []);
+	const definitionsRoot = trackSessionDefinitionsRoot(root);
+	cleanup.push(async () => definitionsRoot.dispose());
 	const toolSession = {
 		cwd,
 		hasUI: false,
@@ -154,6 +157,7 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 		authStorage: auth,
 		modelRegistry: registry,
 		getSessionFile: () => root.getSessionFile() ?? null,
+		getSessionDefinitionsRoot: definitionsRoot.root,
 		getSessionSpawns: () => "*" as const,
 		getAgentId: () => "Main",
 		getArtifactsDir: () => cwd,
@@ -269,6 +273,27 @@ it("completes discovered types while keeping bare Enter and removing the /agent 
 		expect.objectContaining({ value: "scout", preserveInputOnSubmit: true }),
 	);
 	expect(await command?.getTuiArgumentCompletions?.("scout Inspect", f.runtime)).toBeNull();
+});
+
+it("offers and resolves the launching session's private agent definitions", async () => {
+	const f = await fixture();
+	const ownDir = f.toolSession.getSessionDefinitionsRoot?.().dir;
+	if (!ownDir) throw new Error("Expected a persisted root conversation");
+	expect(ownDir).not.toBe(f.cwd);
+	await Bun.write(
+		path.join(ownDir, "agents", "session-scout.md"),
+		"---\nname: session-scout\ndescription: Session-only scout.\ntools: read\n---\nScout this session.",
+	);
+	await Bun.write(
+		path.join(f.cwd, "agents", "session-borrowed.md"),
+		"---\nname: session-borrowed\ndescription: Only in the borrowed artifacts.\n---\nNot offered.",
+	);
+	const command = lookupBuiltinSlashCommand("spawn");
+	expect(await command?.getTuiArgumentCompletions?.("session-", f.runtime)).toEqual([
+		expect.objectContaining({ value: "session-scout" }),
+	]);
+	const launcher = await createAgentLauncher(f.session);
+	expect(launcher.resolveSpec("session-scout")).toMatchObject({ type: "session-scout", tools: ["read"] });
 });
 
 it.each([

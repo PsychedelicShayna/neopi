@@ -50,8 +50,10 @@ import type { AdvisorConfig } from "./advisor-config";
 import {
 	AGENT_DEFINITION_FIELDS,
 	AGENT_INHERITANCE_VALUES,
+	AGENT_DEFINITION_SCOPES,
 	type AgentDefinitionDraft,
 	type AgentDefinitionField,
+	type AgentDefinitionScope,
 	type AgentDefinitionInspection,
 	type AgentEditorDeps,
 	type AgentGenerationResult,
@@ -68,7 +70,9 @@ export * from "./agent-definition-fields";
 
 /** What each field means to the harness; shown beside the field while it is highlighted or edited. */
 const FIELD_HELP: Record<AgentDefinitionField, string> = {
-	name: "Exact identifier used by spawns lists and task calls. main and sub are reserved. Saved as <name>.md in the chosen scope; the first definition found with a name wins (project, then user, then plugins, then bundled).",
+	get name() {
+		return `${t("overlays.agent_definition_editor.name_help")} ${t("overlays.agents_hub.precedence_order")}.`;
+	},
 	get description() {
 		return t("overlays.agent_definition_editor.description_help");
 	},
@@ -246,7 +250,9 @@ const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`
 export interface AgentDefinitionNavigationState {
 	definition: AgentDefinitionDraft;
 	saved: string;
-	scope: "project" | "user";
+	scope: AgentDefinitionScope;
+	/** Save a copy's destination, independent of `scope`. */
+	copyScope: AgentDefinitionScope;
 	detail?: SelectListNavigationState;
 	/** Set once a generated patch lands; pins the save scope until Save or discard. */
 	reviewing?: boolean;
@@ -257,7 +263,9 @@ export class AgentDefinitionEditor implements Component {
 	#deps: AgentEditorDeps;
 	#tui: TUI;
 	#close: () => void;
-	#scope: "project" | "user";
+	#scope: AgentDefinitionScope;
+	/** Where Save a copy writes; independent of the in-place file's scope. */
+	#copyScope: AgentDefinitionScope;
 	#saved: string;
 	readonly #savedName: string;
 	#title: string;
@@ -311,7 +319,7 @@ export class AgentDefinitionEditor implements Component {
 		deps: AgentEditorDeps,
 		definition: AgentDefinitionDraft,
 		close: () => void,
-		scope: "project" | "user" = "project",
+		scope: AgentDefinitionScope = "project",
 		// History can restore a draft whose name differs from the saved removal target.
 		savedName = definition.name,
 		navigation?: AgentDefinitionNavigationState,
@@ -321,6 +329,7 @@ export class AgentDefinitionEditor implements Component {
 		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
 		this.#scope = navigation?.scope ?? scope;
+		this.#copyScope = navigation?.copyScope ?? this.#scope;
 		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
 		this.#reviewing = navigation?.reviewing ?? false;
 		this.#savedName = savedName;
@@ -342,6 +351,7 @@ export class AgentDefinitionEditor implements Component {
 			definition: this.definition,
 			saved: this.#saved,
 			scope: this.#scope,
+			copyScope: this.#copyScope,
 			reviewing: this.#reviewing,
 			detail: this.rosterVisible && this.#active instanceof SelectList ? this.#active.navigationState() : undefined,
 		};
@@ -376,7 +386,30 @@ export class AgentDefinitionEditor implements Component {
 			: undefined;
 	}
 	get detailNotice(): string | undefined {
-		return this.rosterVisible ? this.#notice || undefined : undefined;
+		return this.rosterVisible ? this.#displayNotice() || undefined : undefined;
+	}
+	/** Why a destination can't be written right now. */
+	#unavailable(scope: AgentDefinitionScope): string | undefined {
+		return scope === "session" ? this.#deps.sessionUnavailableReason?.() : undefined;
+	}
+	/** The last notice, or else why Session is missing from the Save and copy destinations. */
+	#displayNotice(): string {
+		return this.#notice || this.#unavailable("session") || "";
+	}
+	/** The next writable destination after `scope`; an unavailable Session is skipped, never chosen. */
+	#nextScope(scope: AgentDefinitionScope): AgentDefinitionScope {
+		const start = AGENT_DEFINITION_SCOPES.indexOf(scope);
+		for (let step = 1; step <= AGENT_DEFINITION_SCOPES.length; step++) {
+			const next = AGENT_DEFINITION_SCOPES[(start + step) % AGENT_DEFINITION_SCOPES.length]!;
+			if (!this.#unavailable(next)) return next;
+		}
+		return scope;
+	}
+	/** Names the destination scope already owns; copies and new files only collide there. */
+	#takenNames(scope: AgentDefinitionScope): Set<string> {
+		return new Set(
+			this.#deps.existing.filter(definition => definition.scope === scope).map(definition => definition.name),
+		);
 	}
 	detailSections(): readonly TspPrefsSection[] {
 		if (!this.rosterVisible || !(this.#active instanceof SelectList)) return [];
@@ -672,19 +705,28 @@ export class AgentDefinitionEditor implements Component {
 						? t("overlays.agent_definition_editor.file_scope_in_place")
 						: t("overlays.agent_definition_editor.save_scope"),
 				description: this.#scope,
-				disabled: this.#reviewing,
+				disabled: this.#reviewing || dirty,
 			},
 			{
 				value: "save",
 				label: t("overlays.agent_definition_editor.save_definition"),
-				description: dirty
-					? t("overlays.agent_definition_editor.unsaved_changes")
-					: t("overlays.agent_definition_editor.no_changes"),
+				description:
+					this.#unavailable(this.#scope) ??
+					(dirty
+						? t("overlays.agent_definition_editor.unsaved_changes")
+						: t("overlays.agent_definition_editor.no_changes")),
+				disabled: this.#unavailable(this.#scope) !== undefined,
 			},
 			{
 				value: "copy",
 				label: t("overlays.agent_definition_editor.save_copy"),
-				description: t("overlays.agent_definition_editor.save_copy_hint"),
+				description: this.#unavailable(this.#copyScope) ?? t("overlays.agent_definition_editor.save_copy_hint"),
+				disabled: this.#unavailable(this.#copyScope) !== undefined,
+			},
+			{
+				value: "copy-scope",
+				label: t("overlays.agent_definition_editor.copy_scope"),
+				description: this.#copyScope,
 			},
 		);
 		if (this.#deps.remove) items.push({ value: "delete", label: t("overlays.agent_definition_editor.delete_file") });
@@ -734,15 +776,19 @@ export class AgentDefinitionEditor implements Component {
 				);
 				return;
 			case "scope":
-				// A generated patch stays bound to the destination it was written for until Save or discard.
-				if (this.#deps.saveScopeEditable !== false && !this.#reviewing)
-					this.#scope = this.#scope === "project" ? "user" : "project";
+				// A generated patch or unsaved edit stays bound to the destination it started in until
+				// Save or discard; Save a copy keeps its own independent destination.
+				if (this.#deps.saveScopeEditable !== false && !this.#reviewing && !this.dirty)
+					this.#scope = this.#nextScope(this.#scope);
 				return;
 			case "save":
 				void this.#save();
 				return;
 			case "copy":
 				this.#showCopy();
+				return;
+			case "copy-scope":
+				this.#copyScope = this.#nextScope(this.#copyScope);
 				return;
 			case "delete":
 				this.#confirmDelete();
@@ -2215,7 +2261,13 @@ export class AgentDefinitionEditor implements Component {
 			} · ${
 				this.#deps.definitionPath
 					? sanitizeDisplaySingleLine(shortenPath(this.#deps.definitionPath))
-					: t(this.#scope === "user" ? "overlays.agents_hub.source_user" : "overlays.agents_hub.source_project")
+					: t(
+							this.#scope === "user"
+								? "overlays.agents_hub.source_user"
+								: this.#scope === "session"
+									? "overlays.agents_hub.source_session"
+									: "overlays.agents_hub.source_project",
+						)
 			}`,
 			references: options.sources
 				? async () => {
@@ -2309,9 +2361,17 @@ export class AgentDefinitionEditor implements Component {
 
 	async #save(options?: { asCopy?: boolean }, draft: AgentDefinitionDraft = this.#draft): Promise<void> {
 		if (this.#busy) return;
+		const scope = options?.asCopy ? this.#copyScope : this.#scope;
+		// A stale row or native intent can still ask for an unavailable destination: refuse, never redirect.
+		const unavailable = this.#unavailable(scope);
+		if (unavailable) {
+			this.#notice = unavailable;
+			this.#render();
+			return;
+		}
 		this.#busy = true;
 		try {
-			await this.#deps.save(structuredClone(draft), this.#scope, options);
+			await this.#deps.save(structuredClone(draft), scope, options);
 			if (!this.#closed) {
 				this.dispose();
 				this.#close();
@@ -2325,7 +2385,13 @@ export class AgentDefinitionEditor implements Component {
 	}
 
 	#showCopy(): void {
-		const taken = new Set(this.#deps.existing.map(definition => definition.name));
+		const unavailable = this.#unavailable(this.#copyScope);
+		if (unavailable) {
+			this.#notice = unavailable;
+			this.#render();
+			return;
+		}
+		const taken = this.#takenNames(this.#copyScope);
 		let suggestion = `${this.#draft.name || "agent"}-copy`;
 		for (let suffix = 2; taken.has(suggestion); suffix++)
 			suggestion = `${this.#draft.name || "agent"}-copy-${suffix}`;
@@ -2335,7 +2401,8 @@ export class AgentDefinitionEditor implements Component {
 			value => {
 				const name = value.trim();
 				if (!name) throw new Error("A name is required.");
-				if (taken.has(name)) throw new Error(`An agent named "${name}" already exists.`);
+				if (this.#takenNames(this.#copyScope).has(name))
+					throw new Error(`An agent named "${name}" already exists in ${this.#copyScope}.`);
 				void this.#save({ asCopy: true }, { ...this.#draft, name });
 			},
 			() => {
@@ -2625,8 +2692,8 @@ export class AgentDefinitionEditor implements Component {
 	renderEmbedded(width: number, height: number, focused: boolean): readonly string[] {
 		this.#showSelection = focused;
 		const lines = [truncateToWidth(theme.fg(focused ? "accent" : "muted", this.#frameTitle()), width)];
-		if (this.#notice)
-			lines.push(truncateToWidth(theme.fg("warning", sanitizeDisplaySingleLine(this.#notice)), width));
+		const notice = this.#displayNotice();
+		if (notice) lines.push(truncateToWidth(theme.fg("warning", sanitizeDisplaySingleLine(notice)), width));
 		this.#embeddedHeaderRows = lines.length;
 		this.#layoutSplit(Math.max(0, height - lines.length), true);
 		return [...lines, ...this.#split.render(width)];
@@ -2643,11 +2710,9 @@ export class AgentDefinitionEditor implements Component {
 		const leftWidth = geometry.left?.width ?? 0;
 		this.#frameTop.setLines([isSplit ? topBorderSplit(width, title, leftWidth) : topBorder(width, title)]);
 		this.#frameDivider.setLines([isSplit ? dividerSplit(width, leftWidth) : divider(width)]);
+		const notice = this.#displayNotice();
 		this.#frameFooter.setLines([
-			row(
-				this.#notice ? theme.fg("warning", sanitizeDisplaySingleLine(this.#notice)) : theme.fg("dim", this.#hint),
-				width,
-			),
+			row(notice ? theme.fg("warning", sanitizeDisplaySingleLine(notice)) : theme.fg("dim", this.#hint), width),
 		]);
 		this.#frameBottom.setLines([bottomBorder(width)]);
 		this.#frame.setHeight(height);
@@ -2796,7 +2861,8 @@ export class AgentDefinitionEditor implements Component {
 	describe(cx: DescribeContext): NativeNode {
 		const active = this.#active;
 		if (!cx.supports("picker")) return col([text(this.render(cx.cols).join("\n"))]);
-		const notice = this.#notice ? [text(this.#notice, { tone: "warning" })] : [];
+		const displayNotice = this.#displayNotice();
+		const notice = displayNotice ? [text(displayNotice, { tone: "warning" })] : [];
 		if (active instanceof ModelBrowser) {
 			const order = active.pickerOrder({
 				providers: false,

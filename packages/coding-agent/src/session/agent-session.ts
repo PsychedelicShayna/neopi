@@ -191,6 +191,7 @@ import type { ExecutorBackendResult } from "../eval/backend";
 import type { PythonResult } from "../eval/py/executor";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
+import { refreshSessionAgentDiscovery } from "../task";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
@@ -210,7 +211,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { isDeferredSubmissionActive } from "../neopi/defer";
-import { type PersonaHost, personaFeature } from "../neopi/persona";
+import { type PersonaHost, personaFeature, sessionPersonaLocation } from "../neopi/persona";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
@@ -609,6 +610,7 @@ import {
 	type PersistedSessionInit,
 	type SessionManager,
 } from "./session-manager";
+import { type SessionDefinitionsRoot, trackSessionDefinitionsRoot } from "../task/session-definitions";
 import {
 	assertTreeNavigationExpected,
 	TreeNavigationError,
@@ -1432,6 +1434,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
+	/** Owner of Session-scope definitions; see {@link getSessionDefinitionsDir}. */
+	#sessionDefinitionsRoot: (() => SessionDefinitionsRoot) | undefined;
 	readonly #agentLauncherSession: ToolSession;
 	readonly #agentTelemetryHost: AgentTelemetryHost;
 	/**
@@ -2620,6 +2624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parentSessionId: config.parentEvalSessionId,
 		});
 		this.#evalToolSession = config.evalToolSession;
+		// SDK sessions share the tool session's tracker; a bare session tracks its own transcript on first use.
+		this.#sessionDefinitionsRoot = config.toolSession?.getSessionDefinitionsRoot;
 		const initialEvalStateContext = this.#buildEvalStateContextMessage(this.agent.state.messages);
 		if (initialEvalStateContext) {
 			// Persist the startup snapshot at the slot this process sends it from, so
@@ -3666,6 +3672,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
+		this.addDisposer(
+			this.sessionManager.onPersistenceNotice(({ to }) => {
+				const copied = this.sessionManager.pendingArtifactCopyFor(to);
+				if (!copied) return;
+				void copied.then(() => {
+					if (!this.#isDisposed && this.sessionManager.getSessionFile() === to)
+						return this.#refreshTaskAgentDiscovery();
+				});
+			}),
+		);
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
@@ -9131,9 +9147,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Rediscovers skills and file-based slash commands for the current cwd, rebuilds the
-	 * system prompt, and notifies command-metadata listeners (TUI autocomplete, RPC/ACP
-	 * command lists). Serialized so overlapping reloads apply in call order.
+	 * Rediscovers skills, file-based slash commands and task agents for the current cwd and
+	 * extension roots, rebuilds the system prompt, and notifies command-metadata listeners
+	 * (TUI autocomplete, RPC/ACP command lists). Serialized so overlapping reloads apply in
+	 * call order.
 	 */
 	refreshSkillsAndCommands(): Promise<void> {
 		const refresh = this.#skillsAndCommandsRefresh
@@ -9144,6 +9161,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					cwd: this.sessionManager.getCwd(),
 					extensionRoots: this.effectiveExtensionRoots,
 				});
+				await this.#refreshTaskAgentDiscovery();
 				// Resets the capability cache again, rediscovers skills, rebuilds the prompt,
 				// and fires the command-metadata notification after both lists are current.
 				await this.#tools.refreshSkills();
@@ -9238,6 +9256,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. */
 	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf);
+	}
+
+	/**
+	 * The root conversation's own artifact directory, whose `agents/` holds this
+	 * session's Session-scope definitions. Never an adopted artifact manager's:
+	 * a subagent reports its root's, so `/agents`, `/spawn`, revival and the
+	 * task tool all resolve one owner.
+	 */
+	getSessionDefinitionsDir(): string | undefined {
+		return this.getSessionDefinitionsRoot().dir ?? undefined;
+	}
+
+	/** Owner and directory behind {@link getSessionDefinitionsDir}; children pin this at dispatch. */
+	getSessionDefinitionsRoot(): SessionDefinitionsRoot {
+		if (!this.#sessionDefinitionsRoot) {
+			const tracker = trackSessionDefinitionsRoot(this.sessionManager);
+			this.#sessionDefinitionsRoot = tracker.root;
+			// A disposed session's disposers already ran: stop following at once.
+			if (this.#isDisposed) tracker.dispose();
+			else this.addDisposer(tracker.dispose);
+		}
+		return this.#sessionDefinitionsRoot();
+	}
+
+	/**
+	 * Rescan and publish the current session's task-agent definitions for its
+	 * cwd, extension roots and Session definitions directory. The task tool outlives
+	 * session transitions and extension-root changes, and its roster reads only
+	 * the current key, so callers run this before the prompt rebuild; a failed
+	 * scan is logged and leaves the caller's operation intact.
+	 */
+	async #refreshTaskAgentDiscovery(): Promise<void> {
+		try {
+			await refreshSessionAgentDiscovery(
+				this.sessionManager.getCwd(),
+				this.effectiveExtensionRoots,
+				this.getSessionDefinitionsDir(),
+			);
+		} catch (error) {
+			logger.warn("Failed to refresh task agents", { error: String(error) });
+		}
 	}
 
 	/** Preview a personality without selecting it or publishing a new system prompt. */
@@ -11207,7 +11266,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#personaHost(): PersonaHost {
 		// Resolved per call: the UI context is only needed when a persona is selected.
 		return {
-			sessionId: this.sessionManager.getSessionId(),
+			...sessionPersonaLocation(this.sessionManager),
 			ui: {
 				setStatus: (key, text) => this.#extensionRunner?.getUIContext().setStatus(key, text),
 				setWidget: (key, lines) => this.#extensionRunner?.getUIContext().setWidget(key, lines),
@@ -14643,6 +14702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// turn goes out.
 			resetCapabilities();
 			this.#transcriptEpoch++;
+			await this.#refreshTaskAgentDiscovery();
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
@@ -14771,6 +14831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
@@ -16844,6 +16905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					error: String(error),
 				});
 			}
+			await this.#refreshTaskAgentDiscovery();
 			// Refresh the workspace-roots block to match the resumed session's directory set.
 			// Wrapped so a rebuild failure (e.g. a gate that intentionally fails in tests)
 			// doesn't roll back an otherwise-successful session switch.
@@ -17145,6 +17207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			// Reload messages from entries (works for both file and in-memory mode)
 			const sessionContext = this.buildDisplaySessionContext();
@@ -17293,6 +17356,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			const sessionContext = this.buildDisplaySessionContext();
 

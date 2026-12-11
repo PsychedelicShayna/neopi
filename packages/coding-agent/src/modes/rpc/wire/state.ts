@@ -238,7 +238,7 @@ export const stateDefs = {
 		"'off' | 'progress' | 'events'",
 		"Forwarded subagent frames: none, lifecycle and progress, or also raw session events.",
 	),
-	AgentSource: "'bundled' | 'user' | 'project'",
+	AgentSource: "'bundled' | 'user' | 'project' | 'session'",
 	SubagentStatus: "'pending' | 'running' | 'completed' | 'failed' | 'aborted'",
 
 	TodoItem: {
