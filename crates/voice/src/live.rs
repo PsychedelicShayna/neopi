@@ -352,6 +352,22 @@ impl LivePeerCore {
 		Ok(())
 	}
 
+	/// Send one client event as `oai-events` data-channel text, for when the
+	/// host's sideband cannot carry it.
+	pub async fn send_event(&self, payload: String) -> VoiceResult<()> {
+		let data_channel = self
+			.resources
+			.lock()
+			.as_ref()
+			.map(|resources| Arc::clone(&resources.data_channel))
+			.ok_or_else(|| "Native live WebRTC peer has not started".to_owned())?;
+		data_channel
+			.send_text(payload)
+			.await
+			.map(|_| ())
+			.map_err(|error| format!("Failed to send a live data-channel event: {error}"))
+	}
+
 	/// Whether close has begun; lets the adapter's `Drop` skip spawning a
 	/// redundant close task.
 	pub fn is_closing(&self) -> bool {

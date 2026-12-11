@@ -233,6 +233,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Live calls made with a Codex sign-in notice when the call's control connection silently stops responding or drops, and reconnect it; if it cannot come back, the call carries on over its media connection. A warning shows when some speech around a given time may be missing from the transcript, and the voice model asks you to check whether anything it handed off in that moment reached the agent.
 - Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
 - Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.
 - The language command appears as `/language` in English and `/idioma` in Spanish. Alternate spellings find the current name in autocomplete, or suggest it with the original arguments if submitted as an unknown command.

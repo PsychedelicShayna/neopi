@@ -27,6 +27,7 @@ import { stripLiveKeyword } from "./keywords";
 import { resolveLiveInstructions } from "./personas";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
 import codexFinalMessageTemplate from "./prompts/codex-final-message.md" with { type: "text" };
+import eventGapTemplate from "./prompts/event-gap.md" with { type: "text" };
 import operatorSharedMessageTemplate from "./prompts/operator-shared-message.md" with { type: "text" };
 import operatorTurnAnswerTemplate from "./prompts/operator-turn-answer.md" with { type: "text" };
 import operatorSubmittedMessageTemplate from "./prompts/operator-submitted-message.md" with { type: "text" };
@@ -44,7 +45,13 @@ import {
 	type LiveServerEvent,
 } from "./protocol";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
-import { type LiveEndpoint, type LiveProvider, LiveTransport, resolveLiveEndpoint } from "./transport";
+import {
+	type LiveDeliveryNotice,
+	type LiveEndpoint,
+	type LiveProvider,
+	LiveTransport,
+	resolveLiveEndpoint,
+} from "./transport";
 import { DEFAULT_LIVE_VOICE } from "./voices";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
@@ -136,6 +143,8 @@ export interface LiveSessionCallbacks {
 	/** Delivered text. Turn ids retire spoken spans; editor receipt ids also retire captured typed/edited ranges.
 	 * Without either scope, the entire composer was sent. */
 	onSpeechSent?(text: string, turns?: readonly number[], composerReceipts?: readonly number[]): void;
+	/** A non-terminal change in event delivery to show the operator (see {@link LiveDeliveryNotice}). */
+	onDeliveryNotice?(notice: LiveDeliveryNotice): void;
 }
 
 /** Structural transport surface the controller needs (test seam). */
@@ -144,6 +153,8 @@ export type LiveTransportLike = Pick<LiveTransport, "connect" | "send" | "close"
 	readonly provider?: LiveProvider;
 	playbackQueueStats?(): { queuedMs: number; droppedMs: number };
 	setOutputSuppressed?(suppressed: boolean): void;
+	/** Cancel a sideband reconnection in progress. */
+	stopRecovery?(): void;
 };
 
 /** Structural recorder surface the controller needs (test seam). */
@@ -552,6 +563,7 @@ export class LiveSessionController {
 				callbacks: {
 					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
 					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
+					onDeliveryNotice: notice => this.#guardEvent(() => this.#handleDeliveryNotice(notice)),
 				},
 			});
 			// Stop may have finished while persona/settings loaded, before it could own this transport.
@@ -706,6 +718,8 @@ export class LiveSessionController {
 		await this.#transcriptFlush;
 		await this.#flushHandoffTranscript(true);
 
+		// Pending sends and session.close must not wait out a sideband reconnection.
+		this.#transport?.stopRecovery?.();
 		await this.#sendChain;
 		const transport = this.#transport;
 		this.#transport = undefined;
@@ -718,7 +732,8 @@ export class LiveSessionController {
 					await transport.send(buildSessionClose());
 				}
 			} catch (cause) {
-				cleanupError ??= toError(cause);
+				// A graceful close is best-effort: with no channel left, closing the transport ends the call.
+				logger.debug("Live session.close was not sent", { error: toError(cause).message });
 			}
 			try {
 				this.#transportAbort.abort();
@@ -801,6 +816,41 @@ export class LiveSessionController {
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/**
+	 * Show a delivery change. After a gap the voice model is told too: a delegation it made in that
+	 * window may never have reached the agent.
+	 */
+	#handleDeliveryNotice(notice: LiveDeliveryNotice): void {
+		try {
+			this.#callbacks.onDeliveryNotice?.(notice);
+		} catch {}
+		if (notice.kind !== "gap") return;
+		const text = renderPromptAsset(
+			"live/event-gap.md",
+			eventGapTemplate,
+			{},
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		);
+		void this.#sendBestEffort(buildSessionContextAppend(text));
+	}
+
+	/** Send in order with other sends, reporting failure instead of ending the call. */
+	#sendBestEffort(message: LiveClientMessage): Promise<boolean> {
+		const transport = this.#transport;
+		if (!transport || this.#stopped) return Promise.resolve(false);
+		const sent = this.#sendChain
+			.then(() => transport.send(message))
+			.then(
+				() => true,
+				cause => {
+					logger.warn("Live best-effort send failed", { error: toError(cause).message });
+					return false;
+				},
+			);
+		this.#sendChain = sent.then(() => {});
+		return sent;
 	}
 
 	/**
@@ -2343,7 +2393,9 @@ export class LiveSessionController {
 		});
 		this.#sendChain = sent.then(
 			() => {},
-			cause => this.#reportFailure(toError(cause)),
+			cause => {
+				if (!this.#stopped) this.#reportFailure(toError(cause));
+			},
 		);
 		return sent.catch(() => false);
 	}

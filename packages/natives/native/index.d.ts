@@ -514,6 +514,8 @@ export declare class LiveWebRtcPeer {
    * microphone.
    */
   setOutputSuppressed(suppressed: boolean): void
+  /** Send one client event as `oai-events` data-channel text. */
+  sendEvent(payload: string): Promise<void>
   /** Close media, the data channel, the peer connection, and speaker playback. */
   close(): Promise<void>
 }

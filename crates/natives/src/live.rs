@@ -127,6 +127,16 @@ impl LiveWebRtcPeer {
 			.map_err(napi::Error::from_reason)
 	}
 
+	/// Send one client event as `oai-events` data-channel text.
+	#[napi]
+	pub async fn send_event(&self, payload: String) -> Result<()> {
+		self
+			.inner
+			.send_event(payload)
+			.await
+			.map_err(napi::Error::from_reason)
+	}
+
 	/// Close media, the data channel, the peer connection, and speaker playback.
 	#[napi]
 	pub async fn close(&self) {
