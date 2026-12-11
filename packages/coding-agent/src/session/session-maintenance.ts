@@ -6785,9 +6785,10 @@ export class SessionMaintenance {
 			}
 		}
 
+		let needsCompactionMetadataRewrite = false;
 		if (
 			savedCompactionEntry &&
-			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
+			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.id === savedCompactionEntry.id
 		) {
 			const postRescueTokensAfter =
 				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
@@ -6795,7 +6796,7 @@ export class SessionMaintenance {
 					: this.#projectCompactedContextTokens(args);
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				needsCompactionMetadataRewrite = true;
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -6806,11 +6807,14 @@ export class SessionMaintenance {
 			// the branch's LATEST compaction entry — a frame rescue may have
 			// superseded `savedCompactionEntry` with a rebuilt one, and the
 			// collapsed transcript badges only the active entry.
-			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
+			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranchView()) ?? savedCompactionEntry;
 			if (stampEntry) {
 				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				needsCompactionMetadataRewrite = true;
 			}
+		}
+		if (needsCompactionMetadataRewrite) {
+			await this.#host.sessionManager.rewriteEntries();
 		}
 
 		await this.#emitLifecycleEvent(
