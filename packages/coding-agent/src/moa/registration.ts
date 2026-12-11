@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { MixtureDefinition, MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
@@ -36,11 +37,15 @@ export function checkMixture(
 	ctx: MixtureRegistrationContext,
 	preparedPresets: PreparedDocumentPresets,
 	names: readonly string[],
+	availableModels?: Model<Api>[],
+	isAllowedModel?: (model: Model<Api>) => boolean,
 ): MixtureValidation & { resolved: ResolvedMixture } {
 	const resolved = resolveMixture(definition, {
 		registry: ctx.registry,
 		settings: ctx.settings,
 		preparedPresets,
+		availableModels,
+		isAllowedModel,
 	});
 	return { resolved, ...validateMixture(resolved, { settings: ctx.settings, names }) };
 }

@@ -49,6 +49,9 @@ export interface ResolveMixtureContext {
 	documentEnvelopes?: Readonly<Record<string, string>>;
 	documentRoles?: Readonly<Record<string, string>>;
 	preparedPresets?: PreparedDocumentPresets;
+	/** Optional pre-fetched available models + allowlist predicate hoisted across a multi-mixture document. */
+	availableModels?: Model<Api>[];
+	isAllowedModel?: (model: Model<Api>) => boolean;
 }
 
 function isMixtureApi(model: Model<Api>): boolean {
@@ -163,8 +166,8 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 	}
 	const definition = structuredClone(input);
 	const issues: MixtureIssue[] = [];
-	const available = ctx.registry.getAvailable();
-	const isAllowed = allowedModels(ctx, available);
+	const available = ctx.availableModels ?? ctx.registry.getAvailable();
+	const isAllowed = ctx.isAllowedModel ?? allowedModels(ctx, available);
 	const shape = graphShape(definition);
 	const members: Record<string, ResolvedMember> = {};
 	definition.members.forEach((member, index) => {

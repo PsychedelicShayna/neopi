@@ -487,7 +487,13 @@ export function startMixtureWebEditor(options: MixtureWebEditorOptions): Mixture
 						const name = route.slice("assets/".length);
 						const asset = Object.hasOwn(editorAssets, name) ? editorAssets[name] : undefined;
 						if (!asset) return webError(locale, 404, "notFound");
-						return new Response(asset.body, { headers: { ...HEADERS, "Content-Type": asset.type } });
+						return new Response(asset.body, {
+							headers: {
+								...HEADERS,
+								"Cache-Control": "private, max-age=3600",
+								"Content-Type": asset.type,
+							},
+						});
 					}
 					if (route === "bootstrap") return json(bootstrap());
 					if (route === "mixtures/sources") return json({ sources: await listSources() });

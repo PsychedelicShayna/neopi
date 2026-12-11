@@ -1197,19 +1197,35 @@ async function loadSource(sid) {
 	const res = await api.source(sid);
 	return res.ok ? res.data : null;
 }
+let reloadInFlight = null;
 async function reloadAll(force) {
+	if (disconnected) return false;
+	if (!force && reloadInFlight) return reloadInFlight;
+	const run = reloadAllInner(force);
+	if (!force) {
+		reloadInFlight = run;
+		try {
+			return await run;
+		} finally {
+			if (reloadInFlight === run) reloadInFlight = null;
+		}
+	}
+	return run;
+}
+async function reloadAllInner(force) {
 	if (disconnected) return false;
 	const res = await api.sources();
 	if (!res.ok) return false;
-	const next = res.data.sources ?? [],
-		fresh = [];
+	const next = res.data.sources ?? [];
+	const toLoad = [];
 	for (const s of next) {
 		const f = fileOf(s.id),
 			known = f && (f.theirs ?? f.base);
 		if (f && !force && sameDisk(known, s)) continue;
-		const snap = await loadSource(s.id);
-		if (snap) fresh.push([s, snap]);
+		toLoad.push(s);
 	}
+	const loaded = await Promise.all(toLoad.map(async s => [s, await loadSource(s.id)]));
+	const fresh = loaded.filter(([, snap]) => Boolean(snap));
 	const gone2 = [...files.keys()].filter(sid => !next.some(s => s.id === sid) && !fileDirty(sid));
 	const listed = JSON.stringify(next) !== JSON.stringify(sources);
 	if (!fresh.length && !gone2.length && !listed) return true; // nothing moved: nothing on screen is touched
