@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelCost, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -646,7 +646,7 @@ export interface CompiledSeedModel {
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;
-	cost: TokenCost;
+	cost: TokenCost & Pick<ModelCost, "speech">;
 	contextWindow: number | null;
 	maxTokens: number | null;
 	thinking?: Record<string, unknown>;

@@ -204,6 +204,9 @@ The variables below supply credentials after runtime/config overrides and stored
 | `cloudflare-workers-ai`          | `CLOUDFLARE_API_TOKEN`, then `CLOUDFLARE_AUTH_TOKEN`, + `CLOUDFLARE_ACCOUNT_ID`     |
 | `liquid`                         | `LIQUID_API_KEY`                                                                    |
 | `nace`                           | `NACE_API_KEY`                                                                      |
+| `assemblyai`                     | `ASSEMBLYAI_API_KEY`                                                                |
+| `elevenlabs`                     | `ELEVENLABS_API_KEY`                                                                |
+| `soniox`                         | `SONIOX_API_KEY`                                                                    |
 | `snowflake`                      | `SNOWFLAKE_PAT` + `SNOWFLAKE_ACCOUNT`                                               |
 | `litellm`                        | `LITELLM_API_KEY`; optional `LITELLM_BASE_URL` for the proxy endpoint               |
 | `bifrost`                        | `BIFROST_API_KEY`; optional `BIFROST_BASE_URL` for the gateway endpoint             |
@@ -256,6 +259,16 @@ For `xai-oauth`, `XAI_API_KEY` is accepted for an explicit request but does not 
 `liquid` serves Liquid AI's decision models (`liquid/d1.1` and `liquid/d1-ultra`) as `judge` models; assign one to the `judge` role to use it. `/login liquid` prompts for an API key from `https://console.liquid.ai/` (Dashboard > API Keys); to use an environment variable, set `LIQUID_API_KEY`. Images sent to Liquid are resized to fit its 10,000 patches of 32×32 pixels per request.
 
 `nace` serves Nace's Drex decision models (`nace/drex-max-v1.1`, `nace/drex-max-finance` and the text-only `nace/drex-v2.0`) as `judge` models; assign one to the `judge` role to use it. `/login nace` prompts for an API key from `https://console.nace.ai/dashboard/api-keys`; to use an environment variable, set `NACE_API_KEY`. The Drex Max models take up to 8 PNG, JPEG, or WebP images per request. Drex rejects any text that holds a base64 image, audio, video, or PDF data URL, so OMP replaces each one in the state, instructions, and criteria with a description such as `[image/png base64 data URL]`.
+
+`assemblyai`, `elevenlabs` and `soniox` serve speech-to-text (`stt`) and text-to-speech (`tts`) models; assign one to the `dictation` or `speech` role, or name it in the `tts` tool's speech chain. `/login <provider>` prompts for the API key; to use an environment variable, set the variable listed above. Transcription uploads the recorded audio and then asks the provider to delete its stored copy. This is best effort, not a retention guarantee: a cancelled AssemblyAI or Soniox job is deleted once it finishes (watched for up to 10 minutes), and the ElevenLabs deletion is sent without waiting for it. Each call reports its cost from the catalog's per-hour or per-character rate:
+
+| Provider     | Speech-to-text                                                                     | Text-to-speech                                                                                                                                                                                                                       |
+| ------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `assemblyai` | `assemblyai-stt-3-7` $0.21/h (default), `universal-2` $0.15/h                      | `assemblyai-tts-1-1`, `assemblyai-tts-1` at $15 per million characters; voice `aai-kyla` by default                                                                                                                                  |
+| `elevenlabs` | `scribe_v3` (default), `scribe_v2`, `scribe_v2_medical` at $0.20/h                | `eleven_v4`, `eleven_v3`, `eleven_multilingual_v2` at $80 per million characters; `eleven_v4_turbo`, `eleven_v3_conversational`, Flash and Turbo v2/v2.5 at $40; voice George (`JBFqnCBsd6RMkjVDRZzb`) by default                  |
+| `soniox`     | `stt-async-v6` at about $0.10/h                                                    | `tts-rt-v2` at about $0.70 per hour of generated audio; voice `Adrian` by default                                                                                                                                                    |
+
+Soniox bills tokens but does not report counts on these endpoints, so its rates are Soniox's published hourly estimates. ElevenLabs enforces its per-model text limits (5,000 characters for v3 up to 100,000 for v4) and rejects a speed change on Eleven v4 and an explicit language on Multilingual v2. `/login elevenlabs` stores the key without a validation request, because ElevenLabs only accepts its `xi-api-key` header.
 
 `/login snowflake` prompts for your Snowflake account identifier or account URL, then signs in through the browser with Snowflake's built-in local-application OAuth integration and stores the account with the token. To use environment variables instead, set both `SNOWFLAKE_PAT` and `SNOWFLAKE_ACCOUNT`.
 

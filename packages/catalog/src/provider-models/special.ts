@@ -435,6 +435,33 @@ export function naceModelManagerOptions(): ModelManagerOptions<"nace-systemone">
 	};
 }
 
+/** AssemblyAI speech: the authored STT and TTS rows; no model-listing endpoint exists. */
+export function assemblyAiModelManagerOptions(): ModelManagerOptions<Api> {
+	return {
+		providerId: "assemblyai",
+		cacheProviderId: resolveModelCacheProviderId("assemblyai"),
+		staticModels: seedModels("assemblyai"),
+	};
+}
+
+/** ElevenLabs speech: the authored Scribe and TTS rows. */
+export function elevenLabsModelManagerOptions(): ModelManagerOptions<Api> {
+	return {
+		providerId: "elevenlabs",
+		cacheProviderId: resolveModelCacheProviderId("elevenlabs"),
+		staticModels: seedModels("elevenlabs"),
+	};
+}
+
+/** Soniox speech: the authored STT and TTS rows. */
+export function sonioxModelManagerOptions(): ModelManagerOptions<Api> {
+	return {
+		providerId: "soniox",
+		cacheProviderId: resolveModelCacheProviderId("soniox"),
+		staticModels: seedModels("soniox"),
+	};
+}
+
 /** Credentials and endpoint overrides for the TypeSafe catalog manager. */
 export interface TypeSafeModelManagerConfig {
 	apiKey?: string;

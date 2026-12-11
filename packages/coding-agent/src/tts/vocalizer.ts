@@ -37,7 +37,8 @@
  * questions); the event controller wires the per-session model source and
  * enhancer via {@link Vocalizer.setModelSource} and {@link Vocalizer.setEnhancer}.
  */
-import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import { type SpeechResult, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveSpeechCandidates } from "../tools/tts";
 import { decodePcm16Wav } from "../stt/wav";
@@ -297,14 +298,25 @@ export class Vocalizer {
 				for (const segment of segments) handle.push(segment);
 				handle.end();
 			} else {
+				// speech.speed is a preference, not a requirement: send it only when it changes the rate, and
+				// once a model rejects it (no rate control, or none on this model) speak at its normal rate.
+				const preferredSpeed = cfgSpeechSpeed.get(source.settings);
+				let speed = preferredSpeed !== 1 ? preferredSpeed : undefined;
+				const options = { apiKey: source.registry.resolver(model, source.sessionId), signal: abort.signal };
 				const chunks = async function* () {
 					for (let index = 0; index < segments.length; index++) {
 						const segment = segments[index]!;
-						const result = await synthesizeSpeech(
-							model,
-							{ text: segment, format: "wav", speed: cfgSpeechSpeed.get(source.settings) },
-							{ apiKey: source.registry.resolver(model, source.sessionId), signal: abort.signal },
-						);
+						let result: SpeechResult;
+						try {
+							result = await synthesizeSpeech(model, { text: segment, format: "wav", speed }, options);
+						} catch (error) {
+							const rejected =
+								error instanceof ValidationError ||
+								(error instanceof ProviderHttpError && (error.status === 400 || error.status === 422));
+							if (speed === undefined || abort.signal.aborted || !rejected) throw error;
+							speed = undefined;
+							result = await synthesizeSpeech(model, { text: segment, format: "wav" }, options);
+						}
 						const decoded = decodePcm16Wav(result.audio);
 						yield { pcm: decoded.samples, sampleRate: decoded.sampleRate, index, text: segment };
 					}

@@ -1,6 +1,6 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { getEffectiveTokenCost, getModelPricingStatus, hasSpeechUnitCost } from "@oh-my-pi/pi-catalog/models";
 import type { ModelBrowserPerf } from "./model-browser";
 import { ModelPerformanceLookup } from "./model-performance";
 
@@ -233,7 +233,11 @@ export function createModelFolderMatcher(
 			if (members.has(slug)) continue;
 			const measured = usesPerf ? performance?.get(slug)?.perf : undefined;
 			const status = usesPrice ? getModelPricingStatus(model) : undefined;
-			const cost = status === "fixed" || status === "free" ? getEffectiveTokenCost(model.cost) : undefined;
+			// Speech rows bill per hour or character; their zero token legs are not a $0/M price.
+			const cost =
+				(status === "fixed" || status === "free") && !hasSpeechUnitCost(model.cost)
+					? getEffectiveTokenCost(model.cost)
+					: undefined;
 			if (
 				match({
 					slug,

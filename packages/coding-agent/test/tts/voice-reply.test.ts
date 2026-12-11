@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test, vi } from "bun:test";
+import { ValidationError } from "@oh-my-pi/pi-ai/error";
 import * as speech from "@oh-my-pi/pi-ai/speech";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -78,4 +79,35 @@ test("voice reply honors the cloud speech role instead of choosing local Kokoro"
 	expect(cloud.mock.calls[0]![0].api).toBe("xai-tts");
 	expect(cloud.mock.calls[0]![1].text).toBe("Cloud reply.");
 	expect(write).toHaveBeenCalledTimes(1);
+});
+
+test("voice reply drops a speed preference the cloud model rejects and still speaks", async () => {
+	auth = await AuthStorage.create(":memory:");
+	await auth.credentials.set("xai", [{ type: "api_key", key: "test-key" }]);
+	const settings = Settings.isolated({ modelRoles: { speech: "xai/grok-tts" }, "speech.speed": 1.2 });
+	const registry = new ModelRegistry(auth, undefined, { settings });
+	const wav = encodePcm16Wav([new Float32Array([0.25])], 24000);
+	const usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const cloud = spyOn(speech, "synthesizeSpeech").mockImplementation(async (_model, request) => {
+		if (request.speed !== undefined) throw new ValidationError("speed unsupported");
+		return { audio: wav, mimeType: "audio/wav", usage };
+	});
+	const output = player();
+	const write = spyOn(output, "write");
+	const vocalizer = new Vocalizer(() => output);
+	await vocalizer.speakReply("One. Two.", { settings, registry, sessionId: "voice" }, new AbortController().signal);
+	const speeds = cloud.mock.calls.map(call => call[1].speed);
+	// The first segment tries the preference once; every later request omits it.
+	expect(speeds[0]).toBe(1.2);
+	expect(speeds.slice(1).every(speed => speed === undefined)).toBe(true);
+	// Only the rejected first attempt produced no audio; the reply was still spoken.
+	expect(write.mock.calls.length).toBeGreaterThan(0);
+	expect(write).toHaveBeenCalledTimes(cloud.mock.calls.length - 1);
 });

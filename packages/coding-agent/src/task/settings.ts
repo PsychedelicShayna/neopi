@@ -704,6 +704,7 @@ export const cfgTaskDisabledAgents = register({
 
 export const cfgTaskAgentModelOverrides = register({
 	id: "task.agentModelOverrides",
+	modelSelectors: "record",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: DEFAULT_AGENT_MODEL_OVERRIDES,
@@ -735,6 +736,7 @@ export const cfgTaskAgentAccountPools = register({
 
 export const cfgTaskAgentPrewalk = register({
 	id: "task.agentPrewalk",
+	modelSelectors: "record",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
@@ -749,6 +751,7 @@ export const cfgTaskAgentPrewalkAuto = register({
 
 export const cfgTaskAgentAdvisor = register({
 	id: "task.agentAdvisor",
+	modelSelectors: "record",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,

@@ -14,12 +14,14 @@
 - `--tools` now restricts CLI and RPC sessions to the named built-in model tools, without discovered or host-registered extras. RPC hosts can require `restricted_tool_loadout` in `ready` and verify the live tool list using `get_state` ([#698](https://github.com/PsychedelicShayna/neopi/issues/698)).
 - Source installs and binary updates no longer wait for a manual install hold.
 - Removed the bundled Nix flake and modules. NixOS configurations that install a GitHub release binary can continue using that binary.
+- Live subagent importance and deployment authorization now use the Judge model role, including JEV. NeoPi migrates saved Classifier references without changing Judge and reports removed models and rewritten list entries.
 
 ### Added
 
 - Live mode tells the main agent, on its next turn and with its first handoff, that a voice call started and it is the backend for an unseen voice agent. Turn it off with **Live Mode Notice**, or edit the `live/backend-notice.md` prompt.
 - **Live Delegation Envelope** sets the template each live handoff is wrapped in, with `{{input}}`, `{{delta}}`, `{{userdelta}}` and `{{agentdelta}}`; tag names are free text and `{{#if delta}}` skips empty sections.
 - **Live Delegation Timing** can wait until the voice agent finishes speaking before handing off, so the handoff carries its whole reply. Speaking over it cancels the handoff and keeps your words in the composer (**Live Barge-In Cancels Handoff**); bracketed noises like `[laugh]` don't count.
+- Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.

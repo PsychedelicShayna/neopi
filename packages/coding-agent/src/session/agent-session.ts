@@ -3676,6 +3676,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(
 			this.settings.onPersistedLayersChange(() => this.#emit({ type: "models_configuration_changed" })),
 		);
+		this.addDisposer(this.settings.onConfigWarning(() => this.#emit({ type: "config_warnings_changed" })));
 		for (const setting of [cfgModelRoles, cfgRoleEffortSelections, cfgEffortRules]) {
 			setting.listen(this, () => this.#emit({ type: "models_configuration_changed" }));
 		}
@@ -14862,6 +14863,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let targetModel = this.model;
 		if (loadout) {
+			loadout = this.settings.normalizeRuntimeModelLoadout(loadout);
 			const candidateSettings = Settings.isolated({
 				modelRoles: loadout.modelRoles,
 				"retry.fallbackChains": loadout.retryFallbackChains,

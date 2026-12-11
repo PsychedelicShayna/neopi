@@ -1,0 +1,10 @@
+auth "elevenlabs" {
+	name "ElevenLabs"
+	env "ELEVENLABS_API_KEY"
+	login "api-key" {
+		auth-url "https://elevenlabs.io/app/developers/api-keys"
+		instructions "Create an API key in ElevenLabs with Speech to Text and Text to Speech access."
+		prompt "Paste your ElevenLabs API key" placeholder="sk_..."
+		// The models endpoint requires xi-api-key; the built-in validator sends a bearer token.
+	}
+}

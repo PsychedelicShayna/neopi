@@ -105,6 +105,7 @@ effect(cfgOperatorUnpausedProviders, setUnpausedProviders);
 
 export const cfgEnabledModels = register({
 	id: "enabledModels",
+	modelSelectors: "list",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	pathScoped: { valuesKey: "models" },

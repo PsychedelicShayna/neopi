@@ -1682,6 +1682,8 @@
 "overlaysModel.author.backHint" = "Enter seleccionar · {key} volver"
 "overlaysModel.author.cancelHint" = "Enter o {key} cancelar"
 "overlaysModel.author.roleDescription" = "Genera borradores de personas, personas de voz, personalidades, agentes y asesores con el esfuerzo guardado en el rol."
+"overlaysModel.judge.role" = "Juez"
+"overlaysModel.judge.roleDescription" = "Evalúa respuestas según criterios, ordena los subagentes en vivo y comprueba la autorización para desplegarlos."
 "authorGeneration.errors.authorRoleUnavailable" = "El rol de Autor de agentes ({selector}) no tiene ningún modelo disponible. Asigna uno en /roles o elige un modelo para esta ejecución."
 "authorGeneration.errors.defaultRoleUnavailable" = "El rol predeterminado ({selector}) no tiene ningún modelo disponible. Asigna uno en /roles o elige un modelo para esta ejecución."
 "authorGeneration.errors.noModel" = "Ningún modelo disponible puede escribir esto. Asigna el rol de Autor de agentes en /roles."
