@@ -244,7 +244,7 @@ describe("NeoPi personas", () => {
 				expect(await personas.apply(BASE, scoped("c", { cwd }))).toBeUndefined();
 				const state = await stored();
 				expect(state.sessionPersonas).toEqual({ b: "new" });
-				expect(state.userRedirects).toBeUndefined();
+				expect(state.redirects).toBeUndefined();
 			});
 
 			it("leaves selections a Project or Session definition shadows when another process renames or deletes", async () => {
@@ -267,16 +267,16 @@ describe("NeoPi personas", () => {
 
 				await personas.create("old", inline("USER AGAIN"));
 				await otherProcess().delete("old", host("a"), "global");
-				expect((await stored()).userRedirects).toEqual({
-					p: { from: "old", to: null },
-					s: { from: "old", to: null },
+				expect((await stored()).redirects).toEqual({
+					p: [{ from: "old", to: null, scope: "global" }],
+					s: [{ from: "old", to: null, scope: "global" }],
 				});
 				expect(await personas.apply(BASE, project)).toEqual(["PROJECT"]);
 				expect(await personas.apply(BASE, session)).toEqual(["SESSION"]);
 				expect((await stored()).sessionPersonas).toEqual({ p: "old", s: "old" });
 			});
 
-			it("judges sessions this process knows at the deletion, before a sibling's Project edit", async () => {
+			it("judges a pending deletion by the source the session chose, not a sibling's later Project edit", async () => {
 				const cwd = path.join(dir, "repo");
 				const b = scoped("b", { cwd });
 				const c = scoped("c", { cwd });
@@ -284,7 +284,8 @@ describe("NeoPi personas", () => {
 				await personas.create("old", inline("USER"));
 				await personas.use("old", b);
 				await personas.delete("old", host("a"), "global");
-				expect((await stored()).sessionPersonas).toEqual({});
+				// Nothing is judged at the deletion; b settles at its live location when it next applies.
+				expect((await stored()).sessionPersonas).toEqual({ b: "old" });
 
 				// c shares b's project; its new Project `old` must not activate for b.
 				await personas.create("old", inline("PROJECT"), { ...c, scope: "project" });
@@ -381,6 +382,124 @@ describe("NeoPi personas", () => {
 				expect(await personas.apply(BASE, b)).toEqual(["ORIGINAL"]);
 				expect(await personas.apply(BASE, c)).toEqual(["REPLACEMENT"]);
 				expect((await stored()).sessionPersonas).toEqual({ b: "new", c: "old" });
+			});
+
+			it("settles at the session's live location, not where it was last seen (X then Y)", async () => {
+				const x = path.join(dir, "repo-x");
+				const y = path.join(dir, "repo-y");
+				const z = path.join(dir, "repo-z");
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("USER"));
+				await personas.create("old", inline("Y PROJECT"), { cwd: y, scope: "project" });
+				await personas.use("old", scoped("b", { cwd: x }));
+				await personas.use("old", scoped("c", { cwd: x }));
+
+				// The same process renames after seeing b and c at X.
+				await personas.saveAll({ new: inline("USER") }, new Map([["old", "new"]]), undefined, host("a"));
+				expect((await stored()).sessionPersonas).toEqual({ b: "old", c: "old" });
+
+				// b moved to Y, whose Project defines the same name; c moved to Z, which does not.
+				expect(await personas.apply(BASE, scoped("b", { cwd: y }))).toEqual(["Y PROJECT"]);
+				expect(await personas.apply(BASE, scoped("c", { cwd: z }))).toEqual(["USER"]);
+				expect((await stored()).sessionPersonas).toEqual({ b: "old", c: "new" });
+			});
+
+			it("redirects another session in the same project after a Project rename, leaving Session and other projects", async () => {
+				const cwd = path.join(dir, "repo");
+				const elsewhere = path.join(dir, "elsewhere");
+				const b = scoped("b", { cwd });
+				const s = scoped("s", { cwd, sessionDir: path.join(dir, "sessions", "s") });
+				const d = scoped("d", { cwd: elsewhere });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("PROJECT"), { cwd, scope: "project" });
+				await personas.create("old", inline("SESSION"), { ...s, scope: "session" });
+				await personas.create("old", inline("OTHER"), { cwd: elsewhere, scope: "project" });
+				await personas.use("old", b);
+				await personas.use("old", s);
+				await personas.use("old", d);
+
+				await otherProcess().saveAll(
+					{ new: inline("PROJECT") },
+					new Map([["old", "new"]]),
+					undefined,
+					scoped("a", { cwd }),
+					{ scope: "project", keepSelection: true },
+				);
+
+				expect(await personas.apply(BASE, b)).toEqual(["PROJECT"]);
+				expect(await personas.apply(BASE, s)).toEqual(["SESSION"]);
+				expect(await personas.apply(BASE, d)).toEqual(["OTHER"]);
+				expect((await stored()).sessionPersonas).toEqual({ b: "new", s: "old", d: "old" });
+			});
+
+			it("keeps concurrent renames of one name in two projects and User apart", async () => {
+				const repoA = path.join(dir, "repo-a");
+				const repoB = path.join(dir, "repo-b");
+				const repoC = path.join(dir, "repo-c");
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("USER"));
+				await personas.create("old", inline("A"), { cwd: repoA, scope: "project" });
+				await personas.create("old", inline("B"), { cwd: repoB, scope: "project" });
+				await personas.use("old", scoped("a1", { cwd: repoA }));
+				await personas.use("old", scoped("b1", { cwd: repoB }));
+				await personas.use("old", scoped("u1", { cwd: repoC }));
+
+				const other = otherProcess();
+				const projectSave = { scope: "project", keepSelection: true } as const;
+				await other.saveAll(
+					{ pa: inline("A") },
+					new Map([["old", "pa"]]),
+					undefined,
+					scoped("x", { cwd: repoA }),
+					projectSave,
+				);
+				await other.saveAll(
+					{ pb: inline("B") },
+					new Map([["old", "pb"]]),
+					undefined,
+					scoped("y", { cwd: repoB }),
+					projectSave,
+				);
+				await other.saveAll({ pu: inline("USER") }, new Map([["old", "pu"]]), undefined, host("z"));
+
+				expect(await personas.apply(BASE, scoped("a1", { cwd: repoA }))).toEqual(["A"]);
+				expect(await personas.apply(BASE, scoped("b1", { cwd: repoB }))).toEqual(["B"]);
+				expect(await personas.apply(BASE, scoped("u1", { cwd: repoC }))).toEqual(["USER"]);
+				expect((await stored()).sessionPersonas).toEqual({ a1: "pa", b1: "pb", u1: "pu" });
+				expect((await stored()).redirects).toBeUndefined();
+			});
+
+			it("clears a Project rename a Session definition shadows instead of following an unrelated User rename", async () => {
+				const cwd = path.join(dir, "repo");
+				const b = scoped("b", { cwd, sessionDir: path.join(dir, "sessions", "b") });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("USER"));
+				await personas.create("old", inline("PROJECT"), { cwd, scope: "project" });
+				await personas.use("old", b);
+				await personas.create("p", inline("SESSION P"), { ...b, scope: "session" });
+
+				const other = otherProcess();
+				await other.saveAll({ p: inline("PROJECT") }, new Map([["old", "p"]]), undefined, scoped("a", { cwd }), {
+					scope: "project",
+					keepSelection: true,
+				});
+				await other.saveAll({ u: inline("USER") }, new Map([["old", "u"]]), undefined, host("a"));
+
+				expect(await personas.apply(BASE, b)).toBeUndefined();
+				expect((await stored()).sessionPersonas).toEqual({});
+			});
+
+			it("keeps a Session definition the session added after choosing the User persona", async () => {
+				const cwd = path.join(dir, "repo");
+				const b = scoped("b", { cwd, sessionDir: path.join(dir, "sessions", "b") });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("USER"));
+				await personas.use("old", b);
+				await personas.create("old", inline("SESSION"), { ...b, scope: "session" });
+				await otherProcess().saveAll({ new: inline("USER") }, new Map([["old", "new"]]), undefined, host("a"));
+
+				expect(await personas.apply(BASE, b)).toEqual(["SESSION"]);
+				expect((await stored()).sessionPersonas).toEqual({ b: "old" });
 			});
 		});
 
