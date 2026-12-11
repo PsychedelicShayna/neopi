@@ -2710,7 +2710,38 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const modelContextWindow = this.session.model?.contextWindow ?? 0;
 		const toolSchemasInContext = this.session.model?.toolSchemasInContext !== false;
 		const length = messages.length;
-		const lastFingerprint = length > 0 ? messageFingerprint(messages[length - 1]!) : undefined;
+		const lastMsg = length > 0 ? messages[length - 1]! : undefined;
+		let lastFingerprint: string | undefined;
+		if (lastMsg !== undefined) {
+			const view = lastMsg as {
+				role?: string;
+				timestamp?: number;
+				content?: unknown;
+				usage?: { totalTokens?: number };
+				stopReason?: string;
+			};
+			if (this.session.isStreaming && view.role === "assistant" && view.stopReason === undefined) {
+				// Bucket live streaming character growth (~500 tokens per 2 KiB) so the
+				// status bar does not re-tokenize the growing response 30-60x/sec; the
+				// exact fingerprint runs immediately when streaming stops or revises.
+				let chars = 0;
+				if (typeof view.content === "string") {
+					chars = view.content.length;
+				} else if (Array.isArray(view.content)) {
+					for (const block of view.content) {
+						if (!block || typeof block !== "object") continue;
+						const candidate = block as { text?: unknown; thinking?: unknown; arguments?: unknown };
+						if (typeof candidate.text === "string") chars += candidate.text.length;
+						if (typeof candidate.thinking === "string") chars += candidate.thinking.length;
+						if (typeof candidate.arguments === "string") chars += candidate.arguments.length;
+					}
+				}
+				const bucket = chars >> 11;
+				lastFingerprint = `streaming:${view.timestamp ?? 0}:${bucket}:${view.usage?.totalTokens ?? 0}`;
+			} else {
+				lastFingerprint = messageFingerprint(lastMsg);
+			}
+		}
 		// Bumps when the in-flight pending snapshot is set/cleared. Without it a
 		// value computed mid-turn (estimate of the active tail) would survive after
 		// the turn ends/aborts, since clearing the snapshot touches no message.
@@ -2998,6 +3029,20 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			}
 		}
 
+		const streamingInProgressAssistant =
+			this.session.isStreaming && lastMessageView?.role === "assistant" && lastMessageView.stopReason === undefined;
+		// While an assistant message is actively streaming, quantize its character
+		// size into 2 KiB buckets and ignore per-token snapshot object churn so
+		// #buildStatusLine hits its cache and #followBrandSpinner runs on spinner ticks.
+		const effectiveLastMessageContentSize = streamingInProgressAssistant
+			? lastMessageContentSize & ~2047
+			: lastMessageContentSize;
+		const stableLastMessageRef = streamingInProgressAssistant ? undefined : lastMessage;
+		const stableStateLastMessageRef =
+			streamingInProgressAssistant && stateLastMessage === lastMessage ? undefined : stateLastMessage;
+		const stableStateLastMessageContentRef =
+			streamingInProgressAssistant && stateLastMessage === lastMessage ? undefined : stateLastMessageContent;
+
 		const model = state.model;
 		const sessionModel = this.session.model;
 		const systemPrompt = this.session.systemPrompt;
@@ -3018,14 +3063,14 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		target.stateRef = state;
 		target.stateMessagesRef = stateMessages;
 		target.stateMessagesLength = stateMessages.length;
-		target.stateLastMessageRef = stateLastMessage;
-		target.stateLastMessageContentRef = stateLastMessageContent;
+		target.stateLastMessageRef = stableStateLastMessageRef;
+		target.stateLastMessageContentRef = stableStateLastMessageContentRef;
 		target.messagesRef = messages;
 		target.messagesLength = messages.length;
-		target.lastMessageRef = lastMessage;
+		target.lastMessageRef = stableLastMessageRef;
 		target.lastMessageRole = lastMessageView?.role;
 		target.lastMessageTimestamp = lastMessageView?.timestamp ?? 0;
-		target.lastMessageContentSize = lastMessageContentSize;
+		target.lastMessageContentSize = effectiveLastMessageContentSize;
 		target.lastMessageBlockCount = lastMessageBlockCount;
 		target.lastMessageUsageTotal = lastMessageView?.usage?.totalTokens ?? 0;
 		target.lastMessageStopReason = lastMessageView?.stopReason;
