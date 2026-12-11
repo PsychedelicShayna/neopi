@@ -78,6 +78,28 @@ export const SPEECH_HOLD_IDLE_MS = 10_000;
 const LIVE_MODE_NOTICE_TYPE = "live-mode-notice";
 const LIVE_MODE_ENDED_TYPE = "live-mode-ended";
 
+/** A server delegate parked by Hold or the quiet floor, with what decides it when the floor opens. */
+interface ParkedVoiceDelegation {
+	event: Extract<LiveServerEvent, { type: "delegation.created" }>;
+	directAnswerTurn?: number;
+	/** The voice agent's reply ended while this event was parked: on replay there is nothing to wait for. */
+	replyEnded?: boolean;
+	/** Last operator ledger turn when the event was parked; later turns with words can barge in. */
+	afterTurn?: number;
+	/** Local microphone overlap seen while parked; it carries into the hold on replay. */
+	overlap?: boolean;
+	/** End of the settle window opened at reply end for overlapping speech still being recognized. */
+	settleUntil?: number;
+	/** The settle window lapsed without a final; it stays closed. */
+	settleLapsed?: boolean;
+	/** Newest turn the parked request carries: a takeover's own words, else {@link afterTurn}. */
+	claimThrough?: number;
+	/** Ledger position at the last takeover; a later delegate needs words after it. */
+	takeoverTurn?: number;
+	/** A delegate whose justifying words were still partial; their final decides the takeover. */
+	contender?: { event: Extract<LiveServerEvent, { type: "delegation.created" }>; turn: number };
+}
+
 function truncateToChunk(text: string): string {
 	const chunks = chunkLiveContext(text);
 	let item = chunks[0] ?? "";
@@ -350,26 +372,7 @@ export class LiveSessionController {
 	#holdReleased = false;
 	#lastComposerWrite = Number.NEGATIVE_INFINITY;
 	#voiceFloorTimer: NodeJS.Timeout | undefined;
-	#deferredVoiceDelegation:
-		| {
-				event: Extract<LiveServerEvent, { type: "delegation.created" }>;
-				directAnswerTurn?: number;
-				/** The voice agent's reply ended while this event was parked: on replay there is nothing to wait for. */
-				replyEnded?: boolean;
-				/** Last operator ledger turn when the event was parked; later turns with words can barge in. */
-				afterTurn?: number;
-				/** Local microphone overlap seen while parked; it carries into the hold on replay. */
-				overlap?: boolean;
-				/** End of the settle window opened at reply end for overlapping speech still being recognized. */
-				settleUntil?: number;
-				/** The settle window lapsed without a final; it stays closed. */
-				settleLapsed?: boolean;
-				/** Newest turn the parked request carries: a takeover's own words, else {@link afterTurn}. */
-				claimThrough?: number;
-				/** Ledger position at the last takeover; a later delegate needs words after it. */
-				takeoverTurn?: number;
-		  }
-		| undefined;
+	#deferredVoiceDelegation: ParkedVoiceDelegation | undefined;
 	readonly #transcriptKeywords: (() => { submit: string; force: string; silenceMs: number }) | undefined;
 	#transcriptKeywordTimer: NodeJS.Timeout | undefined;
 	readonly #composerText: ((expanded: boolean) => string | undefined) | undefined;
@@ -857,18 +860,29 @@ export class LiveSessionController {
 			const parked = this.#deferredVoiceDelegation;
 			// After-speech keeps one parked route; immediate timing keeps the latest routing id, as before.
 			if (parked && parked.directAnswerTurn === undefined && this.#delegationTiming() === "after-speech") {
-				if (parked.event.item.id === event.item.id || this.#seenDelegationIds.has(event.item.id)) return;
+				if (
+					parked.event.item.id === event.item.id ||
+					parked.contender?.event.item.id === event.item.id ||
+					this.#seenDelegationIds.has(event.item.id)
+				)
+					return;
 				const afterTurn = parked.afterTurn ?? 0;
 				// New words count from the last takeover, so a third delegate can't steal the second's route.
 				const sinceTurn = parked.takeoverTurn ?? afterTurn;
-				// Only words a handoff may carry give a takeover authority; blocked or direct-address words don't.
-				const newWords = this.#turnsWhere(
-					turn =>
-						turn.turn > sinceTurn &&
-						turn.claim === undefined &&
-						this.#mayDelegateTurn(turn) &&
-						hasSpeechWords(turn.text),
-				).length;
+				// Only finalized words a handoff may carry give a takeover authority; blocked or
+				// direct-address words don't. Words still partial decide once they finalize.
+				const newer = (turn: UserLedgerTurn) =>
+					turn.turn > sinceTurn && turn.claim === undefined && hasSpeechWords(turn.text);
+				const newWords = this.#turnsWhere(turn => newer(turn) && turn.final && this.#mayDelegateTurn(turn)).length;
+				const open = this.#turnsWhere(turn => newer(turn) && !turn.final).at(-1);
+				if (serverCreated && !newWords && open) {
+					// The first contender waits for those words; a later one only learns where they stand.
+					if (parked.contender) {
+						this.#seenDelegationIds.add(event.item.id);
+						this.#sendDelegationResult(event.item.id, "pending");
+					} else parked.contender = { event, turn: open.turn };
+					return;
+				}
 				if (serverCreated && !newWords) {
 					this.#seenDelegationIds.add(event.item.id);
 					// The parked delegate carries the same words once the floor opens, including a
@@ -888,16 +902,7 @@ export class LiveSessionController {
 					this.#sendDelegationResult(event.item.id, outcome);
 					return;
 				}
-				// A takeover keeps the parked overlap state: speech that could cancel the first still can.
-				// It carries the words that justified it. While overlap may still cancel (an open settle
-				// window, or mic overlap before the reply ended), only finalized words are claimed now; the
-				// rest follow once final. Otherwise the takeover's still-open turn is its request.
-				let claimThrough = afterTurn;
-				// After the reply ended, overlap only matters inside a settle window that hasn't expired.
-				const overlapPending = parked.replyEnded ? this.#parkedSettleOpen(parked) : parked.overlap === true;
-				for (const turn of this.#turnsWhere(turn => (overlapPending ? turn.final : true)))
-					claimThrough = Math.max(claimThrough, turn.turn);
-				this.#deferredVoiceDelegation = { ...parked, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
+				this.#takeOverParked(parked, event);
 				return;
 			}
 			// A stale or rejected routing id never takes the parked slot from a fresh handoff.
@@ -905,6 +910,7 @@ export class LiveSessionController {
 			this.#deferredVoiceDelegation = { event, afterTurn: this.#userLedgerTurn };
 			return;
 		}
+
 		if (assistantOutput && this.#voiceOutputBlocked()) {
 			this.#suppressedResponse = true;
 			// Suppressed output still ends the utterance a held handoff waits for.
@@ -965,6 +971,41 @@ export class LiveSessionController {
 			case "error":
 				this.#reportFailure(new Error(event.message));
 				break;
+		}
+	}
+
+	/**
+	 * A second delegate with new words takes over the parked route. It keeps the parked overlap
+	 * state (speech that could cancel the first still can) and carries the words that justified it.
+	 * While overlap may still cancel (an unexpired settle window, or mic overlap before the reply
+	 * ended), only finalized words are claimed now. Otherwise its still-open turn is its request.
+	 */
+	#takeOverParked(
+		parked: ParkedVoiceDelegation,
+		event: Extract<LiveServerEvent, { type: "delegation.created" }>,
+	): void {
+		let claimThrough = parked.afterTurn ?? 0;
+		const overlapPending = parked.replyEnded ? this.#parkedSettleOpen(parked) : parked.overlap === true;
+		for (const turn of this.#turnsWhere(turn => (overlapPending ? turn.final : true)))
+			claimThrough = Math.max(claimThrough, turn.turn);
+		const { contender: _contender, ...rest } = parked;
+		this.#deferredVoiceDelegation = { ...rest, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
+	}
+
+	/**
+	 * A delegate that arrived while the words that would justify it were still partial: their
+	 * final decides. Delegable words take over the parked route; blocked or direct-address words
+	 * leave it with the first delegate, and the contender is told nothing was delegated.
+	 */
+	#settleContender(turn: UserLedgerTurn): void {
+		const parked = this.#deferredVoiceDelegation;
+		const contender = parked?.contender;
+		if (!parked || !contender || contender.turn !== turn.turn || !turn.final) return;
+		delete parked.contender;
+		if (hasSpeechWords(turn.text) && this.#mayDelegateTurn(turn)) this.#takeOverParked(parked, contender.event);
+		else {
+			this.#seenDelegationIds.add(contender.event.item.id);
+			this.#sendDelegationResult(contender.event.item.id, "nothing");
 		}
 	}
 
@@ -1048,6 +1089,11 @@ export class LiveSessionController {
 					return;
 				}
 				if (this.#serverDelegationIds.has(event.item.id)) {
+					// Adopt the route only for words it still stands for; newer dictation isn't among them.
+					if (this.#duplicateOutcome() === "nothing") {
+						this.#sendDelegationResult(event.item.id, "nothing");
+						return;
+					}
 					this.#delegationAliases.set(localId, event.item.id);
 					latest.forcedDelegationId = event.item.id;
 					if (this.#activeDelegationId === localId) this.#activeDelegationId = event.item.id;
@@ -1062,8 +1108,12 @@ export class LiveSessionController {
 		// neither new work nor part of the request until it finalizes; it stays in the composer. Words
 		// that finalized after parking without cancelling it are ordinary speech and ride along, as
 		// they would under immediate timing.
+		// A partial can still cancel only while the reply is on, or inside an unexpired settle window.
+		const partialMayCancel =
+			replayed !== undefined && (!replayed.replyEnded || (replayed.settleUntil ?? 0) > Date.now());
 		const overlapCutoff =
 			replayed &&
+			partialMayCancel &&
 			this.#delegationTiming() === "after-speech" &&
 			this.#delegationBargeIn() &&
 			this.#serverDelegationIds.has(event.item.id)
@@ -1481,6 +1531,10 @@ export class LiveSessionController {
 			).map(candidate => candidate.turn),
 		);
 		this.#sendDelegationResult(parked.event.item.id, "cancelled");
+		if (parked.contender) {
+			this.#seenDelegationIds.add(parked.contender.event.item.id);
+			this.#sendDelegationResult(parked.contender.event.item.id, "cancelled");
+		}
 		return true;
 	}
 
@@ -2456,6 +2510,12 @@ export class LiveSessionController {
 			void this.#dispatchPendingDelegation(pending.generation).catch(cause => this.#reportFailure(toError(cause)));
 		}
 		const delegation = this.#deferredVoiceDelegation;
+		// A contender still waiting for its words: the parked route carries them once final.
+		if (delegation?.contender) {
+			this.#seenDelegationIds.add(delegation.contender.event.item.id);
+			this.#sendDelegationResult(delegation.contender.event.item.id, "pending");
+			delete delegation.contender;
+		}
 		this.#deferredVoiceDelegation = undefined;
 		if (delegation?.directAnswerTurn !== undefined) {
 			const turn = this.#userTurns.get(delegation.directAnswerTurn);
@@ -2769,7 +2829,10 @@ export class LiveSessionController {
 			// An empty authoritative final retracts the partial it closes.
 			if (final) {
 				this.#handoffTranscript.userDiscard();
-				if (current && !current.final) this.#retractPartialTurn(current);
+				if (current && !current.final) {
+					this.#settleContender({ ...current, text: "", final: true });
+					this.#retractPartialTurn(current);
+				}
 				this.#noteHeldSpeech("", true);
 			}
 			return;
@@ -2801,6 +2864,7 @@ export class LiveSessionController {
 			// Blocked speech stays with Iris; only routed final text reaches the main agent's transcript.
 			if (current.blocked) this.#handoffTranscript.userDiscard();
 			else this.#handoffTranscript.userFinal(current.text);
+			this.#settleContender(current);
 		}
 		this.#emitUserSpeech({ role: "user", turn: current.turn, text: current.text, final: current.final });
 		this.noteComposerActivity();
@@ -2837,14 +2901,20 @@ export class LiveSessionController {
 		if (current.blocked) {
 			const pending = this.#pendingDelegation;
 			if (pending && current.claim === pending.generation) {
-				this.#pendingDelivery?.cancel();
-				this.#delegationGeneration += 1;
-				this.#pendingDelegation = undefined;
-				this.#pendingDelivery = undefined;
-				for (const turn of this.#userTurns.values()) {
-					if (turn.claim === pending.generation) turn.claim = undefined;
+				// Only the blocked words leave the handoff; the rest of its request still goes.
+				current.claim = undefined;
+				pending.turns = pending.turns.filter(turn => turn !== current.turn);
+				if (pending.turns.length > 0) {
+					void this.#dispatchPendingDelegation(pending.generation).catch(cause =>
+						this.#reportFailure(toError(cause)),
+					);
+				} else {
+					this.#pendingDelivery?.cancel();
+					this.#delegationGeneration += 1;
+					this.#pendingDelegation = undefined;
+					this.#pendingDelivery = undefined;
+					this.#refreshAudioPhase();
 				}
-				this.#refreshAudioPhase();
 			}
 			const blocked = current;
 			if (this.#voiceTurnBlocked()) {
@@ -2935,7 +3005,12 @@ export class LiveSessionController {
 	 *  that claimed it either dispatches its remaining turns or, with none left, ends. */
 	#retractPartialTurn(turn: { turn: number; claim?: number }): void {
 		if (this.#latestUtterance?.turn === turn.turn) this.#latestUtterance = undefined;
-		this.#deleteTurns(entry => entry.turn === turn.turn);
+		// Withdrawn words were never speech: they don't count as newer than a delivered request.
+		this.#deleteTurns(entry => {
+			if (entry.turn !== turn.turn) return false;
+			entry.text = "";
+			return true;
+		});
 		this.#emitUserSpeech({ role: "user", turn: turn.turn, text: "", final: true });
 		const pending = this.#pendingDelegation;
 		if (!pending || turn.claim !== pending.generation) return;

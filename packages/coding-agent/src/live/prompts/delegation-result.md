@@ -6,7 +6,7 @@ The operator spoke over you before you finished, so nothing was delegated. NEVER
 {{#if already}}
 "Already Delegated":
 
-These words already reached the main agent with your previous delegation, so nothing new was sent. Don't say a new request was handed off; the main agent is working on the one it received.
+These words already reached the main agent with your previous delegation, so nothing new was sent. Don't say a new request was handed off. The main agent has received the request, though it may be queued behind current work; NEVER say it is already working on it.
 {{else}}
 {{#if pending}}
 "Delegation Pending":
