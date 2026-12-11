@@ -232,6 +232,8 @@ export class Reconciler {
 	#framePortals: NodeEntry[] = [];
 	#prevPortals: NodeEntry[] = [];
 	#regions: Record<RegionId, readonly Entry[]> | null = null;
+	#prevRegionInputs: Record<RegionId, readonly NativeChild[]> | null = null;
+	#prevRegionAllComponents: Record<RegionId, boolean> = { main: false, dock: false, layer: false };
 	#rows = 0;
 	#gone = new Set<string>();
 	/** Live-only regions to re-add after the surface was closed and adopted. */
@@ -271,13 +273,34 @@ export class Reconciler {
 		for (const region of this.#readd) this.#ops.push(["add", region, this.surface, null, { id: region, k: "col" }]);
 		this.#readd = [];
 		const next = {} as Record<RegionId, readonly Entry[]>;
+		const nextInputs = {} as Record<RegionId, readonly NativeChild[]>;
 		for (const region of REGION_IDS) {
 			const hoist = region !== "layer";
 			const walk: Walk = { owner: this.#regionOwners[region], inner: null, settled: false, hoist };
-			const entries = this.#entries(regions[region], "", walk.owner, hoist, walk);
+			const regionInput = regions[region];
+			let entries: readonly Entry[];
+			if (
+				this.#prevRegionInputs?.[region] === regionInput &&
+				this.#prevRegionAllComponents[region] &&
+				prev[region].length === regionInput.length
+			) {
+				entries = prev[region];
+			} else {
+				entries = this.#entries(regionInput, "", walk.owner, hoist, walk);
+				let allComponents = true;
+				for (let i = 0; i < entries.length; i++) {
+					if (entries[i]!.comp === undefined) {
+						allComponents = false;
+						break;
+					}
+				}
+				this.#prevRegionAllComponents[region] = allComponents;
+			}
 			this.#diffChildren(region, prev[region], entries, null, walk);
 			next[region] = entries;
+			nextInputs[region] = regionInput;
 		}
+		this.#prevRegionInputs = nextInputs;
 		// Hoisted overlays sit before the overlay stack in `layer`.
 		const layerFirst = next.layer.length > 0 ? next.layer[0]!.id : null;
 		const portalWalk: Walk = { owner: this.#regionOwners.layer, inner: null, settled: false, hoist: false };
@@ -332,6 +355,7 @@ export class Reconciler {
 		for (const portal of this.#prevPortals) this.#dropSubtree(portal);
 		this.#prevPortals = [];
 		this.#regions = { main: regions.main, dock: EMPTY_ENTRIES, layer: EMPTY_ENTRIES };
+		this.#prevRegionInputs = null;
 		this.#readd = ["dock", "layer"];
 	}
 
@@ -525,6 +549,38 @@ export class Reconciler {
 		tailBefore: string | null,
 		walk: Walk,
 	): void {
+		// Fast path for unchanged child lists and append-only growth (the common case
+		// on every keystroke, streaming token, and newly appended transcript block):
+		// avoids Map/Set/sources/anchors allocation and O(N log N) stableMask LIS.
+		const oldCount = oldEntries.length;
+		const newCount = newEntries.length;
+		if (oldCount <= newCount) {
+			let samePrefix = true;
+			if (oldEntries !== newEntries) {
+				for (let i = 0; i < oldCount; i++) {
+					if (oldEntries[i]!.id !== newEntries[i]!.id) {
+						samePrefix = false;
+						break;
+					}
+				}
+			}
+			if (samePrefix) {
+				for (let i = 0; i < oldCount; i++) {
+					const entry = newEntries[i]!;
+					const before = i + 1 < oldCount ? newEntries[i + 1]!.id : tailBefore;
+					const next = i + 1 < newCount ? newEntries[i + 1]!.id : tailBefore;
+					if (entry.comp !== undefined) this.#visitChild(entry.comp, parent, before, next, walk);
+					else this.#diffNode(oldEntries[i] as NodeEntry, entry, parent, before, walk);
+				}
+				for (let i = oldCount; i < newCount; i++) {
+					const entry = newEntries[i]!;
+					const next = i + 1 < newCount ? newEntries[i + 1]!.id : tailBefore;
+					this.#place(entry, parent, tailBefore, next, walk);
+				}
+				return;
+			}
+		}
+
 		const oldIndex = new Map<string, number>();
 		if (oldEntries.length > 0) {
 			const keep = new Set<string>();
@@ -997,6 +1053,9 @@ export class Reconciler {
 			}
 		} else if (state.weak?.deref() === this.#identity(state, next)) {
 			this.#revisitComponent(state, settled);
+			// Already settled and finished for this exact node identity: skip
+			// re-running #finish() (entries, wireProps, propKeys, childIds, WeakRef).
+			return;
 		} else {
 			this.#replaceSettled(state, next, parent, before, settled);
 		}
