@@ -1074,8 +1074,10 @@ describe("persisted subagent revival", () => {
 		);
 		try {
 			expect((await lifecycle.ensureLive(childId)).model).toBe(target);
-			// File definitions follow the parent session, including its private agent directory.
-			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots, { sessionDir: parentArtifacts });
+			// File definitions use the parent's cwd and roots, but Session definitions belong to the
+			// owning root conversation: this unowned ref has none, and never borrows the parent's artifacts.
+			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots, { sessionDir: undefined });
+			expect(options?.sessionDefinitionsRoot?.()).toMatchObject({ dir: null });
 			expect(options?.assertDispatchModel).toBeDefined();
 			expect(options!.assertDispatchModel!(target)).toBeUndefined();
 			expect(() => options!.assertDispatchModel!(rootMentionModel)).toThrow(/not approved/);

@@ -24,14 +24,30 @@ afterEach(async () => {
 const definition = (name: string, prompt = "Do the work.") =>
 	`---\nname: ${name}\ndescription: ${name} agent\ntools: read\n---\n${prompt}\n`;
 
+/** True for a dangling link too: deletion must remove the scope entry itself. */
+const exists = (target: string) =>
+	fs.lstat(target).then(
+		() => true,
+		() => false,
+	);
+
 async function fixture(
-	options: { session?: boolean; assertTarget?: () => void; cwd?: string; personaLocation?: boolean } = {},
+	options: {
+		session?: boolean;
+		assertTarget?: () => void;
+		cwd?: string;
+		personaLocation?: boolean;
+		extension?: boolean;
+	} = {},
 ) {
 	// Project discovery stops at HOME; keep the fixture beneath it.
 	const root = await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-"));
 	cleanup.push(root);
 	const project = path.join(root, "project");
 	const artifacts = path.join(root, "artifacts");
+	// An explicit extension root stands in for every borrowed plugin or extension agents directory.
+	const extension = path.join(root, "extension");
+	if (options.extension) await fs.mkdir(path.join(extension, "agents"), { recursive: true });
 	await fs.mkdir(path.join(project, ".omp", "agents"), { recursive: true });
 	const settings = Settings.isolated({});
 	const models = new ModelRegistry(await createInMemoryAuthStorage());
@@ -42,7 +58,12 @@ async function fixture(
 		cwd,
 		settings,
 		models,
-		() => ({ explicit: [], configured: [], configuredLevel: "user", mode: "explicit-only" }),
+		() => ({
+			explicit: options.extension ? [extension] : [],
+			configured: [],
+			configuredLevel: "user",
+			mode: "explicit-only",
+		}),
 		undefined,
 		undefined,
 		undefined,
@@ -58,6 +79,7 @@ async function fixture(
 		projectAgents: path.join(project, ".omp", "agents"),
 		sessionAgents: path.join(artifacts, "agents"),
 		artifacts,
+		extensionAgents: path.join(extension, "agents"),
 		cwd,
 		root,
 	};
@@ -133,18 +155,147 @@ describe("agents hub scoped definitions", () => {
 		f.deps.dispose?.();
 	});
 
-	it("refuses to write through a scope entry linked to another scope", async () => {
+	it("refuses Save, Delete and external edit through a Markdown entry linked into another scope", async () => {
 		const f = await fixture();
-		const outside = path.join(f.root, "elsewhere.md");
-		await Bun.write(outside, definition("linked"));
+		const projectFile = path.join(f.projectAgents, "source.md");
+		await Bun.write(projectFile, definition("linked"));
 		await fs.mkdir(f.sessionAgents, { recursive: true });
-		await fs.symlink(outside, path.join(f.sessionAgents, "linked.md"));
-		const linked = (await f.deps.loadAgents()).find(agent => agent.name === "linked")!;
+		const link = path.join(f.sessionAgents, "linked.md");
+		await fs.symlink(projectFile, link);
+		const linked = (await f.deps.loadAgents()).find(agent => agent.filePath === link)!;
 		expect(linked.scope).toBe("session");
 		await expect(f.deps.saveDefinition("session", { ...linked, systemPrompt: "Changed." }, linked)).rejects.toThrow(
-			/outside the scope/,
+			/outside the session agents directory/,
 		);
-		expect(await Bun.file(outside).text()).toBe(definition("linked"));
+		await expect(f.deps.deleteDefinition!(linked)).rejects.toThrow(/outside the session agents directory/);
+		await expect(f.deps.assertDefinitionWritable(link)).rejects.toThrow(/outside the session agents directory/);
+		expect(await Bun.file(projectFile).text()).toBe(definition("linked"));
+		expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+		f.deps.dispose?.();
+	});
+
+	it("refuses every operation when only the TOML sidecar links into another scope", async () => {
+		const f = await fixture();
+		await fs.mkdir(f.sessionAgents, { recursive: true });
+		const sessionToml = path.join(f.sessionAgents, "side.toml");
+		const toml = 'name = "side"\ndescription = "side agent"\n';
+		await Bun.write(sessionToml, toml);
+		const markdown = path.join(f.projectAgents, "side.md");
+		await Bun.write(markdown, "Side prompt.\n");
+		await fs.symlink(sessionToml, path.join(f.projectAgents, "side.toml"));
+		const side = (await f.deps.loadAgents()).find(agent => agent.filePath === markdown)!;
+		expect(side.scope).toBe("project");
+		await expect(f.deps.saveDefinition("project", { ...side, systemPrompt: "Changed." }, side)).rejects.toThrow(
+			/outside the project agents directory/,
+		);
+		await expect(f.deps.deleteDefinition!(side)).rejects.toThrow(/outside the project agents directory/);
+		await expect(f.deps.assertDefinitionWritable(markdown)).rejects.toThrow(/outside the project agents directory/);
+		expect(await Bun.file(sessionToml).text()).toBe(toml);
+		expect(await Bun.file(markdown).text()).toBe("Side prompt.\n");
+		f.deps.dispose?.();
+	});
+
+	it("refuses every operation when a scope's whole agents directory links to another scope's", async () => {
+		const f = await fixture();
+		const projectFile = path.join(f.projectAgents, "dev.md");
+		await Bun.write(projectFile, definition("dev"));
+		await fs.mkdir(f.artifacts, { recursive: true });
+		await fs.symlink(f.projectAgents, f.sessionAgents);
+		const viaSession = path.join(f.sessionAgents, "dev.md");
+		const dev = (await f.deps.loadAgents()).find(agent => agent.scope === "session" && agent.name === "dev")!;
+		await expect(f.deps.saveDefinition("session", { ...dev, systemPrompt: "Changed." }, dev)).rejects.toThrow(
+			/outside the session agents directory/,
+		);
+		await expect(f.deps.deleteDefinition!(dev)).rejects.toThrow(/outside the session agents directory/);
+		await expect(f.deps.assertDefinitionWritable(viaSession)).rejects.toThrow(/outside the session agents directory/);
+		expect(await Bun.file(projectFile).text()).toBe(definition("dev"));
+		f.deps.dispose?.();
+	});
+
+	it("allows Save, external edit and Delete through a link to an exterior dotfiles file", async () => {
+		const f = await fixture();
+		const dotfile = path.join(f.root, "dotfiles", "dot.md");
+		await Bun.write(dotfile, definition("dot"));
+		const link = path.join(f.projectAgents, "dot.md");
+		await fs.symlink(dotfile, link);
+		const dot = (await f.deps.loadAgents()).find(agent => agent.name === "dot")!;
+		expect(dot.scope).toBe("project");
+		await f.deps.assertDefinitionWritable(link);
+		expect(await f.deps.saveDefinition("project", { ...dot, systemPrompt: "Edited." }, dot)).toBe(link);
+		expect(await Bun.file(dotfile).text()).toContain("Edited.");
+		expect((await fs.lstat(link)).isSymbolicLink()).toBe(true);
+		const edited = (await f.deps.loadAgents()).find(agent => agent.name === "dot")!;
+		await f.deps.deleteDefinition!(edited);
+		// Delete removes the scope's entry, never the dotfiles file it links to.
+		expect(await exists(link)).toBe(false);
+		expect(await Bun.file(dotfile).exists()).toBe(true);
+		f.deps.dispose?.();
+	});
+
+	it("keeps extension definitions read-only and refuses an exterior file an extension also links", async () => {
+		const f = await fixture({ extension: true });
+		const plugin = path.join(f.extensionAgents, "plug.md");
+		await Bun.write(plugin, definition("plug"));
+		const exterior = path.join(f.root, "shared.md");
+		await Bun.write(exterior, definition("shared"));
+		await fs.symlink(exterior, path.join(f.extensionAgents, "shared.md"));
+		const scopedLink = path.join(f.projectAgents, "shared.md");
+		await fs.symlink(exterior, scopedLink);
+		const agents = await f.deps.loadAgents();
+		const plug = agents.find(agent => agent.name === "plug")!;
+		expect(plug.plugin).toBe(true);
+		await expect(f.deps.assertDefinitionWritable(plugin)).rejects.toThrow(/read-only/);
+		await expect(f.deps.deleteDefinition!(plug)).rejects.toThrow(/read-only/);
+		// Saving a borrowed definition writes an override in the scope; the extension file stays untouched.
+		expect(await f.deps.saveDefinition("project", { ...plug, systemPrompt: "Override." }, plug)).toBe(
+			path.join(f.projectAgents, "plug.md"),
+		);
+		expect(await Bun.file(plugin).text()).toBe(definition("plug"));
+
+		const shared = agents.find(agent => agent.filePath === scopedLink)!;
+		expect(shared.scope).toBe("project");
+		await expect(f.deps.assertDefinitionWritable(scopedLink)).rejects.toThrow(/same file/);
+		await expect(f.deps.saveDefinition("project", { ...shared, systemPrompt: "Changed." }, shared)).rejects.toThrow(
+			/same file/,
+		);
+		await expect(f.deps.deleteDefinition!(shared)).rejects.toThrow(/same file/);
+		expect(await Bun.file(exterior).text()).toBe(definition("shared"));
+		expect(await exists(scopedLink)).toBe(true);
+		f.deps.dispose?.();
+	});
+
+	it("refuses a new definition once its pinned project directory moved", async () => {
+		const f = await fixture({ cwd: "nested" });
+		await f.deps.loadAgents();
+		const pinned = f.deps.definitionDestinations();
+		expect(pinned.project).toBe(await fs.realpath(f.projectAgents));
+		const nearer = path.join(f.cwd, ".omp", "agents");
+		await fs.mkdir(nearer, { recursive: true });
+		const fresh = { name: "fresh", description: "Fresh agent", systemPrompt: "x" };
+		await expect(f.deps.saveDefinition("project", fresh, undefined, pinned)).rejects.toThrow(
+			/changed since this draft started/,
+		);
+		// Without an explicit pin the last roster load's directories still hold.
+		await expect(f.deps.saveDefinition("project", fresh)).rejects.toThrow(/changed since this draft started/);
+		expect(await exists(path.join(nearer, "fresh.md"))).toBe(false);
+		expect(await exists(path.join(f.projectAgents, "fresh.md"))).toBe(false);
+		f.deps.dispose?.();
+	});
+
+	it("checks a copy's name against the destination scope only, by declared name", async () => {
+		const f = await fixture();
+		await Bun.write(path.join(f.projectAgents, "reviewer.md"), definition("reviewer"));
+		await Bun.write(path.join(f.projectAgents, "auditor.md"), definition("auditor"));
+		// A file name that differs from its declared name still owns that name in the session scope.
+		await Bun.write(path.join(f.sessionAgents, "alias.md"), definition("auditor"));
+		const agents = await f.deps.loadAgents();
+		const reviewer = agents.find(agent => agent.name === "reviewer")!;
+		expect(await f.deps.saveDefinition("session", { ...reviewer })).toBe(path.join(f.sessionAgents, "reviewer.md"));
+		const auditor = agents.find(agent => agent.name === "auditor" && agent.scope === "project")!;
+		await expect(f.deps.saveDefinition("session", { ...auditor })).rejects.toThrow(
+			/session agent named auditor already exists/,
+		);
+		expect(await exists(path.join(f.sessionAgents, "auditor.md"))).toBe(false);
 		f.deps.dispose?.();
 	});
 

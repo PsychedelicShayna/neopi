@@ -48,6 +48,7 @@ import { adjacentScope, ScopeSection, scopeLabel, type ScopeView } from "../comp
 import { formatKeyHint } from "../app-keybindings";
 import type { SettingsFileScope } from "./settings-defs";
 import type { SelectListNavigationState } from "../components/select-list";
+import { col, node } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 
 export type PersonaConfigVariant = "persona" | "live" | "personality";
@@ -134,6 +135,10 @@ export interface PersonaConfigCallbacks {
 	editingScope?: () => SettingsFileScope;
 	loadScope?: (scope: SettingsFileScope) => Promise<PersonaConfigDoc>;
 	readFileSource?: (path: string, scope: SettingsFileScope) => Promise<string>;
+	/** Identity of the project and session whose data was loaded. */
+	historyTarget?: string;
+	/** Ordinary personas in a transcript-less Session exist only in memory. */
+	temporarySession?: boolean;
 	/** This child closes back to Settings instead of to the composer. */
 	returnToSettings?: boolean;
 	/**
@@ -214,6 +219,7 @@ interface PersonaNavigationSnapshot {
 	/** Editor variant and scope the doc was read from; a snapshot never restores into another. */
 	variant: PersonaConfigVariant;
 	scope: SettingsFileScope | undefined;
+	target?: string;
 	/** Pending generated draft, pinned to the editor that produced it until saved or discarded. */
 	generatedDraft: number | undefined;
 	doc: PersonaConfigDoc;
@@ -321,7 +327,9 @@ export class PersonaConfigOverlayComponent implements Component {
 					return host.#scopeLocked();
 				},
 				get lockReason() {
-					return this.isLocked ? t("overlaysModel.personaConfig.saveBeforeScope") : undefined;
+					return this.isLocked && callbacks.loadScope
+						? t("overlaysModel.personaConfig.saveBeforeScope")
+						: undefined;
 				},
 				requestScope: scope => this.#requestScope(scope),
 				cycleScope(delta) {
@@ -369,6 +377,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			Math.max(1, width - 4),
 			textFocused || this.#author ? "" : undefined,
 		);
+		if (this.#temporaryPersonaScope() && !this.#author) footerLines.unshift(this.#destination());
 		const scopeRows = this.#scopeSection ? 2 : 0;
 		const bodyRows = Math.max(3, height - 3 - scopeRows - footerLines.length);
 		this.#bodyRowsLast = bodyRows;
@@ -435,7 +444,7 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	#requestScope(scope: SettingsFileScope): void {
-		if (!this.#scopeSection || scope === this.#scopeSection.view.scope || !this.#cb.loadScope) return;
+		if (!this.#cb.loadScope || !this.#scopeSection || scope === this.#scopeSection.view.scope) return;
 		if (this.#scopeLocked()) {
 			const reason = this.#scopeSection.view.lockReason;
 			if (reason) this.#flash(reason);
@@ -1286,9 +1295,18 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#setScreen("name", input, t("overlaysModel.personaConfig.newEntryHint", { noun: this.#getNoun() }));
 	}
 
+	#temporaryPersonaScope(): boolean {
+		return (
+			this.#deps.variant === "persona" &&
+			this.#cb.temporarySession === true &&
+			this.#cb.editingScope?.() === "session"
+		);
+	}
+
 	/** Where Save will write the generated draft; the destination is fixed while the panel is mounted. */
 	#destination(): string {
 		if (this.#deps.variant === "persona") {
+			if (this.#temporaryPersonaScope()) return t("overlaysModel.advisorScopes.volatileSessionSettings");
 			return t("overlaysModel.personaConfig.destinationPersona", {
 				scope: scopeLabel(this.#cb.editingScope?.() ?? "global"),
 			});
@@ -1433,7 +1451,13 @@ export class PersonaConfigOverlayComponent implements Component {
 			if (this.#deps.variant === "persona") {
 				items.push(
 					{ value: "mode", label: t("overlaysModel.personaConfig.mode"), description: entry.mode },
-					{ value: "source", label: t("overlaysModel.personaConfig.source"), description: entry.sourceKind },
+					{
+						value: "source",
+						label: t("overlaysModel.personaConfig.source"),
+						description: this.#temporaryPersonaScope()
+							? t("overlaysModel.personaConfig.temporaryInlineOnly")
+							: entry.sourceKind,
+					},
 				);
 				if (entry.sourceKind === "file") {
 					items.push({
@@ -1538,6 +1562,10 @@ export class PersonaConfigOverlayComponent implements Component {
 				this.#showModePicker(index);
 				return;
 			case "source":
+				if (entry.sourceKind === "inline" && this.#temporaryPersonaScope()) {
+					this.#flash(t("overlaysModel.personaConfig.temporaryInlineOnly"));
+					return;
+				}
 				entry.sourceKind = entry.sourceKind === "inline" ? "file" : "inline";
 				this.#dirty = true;
 				this.#showDetail(index, field);
@@ -1700,10 +1728,13 @@ export class PersonaConfigOverlayComponent implements Component {
 	}
 
 	#pathHint(): string {
+		const scope = this.#cb.editingScope?.();
 		return t(
-			this.#cb.editingScope?.() === "project"
+			scope === "project"
 				? "overlaysModel.personaConfig.projectPathHint"
-				: "overlaysModel.personaConfig.pathHint",
+				: scope === "session"
+					? "overlaysModel.personaConfig.sessionPathHint"
+					: "overlaysModel.personaConfig.pathHint",
 		);
 	}
 
@@ -1783,7 +1814,12 @@ export class PersonaConfigOverlayComponent implements Component {
 	menuHistoryBlockedReason(snapshot: unknown): string | undefined {
 		const state =
 			typeof snapshot === "object" && snapshot !== null ? (snapshot as PersonaNavigationSnapshot) : undefined;
-		if (this.#generatedDraft === undefined && state?.generatedDraft !== undefined) return undefined;
+		if (this.#dirty && this.#generatedDraft === undefined && (!state || state.target !== this.#cb.historyTarget))
+			return t("overlaysModel.personaConfig.historyUnsavedChanges");
+		if (state && state.variant !== this.#deps.variant) return t("overlaysModel.personaConfig.historyOtherEditor");
+		// A clean menu can cross a retired target or generated draft using its own roster.
+		if (!this.#dirty && state && (state.target !== this.#cb.historyTarget || state.generatedDraft !== undefined))
+			return undefined;
 		const otherScope = state && this.#otherScopeReason(state);
 		if (otherScope) return otherScope;
 		if (this.#generatedDraft === undefined) return undefined;
@@ -1800,9 +1836,16 @@ export class PersonaConfigOverlayComponent implements Component {
 		this.#flash(reason);
 	}
 
-	/** Keep /persona and /live configure history separate even though they share a menu kind. */
+	#isRetiredSnapshot(state: PersonaNavigationSnapshot): boolean {
+		return (
+			state.target !== this.#cb.historyTarget ||
+			(state.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft) ||
+			(state.dirty && !this.#dirty) ||
+			!Bun.deepEquals(state.doc, this.#doc)
+		);
+	}
+
 	#otherScopeReason(state: PersonaNavigationSnapshot): string | undefined {
-		if (state.variant !== this.#deps.variant) return t("overlaysModel.personaConfig.historyOtherEditor");
 		if (state.scope === this.#cb.editingScope?.()) return undefined;
 		return state.scope === undefined
 			? t("overlaysModel.personaConfig.historyOtherEditor")
@@ -1814,6 +1857,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			context: structuredClone(this.#navigationContext),
 			variant: this.#deps.variant,
 			scope: this.#cb.editingScope?.(),
+			target: this.#cb.historyTarget,
 			generatedDraft: this.#generatedDraft,
 			doc: structuredClone(this.#doc),
 			dirty: this.#dirty,
@@ -1845,16 +1889,13 @@ export class PersonaConfigOverlayComponent implements Component {
 		try {
 			this.#pendingDelete = null;
 			this.#closeArmed = false;
-			if (state.generatedDraft !== undefined && state.generatedDraft !== this.#generatedDraft) {
+			if (this.#isRetiredSnapshot(state)) {
 				// Move through the retired history entry using the current document, never its old fields or indexes.
 				this.#showList();
 				return;
 			}
-			this.#doc = structuredClone(state.doc);
-			this.#generatedDraft = state.generatedDraft;
 			this.#listStates.clear();
 			for (const [key, value] of state.lists ?? []) this.#listStates.set(key, structuredClone(value));
-			this.#dirty = state.dirty;
 			this.#entryIndex = state.context.entryIndex;
 			this.#creation = state.context.creation;
 			const index = state.context.entryIndex;
@@ -1922,9 +1963,16 @@ export class PersonaConfigOverlayComponent implements Component {
 		}
 	}
 
-	/** Native terminals see the mounted author panel; otherwise the editor keeps its row rendering. */
-	describe(_cx: DescribeContext): NativeNode | null {
-		return this.#author?.describe() ?? null;
+	describe(cx: DescribeContext): NativeNode | null {
+		if (this.#author) return this.#author.describe();
+		if (!this.#scopeSection) return null;
+		const frame = this.render(cx.cols);
+		return col([
+			node("rows", { cols: cx.cols, lines: frame.slice(0, 1) }),
+			this.#scopeSection.describe(),
+			node("rule"),
+			node("rows", { cols: cx.cols, lines: frame.slice(3) }),
+		]);
 	}
 
 	handleNativeEvent(event: NativeUiEvent): void {

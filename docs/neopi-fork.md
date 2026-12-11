@@ -66,7 +66,7 @@ Each store is schema-v1 JSON written atomically with a `.bak` of the previous fi
 
 `/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.
 
-Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's artifacts directory. Without a saved session, Session definitions last only in memory. A same-name definition resolves Session, then Project, then User.
+Only definitions owned by the selected scope are listed; use `y`, switch scope, then use `p` to copy a definition. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Relative file sources resolve in that layer's directory. A session without a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
 
 Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the selected definition, `s` saves and applies, and Esc closes (confirming unsaved changes). A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
 
@@ -81,7 +81,7 @@ The active persona is selected by name per session. Deleting its definition reve
 
 ### Agent definitions
 
-`/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and session agents in the session artifacts' `agents` directory. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. The editor still lets you reach a lower-priority file from its own scope.
+`/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Without a top-level transcript, Session remains visible but cannot store definitions; other scopes still resolve. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
 
 ### Loadouts
 

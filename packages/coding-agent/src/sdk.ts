@@ -298,6 +298,11 @@ import {
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
+import {
+	inheritedSessionDefinitionsRoot,
+	type SessionDefinitionsRoot,
+	trackSessionDefinitionsRoot,
+} from "./task/session-definitions";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -338,7 +343,7 @@ import {
 	withoutAgentsMd,
 } from "./system-prompt";
 import type { AgentDefinition } from "./task/types";
-import { refreshAgentDiscovery } from "./task";
+import { refreshAgentDiscovery, retainAgentDiscovery } from "./task";
 import { AgentOutputManager } from "./task/output-manager";
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
@@ -1121,6 +1126,11 @@ export interface CreateAgentSessionOptions extends ModelContextCaps {
 	 * top-level "Main" session, which has no parent.
 	 */
 	parentAgentId?: string;
+	/**
+	 * Root conversation owning this session's Session-scope definitions. Subagents receive their
+	 * root's, pinned at dispatch; top-level sessions omit it and own their transcript's.
+	 */
+	sessionDefinitionsRoot?: () => SessionDefinitionsRoot;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2783,6 +2793,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
 	let session!: AgentSession;
 	let hasSession = false;
+	let releaseAgentDiscovery: (() => void) | undefined;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
 	const goalToolGranted = !restrictToolNames || options.toolNames?.includes("goal") === true;
@@ -3259,6 +3270,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			LocalProtocolHandler.setOverride(options.localProtocolOptions);
 		}
 		toolSession.getArtifactsDir = getArtifactsDir;
+		toolSession.getSessionDefinitionsRoot = options.sessionDefinitionsRoot
+			? inheritedSessionDefinitionsRoot(options.sessionDefinitionsRoot)
+			: trackSessionDefinitionsRoot(sessionManager);
+		// Task-agent discovery keeps only live sessions' keys; retain before the first scan.
+		releaseAgentDiscovery = retainAgentDiscovery(toolSession);
 		toolSession.localProtocolOptions = localProtocolOptions;
 		// Child ids are scoped by their spawner: a subagent nests children under
 		// its own id, and a top-level root other than the default "Main" nests
@@ -6389,6 +6405,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session now owns its cost gate; the interactive TUI starts compression after its first frame.
 		if (options.deferHintCompression !== true) session.startHintCompression();
 		credentialNoticeSession = session;
+		// The session now owns its task-agent discovery retention until dispose.
+		if (releaseAgentDiscovery) session.addDisposer(releaseAgentDiscovery);
 		session.attachMixtureHost(sessionMixtureHost);
 		sessionMixtureHost.restoreConversation();
 		// Tool state belongs to one conversation: /new and switchSession fire the
@@ -6807,7 +6825,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await refreshAgentDiscovery(
 					sessionManager.getCwd(),
 					buildSessionExtensionRoots(),
-					sessionManager.getArtifactsDir() ?? undefined,
+					session.getSessionDefinitionsDir(),
 				);
 				await queueProjectScopeReconcile();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
@@ -7331,6 +7349,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			subagentEventBus,
 		};
 	} catch (error) {
+		releaseAgentDiscovery?.();
 		try {
 			if (hasSession) {
 				await session.dispose();

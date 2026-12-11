@@ -610,6 +610,7 @@ import {
 	type PersistedSessionInit,
 	type SessionManager,
 } from "./session-manager";
+import { type SessionDefinitionsRoot, trackSessionDefinitionsRoot } from "../task/session-definitions";
 import {
 	assertTreeNavigationExpected,
 	TreeNavigationError,
@@ -1433,6 +1434,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
+	/** Owner of Session-scope definitions; see {@link getSessionDefinitionsDir}. */
+	#sessionDefinitionsRoot: (() => SessionDefinitionsRoot) | undefined;
 	readonly #agentLauncherSession: ToolSession;
 	readonly #agentTelemetryHost: AgentTelemetryHost;
 	/**
@@ -2621,6 +2624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			parentSessionId: config.parentEvalSessionId,
 		});
 		this.#evalToolSession = config.evalToolSession;
+		// SDK sessions share the tool session's tracker; a bare session tracks its own transcript on first use.
+		this.#sessionDefinitionsRoot = config.toolSession?.getSessionDefinitionsRoot;
 		const initialEvalStateContext = this.#buildEvalStateContextMessage(this.agent.state.messages);
 		if (initialEvalStateContext) {
 			// Persist the startup snapshot at the slot this process sends it from, so
@@ -9253,8 +9258,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The root conversation's own artifact directory, whose `agents/` holds this
+	 * session's Session-scope definitions. Never an adopted artifact manager's:
+	 * a subagent reports its root's, so `/agents`, `/spawn`, revival and the
+	 * task tool all resolve one owner.
+	 */
+	getSessionDefinitionsDir(): string | undefined {
+		return this.getSessionDefinitionsRoot().dir ?? undefined;
+	}
+
+	/** Owner and directory behind {@link getSessionDefinitionsDir}; children pin this at dispatch. */
+	getSessionDefinitionsRoot(): SessionDefinitionsRoot {
+		this.#sessionDefinitionsRoot ??= trackSessionDefinitionsRoot(this.sessionManager);
+		return this.#sessionDefinitionsRoot();
+	}
+
+	/**
 	 * Rescan and publish the current session's task-agent definitions for its
-	 * cwd, extension roots and artifacts directory. The task tool outlives
+	 * cwd, extension roots and Session definitions directory. The task tool outlives
 	 * session transitions and extension-root changes, and its roster reads only
 	 * the current key, so callers run this before the prompt rebuild; a failed
 	 * scan is logged and leaves the caller's operation intact.
@@ -9264,7 +9285,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await refreshSessionAgentDiscovery(
 				this.sessionManager.getCwd(),
 				this.effectiveExtensionRoots,
-				this.sessionManager.getArtifactsDir() ?? undefined,
+				this.getSessionDefinitionsDir(),
 			);
 		} catch (error) {
 			logger.warn("Failed to refresh task agents", { error: String(error) });

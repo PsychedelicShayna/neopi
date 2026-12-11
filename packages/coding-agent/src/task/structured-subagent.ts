@@ -86,6 +86,7 @@ import type {
 } from "@oh-my-pi/pi-tui/tools/task";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
+import { pinSessionDefinitionsRoot } from "./session-definitions";
 
 import {
 	cfgIsolationBackend,
@@ -586,7 +587,7 @@ export async function resolveEffectiveSubagentPolicy(
 	const discovery = await discoverAgentsShared(
 		request.session.cwd,
 		request.session.effectiveExtensionRoots?.(),
-		request.session.getArtifactsDir?.() ?? undefined,
+		request.session.getSessionDefinitionsRoot?.().dir ?? undefined,
 	);
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
@@ -988,6 +989,7 @@ function buildExecutorOptions(
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
 		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+		sessionDefinitionsRoot: pinSessionDefinitionsRoot(session.getSessionDefinitionsRoot),
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),

@@ -55,6 +55,7 @@ interface SaveCall {
 function setup(
 	definition: AgentDefinitionDraft = { name: "draft", description: "A draft", systemPrompt: "Be useful." },
 	overrides: Partial<AgentEditorDeps> = {},
+	scope?: AgentDefinitionScope,
 ) {
 	let closed = false;
 	let externalValue: string | undefined;
@@ -119,6 +120,7 @@ function setup(
 		() => {
 			closed = true;
 		},
+		scope,
 	);
 	const rows = () => {
 		const node = editor.describe(cx);
@@ -806,6 +808,45 @@ describe("agent definition editor", () => {
 		await Bun.sleep(0);
 		expect(ui.saves[0]).toMatchObject({ draft: { name: "draft-copy" }, asCopy: true });
 		expect(ui.closed()).toBe(true);
+	});
+
+	test("Save a copy only avoids names the destination scope owns", async () => {
+		const existing = [
+			{ name: "draft-copy", description: "", systemPrompt: "", scope: "project" as const },
+			{ name: "draft-copy-2", description: "", systemPrompt: "" },
+		];
+		const intoSession = setup(undefined, { existing });
+		intoSession.activate("copy-scope"); // project → session
+		intoSession.editor.handleInput("c");
+		intoSession.editor.handleInput("\r");
+		await Bun.sleep(0);
+		expect(intoSession.saves).toMatchObject([{ scope: "session", draft: { name: "draft-copy" }, asCopy: true }]);
+		const intoProject = setup(undefined, { existing });
+		intoProject.editor.handleInput("c");
+		intoProject.editor.handleInput("\r");
+		await Bun.sleep(0);
+		expect(intoProject.saves).toMatchObject([{ scope: "project", draft: { name: "draft-copy-2" }, asCopy: true }]);
+	});
+
+	test("an unavailable Session is skipped as a destination, explained, and refused even by stale intents", async () => {
+		const reason = "Session agent definitions are unavailable.";
+		const ui = setup(undefined, { sessionUnavailableReason: () => reason }, "session");
+		expect(ui.screen()).toContain(reason);
+		expect(ui.rows().find(row => row.id === "save")?.disabled).toBe(true);
+		expect(ui.rows().find(row => row.id === "copy")?.disabled).toBe(true);
+		ui.editor.handleInput("c");
+		ui.activate("save");
+		await Bun.sleep(0);
+		expect(ui.saves).toEqual([]);
+		expect(ui.closed()).toBe(false);
+		ui.activate("copy-scope"); // session → user, never back to session
+		ui.activate("copy-scope"); // user → project
+		ui.activate("copy-scope"); // project → user
+		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "session", copyScope: "user" });
+		ui.editor.handleInput("c");
+		ui.editor.handleInput("\r");
+		await Bun.sleep(0);
+		expect(ui.saves).toMatchObject([{ scope: "user", asCopy: true }]);
 	});
 
 	test("delete asks for confirmation before removing the file", async () => {

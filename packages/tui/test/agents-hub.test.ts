@@ -4,6 +4,7 @@ import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/com
  * scope filtering, external editing, and separate per-agent settings overrides.
  */
 import { beforeAll, describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { TspPickerProps, TspPrefsProps } from "@oh-my-pi/pi-wire";
@@ -912,7 +913,15 @@ describe("AgentsHub definition editing", () => {
 		const paths: string[] = [];
 		const { hub, strip } = await createHub(new TestSettings(), {
 			loadAgents: async () => [
-				{ name, description: "Development", systemPrompt: "", source: "project", disabled: false, filePath },
+				{
+					name,
+					description: "Development",
+					systemPrompt: "",
+					source: "project",
+					scope: "project",
+					disabled: false,
+					filePath,
+				},
 				{ name: "engineer", description: "Engineering", systemPrompt: "", source: "project", disabled: false },
 			],
 			openDefinitionFile: async path => {
@@ -1010,6 +1019,155 @@ describe("AgentsHub definition editing", () => {
 		expect(hub.navigationSnapshot().create?.definition.name).toBe("scout");
 		hub.handleInput("\x1b");
 		expect(pickerProps(hub).selected).toBe("agent:bundled:scout");
+		hub.dispose();
+	});
+
+	test("Ctrl+G shows why an open was refused, then opens the same file once it is allowed", async () => {
+		const filePath = "/project/.omp/agents/dev.md";
+		const refusal = "Refusing to edit a file inside the user agents directory";
+		let refuse = true;
+		const paths: string[] = [];
+		let loads = 0;
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => {
+				loads++;
+				return [
+					{
+						name: "dev",
+						description: "Development",
+						systemPrompt: "",
+						source: "project",
+						scope: "project",
+						disabled: false,
+						filePath,
+					},
+				];
+			},
+			openDefinitionFile: async path => {
+				paths.push(path);
+				if (refuse) throw new Error(refusal);
+			},
+		});
+		hub.handleInput("\x07");
+		await timers.setImmediate();
+		expect(prefsProps(hub).lead).toBe(refusal);
+		expect(loads).toBe(1);
+		refuse = false;
+		hub.handleInput("\x07");
+		await timers.setImmediate();
+		expect(paths).toEqual([filePath, filePath]);
+		expect(loads).toBe(2);
+		expect(prefsProps(hub).lead).not.toBe(refusal);
+		hub.dispose();
+	});
+
+	test("a plugin definition never opens its installed file for editing", async () => {
+		const paths: string[] = [];
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [
+				{
+					name: "linter",
+					description: "Plugin agent",
+					systemPrompt: "",
+					source: "user",
+					plugin: true,
+					disabled: false,
+					filePath: "/plugins/acme/agents/linter.md",
+				},
+			],
+			openDefinitionFile: async path => {
+				paths.push(path);
+			},
+		});
+		hub.handleInput("\x07");
+		await timers.setImmediate();
+		expect(paths).toEqual([]);
+		expect(prefsProps(hub).lead).toContain("read-only");
+		expect(pickerProps(hub).actions?.find(action => action.id === "edit-file")?.keys).toBeUndefined();
+		hub.dispose();
+	});
+
+	test.each(["new draft", "restored copy"] as const)(
+		"a %s saves with the directories pinned when its draft started",
+		async flow => {
+			const pinned = {
+				project: "/project/.omp/agents",
+				user: "/home/.omp/agent/agents",
+				session: "/sessions/a/agents",
+			};
+			let destinations: Record<string, string> = pinned;
+			const saved = Promise.withResolvers<{ scope: string; original: unknown; destinations: unknown }>();
+			const deps: Partial<AgentsHubDeps> = {
+				loadAgents: async () => [
+					{
+						name: "dev",
+						description: "Development",
+						systemPrompt: "",
+						source: "project",
+						scope: "project",
+						disabled: false,
+						filePath: "/project/.omp/agents/dev.md",
+					},
+				],
+				definitionDestinations: () => destinations,
+				saveDefinition: async (scope, _definition, original, used) => {
+					saved.resolve({ scope, original, destinations: used });
+					return "/saved.md";
+				},
+			};
+			const edit = (hub: AgentsHubComponent, value: string) =>
+				hub.handleNativeEvent({ type: "action", key: "", act: "edit", value, mods: [] });
+			const { hub } = await createHub(new TestSettings(), deps);
+			let target = hub;
+			if (flow === "new draft") {
+				hub.handleInput("n");
+				hub.handleInput("\r");
+				hub.handleInput("fresh");
+				hub.handleInput("\r");
+				destinations = { ...pinned, project: "/project/nested/.omp/agents" };
+				edit(hub, "save");
+			} else {
+				edit(hub, "copy-scope"); // project → session
+				const snapshot = hub.navigationSnapshot();
+				destinations = { ...pinned, session: "/sessions/b/agents" };
+				target = (await createHub(new TestSettings(), deps)).hub;
+				target.restoreNavigation(snapshot);
+				edit(target, "copy");
+				target.handleInput("\r");
+			}
+			expect(await saved.promise).toEqual({
+				scope: flow === "new draft" ? "project" : "session",
+				original: undefined,
+				destinations: pinned,
+			});
+			await timers.setImmediate();
+			hub.dispose();
+			if (target !== hub) target.dispose();
+		},
+	);
+
+	test.each([
+		["the session has no artifact directory", { sessionScopeAvailable: () => false }],
+		[
+			"the draft started without a session directory",
+			{ definitionDestinations: () => ({ project: "/project/.omp/agents", user: "/home/.omp/agent/agents" }) },
+		],
+	] as const)("Session is no Save or copy destination when %s, and the editor says why", async (_case, deps) => {
+		const { hub, strip } = await createHub(new TestSettings(), deps);
+		hub.handleInput("n");
+		const field = (id: string) =>
+			prefsProps(hub)
+				.sections.flatMap(section => section.rows)
+				.find(row => row.id === id);
+		expect(prefsProps(hub).lead).toBe(t("overlays.agents_hub.no_session_dir"));
+		expect(strip()).toContain(t("overlays.agents_hub.no_session_dir").slice(0, 40));
+		const edit = (value: string) => hub.handleNativeEvent({ type: "action", key: "", act: "edit", value, mods: [] });
+		edit("copy-scope");
+		expect(field("copy-scope")?.control).toMatchObject({ label: "user" });
+		edit("scope");
+		expect(field("scope")?.control).toMatchObject({ label: "user" });
+		edit("scope");
+		expect(field("scope")?.control).toMatchObject({ label: "project" });
 		hub.dispose();
 	});
 });
@@ -1358,6 +1516,45 @@ describe("AgentsHub layout bounds", () => {
 			const text = lines.join("\n").replace(ANSI_PATTERN, "");
 			if (width === 120) expect(text).toContain("soul-roundtable-astrophysicist");
 		}
+		hub.dispose();
+	});
+
+	/** Roster pane text: the first column between the frame's vertical borders. */
+	const rosterPane = (lines: readonly string[]) =>
+		lines.map(line => line.replace(ANSI_PATTERN, "").split("│")[1]?.trim() ?? "");
+
+	test("at 80 columns a long origin tag leaves the detail pane's field values visible", async () => {
+		const { hub } = await createHub(new TestSettings(), {
+			loadAgents: async () => [
+				{
+					name: "dev",
+					description: "Development agent",
+					systemPrompt: "",
+					source: "project",
+					scope: "project",
+					disabled: false,
+				},
+				{
+					name: "security-reviewer",
+					description: "Audits changes",
+					systemPrompt: "",
+					source: "bundled",
+					overriddenBy: "session",
+					disabled: false,
+				},
+			],
+		});
+		const lines = hub.render(80).map(line => line.replace(ANSI_PATTERN, ""));
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(80);
+		expect(lines.find(line => line.includes("Description"))).toMatch(/Description\s+Developmen/);
+		hub.dispose();
+	});
+
+	test("at 80 columns the empty-scope invitation wraps instead of losing Press n", async () => {
+		const { hub } = await createHub(new TestSettings());
+		hub.handleInput("\x13"); // Ctrl+S → Session, which owns no definitions
+		const roster = rosterPane(hub.render(80)).join(" ").replace(/\s+/g, " ");
+		expect(roster).toContain(t("overlays.agents_hub.empty_scope", { scope: "Session" }));
 		hub.dispose();
 	});
 });

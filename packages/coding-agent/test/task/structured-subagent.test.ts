@@ -468,6 +468,42 @@ describe("structured subagent primitive", () => {
 		]);
 		expect(create.mock.calls[0]?.[0]?.thinkingLevelCeiling).toBeUndefined();
 	});
+	it.each([
+		["with", true],
+		["without", false],
+	] as const)(
+		"resolves the root conversation's Session agents %s an adopted artifact manager",
+		async (_label, adopted) => {
+			const rootDir = "/tmp/omp-root-conversation";
+			const borrowedDir = "/tmp/omp-root-conversation/Worker";
+			vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async (_cwd, _home, _roots, options) => ({
+				agents: [
+					...(options?.sessionDir === rootDir
+						? [{ ...AGENT, name: "root-only", source: "session" as const }]
+						: []),
+					...(options?.sessionDir === borrowedDir
+						? [{ ...AGENT, name: "child-only", source: "session" as const }]
+						: []),
+				],
+				projectAgentsDir: null,
+			}));
+			const dispatched: executorModule.ExecutorOptions[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				dispatched.push(options);
+				return result();
+			});
+			const childSession = {
+				...session(),
+				getArtifactsDir: () => borrowedDir,
+				getArtifactManager: adopted ? () => ({ sessionDir: borrowedDir }) as never : undefined,
+				getSessionDefinitionsRoot: () => ({ owner: "root", dir: rootDir }),
+			} as ToolSession;
+
+			await runStructuredSubagent(request({ session: childSession, agent: "root-only" }));
+			expect(dispatched[0]?.sessionDefinitionsRoot?.()).toEqual({ owner: "root", dir: rootDir });
+			await expect(runStructuredSubagent(request({ session: childSession, agent: "child-only" }))).rejects.toThrow();
+		},
+	);
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();
 		const awaits = AgentRegistry.global().awaits;

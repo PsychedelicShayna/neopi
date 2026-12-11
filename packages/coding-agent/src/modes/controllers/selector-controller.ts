@@ -938,22 +938,26 @@ export class SelectorController {
 	#capturePersonaTarget(): () => void {
 		const settings = this.ctx.settings;
 		const manager = this.ctx.sessionManager;
-		const cwd = manager.getCwd();
-		const sessionId = manager.getSessionId();
-		const sessionFile = manager.getSessionFile();
-		const sessionSettingsFile = settings.sessionSettingsFile;
+		const target = this.#personaHistoryTarget();
 		return () => {
 			if (
 				this.ctx.settings !== settings ||
 				this.ctx.sessionManager !== manager ||
-				manager.getCwd() !== cwd ||
-				manager.getSessionId() !== sessionId ||
-				manager.getSessionFile() !== sessionFile ||
-				settings.sessionSettingsFile !== sessionSettingsFile
+				this.#personaHistoryTarget() !== target
 			) {
 				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
 			}
 		};
+	}
+
+	#personaHistoryTarget(): string {
+		const manager = this.ctx.sessionManager;
+		return JSON.stringify([
+			manager.getCwd(),
+			manager.getSessionId(),
+			manager.getSessionFile(),
+			this.ctx.settings.sessionSettingsFile,
+		]);
 	}
 
 	#openPersonaEditorMenu(
@@ -994,6 +998,7 @@ export class SelectorController {
 	): Promise<PersonaConfigOverlayComponent> {
 		let scope = initialScope;
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
+		const historyTarget = this.#personaHistoryTarget();
 		const cwd = this.ctx.sessionManager.getCwd();
 		const confirm = async (title: string, message: string): Promise<boolean> => {
 			const yes = t("overlaysModel.controller.menu.yes");
@@ -1159,6 +1164,7 @@ export class SelectorController {
 					),
 				preview: async entry => (await this.ctx.session.previewPersonalityPrompt(entry.content)).join("\n\n"),
 				editingScope: () => scope,
+				historyTarget,
 				...(assertTarget
 					? { returnToSettings: true }
 					: {
@@ -1753,6 +1759,7 @@ export class SelectorController {
 		assertTarget?: () => void,
 	): Promise<PersonaConfigOverlayComponent> {
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
+		const historyTarget = this.#personaHistoryTarget();
 		const host = sessionPersonaHost(this.ctx.session, {
 			setStatus: (key, text) => this.ctx.setHookStatus(key, text),
 			setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
@@ -1824,6 +1831,8 @@ export class SelectorController {
 					return message;
 				},
 				editingScope: () => selectionScope,
+				historyTarget,
+				temporarySession: host.sessionDir === undefined,
 				readFileSource:
 					scope === "persona"
 						? async (path, from) => {
@@ -1981,34 +1990,37 @@ export class SelectorController {
 		};
 		let hub: AgentsHubComponent;
 		try {
+			const personaLocation = () => sessionPersonaLocation(this.ctx.session.sessionManager);
+			const deps = createAgentsHubDeps(
+				this.ctx.sessionManager.getCwd(),
+				this.ctx.settings,
+				this.ctx.session.modelRegistry,
+				() => this.ctx.session.effectiveExtensionRoots,
+				activeModelPattern,
+				defaultModelPattern,
+				model => this.ctx.session.effectiveServiceTier(model),
+				{
+					author: this.#authorGenerationDeps(true),
+					assertTarget,
+					sessionProvider: () => this.ctx.session.model?.provider,
+					tools: () => this.ctx.session.getAllToolInfos(),
+					skills: () => this.ctx.session.skills,
+					promptTemplates: () => this.ctx.session.promptTemplates,
+					sessionDir: () => this.ctx.session.getSessionDefinitionsDir(),
+					personaLocation,
+					externalEditor: text => {
+						const env = this.ctx.session.environment.snapshot();
+						const command = getEditorCommand(env);
+						return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
+					},
+				},
+			);
 			hub = await AgentsHubComponent.create(
 				this.ctx.ui,
 				{
-					...createAgentsHubDeps(
-						getProjectDir(),
-						this.ctx.settings,
-						this.ctx.session.modelRegistry,
-						() => this.ctx.session.effectiveExtensionRoots,
-						activeModelPattern,
-						defaultModelPattern,
-						model => this.ctx.session.effectiveServiceTier(model),
-						{
-							author: this.#authorGenerationDeps(true),
-							assertTarget,
-							sessionProvider: () => this.ctx.session.model?.provider,
-							tools: () => this.ctx.session.getAllToolInfos(),
-							skills: () => this.ctx.session.skills,
-							promptTemplates: () => this.ctx.session.promptTemplates,
-							sessionDir: () => this.ctx.session.sessionManager.getArtifactsDir() ?? undefined,
-							personaLocation: () => sessionPersonaLocation(this.ctx.session.sessionManager),
-							externalEditor: text => {
-								const env = this.ctx.session.environment.snapshot();
-								const command = getEditorCommand(env);
-								return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
-							},
-						},
-					),
+					...deps,
 					openDefinitionFile: async filePath => {
+						await deps.assertDefinitionWritable(filePath);
 						const env = this.ctx.session.environment.snapshot();
 						await withExternalEditor(
 							this.ctx,

@@ -87,7 +87,7 @@ export function isSpawnName(value: string): boolean {
 async function discoverSpawnTypes(session: AgentSession): Promise<Map<string, AgentDefinition>> {
 	const spawnSession = session.getAgentLauncherSession();
 	const discovery = await discoverAgents(spawnSession.cwd, undefined, spawnSession.effectiveExtensionRoots?.(), {
-		sessionDir: spawnSession.getArtifactsDir?.() ?? undefined,
+		sessionDir: spawnSession.getSessionDefinitionsRoot?.().dir ?? undefined,
 	});
 	const disabled = new Set(cfgTaskDisabledAgents.get(session.settings));
 	const agents = new Map<string, AgentDefinition>();

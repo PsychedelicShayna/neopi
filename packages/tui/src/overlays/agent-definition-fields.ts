@@ -371,7 +371,8 @@ export interface AgentEditorDeps {
 		authorTarget?: AuthorTarget;
 		signal: AbortSignal;
 	}) => Promise<AgentGenerationResult>;
-	existing: readonly AgentDefinitionDraft[];
+	/** Known definitions; `scope` names the writable scope that owns one, absent for borrowed definitions. */
+	existing: readonly (AgentDefinitionDraft & { scope?: AgentDefinitionScope })[];
 	/** `asCopy` writes a new file from this draft instead of overwriting the definition being edited. */
 	save: (
 		definition: AgentDefinitionDraft,
@@ -389,6 +390,8 @@ export interface AgentEditorDeps {
 	openDefinitionFile?: () => Promise<void>;
 	outputSchemaDialect?: (schema: unknown) => "json-schema" | "jtd";
 	saveScopeEditable?: boolean;
+	/** Why Session cannot hold definitions right now; while set, Session is no save or copy destination. */
+	sessionUnavailableReason?: () => string | undefined;
 	/** File Save overwrites in place; absent for new drafts and bundled definitions saved as copies. */
 	definitionPath?: string;
 }

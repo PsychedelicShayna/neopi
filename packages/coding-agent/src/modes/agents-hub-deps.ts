@@ -61,19 +61,30 @@ async function realTarget(target: string): Promise<string> {
 	}
 }
 
-/**
- * Reject a write or removal whose Markdown or TOML sidecar resolves outside the
- * scope directory: discovery follows symlinked entries, so an in-scope link
- * must not let the hub mutate another scope's or a plugin's definition.
- */
-async function assertInScope(filePath: string, dir: string): Promise<void> {
-	const root = await realTarget(dir);
-	for (const target of [filePath, frontmatterSidecarPath(filePath)]) {
-		if (!target) continue;
-		if (path.dirname(await realTarget(target)) !== root)
-			throw new Error(`Refusing to write outside the scope's agents directory: ${shortenPath(target)}`);
-	}
+/** Whether `child` is `root` or lies beneath it; both are already real paths. */
+function isWithin(child: string, root: string): boolean {
+	const relative = path.relative(root, child);
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
+
+const SCOPES: readonly AgentDefinitionScope[] = ["user", "project", "session"];
+
+/** Real scope directories captured when a draft starts; Save refuses once the destination's has moved. */
+export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string>>>;
+
+export type ScopedAgentsHubDeps = Omit<AgentsHubDeps, "saveDefinition"> & {
+	/** The real scope directories of the last roster load, for a draft to pin when it starts. */
+	definitionDestinations: () => AgentDefinitionDestinations;
+	/** `destinations` defaults to the last roster load's directories. */
+	saveDefinition: (
+		scope: AgentDefinitionScope,
+		definition: AgentDefinitionDraft,
+		original?: Parameters<AgentsHubDeps["saveDefinition"]>[2],
+		destinations?: AgentDefinitionDestinations,
+	) => Promise<string>;
+	/** Throw unless Save and Delete could change `filePath`; call before opening it in an external editor. */
+	assertDefinitionWritable: (filePath: string) => Promise<void>;
+};
 
 async function exists(target: string): Promise<boolean> {
 	try {
@@ -105,7 +116,7 @@ export function createAgentsHubDeps(
 		/** The foreground session's persona scopes from `sessionPersonaLocation`; absent means no Session personas. */
 		personaLocation?: () => PersonaLocation;
 	},
-): AgentsHubDeps {
+): ScopedAgentsHubDeps {
 	const tools = () => listAgentDefinitionTools(editorContext?.tools() ?? []);
 	const skills = () => editorContext?.skills?.() ?? [];
 	const roles = () =>
@@ -128,6 +139,53 @@ export function createAgentsHubDeps(
 		};
 	};
 	let lastDirs = scopeDirs();
+	/** Real scope directories of the last roster load: the destinations a draft started then pins. */
+	let lastRealDirs: AgentDefinitionDestinations = {};
+	/**
+	 * The one write rule shared by Save, Delete and the external editor. Only a definition that a user, project
+	 * or session directory lists can change. Its Markdown and its TOML sidecar must each resolve into that
+	 * directory, or to an exterior file (a dotfiles link) that no other agents directory or definition reaches.
+	 * Discovery follows symlinked entries, so this stops a scoped link from changing another scope's, a plugin's
+	 * or an extension's definition. Returns the owning scope.
+	 */
+	const writableScope = async (filePath: string, discovery: DiscoveryResult): Promise<AgentDefinitionScope> => {
+		const dirs = scopeDirs(discovery);
+		const resolved = path.resolve(filePath);
+		const scope = SCOPES.find(
+			candidate => dirs[candidate] !== undefined && path.resolve(dirs[candidate]!) === path.dirname(resolved),
+		);
+		if (!scope)
+			throw new Error(
+				`Plugin, extension and bundled definitions are read-only; save a copy in a scope instead: ${shortenPath(filePath)}`,
+			);
+		const ownDir = path.resolve(dirs[scope]!);
+		const ownRoot = await realTarget(ownDir);
+		// Foreign roots are chosen by their listed path, before canonicalizing: a scope directory that is itself
+		// a link to another scope's directory must still count as that other scope.
+		const foreignRoots = new Set<string>();
+		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])])
+			if (dir && path.resolve(dir) !== ownDir) foreignRoots.add(await realTarget(dir));
+		const shared = new Set<string>();
+		for (const agent of discovery.candidates ?? discovery.agents) {
+			if (!agent.filePath || !path.isAbsolute(agent.filePath) || path.resolve(agent.filePath) === resolved) continue;
+			for (const target of [agent.filePath, frontmatterSidecarPath(agent.filePath)])
+				if (target) shared.add(await realTarget(target));
+		}
+		for (const target of [resolved, frontmatterSidecarPath(resolved)]) {
+			if (!target) continue;
+			const real = await realTarget(target);
+			if ([...foreignRoots].some(root => isWithin(real, root)))
+				throw new Error(
+					`Refusing to write outside the ${scope} agents directory: ${shortenPath(target)} links into another agents directory.`,
+				);
+			if (path.dirname(real) === ownRoot) continue;
+			if (shared.has(real))
+				throw new Error(
+					`Refusing to write ${shortenPath(target)}: another agent definition links to the same file.`,
+				);
+		}
+		return scope;
+	};
 	const ownedScope = (filePath: string | undefined): AgentDefinitionScope | undefined => {
 		if (!filePath || !path.isAbsolute(filePath)) return undefined;
 		const dir = path.dirname(path.resolve(filePath));
@@ -191,6 +249,13 @@ export function createAgentsHubDeps(
 		loadAgents: async () => {
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
+			lastRealDirs = Object.fromEntries(
+				await Promise.all(
+					SCOPES.flatMap(scope =>
+						lastDirs[scope] ? [realTarget(lastDirs[scope]!).then(real => [scope, real] as const)] : [],
+					),
+				),
+			);
 			const effective = new Map(discovery.agents.map(agent => [agent.name, agent]));
 			// Every candidate in precedence order, then bundled definitions, so a hidden definition stays editable.
 			const agents = [...(discovery.candidates ?? discovery.agents), ...loadBundledAgents()].filter(
@@ -322,9 +387,9 @@ export function createAgentsHubDeps(
 			});
 		},
 		deleteDefinition: async agent => {
-			const scope = agent.source === "bundled" ? undefined : ownedScope(agent.filePath);
-			if (!scope || !agent.filePath) throw new Error("Only user, project and session definitions can be deleted.");
-			await assertInScope(agent.filePath, lastDirs[scope]!);
+			if (agent.source === "bundled" || !agent.filePath)
+				throw new Error("Only user, project and session definitions can be deleted.");
+			await writableScope(agent.filePath, await discover());
 			// The sidecar goes with its Markdown; an orphan would resurrect old fields on recreate.
 			const sidecar = frontmatterSidecarPath(agent.filePath);
 			editorContext?.assertTarget?.();
@@ -332,13 +397,19 @@ export function createAgentsHubDeps(
 			if (sidecar) await fs.rm(sidecar, { force: true });
 			await refresh();
 		},
+		definitionDestinations: () => lastRealDirs,
+		assertDefinitionWritable: async filePath => {
+			await writableScope(filePath, await discover());
+			editorContext?.assertTarget?.();
+		},
 		dispose: () => generator.dispose(),
-		saveDefinition: async (scope, definition, original) => {
+		saveDefinition: async (scope, definition, original, destinations = lastRealDirs) => {
 			if (/[\\/\0]/.test(definition.name))
 				throw new Error("Agent names cannot contain path separators or NUL characters.");
 			const raw = serializeAgentDefinitionDocument(definition);
 			parseAgentDefinitionDocument(raw);
-			lastDirs = scopeDirs(await discover());
+			const discovery = await discover();
+			lastDirs = scopeDirs(discovery);
 			const targetDir = lastDirs[scope];
 			if (!targetDir)
 				throw new Error(
@@ -357,6 +428,13 @@ export function createAgentsHubDeps(
 				throw new Error(
 					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
 				);
+			// A new definition or copy goes where its draft started: a directory that moved since then
+			// (e.g. a nearer project `.omp/agents` appeared) is refused, never silently retargeted.
+			const pinned = destinations[scope];
+			if (!existing && pinned !== undefined && (await realTarget(targetDir)) !== pinned)
+				throw new Error(
+					`The ${scope} agents directory changed since this draft started; reopen /agents before saving.`,
+				);
 			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
 			if (!existing) {
 				const sidecar = frontmatterSidecarPath(filePath);
@@ -365,7 +443,21 @@ export function createAgentsHubDeps(
 						throw new Error(`Agent file already exists: ${shortenPath(target)}`);
 				}
 			}
-			await assertInScope(filePath, targetDir);
+			// Names come from frontmatter, not file names: only a definition the destination scope already owns
+			// collides, including one another scope shadows. The source of a copy lives elsewhere and never does.
+			const duplicate = (discovery.candidates ?? discovery.agents).find(
+				agent =>
+					agent.name === definition.name &&
+					agent.filePath !== undefined &&
+					path.isAbsolute(agent.filePath) &&
+					path.dirname(path.resolve(agent.filePath)) === path.resolve(targetDir) &&
+					path.resolve(agent.filePath) !== path.resolve(filePath),
+			);
+			if (duplicate?.filePath)
+				throw new Error(
+					`A ${scope} agent named ${definition.name} already exists: ${shortenPath(duplicate.filePath)}`,
+				);
+			await writableScope(filePath, discovery);
 			editorContext?.assertTarget?.();
 			await fs.mkdir(targetDir, { recursive: true });
 			// A TOML sidecar beside an existing file receives the metadata; the Markdown keeps its fence.

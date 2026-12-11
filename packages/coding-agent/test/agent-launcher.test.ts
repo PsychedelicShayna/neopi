@@ -20,6 +20,7 @@ import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { SessionManager } from "../src/session/session-manager";
+import { trackSessionDefinitionsRoot } from "../src/task/session-definitions";
 import { SPAWN_COMMAND } from "../src/slash-commands/builtin-agent-launcher";
 import { lookupBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "../src/slash-commands/types";
@@ -154,6 +155,7 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 		authStorage: auth,
 		modelRegistry: registry,
 		getSessionFile: () => root.getSessionFile() ?? null,
+		getSessionDefinitionsRoot: trackSessionDefinitionsRoot(root),
 		getSessionSpawns: () => "*" as const,
 		getAgentId: () => "Main",
 		getArtifactsDir: () => cwd,
@@ -273,10 +275,16 @@ it("completes discovered types while keeping bare Enter and removing the /agent 
 
 it("offers and resolves the launching session's private agent definitions", async () => {
 	const f = await fixture();
-	// The fixture's artifact directory is its cwd, so session definitions live in `<cwd>/agents`.
+	const ownDir = f.toolSession.getSessionDefinitionsRoot?.().dir;
+	if (!ownDir) throw new Error("Expected a persisted root conversation");
+	expect(ownDir).not.toBe(f.cwd);
 	await Bun.write(
-		path.join(f.cwd, "agents", "session-scout.md"),
+		path.join(ownDir, "agents", "session-scout.md"),
 		"---\nname: session-scout\ndescription: Session-only scout.\ntools: read\n---\nScout this session.",
+	);
+	await Bun.write(
+		path.join(f.cwd, "agents", "session-borrowed.md"),
+		"---\nname: session-borrowed\ndescription: Only in the borrowed artifacts.\n---\nNot offered.",
 	);
 	const command = lookupBuiltinSlashCommand("spawn");
 	expect(await command?.getTuiArgumentCompletions?.("session-", f.runtime)).toEqual([

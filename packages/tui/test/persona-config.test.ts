@@ -341,7 +341,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		press("l", "\x15", "draft hjkl");
 		const draft = overlay.navigationSnapshot();
 		expect(draft.context.screen).toBe("name");
-		const restored = makeOverlay({ entries: [entry("other")] });
+		const restored = makeOverlay({ entries: [entry("hjkl"), entry("beta")] });
 		restored.overlay.restoreNavigation(draft);
 		expect(restored.overlay.navigationSnapshot()).toEqual(draft);
 		restored.press(ENTER, "s");
@@ -370,7 +370,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		original.press(ENTER, "/", "Content", ENTER, ENTER, " draft hjkl");
 		const snapshot = original.overlay.navigationSnapshot();
 		expect(snapshot.context.screen).toBe("content");
-		const restored = makeOverlay({ entries: [entry("beta")] });
+		const restored = makeOverlay({ entries: [entry("alpha")] });
 		restored.overlay.restoreNavigation(snapshot);
 		expect(restored.overlay.navigationSnapshot()).toEqual(snapshot);
 		expect(restored.saved).toEqual([]);
@@ -446,7 +446,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		press(ENTER, "h");
 		expect(overlay.navigationSnapshot().content).toEqual(parent.content);
 		expect(overlay.navigationSnapshot()).toMatchObject({ previewFocused: true, previewScroll: parent.previewScroll });
-		const restored = makeOverlay({ entries: [] });
+		const restored = makeOverlay(structuredClone(parent.doc));
 		restored.overlay.restoreNavigation(parent);
 		expect(restored.overlay.navigationSnapshot()).toEqual(parent);
 		restored.press("/");
@@ -521,7 +521,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		});
 		const count = visits.length;
 		overlay.restoreNavigation(previous);
-		expect(overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["alpha", "beta"]);
+		expect(overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["beta"]);
 		expect(visits).toHaveLength(count);
 		expect(saved).toEqual([]);
 	});
@@ -1005,6 +1005,28 @@ describe.each(["persona", "personality"] as const)("%s scope strip", variant => 
 		const scopeLine = h.overlay.render(80)[1]!;
 		expect(scopeLine.indexOf(t("tui.scope.user"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.project")));
 		expect(scopeLine.indexOf(t("tui.scope.project"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.session")));
+		const described = h.overlay.describe({
+			cols: 80,
+			dark: true,
+			reduceMotion: true,
+			supports: () => true,
+			feature: () => false,
+		});
+		expect(described?.c?.[1]).toMatchObject({
+			k: "row",
+			key: "scope",
+			c: [
+				{ k: "text" },
+				{
+					k: "tabs",
+					p: {
+						active: "global",
+						items: [{ id: "global" }, { id: "project" }, { id: "session" }],
+					},
+				},
+			],
+		});
+		expect(described?.c?.[2]).toMatchObject({ k: "rule" });
 		h.press("\t");
 		expect(h.overlay.navigationSnapshot().previewFocused).toBe(true);
 		expect(h.overlay.navigationSnapshot().scope).toBe("global");
@@ -1045,6 +1067,62 @@ describe.each(["persona", "personality"] as const)("%s scope strip", variant => 
 		h.press(ESC, "\x13");
 		expect(loads).toBe(1);
 	});
+});
+
+it("labels a transcript-less Session persona as temporary settings", () => {
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			temporarySession: true,
+			editingScope: () => "session",
+		},
+	);
+	expect(Bun.stripANSI(h.frame())).toContain(t("overlaysModel.advisorScopes.volatileSessionSettings"));
+});
+
+it("Back cannot restore deleted entries after saving within the same destination", async () => {
+	let onRender: (() => void) | undefined;
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			historyTarget: "same-session",
+			editingScope: () => "session",
+			requestRender: () => onRender?.(),
+		},
+	);
+	const before = h.overlay.navigationSnapshot();
+	const settled = Promise.withResolvers<void>();
+	onRender = () => {
+		if (!h.overlay.blocksMenuHistory) settled.resolve();
+	};
+	h.press(DELETE, DELETE, "s");
+	await settled.promise;
+	expect(h.saved[0]?.entries).toEqual([]);
+	h.overlay.restoreNavigation(before);
+	h.press("s");
+	expect(h.saved[1]?.entries).toEqual([]);
+});
+
+it("Back preserves ordinary unsaved edits and cannot leave their destination", () => {
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			historyTarget: "same-session",
+			editingScope: () => "session",
+		},
+	);
+	const before = h.overlay.navigationSnapshot();
+	h.press(SPACE);
+	expect(h.overlay.navigationSnapshot().dirty).toBe(true);
+	expect(h.overlay.menuHistoryBlockedReason(undefined)).toBe(t("overlaysModel.personaConfig.historyUnsavedChanges"));
+	h.overlay.restoreNavigation(before);
+	expect(h.overlay.navigationSnapshot()).toMatchObject({ dirty: true, doc: { active: "work" } });
 });
 
 it("removing the active scoped persona saves definitions without explicitly turning the persona off", async () => {

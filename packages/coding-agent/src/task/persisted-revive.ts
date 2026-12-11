@@ -22,6 +22,7 @@ import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { resolveRootSessionFile } from "../registry/persisted-agents";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -37,6 +38,7 @@ import {
 	PendingSessionManager,
 	type PersistedSessionInit,
 	SessionManager,
+	artifactsDirectoryFor,
 } from "../session/session-manager";
 import type { EventBus } from "../utils/event-bus";
 import {
@@ -54,6 +56,11 @@ import {
 } from "./executor";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
+import {
+	fixedSessionDefinitionsRoot,
+	pinSessionDefinitionsRoot,
+	type SessionDefinitionsRoot,
+} from "./session-definitions";
 import {
 	assertPerCallModelApproved,
 	parentModelGrantPattern,
@@ -101,6 +108,9 @@ export interface PersistedReviveSpec {
 	readonly taskDepth: number;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	/** The ref's owning root conversation and transcript, resolved before placement. */
+	readonly ownerSessionId: string;
+	readonly ownerSessionFile: string | undefined;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	readonly costGate: CostGateApi;
@@ -201,6 +211,15 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
+		// Resolve the owning root conversation on main, before any worker placement. A recorded owner
+		// wins, including one without a transcript (no Session authority). Only a ref with no recorded
+		// owner infers one from its transcript's location, and never treats its own transcript as root.
+		const unowned = ref.ownerSessionId === undefined && ref.ownerSessionFile === undefined;
+		const inferredRoot = unowned ? await resolveRootSessionFile(registry, sessionFile) : undefined;
+		const ownerSessionFile =
+			ref.ownerSessionFile ??
+			(inferredRoot && path.resolve(inferredRoot) !== path.resolve(sessionFile) ? inferredRoot : undefined);
+		const ownerSessionId = ref.ownerSessionId ?? ownerSessionFile ?? `${ref.id}:unowned`;
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const spec: PersistedReviveSpec = {
@@ -214,6 +233,8 @@ export function createPersistedSubagentReviverFactory(
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
+				ownerSessionId,
+				ownerSessionFile,
 				preparedExtensions: ctx.session.preparedExtensions,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
@@ -229,6 +250,25 @@ export function createPersistedSubagentReviverFactory(
 				: revivePersistedSubagent(spec, expectedRef);
 		};
 	};
+}
+
+/**
+ * Session definitions for a revived child: its owning conversation, followed live while that
+ * conversation is still the root's foreground, else fixed at the transcript recorded at registration.
+ */
+function reviveSessionDefinitionsRoot(spec: PersistedReviveSpec): () => SessionDefinitionsRoot {
+	const live = (spec.root as Partial<Pick<AgentSession, "getSessionDefinitionsRoot">>).getSessionDefinitionsRoot;
+	if (live) {
+		const current = live.call(spec.root);
+		if (
+			current.owner === spec.ownerSessionId ||
+			(current.dir !== null && current.dir === artifactsDirectoryFor(spec.ownerSessionFile))
+		) {
+			return pinSessionDefinitionsRoot(() => live.call(spec.root))!;
+		}
+	}
+	// Same value on every thread: the owner resolved on main before placement, never the child's own transcript.
+	return fixedSessionDefinitionsRoot(spec.ownerSessionId, spec.ownerSessionFile);
 }
 
 /**
@@ -261,6 +301,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	}
 	using pendingManager = new PendingSessionManager(reopened);
 	const thinkingOptions = restoredSubagentThinkingOptions(reopened);
+	const definitionsRoot = reviveSessionDefinitionsRoot(spec);
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
@@ -279,8 +320,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 			);
 		}
-		// File definitions follow the live parent's discovery scope; a missing parent
-		// can use current root file discovery, never unrelated root-local pseudonyms.
+		// File definitions follow the owning root conversation's Session scope, as at spawn.
 		const discoverySession = parentSession ?? spec.root;
 		const configuredAgent = init.agent
 			? getAgent(
@@ -290,7 +330,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 								discoverySession.sessionManager.getCwd(),
 								undefined,
 								discoverySession.effectiveExtensionRoots,
-								{ sessionDir: discoverySession.sessionManager.getArtifactsDir() ?? undefined },
+								{ sessionDir: definitionsRoot().dir ?? undefined },
 							)
 						).agents,
 						...(parentSession?.getSessionAgents() ?? []),
@@ -438,6 +478,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
 			agentName: persistedAgentName(ref.displayName, init),
 			parentTaskPrefix: ref.id,
+			sessionDefinitionsRoot: definitionsRoot,
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
 			oauthAccountPools,

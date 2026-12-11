@@ -27,6 +27,7 @@ import {
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
+	wrapTextWithAnsi,
 } from "../index";
 import { code, col, md, node, row, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
@@ -112,6 +113,16 @@ const SCOPE_ROW = 1;
 const SCOPE_ROWS = 2;
 /** Reserved Preferences section hosting the shared scope strip. */
 const PREFS_CHROME = "agents-chrome";
+
+/** Frame width from which roster rows widen the sidebar for their source tags. */
+const ROSTER_TAGS_MIN_WIDTH = 100;
+/** Border, divider and padding columns around the roster and detail panes. */
+const FRAME_CHROME_WIDTH = 7;
+/**
+ * Detail pane floor: the editor's 32-column label column plus room for values
+ * (SelectList hides descriptions narrower than 11 columns).
+ */
+const DETAIL_MIN_WIDTH = 51;
 
 /** The strip's file scope names the user scope `global`; agent definitions call it `user`. */
 function definitionScope(scope: SettingsFileScope): AgentDefinitionScope {
@@ -218,11 +229,18 @@ export interface AgentsHubDeps {
 		AgentEditorDeps,
 		"existing" | "save" | "remove" | "createMissing" | "inspect" | "browserSource" | "definitionPath"
 	>;
+	/**
+	 * `destinations` are the concrete scope directories pinned when the draft started; Save refuses
+	 * when the scope's directory has changed since. Absent, the last load's directories apply.
+	 */
 	saveDefinition: (
 		scope: AgentDefinitionScope,
 		definition: AgentDefinitionDraft,
 		original?: HubAgent,
+		destinations?: AgentDefinitionDestinations,
 	) => Promise<string>;
+	/** Concrete directory of each writable scope, as of the last `loadAgents`. */
+	definitionDestinations?: () => AgentDefinitionDestinations;
 	/** False when the session has no artifact directory to hold session definitions. */
 	sessionScopeAvailable?: () => boolean;
 	/** Delete the file backing a user, project or session definition. */
@@ -242,6 +260,9 @@ type AgentStripNavigationState =
 	| { kind: "chips"; agentName: string; property?: PropertyKind; index: number; start: number }
 	| { kind: "pattern"; agentName: string; property: PropertyKind; value: string; cursor: number };
 
+/** Concrete directory of each writable scope; a draft pins these when it starts. */
+export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitionScope, string>>>;
+
 interface AgentsHubNavigationSnapshot {
 	scope: SettingsFileScope;
 	selectedRow?: string;
@@ -255,7 +276,7 @@ interface AgentsHubNavigationSnapshot {
 		browser: unknown;
 		parent: AgentStripNavigationState | null;
 	};
-	create?: AgentDefinitionNavigationState & { original?: HubAgent };
+	create?: AgentDefinitionNavigationState & { original?: HubAgent; destinations?: AgentDefinitionDestinations };
 	definitionFocused?: boolean;
 }
 
@@ -330,6 +351,8 @@ export class AgentsHubComponent implements Component, ScopeView {
 
 	#definitionEditor: AgentDefinitionEditor | null = null;
 	#editingOriginal: HubAgent | undefined;
+	/** Concrete scope directories the open draft pinned when it started. */
+	#draftDestinations: AgentDefinitionDestinations | undefined;
 	#definitionFocused = false;
 	#bodyStatusRows = 0;
 
@@ -441,8 +464,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 		this.#requestRender();
 	}
 
+	/** Only a file a writable scope owns opens for editing; plugin, extension and bundled files are never edited in place. */
 	#canOpenDefinitionFile(agent: HubAgent | undefined): agent is HubAgent & { filePath: string } {
-		return !!agent?.filePath && agent.source !== "bundled" && !!this.#deps.openDefinitionFile;
+		return !!agent?.filePath && agent.scope !== undefined && !!this.#deps.openDefinitionFile;
 	}
 
 	/** Only a definition a writable scope owns can be deleted; plugin and bundled ones are overridden instead. */
@@ -452,8 +476,11 @@ export class AgentsHubComponent implements Component, ScopeView {
 
 	async #openConfigFile(agent = this.#selectedAgent()): Promise<void> {
 		if (this.#draftPinned) return;
-		if (agent?.source === "bundled") {
-			this.#notice = t("overlays.agents_hub.bundled_file_hint");
+		if (agent && !agent.scope) {
+			this.#notice =
+				agent.source === "bundled"
+					? t("overlays.agents_hub.bundled_file_hint")
+					: t("overlays.agents_hub.plugin_read_only", { scope: scopeLabel(this.#scope) });
 			this.#requestRender();
 			return;
 		}
@@ -461,6 +488,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 		if (!open || !this.#canOpenDefinitionFile(agent) || this.#pendingOperations) return;
 		const editor = this.#definitionEditor;
 		this.#pendingOperations++;
+		this.#notice = null;
 		try {
 			await open(agent.filePath);
 			await this.#reload();
@@ -891,7 +919,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 		agent?: HubAgent,
 		draft?: AgentDefinitionDraft,
 		focus = true,
-		navigation?: AgentDefinitionNavigationState,
+		navigation?: AgentDefinitionNavigationState & { destinations?: AgentDefinitionDestinations },
 	): void {
 		const previous = !focus || this.#restoringNavigation ? undefined : this.navigationSnapshot();
 		if (focus) this.#focusDefinition(true);
@@ -900,6 +928,9 @@ export class AgentsHubComponent implements Component, ScopeView {
 			return;
 		}
 		this.#editingOriginal = agent;
+		// The draft writes into the concrete directories it started with; a restored draft keeps its own pin.
+		const destinations = navigation ? navigation.destinations : this.#deps.definitionDestinations?.();
+		this.#draftDestinations = destinations;
 		this.#definitionEditor?.dispose();
 		this.#definitionEditor = new AgentDefinitionEditor(
 			this.#tui,
@@ -909,11 +940,21 @@ export class AgentsHubComponent implements Component, ScopeView {
 				getAvailableModels: this.#deps.editor.getAvailableModels ?? this.#deps.getAvailableModels,
 				openDefinitionFile: this.#canOpenDefinitionFile(agent) ? () => this.#openConfigFile(agent) : undefined,
 				existing: this.#allAgents,
+				// A draft pinned without a Session directory never gains one: a root created later is not its target.
+				sessionUnavailableReason: () =>
+					this.#deps.sessionScopeAvailable?.() === false || (destinations && !destinations.session)
+						? t("overlays.agents_hub.no_session_dir")
+						: undefined,
 				// A scope's own file saves in place; plugin and bundled definitions are saved as an override.
 				saveScopeEditable: !agent?.scope,
 				definitionPath: agent?.scope ? agent.filePath : undefined,
 				save: async (definition, scope, options) => {
-					const filePath = await this.#deps.saveDefinition(scope, definition, options?.asCopy ? undefined : agent);
+					const filePath = await this.#deps.saveDefinition(
+						scope,
+						definition,
+						options?.asCopy ? undefined : agent,
+						destinations,
+					);
 					this.#notice = t("overlays.agents_hub.agent_saved", {
 						name: `${definition.name}`,
 						filePath: `${shortenPath(filePath)}`,
@@ -959,6 +1000,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 		this.#definitionEditor = null;
 		this.#focusDefinition(false);
 		this.#editingOriginal = undefined;
+		this.#draftDestinations = undefined;
 		this.#retargetBlocked = false;
 		if (previous !== undefined && !this.#restoringNavigation) this.onNavigationVisit?.("", previous);
 	}
@@ -1016,7 +1058,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 					this.#requestRender();
 					return;
 				}
-				if (this.#editingOriginal?.source === "bundled" && matchesKey(data, "ctrl+g")) {
+				if (this.#editingOriginal && !this.#editingOriginal.scope && matchesKey(data, "ctrl+g")) {
 					void this.#openConfigFile(this.#editingOriginal);
 					return;
 				}
@@ -1309,7 +1351,8 @@ export class AgentsHubComponent implements Component, ScopeView {
 		const lines: string[] = [];
 		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value) }));
 		const empty = this.#emptyScopeText();
-		if (empty) lines.push(truncateToWidth(theme.fg("dim", ` ${empty}`), width));
+		if (empty)
+			for (const line of wrapTextWithAnsi(empty, Math.max(1, width - 1))) lines.push(theme.fg("dim", ` ${line}`));
 		lines.push("");
 		this.#listRowStart = lines.length;
 
@@ -2383,7 +2426,11 @@ export class AgentsHubComponent implements Component, ScopeView {
 				: undefined,
 			create:
 				(this.#definitionFocused || this.#draftPinned) && this.#definitionEditor
-					? { ...this.#definitionEditor.navigationSnapshot(), original: this.#editingOriginal }
+					? {
+							...this.#definitionEditor.navigationSnapshot(),
+							original: this.#editingOriginal,
+							destinations: this.#draftDestinations,
+						}
 					: undefined,
 			definitionFocused: this.#definitionFocused,
 		};
@@ -2438,16 +2485,21 @@ export class AgentsHubComponent implements Component, ScopeView {
 	render(width: number): readonly string[] {
 		this.#syncDefinitionEditor();
 		if (this.#fullEditor && this.#definitionEditor) return this.#definitionEditor.render(width);
-		// The roster lives in the sidebar: widen it to the longest name and its source tag (` ❯ ● name  source`).
+		// The roster lives in the sidebar: widen it to the longest name, plus its source tag (` ❯ ● name  source`)
+		// when the frame is wide. Narrow frames truncate names and tags instead, so the detail pane keeps its values.
+		const withTags = width >= ROSTER_TAGS_MIN_WIDTH;
 		let sidebarFit = 0;
 		for (const rowDef of this.#rows) {
 			if (rowDef.kind !== "agent") continue;
 			const { agent } = rowDef;
 			sidebarFit = Math.max(
 				sidebarFit,
-				visibleWidth(sanitizeDisplaySingleLine(agent.name)) + visibleWidth(this.#rowTag(agent)) + 7,
+				visibleWidth(sanitizeDisplaySingleLine(agent.name)) +
+					(withTags ? visibleWidth(this.#rowTag(agent)) : 0) +
+					7,
 			);
 		}
+		sidebarFit = Math.min(sidebarFit, width - FRAME_CHROME_WIDTH - DETAIL_MIN_WIDTH);
 		const framed = this.#frame.render(width, this.#terminalRows() - SCOPE_ROWS, [], this.#renderFooter(width - 4), {
 			sidebarFit,
 			narrow: this.#definitionFocused || this.#assigning ? "right" : "left",
