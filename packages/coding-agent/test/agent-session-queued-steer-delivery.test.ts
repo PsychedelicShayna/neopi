@@ -2177,7 +2177,11 @@ describe("AgentSession queued steer delivery", () => {
 		function liveController(
 			target: AgentSession,
 			onEvent: (fire: (event: LiveServerEvent) => void) => void,
-			teardown: { recorderStopped?: () => void; closed?: () => void } = {},
+			teardown: {
+				recorderStopped?: () => void;
+				closed?: () => void;
+				sent?: (message: LiveClientMessage) => void;
+			} = {},
 		) {
 			return new LiveSessionController({
 				session: target,
@@ -2188,7 +2192,9 @@ describe("AgentSession queued steer delivery", () => {
 					onEvent(options.callbacks.onEvent);
 					return {
 						async connect() {},
-						async send() {},
+						async send(message: LiveClientMessage) {
+							teardown.sent?.(message);
+						},
 						async close() {
 							teardown.closed?.();
 						},
@@ -2396,6 +2402,41 @@ describe("AgentSession queued steer delivery", () => {
 			expect(
 				sent.mock.calls.some(([message]) => (message as { customType?: string }).customType === "live-mode-ended"),
 			).toBe(true);
+		});
+
+		it.each([
+			["malformed", (file: string) => fs.writeFileSync(file, "{{#if}}")],
+			["unreadable", (file: string) => fs.mkdirSync(file)],
+		])("falls back to the bundled live notices and results for a %s override", async (_label, plant) => {
+			const { session } = await createSession([{ content: ["hello back"] }]);
+			vi.spyOn(session.sessionManager, "getCwd").mockReturnValue(tempDir);
+			const dir = path.join(tempDir, ".omp", "builtin-prompts", "live");
+			fs.mkdirSync(dir, { recursive: true });
+			plant(path.join(dir, "backend-notice.md"));
+			plant(path.join(dir, "delegation-result.md"));
+			const sent: LiveClientMessage[] = [];
+			let fire: ((event: LiveServerEvent) => void) | undefined;
+			const controller = liveController(
+				session,
+				onEvent => {
+					fire = onEvent;
+				},
+				{ sent: message => sent.push(message) },
+			);
+			await controller.start();
+			for (let i = 0; i < 50 && !session.messages.some(message => message.role === "custom"); i++) {
+				await Promise.resolve();
+			}
+			expect(JSON.stringify(session.messages)).toContain(NOTICE);
+			fire?.({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id: "empty", content: [] },
+			});
+			for (let i = 0; i < 50 && !sent.some(message => message.type === "delegation.context.append"); i++) {
+				await Promise.resolve();
+			}
+			expect(JSON.stringify(sent)).toContain("Nothing Delegated");
+			await controller.stop();
 		});
 
 		it("tears the call down even when the end notice override cannot be read", async () => {

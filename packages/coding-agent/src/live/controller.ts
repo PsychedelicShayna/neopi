@@ -327,6 +327,8 @@ export class LiveSessionController {
 	#deliveredThroughTurn = 0;
 	/** Newest ledger turn with words that left the ledger (delivered, answered or accepted). */
 	#retiredWordsTurn = 0;
+	/** The operator dictated words (no ledger text) since the last delivery: those never reached the agent. */
+	#dictatedSinceDelivery = false;
 	/** Generation whose hold the pending timer belongs to; a stale timer never releases a newer hold. */
 	#speechHoldGeneration = 0;
 	readonly #dictationRecording: () => boolean;
@@ -864,26 +866,32 @@ export class LiveSessionController {
 				).length;
 				if (serverCreated && !newWords) {
 					this.#seenDelegationIds.add(event.item.id);
-					// The voice agent's delegate for words a parked force keyword already routes is that route.
+					// The voice agent's delegate for words a parked force keyword already routes is that
+					// route. Only the first such delegate becomes its alias; a later one is told it is pending.
 					if (!this.#serverDelegationIds.has(parked.event.item.id)) {
+						if (this.#delegationAliases.has(parked.event.item.id)) {
+							this.#sendDelegationResult(event.item.id, "pending");
+							return;
+						}
 						this.#delegationAliases.set(parked.event.item.id, event.item.id);
 						return;
 					}
-					// The parked delegate carries the same words once the floor opens.
-					const parkedWords = this.#turnsWhere(
-						turn =>
-							turn.turn <= (parked.claimThrough ?? afterTurn) &&
-							turn.claim === undefined &&
-							this.#mayDelegateTurn(turn) &&
-							hasSpeechWords(turn.text),
-					).length;
-					this.#sendDelegationResult(event.item.id, parkedWords ? "pending" : this.#duplicateOutcome());
+					// The parked delegate carries the same words once the floor opens, including a
+					// takeover's words still being recognized.
+					this.#sendDelegationResult(
+						event.item.id,
+						this.#duplicateOutcome(parked.takeoverTurn ?? parked.claimThrough ?? afterTurn),
+					);
 					return;
 				}
 				// A takeover keeps the parked overlap state: speech that could cancel the first still can.
-				// It carries the finalized words that justified it; a partial still open can yet cancel.
+				// It carries the words that justified it. While overlap may still cancel (an open settle
+				// window, or mic overlap before the reply ended), only finalized words are claimed now; the
+				// rest follow once final. Otherwise the takeover's still-open turn is its request.
 				let claimThrough = afterTurn;
-				for (const turn of this.#turnsWhere(turn => turn.final)) claimThrough = Math.max(claimThrough, turn.turn);
+				const overlapPending = parked.overlap === true || this.#parkedSettleOpen(parked);
+				for (const turn of this.#turnsWhere(turn => (overlapPending ? turn.final : true)))
+					claimThrough = Math.max(claimThrough, turn.turn);
 				this.#deferredVoiceDelegation = { ...parked, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
 				return;
 			}
@@ -1146,7 +1154,7 @@ export class LiveSessionController {
 				else {
 					this.#speechHoldGeneration = generation;
 					// A replayed reply that already ended waits only for local playback to drain.
-					if (!this.#replyOpen) this.#finishUtterance();
+					if (replayed?.replyEnded || !this.#replyOpen) this.#finishUtterance();
 					else this.#armSpeakingCeiling(generation);
 				}
 			}
@@ -1202,10 +1210,10 @@ export class LiveSessionController {
 	): "onset" | "speaking" | "settling" | undefined {
 		if (forced || this.#delegationTiming() !== "after-speech" || !this.#serverDelegationIds.has(id)) return;
 		if (superseded) return superseded;
-		// Between the first wire output and turn.done. Speaker levels never decide this: a playback
-		// tail after turn.done is not a new utterance.
-		if (this.#replyOpen) return "speaking";
-		if (!replayed?.replyEnded) return "onset";
+		// The parked delegate's own reply decides first: once it ended, wire output from a later reply
+		// doesn't reopen it. Otherwise, between the first wire output and turn.done. Speaker levels
+		// never decide this: a playback tail after turn.done is not a new utterance.
+		if (!replayed?.replyEnded) return this.#replyOpen ? "speaking" : "onset";
 		// Closes (and logs) a window that lapsed while parked, so it never restarts after the drain.
 		const settleOpen = this.#parkedSettleOpen(replayed);
 		// Native playback still queued drains first; an open window settles afterwards. With nothing
@@ -1268,13 +1276,15 @@ export class LiveSessionController {
 		});
 	}
 
-	/** Wire output from the voice agent: a held handoff now waits for the end of that utterance. */
+	/**
+	 * Wire output from the voice agent: a held handoff now waits for the end of that utterance.
+	 * A hold whose reply already ended (turn.done, gap, idle or grace) stays ended: late or
+	 * duplicate audio neither reopens it nor replaces its drain poll.
+	 */
 	#noteSpeechOnset(): void {
 		const pending = this.#pendingDelegation;
-		if (pending?.speechHold === "onset") {
-			pending.speechHold = "speaking";
-			this.#holdReplyEnded = false;
-		} else if (pending?.speechHold !== "speaking" || this.#holdReplyEnded) return;
+		if (!pending?.speechHold || pending.speechHold === "settling" || this.#holdReplyEnded) return;
+		pending.speechHold = "speaking";
 		this.#armSpeakingCeiling(pending.generation);
 	}
 
@@ -1415,6 +1425,22 @@ export class LiveSessionController {
 	 * recognized after the reply ended.
 	 */
 	#noteParkedSpeech(turn: UserLedgerTurn): void {
+		if (this.#parkedSpeechCancels(turn)) return;
+		// The words that justified a takeover belong to it once final, so it delivers them.
+		const parked = this.#deferredVoiceDelegation;
+		if (
+			parked &&
+			turn.final &&
+			parked.takeoverTurn !== undefined &&
+			turn.turn <= parked.takeoverTurn &&
+			turn.turn > (parked.claimThrough ?? 0) &&
+			this.#userTurns.get(turn.turn) === turn
+		)
+			parked.claimThrough = turn.turn;
+	}
+
+	/** Whether `turn` cancels the parked server delegate (and cancel it if so). */
+	#parkedSpeechCancels(turn: UserLedgerTurn): boolean {
 		const parked = this.#deferredVoiceDelegation;
 		if (
 			!parked ||
@@ -1425,13 +1451,13 @@ export class LiveSessionController {
 			!this.#serverDelegationIds.has(parked.event.item.id) ||
 			(parked.replyEnded && !(turn.final && this.#parkedSettleOpen(parked)))
 		)
-			return;
+			return false;
 		if (!hasSpeechWords(turn.text)) {
 			if (turn.final) {
 				delete parked.settleUntil;
 				delete parked.overlap;
 			}
-			return;
+			return false;
 		}
 		this.#deferredVoiceDelegation = undefined;
 		this.#seenDelegationIds.add(parked.event.item.id);
@@ -1443,6 +1469,7 @@ export class LiveSessionController {
 			).map(candidate => candidate.turn),
 		);
 		this.#sendDelegationResult(parked.event.item.id, "cancelled");
+		return true;
 	}
 
 	/**
@@ -1452,44 +1479,65 @@ export class LiveSessionController {
 	 */
 	#sendDelegationResult(id: string, outcome: "cancelled" | "nothing" | "already" | "pending"): void {
 		if (!this.#serverDelegationIds.has(this.#delegationAliases.get(id) ?? id)) return;
-		const text = renderPromptAsset(
-			"live/delegation-result.md",
-			delegationResultTemplate,
-			{ cancelled: outcome === "cancelled", already: outcome === "already", pending: outcome === "pending" },
-			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-		);
+		const text = this.#renderLiveNotice("live/delegation-result.md", delegationResultTemplate, {
+			cancelled: outcome === "cancelled",
+			already: outcome === "already",
+			pending: outcome === "pending",
+		});
 		void this.#queueSend(this.#voiceContext(id, text));
 	}
 
 	/**
-	 * A delegate without new words, judged by the operator's latest words: still on their way with
-	 * the pending handoff, already delivered or accepted into the agent's queue, or neither.
+	 * A delegate without new words, judged by the operator's latest words. `pending` when the held
+	 * handoff claims them, or the parked one (`parkedThrough`) will carry them; `already` when a
+	 * handoff delivered them and nothing was dictated since; otherwise `nothing`, including newer
+	 * words no handoff may carry (blocked, or addressed to the voice agent).
 	 */
-	#duplicateOutcome(): "already" | "pending" | "nothing" {
-		const pending = this.#pendingDelegation;
-		if (pending && this.#turnsWhere(turn => turn.claim === pending.generation && hasSpeechWords(turn.text)).length)
-			return "pending";
-		let latestWords = this.#retiredWordsTurn;
+	#duplicateOutcome(parkedThrough?: number): "already" | "pending" | "nothing" {
+		let latest: UserLedgerTurn | undefined;
 		for (const turn of this.#turnsWhere(turn => hasSpeechWords(turn.text)))
-			latestWords = Math.max(latestWords, turn.turn);
-		return this.#deliveredThroughTurn > 0 && this.#deliveredThroughTurn >= latestWords ? "already" : "nothing";
+			if (!latest || turn.turn > latest.turn) latest = turn;
+		// Words that already left the ledger after it (delivered or answered) are the newer ones.
+		if (latest && latest.turn < this.#retiredWordsTurn) latest = undefined;
+		if (latest && this.#mayDelegateTurn(latest)) {
+			const pending = this.#pendingDelegation;
+			if (pending && latest.claim === pending.generation) return "pending";
+			if (parkedThrough !== undefined && latest.claim === undefined && latest.turn <= parkedThrough)
+				return "pending";
+		}
+		if (latest || this.#dictatedSinceDelivery) return "nothing";
+		return this.#deliveredThroughTurn > 0 && this.#deliveredThroughTurn >= this.#retiredWordsTurn
+			? "already"
+			: "nothing";
 	}
 
 	/** A handoff carrying these turns was accepted by the main agent, directly or into its queue. */
 	#noteDelivered(turns: readonly UserLedgerTurn[]): void {
 		for (const turn of turns) this.#deliveredThroughTurn = Math.max(this.#deliveredThroughTurn, turn.turn);
+		this.#dictatedSinceDelivery = false;
 	}
 
 	/** Render this call's live-mode notice; it rides ahead of handoffs until its queued copy reaches context. */
 	#prepareLiveModeNotice(): void {
 		if (!this.#liveModeNotice()) return;
-		const text = renderPromptAsset(
-			"live/backend-notice.md",
-			backendNoticeTemplate,
-			{},
-			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-		).trim();
+		const text = this.#renderLiveNotice("live/backend-notice.md", backendNoticeTemplate, {}).trim();
 		this.#notice = { id: crypto.randomUUID(), text };
+	}
+
+	/**
+	 * Render one of live mode's optional prompt assets. An override that can't be read or rendered
+	 * falls back to the bundled text with a warning: it never aborts a call.
+	 */
+	#renderLiveNotice(id: string, bundled: string, context: Record<string, unknown>): string {
+		try {
+			return renderPromptAsset(id, bundled, context, {
+				cwd: this.#session.sessionManager.getCwd(),
+				kind: "notice",
+			});
+		} catch (cause) {
+			logger.warn("Live prompt override unusable; using the bundled text", { id, error: toError(cause).message });
+			return prompt.render(bundled, context);
+		}
 	}
 
 	/** Once the call is up, queue the notice for the main agent's next turn; it never starts or interrupts one. */
@@ -1555,12 +1603,7 @@ export class LiveSessionController {
 		this.#notice = undefined;
 		if (!notice) return;
 		try {
-			const text = renderPromptAsset(
-				"live/backend-notice-ended.md",
-				backendNoticeEndedTemplate,
-				{},
-				{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-			).trim();
+			const text = this.#renderLiveNotice("live/backend-notice-ended.md", backendNoticeEndedTemplate, {}).trim();
 			const delivery = this.#session.sendCustomMessageWithReceipt(
 				{
 					customType: LIVE_MODE_ENDED_TYPE,
@@ -2698,6 +2741,8 @@ export class LiveSessionController {
 			this.#dictationTurnOpen = !final;
 			this.#dictationText = final ? normalized : this.#dictationText + text;
 			if (this.#dictationText.trim()) {
+				// Only finalized dictated words count; a partial the final corrects to noise does not.
+				if (final && hasSpeechWords(this.#dictationText)) this.#dictatedSinceDelivery = true;
 				this.#noteHeldSpeech(this.#dictationText, final);
 				// Dictation has no ledger turn; it is speech begun after anything already parked.
 				this.#noteParkedSpeech({ turn: this.#userLedgerTurn + 1, text: this.#dictationText, final });
