@@ -57,6 +57,7 @@ export type AgentRegistryProtocol = {
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	beginTranscriptMove: RpcMethod<[source: string, destination: string], () => void>;
 	reserveSubagentTranscript: RpcMethod<[parentId: string, parentFile: string], SubagentTranscriptReservation>;
+	resolveSubagentParent: RpcMethod<[parentId: string, parentFile: string], string>;
 	rebaseSessionFiles: RpcMethod<[source: string, destination: string, onlyTranscript?: boolean], void>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;

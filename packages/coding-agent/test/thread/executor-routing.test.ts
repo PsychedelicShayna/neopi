@@ -141,6 +141,11 @@ class FakeModelServer {
 		return file;
 	}
 
+	/** Answer every held {@link HANG_TASK} request. */
+	releaseHangs(): void {
+		for (const release of this.#hangs.splice(0)) release();
+	}
+
 	stop(): void {
 		for (const release of this.#hangs.splice(0)) release();
 		this.#server.stop(true);
@@ -594,6 +599,85 @@ describe("subagent runs routed into pooled workers", () => {
 				message: "again",
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"writes a worker-homed one-shot result beside its transcript after the parent moves twice",
+		async () => {
+			const model = modelRegistry.find("fake", "fake-model");
+			if (!model) throw new Error("fake model missing from the main registry");
+			const manager = SessionManager.create(cwd, path.join(root, "one-shot-a"));
+			await manager.ensureOnDisk();
+			const rootAgent = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm }),
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				agentId: MAIN_AGENT_ID,
+			});
+			cleanups.push(() => rootAgent.dispose());
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: rootAgent,
+				sessionFile: manager.getSessionFile(),
+				status: "idle",
+			});
+			const movedCwd = path.join(root, "one-shot-moved");
+			await fs.mkdir(movedCwd);
+
+			const running = runSubprocess(
+				runOptions("OneShot", HANG_TASK, {
+					artifactsDir: manager.getArtifactsDir()!,
+					sessionFile: manager.getSessionFile()!,
+					parentAgentId: MAIN_AGENT_ID,
+					keepAlive: false,
+				}),
+			);
+			await server.hung();
+			expect(pool.forThread(mirrorOf(registry.get("OneShot")?.session).home)?.alive).toBe(true);
+			// A -> B after the run captured its parent, just before the disposal
+			// reservation is granted (the advisor catch-up window).
+			let firstMove: Promise<void> | undefined;
+			const reserve = registry.reserveSubagentTranscript.bind(registry);
+			const disposal = vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((id, file) => {
+				if (id !== "OneShot" || firstMove) return reserve(id, file);
+				firstMove = manager.moveTo(movedCwd, path.join(root, "one-shot-b"));
+				return firstMove.then(() => reserve(id, file));
+			});
+
+			// B -> C after the child leaves the registry, before its result is written.
+			let secondMove: Promise<void> | undefined;
+			const unregister = registry.unregister.bind(registry);
+			const leaving = vi.spyOn(registry, "unregister").mockImplementation((id, expected) => {
+				const removed = unregister(id, expected);
+				if (id === "OneShot" && removed && !secondMove) {
+					secondMove = manager.moveTo(cwd, path.join(root, "one-shot-c"));
+				}
+				return removed;
+			});
+			server.releaseHangs();
+			let result: Awaited<typeof running>;
+			try {
+				result = await running;
+				await firstMove;
+				await secondMove;
+			} finally {
+				leaving.mockRestore();
+				disposal.mockRestore();
+			}
+			expect(firstMove).toBeDefined();
+			expect(secondMove).toBeDefined();
+			const finalArtifacts = manager.getArtifactsDir()!;
+			expect(finalArtifacts.startsWith(path.join(root, "one-shot-c"))).toBe(true);
+			expect(result.outputPath).toBe(path.join(finalArtifacts, "OneShot.md"));
+			expect(await Bun.file(path.join(finalArtifacts, "OneShot.jsonl")).exists()).toBe(true);
+			expect(await Bun.file(path.join(finalArtifacts, "OneShot.md")).exists()).toBe(true);
+			expect(registry.get("OneShot")).toBeUndefined();
 		},
 		TEST_TIMEOUT_MS,
 	);

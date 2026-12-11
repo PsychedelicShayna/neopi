@@ -6350,21 +6350,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						closedTranscript = file;
 						if (!transcriptParent) return;
 						// Re-read the parent together with the child: a move that
-						// settled during the catch-up moved both. The child's
+						// settled during the catch-up moved both, and the child's
 						// reservation holds off any further move of that tree.
-						const parent = AgentRegistry.global().reserveSubagentTranscript(
+						const parentFile = AgentRegistry.global().resolveSubagentParent(
 							transcriptParent.id,
 							transcriptParent.file,
 						);
-						if (parent instanceof Promise) {
-							void parent.then(held => held.release());
-							return;
-						}
-						parent.release();
-						const parentArtifacts = artifactsDirectoryFor(parent.parentFile);
+						const parentArtifacts = artifactsDirectoryFor(parentFile);
 						transcriptParent =
 							parentArtifacts && relativePathWithinNormalizedRoot(parentArtifacts, file)
-								? { id: transcriptParent.id, file: parent.parentFile }
+								? { id: transcriptParent.id, file: parentFile }
 								: undefined;
 					},
 					onCleanupDeferred: completion => {

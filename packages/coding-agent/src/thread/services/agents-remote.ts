@@ -177,6 +177,10 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile);
 	}
 
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
+	}
+
 	rebaseSessionFiles(source: string, destination: string, onlyTranscript?: boolean): void {
 		this.#remote.callSync("rebaseSessionFiles", source, destination, onlyTranscript);
 	}

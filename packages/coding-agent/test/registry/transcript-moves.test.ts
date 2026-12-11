@@ -108,4 +108,15 @@ describe("subagent transcript reservations across /move", () => {
 		reservation.release();
 		expect(reservation.parentFile).toBe(B);
 	});
+
+	it("does not apply a move record to a new conversation reopened at the vacated path", async () => {
+		register("Parent", A);
+		await move(A, B);
+		expect(await reserved("Parent", A)).toBe(B);
+		registry.unregister("Parent");
+		// A different conversation now writes A; its children belong under A.
+		register("Fresh", A);
+		expect(await reserved("Fresh", A)).toBe(A);
+		expect(registry.resolveSubagentParent("Fresh", A)).toBe(A);
+	});
 });

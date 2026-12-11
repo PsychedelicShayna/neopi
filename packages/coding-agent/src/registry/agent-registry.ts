@@ -225,6 +225,8 @@ export interface AgentRegistryApi {
 		parentId: string,
 		parentFile: string,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
+	/** Where `parentFile` lives now: its parent's own file when that is still `parentFile`, else where committed moves took it. */
+	resolveSubagentParent(parentId: string, parentFile: string): string;
 	/** Rebase registry paths after a session and its artifacts have physically moved; records the move as committed. */
 	rebaseSessionFiles(source: string, destination: string, onlyTranscript?: boolean): void;
 	/** Remove `id` when it still matches `expected`. */
@@ -563,9 +565,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		parentId: string,
 		parentFile: string,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> {
-		// Only a committed move that recorded this exact file relocates it. A
-		// same-named transcript elsewhere, or a /new that raced startup, never does.
-		const file = this.#movedTranscripts.get(parentFile) ?? parentFile;
+		const file = this.resolveSubagentParent(parentId, parentFile);
 		for (const move of this.#transcriptMoves) {
 			if (belongsToTranscriptTree(file, move.source) || belongsToTranscriptTree(file, move.destination)) {
 				return move.done.then(() => this.reserveSubagentTranscript(parentId, parentFile));
@@ -580,6 +580,17 @@ export class AgentRegistry implements AgentRegistryApi {
 				settled.resolve();
 			},
 		};
+	}
+
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		// A parent that still writes `parentFile` keeps it: a different
+		// conversation can reopen a path an earlier move vacated.
+		const parent = this.#refs.get(parentId);
+		const current = parent?.session ? parent.session.sessionManager?.getSessionFile?.() : parent?.sessionFile;
+		if (current === parentFile) return parentFile;
+		// Only a committed move that recorded this exact file relocates it. A
+		// same-named transcript elsewhere, or a /new that raced startup, never does.
+		return this.#movedTranscripts.get(parentFile) ?? parentFile;
 	}
 
 	rebaseSessionFiles(source: string, destination: string, onlyTranscript = false): void {
