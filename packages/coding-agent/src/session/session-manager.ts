@@ -229,6 +229,19 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 					);
 				},
 			});
+			// A stranded journal's history lives where its route points; the
+			// fork gets those bytes in its own slot, not the occupant there.
+			const entries = await fs.promises.readdir(sourceArtifactsDir, { recursive: true, withFileTypes: true });
+			for (const entry of entries) {
+				if (!entry.isFile() || !entry.name.endsWith(strandedTranscriptRoutePath(".jsonl"))) continue;
+				const slot = path.join(entry.parentPath, entry.name.slice(0, -strandedTranscriptRoutePath("").length));
+				const routed = (await fs.promises.readFile(path.join(entry.parentPath, entry.name), "utf8")).trim();
+				if (!path.isAbsolute(routed) || path.basename(routed) !== path.basename(slot)) continue;
+				const copy = path.join(destinationArtifactsDir, path.relative(sourceArtifactsDir, slot));
+				await fs.promises.copyFile(routed, copy).catch((error: unknown) => {
+					logger.warn("Could not copy a stranded journal into a fork", { routed, error: String(error) });
+				});
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) {

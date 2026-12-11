@@ -1387,8 +1387,8 @@ describe("SessionManager.moveTo", () => {
 			expect(assistants).toHaveLength(2);
 			expect(await fsp.readFile(advisorFile, "utf8")).toBe("unrelated\n");
 
-			// A fork copies the artifacts but not the route: its advisor starts
-			// its own journal instead of appending to the original's.
+			// A fork copies the routed history into its own slot, not the route
+			// or the occupant: its advisor continues a copy of that history.
 			const forked = await root.fork({ copyArtifacts: true });
 			const forkedAdvisor = path.join(forked!.newSessionFile.slice(0, -6), "__advisor.reviewer.jsonl");
 			expect(fs.existsSync(`${forkedAdvisor}.route`)).toBe(false);
@@ -1403,6 +1403,10 @@ describe("SessionManager.moveTo", () => {
 			forkRecorder.record(makeAssistantMessage());
 			await forkRecorder.close();
 			expect(await fsp.readFile(strandedAdvisor)).toEqual(strandedBefore);
+			const forkedTurns = (await loadEntriesFromFile(forkedAdvisor)).filter(
+				entry => entry.type === "message" && entry.message.role === "assistant",
+			);
+			expect(forkedTurns).toHaveLength(3);
 		} finally {
 			await root.close();
 		}
