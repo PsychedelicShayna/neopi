@@ -59,6 +59,47 @@ const bundledHashes = new LRUCache<string, string>({
 	sizeCalculation: (_hash, text) => Math.max(1, text.length * 2),
 });
 const observedAssets = new LRUCache<string, ObservedAsset>({ max: 1024 });
+const validatedIds = new Set<string>();
+const MAX_VALIDATED_IDS = 2048;
+
+/**
+ * Per-microtask-turn caches for filesystem existence/override lookups.
+ * Within one synchronous turn (e.g. resolving dozens of tool/system prompts
+ * back-to-back), no async file write can land between calls; clearing in a
+ * microtask ensures any `await Bun.write` / `await fs.unlink` is observed on
+ * the very next resolution with zero stale TTL window.
+ */
+const turnRootExists = new Map<string, boolean>();
+const turnOverrides = new Map<string, CachedOverride | undefined>();
+let turnCacheFlushScheduled = false;
+
+function scheduleTurnCacheFlush(): void {
+	if (turnCacheFlushScheduled) return;
+	turnCacheFlushScheduled = true;
+	queueMicrotask(() => {
+		turnCacheFlushScheduled = false;
+		turnRootExists.clear();
+		turnOverrides.clear();
+	});
+}
+
+function rootDirectoryExists(root: string, useTurnCache: boolean): boolean {
+	if (useTurnCache) {
+		const cached = turnRootExists.get(root);
+		if (cached !== undefined) return cached;
+	}
+	let exists = false;
+	try {
+		exists = fs.statSync(root).isDirectory();
+	} catch (error) {
+		if (!isEnoent(error) && !isEnotdir(error)) throw error;
+	}
+	if (useTurnCache) {
+		turnRootExists.set(root, exists);
+		scheduleTurnCacheFlush();
+	}
+	return exists;
+}
 
 /** Stable SHA-256 hex digest, shared by manifests and runtime provenance. */
 export function hashPromptAsset(text: string): string {
@@ -70,6 +111,7 @@ export function hashPromptAsset(text: string): string {
 }
 
 function validateId(id: string): void {
+	if (validatedIds.has(id)) return;
 	if (
 		!id ||
 		/[\\:\u0000-\u001f\u007f]/.test(id) ||
@@ -77,9 +119,14 @@ function validateId(id: string): void {
 	) {
 		throw new TypeError(`Prompt asset id must be a safe relative path: ${JSON.stringify(id)}`);
 	}
+	if (validatedIds.size >= MAX_VALIDATED_IDS) validatedIds.clear();
+	validatedIds.add(id);
 }
 
-function readOverride(file: string): CachedOverride | undefined {
+function readOverride(file: string, useTurnCache: boolean): CachedOverride | undefined {
+	if (useTurnCache && turnOverrides.has(file)) {
+		return turnOverrides.get(file);
+	}
 	try {
 		const stat = fs.statSync(file);
 		const cached = overrides.get(file);
@@ -89,8 +136,13 @@ function readOverride(file: string): CachedOverride | undefined {
 			cached.ctime === stat.ctimeMs &&
 			cached.size === stat.size &&
 			cached.ino === stat.ino
-		)
+		) {
+			if (useTurnCache) {
+				turnOverrides.set(file, cached);
+				scheduleTurnCacheFlush();
+			}
 			return cached;
+		}
 		const text = fs.readFileSync(file, "utf8");
 		const entry: CachedOverride = {
 			mtime: stat.mtimeMs,
@@ -103,16 +155,26 @@ function readOverride(file: string): CachedOverride | undefined {
 			warned: false,
 		};
 		overrides.set(file, entry);
+		if (useTurnCache) {
+			turnOverrides.set(file, entry);
+			scheduleTurnCacheFlush();
+		}
 		return entry;
 	} catch (error) {
 		overrides.delete(file);
-		if (isEnoent(error) || isEnotdir(error)) return undefined;
+		if (isEnoent(error) || isEnotdir(error)) {
+			if (useTurnCache) {
+				turnOverrides.set(file, undefined);
+				scheduleTurnCacheFlush();
+			}
+			return undefined;
+		}
 		throw error;
 	}
 }
 
-function bundledAsset(bundled: string): ResolvedPromptAsset {
-	const hash = hashPromptAsset(bundled);
+function bundledAsset(bundled: string, precomputedHash?: string): ResolvedPromptAsset {
+	const hash = precomputedHash ?? hashPromptAsset(bundled);
 	return { text: bundled, source: "bundled", hash, bundledHash: hash };
 }
 
@@ -121,7 +183,7 @@ interface LoadedAsset {
 	entry?: CachedOverride;
 }
 
-function loadAsset(id: string, bundled: string, options: PromptAssetOptions): LoadedAsset {
+function loadAsset(id: string, bundled: string, options: PromptAssetOptions, useTurnCache: boolean): LoadedAsset {
 	validateId(id);
 	const bundledHash = hashPromptAsset(bundled);
 	const roots: { root: string; source: "project" | "user" }[] =
@@ -135,23 +197,24 @@ function loadAsset(id: string, bundled: string, options: PromptAssetOptions): Lo
 					{ root: path.join(options.agentDir ?? getAgentDir(), "builtin-prompts"), source: "user" },
 				];
 	for (const { root, source } of roots) {
+		if (!rootDirectoryExists(root, useTurnCache)) continue;
 		const file = path.join(root, id);
-		const entry = readOverride(file);
+		const entry = readOverride(file, useTurnCache);
 		if (entry) return { asset: { text: entry.text, source, path: file, hash: entry.hash, bundledHash }, entry };
 	}
-	return { asset: bundledAsset(bundled) };
+	return { asset: bundledAsset(bundled, bundledHash) };
 }
 
 /** Read effective template source, including malformed overrides, for inspection and validation. */
 export function inspectPromptAsset(id: string, bundled: string, options: PromptAssetOptions = {}): ResolvedPromptAsset {
-	return loadAsset(id, bundled, options).asset;
+	return loadAsset(id, bundled, options, false).asset;
 }
 
 /** Resolve one whole-file override. The bundled string remains unchanged when no override exists. */
 export function resolvePromptAsset(id: string, bundled: string, options: PromptAssetOptions = {}): ResolvedPromptAsset {
 	const cwd = path.resolve(options.cwd ?? getProjectDir());
 	const agentDir = path.resolve(options.agentDir ?? getAgentDir());
-	const { asset, entry } = loadAsset(id, bundled, { ...options, cwd, agentDir });
+	const { asset, entry } = loadAsset(id, bundled, { ...options, cwd, agentDir }, true);
 	let effective = asset;
 	if (entry && entry.text !== bundled) {
 		if (!entry.checked) {
@@ -187,8 +250,19 @@ export function resolvePromptAsset(id: string, bundled: string, options: PromptA
 }
 
 function recordProvenance(id: string, asset: ResolvedPromptAsset, cwd: string, agentDir: string): void {
+	const key = `${cwd}\0${agentDir}\0${id}`;
+	const existing = observedAssets.get(key);
+	if (
+		existing &&
+		existing.asset.source === asset.source &&
+		existing.asset.path === asset.path &&
+		existing.asset.hash === asset.hash &&
+		existing.asset.bundledHash === asset.bundledHash
+	) {
+		return;
+	}
 	const { text: _text, ...provenance } = asset;
-	observedAssets.set(JSON.stringify([cwd, agentDir, id]), { cwd, agentDir, asset: { id, ...provenance } });
+	observedAssets.set(key, { cwd, agentDir, asset: { id, ...provenance } });
 }
 
 function renderFallback(
