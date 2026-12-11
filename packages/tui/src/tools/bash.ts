@@ -1,7 +1,7 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Component } from "../tui";
 import { getProjectDir, jsonContainerEnd, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
-import { highlightCode, type Theme } from "../theme/theme";
+import { getThemeEpoch, highlightCode, type Theme } from "../theme/theme";
 import { renderStatusLine } from "../render/status-line";
 import { framedToolCard, type ToolCardSnapshot } from "../render/tool-card";
 import { formatOutputPaneLines } from "../render/output-pane";
@@ -516,17 +516,48 @@ function executedScriptArgs(args: BashRenderArgs, details: BashToolDetails | und
 	return details?.cwd === undefined ? args : { ...args, cwd: details.cwd, cdSeparator: details.cdSeparator };
 }
 
+const bashCmdLinesCacheKey = Symbol("bashCmdLinesCache");
+
+interface BashCmdLinesCacheEntry {
+	key: string;
+	themeEpoch: number;
+	lines: string[];
+}
+
+interface BashCmdLinesCacheCarrier {
+	[bashCmdLinesCacheKey]?: BashCmdLinesCacheEntry;
+}
+
+function getOrFormatBashCommandLines(
+	options: RenderResultOptions,
+	renderArgs: BashRenderArgs,
+	uiTheme: Theme,
+): string[] {
+	const carrier = options as BashCmdLinesCacheCarrier;
+	const key = `${renderArgs.cwd ?? ""}\0${renderArgs.cdSeparator ?? ""}\0${renderArgs.command ?? ""}\0${renderArgs.__partialJson ?? ""}`;
+	const themeEpoch = getThemeEpoch();
+	const cached = carrier[bashCmdLinesCacheKey];
+	if (cached && cached.key === key && cached.themeEpoch === themeEpoch) {
+		return cached.lines;
+	}
+	const lines = formatBashCommandLines(renderArgs, uiTheme);
+	carrier[bashCmdLinesCacheKey] = { key, themeEpoch, lines };
+	return lines;
+}
+
+function clearBashCommandLinesCache(options: RenderResultOptions): void {
+	(options as BashCmdLinesCacheCarrier)[bashCmdLinesCacheKey] = undefined;
+}
+
 /** Builds a shell transcript renderer with caller-supplied command labels. */
 export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 	return {
 		renderCall(args: TArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 			const renderArgs = toBashRenderArgs(args, config);
-			// Highlighting the whole (possibly still-streaming) command is the
-			// expensive part: defer it to the first paint, once per component,
-			// so a rebuild that is replaced before painting never pays for it.
-			let cmdLines: string[] | undefined;
+			// Highlighting the command is persisted on `options` across streaming
+			// updateArgs/updateResult rebuilds and dropped on releaseRenderCaches.
 			const dropCommandCache = () => {
-				cmdLines = undefined;
+				clearBashCommandLinesCache(options);
 			};
 			return framedToolCard(
 				uiTheme,
@@ -534,7 +565,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					const presentation = options.shellPresentation;
 					const commandLines = presentation
 						? visualCommandLines(presentation, renderArgs, undefined, uiTheme, contentWidth)
-						: (cmdLines ??= formatBashCommandLines(renderArgs, uiTheme));
+						: getOrFormatBashCommandLines(options, renderArgs, uiTheme);
 					const header =
 						config.showHeader === false
 							? undefined
@@ -577,7 +608,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			args?: TArgs,
 		): Component {
 			const renderArgs = toBashRenderArgs(args, config);
-			let cmdLines: string[] | undefined;
 			const isError = result.isError === true;
 			const isPartial = options.isPartial === true;
 			const success = !isPartial && !isError;
@@ -620,7 +650,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			let cachedTraceKey: string | undefined;
 			let cachedPresentation: ShellVizPresentation | undefined;
 			const dropSnapshot = () => {
-				cmdLines = undefined;
+				clearBashCommandLinesCache(options);
 				cachedSnapshot = undefined;
 				cachedWidth = undefined;
 				cachedPreviewLines = undefined;
@@ -721,6 +751,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 							visual: true,
 							width: contentWidth,
 							styleLine: line => uiTheme.fg("toolOutput", replaceTabs(line)),
+							preservesPlainAsciiWidth: true,
 							uncapSixel: true,
 						},
 						uiTheme,
@@ -746,7 +777,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 									presentation
 										? visualCommandLines(presentation, renderArgs, scriptDetails, uiTheme, contentWidth)
 										: args
-											? (cmdLines ??= formatBashCommandLines(renderArgs, uiTheme))
+											? getOrFormatBashCommandLines(options, renderArgs, uiTheme)
 											: [],
 									uiTheme,
 									{ expanded },
