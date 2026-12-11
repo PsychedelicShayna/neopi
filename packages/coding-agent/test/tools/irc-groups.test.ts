@@ -269,17 +269,22 @@ describe("IRC send options", () => {
 	);
 
 	it.each([
-		{ to: "A", group: "council" },
-		{ to: "", group: "" },
-		{ to: noRecipients, group: " \t" },
-	])("rejects ambiguous or missing destinations without delivery: %j", async destinations => {
+		[{ to: "A", group: "council" }, "to, group"],
+		[{ to: "", group: "" }, "none"],
+		[{ to: noRecipients, group: " \t" }, "none"],
+	] as const)("rejects ambiguous or missing destinations without delivery: %j", async (destinations, given) => {
 		const main = peer("Main", "main");
 		const a = peer("A");
 		const b = peer("B");
 		await main.call({ op: "create", group: "council", members: ["A", "B"] });
 		const sent = await main.call({ op: "send", ...destinations, message: "Hi" });
 		expect(sent.isError).toBe(true);
-		expect(sent.content).toEqual([{ type: "text", text: "Specify either to or group, not both." }]);
+		expect(sent.content).toEqual([
+			{
+				type: "text",
+				text: `Invalid send destination (given: ${given}). Use to, group, session, session + to, or session + group.`,
+			},
+		]);
 		for (const member of [a, b]) {
 			expect(bodies(member.messages)).toEqual([expect.stringContaining("added to IRC group council")]);
 		}

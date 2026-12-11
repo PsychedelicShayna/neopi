@@ -5,6 +5,7 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { IrcBus } from "../irc/bus";
 import { IRC_EVERYONE, type IrcGroupRequest } from "../irc/groups";
 import { executeSend } from "../irc/messaging";
+import { isSessionIrcSelector } from "../irc/session-transport";
 import ircDescription from "../prompts/tools/irc.md" with { type: "text" };
 import type { ToolSession } from ".";
 
@@ -22,22 +23,14 @@ const ircSchema = type({
 		"sessions",
 		"keep",
 	),
-	"to?": type("string | string[]").describe(
-		"send only: peer ID(s) for a direct message. Specify exactly one of to, group, or session",
-	),
-	"session?": type("string").describe(
-		"send only: exact session ID from sessions discovery; sends to that session's primary agent",
-	),
-	"group?": type("string").describe(
-		"Group name without a leading #. send (instead of to), create, add, remove, leave, members, keep; omit otherwise",
-	),
-	"message?": type("string").describe("Text for send or broadcast"),
-	"members?": type("string[]").describe("Peer IDs for create, add, or remove only; omit otherwise"),
-	"reason?": type("string").describe("keep only: why to keep a singleton group longer; omit otherwise"),
-	"replyTo?": type("string").describe("Peer direct send only (not session): message ID being answered"),
-	"progress?": type("boolean").describe(
-		"Direct send only: true marks an interim progress note, not an answer; omit (or false) otherwise",
-	),
+	"to?": type("string | string[]").describe("Peer ID or list of peer IDs"),
+	"session?": type("string").describe("Exact authorized session ID returned by sessions discovery"),
+	"group?": type("string").describe("Case-sensitive group name without a leading #"),
+	"message?": type("string").describe("Message body"),
+	"members?": type("string[]").describe("Existing peer IDs"),
+	"reason?": type("string").describe("Why to keep a singleton group longer"),
+	"replyTo?": type("string").describe("Message ID being answered"),
+	"progress?": type("boolean").describe("True marks an interim note, not an answer"),
 });
 
 type IrcParams = typeof ircSchema.infer;
@@ -69,7 +62,7 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 		const { op, message } = params;
 		const to = (typeof params.to === "string" ? params.to.trim() : params.to?.length) ? params.to : undefined;
 		const group = params.group?.trim() || undefined;
-		const sessionTarget = params.session;
+		const sessionTarget = params.session?.trim() ? params.session : undefined;
 		const members = params.members?.length ? params.members : undefined;
 		const reason = params.reason?.trim() || undefined;
 		const replyTo = params.replyTo?.trim() ? params.replyTo : undefined;
@@ -97,12 +90,32 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 			}
 			case "send": {
 				if (!message?.trim()) return result("A non-empty message is required.", true);
+				if (
+					(to !== undefined && group !== undefined) ||
+					(to === undefined && group === undefined && sessionTarget === undefined)
+				) {
+					const given = [sessionTarget && "session", to && "to", group && "group"].filter(Boolean).join(", ");
+					return result(
+						`Invalid send destination (given: ${given || "none"}). Use to, group, session, session + to, or session + group.`,
+						true,
+					);
+				}
 				if (sessionTarget !== undefined) {
-					if (to !== undefined || group !== undefined)
-						return result("Specify exactly one of to, group, or session.", true);
-					if (!sessionTarget.trim())
-						return result("Specify an exact IRC session ID from sessions discovery.", true);
-					if (replyTo !== undefined) return result("replyTo is not supported for session messages.", true);
+					if (to !== undefined && typeof to !== "string")
+						return result(
+							"With session + to, give one exact peer ID as a string; use session + group for groups.",
+							true,
+						);
+					if (replyTo !== undefined) return result("replyTo is only supported for local direct messages.", true);
+					if (group !== undefined && progress) return result("progress is not supported for group sends.", true);
+					const peer = to?.trim();
+					if (peer !== undefined && !isSessionIrcSelector(peer)) {
+						return result(
+							"Remote peer IDs must use 1–128 ASCII letters, digits, underscores, hyphens, or periods.",
+							true,
+						);
+					}
+					const target = group !== undefined ? { group } : peer !== undefined ? { peer } : undefined;
 					try {
 						const { message: sent, receipt } = await IrcBus.global().sendToSession(
 							senderId,
@@ -110,13 +123,17 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 							message,
 							{
 								progress,
+								target,
 							},
 						);
+						const destination = target
+							? `${"peer" in target ? `peer ${JSON.stringify(target.peer)}` : `group ${JSON.stringify(target.group)}`} in session`
+							: "session";
 						return {
 							content: [
 								{
 									type: "text",
-									text: `Delivered to session ${JSON.stringify(sessionTarget)} (${receipt.outcome}).`,
+									text: `Delivered to ${destination} ${JSON.stringify(sessionTarget)} (${receipt.outcome}).`,
 								},
 							],
 							details: {
@@ -130,8 +147,6 @@ export class IrcTool implements AgentTool<typeof ircSchema, IrcDetails> {
 						return result(text, true, [{ to: sessionTarget, outcome: "failed", error: text }]);
 					}
 				}
-				if ((group === undefined) === (to === undefined))
-					return result("Specify either to or group, not both.", true);
 				if (group !== undefined || to === "all") {
 					if (replyTo !== undefined || progress !== undefined)
 						return result("replyTo and progress apply only to direct messages.", true);

@@ -112,6 +112,52 @@ describe("IRC client feed", () => {
 		expect(plain.filter(line => /^▎beta\s/.test(line))).toHaveLength(2);
 	});
 
+	it("shows distinct remote recipients in the same session's conversation", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		const run = (
+			[
+				{ actingId: "Scout", role: "agent" },
+				{ actingId: "crew", role: "group" },
+			] as const
+		).map<IrcLogEntry>(({ actingId, role }, index) => ({
+			message: {
+				id: `out-${index}`,
+				from: "Main",
+				to: actingId,
+				body: `Message ${index}`,
+				ts: index,
+				remote: { actingId, role, sessionId: "target", primaryId: "Main", direction: "outbound" },
+			},
+			outcome: "injected",
+			broadcast: false,
+		}));
+		const text = new IrcClientFeed()
+			.render(run, 60, 30, false, id => id, false)
+			.map(Bun.stripANSI)
+			.join("\n");
+		expect(text).toContain("Scout (agent)");
+		expect(text).toContain("#crew");
+	});
+
+	it("labels inbound remote DMs to different agents and group sends separately", () => {
+		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
+		const run = [undefined, undefined, "crew"].map<IrcLogEntry>((group, index) => ({
+			message: {
+				...entry(`in-${index}`, "Scout", `Message ${index}`, index).message,
+				to: index === 0 ? "Main" : "Reviewer",
+				group,
+				remote: { actingId: "Scout", role: "agent", sessionId: "source", primaryId: "Main", direction: "inbound" },
+			},
+			outcome: "injected",
+			broadcast: group !== undefined,
+		}));
+		const lines = new IrcClientFeed().render(run, 60, 30, false, id => id, false).map(Bun.stripANSI);
+		expect(lines.filter(line => line.includes("Scout (agent)"))).toHaveLength(3);
+		expect(lines.find(line => line.includes("→ Main"))).toContain("Scout (agent)");
+		expect(lines.find(line => line.includes("→ Reviewer"))).toContain("Scout (agent)");
+		expect(lines.find(line => line.includes("#crew"))).toContain("Scout (agent)");
+	});
+
 	it("counts group separators when following the live edge", () => {
 		setThemeInstance(createTheme(getBuiltinThemes().dark!, { mode: "truecolor" }));
 		const many = Array.from({ length: 6 }, (_, index) =>

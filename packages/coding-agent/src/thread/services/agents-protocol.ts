@@ -7,6 +7,7 @@ import type {
 	IrcLocalMessage,
 	IrcSend,
 	IrcSendOptions,
+	IrcSessionSendOptions,
 	IrcSessionSendResult,
 	IrcWaitFilter,
 	UnansweredSend,
@@ -89,7 +90,7 @@ export type IrcBusProtocol = {
 	send: RpcMethod<[msg: IrcSend, opts?: IrcSendOptions], IrcDeliveryReceipt>;
 	listSessions: RpcMethod<[sender: string], SessionIrcPeer[]>;
 	sendToSession: RpcMethod<
-		[sender: string, sessionId: string, body: string, options?: { progress?: boolean }],
+		[sender: string, sessionId: string, body: string, options?: IrcSessionSendOptions],
 		IrcSessionSendResult
 	>;
 	group: RpcMethod<[sender: string, request: IrcGroupRequest], IrcGroupResult>;

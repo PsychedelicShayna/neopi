@@ -57,7 +57,7 @@ export function bindSessionIrc(session: AgentSession, settings: Settings): () =>
 				scope,
 				isCurrent,
 				canSendFrom: id => bus.canSendFromSession(root, id),
-				receive: (origin, payload) => bus.receiveSessionMessage(root, origin, payload),
+				receive: (origin, payload, reserveWakes) => bus.receiveSessionMessage(root, origin, payload, reserveWakes),
 			});
 			if (session.isSessionTransitioning) await session.waitForSessionTransition();
 			if (!isCurrent()) {
