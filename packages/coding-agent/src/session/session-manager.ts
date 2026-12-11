@@ -49,6 +49,7 @@ import {
 	stripInternalDetailsFields,
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { sessionMessagePersistenceKey } from "./turn-persistence";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
@@ -547,7 +548,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 }
 
 function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
-	return new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime();
+	return Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp);
 }
 
 /**
@@ -605,6 +606,18 @@ export class SessionEntryIndex {
 	// change or rebuild starts a fresh array (the old one is never mutated).
 	#generation = 0;
 	#branchCache: { leaf: string | null | undefined; generation: number; branch: SessionEntry[] } | undefined;
+	#branchMessageKeys:
+		| {
+				leaf: string | null;
+				generation: number;
+				keys: Set<string>;
+				entriesByKey: Map<string, SessionMessageEntry[]>;
+		  }
+		| undefined;
+	#branchCredentialPins:
+		| { leaf: string | null; generation: number; pins: Map<string, { hash: string; lastUsedAt: number }> }
+		| undefined;
+	#branchTtsrRules: { leaf: string | null; generation: number; rules: Set<string> } | undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -614,6 +627,16 @@ export class SessionEntryIndex {
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#branchMessageKeys = undefined;
+		this.#branchCredentialPins = undefined;
+		this.#branchTtsrRules = undefined;
+	}
+
+	/** Invalidate cached active-branch projections after an in-place entry rewrite. */
+	invalidateBranchProjections(): void {
+		this.#branchMessageKeys = undefined;
+		this.#branchCredentialPins = undefined;
+		this.#branchTtsrRules = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -625,27 +648,102 @@ export class SessionEntryIndex {
 
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
+		const previousGeneration = this.#generation;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
 		this.#generation++;
+		const isLinearExtension = isNew && nextLeaf === entry.id && entry.parentId === previousLeaf;
+		const isOffBranchSameLeaf = isNew && nextLeaf !== entry.id && nextLeaf === previousLeaf;
 		const cache = this.#branchCache;
 		if (
-			isNew &&
-			nextLeaf === entry.id &&
+			isLinearExtension &&
+			entry.parentId !== null &&
 			cache !== undefined &&
-			cache.generation === this.#generation - 1 &&
-			cache.leaf === previousLeaf &&
-			entry.parentId === previousLeaf &&
-			entry.parentId !== null
+			cache.generation === previousGeneration &&
+			cache.leaf === previousLeaf
 		) {
 			cache.branch.push(entry);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
+		} else if (
+			isOffBranchSameLeaf &&
+			cache !== undefined &&
+			cache.generation === previousGeneration &&
+			cache.leaf === previousLeaf
+		) {
+			cache.generation = this.#generation;
 		} else {
 			this.#branchCache = undefined;
+		}
+
+		const messageKeys = this.#branchMessageKeys;
+		if (messageKeys !== undefined && messageKeys.generation === previousGeneration && messageKeys.leaf === previousLeaf) {
+			if (isLinearExtension) {
+				messageKeys.leaf = entry.id;
+				messageKeys.generation = this.#generation;
+				if (entry.type === "message") {
+					const key = sessionMessagePersistenceKey(entry.message);
+					if (key !== undefined) {
+						messageKeys.keys.add(key);
+						const existing = messageKeys.entriesByKey.get(key);
+						if (existing) existing.push(entry);
+						else messageKeys.entriesByKey.set(key, [entry]);
+					}
+				}
+			} else if (isOffBranchSameLeaf) {
+				messageKeys.generation = this.#generation;
+			} else {
+				this.#branchMessageKeys = undefined;
+			}
+		} else {
+			this.#branchMessageKeys = undefined;
+		}
+
+		const credentialPins = this.#branchCredentialPins;
+		if (
+			credentialPins !== undefined &&
+			credentialPins.generation === previousGeneration &&
+			credentialPins.leaf === previousLeaf
+		) {
+			if (isLinearExtension) {
+				credentialPins.leaf = entry.id;
+				credentialPins.generation = this.#generation;
+				if (entry.type === "credential_pin") {
+					credentialPins.pins.set(entry.provider, {
+						hash: entry.hash,
+						lastUsedAt: Date.parse(entry.timestamp),
+					});
+				} else if (entry.type === "message" && entry.message.role === "assistant") {
+					const pin = credentialPins.pins.get(entry.message.provider);
+					if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
+				}
+			} else if (isOffBranchSameLeaf) {
+				credentialPins.generation = this.#generation;
+			} else {
+				this.#branchCredentialPins = undefined;
+			}
+		} else {
+			this.#branchCredentialPins = undefined;
+		}
+
+		const ttsrRules = this.#branchTtsrRules;
+		if (ttsrRules !== undefined && ttsrRules.generation === previousGeneration && ttsrRules.leaf === previousLeaf) {
+			if (isLinearExtension) {
+				ttsrRules.leaf = entry.id;
+				ttsrRules.generation = this.#generation;
+				if (entry.type === "ttsr_injection") {
+					for (const name of entry.injectedRules) ttsrRules.rules.add(name);
+				}
+			} else if (isOffBranchSameLeaf) {
+				ttsrRules.generation = this.#generation;
+			} else {
+				this.#branchTtsrRules = undefined;
+			}
+		} else {
+			this.#branchTtsrRules = undefined;
 		}
 
 		const bucket = this.#children.get(entry.parentId);
@@ -695,6 +793,9 @@ export class SessionEntryIndex {
 		this.#leaf = id;
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#branchMessageKeys = undefined;
+		this.#branchCredentialPins = undefined;
+		this.#branchTtsrRules = undefined;
 	}
 
 	/**
@@ -704,6 +805,78 @@ export class SessionEntryIndex {
 	 */
 	detachBranchView(): void {
 		this.#branchCache = undefined;
+		this.#branchMessageKeys = undefined;
+		this.#branchCredentialPins = undefined;
+		this.#branchTtsrRules = undefined;
+	}
+
+	branchMessageKeys(seedBranch?: () => readonly SessionEntry[]): {
+		readonly keys: ReadonlySet<string>;
+		readonly entriesByKey: ReadonlyMap<string, readonly SessionMessageEntry[]>;
+	} {
+		const cache = this.#branchMessageKeys;
+		if (cache !== undefined && cache.generation === this.#generation && cache.leaf === this.#leaf) {
+			return cache;
+		}
+		const keys = new Set<string>();
+		const entriesByKey = new Map<string, SessionMessageEntry[]>();
+		const branch = seedBranch ? seedBranch() : this.branchView();
+		for (const entry of branch) {
+			if (entry.type !== "message") continue;
+			const key = sessionMessagePersistenceKey(entry.message);
+			if (key === undefined) continue;
+			keys.add(key);
+			const existing = entriesByKey.get(key);
+			if (existing) existing.push(entry);
+			else entriesByKey.set(key, [entry]);
+		}
+		const next = { leaf: this.#leaf, generation: this.#generation, keys, entriesByKey };
+		this.#branchMessageKeys = next;
+		return next;
+	}
+
+	#ensureCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
+		const cache = this.#branchCredentialPins;
+		if (cache !== undefined && cache.generation === this.#generation && cache.leaf === this.#leaf) {
+			return cache.pins;
+		}
+		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
+		for (const entry of this.branchView()) {
+			if (entry.type === "credential_pin") {
+				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: Date.parse(entry.timestamp) });
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
+				const pin = pins.get(entry.message.provider);
+				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
+			}
+		}
+		this.#branchCredentialPins = { leaf: this.#leaf, generation: this.#generation, pins };
+		return pins;
+	}
+
+	credentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
+		const copy = new Map<string, { hash: string; lastUsedAt: number }>();
+		for (const [provider, pin] of this.#ensureCredentialPins()) {
+			copy.set(provider, { hash: pin.hash, lastUsedAt: pin.lastUsedAt });
+		}
+		return copy;
+	}
+
+	credentialPinHash(provider: string): string | undefined {
+		return this.#ensureCredentialPins().get(provider)?.hash;
+	}
+
+	injectedTtsrRules(): string[] {
+		const cache = this.#branchTtsrRules;
+		if (cache !== undefined && cache.generation === this.#generation && cache.leaf === this.#leaf) {
+			return [...cache.rules];
+		}
+		const rules = new Set<string>();
+		for (const entry of this.branchView()) {
+			if (entry.type !== "ttsr_injection") continue;
+			for (const name of entry.injectedRules) rules.add(name);
+		}
+		this.#branchTtsrRules = { leaf: this.#leaf, generation: this.#generation, rules };
+		return [...rules];
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
@@ -767,8 +940,12 @@ export class SessionEntryIndex {
 		const stack = [...roots];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
-			node.children.sort(orderedByTimestamp);
-			stack.push(...node.children);
+			if (node.children.length > 1) {
+				node.children.sort(orderedByTimestamp);
+			}
+			for (let i = 0; i < node.children.length; i++) {
+				stack.push(node.children[i]);
+			}
 		}
 
 		return roots;
@@ -4019,6 +4196,7 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#bodyRevision++;
+		this.#index.invalidateBranchProjections();
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
 	}
@@ -4085,12 +4263,7 @@ export class SessionManager {
 
 	/** All unique TTSR rule names injected on the current branch (root → leaf). */
 	getInjectedTtsrRules(): string[] {
-		const names = new Set<string>();
-		for (const entry of this.getBranch()) {
-			if (entry.type !== "ttsr_injection") continue;
-			for (const name of entry.injectedRules) names.add(name);
-		}
-		return [...names];
+		return this.#index.injectedTtsrRules();
 	}
 
 	/** Append a credential pin recording which OAuth account served `provider`. */
@@ -4116,16 +4289,22 @@ export class SessionManager {
 	 * the last turn seeds a warm sticky instead of a stale one.
 	 */
 	getCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
-		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
-		for (const entry of this.getBranch()) {
-			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				const pin = pins.get(entry.message.provider);
-				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-			}
-		}
-		return pins;
+		return this.#index.credentialPins();
+	}
+
+	/** Latest credential pin hash for `provider` on the current branch, without allocating a map copy. */
+	getCredentialPinHash(provider: string): string | undefined {
+		return this.#index.credentialPinHash(provider);
+	}
+
+	/** Incremental set of message persistence keys currently on the active branch. */
+	getBranchMessageKeys(): ReadonlySet<string> {
+		return this.#index.branchMessageKeys(() => this.getBranchView()).keys;
+	}
+
+	/** Persisted message entries on the active branch matching `key`, in branch order. */
+	getBranchMessagesByPersistenceKey(key: string): readonly SessionMessageEntry[] | undefined {
+		return this.#index.branchMessageKeys(() => this.getBranchView()).entriesByKey.get(key);
 	}
 
 	getLeafId(): string | null {
@@ -4152,7 +4331,7 @@ export class SessionManager {
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
+		const branch = this.#index.branchView();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.type !== "model_change") continue;
@@ -4220,6 +4399,7 @@ export class SessionManager {
 	 */
 	buildSessionContext(options?: BuildSessionContextOptions): SessionContext {
 		return buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+			branch: this.#index.branchView(),
 			resolveFrameData: data => this.resolveFrameData(data),
 			...options,
 		});
@@ -4247,7 +4427,10 @@ export class SessionManager {
 			entry.message = sanitized;
 			changed = true;
 		}
-		if (changed) this.#bodyRevision++;
+		if (changed) {
+			this.#bodyRevision++;
+			this.#index.invalidateBranchProjections();
+		}
 		return changed;
 	}
 
@@ -4440,17 +4623,19 @@ export class SessionManager {
 		};
 
 		const labels: LabelEntry[] = [];
+		const usedIds = new Set<string>(keptIds);
 		let parentId = entriesToKeep[entriesToKeep.length - 1]?.id ?? null;
 		for (const carried of labelsToCarry) {
 			const labelEntry: LabelEntry = {
 				type: "label",
-				id: generateId(new Set([...keptIds, ...labels.map(entry => entry.id)])),
+				id: generateId(usedIds),
 				parentId,
 				timestamp: nowIso(),
 				runtime: currentRuntimeIdentity(),
 				targetId: carried.targetId,
 				label: carried.label,
 			};
+			usedIds.add(labelEntry.id);
 			labels.push(labelEntry);
 			parentId = labelEntry.id;
 		}

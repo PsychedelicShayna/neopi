@@ -69,7 +69,7 @@ export function recordCredentialPin(
 	const identity = authStorage.oauth.identity(provider, sessionId);
 	if (!identity) return;
 	const hash = credentialPinHash(provider, identity);
-	if (!hash || sessionManager.getCredentialPins().get(provider)?.hash === hash) return;
+	if (!hash || sessionManager.getCredentialPinHash(provider) === hash) return;
 	sessionManager.appendCredentialPin(provider, hash);
 }
 
