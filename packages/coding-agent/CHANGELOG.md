@@ -19,6 +19,7 @@
 ### Added
 
 - Live mode tells the main agent, on its next turn and with its first handoff, that a voice call started and it is the backend for an unseen voice agent. Turn it off with **Live Mode Notice**, or edit the `live/backend-notice.md` prompt.
+- Live mode: when a pending handoff has already claimed an utterance and that utterance then finalizes with the block keyword, only that utterance leaves the handoff and the rest is still delivered. Before, the whole handoff was dropped. This applies under both delegation timings.
 - **Live Delegation Envelope** sets the template each live handoff is wrapped in, with `{{input}}`, `{{delta}}`, `{{userdelta}}` and `{{agentdelta}}`; tag names are free text and `{{#if delta}}` skips empty sections.
 - **Live Delegation Timing** can wait until the voice agent finishes speaking before handing off, so the handoff carries its whole reply. Speaking over it cancels the handoff and keeps your words in the composer (**Live Barge-In Cancels Handoff**); bracketed noises like `[laugh]` don't count.
 - Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
