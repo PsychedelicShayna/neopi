@@ -2143,71 +2143,97 @@ export function replaysEncryptedReasoning(input: ResponseInput | string | undefi
  * `input_text` carrying `<|channel|>analysis` still reaches gpt-5.x raw (#6913).
  * Callers gate on {@link isHarmonyDialectModel}. Items are copied, not mutated.
  */
+function escapeInputTextParts<T extends { type: string }>(parts: T[]): T[] {
+	let next: T[] | undefined;
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
+		if (part.type !== "input_text" || !("text" in part) || typeof part.text !== "string") continue;
+		const escaped = escapeHarmonyControlTokens(part.text);
+		if (escaped !== part.text) {
+			next ??= parts.slice();
+			next[i] = { ...part, text: escaped } as T;
+		}
+	}
+	return next ?? parts;
+}
+
 export function escapeReplayedControlTokens(items: ResponseInput): ResponseInput {
-	return items.map(item => {
+	let result: ResponseInput | undefined;
+	for (let i = 0; i < items.length; i++) {
+		const item = items[i];
+		let updated: ResponseInput[number] = item;
 		if (item.type === "function_call_output") {
-			return typeof item.output === "string"
-				? { ...item, output: escapeHarmonyControlTokens(item.output) }
-				: {
-						...item,
-						output: item.output.map(part =>
-							part.type === "input_text" ? { ...part, text: escapeHarmonyControlTokens(part.text) } : part,
-						),
-					};
-		}
-		if (item.type === "custom_tool_call_output") {
-			return typeof item.output === "string"
-				? { ...item, output: escapeHarmonyControlTokens(item.output) }
-				: {
-						...item,
-						output: item.output.map(part =>
-							part.type === "input_text" ? { ...part, text: escapeHarmonyControlTokens(part.text) } : part,
-						),
-					};
-		}
-		if (item.type === "function_call") {
-			return typeof item.arguments === "string"
-				? { ...item, arguments: escapeHarmonyControlTokensInJson(item.arguments) }
-				: item;
-		}
-		if (item.type === "custom_tool_call") {
-			return typeof item.input === "string" ? { ...item, input: escapeHarmonyControlTokens(item.input) } : item;
-		}
-		// EasyInputMessage may omit `type` (`{ role, content }`); the responses
-		// server persists it verbatim, so treat missing type as a message too.
-		const isTypedMessage = item.type === "message" || item.type === undefined;
-		if (!isTypedMessage || !("role" in item) || !("content" in item)) return item;
-		if (item.role === "assistant") {
-			// Assistant output text is model-owned but equally capable of carrying
-			// control tokens as data. `status` discriminates ResponseOutputMessage.
-			if ("status" in item && Array.isArray(item.content)) {
-				return {
-					...item,
-					content: item.content.map(part =>
-						part.type === "output_text"
-							? { ...part, text: escapeHarmonyControlTokens(part.text) }
-							: part.type === "refusal"
-								? { ...part, refusal: escapeHarmonyControlTokens(part.refusal) }
-								: part,
-					),
-				};
+			if (typeof item.output === "string") {
+				const escaped = escapeHarmonyControlTokens(item.output);
+				if (escaped !== item.output) updated = { ...item, output: escaped };
+			} else {
+				const escapedParts = escapeInputTextParts(item.output);
+				if (escapedParts !== item.output) updated = { ...item, output: escapedParts };
 			}
-			return item;
+		} else if (item.type === "custom_tool_call_output") {
+			if (typeof item.output === "string") {
+				const escaped = escapeHarmonyControlTokens(item.output);
+				if (escaped !== item.output) updated = { ...item, output: escaped };
+			} else {
+				const escapedParts = escapeInputTextParts(item.output);
+				if (escapedParts !== item.output) updated = { ...item, output: escapedParts };
+			}
+		} else if (item.type === "function_call") {
+			if (typeof item.arguments === "string") {
+				const escaped = escapeHarmonyControlTokensInJson(item.arguments);
+				if (escaped !== item.arguments) updated = { ...item, arguments: escaped };
+			}
+		} else if (item.type === "custom_tool_call") {
+			if (typeof item.input === "string") {
+				const escaped = escapeHarmonyControlTokens(item.input);
+				if (escaped !== item.input) updated = { ...item, input: escaped };
+			}
+		} else {
+			// EasyInputMessage may omit `type` (`{ role, content }`); the responses
+			// server persists it verbatim, so treat missing type as a message too.
+			const isTypedMessage = item.type === "message" || item.type === undefined;
+			if (isTypedMessage && "role" in item && "content" in item) {
+				if (item.role === "assistant") {
+					// Assistant output text is model-owned but equally capable of carrying
+					// control tokens as data. `status` discriminates ResponseOutputMessage.
+					if ("status" in item && Array.isArray(item.content)) {
+						let nextContent: typeof item.content | undefined;
+						for (let j = 0; j < item.content.length; j++) {
+							const part = item.content[j];
+							if (part.type === "output_text") {
+								const escaped = escapeHarmonyControlTokens(part.text);
+								if (escaped !== part.text) {
+									nextContent ??= item.content.slice();
+									nextContent[j] = { ...part, text: escaped };
+								}
+							} else if (part.type === "refusal") {
+								const escaped = escapeHarmonyControlTokens(part.refusal);
+								if (escaped !== part.refusal) {
+									nextContent ??= item.content.slice();
+									nextContent[j] = { ...part, refusal: escaped };
+								}
+							}
+						}
+						if (nextContent) updated = { ...item, content: nextContent };
+					}
+				} else {
+					const content = item.content;
+					if (typeof content === "string") {
+						const escaped = escapeHarmonyControlTokens(content);
+						if (escaped !== content) updated = { ...item, content: escaped };
+					} else if (Array.isArray(content)) {
+						const escapedParts = escapeInputTextParts(content);
+						if (escapedParts !== content) updated = { ...item, content: escapedParts };
+					}
+				}
+			}
 		}
-		const content = item.content;
-		if (typeof content === "string") {
-			return { ...item, content: escapeHarmonyControlTokens(content) };
+		if (updated !== item) {
+			result ??= items.slice();
+			result[i] = updated;
 		}
-		if (Array.isArray(content)) {
-			return {
-				...item,
-				content: content.map(part =>
-					part.type === "input_text" ? { ...part, text: escapeHarmonyControlTokens(part.text) } : part,
-				),
-			};
-		}
-		return item;
-	});
+	}
+	return result ?? items;
 }
 
 /**

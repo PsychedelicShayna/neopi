@@ -5409,10 +5409,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
 		// then applies secret obfuscation to the remaining outbound context.
+		// Track the just-obfuscated array across the immediate handoff into
+		// transformModelContext so normal turns do not scan full history twice.
+		let lastConvertObfuscated: Message[] | undefined;
 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
 			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages));
-			if (!obfuscator?.hasSecrets()) return converted;
-			return obfuscateMessages(obfuscator, converted);
+			if (!obfuscator?.hasSecrets()) {
+				lastConvertObfuscated = undefined;
+				return converted;
+			}
+			const obfuscated = obfuscateMessages(obfuscator, converted);
+			lastConvertObfuscated = obfuscated;
+			return obfuscated;
 		};
 
 		const transformContext = async (messages: AgentMessage[], signal?: AbortSignal) => {
@@ -5463,7 +5471,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			transformModel: Model,
 			reminder: DateCwdReminderInjector,
 		): Promise<Context> => {
-			let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+			const alreadyObfuscated = lastConvertObfuscated !== undefined && context.messages === lastConvertObfuscated;
+			lastConvertObfuscated = undefined;
+			let transformed = obfuscator && !alreadyObfuscated ? obfuscateProviderContext(obfuscator, context) : context;
 			// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 			transformed = capArchiveFrameBytes(transformed, transformModel);
 			transformed = await snapcompactInline.transform(transformed, transformModel);

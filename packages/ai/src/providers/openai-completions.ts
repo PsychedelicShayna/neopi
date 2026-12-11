@@ -2824,6 +2824,8 @@ export function convertMessages(
 				hasReasoningField = true;
 			}
 			if (toolCalls.length > 0) {
+				let messageSignatureApplied = false;
+				const reasoningDetails: unknown[] = [];
 				assistantMsg.tool_calls = toolCalls.map((tc, toolCallIndex) => {
 					const toolCallId = ensureToolCallId(tc.id, `${i}:${toolCallIndex}:${tc.name}`, msg);
 					rememberToolCallId(tc.id, toolCallId);
@@ -2837,21 +2839,19 @@ export function convertMessages(
 					};
 					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(tc.thoughtSignature));
 					const extraContent = getGeminiThoughtSignatureExtraContent(stored?.perCall);
-					if (extraContent) replayedToolCall.extra_content = extraContent;
+					if (extraContent) {
+						replayedToolCall.extra_content = extraContent;
+					} else if (stored?.perCall !== undefined) {
+						reasoningDetails.push(stored.perCall);
+					}
+					if (!messageSignatureApplied) {
+						const messageSignature = getGeminiMessageThoughtSignature(stored?.message);
+						if (messageSignature) {
+							assistantMsg[messageSignature.field] = messageSignature.signature;
+							messageSignatureApplied = true;
+						}
+					}
 					return replayedToolCall;
-				});
-				for (const toolCall of toolCalls) {
-					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(toolCall.thoughtSignature));
-					const messageSignature = getGeminiMessageThoughtSignature(stored?.message);
-					if (!messageSignature) continue;
-					assistantMsg[messageSignature.field] = messageSignature.signature;
-					break;
-				}
-				const reasoningDetails = toolCalls.flatMap(tc => {
-					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(tc.thoughtSignature));
-					const perCall = stored?.perCall;
-					if (perCall === undefined || getGeminiThoughtSignatureExtraContent(perCall)) return [];
-					return [perCall];
 				});
 				if (reasoningDetails.length > 0) {
 					assistantMsg.reasoning_details = reasoningDetails;

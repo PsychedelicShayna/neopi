@@ -233,26 +233,35 @@ function promptBlocksContain(sourceBlocks: string[], ruleBlocks: string[]): bool
 	return false;
 }
 
-function promptSourceContainsRule(source: string | null | undefined, ruleContent: string): boolean {
-	return promptBlocksContain(splitComparablePromptBlocks(source), splitComparablePromptBlocks(ruleContent));
-}
-
 function dedupeAlwaysApplyRules(
 	alwaysApplyRules: AlwaysApplyRule[] | undefined,
 	promptSources: Array<string | null | undefined>,
 ): AlwaysApplyRule[] {
 	if (!alwaysApplyRules || alwaysApplyRules.length === 0) return [];
 
-	return alwaysApplyRules.filter(
-		rule => !promptSources.some(source => promptSourceContainsRule(source, rule.content)),
-	);
+	const sourceBlockLists: string[][] = [];
+	for (const source of promptSources) {
+		const blocks = splitComparablePromptBlocks(source);
+		if (blocks.length > 0) sourceBlockLists.push(blocks);
+	}
+	if (sourceBlockLists.length === 0) return alwaysApplyRules;
+
+	return alwaysApplyRules.filter(rule => {
+		const ruleBlocks = splitComparablePromptBlocks(rule.content);
+		if (ruleBlocks.length === 0) return true;
+		return !sourceBlockLists.some(sourceBlocks => promptBlocksContain(sourceBlocks, ruleBlocks));
+	});
 }
 
 function dedupePromptSource(source: string | null | undefined, otherSources: Array<string | null | undefined>): string {
 	const resolvedSource = firstNonEmpty(source);
 	if (!resolvedSource) return "";
 
-	return otherSources.some(otherSource => promptSourceContainsRule(otherSource, resolvedSource)) ? "" : resolvedSource;
+	const resolvedBlocks = splitComparablePromptBlocks(resolvedSource);
+	if (resolvedBlocks.length === 0) return resolvedSource;
+	return otherSources.some(otherSource => promptBlocksContain(splitComparablePromptBlocks(otherSource), resolvedBlocks))
+		? ""
+		: resolvedSource;
 }
 
 function firstNonEmpty(...values: (string | undefined | null)[]): string | null {
