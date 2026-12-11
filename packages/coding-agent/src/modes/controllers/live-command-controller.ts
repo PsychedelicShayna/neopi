@@ -26,7 +26,11 @@ import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-pr
 import type { RpcLiveStartOptions } from "../rpc/rpc-live";
 
 import {
+	cfgLiveBackendNotice,
 	cfgLiveBlockDelegateKeyword,
+	cfgLiveDelegationBargeIn,
+	cfgLiveDelegationEnvelope,
+	cfgLiveDelegationTiming,
 	cfgLiveDelegationDelivery,
 	cfgLiveForceDelegateKeyword,
 	cfgLiveForceUtteranceKeyword,
@@ -356,10 +360,13 @@ export class LiveCommandController {
 				const settings = settingsSource.get();
 				return message.customType === "irc:relay" ? settings.ircPeers : settings.ircPrimary;
 			},
-			includeVoiceNote: () => settingsSource.get().includeVoiceNote,
 			// The local microphone's dictation owns its words; a caller-owned WebRTC peer has its own audio.
 			...(remote?.sdpOffer ? {} : { dictationRecording: () => this.#ctx.composerDictationRecording }),
 			delegationDelivery: () => cfgLiveDelegationDelivery.get(this.#ctx.settings),
+			liveModeNotice: () => cfgLiveBackendNotice.get(this.#ctx.settings),
+			delegationEnvelope: () => cfgLiveDelegationEnvelope.get(this.#ctx.settings),
+			delegationTiming: () => cfgLiveDelegationTiming.get(this.#ctx.settings),
+			delegationBargeIn: () => cfgLiveDelegationBargeIn.get(this.#ctx.settings),
 			delegationKeywords: () => ({
 				suppress: cfgLiveSuppressDelegateKeyword.get(this.#ctx.settings),
 				force: cfgLiveForceUtteranceKeyword.get(this.#ctx.settings),

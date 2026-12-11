@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
+import { envelopeTemplateProblems } from "./handoff-transcript";
 import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
 import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
@@ -84,6 +85,69 @@ export const cfgLiveDelegationDelivery = register({
 			{ value: "followUp", label: "Queue as follow-up" },
 			{ value: "interrupt", label: "Interrupt and restart" },
 		],
+	},
+});
+
+export const cfgLiveBackendNotice = register({
+	id: "live.backendNotice",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Mode Notice",
+		description:
+			"Tell the main agent on its next turn that a voice call started and it is the backend for an unseen voice agent. Edit the text in the live/backend-notice.md prompt.",
+	},
+});
+
+export const cfgLiveDelegationEnvelope = register({
+	id: "live.delegationEnvelope",
+	type: "string",
+	default: undefined,
+	validate: value => {
+		if (typeof value !== "string" || !value.trim()) return;
+		const problems = envelopeTemplateProblems(value);
+		if (problems.length) throw new Error(`live.delegationEnvelope is not a usable envelope: ${problems.join(", ")}`);
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Delegation Envelope",
+		description:
+			"Template that defines each handoff. Variables: {{input}} (request), {{delta}} (exchange), {{userdelta}}, {{agentdelta}}. Tag names are arbitrary. Blank uses the default.",
+	},
+});
+
+export const cfgLiveDelegationTiming = register({
+	id: "live.delegationTiming",
+	type: "enum",
+	values: ["immediate", "after-speech"],
+	default: "immediate",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Delegation Timing",
+		description:
+			"Hand off as soon as the voice agent delegates, or wait until it finishes speaking so the handoff carries everything it said.",
+		options: [
+			{ value: "immediate", label: "Immediately (default)" },
+			{ value: "after-speech", label: "After the voice agent finishes speaking" },
+		],
+	},
+});
+
+export const cfgLiveDelegationBargeIn = register({
+	id: "live.delegationBargeIn",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Barge-In Cancels Handoff",
+		description:
+			"While a handoff waits for the voice agent to finish, speaking over it cancels the handoff. Your words stay in the composer. Noises like [laugh] don't count.",
+		condition: "liveAfterSpeech",
 	},
 });
 

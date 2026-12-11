@@ -4,7 +4,7 @@
  * only explicit interrupt delivery suppresses an obsolete aborted settle.
  */
 
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +15,15 @@ import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
 import { setMessageEntryId } from "../src/session/message-entry-ids";
-import { type LiveDelegationDelivery, LiveSessionController, type LiveTranscript } from "../src/live/controller";
+import {
+	type LiveDelegationDelivery,
+	LiveSessionController,
+	type LiveSessionControllerOptions,
+	type LiveTranscript,
+	SPEECH_HOLD_IDLE_MS,
+	SPEECH_ONSET_GRACE_MS,
+	SPEECH_SETTLE_MS,
+} from "../src/live/controller";
 import { LiveIngest } from "../src/live/ingest";
 import { LIVE_INGEST_DEFAULTS, type LiveIngestSettingsSource } from "../src/live/ingest-settings";
 import { OUTPUT_RELEASE_MS } from "../src/live/output-activity";
@@ -102,6 +110,7 @@ function crewMessage(id: string, from: string, message: string): AgentSessionEve
 
 interface DeliveryControl {
 	content: string;
+	details?: unknown;
 	options?: { triggerTurn?: boolean; deliverAs?: string; steeringInterruptMode?: string };
 	accepted: boolean;
 	cancelled: boolean;
@@ -130,6 +139,7 @@ interface Harness {
 	fireOutputLevel(level: number): void;
 	fireMicrophone(samples: Float32Array): void;
 	fireLive(event: LiveServerEvent): void;
+	fireDeliveryNotice(notice: { kind: "gap"; since: number } | { kind: "failed" } | { kind: "restored" }): void;
 	fireSession(event: AgentSessionEvent): void;
 	setStreaming(value: boolean): void;
 	setToolRunning(kind: "bash" | "eval", value: boolean): void;
@@ -156,6 +166,10 @@ function makeHarness(options?: {
 	relayGates?: () => { reasoning: boolean; progress: boolean; finalAnswers: boolean };
 	onInstructions?: (instructions: string) => void;
 	dictationRecording?: () => boolean;
+	/** Further controller options, such as delegation timing or the live-mode notice. */
+	extra?: Partial<LiveSessionControllerOptions>;
+	/** The session's context messages, read for live-mode notice delivery. */
+	messages?: AgentMessage[];
 }): Harness {
 	const sent: LiveClientMessage[] = [];
 	const aborts: Array<Record<string, unknown>> = [];
@@ -174,7 +188,13 @@ function makeHarness(options?: {
 	let bashRunning = false;
 	let evalRunning = false;
 	let sessionSubscriber: ((event: AgentSessionEvent) => void) | undefined;
-	let liveCallbacks: { onEvent(event: LiveServerEvent): void; onOutputLevel(level: number): void } | undefined;
+	let liveCallbacks:
+		| {
+				onEvent(event: LiveServerEvent): void;
+				onOutputLevel(level: number): void;
+				onDeliveryNotice?(notice: { kind: "gap"; since: number } | { kind: "failed" } | { kind: "restored" }): void;
+		  }
+		| undefined;
 	const artifactPath =
 		options && "artifactPath" in options
 			? options.artifactPath
@@ -189,10 +209,12 @@ function makeHarness(options?: {
 			},
 		},
 		modelRegistry: { authStorage: {} },
+		messages: options?.messages ?? [],
 		settings: Settings.isolated(),
 		sessionId: "live-race-test",
 		sessionManager: {
 			getCwd: () => process.cwd(),
+			getSessionId: () => "live-race-test",
 			allocateArtifactPath: async () => (artifactPath ? { id: "t", path: artifactPath } : {}),
 		},
 		subscribe(callback: (event: AgentSessionEvent) => void) {
@@ -217,6 +239,7 @@ function makeHarness(options?: {
 			streaming = false;
 			return gate.promise;
 		},
+		withdrawNextTurnMessages: () => false,
 		sendCustomMessageWithReceipt(
 			message: { content: string; details?: unknown },
 			deliveryOptions?: DeliveryControl["options"],
@@ -225,6 +248,7 @@ function makeHarness(options?: {
 			const completedGate = deferred<boolean>();
 			const delivery: DeliveryControl = {
 				content: message.content,
+				details: message.details,
 				options: deliveryOptions,
 				accepted: false,
 				cancelled: false,
@@ -309,6 +333,7 @@ function makeHarness(options?: {
 		ircRelayAllowed: options?.ircRelayAllowed,
 		relayGates: options?.relayGates,
 		dictationRecording: options?.dictationRecording,
+		...options?.extra,
 		extractAssistantText: message => (message as unknown as { testText?: string }).testText ?? "",
 		createTransport: transportOptions => {
 			options?.onInstructions?.(transportOptions.instructions);
@@ -330,7 +355,7 @@ function makeHarness(options?: {
 					return true;
 				},
 				playbackQueueStats() {
-					return options?.playbackQueue ?? { queuedMs: 0, droppedMs: 0 };
+					return options?.playbackQueue;
 				},
 			};
 		},
@@ -356,6 +381,7 @@ function makeHarness(options?: {
 		fireOutputLevel: level => liveCallbacks?.onOutputLevel(level),
 		fireMicrophone: samples => microphoneCallback?.(null, samples),
 		fireLive: event => liveCallbacks?.onEvent(event),
+		fireDeliveryNotice: notice => liveCallbacks?.onDeliveryNotice?.(notice),
 		fireSession: event => sessionSubscriber?.(event),
 		setStreaming: value => {
 			streaming = value;
@@ -1041,6 +1067,7 @@ describe("operator-owned live floor", () => {
 		Object.assign(h.session, {
 			settings: Settings.isolated({
 				"live.holdMode": true,
+				"live.backendNotice": false,
 				"live.submitKeyword": "thanks",
 				"live.submitSilenceMs": 5,
 			}),
@@ -2959,5 +2986,1746 @@ describe("live voice backlog bounds", () => {
 				playbackDroppedMs: 4000,
 			}),
 		]);
+	});
+});
+
+/**
+ * `after-speech` timing. Held handoff states: onset (delegate seen, voice agent silent) → speaking
+ * → settling (operator words may still finish) → released (interrupt, snapshot and send run once).
+ * Barge-in with real words cancels; call end drops the hold without any delivery.
+ */
+describe("after-speech delegation timing", () => {
+	// Hold deadlines (grace, settle, drain, quiet floor) run on fake time.
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+	/** Advance fake time in small steps, letting promises settle between timers. */
+	async function wait(ms: number): Promise<void> {
+		for (let elapsed = 0; elapsed < ms; elapsed += 10) {
+			vi.advanceTimersByTime(Math.min(10, ms - elapsed));
+			await settle();
+		}
+	}
+	function afterSpeech(
+		extra: Partial<LiveSessionControllerOptions> = {},
+		options: Parameters<typeof makeHarness>[0] = {},
+	) {
+		return makeHarness({ ...options, extra: { delegationTiming: () => "after-speech", ...extra } });
+	}
+	function results(h: Harness, id: string): string[] {
+		return h.sent.flatMap(message =>
+			message.type === "delegation.context.append" && message.delegation_item_id === id
+				? [message.content.map(item => item.text).join("")]
+				: [],
+		);
+	}
+	function handoffs(h: Harness): DeliveryControl[] {
+		return h.deliveries.filter(delivery => delivery.options?.triggerTurn !== false);
+	}
+
+	it("holds a delegate made before the voice agent speaks until its turn.done, carrying the whole utterance", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-1", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "I'll hand" } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "output_transcript.added", item: { text: " that off. Let" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "I'll hand that off. Let me know." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(handoffs(h)).toHaveLength(1);
+		expect(handoffs(h)[0]!.content).toBe(
+			"<realtime_delegation>\n  <input>fix the cache</input>\n  <transcript_delta>user: fix the cache\nassistant: I'll hand that off. Let me know.</transcript_delta>\n</realtime_delegation>",
+		);
+		await h.controller.stop();
+	});
+
+	it("holds a delegate made while the voice agent is already speaking", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "On it" } });
+		h.fireLive(delegation("held-2", ""));
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "On it, handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it.each(["audio before delegate", "delegate before audio"] as const)(
+		"treats wire audio as the voice agent speaking when no transcript or output level arrives (%s)",
+		async order => {
+			const h = afterSpeech();
+			await h.controller.start();
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+			if (order === "audio before delegate") h.fireLive({ type: "output_audio.delta", audio: "AAAA" });
+			h.fireLive(delegation("held-audio", ""));
+			if (order === "delegate before audio") h.fireLive({ type: "output_audio.delta", audio: "AAAA" });
+			await wait(SPEECH_ONSET_GRACE_MS + 50);
+			expect(h.prompts).toEqual([]);
+			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+			await settle();
+			expect(h.prompts).toEqual(["fix the cache"]);
+			await h.controller.stop();
+		},
+	);
+
+	it("drops a held handoff when the server reports an error, without delivery, abort or result", async () => {
+		const h = afterSpeech({ delegationDelivery: () => "interrupt" });
+		await h.controller.start();
+		h.setStreaming(true);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-error", ""));
+		h.fireLive({ type: "error", message: "sideband lost" });
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		await settle();
+		expect(handoffs(h)).toEqual([]);
+		expect(h.aborts).toHaveLength(0);
+		expect(results(h, "held-error")).toEqual([]);
+		expect(h.sentSpeech).toEqual([]);
+	});
+
+	it("releases after the onset grace when the voice agent never speaks", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-silent", ""));
+		await settle();
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not wait for a playback tail after the voice agent's turn already ended", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireOutputLevel(0.5);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Sure." } });
+		h.fireLive(delegation("after-final", ""));
+		await settle();
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it('cancels on a spoken "No" over the voice agent, keeps the words, and tells the voice model', async () => {
+		const h = afterSpeech({ delegationDelivery: () => "interrupt" });
+		await h.controller.start();
+		h.setStreaming(true);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-no", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "held-no").join("")).toContain('"Delegation Cancelled"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing that off." } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(h.aborts).toHaveLength(0);
+		expect(h.sentSpeech).toEqual([]);
+		expect(h.controller.pendingUserTurnCount()).toBe(2);
+		await h.controller.stop();
+	});
+
+	it("ignores bracketed non-speech while held and releases at the utterance end", async () => {
+		const h = afterSpeech({ delegationDelivery: () => "interrupt" });
+		await h.controller.start();
+		h.setStreaming(true);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-noise", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "[la" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "ugh] [noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[laugh] [noise]" } });
+		await settle();
+		expect(h.aborts).toHaveLength(0);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing that off." } });
+		await settle();
+		expect(h.aborts).toHaveLength(1);
+		h.nextAbort().resolve();
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "held-noise")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not treat the claimed request's own final as an interruption", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "input_transcript.added", item: { text: "fix the" } });
+		h.fireLive(delegation("held-claim", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Okay" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Okay, handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "held-claim")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("settles overlapping speech at the utterance end and cancels once it holds words", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-settle", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "wait, not that" } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "held-settle").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("releases after the settle window when overlapping speech never becomes words", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-quiet", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 50);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("counts dictated composer words as barge-in", async () => {
+		let recording = false;
+		const h = afterSpeech({}, { dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-dictation", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		recording = true;
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		recording = false;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "held-dictation").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("with barge-in off, keeps holding over speech and hands off at the utterance end", async () => {
+		const h = afterSpeech({ delegationBargeIn: () => false });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-off", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "held-off")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("answers a second delegate without new words as pending and keeps the first hold", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-first", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("held-second", ""));
+		await settle();
+		expect(results(h, "held-second").join("")).toContain('"Delegation Pending"');
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect((handoffs(h)[0]!.details as { delegationId?: string }).delegationId).toBe("held-first");
+		await h.controller.stop();
+	});
+
+	it("moves a held handoff to a second delegate with new words, still waiting for the utterance end", async () => {
+		const h = afterSpeech({ delegationBargeIn: () => false });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("move-first", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		h.fireLive(delegation("move-second", ""));
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache\n\nand the tests"]);
+		expect(handoffs(h)).toHaveLength(1);
+		expect((handoffs(h)[0]!.details as { delegationId?: string }).delegationId).toBe("move-second");
+		await h.controller.stop();
+	});
+
+	it("drops a held handoff when the call ends, without delivery, abort or result", async () => {
+		const h = afterSpeech({ delegationDelivery: () => "interrupt" });
+		await h.controller.start();
+		h.setStreaming(true);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-stop", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		await settle();
+		await h.controller.stop();
+		expect(handoffs(h)).toEqual([]);
+		expect(h.aborts).toHaveLength(0);
+		expect(results(h, "held-stop")).toEqual([]);
+		expect(h.sentSpeech).toEqual([]);
+	});
+
+	it("keeps a long announcement out of transcript flushes while held", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		const long = "word ".repeat(1_000).trim();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-long", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: long.slice(0, 2_000) } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: long } });
+		await settle();
+		expect(h.deliveries.filter(delivery => delivery.options?.triggerTurn === false)).toEqual([]);
+		expect(handoffs(h)[0]!.content).toContain(`assistant: ${long}</transcript_delta>`);
+		await h.controller.stop();
+	});
+
+	it("keeps an admitted long announcement for a handoff parked by the quiet floor, then releases without a new grace", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		const long = "word ".repeat(1_000).trim();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		// The voice agent's reply is admitted, then the operator types: the floor parks the delegate.
+		h.fireLive({ type: "output_transcript.added", item: { text: "word" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-long", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: long } });
+		await settle();
+		expect(h.deliveries).toEqual([]);
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(h.deliveries.filter(delivery => delivery.options?.triggerTurn === false)).toEqual([]);
+		expect(handoffs(h)[0]!.content).toContain(`assistant: ${long}</transcript_delta>`);
+		await h.controller.stop();
+	});
+
+	it("forgets a parked handoff once the operator retires the composer", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("parked-old", ""));
+		expect(h.controller.retireComposerSpeech()).toBe(true);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "something new" } });
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not let a finalized [noise] turn take over a held handoff", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("noise-first", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		h.fireLive(delegation("noise-second", ""));
+		await settle();
+		expect(results(h, "noise-second").join("")).toContain('"Delegation Pending"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("assembles dictation chunks before filtering, so a split [laugh] does not cancel", async () => {
+		let recording = false;
+		const h = afterSpeech({}, { dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("split-laugh", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		recording = true;
+		h.fireLive({ type: "input_transcript.added", item: { text: "[la" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "ugh]" } });
+		recording = false;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(results(h, "split-laugh")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not let a timer from a retracted handoff release a newer held one", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "input_transcript.added", item: { text: "fix" } });
+		h.fireLive(delegation("retracted", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "run the tests" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Okay" } });
+		h.fireLive(delegation("newer", ""));
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Okay." } });
+		await settle();
+		expect(h.prompts).toEqual(["run the tests"]);
+		await h.controller.stop();
+	});
+
+	it("does not reopen a finished reply when its first loud output level arrives late", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Sure." } });
+		h.fireLive(delegation("late-level", ""));
+		h.fireOutputLevel(0.5);
+		await wait(SPEECH_ONSET_GRACE_MS + 50);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("gives a replayed parked delegate the onset grace when the voice agent has not spoken yet", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("parked-early", ""));
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("cancels a delegate parked by the quiet floor when the operator speaks over the announcement", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-no", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "parked-no").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("keeps the first parked delegate when a second arrives without new words", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("parked-a", ""));
+		h.fireLive(delegation("parked-b", ""));
+		await settle();
+		expect(results(h, "parked-b").join("")).toContain('"Delegation Pending"');
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		await settle();
+		expect((handoffs(h)[0]!.details as { delegationId?: string }).delegationId).toBe("parked-a");
+		await h.controller.stop();
+	});
+
+	it("cancels a parked delegate on words spoken before the voice agent starts", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("parked-early-no", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "parked-early-no").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	/** A delegate parked by the quiet floor while the voice agent speaks and the operator talks over it. */
+	async function parkedWithMicOverlap(h: Harness, id: string): Promise<void> {
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation(id, ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		// The quiet floor opens inside the settle window.
+		await wait(80);
+		await settle();
+	}
+
+	it("cancels a parked delegate when overlapping words are recognized only after the reply ended", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-no");
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await wait(SPEECH_SETTLE_MS);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "late-no").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("releases a parked delegate when the late transcript is bracket-only, ignoring a partial word", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-noise");
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "late-noise")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		// The late transcript reopened the quiet floor.
+		await wait(80);
+		await settle();
+		expect(results(h, "late-noise")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("releases a parked delegate when overlapping speech yields no transcript within the settle window", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-silent");
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_SETTLE_MS);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "late-silent")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("settles a held delegate on the final transcript, not a partial word", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-partial", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "held-partial")).toEqual([]);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await settle();
+		expect(results(h, "held-partial")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it.each([
+		["No", true],
+		["[noise]", false],
+	] as const)(
+		"judges a partial recognized before the floor opens on its final after it (%s)",
+		async (final, cancels) => {
+			const h = afterSpeech({}, { quietFloorMs: () => 40 });
+			await h.controller.start();
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+			await wait(60);
+			h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+			h.controller.noteComposerActivity();
+			h.fireLive(delegation("partial-across-floor", ""));
+			h.fireMicrophone(new Float32Array(160).fill(0.2));
+			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+			h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+			// The quiet floor opens between the partial and its final.
+			await wait(80);
+			await settle();
+			expect(h.prompts).toEqual([]);
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: final } });
+			await wait(80);
+			await settle();
+			const result = results(h, "partial-across-floor").join("");
+			if (cancels) {
+				expect(result).toContain('"Delegation Cancelled"');
+				expect(h.prompts).toEqual([]);
+			} else {
+				expect(result).toBe("");
+				expect(h.prompts).toEqual(["fix the cache"]);
+			}
+			await h.controller.stop();
+		},
+	);
+
+	it("does not take a playback underrun at turn.done as the end of the reply", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("underrun-done", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 300;
+		await wait(150);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("cancels a parked delegate on words spoken over the playback tail after turn.done", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("tail-no", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "tail-no").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("carries a playback-tail settle window through native replay and drain", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("tail-replay", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		await wait(80);
+		playbackQueue.queuedMs = 0;
+		await wait(300);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "tail-replay").join("")).toContain('"Delegation Cancelled"');
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("replays a parked delegate whose reply already played out into settling, not speaking", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "drained-replay");
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "drained-replay")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await wait(400);
+		await settle();
+		expect(results(h, "drained-replay")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not restart a parked settle window that lapsed before native replay", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => SPEECH_SETTLE_MS + 300, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("lapsed-replay", ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 800);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not release a native replay on a playback underrun at floor release", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("replay-underrun", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		playbackQueue.queuedMs = 0;
+		await wait(80);
+		playbackQueue.queuedMs = 300;
+		await wait(100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("stops accepting a parked overlap's final once its settle window lapsed", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 5_000 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("lapsed", ""));
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 100);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "lapsed")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("keeps an overlapping parked delegate held while playback drains, even after a bracket-only final", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "overlap-drain");
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noi" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		// Released once drained: the bracket-only final already resolved the overlap, so no second settle.
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "overlap-drain")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not release on a speaker level before wire audio, nor on a playback underrun", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("level-first", ""));
+		h.fireOutputLevel(0.5);
+		playbackQueue.queuedMs = 600;
+		await wait(SPEECH_ONSET_GRACE_MS + 100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		// A short underrun mid-reply.
+		playbackQueue.queuedMs = 0;
+		await wait(100);
+		playbackQueue.queuedMs = 300;
+		await wait(100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("holds past turn.done until local playback drains", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("drain", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(150);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(handoffs(h)).toHaveLength(1);
+		await h.controller.stop();
+	});
+
+	it("holds a replayed parked delegate until local playback drains", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-drain", ""));
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(150);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("lets a force keyword finalized onto a parked partial take over the parked server delegate", async () => {
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 40 },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "input_transcript.added", item: { text: "fix the cache" } });
+		h.fireLive(delegation("parked-server", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Talking" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		await wait(80);
+		await settle();
+		// Forced: dispatched once the floor opens, without waiting for the voice agent's turn.done.
+		expect(h.prompts).toHaveLength(1);
+		expect(results(h, "parked-server").join("")).not.toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
+	it("treats a delivery gap as the end of a held reply whose turn.done was lost", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("gap-held", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireDeliveryNotice({ kind: "gap", since: Date.now() });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("releases at the ceiling when a duplicate output_audio.delta after turn.done reopens the reply", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Sure" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Sure." } });
+		h.fireLive({ type: "output_audio.delta", audio: "AAAA" });
+		h.fireLive(delegation("dup-delta", ""));
+		await wait(SPEECH_ONSET_GRACE_MS + 100);
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_HOLD_IDLE_MS);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("lets unmuted dictation over the reply cancel a parked delegate", async () => {
+		let recording = false;
+		const h = afterSpeech({}, { quietFloorMs: () => 40, dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-dictation", ""));
+		recording = true;
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		recording = false;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "parked-dictation").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("does not delegate a [noise] partial that becomes No after the floor opens mid-reply", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("noise-to-no", ""));
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
+		await wait(80);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "noise-to-no").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("keeps a cancelled request in the composer through the reply's turn.done", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		expect(h.controller.submitComposer("fix the cache")).toBe(true);
+		h.fireLive(delegation("cancel-keeps", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "cancel-keeps").join("")).toContain('"Delegation Cancelled"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.controller.pendingUserTurnCount()).toBe(2);
+		await h.controller.stop();
+	});
+
+	it("keeps parked settle state when a second delegate takes over while a No is still partial", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("takeover-a", ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive(delegation("takeover-b", ""));
+		// A third delegate without words after the takeover can't steal its route.
+		h.fireLive(delegation("takeover-c", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "takeover-b").join("")).toContain('"Delegation Cancelled"');
+		expect(results(h, "takeover-c").join("")).toContain('"Delegation Pending"');
+		await h.controller.stop();
+	});
+
+	it("does not reopen a lapsed parked settle window for an open partial", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => SPEECH_SETTLE_MS + 300 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("lapsed-partial", ""));
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 400);
+		// The partial belongs to the lapsed overlap: the handoff goes without it after the timeout.
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(h.controller.pendingUserTurnCount()).toBe(1);
+		await h.controller.stop();
+	});
+
+	it("lets only the final decide while playback drains: partial No, final [noise]", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("drain-partial", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "drain-partial")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(results(h, "drain-partial")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("still drains playback after a replay into settling, rechecking a refill", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "settle-refill");
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await wait(100);
+		playbackQueue.queuedMs = 300;
+		await wait(200);
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("aliases a server delegate to a parked force keyword with the same words", async () => {
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 40 },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		h.fireLive(delegation("server-after-keyword", ""));
+		await wait(80);
+		expect(results(h, "server-after-keyword").join("")).not.toContain('"Nothing Delegated"');
+		expect(h.prompts).toHaveLength(1);
+		h.fireSession(agentEnd([assistant("Cache fixed", "stop")]));
+		await settle();
+		// The answer reaches the voice agent on its own delegation, through the alias.
+		expect(finalAppends(h.sent).map(reply => reply.delegation_item_id)).toEqual(["server-after-keyword"]);
+		await h.controller.stop();
+	});
+
+	it("ignores a rejected delegate that arrives again after new words while another is parked", async () => {
+		const h = afterSpeech({ delegationBargeIn: () => false }, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("parked-keep", ""));
+		h.fireLive(delegation("rejected-copy", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		h.fireLive(delegation("rejected-copy", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		expect(results(h, "rejected-copy")).toHaveLength(1);
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "parked-keep" });
+		await h.controller.stop();
+	});
+
+	it("with barge-in off, opens no parked settle window", async () => {
+		const h = afterSpeech({ delegationBargeIn: () => false }, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "no-barge");
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("keeps the latest parked routing id under immediate timing", async () => {
+		const h = makeHarness({ quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("immediate-a", ""));
+		h.fireLive(delegation("immediate-b", ""));
+		await wait(80);
+		expect(results(h, "immediate-b")).toEqual([]);
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "immediate-b" });
+		await h.controller.stop();
+	});
+
+	it("tells a duplicate right after a delivered handoff that its words were already delegated", async () => {
+		const h = makeHarness();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("delivered", ""));
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive(delegation("duplicate", ""));
+		await settle();
+		expect(results(h, "duplicate").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it("tells a duplicate after a handoff accepted into the follow-up queue that it was already delegated", async () => {
+		const h = makeHarness({ delegationDelivery: () => "followUp" });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("queued", ""));
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive(delegation("queued-again", ""));
+		await settle();
+		expect(results(h, "queued-again").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it("answers a double delegate as pending while held, and as already delegated once delivered", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("double-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("double-b", ""));
+		await settle();
+		expect(results(h, "double-b").join("")).toContain('"Delegation Pending"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive(delegation("double-c", ""));
+		await settle();
+		expect(results(h, "double-c").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it("keeps a stale routing id from taking the parked slot before a fresh delegate", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "first job" } });
+		await wait(60);
+		h.fireLive(delegation("stale", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Done" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Done." } });
+		await settle();
+		expect(h.prompts).toEqual(["first job"]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("stale", ""));
+		h.fireLive(delegation("fresh", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		expect(h.prompts).toEqual(["first job", "fix the cache"]);
+		expect(handoffs(h)[1]?.details).toMatchObject({ delegationId: "fresh" });
+		await h.controller.stop();
+	});
+
+	it("answers a parked delegate that has nothing to hand off once the floor opens", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("empty-parked", ""));
+		await wait(80);
+		expect(results(h, "empty-parked").join("")).toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
+	it("never lets a carried settle window outlast its deadline while native playback drains", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "deadline");
+		await wait(SPEECH_SETTLE_MS);
+		expect(h.prompts).toEqual([]);
+		// Past the window the operator's overlap opened: a late word final no longer decides.
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		playbackQueue.queuedMs = 0;
+		await wait(300);
+		expect(results(h, "deadline")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not revive an expired parked settle window on a later microphone packet", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => SPEECH_SETTLE_MS + 500, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("revive", ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 100);
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		playbackQueue.queuedMs = 0;
+		await wait(SPEECH_SETTLE_MS + 1_000);
+		expect(results(h, "revive")).toEqual([]);
+		// Past the window the late final no longer cancels; finalized, it rides along as ordinary speech.
+		expect(h.prompts).toEqual(["fix the cache\n\nNo"]);
+		await h.controller.stop();
+	});
+
+	it("keeps final-only settlement when a duplicate output_audio.delta follows the held reply's end", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("late-delta", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "output_audio.delta", audio: "AAAA" });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "late-delta")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(results(h, "late-delta")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not carry a lapsed hold's closed settle into the next reply", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("lapse-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "[noi" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 100);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		h.fireLive(delegation("lapse-b", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Sure" } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "lapse-b").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("keeps a question the voice agent answered retiring when barge-in cancels a held handoff", async () => {
+		const h = afterSpeech({}, { delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Iris, what time is it?" } });
+		h.fireLive(delegation("time-held", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "It's noon" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "time-held").join("")).toContain('"Delegation Cancelled"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "It's noon. Handing off." } });
+		await settle();
+		// The request and the "No" stay; the answered question retires with the reply.
+		expect(h.controller.pendingUserTurnCount()).toBe(2);
+		await h.controller.stop();
+	});
+
+	it("keeps an onset hold ended when its reply's turn.done came first and audio arrives late", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("done-first", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "output_audio.delta", audio: "AAAA" });
+		// Only a final decides now; a partial No can't cancel the ended hold.
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(results(h, "done-first")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("delivers words still partial when the floor opens once they finalize", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("take-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "and run the tests" } });
+		h.fireLive(delegation("take-b", ""));
+		// The floor opens before the takeover's words finalize; the handoff waits for them.
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and run the tests" } });
+		await wait(80);
+		expect(h.prompts).toEqual(["fix the cache\n\nand run the tests"]);
+		// The floor opened before B's words finalized: B never got authority, so A carries them.
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "take-a" });
+		expect(results(h, "take-b").join("")).toContain('"Delegation Pending"');
+		expect(h.controller.pendingUserTurnCount()).toBe(0);
+		await h.controller.stop();
+	});
+
+	it("tells a delegate arriving before a takeover's final that it is pending, and the parked route carries the words", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("late-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "and run the tests" } });
+		h.fireLive(delegation("late-b", ""));
+		h.fireLive(delegation("late-c", ""));
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and run the tests" } });
+		await wait(80);
+		expect(results(h, "late-c").join("")).toContain('"Delegation Pending"');
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "late-a" });
+		expect(h.prompts).toEqual(["fix the cache\n\nand run the tests"]);
+		await h.controller.stop();
+	});
+
+	it("answers a delegate over newer blocked words as nothing delegated", async () => {
+		const h = makeHarness({ blockDelegateKeyword: "hush", holdDelivery: true });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("before-block", ""));
+		await settle();
+		expect(handoffs(h)[0]?.accepted).toBe(false);
+		await settle();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "hush play some music" } });
+		h.fireLive(delegation("over-block", ""));
+		await settle();
+		expect(results(h, "over-block").join("")).toContain('"Nothing Delegated"');
+		for (const delivery of h.deliveries) delivery.complete();
+		await h.controller.stop();
+	});
+
+	it("answers already delegated when older ineligible words remain but the newest request was delivered", async () => {
+		const h = makeHarness({ blockDelegateKeyword: "hush" });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "hush play some music" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("newest", ""));
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive(delegation("newest-again", ""));
+		await settle();
+		expect(results(h, "newest-again").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it("answers nothing delegated after dictation since the delivery, unless the final was only noise", async () => {
+		let recording = false;
+		const h = makeHarness({ dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("dictated-first", ""));
+		await settle();
+		recording = true;
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		recording = false;
+		h.fireLive(delegation("after-noise", ""));
+		await settle();
+		expect(results(h, "after-noise").join("")).toContain('"Already Delegated"');
+		recording = true;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "also the tests" } });
+		recording = false;
+		h.fireLive(delegation("after-dictation", ""));
+		await settle();
+		expect(results(h, "after-dictation").join("")).toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
+	it("keeps the first server alias of a parked force keyword and tells a second one it is pending", async () => {
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 40 },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		h.fireLive(delegation("alias-a", ""));
+		h.fireLive(delegation("alias-b", ""));
+		await wait(80);
+		expect(results(h, "alias-b").join("")).toContain('"Delegation Pending"');
+		expect(h.prompts).toHaveLength(1);
+		h.fireSession(agentEnd([assistant("Cache fixed", "stop")]));
+		await settle();
+		expect(finalAppends(h.sent).map(reply => reply.delegation_item_id)).toEqual(["alias-a"]);
+		await h.controller.stop();
+	});
+
+	it("claims words begun after an expired overlap deadline with the floor still closed", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => SPEECH_SETTLE_MS + 500 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("expired-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 100);
+		h.fireLive({ type: "input_transcript.added", item: { text: "and run the tests" } });
+		h.fireLive(delegation("expired-b", ""));
+		// Past the full quiet floor the partial restarted: the takeover waits for its words.
+		await wait(SPEECH_SETTLE_MS + 700);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and run the tests" } });
+		await wait(SPEECH_SETTLE_MS + 600);
+		expect(h.prompts).toEqual(["fix the cache\n\nand run the tests"]);
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "expired-a" });
+		await h.controller.stop();
+	});
+
+	it("never lets blocked words take over a parked route", async () => {
+		const h = afterSpeech(
+			{ delegationBargeIn: () => false },
+			{ quietFloorMs: () => 40, blockDelegateKeyword: "hush" },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("route-a", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "hush play some music" } });
+		h.fireLive(delegation("blocked-b", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(80);
+		expect(results(h, "blocked-b").join("")).toContain('"Nothing Delegated"');
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "route-a" });
+		await h.controller.stop();
+	});
+
+	it("does not let an older delivered request cover newer dictation", async () => {
+		let recording = false;
+		const h = afterSpeech({ delegationBargeIn: () => false }, { dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		recording = true;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "also the tests" } });
+		recording = false;
+		h.fireLive(delegation("for-dictation", ""));
+		await settle();
+		expect(results(h, "for-dictation").join("")).toContain('"Nothing Delegated"');
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		h.fireLive(delegation("after-delivery", ""));
+		await settle();
+		expect(results(h, "after-delivery").join("")).toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
+	it("keeps a keyword route's first alias after the floor opens", async () => {
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 40, delegationDelivery: () => "followUp" },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		h.fireLive(delegation("owner-a", ""));
+		await wait(80);
+		expect(h.prompts).toHaveLength(1);
+		h.fireLive(delegation("late-b", ""));
+		await settle();
+		expect(results(h, "late-b").join("")).toMatch(/"(Delegation Pending|Already Delegated)"/);
+		const queuedId = (handoffs(h)[0]!.details as { delegationId?: string }).delegationId!;
+		expect(queuedId).not.toBe("late-b");
+		// The queued follow-up is consumed only now, after B arrived.
+		h.fireSession({ type: "message_start", message: followUpMessage(queuedId) });
+		h.fireSession(agentEnd([assistant("Cache fixed", "stop")]));
+		await settle();
+		expect(finalAppends(h.sent).map(reply => reply.delegation_item_id)).toEqual(["owner-a"]);
+		await h.controller.stop();
+	});
+
+	it("tells a delegate after dictation that a parked keyword route doesn't carry it", async () => {
+		let recording = false;
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 200, dictationRecording: () => recording },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		h.fireLive(delegation("keyword-a", ""));
+		recording = true;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "also the tests" } });
+		recording = false;
+		h.fireLive(delegation("dictated-b", ""));
+		await settle();
+		expect(results(h, "dictated-b").join("")).toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
+	it("delivers words finalized after parking outside any settle window together with the parked request", async () => {
+		let hold = true;
+		const h = afterSpeech({}, { holdMode: () => hold });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-d1", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await settle();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and use staging" } });
+		await settle();
+		hold = false;
+		h.controller.refreshTurnGate();
+		await wait(100);
+		expect(h.prompts).toEqual(["fix the cache\n\nand use staging"]);
+		await h.controller.stop();
+	});
+
+	it("claims a partial begun after the reply ended outside any window and waits for its final", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "apply the change" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("apply", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "on staging only" } });
+		await wait(80);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "on staging only" } });
+		await wait(80);
+		expect(h.prompts).toEqual(["apply the change\n\non staging only"]);
+		expect(h.controller.pendingUserTurnCount()).toBe(0);
+		await h.controller.stop();
+	});
+
+	it.each([
+		["blocked", "hush play music"],
+		["direct-address", "Iris, play music"],
+	])("keeps the parked route when a contender's words finalize %s", async (_label, words) => {
+		const h = afterSpeech(
+			{ delegationBargeIn: () => false, delegationKeywords: () => ({ suppress: "Iris", force: "" }) },
+			{ quietFloorMs: () => 200, blockDelegateKeyword: "hush" },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("keep-a", ""));
+		h.fireLive({ type: "input_transcript.added", item: { text: words } });
+		h.fireLive(delegation("contender-b", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: words } });
+		await settle();
+		expect(results(h, "contender-b").join("")).toContain('"Nothing Delegated"');
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(300);
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "keep-a" });
+		expect(h.prompts[0]).toBe("fix the cache");
+		await h.controller.stop();
+	});
+
+	it("lets a contender take over once its words finalize delegable before the floor opens", async () => {
+		const h = afterSpeech({ delegationBargeIn: () => false }, { quietFloorMs: () => 200 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("first-a", ""));
+		h.fireLive({ type: "input_transcript.added", item: { text: "and the tests" } });
+		h.fireLive(delegation("contender-b", ""));
+		h.fireLive(delegation("contender-b", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(300);
+		expect(results(h, "contender-b")).toEqual([]);
+		expect(handoffs(h)).toHaveLength(1);
+		expect(handoffs(h)[0]?.details).toMatchObject({ delegationId: "contender-b" });
+		expect(h.prompts).toEqual(["fix the cache\n\nand the tests"]);
+		await h.controller.stop();
+	});
+
+	it("keeps the original request when claimed words finalize blocked after the floor opens", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40, blockDelegateKeyword: "hush", holdDelivery: true });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("orig-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "hush play" } });
+		await wait(80);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "hush play music" } });
+		await wait(80);
+		const sent = handoffs(h);
+		expect(sent).toHaveLength(1);
+		expect(operatorInput(sent[0]!.content)).toBe("fix the cache");
+		for (const delivery of h.deliveries) delivery.complete();
+		await h.controller.stop();
+	});
+
+	it("does not adopt a released keyword route for a delegate after newer dictation", async () => {
+		let recording = false;
+		const h = makeHarness({
+			delegationKeywords: () => ({ suppress: "", force: "relay" }),
+			dictationRecording: () => recording,
+			holdDelivery: true,
+		});
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		await settle();
+		expect(handoffs(h)).toHaveLength(1);
+		recording = true;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "also the tests" } });
+		recording = false;
+		h.fireLive(delegation("after-dictation", ""));
+		await settle();
+		expect(results(h, "after-dictation").join("")).toContain('"Nothing Delegated"');
+		for (const delivery of h.deliveries) delivery.complete();
+		h.fireSession(agentEnd([assistant("Cache fixed", "stop")]));
+		await settle();
+		expect(finalAppends(h.sent).map(reply => reply.delegation_item_id)).not.toContain("after-dictation");
+		await h.controller.stop();
+	});
+
+	it("answers already delegated after a provisional word is retracted", async () => {
+		const h = makeHarness();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("delivered-a", ""));
+		await settle();
+		h.fireLive({ type: "input_transcript.added", item: { text: "um" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "" } });
+		h.fireLive(delegation("after-retract", ""));
+		await settle();
+		expect(results(h, "after-retract").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it.each([
+		["just before", true],
+		["just after", false],
+	])("cancels on a No that starts %s the floor opens while the reply is still audible", async (_label, before) => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("audible", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		if (before) {
+			await wait(30);
+			h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+			await wait(60);
+		} else {
+			await wait(80);
+			h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		}
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "audible").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("cancels on a No finalized while still parked and the reply is still audible", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 200, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-audible", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "parked-audible").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(600);
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not let a takeover claim an audible partial No past its own words", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 200, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("take-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive(delegation("take-b", ""));
+		await wait(300);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "take-b").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(600);
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("waits through a long reply that keeps streaming, and releases once it goes quiet without turn.done", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("long-reply", ""));
+		for (let second = 0; second < 30; second += 5) {
+			h.fireLive({ type: "output_transcript.added", item: { text: "still talking " } });
+			await wait(5_000);
+		}
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_HOLD_IDLE_MS);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("keeps immediate timing: handoff before the voice agent's utterance ends", async () => {
+		const h = makeHarness();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Let" } });
+		h.fireLive(delegation("immediate", ""));
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+	});
+
+	it("leaves forced handoffs immediate under after-speech", async () => {
+		const h = afterSpeech({ delegationKeywords: () => ({ suppress: "", force: "relay" }) });
+		await h.controller.start();
+		h.fireLive({ type: "output_transcript.added", item: { text: "Talking" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		await settle();
+		expect(h.prompts).toHaveLength(1);
+		await h.controller.stop();
+	});
+});
+
+describe("live-mode notice", () => {
+	it("queues the notice once for the next turn without starting one, and rides the first handoff until consumed", async () => {
+		const messages: AgentMessage[] = [];
+		const h = makeHarness({ messages, extra: { liveModeNotice: () => true } });
+		await h.controller.start();
+		const notice = h.deliveries[0]!;
+		expect(notice.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });
+		expect(notice.content).toStartWith("**Live mode started:**");
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("first", ""));
+		await settle();
+		const first = h.deliveries.at(-1)!;
+		expect(first.content).toStartWith(`${notice.content}\n\n<realtime_delegation>`);
+		expect(first.details).toEqual({ operator: "fix the cache", delegationId: "first" });
+		messages.push({
+			role: "custom",
+			customType: "live-mode-notice",
+			content: notice.content,
+			display: true,
+			details: notice.details,
+			timestamp: 1,
+		} as unknown as AgentMessage);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		h.fireLive(delegation("second", ""));
+		await settle();
+		expect(h.deliveries.at(-1)!.content).toStartWith("<realtime_delegation>");
+		await h.controller.stop();
+	});
+
+	it("announces the end when a handoff carrying the notice was accepted just before stop", async () => {
+		const h = makeHarness({ holdDelivery: true, extra: { liveModeNotice: () => true } });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("raced", ""));
+		await settle();
+		const handoff = h.deliveries.find(delivery => delivery.options?.triggerTurn !== false)!;
+		expect(handoff.content).toStartWith("**Live mode started:**");
+		// Acceptance lands, but stop runs before the handoff's continuation does.
+		handoff.accept();
+		await h.controller.stop();
+		expect(h.deliveries.some(delivery => delivery.content.startsWith("**Live mode ended:**"))).toBe(true);
+	});
+
+	it("sends nothing when disabled", async () => {
+		const h = makeHarness({ extra: { liveModeNotice: () => false } });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("plain", ""));
+		await settle();
+		expect(h.deliveries.map(delivery => delivery.content)).toEqual([
+			"<realtime_delegation>\n  <input>fix the cache</input>\n  <transcript_delta>user: fix the cache</transcript_delta>\n</realtime_delegation>",
+		]);
+		await h.controller.stop();
+	});
+
+	it("renders a configured envelope template", async () => {
+		const h = makeHarness({
+			extra: {
+				delegationEnvelope: () => "<job>{{input}}</job>{{#if agentdelta}}<heard>{{agentdelta}}</heard>{{/if}}",
+			},
+		});
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Use A & B" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "I'll forward it." } });
+		h.fireLive(delegation("custom", ""));
+		await settle();
+		expect(h.deliveries.at(-1)!.content).toBe("<job>Use A &amp; B</job><heard>assistant: I'll forward it.</heard>");
+		await h.controller.stop();
 	});
 });

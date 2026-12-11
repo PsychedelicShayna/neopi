@@ -26,7 +26,6 @@ export interface LiveIngestPersonaSettings {
 	relayReasoning: boolean;
 	relayProgress: boolean;
 	relayFinalAnswers: boolean;
-	includeVoiceNote: boolean;
 	seedHistory: boolean;
 	seedHistoryTokens: number;
 }
@@ -48,7 +47,6 @@ export const LIVE_INGEST_DEFAULTS: Readonly<LiveIngestPersonaSettings> = Object.
 	relayReasoning: true,
 	relayProgress: true,
 	relayFinalAnswers: true,
-	includeVoiceNote: true,
 	seedHistory: false,
 	seedHistoryTokens: 8_000,
 });
@@ -123,7 +121,6 @@ export function normalizeLiveIngestSettings(partial: unknown): LiveIngestPersona
 		relayReasoning: boolean("relayReasoning"),
 		relayProgress: boolean("relayProgress"),
 		relayFinalAnswers: boolean("relayFinalAnswers"),
-		includeVoiceNote: boolean("includeVoiceNote"),
 		seedHistory: boolean("seedHistory"),
 		seedHistoryTokens: seedTokens as number,
 	};
@@ -327,12 +324,6 @@ export function liveIngestSourceFields(settings: LiveIngestPersonaSettings): Per
 			"Relays the primary agent's final answers; default is on.",
 		),
 		sourceBoolean(
-			"includeVoiceNote",
-			"Include voice agent's note in delegations",
-			settings.includeVoiceNote,
-			"Includes voice-agent provenance in delegations; default is on.",
-		),
-		sourceBoolean(
 			"seedHistory",
 			"Seed primary transcript on call start",
 			settings.seedHistory,
@@ -403,9 +394,6 @@ export function liveIngestSettingsFromFields(
 				case "relayFinalAnswers":
 					next.relayFinalAnswers = field.value;
 					break;
-				case "includeVoiceNote":
-					next.includeVoiceNote = field.value;
-					break;
 			}
 			continue;
 		}
@@ -435,7 +423,6 @@ export function codexLiveIngest(overrides?: LiveIngestPersonaSettings): LiveInge
 			effortAlerts: false,
 			relayReasoning: false,
 			relayProgress: false,
-			includeVoiceNote: false,
 		},
 	);
 }

@@ -925,13 +925,13 @@ export class LiveTransport {
 		return this.#peer?.pushAudio(samples) ?? false;
 	}
 
-	/** Speaker backlog still queued, and audio dropped to stay near two seconds. */
-	playbackQueueStats(): { queuedMs: number; droppedMs: number } {
+	/** Speaker backlog still queued, and audio dropped to stay near two seconds; undefined without native playback. */
+	playbackQueueStats(): { queuedMs: number; droppedMs: number } | undefined {
 		// The method is on the native peer. Bindings are generated, so call it
 		// structurally until `build:bindings` republishes the declaration.
 		const peer = this.#peer as { playbackQueueStats?: () => { queuedMs: number; droppedMs: number } } | undefined;
 		const stats = peer?.playbackQueueStats?.();
-		if (!stats) return { queuedMs: 0, droppedMs: 0 };
+		if (!stats) return undefined;
 		return { queuedMs: stats.queuedMs, droppedMs: stats.droppedMs };
 	}
 

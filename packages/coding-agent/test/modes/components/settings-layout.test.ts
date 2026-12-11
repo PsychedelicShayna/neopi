@@ -11,6 +11,7 @@ import { plainText } from "@oh-my-pi/pi-tui/native/spans";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import { cfgLiveDelegationTiming } from "@oh-my-pi/pi-coding-agent/live/settings";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
 
@@ -168,6 +169,65 @@ describe("settings layout", () => {
 			} finally {
 				selector.dispose();
 			}
+		} finally {
+			setLocale(previous);
+		}
+	});
+
+	it.each(["en", "es"] as const)("shows the live delegation settings' full %s help at 80 columns", locale => {
+		const previous = getLocale();
+		const scope = Settings.isolated();
+		cfgLiveDelegationTiming.set(scope, "after-speech");
+		const host = createSettingsHost(scope, "global");
+		try {
+			setLocale(locale);
+			const rows = getSettingsForTab(host.entries, "providers").filter(def =>
+				[
+					"live.backendNotice",
+					"live.delegationEnvelope",
+					"live.delegationTiming",
+					"live.delegationBargeIn",
+				].includes(def.path),
+			);
+			expect(rows.map(def => def.path)).toEqual([
+				"live.backendNotice",
+				"live.delegationEnvelope",
+				"live.delegationTiming",
+				"live.delegationBargeIn",
+			]);
+			expect(rows.every(def => def.condition?.() !== false)).toBe(true);
+			const envelope = rows[1]!.description;
+			for (const variable of ["{{input}}", "{{delta}}", "{{userdelta}}", "{{agentdelta}}"]) {
+				expect(envelope).toContain(variable);
+			}
+			const selector = new SettingsSelectorComponent(
+				{
+					settings: host,
+					plugins: createPluginSettingsHost(process.cwd()),
+					availableThinkingLevels: [],
+					thinkingLevel: undefined,
+					availableThemes: ["dark", "light"],
+					providers: [],
+				},
+				{ onChange: () => {}, onCancel: () => {} },
+			);
+			try {
+				for (const def of rows) {
+					selector.handleNativeEvent({ type: "action", key: "", act: "page", value: def.tab, mods: [] });
+					selector.handleNativeEvent({ type: "select", key: "", item: def.path });
+					const lines = selector.render(80).map(plainText);
+					for (const line of wrapTextWithAnsi(def.description, 72)) {
+						expect(lines.some(rendered => rendered.includes(line.trim()))).toBe(true);
+					}
+				}
+			} finally {
+				selector.dispose();
+			}
+			cfgLiveDelegationTiming.set(scope, "immediate");
+			const bargeIn = getSettingsForTab(host.entries, "providers").find(
+				def => def.path === "live.delegationBargeIn",
+			);
+			expect(bargeIn?.condition?.()).toBe(false);
 		} finally {
 			setLocale(previous);
 		}

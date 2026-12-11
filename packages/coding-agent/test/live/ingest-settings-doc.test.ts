@@ -40,7 +40,6 @@ const FIELD_KEYS = [
 	"relayReasoning",
 	"relayProgress",
 	"relayFinalAnswers",
-	"includeVoiceNote",
 	"seedHistory",
 	"seedHistoryTokens",
 ];
@@ -88,10 +87,10 @@ describe("live ingest persona documents", () => {
 		const short = doc.entries.find(entry => entry.name === "short");
 		const long = doc.entries.find(entry => entry.name === "long");
 		const legacy = doc.entries.find(entry => entry.name === "legacy");
-		expect(builtin?.sources).toHaveLength(23);
-		expect(short?.sources).toHaveLength(21);
-		expect(long?.sources).toHaveLength(25);
-		expect(legacy?.sources).toHaveLength(23);
+		expect(builtin?.sources).toHaveLength(22);
+		expect(short?.sources).toHaveLength(20);
+		expect(long?.sources).toHaveLength(24);
+		expect(legacy?.sources).toHaveLength(22);
 		expect(builtin?.sources?.map(field => field.key)).toEqual(FIELD_KEYS);
 		expect(short?.sources?.map(field => field.key)).toEqual([...FIELD_KEYS.slice(0, 5), ...FIELD_KEYS.slice(7)]);
 		expect(builtin?.sources?.find(field => field.key === "relayProgress")?.value).toBe(false);
@@ -206,7 +205,7 @@ describe("live ingest settings resolution and notifications", () => {
 		await source.refresh();
 		expect(calls).toBe(0);
 		const feature = createLivePersonaFeature(new LivePersonaStore(statePath), settings);
-		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ includeVoiceNote: false }) } });
+		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ relayProgress: false }) } });
 		await source.refresh();
 		expect(calls).toBe(0);
 		await feature.use("iris", "session");
