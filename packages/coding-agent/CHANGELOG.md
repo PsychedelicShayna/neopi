@@ -14,6 +14,7 @@
 - `--tools` now restricts CLI and RPC sessions to the named built-in model tools, without discovered or host-registered extras. RPC hosts can require `restricted_tool_loadout` in `ready` and verify the live tool list using `get_state` ([#698](https://github.com/PsychedelicShayna/neopi/issues/698)).
 - Source installs and binary updates no longer wait for a manual install hold.
 - Removed the bundled Nix flake and modules. NixOS configurations that install a GitHub release binary can continue using that binary.
+- Live subagent importance and deployment authorization now use the Judge model role, including JEV. NeoPi migrates saved Classifier references without changing Judge and reports removed models and rewritten list entries.
 
 ### Added
 

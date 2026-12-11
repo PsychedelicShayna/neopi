@@ -8,6 +8,7 @@ import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
 export const cfgLiveModel = register({
 	id: "live.model",
+	modelSelectors: "value",
 	type: "string",
 	default: DEFAULT_LIVE_MODEL,
 	validate: value => {

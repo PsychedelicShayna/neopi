@@ -19,11 +19,7 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { finalizeCustomModel } from "@oh-my-pi/pi-coding-agent/config/custom-models";
 import { applyModelPatch, mergeDiscoveredModel } from "@oh-my-pi/pi-coding-agent/config/model-patch";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import {
-	resolveClassifierRoleSelection,
-	resolveRoleChain,
-	rolePriorityDefaults,
-} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -3378,42 +3374,6 @@ describe("ModelRegistry", () => {
 			});
 			await registry.refresh("offline");
 			expect(windowOf(registry, "newapi", "paired")).toBe(90_000);
-		});
-	});
-	describe("classifier model role", () => {
-		test("resolves explicit selection and ordered route-deduplicated fallback chain", () => {
-			const available = [
-				sharedBuiltin.find("openai-codex", "gpt-5.6-luna"),
-				sharedBuiltin.find("openai-codex", "gpt-6-astra"),
-			].filter((model): model is NonNullable<typeof model> => model !== undefined);
-			const configured = Settings.isolated({
-				modelRoles: { classifier: "openai-codex/gpt-5.6-luna:high" },
-				"retry.fallbackChains": {
-					classifier: ["openai-codex/gpt-6-astra:medium", "openai-codex/gpt-5.6-luna:low"],
-				},
-			});
-			expect(resolveClassifierRoleSelection(configured, available)).toMatchObject({
-				model: { id: "gpt-5.6-luna" },
-				thinkingLevel: "high",
-			});
-			expect(resolveRoleChain("classifier", configured, available).map(({ model }) => model.id)).toEqual([
-				"gpt-5.6-luna",
-				"gpt-6-astra",
-			]);
-		});
-
-		test("defaults to slow model priorities with no classifier-specific fallback", () => {
-			expect(rolePriorityDefaults("classifier")).toEqual(rolePriorityDefaults("slow"));
-			const available = sharedBuiltin.getAll();
-			const implicit = Settings.isolated();
-			expect(resolveClassifierRoleSelection(implicit, available)?.model).toEqual(
-				resolveRoleChain("classifier", implicit, available)[0]?.model,
-			);
-			const configuredSlow = Settings.isolated({ modelRoles: { slow: "openai-codex/gpt-5.6-luna:high" } });
-			expect(resolveRoleChain("classifier", configuredSlow, available)[0]).toMatchObject({
-				model: { id: "gpt-5.6-luna" },
-				thinkingLevel: "high",
-			});
 		});
 	});
 	describe("bundled Anthropic catalog availability", () => {

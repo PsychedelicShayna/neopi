@@ -164,6 +164,7 @@ export const cfgMoaTranscriptBudgetTokens = register({
 
 export const cfgMoaSummaryModel = register({
 	id: "moa.summary_model",
+	modelSelectors: "value",
 	type: "string",
 	default: "@smol",
 	ui: {

@@ -12,15 +12,22 @@ import type {
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { RoleChainCandidate } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveImplicitEffort } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ChainJudge,
+	chatJudgmentAttemptReporter,
 	hasNativeJudge,
+	initialJudgmentEffortCarry,
 	JudgmentCache,
 	journalJudgmentUsage,
+	judgmentCandidateEffort,
+	judgmentChatEffort,
 	nativeJudgeRejection,
 	onJudgeRejection,
 } from "@oh-my-pi/pi-coding-agent/judgment";
@@ -1809,5 +1816,95 @@ describe("ChainJudge", () => {
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 		]);
+	});
+});
+
+describe("shared judgment effort policy", () => {
+	const primary = `${ONLINE.provider}/${ONLINE.id}`;
+	const backup = `${ONLINE_BACKUP.provider}/${ONLINE_BACKUP.id}`;
+	const candidate = (selector: string, extra: Partial<RoleChainCandidate> = {}): RoleChainCandidate => ({
+		model: ONLINE,
+		explicit: true,
+		selector,
+		...extra,
+	});
+
+	it("carries the last explicit selection across fallback candidates", () => {
+		const settings = Settings.isolated({
+			modelRoles: { judge: primary },
+			roleEffortSelections: { judge: { mode: "fixed", level: ThinkingLevel.Low } },
+			"retry.fallbackEffortSelections": {
+				judge: { "anthropic/other": { mode: "fixed", level: ThinkingLevel.High } },
+			},
+		});
+		let carried = initialJudgmentEffortCarry("judge");
+		expect(carried).toBeUndefined();
+		const seen = [
+			candidate(primary),
+			candidate(backup),
+			candidate("anthropic/other"),
+			candidate("anthropic/inherits", { thinkingLevel: ThinkingLevel.Inherit }),
+		].map(entry => {
+			const result = judgmentCandidateEffort(settings, "judge", entry, carried);
+			carried = result.carried;
+			return [result.origin, result.selection];
+		});
+		expect(seen).toEqual([
+			["role", { mode: "fixed", level: ThinkingLevel.Low }],
+			["inherited", { mode: "fixed", level: ThinkingLevel.Low }],
+			["fallback", { mode: "fixed", level: ThinkingLevel.High }],
+			["inherited", { mode: "fixed", level: ThinkingLevel.High }],
+		]);
+		expect(initialJudgmentEffortCarry("effort")).toEqual({ mode: "fixed", level: ThinkingLevel.XHigh });
+	});
+
+	it("falls back to the lowest permitted effort when saved Auto classification fails", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { judge: primary },
+			roleEffortSelections: { judge: { mode: "auto" } },
+		});
+		const registry = makeRegistry([]);
+		const disclosures: string[] = [];
+		const saved = judgmentCandidateEffort(settings, "judge", candidate(primary), initialJudgmentEffortCarry("judge"));
+		expect(saved).toMatchObject({ origin: "role", selection: { mode: "auto" } });
+		const effort = judgmentChatEffort(
+			{ settings, registry, onEffortDisclosure: message => disclosures.push(message) },
+			candidate(primary),
+			saved.selection,
+			saved.origin,
+		);
+		const permitted = resolveImplicitEffort(settings, ONLINE, { mode: "auto" }, "role").candidates;
+		expect(permitted.length).toBeGreaterThan(1);
+		expect(effort?.reasoning).toBeUndefined();
+
+		const level = await effort?.resolveReasoning?.({ system: "judge", user: "rename a local" }, {});
+
+		expect(level).toBe(permitted[0]);
+		expect(disclosures).toEqual([expect.stringContaining(`@judge Auto classification failed`)]);
+		expect(disclosures[0]).toContain(`Using lowest permitted effort ${permitted[0]}.`);
+	});
+
+	it("reports standalone chat attempts to the ledger and cost gate like the chain", () => {
+		const onUsage = vi.fn();
+		const record = vi.fn();
+		const report = chatJudgmentAttemptReporter({
+			purpose: "live-ingest",
+			onUsage,
+			costGate: { admit: () => {}, record } as never,
+		});
+
+		report({ ...reply(ONLINE, "x"), duration: 12 });
+
+		expect(record).toHaveBeenCalledWith(0);
+		expect(onUsage).toHaveBeenCalledWith(
+			expect.objectContaining({
+				purpose: "live-ingest",
+				role: "judge",
+				provider: ONLINE.provider,
+				model: ONLINE.id,
+				stopReason: "stop",
+				duration: 12,
+			}),
+		);
 	});
 });

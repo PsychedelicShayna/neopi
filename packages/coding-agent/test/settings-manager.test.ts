@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -13,14 +14,29 @@ import {
 	resetSettingsForTest,
 	Settings,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { all as allSettings, bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { getModelPreset } from "@oh-my-pi/pi-coding-agent/config/model-presets";
+import {
+	resolveModelRoleValue,
+	resolveModelScope,
+	resolveRoleChain,
+} from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { getKnownRoleIds } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { cfgCycleOrder, cfgModelTags } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { hasNativeJudge, judgeRoleChain } from "@oh-my-pi/pi-coding-agent/judgment";
+import { cfgFallbackEffortSelections, cfgRoleEffortSelections } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { getPrewalkPatterns, resolvePrewalkCrewSelection } from "@oh-my-pi/pi-coding-agent/session/prewalk-crew";
+import {
+	getFallbackEffortSelection,
+	parseRetryFallbackSelector,
+} from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { getAgentDbPath, getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import * as fileLock from "@oh-my-pi/pi-utils/file-lock";
@@ -46,6 +62,8 @@ import {
 	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
 	cfgInlineToolDescriptors,
+	cfgPrewalkExecutionFallbacks,
+	cfgPrewalkPlannerFallbacks,
 	cfgRetryModelFallback,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
@@ -2717,6 +2735,660 @@ describe("Settings", () => {
 			expect(cfgTtsLocalVoice.get(settings)).toBe("edwin");
 			expect(cfgSpeechVoice.get(settings)).toBe("harper");
 			expect(settings.getModelRole("speech")).toBe("local/phonon-31m");
+		});
+
+		it("drops Classifier settings without changing default Judge and rewrites saved selector values", async () => {
+			const fixed = { mode: "fixed", level: ThinkingLevel.High } as const;
+			const classifier = "anthropic/claude-sonnet-4-5";
+			const fallback = "anthropic/claude-haiku-4-5";
+			await writeSettings({
+				modelRoles: {
+					classifier,
+					effort: "openai-codex/gpt-6-sol",
+					custom: "@classifier:high",
+					customList: ["@classifier", "anthropic/claude-haiku-4-5"],
+				},
+				roleEffortSelections: { classifier: fixed },
+				retry: {
+					fallbackChains: { classifier: [fallback], custom: ["pi/classifier:low"] },
+					fallbackEffortSelections: { classifier: { [fallback]: fixed }, custom: { "pi/classifier:low": fixed } },
+				},
+				modelTags: { classifier: { name: "Live judgment", description: "Ranks live work" } },
+				cycleOrder: ["default", "classifier"],
+				modelPresets: { legacy: { modelRoles: { classifier: fallback, custom: "pi/classifier" } } },
+				enabledModels: ["@classifier", "anthropic/claude-haiku-4-5"],
+				task: { agentModelOverrides: { scout: "pi/classifier:high" }, agentPrewalk: { scout: "@classifier" } },
+			});
+
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRoles()).toMatchObject({
+				effort: "openai-codex/gpt-6-sol",
+				customList: `${classifier},${fallback}`,
+				custom: `${classifier}:high`,
+			});
+			expect(settings.getModelRole("judge")).toBeUndefined();
+			expect(settings.getRoleEffortSelection("judge")).toBeUndefined();
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ custom: [`${classifier}:low`] });
+			expect(cfgFallbackEffortSelections.get(settings)).toEqual({
+				custom: { [`${classifier}:low`]: fixed },
+			});
+			expect(cfgModelTags.get(settings)).toEqual({});
+			expect(settings.getOwnedModelPreset("legacy")?.entry).toMatchObject({
+				modelRoles: { custom: fallback },
+			});
+			expect(cfgCycleOrder.get(settings)).toEqual(["default"]);
+			expect(getKnownRoleIds(settings)).not.toContain("classifier");
+			expect(settings.startupWarnings.filter(line => line.includes("Live narration now uses Judge"))).toEqual([
+				expect.stringContaining("anthropic/claude-sonnet-4-5"),
+			]);
+			const jev = getBundledModels("typesafe").find(model => model.id === "jev-1.14.0");
+			if (!jev) throw new Error("JEV catalog fixture missing");
+			const registry = { getAvailable: () => [jev] } as unknown as ModelRegistry;
+			expect(hasNativeJudge(Settings.isolated(), registry)).toBe(true);
+			expect(hasNativeJudge(settings, registry)).toBe(true);
+
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			expect((await readSettings()).modelRoles).toEqual({
+				...settings.getModelRoles(),
+				customList: [classifier, fallback],
+			});
+			expect(await readSettings()).toMatchObject({
+				enabledModels: [classifier, fallback],
+				task: { agentModelOverrides: { scout: `${classifier}:high` }, agentPrewalk: { scout: classifier } },
+			});
+		});
+
+		it("leaves global Judge intact under project and overlay Classifier settings", async () => {
+			await writeSettings({ modelRoles: { judge: "typesafe/jev-latest", classifier: "old/chat" } });
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				"modelRoles: {classifier: project/chat}\n",
+			);
+			const overlay = tempDir.join("role-overlay.yml");
+			await Bun.write(overlay, "modelRoles: {classifier: null}\n");
+			const settings = await Settings.init({ cwd: projectDir, agentDir, configFiles: [overlay] });
+			expect(settings.getModelRoles()).toEqual({ judge: "typesafe/jev-latest" });
+		});
+
+		it("inlines a lower-layer Classifier instead of redirecting Judge to itself", async () => {
+			await writeSettings({
+				modelRoles: { judge: "typesafe/jev-latest", classifier: "old/chat" },
+				retry: { fallbackChains: { judge: ["@classifier", "other/chat"] } },
+			});
+			const project = path.join(getProjectAgentDir(projectDir), "config.yml");
+			await Bun.write(project, 'modelRoles: {reviewer: "@classifier", judge: "@reviewer"}\n');
+			const indirect = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(indirect.getModelRole("reviewer")).toBe("old/chat");
+			expect(indirect.getModelRole("judge")).toBe("@reviewer");
+			await Bun.write(project, 'modelRoles: {judge: "@classifier"}\n');
+			const direct = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(direct.getModelRole("judge")).toBe("old/chat");
+			await Bun.write(project, "modelRoles: {}\n");
+			const overlay = tempDir.join("role-overlay.yml");
+			await Bun.write(overlay, 'modelRoles: {judge: "@classifier"}\n');
+			const settings = await Settings.init({ cwd: projectDir, agentDir, configFiles: [overlay] });
+			expect(settings.getModelRole("judge")).toBe("old/chat");
+			expect(cfgRetryFallbackChains.get(settings).judge).toEqual(["old/chat", "other/chat"]);
+		});
+
+		it("keeps legacy llm judgment chat-only with a quoted TOML retry map", async () => {
+			const [tiny, smol, main] = ["tiny", "smol", "main"].map(id =>
+				createMockModel({ provider: "migration-fixture", id }),
+			);
+			const jev = getBundledModels("typesafe").find(model => model.id === "jev-1.14.0");
+			if (!jev) throw new Error("JEV catalog fixture missing");
+			await Bun.write(
+				path.join(agentDir, "settings.toml"),
+				[
+					'"retry.fallbackChains" = { classifier = ["old/fallback"] }',
+					"[providers]",
+					'judgmentProvider = "llm"',
+					"[modelRoles]",
+					'classifier = "old/chat"',
+					'tiny = "migration-fixture/tiny"',
+					'smol = "migration-fixture/smol"',
+					'default = "migration-fixture/main"',
+				].join("\n"),
+			);
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRole("judge")).toBe("@tiny");
+			expect(cfgRetryFallbackChains.get(settings).judge).toEqual(["@smol", "@default"]);
+			const registry = { getAvailable: () => [jev, main, smol, tiny] } as unknown as ModelRegistry;
+			expect(judgeRoleChain(settings, registry).map(candidate => candidate.model)).toEqual([tiny, smol, main]);
+		});
+
+		it.each([true, false])("migrates quoted TOML retry maps in place (custom entries: %s)", async withCustom => {
+			const classifier = "example/older-chat";
+			const savedRetry = { maxRetries: 7, fallbackChains: { judge: [] } };
+			await writeSettings({ modelRoles: { classifier }, retry: savedRetry });
+			const config = path.join(agentDir, "settings.toml");
+			await Bun.write(
+				config,
+				[
+					`"retry.fallbackChains" = { classifier = ["example/unused"]${withCustom ? ', custom = ["@classifier:high"]' : ""} }`,
+					`"retry.fallbackEffortSelections" = { classifier = { "example/unused" = { mode = "fixed", level = "low" } }${
+						withCustom ? ', custom = { "@classifier:high" = { mode = "fixed", level = "high" } }' : ""
+					} }`,
+				].join("\n"),
+			);
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			// Quoted dotted TOML maps never replace the nested YAML retry settings.
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ judge: [] });
+			expect(cfgFallbackEffortSelections.get(settings)).toEqual({});
+			expect(settings.getGlobalSettings()).toMatchObject({ retry: savedRetry });
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			const raw = Bun.TOML.parse(await Bun.file(config).text());
+			expect(raw).not.toHaveProperty("retry");
+			if (withCustom) {
+				const selector = `${classifier}:high`;
+				expect(raw).toMatchObject({
+					"retry.fallbackChains": { custom: [selector] },
+					"retry.fallbackEffortSelections": {
+						custom: { [selector]: { mode: "fixed", level: ThinkingLevel.High } },
+					},
+				});
+				for (const key of ["retry.fallbackChains", "retry.fallbackEffortSelections"]) {
+					expect((raw as Record<string, unknown>)[key]).not.toHaveProperty("classifier");
+				}
+			} else {
+				expect(Object.hasOwn(raw, "retry.fallbackChains")).toBe(false);
+				expect(Object.hasOwn(raw, "retry.fallbackEffortSelections")).toBe(false);
+			}
+			expect((await readSettings()).retry).toEqual(savedRetry);
+		});
+
+		it.each([false, true])("keeps a stale quoted TOML task override inert (YAML Classifier: %s)", async legacy => {
+			const task = { agentModelOverrides: { scout: "migration-fixture/nested" } };
+			await writeSettings({ task, ...(legacy ? { modelRoles: { classifier: "migration-fixture/old" } } : {}) });
+			await Bun.write(
+				path.join(agentDir, "settings.toml"),
+				'"task.agentModelOverrides" = { scout = "migration-fixture/stale", extra = "migration-fixture/extra" }\n',
+			);
+
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(settings)).toEqual(task.agentModelOverrides);
+		});
+
+		it("rewrites a quoted TOML override in place without masking later YAML edits", async () => {
+			const agentModelOverrides = { scout: "migration-fixture/yaml" };
+			await writeSettings({
+				modelRoles: { classifier: "migration-fixture/old" },
+				task: { disabledAgents: ["not-in-use"], agentModelOverrides },
+			});
+			const toml = Bun.file(path.join(agentDir, "settings.toml"));
+			await Bun.write(toml, '"task.agentModelOverrides" = { scout = "@classifier" }\n');
+			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(first)).toEqual(agentModelOverrides);
+			cfgSetupVersion.set(first, 42);
+			await first.flush();
+			const persisted = Bun.TOML.parse(await toml.text());
+			expect(persisted).toMatchObject({ "task.agentModelOverrides": { scout: "migration-fixture/old" } });
+			expect(persisted).not.toHaveProperty("task");
+			await writeSettings({
+				...(await readSettings()),
+				task: { disabledAgents: ["new-disabled"], agentModelOverrides },
+			});
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgTaskAgentModelOverrides.get(restarted)).toEqual(agentModelOverrides);
+			expect(restarted.getGlobalSettings()).toMatchObject({ task: { disabledAgents: ["new-disabled"] } });
+		});
+
+		it("keeps explicit Judge assignments and empty fallback lists in TOML", async () => {
+			const config = path.join(agentDir, "settings.toml");
+			await Bun.write(
+				config,
+				'[modelRoles]\nclassifier = "anthropic/claude-haiku-4-5"\njudge = "typesafe/jev-latest"\n[retry.fallbackChains]\nclassifier = ["anthropic/claude-haiku-4-5"]\njudge = []\n',
+			);
+			const settings = await Settings.init({ cwd: projectDir, agentDir });
+			expect(settings.getModelRoles()).toEqual({ judge: "typesafe/jev-latest" });
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ judge: [] });
+			cfgSetupVersion.set(settings, 42);
+			await settings.flush();
+			expect(Bun.TOML.parse(await Bun.file(config).text())).toMatchObject({
+				modelRoles: { judge: "typesafe/jev-latest" },
+				retry: { fallbackChains: { judge: [] } },
+			});
+		});
+
+		it("drops the volatile Classifier assignment without creating Judge, and rewrites aliases", () => {
+			const settings = Settings.isolated();
+			const model = "anthropic/claude-haiku-4-5";
+			settings.applyRuntimeOverridesAtomically({
+				modelRoles: { classifier: model },
+				retryFallbackChains: { classifier: [], smol: ["@classifier"] },
+				taskAgentModelOverrides: { scout: "pi/classifier:high" },
+			});
+			expect(settings.getRuntimeModelOverrides()).toEqual({
+				modelRoles: {},
+				retryFallbackChains: { smol: [model] },
+				taskAgentModelOverrides: { scout: `${model}:high` },
+			});
+			expect(settings.getModelRoles()).toEqual({});
+		});
+
+		it("normalizes Classifier aliases in --config and runtime model presets in their own scope", async () => {
+			await writeSettings({ modelRoles: { classifier: "example/global:low" } });
+			const overlay = tempDir.join("presets.yml");
+			const overlayPreset = { modelRoles: { classifier: "example/overlay:medium", reviewer: "@classifier" } };
+			const runtimePreset = { modelRoles: { classifier: "example/runtime:high", reviewer: "pi/classifier" } };
+			await Bun.write(overlay, YAML.stringify({ modelPresets: { overlay: overlayPreset } }, null, 2));
+			const settings = await Settings.loadIsolated({
+				cwd: projectDir,
+				agentDir,
+				configFiles: [overlay],
+				overrides: { modelPresets: { runtime: runtimePreset } },
+			});
+			expect(getModelPreset(settings, "overlay")).toEqual({
+				kind: "found",
+				preset: { modelRoles: { reviewer: "example/overlay:medium" } },
+			});
+			expect(getModelPreset(settings, "runtime")).toEqual({
+				kind: "found",
+				preset: { modelRoles: { reviewer: "example/runtime:high" } },
+			});
+		});
+
+		it.each([false, true])(
+			"keeps the first Classifier selector even when only a later one is bundled (scoped: %s)",
+			async scoped => {
+				const first = createMockModel({ provider: "migration-fixture", id: "private-chat", reasoning: true });
+				const second = getBundledModels("anthropic").find(model => model.id === "claude-haiku-4-5");
+				if (!second) throw new Error("Classifier migration catalog fixture missing");
+				const firstSelector = `${first.provider}/${first.id}:medium`;
+				const secondSelector = `${second.provider}/${second.id}:low`;
+				const missing = "migration-fixture/unavailable";
+				const classifier = [firstSelector, secondSelector];
+				await writeSettings({
+					modelRoles: { classifier },
+					enabledModels: scoped ? [{ path: projectDir, models: ["@classifier"] }] : ["@classifier"],
+					prewalk: {
+						planner: missing,
+						execution: missing,
+						plannerFallbacks: ["@classifier"],
+						executionFallbacks: ["pi/classifier"],
+					},
+				});
+				const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+				// The runtime can discover the private model even though migration cannot find it in the catalog.
+				const pool = [second, first];
+				const registry = {
+					getAvailable: () => pool,
+					getAll: () => pool,
+					hasConfiguredAuth: () => true,
+				};
+				const scope = cfgEnabledModels.get(settings);
+				expect(await resolveModelScope(scope, { getAvailable: () => [second] }, undefined, settings)).toEqual([]);
+				expect(await resolveModelScope(scope, registry, undefined, settings)).toEqual([
+					{ model: first, thinkingLevel: ThinkingLevel.Medium, explicitThinkingLevel: true },
+				]);
+				expect(cfgPrewalkPlannerFallbacks.get(settings)).toEqual([firstSelector]);
+				expect(cfgPrewalkExecutionFallbacks.get(settings)).toEqual([firstSelector]);
+				for (const phase of ["planner", "execution"] as const) {
+					expect(getPrewalkPatterns(settings, phase)).toEqual([missing, firstSelector]);
+					expect(resolvePrewalkCrewSelection(settings, registry as unknown as ModelRegistry, phase)).toEqual({
+						target: first,
+						thinkingLevel: ThinkingLevel.Medium,
+					});
+				}
+				for (const id of ["enabledModels", "prewalk.plannerFallbacks", "prewalk.executionFallbacks"]) {
+					expect(settings.startupWarnings.filter(line => line.includes(id)).join("\n")).toContain(first.id);
+				}
+			},
+		);
+
+		it("preserves a private model-id suffix on a catalogued base verbatim in list settings", async () => {
+			const explicit = "anthropic/claude-haiku-4-5:private-revision";
+			await writeSettings({
+				modelRoles: { classifier: explicit },
+				enabledModels: ["@classifier"],
+				prewalk: { plannerFallbacks: ["pi/classifier"], executionFallbacks: ["@classifier"] },
+			});
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgEnabledModels.get(settings)).toEqual([explicit]);
+			expect(cfgPrewalkPlannerFallbacks.get(settings)).toEqual([explicit]);
+			expect(cfgPrewalkExecutionFallbacks.get(settings)).toEqual([explicit]);
+			for (const id of ["enabledModels", "prewalk.plannerFallbacks", "prewalk.executionFallbacks"]) {
+				expect(settings.startupWarnings).toEqual(expect.arrayContaining([expect.stringContaining(`${id}[0]:`)]));
+				expect(settings.startupWarnings.find(line => line.includes(`${id}[0]:`))).toEndWith(explicit);
+			}
+		});
+
+		it("fails closed and reports a nonmatching entry when Classifier has no usable pattern", async () => {
+			await writeSettings({
+				modelRoles: { classifier: ["@classifier", "pi/classifier"] },
+				enabledModels: ["@classifier"],
+			});
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			const scope = cfgEnabledModels.get(settings);
+			expect(scope).toEqual(["re:(?!)"]);
+			expect(settings.startupWarnings).toContain(
+				"Replaced a retired Classifier list entry: enabledModels[0]: @classifier → matches nothing",
+			);
+			const registry = { getAvailable: () => getBundledModels("anthropic") };
+			expect(await resolveModelScope(scope, registry, undefined, settings)).toEqual([]);
+		});
+
+		it.each([
+			[false, true],
+			[true, true],
+			[true, false],
+		])(
+			"keeps the first attempt's effort (project loaded after restart: %s, alias first: %s)",
+			async (projectEffort, aliasFirst) => {
+				const model = createMockModel({ provider: "migration-fixture", id: "backup", reasoning: true });
+				const selector = `${model.provider}/${model.id}`;
+				const aliasEffort = { mode: "fixed", level: ThinkingLevel.Low } as const;
+				const literalEffort = { mode: "fixed", level: ThinkingLevel.High } as const;
+				const fallbackEffortSelections = {
+					reviewer: { [selector]: literalEffort, "@classifier": aliasEffort },
+				};
+				await writeSettings({
+					modelRoles: { classifier: selector },
+					retry: {
+						fallbackChains: { reviewer: aliasFirst ? ["@classifier", selector] : [selector, "@classifier"] },
+						...(projectEffort ? {} : { fallbackEffortSelections }),
+					},
+				});
+				if (projectEffort) {
+					const global = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+					cfgSetupVersion.set(global, 42);
+					await global.flush();
+					await Bun.write(
+						path.join(getProjectAgentDir(projectDir), "config.yml"),
+						YAML.stringify({ retry: { fallbackEffortSelections } }, null, 2),
+					);
+				}
+				const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+				const chain = resolveRoleChain("reviewer", settings, [model]);
+				expect(chain).toEqual([expect.objectContaining({ model, selector })]);
+				const candidate = parseRetryFallbackSelector(selector);
+				if (!candidate) throw new Error("Invalid fallback fixture selector");
+				expect(getFallbackEffortSelection(settings, "reviewer", candidate)).toEqual(
+					aliasFirst ? aliasEffort : literalEffort,
+				);
+			},
+		);
+
+		it("uses the edited chain rather than retired provenance for a project opened after restart", async () => {
+			const selector = "migration-fixture/backup";
+			await writeSettings({
+				modelRoles: { classifier: selector },
+				retry: { fallbackChains: { reviewer: ["@classifier", selector] } },
+			});
+			const original = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			cfgSetupVersion.set(original, 42);
+			await original.flush();
+			const edited = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			edited.setFallbackChainAndEfforts("reviewer", [selector], {});
+			await edited.flush();
+
+			const literal = { mode: "fixed", level: ThinkingLevel.High } as const;
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				YAML.stringify({
+					retry: {
+						fallbackEffortSelections: {
+							reviewer: {
+								"@classifier": { mode: "fixed", level: ThinkingLevel.Low },
+								[selector]: literal,
+							},
+						},
+					},
+				}),
+			);
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			const fallback = parseRetryFallbackSelector(selector);
+			if (!fallback) throw new Error("Invalid fallback fixture selector");
+			expect(cfgRetryFallbackChains.get(restarted).reviewer).toEqual([selector]);
+			expect(getFallbackEffortSelection(restarted, "reviewer", fallback)).toEqual(literal);
+		});
+
+		it("preserves effective models and efforts across a profile with independent saved Classifier presets", async () => {
+			const provider = "migration-fixture";
+			const globalSelector = `${provider}/profile-chat:medium`;
+			const neighboringSelector = `${provider}/neighbor-chat:low`;
+			const neighboringEffort = { mode: "fixed", level: ThinkingLevel.Low } as const;
+			const fallbackEffort = { mode: "fixed", level: ThinkingLevel.High } as const;
+			const presets = [
+				{ name: "fixture-a", selector: `${provider}/preset-a:low`, id: "preset-a", level: ThinkingLevel.Low },
+				{ name: "fixture-b", selector: `${provider}/preset-b:high`, id: "preset-b", level: ThinkingLevel.High },
+			];
+			const raw: Record<string, unknown> = {
+				modelRoles: {
+					classifier: globalSelector,
+					default: neighboringSelector,
+					judge: "typesafe/jev-latest",
+					reviewer: "pi/classifier",
+					editor: "@classifier:low",
+				},
+				roleEffortSelections: {
+					classifier: { mode: "fixed", level: ThinkingLevel.High },
+					default: neighboringEffort,
+				},
+				retry: {
+					fallbackChains: { classifier: [neighboringSelector], scout: ["@classifier", neighboringSelector] },
+					fallbackEffortSelections: {
+						classifier: { [neighboringSelector]: neighboringEffort },
+						scout: { "@classifier": fallbackEffort, [neighboringSelector]: neighboringEffort },
+					},
+				},
+				modelPresets: Object.fromEntries(
+					presets.map(({ name, selector, level }) => [
+						name,
+						{
+							modelRoles: { classifier: selector, reviewer: "@classifier", default: neighboringSelector },
+							defaultThinkingLevel: level,
+						},
+					]),
+				),
+			};
+			const selectors = allSettings().filter(setting => setting.definition.modelSelectors !== undefined);
+			expect(selectors.length).toBeGreaterThan(0);
+			for (const setting of selectors) {
+				const shape = setting.definition.modelSelectors;
+				let owner = raw;
+				for (const segment of setting.segments.slice(0, -1)) {
+					owner = (owner[segment] ??= {}) as Record<string, unknown>;
+				}
+				owner[setting.segments[setting.segments.length - 1]] =
+					shape === "record" ? { scout: "@classifier" } : shape === "list" ? ["@classifier"] : "@classifier";
+			}
+
+			await writeSettings(raw);
+			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			cfgSetupVersion.set(first, 42);
+			await first.flush();
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			const pool = ["profile-chat", "neighbor-chat", ...presets.map(preset => preset.id)].map(id =>
+				createMockModel({ provider, id, reasoning: true }),
+			);
+			const expectSelection = (selector: unknown, original: string, id: string, level: ThinkingLevel) => {
+				if (typeof selector !== "string") throw new Error(`Missing migrated selector for ${id}`);
+				const before = resolveModelRoleValue(original, pool);
+				expect(before.model?.id).toBe(id);
+				expect(before.thinkingLevel).toBe(level);
+				const after = resolveModelRoleValue(selector, pool, { settings });
+				expect(after.model).toBe(before.model);
+				expect(after.thinkingLevel).toBe(before.thinkingLevel);
+			};
+			expect(settings.getModelRoles()).not.toHaveProperty("classifier");
+			expect(settings.getModelRole("judge")).toBe("typesafe/jev-latest");
+			expect(cfgRoleEffortSelections.get(settings)).toEqual({ default: neighboringEffort });
+			expectSelection(settings.getModelRole("default"), neighboringSelector, "neighbor-chat", ThinkingLevel.Low);
+			expectSelection(settings.getModelRole("reviewer"), globalSelector, "profile-chat", ThinkingLevel.Medium);
+			expectSelection(
+				settings.getModelRole("editor"),
+				`${provider}/profile-chat:low`,
+				"profile-chat",
+				ThinkingLevel.Low,
+			);
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ scout: [globalSelector, neighboringSelector] });
+			expect(cfgFallbackEffortSelections.get(settings)).not.toHaveProperty("classifier");
+			const attempts = resolveRoleChain("scout", settings, pool).map(({ model, selector, thinkingLevel }) => {
+				const candidate = parseRetryFallbackSelector(selector);
+				if (!candidate) throw new Error(`Invalid migrated fallback selector: ${selector}`);
+				return {
+					id: model.id,
+					thinkingLevel,
+					effort: getFallbackEffortSelection(settings, "scout", candidate),
+				};
+			});
+			expect(attempts).toEqual([
+				{ id: "profile-chat", thinkingLevel: ThinkingLevel.Medium, effort: fallbackEffort },
+				{ id: "neighbor-chat", thinkingLevel: ThinkingLevel.Low, effort: neighboringEffort },
+			]);
+			for (const setting of selectors) {
+				const value = setting.get(settings);
+				const shape = setting.definition.modelSelectors;
+				expect(value).toEqual(
+					shape === "record" ? { scout: globalSelector } : shape === "list" ? [globalSelector] : globalSelector,
+				);
+				const selector =
+					shape === "record" && value && typeof value === "object" && "scout" in value
+						? value.scout
+						: Array.isArray(value)
+							? value[0]
+							: value;
+				expectSelection(selector, globalSelector, "profile-chat", ThinkingLevel.Medium);
+			}
+			for (const { name, selector, id, level } of presets) {
+				const lookup = getModelPreset(settings, name);
+				if (lookup.kind !== "found") throw new Error(`Missing migrated preset ${name}: ${lookup.kind}`);
+				expect(lookup.preset.modelRoles).toEqual({ default: neighboringSelector, reviewer: selector });
+				expect(lookup.preset.defaultThinkingLevel).toBe(level);
+				expectSelection(lookup.preset.modelRoles.reviewer, selector, id, level);
+			}
+		});
+
+		it("uses the first Slow selector for an unassigned legacy Classifier", async () => {
+			await writeSettings({ modelRoles: { default: "other/default" }, enabledModels: ["@classifier"] });
+			const implicit = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgEnabledModels.get(implicit)).toEqual([roleDefaultModels().slow[0]]);
+			await writeSettings({ modelRoles: { slow: "anthropic/claude-sonnet-4-5" }, enabledModels: ["@classifier"] });
+			const explicit = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgEnabledModels.get(explicit)).toEqual(["anthropic/claude-sonnet-4-5"]);
+		});
+
+		it("inlines a YAML alias using the effective Classifier in its TOML sibling", async () => {
+			await writeSettings({ modelRoles: { classifier: "yaml/chat" }, enabledModels: ["@classifier"] });
+			await Bun.write(path.join(agentDir, "settings.toml"), '[modelRoles]\nclassifier = "toml/chat"\n');
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(cfgEnabledModels.get(settings)).toEqual(["toml/chat"]);
+		});
+
+		it("keeps a catalogued effort-shaped model ID when overriding the retired alias effort", async () => {
+			const catalog = getBundledModels("nanogpt");
+			const max = catalog.find(model => model.id === "nanogpt/coding-router:max");
+			const low = catalog.find(model => model.id === "nanogpt/coding-router:low");
+			if (!max || !low) throw new Error("Literal effort-shaped model fixtures missing");
+			const classifier = `${max.provider}/${max.id}`;
+			await writeSettings({ modelRoles: { classifier, reviewer: "@classifier:low", judge: "@classifier:low" } });
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			for (const role of ["reviewer", "judge"]) {
+				expect(settings.getModelRole(role)).toBe(`${classifier}:low`);
+				const resolved = resolveModelRoleValue(settings.getModelRole(role), [low, max], { settings });
+				expect(resolved.model).toBe(max);
+				expect(resolved.thinkingLevel).toBe(ThinkingLevel.Low);
+			}
+		});
+
+		it("preserves non-effort model-id suffixes and keeps the old selector across restarts", async () => {
+			const classifier = "ollama/qwen3:32b,openrouter/example/demo:free";
+			await writeSettings({ modelRoles: { classifier } });
+			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			cfgSetupVersion.set(first, 42);
+			await first.flush();
+			const persisted = await readSettings();
+			expect(persisted.modelRoles).not.toHaveProperty("classifier");
+			expect(persisted["migrations.legacyClassifier"]).toBe(classifier);
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				'modelRoles: { judge: "@classifier:high" }\n',
+			);
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(restarted.getModelRole("judge")).toBe("ollama/qwen3:32b:high,openrouter/example/demo:free:high");
+			const available = [
+				createMockModel({ provider: "ollama", id: "qwen3:32b", reasoning: true }),
+				createMockModel({ provider: "openrouter", id: "example/demo:free", reasoning: true }),
+			];
+			const before = resolveModelRoleValue(classifier, available);
+			const after = resolveModelRoleValue(restarted.getModelRole("judge"), available, { settings: restarted });
+			expect(before.model?.id).toBe("qwen3:32b");
+			expect(after.model).toBe(before.model);
+			expect(after.thinkingLevel).toBe(ThinkingLevel.High);
+			expect(Object.hasOwn(restarted.getGlobalSettings(), "migrations.legacyClassifier")).toBe(false);
+		});
+
+		it("removes the YAML Classifier assignment when saving a role with an unrelated TOML sibling", async () => {
+			const classifier = "migration-fixture/legacy:medium";
+			await writeSettings({ modelRoles: { classifier, default: "migration-fixture/main" } });
+			const toml = Bun.file(path.join(agentDir, "settings.toml"));
+			await Bun.write(toml, "[retry]\nmaxRetries = 7\n");
+			const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(first.startupWarnings).toEqual(
+				expect.arrayContaining([expect.stringContaining("Live narration now uses Judge")]),
+			);
+			first.setModelRole("advisor", "migration-fixture/edited");
+			await first.flush();
+			expect((await readSettings()).modelRoles ?? {}).not.toHaveProperty("classifier");
+			expect(Bun.TOML.parse(await toml.text())).toEqual({
+				modelRoles: { default: "migration-fixture/main", advisor: "migration-fixture/edited" },
+				"migrations.legacyClassifier": classifier,
+				retry: { maxRetries: 7 },
+			});
+
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				'modelRoles: { reviewer: "@classifier" }\n',
+			);
+			const restarted = await Settings.loadIsolated({ cwd: projectDir, agentDir });
+			expect(restarted.getModelRole("reviewer")).toBe(classifier);
+			expect(restarted.getModelRole("advisor")).toBe("migration-fixture/edited");
+			expect(restarted.getModelRole("classifier")).toBeUndefined();
+			expect(restarted.startupWarnings.filter(line => line.includes("Classifier"))).toEqual([]);
+		});
+
+		it("keeps overlay selectors in source order and carries their assignments into a session", async () => {
+			await writeSettings({ modelRoles: { classifier: "global/chat", judge: "typesafe/jev-latest" } });
+			await Bun.write(
+				path.join(getProjectAgentDir(projectDir), "config.yml"),
+				'modelRoles: { classifier: "project/chat", reviewer: "@classifier" }\n',
+			);
+			const first = tempDir.join("first.yml");
+			const second = tempDir.join("second.yml");
+			await Bun.write(first, 'modelRoles: { classifier: "first/chat", tiny: "@classifier" }\n');
+			await Bun.write(second, 'modelRoles: { classifier: "second/chat", smol: "@classifier" }\n');
+			const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir, configFiles: [first, second] });
+			const state = () => settings.mirrorState();
+			const mirror = Settings.mirror(
+				{
+					write: state,
+					refresh: async () => state(),
+					cloneForCwd: cwd => settings.cloneForCwd(cwd),
+				},
+				state(),
+			);
+			const clone = await settings.cloneForCwd(projectDir);
+			const expected = {
+				judge: "typesafe/jev-latest",
+				reviewer: "project/chat",
+				tiny: "first/chat",
+				smol: "second/chat",
+			};
+			for (const source of [settings, mirror, clone]) expect(source.getModelRoles()).toEqual(expected);
+			const session = tempDir.join("session");
+			await Bun.write(path.join(session, "settings.yml"), 'modelRoles: { judge: "@classifier" }\n');
+			await settings.attachSessionFile(`${session}.jsonl`);
+			expect(settings.getModelRole("judge")).toBe("second/chat");
+			expect(
+				settings.normalizeRuntimeModelLoadout({
+					modelRoles: { judge: "@classifier" },
+					retryFallbackChains: {},
+					taskAgentModelOverrides: {},
+				}).modelRoles.judge,
+			).toBe("second/chat");
 		});
 
 		it("does not clobber an explicit mnemopi block when the legacy mnemosyne block is also present", async () => {

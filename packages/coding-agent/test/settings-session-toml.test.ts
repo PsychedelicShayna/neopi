@@ -80,6 +80,27 @@ describe("session settings TOML sidecar", () => {
 		expect(resumed.readScopeValue(cfgAutoResume, "session")).toBeUndefined();
 	});
 
+	it("cleans retired Classifier references on save even with a TOML sibling", async () => {
+		await Bun.write(
+			yamlPath,
+			"# keep\nautoResume: true\nmodelRoles:\n  classifier: example/old\n  reviewer: '@classifier'\n",
+		);
+		await Bun.write(tomlPath, "colorBlindMode = true\n");
+		const settings = await sessionSettings();
+		expect(settings.getModelRole("reviewer")).toBe("example/old");
+		expect(settings.startupWarnings).toContainEqual(expect.stringContaining("Removed Classifier"));
+		settings.writeScopeValue(cfgColorBlindMode, false, "session");
+		await settings.saveSessionSettings();
+
+		const saved = await Bun.file(yamlPath).text();
+		expect(saved).toContain("# keep\nautoResume: true\n");
+		expect(saved).not.toContain("@classifier");
+		const resumed = await sessionSettings();
+		expect(resumed.getModelRole("reviewer")).toBe("example/old");
+		expect(resumed.startupWarnings).not.toContainEqual(expect.stringContaining("Removed Classifier"));
+		expect(resumed.readScopeValue(cfgColorBlindMode, "session")).toBe(false);
+	});
+
 	it("fails closed on invalid TOML instead of falling back to settings.yml", async () => {
 		await Bun.write(yamlPath, "colorBlindMode: true\n");
 		await Bun.write(tomlPath, "colorBlindMode = [broken\n");

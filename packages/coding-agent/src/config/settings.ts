@@ -15,7 +15,12 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
-import { type GeneratedProvider, getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import {
+	bundledModelSightings,
+	type GeneratedProvider,
+	getBundledModel,
+	getBundledModels,
+} from "@oh-my-pi/pi-catalog/models";
 import { type Api, type Model, modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	expandTilde,
@@ -36,6 +41,8 @@ import {
 	type SettingsFileScope,
 	type SettingsResolution,
 } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { isLightTheme } from "@oh-my-pi/pi-tui/theme/theme";
 import { JSONC, YAML } from "bun";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
@@ -71,7 +78,8 @@ import {
 	validateEffortSelection,
 } from "./effort-policy";
 import { cfgRetryFallbackChains } from "../session/settings";
-import { assertValidSelectorPattern } from "./selector-pattern";
+import { resolveConfiguredModelPatterns } from "./model-resolver";
+import { assertValidSelectorPattern, isGlobSelectorPattern, isRegexSelectorPattern } from "./selector-pattern";
 import { cfgShellPath } from "../exec/settings";
 import {
 	CONFIG_TOML,
@@ -266,6 +274,8 @@ type LockedYamlLoadResult = {
 	generation: YamlGeneration;
 };
 
+type YamlSiblingMigration = { path: string; content: string };
+
 function yamlGenerationFromLoadResult(result: YamlLoadResult): YamlGeneration {
 	switch (result.kind) {
 		case "missing":
@@ -323,6 +333,12 @@ function yamlMigrationMutations(source: string, settings: RawSettings): YamlPath
 	} catch {
 		return null;
 	}
+}
+
+function patchClassifierYaml(source: string, before: RawSettings, migrated: RawSettings): string {
+	const mutations: YamlPathMutation[] = [];
+	collectYamlMutations(before, migrated, [], mutations);
+	return mutations.length ? patchYamlDocument(source, mutations) : source;
 }
 
 type MainYamlReadResult = {
@@ -504,7 +520,7 @@ function pendingChangeApplies(
 function assertKnownSettingPaths(layer: RawSettings, prefix = ""): void {
 	for (const key in layer) {
 		const id = prefix ? `${prefix}.${key}` : key;
-		if (lookupSetting(id)) continue;
+		if (id === LEGACY_CLASSIFIER_MARKER || lookupSetting(id)) continue;
 		const value = layer[key];
 		if (!isRecord(value)) throw new Error(`Unknown setting "${id}"`);
 		assertKnownSettingPaths(value, id);
@@ -569,6 +585,7 @@ export interface SettingsMirrorState {
 	readonly runtimeModelOverrides: RuntimeModelOverrides | undefined;
 	readonly savedRuntimeModelRoleOverrides: readonly (readonly [string, string | undefined])[];
 	readonly configOverlay: RawSettings;
+	readonly legacyConfigOverlaySources?: readonly RawSettings[];
 	readonly overrides: RawSettings;
 	readonly softPins: readonly string[];
 	readonly derived: boolean;
@@ -745,6 +762,370 @@ function migrateKokoroSpeechSettings(raw: RawSettings): void {
 		const dotted = `${root}.${leaf}`;
 		if (dotted in raw) raw[dotted] = migrate(raw[dotted]);
 	}
+}
+
+const LEGACY_CLASSIFIER_MARKER = "migrations.legacyClassifier";
+type FallbackOrder = Record<string, Record<string, string>>;
+type SavedFallbackOrder = Record<string, { chain: string[]; first: Record<string, string> }>;
+type ClassifierContext = {
+	classifier?: string | null;
+	slow?: string | null;
+	lookup?: ModelRoleLookup;
+	fallbackOrder?: FallbackOrder;
+};
+const NO_CLASSIFIER_MODEL = "re:(?!)";
+
+function classifierPatterns(context: ClassifierContext): readonly string[] {
+	// The old Classifier followed explicitly assigned Slow; otherwise it used Slow's catalog priorities.
+	const configured = context.classifier || context.slow;
+	return configured
+		? configured
+				.split(",")
+				.map(selector => selector.trim())
+				.filter(Boolean)
+		: roleDefaultModels().slow;
+}
+
+function extendClassifierContext(lower: ClassifierContext, raw: RawSettings): ClassifierContext {
+	const assignment = Object.hasOwn(raw, "modelRoles.classifier")
+		? raw["modelRoles.classifier"]
+		: getByPath(raw, ["modelRoles", "classifier"]);
+	const marker = raw[LEGACY_CLASSIFIER_MARKER];
+	const savedSelector = classifierMarkerSelector(marker);
+	const classifier =
+		modelRoleValueFromUnknown(assignment) ??
+		modelRoleValueFromUnknown(savedSelector) ??
+		(assignment === null || savedSelector === null ? null : lower.classifier);
+	const slow = getByPath(raw, ["modelRoles", "slow"]);
+	const effectiveSlow = modelRoleValueFromUnknown(slow) ?? (slow === null ? null : lower.slow);
+	const localChains = getByPath(raw, ["retry", "fallbackChains"]);
+	const localOrder = classifierMarkerOrder(marker);
+	let fallbackOrder = lower.fallbackOrder;
+	if (localOrder || isRecord(localChains)) {
+		fallbackOrder = { ...fallbackOrder };
+		if (isRecord(localChains)) {
+			for (const [role, chain] of Object.entries(localChains)) {
+				const patterns = classifierPatterns({ classifier, slow: effectiveSlow });
+				const { first } = firstClassifierFallbacks(chain, entry => inlineClassifierSelector(entry, patterns));
+				setOwn(fallbackOrder, role, Object.fromEntries(first));
+			}
+		}
+		if (localOrder) {
+			for (const [role, history] of Object.entries(localOrder)) {
+				// An explicit edit takes precedence over the migrated chain.
+				if (
+					!isRecord(history) ||
+					!isRecord(history.first) ||
+					!Array.isArray(history.chain) ||
+					!Bun.deepEquals(history.chain, getByPath(raw, ["retry", "fallbackChains", role]))
+				)
+					continue;
+				const order = Object.fromEntries(
+					Object.entries(history.first).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+				);
+				setOwn(fallbackOrder, role, order);
+			}
+		}
+	}
+	const modelRoles = raw.modelRoles;
+	const lookup = isRecord(modelRoles) ? { ...modelRoles } : undefined;
+	return {
+		lookup: lookup
+			? {
+					getModelRole: role =>
+						Object.hasOwn(lookup, role)
+							? modelRoleValueFromUnknown(lookup[role])
+							: lower.lookup?.getModelRole(role),
+				}
+			: lower.lookup,
+		fallbackOrder,
+		classifier,
+		slow: effectiveSlow,
+	};
+}
+
+function classifierMarkerSelector(marker: unknown): unknown {
+	return isRecord(marker) ? marker.selector : marker;
+}
+
+function classifierMarkerOrder(marker: unknown): RawSettings | undefined {
+	return isRecord(marker) && isRecord(marker.fallbackOrder) ? marker.fallbackOrder : undefined;
+}
+
+function overlayClassifierSettings(yaml: RawSettings, toml: RawSettings): RawSettings {
+	const settings = overlaySettingsToml(yaml, toml);
+	const yamlMarker = yaml[LEGACY_CLASSIFIER_MARKER];
+	const tomlMarker = toml[LEGACY_CLASSIFIER_MARKER];
+	if (yamlMarker === undefined || tomlMarker === undefined) return settings;
+	const fromToml = classifierMarkerSelector(tomlMarker);
+	const selector = fromToml === undefined ? classifierMarkerSelector(yamlMarker) : fromToml;
+	const fallbackOrder = classifierMarkerOrder(Object.hasOwn(toml, "retry") ? tomlMarker : yamlMarker);
+	settings[LEGACY_CLASSIFIER_MARKER] = fallbackOrder
+		? { ...(selector === undefined ? {} : { selector }), fallbackOrder }
+		: selector;
+	return settings;
+}
+
+function firstClassifierFallbacks(chain: unknown, selector: (value: string) => string) {
+	const first = new Map<string, string>();
+	const migratedChain: string[] = [];
+	let changed = false;
+	for (const entry of stringArrayFromUnknown(chain)) {
+		const migrated = selector(entry);
+		migratedChain.push(migrated);
+		changed ||= migrated !== entry;
+		if (!first.has(migrated)) first.set(migrated, entry);
+	}
+	return { first, changed, migratedChain };
+}
+
+function hasLegacyClassifier(value: unknown): boolean {
+	if (typeof value === "string")
+		return value.includes("@classifier") || value.includes("pi/classifier") || value === "classifier";
+	if (Array.isArray(value)) return value.some(hasLegacyClassifier);
+	if (!isRecord(value)) return false;
+	for (const key in value) {
+		if (key === LEGACY_CLASSIFIER_MARKER || !Object.hasOwn(value, key)) continue;
+		if (key.endsWith(".classifier") || hasLegacyClassifier(key) || hasLegacyClassifier(value[key])) return true;
+	}
+	return false;
+}
+
+let literalSuffixedModelSelectors: Set<string> | undefined;
+
+function isLiteralSuffixedModelSelector(selector: string): boolean {
+	if (!literalSuffixedModelSelectors) {
+		literalSuffixedModelSelectors = new Set();
+		for (const { provider, id } of bundledModelSightings()) {
+			if (!id.includes(":")) continue;
+			literalSuffixedModelSelectors.add(id.toLowerCase());
+			literalSuffixedModelSelectors.add(`${provider}/${id}`.toLowerCase());
+		}
+	}
+	return literalSuffixedModelSelectors.has(selector.toLowerCase());
+}
+
+/** Inline a retired selector without mistaking a model-id suffix for a thinking level. */
+function inlineClassifierSelector(selector: string, patterns: readonly string[]): string {
+	if (!/(?:^|,)\s*(?:@|pi\/)classifier(?=[:\s,]|$)/.test(selector)) return selector;
+	return selector
+		.split(",")
+		.flatMap(part => {
+			const { base, level } = splitThinkingSuffix(part.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS);
+			if (base !== "@classifier" && base !== "pi/classifier") return [part.trim()];
+			return patterns.flatMap(model => {
+				const stripped = splitThinkingSuffix(model, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+				const target = stripped !== model && isLiteralSuffixedModelSelector(model) ? model : stripped;
+				if (target === "@classifier" || target === "pi/classifier") return [];
+				return [level ? `${target}:${level}` : model];
+			});
+		})
+		.join(",");
+}
+
+/** One old list alias contributes only its first pattern, bound exactly or kept for a dynamic provider. */
+function materializeClassifierListEntry(selector: string, context: ClassifierContext): string {
+	const [first] = resolveConfiguredModelPatterns(selector.split(",", 1)[0], context.lookup);
+	if (
+		!first ||
+		first.startsWith("@") ||
+		first.startsWith("pi/") ||
+		isGlobSelectorPattern(first) ||
+		isRegexSelectorPattern(first)
+	) {
+		// An empty enabledModels list would instead allow every model.
+		return NO_CLASSIFIER_MODEL;
+	}
+	const { base, level } = splitThinkingSuffix(first, -1, MAX_THINKING_SUFFIX_OPTIONS);
+	const slash = base.indexOf("/");
+	if (slash <= 0) return first;
+	const model = getBundledModel(base.slice(0, slash), base.slice(slash + 1));
+	if (!model) return first;
+	return level ? `${model.provider}/${model.id}:${level}` : `${model.provider}/${model.id}`;
+}
+
+/** Rewrite the keys where physically present, including quoted TOML keys. */
+function migrateLiveClassifierSettings(
+	raw: RawSettings,
+	context: ClassifierContext,
+	dropped: Set<string>,
+	inlined: Set<string>,
+	prefix = "",
+): void {
+	const patterns = classifierPatterns(context);
+	const selector = (value: string) => inlineClassifierSelector(value, patterns);
+	const edit = (id: string, apply: (owner: RawSettings, key: string) => void): void => {
+		const parts = id.split(".");
+		for (let index = 0; index < parts.length; index++) {
+			const owner = getByPath(raw, parts.slice(0, index));
+			const key = parts.slice(index).join(".");
+			if (isRecord(owner) && Object.hasOwn(owner, key)) apply(owner, key);
+		}
+	};
+	const collect = (value: unknown): void => {
+		for (const model of stringArrayFromUnknown(value)) {
+			for (const entry of model.split(",")) if (entry.trim()) dropped.add(entry.trim());
+		}
+	};
+	const materialized = new Map<string, string>();
+	const rewriteEntry = (before: string, path?: string): string => {
+		const rewritten = path === undefined ? selector(before) : inlineClassifierSelector(before, patterns.slice(0, 1));
+		if (rewritten === before || path === undefined) return rewritten;
+		let after = materialized.get(rewritten);
+		if (after === undefined) {
+			after = materializeClassifierListEntry(rewritten, context);
+			materialized.set(rewritten, after);
+		}
+		inlined.add(`${prefix}${path}: ${before} → ${after === NO_CLASSIFIER_MODEL ? "matches nothing" : after}`);
+		return after;
+	};
+	const rewrite = (value: unknown, path?: string): unknown => {
+		if (typeof value === "string") return rewriteEntry(value, path);
+		if (!Array.isArray(value)) return value;
+		return value.map((entry, index) =>
+			typeof entry === "string" ? rewriteEntry(entry, path === undefined ? undefined : `${path}[${index}]`) : entry,
+		);
+	};
+	const chainsByRole = new Map<string, Map<string, string>>();
+	let localOrder: SavedFallbackOrder | undefined;
+	edit("retry.fallbackChains", (owner, key) => {
+		if (key !== "fallbackChains") return; // Quoted retry maps never contribute a logical chain.
+		const entries = owner[key];
+		if (!isRecord(entries)) return;
+		for (const [role, chain] of Object.entries(entries)) {
+			const { first, changed, migratedChain } = firstClassifierFallbacks(chain, selector);
+			// Preserve order so separately loaded metadata follows the first old attempt.
+			if (changed) {
+				localOrder ??= {};
+				setOwn(localOrder, role, { chain: migratedChain, first: Object.fromEntries(first) });
+			}
+			chainsByRole.set(role, first);
+		}
+	});
+	edit("modelRoles.classifier", (owner, key) => {
+		collect(owner[key]);
+		raw[LEGACY_CLASSIFIER_MARKER] = context.classifier ?? null;
+		delete owner[key];
+	});
+	if (localOrder) {
+		delete localOrder.classifier;
+		if (Object.keys(localOrder).length > 0) {
+			const marker = raw[LEGACY_CLASSIFIER_MARKER];
+			raw[LEGACY_CLASSIFIER_MARKER] = isRecord(marker)
+				? {
+						...marker,
+						fallbackOrder: { ...(isRecord(marker.fallbackOrder) ? marker.fallbackOrder : {}), ...localOrder },
+					}
+				: { ...(marker === undefined ? {} : { selector: marker }), fallbackOrder: localOrder };
+		}
+	}
+	for (const id of [
+		"modelRoles",
+		"retry.fallbackChains",
+		"roleEffortSelections",
+		"retry.fallbackEffortSelections",
+		"roleSettings",
+		"modelTags",
+	]) {
+		const chains = id === "retry.fallbackChains";
+		const fallbackEfforts = id === "retry.fallbackEffortSelections";
+		edit(`${id}.classifier`, (owner, key) => {
+			if (chains) collect(owner[key]);
+			delete owner[key];
+		});
+		edit(id, (owner, key) => {
+			const entries = owner[key];
+			if (!isRecord(entries)) return;
+			if (Object.hasOwn(entries, "classifier")) {
+				if (chains) collect(entries.classifier);
+				delete entries.classifier;
+				if ((chains || fallbackEfforts) && Object.keys(entries).length === 0) {
+					delete owner[key];
+					return;
+				}
+			}
+			for (const [name, value] of Object.entries(entries)) {
+				if (id === "modelRoles") setOwn(entries, name, rewrite(value));
+				else if (chains) {
+					const next = selector(name);
+					if (next === name || !Object.hasOwn(entries, next)) setOwn(entries, next, rewrite(value));
+					if (next !== name) delete entries[name];
+				} else if (id === "roleEffortSelections" && isRecord(value) && typeof value.selector === "string") {
+					value.selector = selector(value.selector);
+				} else if (fallbackEfforts && isRecord(value)) {
+					const firstEntries = chainsByRole.get(name);
+					const inheritedOrder =
+						context.fallbackOrder && Object.hasOwn(context.fallbackOrder, name)
+							? context.fallbackOrder[name]
+							: undefined;
+					const rewritten: RawSettings = {};
+					for (const [entry, effort] of Object.entries(value)) {
+						const next = selector(entry);
+						const first = firstEntries
+							? firstEntries.get(next)
+							: inheritedOrder && Object.hasOwn(inheritedOrder, next)
+								? inheritedOrder[next]
+								: undefined;
+						if ((first !== undefined && first !== entry) || Object.hasOwn(rewritten, next)) continue;
+						if (isRecord(effort) && typeof effort.selector === "string")
+							effort.selector = selector(effort.selector);
+						setOwn(rewritten, next, effort);
+					}
+					const next = selector(name);
+					if (next === name || !Object.hasOwn(entries, next)) setOwn(entries, next, rewritten);
+					if (next !== name) delete entries[name];
+				}
+			}
+		});
+		if (chains || id === "modelRoles")
+			edit(`${id}.judge`, (owner, key) => {
+				owner[key] = rewrite(owner[key]);
+			});
+	}
+	edit("cycleOrder", (owner, key) => {
+		const values = owner[key];
+		if (Array.isArray(values)) owner[key] = values.filter(role => role !== "classifier");
+	});
+	for (const setting of allSettings()) {
+		const shape = setting.definition.modelSelectors;
+		if (!shape) continue;
+		edit(setting.id, (owner, key) => {
+			const value = owner[key];
+			if (shape === "record" && isRecord(value)) {
+				for (const [entry, model] of Object.entries(value)) setOwn(value, entry, rewrite(model));
+			} else {
+				owner[key] = rewrite(value, shape === "list" ? setting.id : undefined);
+				const scoped = setting.definition.type === "array" ? setting.definition.pathScoped : undefined;
+				if (scoped && Array.isArray(value))
+					for (const [index, scope] of value.entries()) {
+						if (!isRecord(scope)) continue;
+						for (const field of [scoped.valuesKey, "values", "items"]) {
+							if (Object.hasOwn(scope, field))
+								scope[field] = rewrite(scope[field], `${setting.id}[${index}].${field}`);
+						}
+					}
+			}
+		});
+	}
+	if (isRecord(raw.modelPresets)) {
+		for (const [name, preset] of Object.entries(raw.modelPresets)) {
+			if (!isRecord(preset)) continue;
+			migrateLiveClassifierSettings(
+				preset,
+				extendClassifierContext(context, preset),
+				dropped,
+				inlined,
+				`${prefix}modelPresets.${name}.`,
+			);
+			delete preset[LEGACY_CLASSIFIER_MARKER];
+		}
+	}
+}
+
+function withoutClassifierMarker(raw: RawSettings): RawSettings {
+	if (!Object.hasOwn(raw, LEGACY_CLASSIFIER_MARKER)) return raw;
+	const { [LEGACY_CLASSIFIER_MARKER]: _legacy, ...visible } = raw;
+	return visible;
 }
 
 function stringArrayFromUnknown(value: unknown): string[] {
@@ -1029,6 +1410,8 @@ export class Settings {
 	#quarantinedYamlTargets = new Map<string, string>();
 	/** Extra config.yml-style overlays passed by CLI */
 	#configOverlay: RawSettings = {};
+	/** Keep explicit overlay sources ordered so a later file cannot change what an earlier alias meant. */
+	#configOverlaySources = new WeakMap<RawSettings, readonly RawSettings[]>();
 	/** Project settings file that most recently supplied shellPath. */
 	#projectShellPathSource: string | undefined;
 	/** Project files to invalidate and watch, including filtered or temporarily missing sources. */
@@ -1077,6 +1460,15 @@ export class Settings {
 	#rejectedGlobalSettings = new Map<AnySetting, unknown>();
 	#rejectedProjectSettings = new Map<AnySetting, unknown>();
 	#startupWarnings: string[] = [];
+	#configWarningListeners = new Set<() => void>();
+
+	/** Notify a running session after a newly discovered configuration warning becomes visible. */
+	onConfigWarning(listener: () => void): () => void {
+		this.#configWarningListeners.add(listener);
+		return () => {
+			this.#configWarningListeners.delete(listener);
+		};
+	}
 
 	get startupWarnings(): readonly string[] {
 		return this.#startupWarnings;
@@ -1457,6 +1849,7 @@ export class Settings {
 			runtimeModelOverrides: this.getRuntimeModelOverrides(),
 			savedRuntimeModelRoleOverrides: [...this.#savedRuntimeModelRoleOverrides],
 			configOverlay: structuredClone(this.#configOverlay),
+			legacyConfigOverlaySources: structuredClone(this.#configOverlaySources.get(this.#configOverlay)),
 			overrides: structuredClone(this.#overrides),
 			softPins: [...this.#softPins].map(setting => setting.id),
 			derived: this.#derived,
@@ -1494,6 +1887,8 @@ export class Settings {
 		this.#runtimeModelOverrides = structuredClone(state.runtimeModelOverrides);
 		this.#savedRuntimeModelRoleOverrides = new Map(state.savedRuntimeModelRoleOverrides);
 		this.#configOverlay = structuredClone(state.configOverlay);
+		if (state.legacyConfigOverlaySources)
+			this.#configOverlaySources.set(this.#configOverlay, structuredClone(state.legacyConfigOverlaySources));
 		this.#overrides = structuredClone(state.overrides);
 		this.#softPins = new Set(
 			state.softPins.map(id => {
@@ -1787,19 +2182,24 @@ export class Settings {
 		const layers = parseSessionSettingsLayers(filePath, files);
 		const toml = layers.toml;
 		// Only an explicit TOML null masks a YAML key; YAML nulls still reach validation.
-		const parsed = toml
-			? Object.fromEntries(
-					Object.entries(overlaySettingsToml(layers.yaml, toml)).filter(
-						([key, value]) => !(value === null && Object.hasOwn(toml, key) && toml[key] === null),
-					),
-				)
-			: layers.yaml;
-		assertKnownSettingPaths(parsed);
+		this.#migrateRawSettings(layers.yaml, false);
+		if (toml) this.#migrateRawSettings(toml, false);
+		const effective = this.#migrateClassifierPair(
+			layers.yaml,
+			toml ?? {},
+			this.#classifierContext(this.#global, this.#project, this.#configOverlay),
+		);
+		if (toml) {
+			for (const key of Object.keys(toml)) {
+				if (toml[key] === null && effective[key] === null) delete effective[key];
+			}
+		}
+		assertKnownSettingPaths(effective);
 		for (const setting of allSettings()) {
-			const value = getByPath(parsed, setting.segments);
+			const value = getByPath(effective, setting.segments);
 			if (value !== undefined) setting.assertWritable(value);
 		}
-		return parsed;
+		return effective;
 	}
 
 	#replaceSessionLayer(
@@ -1880,12 +2280,31 @@ export class Settings {
 			await writeFileAtomically(filePath, content);
 			stamp = Bun.hash.xxHash64(content);
 		} else {
-			// The TOML sibling owns saves; settings.yml bytes stay untouched.
+			// The TOML sibling owns setting changes; only remove legacy Classifier data from YAML.
 			const tomlSource = file.toml.toString("utf8");
 			const layers = parseSessionSettingsLayers(filePath, file);
+			let yamlStamp = file.yamlStamp;
+			let yamlMigration: string | undefined;
+			if (file.yaml && hasLegacyClassifier(layers.yaml)) {
+				this.#migrateRawSettings(layers.yaml, false);
+				if (layers.toml) this.#migrateRawSettings(layers.toml, false);
+				const before = structuredClone(layers.yaml);
+				this.#migrateClassifierPair(
+					layers.yaml,
+					layers.toml ?? {},
+					this.#classifierContext(this.#global, this.#project, this.#configOverlay),
+				);
+				const source = file.yaml.toString("utf8");
+				const migrated = patchClassifierYaml(source, before, layers.yaml);
+				if (migrated !== source) {
+					yamlMigration = migrated;
+					yamlStamp = Bun.hash.xxHash64(migrated);
+				}
+			}
 			const content = patchSettingsToml(tomlSource, sessionTomlOverlay(layers.yaml, layers.toml ?? {}, snapshot));
 			if (content !== tomlSource) await writeFileAtomically(tomlSiblingPath(filePath), content);
-			stamp = sessionSettingsStamp(file.yamlStamp, Bun.hash.xxHash64(content));
+			if (yamlMigration !== undefined) await writeFileAtomically(filePath, yamlMigration);
+			stamp = sessionSettingsStamp(yamlStamp, Bun.hash.xxHash64(content));
 		}
 		if (filePath !== this.#sessionSettingsPath) return;
 		this.#sessionFileBase = snapshot;
@@ -2080,6 +2499,30 @@ export class Settings {
 		return this.#runtimeModelOverrides ? structuredClone(this.#runtimeModelOverrides) : undefined;
 	}
 
+	/** Normalize a saved loadout before both validating and installing its selectors. */
+	normalizeRuntimeModelLoadout<T extends RuntimeModelOverrides>(overrides: T): T {
+		const validated = validateRuntimeModelOverrides(overrides);
+		const raw = {
+			modelRoles: validated.modelRoles,
+			retry: { fallbackChains: validated.retryFallbackChains },
+			task: { agentModelOverrides: validated.taskAgentModelOverrides },
+		};
+		const lower = this.#classifierContext(this.#global, this.#project, this.#configOverlay, this.#session);
+		const patterns = classifierPatterns(extendClassifierContext(lower, raw));
+		this.#migrateLiveClassifierSettings(raw, lower);
+		return {
+			...overrides,
+			...(Object.hasOwn(overrides, "mainModel") &&
+			"mainModel" in overrides &&
+			typeof overrides.mainModel === "string"
+				? { mainModel: inlineClassifierSelector(overrides.mainModel, patterns) }
+				: {}),
+			modelRoles: raw.modelRoles,
+			retryFallbackChains: raw.retry.fallbackChains,
+			taskAgentModelOverrides: raw.task.agentModelOverrides,
+		};
+	}
+
 	/**
 	 * Atomically replace or clear the volatile model loadout maps (model roles, retry fallback
 	 * chains, task agent model overrides). Validation and cloning complete before the override
@@ -2094,7 +2537,7 @@ export class Settings {
 		) {
 			return;
 		}
-		const validated = overrides === undefined ? undefined : validateRuntimeModelOverrides(overrides);
+		const validated = overrides === undefined ? undefined : this.normalizeRuntimeModelLoadout(overrides);
 		const previous = this.#snapshot();
 		if (validated && !this.#runtimeModelOverrideBaseline) {
 			this.#runtimeModelOverrideBaseline = {
@@ -2583,6 +3026,8 @@ export class Settings {
 		cloned.#globalToml = structuredClone(this.#globalToml);
 		cloned.#globalTomlPath = this.#globalTomlPath;
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
+		const sources = this.#configOverlaySources.get(this.#configOverlay);
+		if (sources) cloned.#configOverlaySources.set(cloned.#configOverlay, structuredClone(sources));
 		cloned.#session = structuredClone(this.#session);
 		cloned.#sessionSettingsPath = this.#sessionSettingsPath;
 		cloned.#sessionFileStamp = this.#sessionFileStamp;
@@ -2938,7 +3383,7 @@ export class Settings {
 	 * reports its parent's layer with the overlay's own writes merged on top.
 	 */
 	getGlobalSettings(): RawSettings {
-		const own = structuredClone(this.#global);
+		const own = structuredClone(withoutClassifierMarker(this.#global));
 		return this.#parent ? this.#deepMerge(this.#parent.getGlobalSettings(), own) : own;
 	}
 
@@ -2949,7 +3394,7 @@ export class Settings {
 	 * likewise reports its parent's layer under its own.
 	 */
 	getProjectSettings(): RawSettings {
-		const own = structuredClone(this.#project);
+		const own = structuredClone(withoutClassifierMarker(this.#project));
 		return this.#parent ? this.#deepMerge(this.#parent.getProjectSettings(), own) : own;
 	}
 
@@ -3656,6 +4101,16 @@ export class Settings {
 				if (tombstone) return undefined;
 				continue;
 			}
+			if ((source === "overlay" || source === "runtime") && hasLegacyClassifier(entry)) {
+				const lower =
+					source === "overlay"
+						? this.#classifierContext(this.#global, this.#project)
+						: this.#classifierContext(this.#global, this.#project, this.#configOverlay, this.#session);
+				return {
+					entry: getByPath(this.#projectClassifierLayer(layer, lower), ["modelPresets", name]),
+					source,
+				};
+			}
 			return { entry, source };
 		}
 		return this.#parent?.getOwnedModelPreset(name);
@@ -4149,13 +4604,14 @@ export class Settings {
 		);
 		const source = await settingsTomlSource(this.#agentDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
+		this.#migrateRawSettings(toml, false);
 		for (const filename of MAIN_CONFIG_FILENAMES) {
 			const configPath = path.join(this.#agentDir, filename);
 			const loaded = startup
 				? await this.#loadYamlIfPresentForStartup(configPath)
 				: this.#unwrapYamlLoadResult(configPath, await this.#loadYamlIfPresent(configPath, false));
 			if (loaded) {
-				const settings = overlaySettingsToml(loaded, toml);
+				const settings = this.#migrateClassifierPair(loaded, toml);
 				if (startup) {
 					this.#checkStartupValues(settings, this.#rejectedGlobalSettings, setting =>
 						source && Object.hasOwn(toml, setting.segments[0]) ? source.filePath : configPath,
@@ -4166,7 +4622,7 @@ export class Settings {
 		}
 		if (startup && source) this.#checkStartupValues(toml, this.#rejectedGlobalSettings, () => source.filePath);
 		return {
-			settings: source ? toml : null,
+			settings: source ? this.#migrateClassifierPair({}, toml) : null,
 			toml,
 			configPath: path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]),
 			tomlPath: source?.filePath,
@@ -4260,6 +4716,7 @@ export class Settings {
 		const source = await settingsTomlSource(projectConfigDir);
 		const toml = source ? parseSettingsToml(source.content, source.filePath) : {};
 		const newSources = new Set(projectItems.map(item => item.path).filter(filePath => !files.has(filePath)));
+		this.#migrateRawSettings(toml, false);
 		for (const [filePath, stamp] of await checkSettingsFiles(newSources, this.#projectSettingsFiles)) {
 			files.set(filePath, stamp);
 		}
@@ -4283,14 +4740,22 @@ export class Settings {
 	 */
 	#resolveProjectRead(read: ProjectSettingsDiscovery, layers: Omit<OwnLayers, "project">): ProjectSettingsReadResult {
 		let project = this.#mergeProjectItems(read.items, read.nativeModelRoles);
-		project.settings = overlaySettingsToml(project.settings, read.toml);
+		const lower = this.#classifierContext(layers.global);
+		const prepare = (raw: RawSettings) =>
+			this.#migrateClassifierPair(
+				this.#migrateRawSettings(raw, read.startup),
+				structuredClone(read.toml),
+				lower,
+				true,
+			);
+		project.settings = prepare(project.settings);
 		const disabled = this.#disabledProviderIds({ ...layers, project: project.settings }, read.cwd);
 		if (read.items.some(item => disabled.has(item._source.provider))) {
 			const filtered = this.#mergeProjectItems(
 				read.items.filter(item => !disabled.has(item._source.provider)),
 				read.nativeModelRoles,
 			);
-			filtered.settings = overlaySettingsToml(filtered.settings, read.toml);
+			filtered.settings = prepare(filtered.settings);
 			const projectSwitch = getByPath(project.settings, cfgDisabledProviders.segments);
 			if (projectSwitch !== undefined) {
 				const remaining = this.#disabledProviderIds({ ...layers, project: filtered.settings }, read.cwd);
@@ -4310,7 +4775,7 @@ export class Settings {
 			project = filtered;
 		}
 		return {
-			settings: this.#migrateRawSettings(project.settings, read.startup),
+			settings: project.settings,
 			fileSettings: read.fileSettings,
 			toml: read.toml,
 			tomlPath: read.tomlPath,
@@ -4401,11 +4866,14 @@ export class Settings {
 	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlayReadResult> {
 		let shellPathSource: string | undefined;
 		let settings: RawSettings = {};
+		const sources: RawSettings[] = [];
 		for (const filePath of this.#configFiles) {
 			const overlay = await this.#loadOverlayYaml(filePath, captureLegacyChangelogVersion);
+			sources.push(overlay);
 			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
 			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = filePath;
 		}
+		if (sources.length > 1 && sources.some(hasLegacyClassifier)) this.#configOverlaySources.set(settings, sources);
 		return { settings, shellPathSource };
 	}
 
@@ -4467,7 +4935,9 @@ export class Settings {
 		try {
 			const parsed: unknown = JSONC.parse(await Bun.file(settingsJsonPath).text());
 			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-				settings = this.#deepMerge(settings, this.#migrateRawSettings(parsed as RawSettings));
+				const legacy = this.#migrateRawSettings(parsed as RawSettings);
+				this.#migrateLiveClassifierSettings(legacy, {});
+				settings = this.#deepMerge(settings, legacy);
 				migrated = true;
 				migratedSettingsJson = true;
 			} else {
@@ -4485,7 +4955,9 @@ export class Settings {
 		try {
 			const dbSettings = this.#storage instanceof AgentStorage ? this.#storage.getSettings() : null;
 			if (dbSettings) {
-				settings = this.#deepMerge(settings, this.#migrateRawSettings(dbSettings as RawSettings));
+				const legacy = this.#migrateRawSettings(dbSettings as RawSettings);
+				this.#migrateLiveClassifierSettings(legacy, extendClassifierContext({}, settings));
+				settings = this.#deepMerge(settings, legacy);
 				migrated = true;
 			}
 		} catch (error) {
@@ -5556,31 +6028,47 @@ export class Settings {
 		configPath: string,
 		yamlWritePath: string,
 		expectedTomlPath: string | undefined,
+		lower?: ClassifierContext,
 	): Promise<{
 		loaded: LockedYamlLoadResult;
 		writePath: string;
 		tomlSource?: string;
 		toml?: RawSettings;
+		yamlMigration?: YamlSiblingMigration;
 		sourceMatches: boolean;
 	}> {
 		const yaml = await this.#loadYamlIfPresentForWriteLocked(configPath, yamlWritePath);
 		const source = await settingsTomlSource(path.dirname(configPath));
-		if (!source) return { loaded: yaml, writePath: yamlWritePath, sourceMatches: !expectedTomlPath };
+		if (!source) {
+			if (yaml.settings) yaml.settings = this.#migrateClassifierPair(yaml.settings, {}, lower, lower !== undefined);
+			return { loaded: yaml, writePath: yamlWritePath, sourceMatches: !expectedTomlPath };
+		}
 		const toml = parseSettingsToml(source.content, source.filePath);
+		this.#migrateRawSettings(toml, false);
+		const yamlBefore =
+			yaml.settings && hasLegacyClassifier(yaml.settings) ? structuredClone(yaml.settings) : undefined;
+		const settings = this.#migrateClassifierPair(yaml.settings ?? {}, toml, lower, lower !== undefined);
+		let yamlMigration: YamlSiblingMigration | undefined;
+		if (yamlBefore && yaml.settings && yaml.generation.kind === "content") {
+			const source = yaml.generation.source;
+			const content = patchClassifierYaml(source, yamlBefore, yaml.settings);
+			if (source !== content) yamlMigration = { path: yamlWritePath, content };
+		}
 		return {
 			loaded: {
-				settings: overlaySettingsToml(yaml.settings ?? {}, toml),
+				settings,
 				generation: this.#readYamlGeneration(source.filePath),
 			},
 			writePath: await this.#resolveYamlWritePath(source.filePath),
 			tomlSource: source.content,
 			toml,
+			yamlMigration,
 			sourceMatches: source.filePath === expectedTomlPath,
 		};
 	}
 
 	async #writeSettingsTarget(
-		target: { writePath: string; tomlSource?: string; toml?: RawSettings },
+		target: { writePath: string; tomlSource?: string; toml?: RawSettings; yamlMigration?: YamlSiblingMigration },
 		settings: RawSettings,
 		source: string | undefined,
 		mutations: readonly YamlPathMutation[],
@@ -5601,9 +6089,14 @@ export class Settings {
 			// Top-level TOML keys replace YAML wholesale. Copy the effective table
 			// when first editing a nested key, and mask a removed root with null.
 			overlay[key] = structuredClone(settings[key] ?? null);
+			if (key === "modelRoles" && Object.hasOwn(settings, LEGACY_CLASSIFIER_MARKER)) {
+				overlay[LEGACY_CLASSIFIER_MARKER] = settings[LEGACY_CLASSIFIER_MARKER];
+			}
 		}
 		const content = patchSettingsToml(target.tomlSource, overlay);
 		if (content !== target.tomlSource) await writeFileAtomically(target.writePath, content);
+		const yaml = target.yamlMigration;
+		if (yaml) await writeFileAtomically(yaml.path, yaml.content);
 		target.toml = overlay;
 	}
 
@@ -6118,7 +6611,12 @@ export class Settings {
 		try {
 			await fs.promises.mkdir(path.dirname(projectConfigPath), { recursive: true });
 			await this.#withSettingsWriteLock(projectConfigPath, async writePath => {
-				const target = await this.#settingsWriteTarget(projectConfigPath, writePath, this.#projectTomlPath);
+				const target = await this.#settingsWriteTarget(
+					projectConfigPath,
+					writePath,
+					this.#projectTomlPath,
+					this.#classifierContext(this.#global),
+				);
 				const { loaded } = target;
 				const migrationMutations =
 					target.tomlSource !== undefined || loaded.generation.kind === "missing"
@@ -6306,8 +6804,13 @@ export class Settings {
 		const global = this.#withStartupDefaults(layers.global, this.#rejectedGlobalSettings);
 		const project = this.#withStartupDefaults(projectLayerForMerge(layers.project), this.#rejectedProjectSettings);
 		let merged = this.#deepMerge(global, project, { arrays: "layer" });
-		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
-		return this.#deepMerge(this.#deepMerge(merged, layers.session), layers.overrides);
+		let classifier = this.#classifierContext(global, project);
+		for (const [index, raw] of [layers.configOverlay, layers.session, layers.overrides].entries()) {
+			const projected = this.#projectClassifierLayer(raw, classifier);
+			classifier = extendClassifierContext(classifier, projected);
+			merged = this.#deepMerge(merged, projected, { arrays: index === 0 ? "layer" : "replace" });
+		}
+		return withoutClassifierMarker(merged);
 	}
 
 	/** `own` merged over an overlay parent's current view (itself for a root instance). */
@@ -6315,9 +6818,84 @@ export class Settings {
 		return this.#parent ? this.#deepMerge(this.#parent.#mergedView(), own) : own;
 	}
 
+	#classifierContext(...layers: readonly RawSettings[]): ClassifierContext {
+		const parent = this.#parent;
+		const lower = parent
+			? parent.#classifierContext(
+					parent.#global,
+					parent.#project,
+					parent.#configOverlay,
+					parent.#session,
+					parent.#overrides,
+				)
+			: {};
+		return layers.reduce(
+			(context, layer) =>
+				(this.#configOverlaySources.get(layer) ?? [layer]).reduce(extendClassifierContext, context),
+			lower,
+		);
+	}
+
+	#projectClassifierLayer(raw: RawSettings, lower: ClassifierContext): RawSettings {
+		const sources = this.#configOverlaySources.get(raw);
+		if (sources) {
+			let merged: RawSettings = {};
+			for (const source of sources) {
+				const projected = this.#projectClassifierLayer(source, lower);
+				lower = extendClassifierContext(lower, projected);
+				merged = this.#deepMerge(merged, projected, { arrays: "combine" });
+			}
+			return merged;
+		}
+		if (!hasLegacyClassifier(raw)) return raw;
+		const projected = structuredClone(raw);
+		this.#migrateLiveClassifierSettings(projected, lower);
+		return projected;
+	}
+
+	#migrateClassifierPair(
+		yaml: RawSettings,
+		toml: RawSettings,
+		lower: ClassifierContext = {},
+		project = false,
+	): RawSettings {
+		const combined = overlayClassifierSettings(yaml, toml);
+		if (!hasLegacyClassifier(yaml) && !hasLegacyClassifier(toml)) return combined;
+		// YAML and TOML form one scope. Compute its selector before removing either physical key.
+		const effective = extendClassifierContext(lower, project ? projectLayerForMerge(combined) : combined);
+		if (hasLegacyClassifier(yaml)) this.#migrateLiveClassifierSettings(yaml, lower, effective);
+		if (hasLegacyClassifier(toml)) this.#migrateLiveClassifierSettings(toml, lower, effective);
+		return overlayClassifierSettings(yaml, toml);
+	}
+
+	#noticedClassifierModels = new Set<string>();
+	#noticedClassifierListEntries = new Set<string>();
+
+	#migrateLiveClassifierSettings(raw: RawSettings, lower: ClassifierContext, effective?: ClassifierContext): void {
+		const dropped = new Set<string>();
+		const inlined = new Set<string>();
+		migrateLiveClassifierSettings(raw, effective ?? extendClassifierContext(lower, raw), dropped, inlined);
+		this.#noticeDroppedClassifier(dropped);
+		for (const entry of inlined) {
+			if (this.#noticedClassifierListEntries.has(entry)) continue;
+			this.#noticedClassifierListEntries.add(entry);
+			this.#warnAtStartup(`Replaced a retired Classifier list entry: ${entry}`);
+		}
+	}
+
+	#noticeDroppedClassifier(dropped: ReadonlySet<string>): void {
+		const newlyDropped = [...dropped].filter(selector => !this.#noticedClassifierModels.has(selector));
+		if (!newlyDropped.length) return;
+		for (const selector of newlyDropped) this.#noticedClassifierModels.add(selector);
+		this.#warnAtStartup(
+			`Removed Classifier model settings (${newlyDropped.join(", ")}). Live narration now uses Judge. To use any of these models, assign them to Judge or its fallbacks in /roles.`,
+		);
+	}
+
 	#warnAtStartup(message: string): void {
 		this.#startupWarnings.push(message);
 		logger.warn(message);
+		for (const listener of this.#configWarningListeners) listener();
 	}
 
 	#checkStartupValues(

@@ -1686,6 +1686,8 @@
 "overlaysModel.author.backHint" = "Enter select · {key} back"
 "overlaysModel.author.cancelHint" = "Enter or {key} cancel"
 "overlaysModel.author.roleDescription" = "Drafts personas, live personas, personalities, agents, and advisors with the role’s saved effort."
+"overlaysModel.judge.role" = "Judge"
+"overlaysModel.judge.roleDescription" = "Evaluates answers against criteria, ranks live subagents, and checks deployment authorization."
 "authorGeneration.errors.authorRoleUnavailable" = "The Agent author role ({selector}) has no available model. Assign one in /roles, or choose a model for this run."
 "authorGeneration.errors.defaultRoleUnavailable" = "The Default role ({selector}) has no available model. Assign one in /roles, or choose a model for this run."
 "authorGeneration.errors.noModel" = "No available model can write this. Assign the Agent author role in /roles."
