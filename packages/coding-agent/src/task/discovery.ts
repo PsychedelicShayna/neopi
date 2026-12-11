@@ -20,14 +20,19 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, logger } from "@oh-my-pi/pi-utils";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { findAllNearestProjectConfigDirs, getConfigDirs } from "../config";
 import { pluginUsesClaudeModelDialect } from "../discovery/agent-plugin-format";
 import { listClaudePluginRoots } from "../discovery/helpers";
 import { listOmpExtensionRoots } from "../discovery/omp-extension-roots";
-import { readSessionDefinitionDirectory } from "../session/definition-artifacts";
+import {
+	createSessionPathGuard,
+	readSessionDefinitionDirectory,
+	realTarget,
+	type SessionPathGuard,
+} from "../session/definition-artifacts";
 import { loadBundledAgents, parseAgent } from "./agents";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 import type { AgentDefinition } from "./types";
@@ -64,6 +69,7 @@ interface AgentDirectory {
 	dir: string;
 	source: AgentSource;
 	ignoreModel?: boolean;
+	foreignSessionPath?: SessionPathGuard;
 }
 
 /**
@@ -74,26 +80,30 @@ async function loadAgentsFromDir({
 	readDir = dir,
 	source,
 	ignoreModel,
+	foreignSessionPath,
 }: AgentDirectory): Promise<AgentDefinition[]> {
 	const entries = await fs.readdir(readDir, { withFileTypes: true }).catch(() => []);
 	const files = entries
 		.filter(entry => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".md"))
 		.sort((a, b) => a.name.localeCompare(b.name))
-		.map(file => {
+		.map(async file => {
 			const filePath = path.join(dir, file.name);
 			const readPath = readDir === dir ? filePath : path.join(readDir, file.name);
-			return fs
-				.readFile(readPath, "utf-8")
-				.then(content => {
-					const agent = parseAgent(readPath, content, source, "warn");
-					agent.filePath = filePath;
-					if (ignoreModel) agent.model = undefined;
-					return agent;
-				})
-				.catch(error => {
-					logger.warn("Failed to read agent file", { filePath, error });
-					return null;
-				});
+			try {
+				const real = foreignSessionPath ? await fs.realpath(readPath) : readPath;
+				if (foreignSessionPath) {
+					if (await foreignSessionPath(real)) return null;
+					const sidecar = frontmatterSidecarPath(readPath);
+					if (sidecar && (await foreignSessionPath(await realTarget(sidecar)))) return null;
+				}
+				const agent = parseAgent(readPath, await fs.readFile(real, "utf-8"), source, "warn");
+				agent.filePath = filePath;
+				if (ignoreModel) agent.model = undefined;
+				return agent;
+			} catch (error) {
+				logger.warn("Failed to read agent file", { filePath, error });
+				return null;
+			}
 		});
 
 	return (await Promise.all(files)).filter(Boolean) as AgentDefinition[];
@@ -135,7 +145,13 @@ export async function discoverAgents(
 	const orderedDirs: AgentDirectory[] = [];
 	const sessionDir = options.sessionDir ? sessionAgentsDir(options.sessionDir) : null;
 	const owned = options.sessionDir ? await readSessionDefinitionDirectory(options.sessionDir) : undefined;
-	if (sessionDir && owned) orderedDirs.push({ dir: sessionDir, readDir: sessionAgentsDir(owned), source: "session" });
+	if (sessionDir && owned) {
+		const ownAgents = sessionAgentsDir(owned);
+		const readDir = await realTarget(ownAgents);
+		const foreignSessionPath = await createSessionPathGuard(ownAgents);
+		if (!(await foreignSessionPath(readDir, true)))
+			orderedDirs.push({ dir: sessionDir, readDir, source: "session", foreignSessionPath });
+	}
 	const project = projectDirs[0];
 	if (project) orderedDirs.push({ dir: project.path, source: "project" });
 	const user = userDirs[0];

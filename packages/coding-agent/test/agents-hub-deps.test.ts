@@ -574,6 +574,11 @@ describe("agents hub scoped definitions", () => {
 			"invalid schema",
 			JSON.stringify({ schemaVersion: 1, persona: { private: "Recoverable" }, sessionPersonas: {} }),
 		],
+		[
+			"unsupported schema with an empty roster",
+			JSON.stringify({ schemaVersion: 2, personas: {}, sessionPersonas: {} }),
+		],
+		["invalid fields with an empty roster", JSON.stringify({ schemaVersion: 1, personas: {}, sessionPersonas: [] })],
 	])("keeps a definition-only transcript with %s rather than treating it as empty", async (_kind, content) => {
 		const f = await fixture();
 		const owner = f.owner!;
@@ -588,6 +593,41 @@ describe("agents hub scoped definitions", () => {
 		await owner.close();
 		expect(await exists(file)).toBe(true);
 		expect(await Bun.file(state).text()).toBe(content);
+		f.deps.dispose?.();
+	});
+
+	it.each(["agent", "persona"] as const)("keeps user files after deleting the last Session %s", async kind => {
+		const f = await fixture();
+		const owner = f.owner!;
+		const file = owner.getSessionFile()!;
+		const userFile = kind === "agent" ? path.join(f.sessionAgents, "notes.txt") : path.join(f.artifacts, "prompt.md");
+		await Bun.write(userFile, "My work");
+		if (kind === "agent") {
+			await f.deps.saveDefinition("session", { name: "review", description: "Private", systemPrompt: "Review" });
+			const review = (await f.deps.loadAgents()).find(
+				agent => agent.scope === "session" && agent.name === "review",
+			)!;
+			await f.deps.deleteDefinition!(review);
+		} else {
+			const personas = personaFeature();
+			const location = sessionPersonaLocation(owner);
+			await personas.create(
+				"review",
+				{ mode: "replace", source: { kind: "file", path: "prompt.md" } },
+				{
+					...location,
+					scope: "session",
+				},
+			);
+			await personas.delete(
+				"review",
+				{ ...location, invalidatePromptCache: () => {}, appendEntry: () => {} },
+				"session",
+			);
+		}
+		await owner.close();
+		expect(await exists(file)).toBe(true);
+		expect(await Bun.file(userFile).text()).toBe("My work");
 		f.deps.dispose?.();
 	});
 
@@ -654,13 +694,93 @@ describe("agents hub scoped definitions", () => {
 		await Bun.write(theirs, definition("dev"));
 		await fs.mkdir(f.artifacts, { recursive: true });
 		await fs.symlink(otherAgents, f.sessionAgents);
-		const dev = (await f.deps.loadAgents()).find(agent => agent.name === "dev")!;
-		expect(dev.scope).toBe("session");
-		await expect(f.deps.saveDefinition("session", { ...dev, systemPrompt: "Changed." }, dev)).rejects.toThrow(
+		expect((await f.deps.loadAgents()).filter(agent => agent.scope === "session")).toEqual([]);
+		await expect(
+			f.deps.saveDefinition("session", { name: "dev", description: "dev agent", systemPrompt: "Changed." }),
+		).rejects.toThrow(/another session's storage/);
+		await expect(f.deps.assertDefinitionWritable(path.join(f.sessionAgents, "dev.md"))).rejects.toThrow(
 			/another session's storage/,
 		);
-		await expect(f.deps.deleteDefinition!(dev)).rejects.toThrow(/another session's storage/);
 		expect(await Bun.file(theirs).text()).toBe(definition("dev"));
+		f.deps.dispose?.();
+	});
+
+	it.each(["agent", "persona"] as const)(
+		"rejects a Session %s file linked to a custom foreign session",
+		async kind => {
+			const a = await fixture();
+			const b = await fixture({ root: a.root, sessionsDir: path.join(a.root, "sessions-b") });
+			await a.owner!.ensureOnDisk();
+			const personas = personaFeature();
+			const loc = sessionPersonaLocation(a.owner!);
+			const inline = (content: string) => ({
+				mode: "replace" as const,
+				source: { kind: "inline" as const, content },
+			});
+			const review = { name: "review", description: "Private", systemPrompt: "B only" };
+			if (kind === "agent") {
+				const target = await b.deps.saveDefinition("session", review);
+				await fs.mkdir(a.sessionAgents, { recursive: true });
+				const link = path.join(a.sessionAgents, "review.md");
+				await fs.symlink(target, link);
+				expect((await a.deps.loadAgents()).filter(agent => agent.scope === "session")).toEqual([]);
+				await expect(a.deps.assertDefinitionWritable(link)).rejects.toThrow(/another session's storage/);
+				expect(await Bun.file(target).text()).toContain("B only");
+			} else {
+				await personas.create("review", inline("B only"), {
+					...sessionPersonaLocation(b.owner!),
+					scope: "session",
+				});
+				const target = path.join(b.artifacts, "neopi-persona.json");
+				const link = path.join(a.artifacts, "neopi-persona.json");
+				await fs.mkdir(a.artifacts, { recursive: true });
+				await fs.symlink(target, link);
+				expect((await personas.data(loc.sessionId, { ...loc, scope: "session" })).items).toEqual([]);
+				await expect(personas.create("edit", inline("A only"), { ...loc, scope: "session" })).rejects.toThrow(
+					/another session's storage/,
+				);
+				expect(await Bun.file(target).text()).toContain("B only");
+				expect(await fs.readlink(link)).toBe(target);
+			}
+			a.deps.dispose?.();
+			b.deps.dispose?.();
+		},
+	);
+
+	it("keeps external dotfiles readable and editable in Session scope", async () => {
+		const f = await fixture();
+		const owner = f.owner!;
+		await owner.ensureOnDisk();
+		const dotfiles = path.join(f.root, "dotfiles");
+		const agentFile = path.join(dotfiles, "review.md");
+		const personaFile = path.join(dotfiles, "personas.json");
+		await Bun.write(agentFile, definition("review", "Dotfile prompt"));
+		await Bun.write(personaFile, JSON.stringify({ schemaVersion: 1, personas: {}, sessionPersonas: {} }));
+		await fs.mkdir(f.sessionAgents, { recursive: true });
+		const agentLink = path.join(f.sessionAgents, "review.md");
+		const personaLink = path.join(f.artifacts, "neopi-persona.json");
+		await fs.symlink(agentFile, agentLink);
+		await fs.symlink(personaFile, personaLink);
+
+		const review = (await f.deps.loadAgents()).find(agent => agent.name === "review" && agent.scope === "session")!;
+		expect(review.systemPrompt).toBe("Dotfile prompt");
+		await f.deps.saveDefinition("session", { ...review, systemPrompt: "Edited" }, review);
+		expect(await Bun.file(agentFile).text()).toContain("Edited");
+		const personas = personaFeature();
+		const loc = sessionPersonaLocation(owner);
+		await personas.create(
+			"review",
+			{ mode: "replace", source: { kind: "inline", content: "Dotfile persona" } },
+			{
+				...loc,
+				scope: "session",
+			},
+		);
+		expect(await fs.readlink(personaLink)).toBe(personaFile);
+		expect(await Bun.file(personaFile).text()).toContain("Dotfile persona");
+		expect((await personas.data(loc.sessionId, { ...loc, scope: "session" })).items.map(item => item.name)).toEqual([
+			"review",
+		]);
 		f.deps.dispose?.();
 	});
 

@@ -10,7 +10,7 @@ import type {
 } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { frontmatterSidecarPath, getAgentDir, getSessionsDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { listNamedAdvisors } from "../advisor/config";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -25,7 +25,7 @@ import {
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import type { PersonaLocation } from "../neopi/persona";
-import { isSessionTranscript, writeSessionDefinition } from "../session/definition-artifacts";
+import { createSessionPathGuard, isWithin, realTarget, writeSessionDefinition } from "../session/definition-artifacts";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
@@ -50,37 +50,6 @@ import {
 } from "../task/settings";
 import { createModelBrowserSource } from "./model-browser-source";
 import { isJTDSchema } from "../tools/jtd-to-json-schema";
-
-/**
- * Resolve a path through symlinks. A missing path resolves its nearest existing parent; a dangling link resolves
- * to where a write through it would land, never to the link's own name.
- */
-async function realTarget(target: string, hops = 0): Promise<string> {
-	try {
-		return await fs.realpath(target);
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-		const parent = path.dirname(target);
-		if (parent === target) return target;
-		const realParent = await realTarget(parent, hops);
-		let link: string | undefined;
-		try {
-			link = await fs.readlink(target);
-		} catch (readError) {
-			// ENOENT: nothing there yet; EINVAL: an entry that is not a link.
-			if (!isEnoent(readError) && (readError as NodeJS.ErrnoException).code !== "EINVAL") throw readError;
-		}
-		if (link === undefined) return path.join(realParent, path.basename(target));
-		if (hops >= 40) throw new Error(`Too many symbolic links resolving ${shortenPath(target)}`);
-		return realTarget(path.resolve(realParent, link), hops + 1);
-	}
-}
-
-/** Whether `child` is `root` or lies beneath it; both are already real paths. */
-function isWithin(child: string, root: string): boolean {
-	const relative = path.relative(root, child);
-	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
 
 const SCOPES: readonly AgentDefinitionScope[] = ["user", "project", "session"];
 
@@ -197,7 +166,6 @@ export function createAgentsHubDeps(
 		const foreignRoots = new Set<string>();
 		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])])
 			if (dir && path.resolve(dir) !== ownDir) foreignRoots.add(await realTarget(dir));
-		const sessionsRoot = await realTarget(getSessionsDir());
 		// The active conversation owns its artifact directory's `agents` by name, never by where links there lead:
 		// an artifact or agents directory linked into another conversation grants no authority over that one.
 		const artifacts = dirs.session ? path.dirname(path.resolve(dirs.session)) : undefined;
@@ -206,27 +174,7 @@ export function createAgentsHubDeps(
 			container && artifacts && dirs.session
 				? path.join(container, path.basename(artifacts), path.basename(dirs.session))
 				: undefined;
-		const probes = new Map<string, Promise<boolean>>();
-		const transcript = (file: string): Promise<boolean> => {
-			let pending = probes.get(file);
-			if (!pending) {
-				pending = isSessionTranscript(file);
-				probes.set(file, pending);
-			}
-			return pending;
-		};
-		// An inactive conversation can live under any custom --session-dir. Walk the real
-		// ancestors rather than trusting a spelling or the active session's container.
-		const otherSession = async (real: string, directory = false): Promise<boolean> => {
-			const withinActive = activeSessionAgents !== undefined && isWithin(real, activeSessionAgents);
-			if (!withinActive && isWithin(real, sessionsRoot)) return true;
-			if (!directory && real.endsWith(".jsonl") && (await transcript(real))) return true;
-			for (let dir = directory ? real : path.dirname(real); ; dir = path.dirname(dir)) {
-				if (withinActive && dir === activeSessionAgents) return false;
-				if (path.dirname(dir) === dir) return false;
-				if (await transcript(`${dir}.jsonl`)) return true;
-			}
-		};
+		const otherSession = await createSessionPathGuard(activeSessionAgents);
 		if (await otherSession(ownRoot, true))
 			throw new Error(
 				`Refusing to write outside the ${scope} agents directory: ${shortenPath(ownDir)} resolves into another session's storage.`,

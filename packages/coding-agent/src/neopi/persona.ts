@@ -35,62 +35,29 @@ import { getAgentDir, getProjectAgentDir, getProjectDir, withFileLock } from "@o
 import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
 import {
 	artifactsDirectoryFor,
-	PERSONA_STATE_FILE,
+	createSessionPathGuard,
 	readSessionDefinitionDirectory,
+	realTarget,
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
 import type { SessionManager } from "../session/session-manager";
-import { isRecord, isStringRecord, JsonStateStore } from "./json-state";
+import { JsonStateStore } from "./json-state";
+import {
+	emptyPersonaState,
+	LEGACY_PERSONA_STATE_FILE,
+	PERSONA_MODES,
+	PERSONA_DEFINITION_SCOPES,
+	PERSONA_STATE_FILE,
+	type PersonaDefinition,
+	type PersonaDefinitionScope,
+	type PersonaMode,
+	type PersonaRedirect,
+	type PersonaSelectionSource,
+	type PersonaState,
+	validatePersonaState,
+} from "./persona-state";
 
-export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";
-export const PERSONA_MODES: readonly PersonaMode[] = ["replace", "prepend", "append", "literal-substitute"];
-export type PersonaSource = { kind: "inline"; content: string } | { kind: "file"; path: string };
-export interface PersonaDefinition {
-	mode: PersonaMode;
-	source: PersonaSource;
-	literal?: string;
-	inheritToTasks?: boolean;
-}
-export interface PersonaState {
-	schemaVersion: 1;
-	personas: Record<string, PersonaDefinition>;
-	sessionPersonas: Record<string, string>;
-	/** Where each session's selection resolved when it last chose, settled or applied it. */
-	sessionSources?: Record<string, PersonaSelectionSource>;
-	/**
-	 * Per other session: User and Project renames (`to` is the new name) and
-	 * deletions (`to` is null) of the persona it selected as `from`, judged when
-	 * that session next applies its persona at its live location.
-	 */
-	redirects?: Record<string, PersonaRedirect[]>;
-}
-
-export interface PersonaRedirect {
-	from: string;
-	to: string | null;
-	/** Scope the definition was renamed or deleted in. */
-	scope: "global" | "project";
-	/** Project config directory of a Project rename or deletion. */
-	project?: string;
-	/**
-	 * Project deletion: `to` resolves to its User definition only, never to a
-	 * later Project or Session definition of that name.
-	 */
-	belowProject?: true;
-}
-
-/** Scope a selection resolved to; User and Project sources name the project config directory. */
-export interface PersonaSelectionSource {
-	scope: PersonaDefinitionScope;
-	project?: string;
-	/** A User selection a Project deletion left: in `project` it resolves to User only. */
-	pinned?: true;
-}
-
-/** Where a persona definition is stored; the same names as settings scopes. */
-export type PersonaDefinitionScope = "global" | "project" | "session";
-/** Lowest to highest precedence. */
-export const PERSONA_DEFINITION_SCOPES: readonly PersonaDefinitionScope[] = ["global", "project", "session"];
+export * from "./persona-state";
 
 /** Locates a session's project and session definitions. */
 export interface PersonaLocation {
@@ -137,63 +104,11 @@ export interface PersonaScopeOptions extends PersonaLocation {
 	scope?: PersonaDefinitionScope;
 }
 
-export const emptyPersonaState = (): PersonaState => ({ schemaVersion: 1, personas: {}, sessionPersonas: {} });
-
-const isPersona = (v: unknown): v is PersonaDefinition =>
-	isRecord(v) &&
-	PERSONA_MODES.includes(v.mode as PersonaMode) &&
-	isRecord(v.source) &&
-	((v.source.kind === "inline" && typeof v.source.content === "string") ||
-		(v.source.kind === "file" && typeof v.source.path === "string")) &&
-	(v.literal === undefined || typeof v.literal === "string") &&
-	(v.inheritToTasks === undefined || typeof v.inheritToTasks === "boolean");
-
-export function validatePersonaState(v: unknown): PersonaState {
-	if (
-		!isRecord(v) ||
-		v.schemaVersion !== 1 ||
-		!isRecord(v.personas) ||
-		!Object.values(v.personas).every(isPersona) ||
-		!isStringRecord(v.sessionPersonas) ||
-		(v.sessionSources !== undefined &&
-			!(
-				isRecord(v.sessionSources) &&
-				Object.values(v.sessionSources).every(
-					s =>
-						isRecord(s) &&
-						PERSONA_DEFINITION_SCOPES.includes(s.scope as PersonaDefinitionScope) &&
-						(s.project === undefined || typeof s.project === "string") &&
-						(s.pinned === undefined || (s.pinned === true && s.scope === "global")),
-				)
-			)) ||
-		(v.redirects !== undefined &&
-			!(
-				isRecord(v.redirects) &&
-				Object.values(v.redirects).every(
-					list =>
-						Array.isArray(list) &&
-						list.every(
-							r =>
-								isRecord(r) &&
-								typeof r.from === "string" &&
-								(r.to === null || typeof r.to === "string") &&
-								(r.scope === "global"
-									? r.project === undefined
-									: r.scope === "project" && typeof r.project === "string") &&
-								(r.belowProject === undefined || (r.belowProject === true && r.scope === "project")),
-						),
-				)
-			))
-	)
-		throw new Error("Invalid schema-v1 neopi-persona.json");
-	return v as unknown as PersonaState;
-}
-
 export const defaultPersonaStatePath = (): string => nodePath.join(getAgentDir(), PERSONA_STATE_FILE);
 
 export class PersonaStore extends JsonStateStore<PersonaState> {
 	constructor(path: string | (() => string) = defaultPersonaStatePath) {
-		super(path, "omomp-persona.json", validatePersonaState, emptyPersonaState);
+		super(path, LEGACY_PERSONA_STATE_FILE, validatePersonaState, emptyPersonaState);
 	}
 }
 
@@ -310,24 +225,37 @@ export function createPersonaFeature(
 
 	const projectRoot = (location: PersonaLocation | undefined) => getProjectAgentDir(location?.cwd ?? getProjectDir());
 
-	function scopeStore(scope: "project" | "session", location: PersonaLocation | undefined): PersonaStore | undefined {
-		if (scope === "project") return new PersonaStore(nodePath.join(projectRoot(location), PERSONA_STATE_FILE));
-		return location?.sessionDir
-			? new PersonaStore(nodePath.join(location.sessionDir, PERSONA_STATE_FILE))
-			: undefined;
+	const projectStore = (location: PersonaLocation | undefined) =>
+		new PersonaStore(nodePath.join(projectRoot(location), PERSONA_STATE_FILE));
+
+	async function sessionPersonaFiles(
+		root: string,
+		writing = false,
+	): Promise<{ destination: string; source?: string } | undefined> {
+		const foreign = await createSessionPathGuard(root);
+		const destination = await realTarget(nodePath.join(root, PERSONA_STATE_FILE));
+		if (await foreign(destination)) return;
+		if (writing && (await foreign(await realTarget(`${destination}.bak`)))) return;
+		if (await Bun.file(destination).exists()) return { destination, source: destination };
+		const legacy = await realTarget(nodePath.join(root, LEGACY_PERSONA_STATE_FILE));
+		if (await foreign(legacy)) return;
+		return { destination, source: (await Bun.file(legacy).exists()) ? legacy : undefined };
 	}
+
+	const readPersonaFile = async (file?: string): Promise<PersonaState> =>
+		file ? validatePersonaState(await Bun.file(file).json()) : emptyPersonaState();
 
 	async function readScope(
 		scope: PersonaDefinitionScope,
 		location: PersonaLocation | undefined,
 	): Promise<Record<string, PersonaDefinition>> {
 		if (scope === "global") return (await store.read()).personas;
-		if (scope === "session" && location?.sessionDir) {
+		if (scope === "project") return (await projectStore(location).read()).personas;
+		if (location?.sessionDir) {
 			const owned = await readSessionDefinitionDirectory(location.sessionDir);
-			return owned ? (await new PersonaStore(nodePath.join(owned, PERSONA_STATE_FILE)).read()).personas : {};
+			const files = owned ? await sessionPersonaFiles(owned) : undefined;
+			return (await readPersonaFile(files?.source)).personas;
 		}
-		const scoped = scopeStore(scope, location);
-		if (scoped) return (await scoped.read()).personas;
 		return { ...(memory.get(location?.sessionId ?? "") ?? {}) };
 	}
 
@@ -337,19 +265,26 @@ export function createPersonaFeature(
 		personas: Record<string, PersonaDefinition>,
 		location: PersonaLocation | undefined,
 	): Promise<void> {
-		const scoped = scopeStore(scope, location);
-		if (!scoped) {
-			memory.set(location?.sessionId ?? "", personas);
-			return;
-		}
-		const write = async () => {
+		if (scope === "project") {
+			const scoped = projectStore(location);
 			const state = await scoped.read();
 			state.personas = personas;
 			await scoped.write(state);
-		};
-		if (scope === "session" && location?.sessionDir)
-			await writeSessionDefinition(location.sessionDir, write, location.ensureSessionTranscript);
-		else await write();
+		} else if (location?.sessionDir) {
+			await writeSessionDefinition(
+				location.sessionDir,
+				async root => {
+					const files = await sessionPersonaFiles(root, true);
+					if (!files) throw new Error("The Session persona store resolves into another session's storage.");
+					const state = await readPersonaFile(files.source);
+					state.personas = personas;
+					await new PersonaStore(files.destination).write(state);
+				},
+				location.ensureSessionTranscript,
+			);
+		} else {
+			memory.set(location?.sessionId ?? "", personas);
+		}
 	}
 
 	async function layers(location: PersonaLocation | undefined, override?: Override) {
@@ -415,6 +350,8 @@ export function createPersonaFeature(
 						? "persona file escapes the session artifact directory"
 						: "persona file escapes profile agent root",
 			);
+		if (scope === "session" && (await (await createSessionPathGuard(root))(candidate)))
+			throw new Error("The Session persona file resolves into another session's storage.");
 		const content = await Bun.file(candidate).text();
 		if (!content.trim()) throw new Error("persona file is empty");
 		return content;

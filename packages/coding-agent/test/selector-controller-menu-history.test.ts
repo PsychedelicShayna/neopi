@@ -36,7 +36,7 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import * as personaGeneration from "@oh-my-pi/pi-coding-agent/live/persona-generation";
 import { BUILTIN_PERSONALITIES } from "@oh-my-pi/pi-coding-agent/neopi/personalities";
 import { PersonaStore } from "@oh-my-pi/pi-coding-agent/neopi/persona";
-import { PERSONA_STATE_FILE } from "@oh-my-pi/pi-coding-agent/session/definition-artifacts";
+import { PERSONA_STATE_FILE } from "@oh-my-pi/pi-coding-agent/neopi/persona-state";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { listCustomPersonalitiesForScope } from "@oh-my-pi/pi-coding-agent/neopi/personality-settings";
 import { cfgCustomPersonalities } from "@oh-my-pi/pi-coding-agent/session/settings";

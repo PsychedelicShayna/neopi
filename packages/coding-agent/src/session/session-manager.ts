@@ -91,7 +91,8 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { artifactsDirectoryFor, hasSessionDefinitions, writeSessionDefinition } from "./definition-artifacts";
+import { artifactsDirectoryFor, writeSessionDefinition } from "./definition-artifacts";
+import { DRAFT_ONLY_SESSION_MARKER } from "./draft-artifacts";
 import { type SessionLease, SessionInUseError } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -147,7 +148,6 @@ import {
 } from "./session-workspace";
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
 
-const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
 const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
@@ -3187,13 +3187,9 @@ export class SessionManager {
 		if (!this.#storage.deleteSessionWithArtifactsIf) return;
 		try {
 			const artifactsDir = this.getArtifactsDir();
-			let keptDefinitions = false;
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
-				// A resumed process may have saved definitions while this manager still sees only the draft.
-				keptDefinitions = hasSessionDefinitions(sessionFile);
-				if (keptDefinitions) return false;
 				const onDisk = parseSessionContent(content);
 				const header = onDisk.entries[0];
 				return (
@@ -3204,7 +3200,6 @@ export class SessionManager {
 				);
 			});
 			if (!deleted) {
-				if (!keptDefinitions) await this.#clearDraftOnlySessionMarker();
 				this.#draftOnlySessionCleanupArmed = false;
 				return;
 			}

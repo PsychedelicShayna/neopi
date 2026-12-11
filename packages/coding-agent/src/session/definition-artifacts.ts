@@ -1,10 +1,10 @@
 import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, isEnotdir, isRecord, withFileLock } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, isEnoent, isEnotdir, resolveEquivalentPath, withFileLock } from "@oh-my-pi/pi-utils";
+import { LEGACY_PERSONA_STATE_FILE, PERSONA_STATE_FILE, validatePersonaState } from "../neopi/persona-state";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { readSessionHeaderId } from "./session-loader";
-
-export const PERSONA_STATE_FILE = "neopi-persona.json";
 
 export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	return sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : null;
@@ -24,6 +24,73 @@ function matchesOwner(
 
 function isAbsent(error: unknown): boolean {
 	return isEnoent(error) || isEnotdir(error);
+}
+
+/** Resolve a missing destination through its parent and through dangling links. */
+export async function realTarget(target: string, hops = 0): Promise<string> {
+	try {
+		return await fs.realpath(target);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		const parent = path.dirname(target);
+		if (parent === target) return target;
+		const realParent = await realTarget(parent, hops);
+		let link: string | undefined;
+		try {
+			link = await fs.readlink(target);
+		} catch (error) {
+			if (!isEnoent(error) && (error as NodeJS.ErrnoException).code !== "EINVAL") throw error;
+		}
+		if (link === undefined) return path.join(realParent, path.basename(target));
+		if (hops >= 40) throw new Error(`Too many symbolic links resolving ${target}`);
+		return realTarget(path.resolve(realParent, link), hops + 1);
+	}
+}
+
+/** Both arguments are already real paths. */
+export function isWithin(child: string, root: string): boolean {
+	const relative = path.relative(root, child);
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** A valid companion transcript can protect an artifact root even outside the default sessions directory. */
+function* possibleForeignTranscripts(real: string, ownRoot: string | undefined, directory: boolean): Iterable<string> {
+	if (!directory && real.endsWith(".jsonl")) yield real;
+	for (
+		let dir = directory ? real : path.dirname(real);
+		dir !== ownRoot && path.dirname(dir) !== dir;
+		dir = path.dirname(dir)
+	)
+		yield `${dir}.jsonl`;
+}
+
+export type SessionPathGuard = (real: string, directory?: boolean) => Promise<boolean>;
+
+/** Identify foreign storage using the same rule for definition readers and writers. */
+export async function createSessionPathGuard(ownRoot?: string): Promise<SessionPathGuard> {
+	const sessionsRoot = await realTarget(getSessionsDir());
+	const probes = new Map<string, Promise<boolean>>();
+	return async (real, directory = false) => {
+		if ((!ownRoot || !isWithin(real, ownRoot)) && isWithin(real, sessionsRoot)) return true;
+		for (const file of possibleForeignTranscripts(real, ownRoot, directory)) {
+			let probe = probes.get(file);
+			if (!probe) {
+				probe = isSessionTranscript(file);
+				probes.set(file, probe);
+			}
+			if (await probe) return true;
+		}
+		return false;
+	};
+}
+
+function isForeignSessionPathSync(real: string, ownRoot: string, sessionsRoot: string, directory = false): boolean {
+	if (!isWithin(real, ownRoot) && isWithin(real, sessionsRoot)) return true;
+	for (const file of possibleForeignTranscripts(real, ownRoot, directory)) {
+		if (syncFs.statSync(file, { throwIfNoEntry: false })?.isFile() && readSessionHeaderIdSync(file) !== undefined)
+			return true;
+	}
+	return false;
 }
 
 /** Explicit definitions count as content for both draft cleanup and resume. */
@@ -46,34 +113,38 @@ export function hasSessionDefinitions(sessionFile: string): boolean {
 		if (isAbsent(error)) return false;
 		throw error;
 	}
-	const agents = path.join(root, "agents");
+	const sessionsRoot = resolveEquivalentPath(getSessionsDir(), { throughMissing: true });
 	try {
+		const agents = syncFs.realpathSync(path.join(root, "agents"));
 		if (
-			syncFs
-				.readdirSync(agents, { withFileTypes: true })
-				.some(
-					entry =>
-						entry.name.endsWith(".md") &&
-						(entry.isFile() ||
-							(entry.isSymbolicLink() &&
-								syncFs.statSync(path.join(agents, entry.name), { throwIfNoEntry: false })?.isFile())),
-				)
+			!isForeignSessionPathSync(agents, root, sessionsRoot, true) &&
+			syncFs.readdirSync(agents, { withFileTypes: true }).some(entry => {
+				if (!entry.name.endsWith(".md")) return false;
+				if (entry.isFile()) return true;
+				if (!entry.isSymbolicLink()) return false;
+				const file = path.join(agents, entry.name);
+				return (
+					syncFs.statSync(file, { throwIfNoEntry: false })?.isFile() &&
+					!isForeignSessionPathSync(syncFs.realpathSync(file), root, sessionsRoot)
+				);
+			})
 		)
 			return true;
 	} catch (error) {
 		if (!isAbsent(error)) throw error;
 	}
-	const persona = path.join(root, PERSONA_STATE_FILE);
-	if (!syncFs.statSync(persona, { throwIfNoEntry: false })?.isFile()) return false;
-	try {
-		const state: unknown = JSON.parse(syncFs.readFileSync(persona, "utf8"));
-		if (isRecord(state) && Object.keys(state).length === 0) return false;
-		if (!isRecord(state) || !isRecord(state.personas)) throw new Error(`Invalid Session persona state: ${persona}`);
-		return Object.keys(state.personas).length > 0;
-	} catch (error) {
-		if (isAbsent(error)) return false;
-		throw error;
+	for (const name of [PERSONA_STATE_FILE, LEGACY_PERSONA_STATE_FILE]) {
+		try {
+			const persona = syncFs.realpathSync(path.join(root, name));
+			if (isForeignSessionPathSync(persona, root, sessionsRoot)) return false;
+			if (!syncFs.statSync(persona).isFile()) return false;
+			const state = validatePersonaState(JSON.parse(syncFs.readFileSync(persona, "utf8")));
+			return Object.keys(state.personas).length > 0;
+		} catch (error) {
+			if (!isAbsent(error)) throw error;
+		}
 	}
+	return false;
 }
 
 export async function isSessionTranscript(filePath: string): Promise<boolean> {
@@ -124,7 +195,7 @@ export async function readSessionDefinitionDirectory(artifactsDir: string): Prom
 
 export async function writeSessionDefinition(
 	artifactsDir: string,
-	write: () => Promise<void>,
+	write: (root: string) => Promise<void>,
 	materialize?: () => Promise<void>,
 ): Promise<void> {
 	await materialize?.();
@@ -135,10 +206,11 @@ export async function writeSessionDefinition(
 			throw new Error(
 				`Session definitions need this conversation's transcript on disk: ${transcript} is missing or invalid.`,
 			);
-		if (!(await ownedArtifacts(artifactsDir, transcript, true)))
+		const root = await ownedArtifacts(artifactsDir, transcript, true);
+		if (!root)
 			throw new Error(
 				"Session definitions require the artifact directory belonging to this conversation's transcript.",
 			);
-		await write();
+		await write(root);
 	});
 }
