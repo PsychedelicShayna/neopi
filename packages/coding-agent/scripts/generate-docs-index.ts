@@ -20,12 +20,21 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(item => typeof item === "string");
 }
 
-/** Build the exact two-line `omp://` docs embed from the source `docs` Markdown corpus. */
+/** Internal repository/development documentation trees not shipped to end users via `omp://`. */
+const EXCLUDED_DOC_PREFIXES = ["agents/", "plans/", "research/", "specs/", "updates/"] as const;
+
+function isExcludedInternalDoc(relativePath: string): boolean {
+	return EXCLUDED_DOC_PREFIXES.some(prefix => relativePath.startsWith(prefix));
+}
+
+/** Build the exact two-line `omp://` docs embed from the user-facing `docs` Markdown corpus. */
 export async function buildDocsIndexPayload(): Promise<DocsIndexPayload> {
 	const glob = new Glob("**/*.md");
 	const files: string[] = [];
 	for await (const relativePath of glob.scan(docsDir)) {
-		files.push(relativePath.split(path.sep).join("/"));
+		const normalized = relativePath.split(path.sep).join("/");
+		if (isExcludedInternalDoc(normalized)) continue;
+		files.push(normalized);
 	}
 	files.sort();
 
