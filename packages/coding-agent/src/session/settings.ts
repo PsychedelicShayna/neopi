@@ -111,6 +111,7 @@ export const cfgPrewalkEnabled = register({
 
 export const cfgPrewalkPlanner = register({
 	id: "prewalk.planner",
+	modelSelectors: "value",
 	type: "string",
 	default: "",
 	ui: {
@@ -124,6 +125,7 @@ export const cfgPrewalkPlanner = register({
 
 export const cfgPrewalkExecution = register({
 	id: "prewalk.execution",
+	modelSelectors: "value",
 	type: "string",
 	default: "@smol",
 	ui: {
@@ -137,6 +139,7 @@ export const cfgPrewalkExecution = register({
 
 export const cfgPrewalkPlannerFallbacks = register({
 	id: "prewalk.plannerFallbacks",
+	modelSelectors: "list",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	ui: {
@@ -152,6 +155,7 @@ export const cfgPrewalkPlannerFallbacks = register({
 
 export const cfgPrewalkExecutionFallbacks = register({
 	id: "prewalk.executionFallbacks",
+	modelSelectors: "list",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	ui: {
@@ -195,6 +199,7 @@ export const cfgPrewalkAuto = register({
 
 export const cfgPrewalkAutoTarget = register({
 	id: "prewalk.autoTarget",
+	modelSelectors: "value",
 	type: "string",
 	default: "@smol",
 	ui: {

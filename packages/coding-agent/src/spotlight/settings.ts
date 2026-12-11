@@ -85,6 +85,7 @@ export const cfgSpotlightUrl = register({
 
 export const cfgSpotlightModel = register({
 	id: "spotlight.model",
+	modelSelectors: "value",
 	type: "string",
 	default: DEFAULT_SPOTLIGHT_MODEL,
 });

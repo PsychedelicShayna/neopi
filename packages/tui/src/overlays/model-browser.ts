@@ -78,7 +78,6 @@ export type ModelRole =
 	| "chronicler"
 	| "chronicler-summary"
 	| "chronicler-recall"
-	| "classifier"
 	| "effort"
 	| "prose"
 	| "issues"
@@ -106,7 +105,6 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"chronicler",
 	"chronicler-summary",
 	"chronicler-recall",
-	"classifier",
 	"effort",
 	"prose",
 	"issues",
@@ -135,7 +133,6 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"chronicler",
 	"chronicler-summary",
 	"chronicler-recall",
-	"classifier",
 	"effort",
 	"prose",
 	"issues",

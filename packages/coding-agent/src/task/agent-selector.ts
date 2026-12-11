@@ -149,6 +149,9 @@ export function validateAgentModelSelector(
 		}
 	}
 	const base = suffix?.base ?? selector;
+	if (base === "@classifier" || base === "pi/classifier") {
+		throw new AgentSelectorError(`Unknown model role "${base}" in agent selector "${selector}". Use @judge instead.`);
+	}
 	if (base.startsWith("@")) {
 		const roles = getKnownRoleIds(settings)
 			.map(role => `@${role}`)

@@ -90,6 +90,8 @@ export type SettingEnv<T> =
 export type ProtocolHost = "rpc" | "acp";
 
 interface DefinitionBase {
+	/** Shape of values accepting model role aliases in persistent settings. */
+	modelSelectors?: "value" | "list" | "record";
 	/** Dotted setting path as written in config files, e.g. `"lsp.diagnosticsOnWrite"`. */
 	id: string;
 	/** Resolve only from user settings, never from workspace, session, or override layers. */

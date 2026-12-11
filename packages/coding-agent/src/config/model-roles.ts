@@ -88,7 +88,6 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "chat",
 		accepts: acceptsChat,
 	},
-	classifier: { tag: "CLASSIFY", name: "Classifier", color: "muted", section: "chat", accepts: acceptsChat },
 	effort: { tag: "EFFORT", name: "Effort classifier", color: "accent", section: "chat", accepts: acceptsChat },
 	prose: { tag: "PROSE", name: "Prose", color: "warning", section: "chat", accepts: acceptsChat },
 	issues: { tag: "ISSUES", name: "Issue filing", color: "muted", section: "chat", accepts: acceptsChat },
@@ -139,8 +138,6 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	"chronicler-summary":
 		"Summarizes Chronicler index nodes when an index is requested with /chron index or the chronicle index command; nothing indexes automatically.",
 	"chronicler-recall": "Ranks Chronicler recall results while you wait.",
-	classifier:
-		"Ranks live subagents for spoken updates and checks operator authorization for flagged model-and-effort deployments.",
 	effort: "Chooses reasoning effort for adaptive effort selection.",
 	prose: "Default model for prose chains.",
 	issues: "Drafts and files issues through /issue.",
@@ -150,7 +147,7 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	web: "Searches the web.",
 	speech: "Reads text aloud.",
 	dictation: "Transcribes speech to text.",
-	judge: "Evaluates answers against criteria.",
+	judge: "Evaluates answers against criteria, ranks live subagents, and checks deployment authorization.",
 };
 
 for (const role of MODEL_ROLE_IDS) MODEL_ROLES[role].description = ROLE_DESCRIPTIONS[role];
@@ -204,7 +201,9 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 	const builtIn =
 		stored && role === "agent-author"
 			? { ...stored, name: t("overlaysModel.author.role"), description: t("overlaysModel.author.roleDescription") }
-			: stored;
+			: stored && role === "judge"
+				? { ...stored, name: t("overlaysModel.judge.role"), description: t("overlaysModel.judge.roleDescription") }
+				: stored;
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 

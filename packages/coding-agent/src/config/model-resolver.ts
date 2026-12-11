@@ -1246,7 +1246,6 @@ const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, string>> = {
 	chronicler: "slow",
 	"chronicler-summary": "slow",
 	"chronicler-recall": "slow",
-	classifier: "slow",
 	prose: "smol",
 	memory: "smol",
 	tiny: "smol",
@@ -1263,7 +1262,6 @@ interface ConfiguredRoleFallback {
 const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ConfiguredRoleFallback>> = {
 	advisor: { role: "slow", configuredOnly: true },
 	"agent-author": { role: "default", configuredOnly: false },
-	classifier: { role: "slow", configuredOnly: true },
 	memory: { role: "tiny", configuredOnly: false },
 	// Summaries follow capture; recall follows summaries unless independently configured.
 	"chronicler-summary": { role: "chronicler", configuredOnly: false },
@@ -1632,6 +1630,10 @@ export function resolveModelRoleValue(
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
+		if (/^(?:@|pi\/)classifier(?::|$)/.test(effectivePattern)) {
+			warning ??= "Unknown model role: classifier. Use @judge instead.";
+			continue;
+		}
 		const qualified = options?.providerCatalog
 			? matchCatalogQualifiedRolePattern(
 					effectivePattern,
@@ -2103,18 +2105,6 @@ export function resolveChronicleRecallRoleSelection(
 	availableModels: Model<Api>[],
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveModelRoleValue(formatModelRoleAlias("chronicler-recall"), availableModels, {
-		settings,
-		matchPreferences: getModelMatchPreferences(settings),
-	});
-	return resolved.model ? { model: resolved.model, thinkingLevel: resolved.thinkingLevel } : undefined;
-}
-
-/** Resolve the classifier role through the slow priority chain when unset. */
-export function resolveClassifierRoleSelection(
-	settings: Settings,
-	availableModels: Model<Api>[],
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const resolved = resolveModelRoleValue(formatModelRoleAlias("classifier"), availableModels, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
 	});

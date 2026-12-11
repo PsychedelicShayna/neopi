@@ -323,6 +323,138 @@ describe("NativeJudge", () => {
 		expect(result.usage.totalTokens).toBe(6);
 	});
 
+	it("leaves the deadline and transient retry to the caller when requested", async () => {
+		const controller = new AbortController();
+		const observed: (AbortSignal | null | undefined)[] = [];
+		const judge = new NativeJudge({
+			apiKey: "ts-key",
+			fetch: async (_url, init) => {
+				observed.push(init?.signal);
+				return Response.json({ error: "Unavailable" }, { status: 503 });
+			},
+		});
+		await expect(judge.judge(request, { signal: controller.signal, retryByCaller: true })).rejects.toThrow("503");
+		expect(observed).toEqual([controller.signal]);
+	});
+
+	it("keeps good answers and their usage when another partial chunk fails", async () => {
+		const judge = new NativeJudge({
+			apiKey: "ts-key",
+			maxQuestions: 1,
+			fetch: async (_url, init) => {
+				const { questions } = JSON.parse(String(init?.body));
+				return questions.urgent ? answered() : Response.json({ error: "Unavailable" }, { status: 503 });
+			},
+		});
+		const result = await judge.judgePartial(
+			{ ...request, questions: { broken: request.questions.urgent, ...request.questions } },
+			{ retryByCaller: true },
+		);
+		expect(result.answers).toEqual({ urgent: { type: "noul", noul: 0.92 } });
+		expect(String(result.chunkFailure)).toContain("503");
+		expect(result.usage.input).toBe(5);
+	});
+
+	describe("when the caller interrupts a split judgment", () => {
+		// `urgent` is dispatched first; four hanging chunks fill the rest of the four-chunk window and beyond.
+		const stuck = request.questions.urgent;
+		const split = { ...request, questions: { ...request.questions, s1: stuck, s2: stuck, s3: stuck, s4: stuck } };
+		const interruptions = [
+			["deadline", () => new DOMException("The operation timed out.", "TimeoutError")],
+			["abort", () => new DOMException("The caller aborted.", "AbortError")],
+		] as const;
+
+		/**
+		 * `urgent` answers; every other chunk hangs until its signal aborts, then rejects with the reason.
+		 * With four chunks in flight, `ready` settles once four chunks hang: with an answer, the fourth
+		 * is the fifth chunk, which `urgent`'s worker only dispatches after recording its result.
+		 */
+		function interruptible(answerUrgent = true) {
+			const ready = Promise.withResolvers<void>();
+			const state = { hung: 0, released: 0 };
+			const judge = new NativeJudge({
+				apiKey: "ts-key",
+				maxQuestions: 1,
+				fetch: async (_url, init) => {
+					const { questions } = JSON.parse(String(init?.body));
+					if (answerUrgent && questions.urgent) return answered();
+					const { promise, reject } = Promise.withResolvers<Response>();
+					init?.signal?.addEventListener(
+						"abort",
+						() => {
+							state.released++;
+							reject(init.signal?.reason);
+						},
+						{ once: true },
+					);
+					if (++state.hung === 4) ready.resolve();
+					return promise;
+				},
+			});
+			return { judge, state, ready: ready.promise };
+		}
+
+		for (const [name, interruption] of interruptions) {
+			it(`keeps the completed chunk's answers and usage on a caller ${name}`, async () => {
+				const { judge, state, ready } = interruptible();
+				const controller = new AbortController();
+				const billed: unknown[] = [];
+				const pending = judge.judgePartial(split, {
+					signal: controller.signal,
+					retryByCaller: true,
+					onPartialUsage: usage => billed.push(usage),
+				});
+				await ready;
+				const reason = interruption();
+				controller.abort(reason);
+
+				const result = await pending;
+				expect(result.answers).toEqual({ urgent: { type: "noul", noul: 0.92 } });
+				expect(result.usage).toMatchObject({ input: 5, output: 1, totalTokens: 6 });
+				expect(result.chunkFailure).toBe(reason);
+				expect(state).toEqual({ hung: 4, released: 4 });
+				// The answers are returned, so nothing is reported as discarded usage.
+				expect(billed).toEqual([]);
+			});
+
+			it(`still rejects a partial judgment on a caller ${name} when no chunk completed`, async () => {
+				const { judge, state, ready } = interruptible(false);
+				const controller = new AbortController();
+				const billed: unknown[] = [];
+				const pending = judge.judgePartial(split, {
+					signal: controller.signal,
+					retryByCaller: true,
+					onPartialUsage: usage => billed.push(usage),
+				});
+				await ready;
+				const reason = interruption();
+				controller.abort(reason);
+
+				await expect(pending).rejects.toBe(reason);
+				expect(state).toEqual({ hung: 4, released: 4 });
+				expect(billed).toEqual([]);
+			});
+
+			it(`still rejects a strict judgment on a caller ${name}, reporting the completed chunk's usage`, async () => {
+				const { judge, ready } = interruptible();
+				const controller = new AbortController();
+				const billed: { input: number }[] = [];
+				const pending = judge.judge(split, {
+					signal: controller.signal,
+					retryByCaller: true,
+					onPartialUsage: usage => billed.push(usage),
+				});
+				await ready;
+				const reason = interruption();
+				controller.abort(reason);
+
+				await expect(pending).rejects.toBe(reason);
+				expect(billed).toHaveLength(1);
+				expect(billed[0].input).toBe(5);
+			});
+		}
+	});
+
 	it("redacts credentials from the state under an active redaction policy", async () => {
 		const token = `ghp_${"aB1".repeat(12)}`;
 		const state = { recent: [{ role: "user", text: `rotate ${token} for deploys` }] };

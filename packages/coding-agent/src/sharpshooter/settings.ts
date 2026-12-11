@@ -6,6 +6,7 @@ import { register } from "../config/registry";
 
 export const cfgSharpshooterModel = register({
 	id: "sharpshooter.model",
+	modelSelectors: "value",
 	type: "string",
 	default: undefined,
 	ui: {

@@ -585,6 +585,7 @@ export const cfgAstEditEnabled = register({
 
 export const cfgFindVerifyModel = register({
 	id: "find.verifyModel",
+	modelSelectors: "value",
 	type: "string",
 	default: undefined,
 	ui: {
