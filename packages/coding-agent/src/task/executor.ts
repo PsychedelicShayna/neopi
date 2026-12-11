@@ -19,6 +19,7 @@ import {
 	popLoopPhase,
 	postmortem,
 	pushLoopPhase,
+	relativePathWithinNormalizedRoot,
 	sanitizeText,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
@@ -3277,6 +3278,12 @@ interface FinalizeRunArgs {
 	followUpTurn?: boolean;
 	publishMessageResult?: boolean;
 	sessionFile?: string;
+	/**
+	 * The parent whose artifacts directory held this run's transcript when it
+	 * closed. A one-shot run leaves the registry before its result is written,
+	 * so later moves of that parent carry the result, not the spawn path.
+	 */
+	transcriptParent?: { id: string; file: string };
 	startTime: number;
 	rawOutputOverride?: string;
 }
@@ -3292,9 +3299,20 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	// beside the transcript, not beside the path captured at spawn.
 	using resultLocation = new DisposableStack();
 	if (args.sessionFile && args.artifactsDir === path.dirname(args.sessionFile)) {
-		const reservation = await AgentRegistry.global().reserveSubagentTranscript(args.id, args.sessionFile);
+		const parent = args.transcriptParent;
+		const parentArtifacts = parent ? artifactsDirectoryFor(parent.file) : null;
+		const relative = parentArtifacts ? relativePathWithinNormalizedRoot(parentArtifacts, args.sessionFile) : null;
+		// A transcript stranded outside its parent's tree follows only its own exact moves.
+		const owner = parent && relative ? { ...parent, relative } : undefined;
+		const reservation = await AgentRegistry.global().reserveSubagentTranscript(
+			owner?.id ?? args.id,
+			owner?.file ?? args.sessionFile,
+		);
 		resultLocation.defer(reservation.release);
-		args = { ...args, sessionFile: reservation.parentFile, artifactsDir: path.dirname(reservation.parentFile) };
+		const sessionFile = owner
+			? path.join(artifactsDirectoryFor(reservation.parentFile)!, owner.relative)
+			: reservation.parentFile;
+		args = { ...args, sessionFile, artifactsDir: path.dirname(sessionFile) };
 	}
 	const { monitor, done, index, id, agent, task, assignment, signal, modelOverride, modelRole } = args;
 	const progress = monitor.progress;
@@ -4052,6 +4070,8 @@ export async function finalizeSubagentLifecycle(args: {
 	onRelease?: () => Promise<void>;
 	/** Root generation that spawned this agent, captured at spawn; refuses adoption once it is disposed. */
 	root?: AgentRef;
+	/** Receives the transcript's location while the disposal reservation holds it in place. */
+	onTranscriptReserved?: (file: string) => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -4069,6 +4089,7 @@ export async function finalizeSubagentLifecycle(args: {
 		}
 		const file = args.session.sessionManager?.getSessionFile?.();
 		const reservation = file ? await registry.reserveSubagentTranscript(args.id, file) : undefined;
+		if (reservation) args.onTranscriptReserved?.(reservation.parentFile);
 		const disposal = (async () => {
 			try {
 				await args.session.dispose(options);
@@ -5150,9 +5171,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Set up artifact paths and write input file upfront if artifacts dir provided
 	using startupTranscript = new DisposableStack();
 	const parentFile = options.sessionFile;
+	let transcriptParent: FinalizeRunArgs["transcriptParent"];
+	/** Where the run's own transcript lived when it closed; set once the run settles. */
+	let closedTranscript: string | undefined;
 	if (parentFile && options.parentAgentId && options.artifactsDir === artifactsDirectoryFor(parentFile)) {
 		const reservation = await AgentRegistry.global().reserveSubagentTranscript(options.parentAgentId, parentFile);
 		startupTranscript.defer(reservation.release);
+		transcriptParent = { id: options.parentAgentId, file: reservation.parentFile };
 		options = {
 			...options,
 			sessionFile: reservation.parentFile,
@@ -6293,6 +6318,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const session = monitor.takeActiveSession();
 			if (session) {
 				monitor.captureSalvage(session);
+				// Pin the transcript beside its parent before a one-shot run leaves
+				// the registry: later moves carry it only through that parent.
+				if (transcriptParent) {
+					const held = await AgentRegistry.global().reserveSubagentTranscript(
+						transcriptParent.id,
+						transcriptParent.file,
+					);
+					transcriptParent = { id: transcriptParent.id, file: held.parentFile };
+					closedTranscript = session.sessionManager.getSessionFile();
+					held.release();
+				}
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);
 				}
@@ -6308,6 +6344,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
 					root: ownerRoot,
+					// The advisor catch-up before disposal can outlast a move or its
+					// rollback; the location captured here is the settled one.
+					onTranscriptReserved: file => {
+						closedTranscript = file;
+						const parentArtifacts = transcriptParent && artifactsDirectoryFor(transcriptParent.file);
+						if (parentArtifacts && !relativePathWithinNormalizedRoot(parentArtifacts, file)) {
+							transcriptParent = undefined;
+						}
+					},
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);
@@ -6397,12 +6442,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			outputSchemaMode: options.outputSchemaMode,
 			outputSchemaSource: options.outputSchemaSource,
 			signal,
-			artifactsDir: options.artifactsDir,
+			artifactsDir: closedTranscript ? path.dirname(closedTranscript) : options.artifactsDir,
 			eventBus: options.eventBus,
 			subagentEventBus: options.subagentEventBus,
 			parentToolCallId: options.parentToolCallId,
 			detached: options.detached,
-			sessionFile: subtaskSessionFile,
+			sessionFile: closedTranscript ?? subtaskSessionFile,
+			transcriptParent,
 			startTime,
 		});
 		if (effortPolicyError)
