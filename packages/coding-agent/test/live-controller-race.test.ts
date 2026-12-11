@@ -3437,6 +3437,179 @@ describe("after-speech delegation timing", () => {
 		await h.controller.stop();
 	});
 
+	/** A delegate parked by the quiet floor while the voice agent speaks and the operator talks over it. */
+	async function parkedWithMicOverlap(h: Harness, id: string): Promise<void> {
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation(id, ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		// Real delay: the quiet floor is a wall-clock deadline; it opens inside the settle window.
+		await wait(80);
+		await settle();
+	}
+
+	it("cancels a parked delegate when overlapping words are recognized only after the reply ended", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-no");
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await wait(SPEECH_SETTLE_MS);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		expect(results(h, "late-no").join("")).toContain('"Delegation Cancelled"');
+		await h.controller.stop();
+	});
+
+	it("releases a parked delegate when the late transcript is bracket-only, ignoring a partial word", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-noise");
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "late-noise")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		// Real delay: the late transcript reopened the quiet floor.
+		await wait(80);
+		await settle();
+		expect(results(h, "late-noise")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("releases a parked delegate when overlapping speech yields no transcript within the settle window", async () => {
+		const h = afterSpeech({}, { quietFloorMs: () => 40 });
+		await parkedWithMicOverlap(h, "late-silent");
+		expect(h.prompts).toEqual([]);
+		await wait(SPEECH_SETTLE_MS);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "late-silent")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("settles a held delegate on the final transcript, not a partial word", async () => {
+		const h = afterSpeech();
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("held-partial", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "held-partial")).toEqual([]);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await settle();
+		expect(results(h, "held-partial")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("keeps an overlapping parked delegate held while playback drains, even after a bracket-only final", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "overlap-drain");
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await wait(80);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(SPEECH_SETTLE_MS + 400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(results(h, "overlap-drain")).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not release on a speaker level before wire audio, nor on a playback underrun", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("level-first", ""));
+		h.fireOutputLevel(0.5);
+		playbackQueue.queuedMs = 600;
+		// Real delay: the onset grace is a wall-clock deadline the controller arms itself.
+		await wait(SPEECH_ONSET_GRACE_MS + 100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		// A short underrun mid-reply.
+		playbackQueue.queuedMs = 0;
+		await wait(100);
+		playbackQueue.queuedMs = 300;
+		await wait(100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("holds past turn.done until local playback drains", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive(delegation("drain", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(150);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(handoffs(h)).toHaveLength(1);
+		await h.controller.stop();
+	});
+
+	it("holds a replayed parked delegate until local playback drains", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-drain", ""));
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(150);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("lets a force keyword finalized onto a parked partial take over the parked server delegate", async () => {
+		const h = afterSpeech(
+			{ delegationKeywords: () => ({ suppress: "", force: "relay" }) },
+			{ quietFloorMs: () => 40 },
+		);
+		await h.controller.start();
+		h.fireLive({ type: "input_transcript.added", item: { text: "fix the cache" } });
+		h.fireLive(delegation("parked-server", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Talking" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache relay" } });
+		await wait(80);
+		await settle();
+		// Forced: dispatched once the floor opens, without waiting for the voice agent's turn.done.
+		expect(h.prompts).toHaveLength(1);
+		expect(results(h, "parked-server").join("")).not.toContain('"Nothing Delegated"');
+		await h.controller.stop();
+	});
+
 	it("keeps immediate timing: handoff before the voice agent's utterance ends", async () => {
 		const h = makeHarness();
 		await h.controller.start();
