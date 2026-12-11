@@ -91,10 +91,15 @@ describe("PersonaConfigOverlayComponent", () => {
 		const { press, saved } = makeOverlay({ entries: [entry("alpha"), entry("beta")] });
 		press(DOWN, SPACE, "s");
 		await Bun.sleep(0);
+		expect(saved.at(-1)).toMatchObject({ active: "beta", selectionChanged: true });
+		press("s");
+		await Bun.sleep(0);
 		expect(saved.at(-1)?.active).toBe("beta");
+		expect(saved.at(-1)?.selectionChanged).toBeUndefined();
 		press(SPACE, "s");
 		await Bun.sleep(0);
 		expect(saved.at(-1)?.active).toBeUndefined();
+		expect(saved.at(-1)?.selectionChanged).toBe(true);
 	});
 
 	it("deletes a persona only on the second Delete, and any other key cancels", async () => {
@@ -107,6 +112,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		await Bun.sleep(0);
 		expect(saved.at(-1)?.entries.map(e => e.name)).toEqual(["alpha"]);
 		expect(saved.at(-1)?.active).toBe("alpha");
+		expect(saved.at(-1)?.selectionChanged).toBeUndefined();
 	});
 
 	it("refuses to save a literal-substitute persona without a literal", async () => {

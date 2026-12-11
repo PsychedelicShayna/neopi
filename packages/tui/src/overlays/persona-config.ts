@@ -124,6 +124,8 @@ export interface PersonaConfigDoc {
 	active?: string;
 	/** The active value previews inheritance; do not write it back when saving definitions. */
 	inheritSelection?: true;
+	/** Only an explicit ordinary Persona selection (including Off) is persisted as a new selection. */
+	selectionChanged?: true;
 }
 
 export interface PersonaConfigCallbacks {
@@ -938,6 +940,7 @@ export class PersonaConfigOverlayComponent implements Component {
 				: wasActive || (entry.builtin && !entry.editableBuiltin)
 					? undefined
 					: entry.name;
+		if (this.#deps.variant === "persona") this.#doc.selectionChanged = true;
 		this.#dirty = true;
 	}
 
@@ -1005,6 +1008,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			message => {
 				this.#saving = false;
 				for (const entry of this.#doc.entries) if (!entry.builtin) entry.originalName = entry.name;
+				delete this.#doc.selectionChanged;
 				this.#dirty = false;
 				this.#generatedDraft = undefined;
 				reshow();
@@ -1172,6 +1176,7 @@ export class PersonaConfigOverlayComponent implements Component {
 			if (this.#isActive(entry)) {
 				this.#doc.active = undefined;
 				if (this.#deps.variant === "persona" && this.#scopeSection) this.#doc.inheritSelection = true;
+				delete this.#doc.selectionChanged;
 			}
 		}
 	}
