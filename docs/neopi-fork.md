@@ -72,7 +72,7 @@ Enter edits, Space selects a persona for the current session (again to turn it o
 
 When a User or Project persona is renamed, other sessions resolve their selection at their live location the next time they apply it. Project renames don't change selections in a different project, and a Session definition that shadows the old name stays selected.
 A pending Project rename remains pending when the session visits a different project. Deleting a Project persona lets affected selections fall back below Project, or turns them off if there is no fallback; a later Project replacement with the same name does not take over.
-A User fallback follows its definition's new name even if the session first applies the rename from a different project.
+A User fallback follows its definition's new name even if the session applies or makes the rename from a different project.
 
 `/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects the write target for `live.persona`; definitions remain shared. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
 
@@ -87,7 +87,7 @@ The active persona is selected by name per session. Deleting its definition reve
 
 `/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Saving a Session agent before the first turn creates the transcript first. In sessions configured not to save a transcript, Session stays visible but can't store agent definitions. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
 
-Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn.
+Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn. A session with saved definitions but no messages appears in `/resume` and is eligible for `--continue`. A link from one conversation's artifacts directory to another cannot redirect Session definition saves.
 
 Saving, deleting, and opening an agent in the external editor use the directory the draft opened from. If an `agents` symlink is repointed, reopen `/agents` before acting on the new target. Links into another scope's definitions or another conversation's transcript or artifacts are refused, including when the other conversation uses a custom `--session-dir`. A link to an unrelated dotfiles directory can still be edited.
 

@@ -33,8 +33,7 @@ import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { getAgentDir, getProjectAgentDir, getProjectDir, withFileLock } from "@oh-my-pi/pi-utils";
 import type { AgentSessionManagerHandle, AgentViewSessionManager } from "../session/agent-session-handle";
-import { PERSONA_STATE_FILE, writeSessionDefinition } from "../session/definition-artifacts";
-import { artifactsDirectoryFor } from "../session/session-manager";
+import { artifactsDirectoryFor, PERSONA_STATE_FILE, writeSessionDefinition } from "../session/definition-artifacts";
 import { isRecord, isStringRecord, JsonStateStore } from "./json-state";
 
 export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";
@@ -1016,7 +1015,14 @@ export function createPersonaFeature(
 				if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
 
 				const pinned = fallback && next?.scope === "global";
-				const carryPin = followedUserRename && keepSelection && selection === previousName;
+				const ownUserRename =
+					scope === "global" &&
+					previous?.scope === "global" &&
+					previousName !== undefined &&
+					selection !== undefined &&
+					selection !== previousName &&
+					selection === renames.get(previousName);
+				const carryPin = keepSelection && (ownUserRename || (followedUserRename && selection === previousName));
 				if (scope === "global") {
 					redirectSelections(state, id, removed, { scope: "global" });
 					state.personas = personas;

@@ -91,7 +91,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { PERSONA_STATE_FILE } from "./definition-artifacts";
+import { artifactsDirectoryFor, hasSessionDefinitions } from "./definition-artifacts";
 import { type SessionLease, SessionInUseError } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -147,7 +147,6 @@ import {
 } from "./session-workspace";
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
 
-const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
@@ -183,10 +182,7 @@ function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
 }
 
-export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
-	if (!sessionFile?.endsWith(".jsonl")) return null;
-	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
-}
+export { artifactsDirectoryFor } from "./definition-artifacts";
 
 /**
  * Copy a session's artifact directory to another session, matching interactive
@@ -3170,17 +3166,11 @@ export class SessionManager {
 		if (!this.#storage.deleteSessionWithArtifactsIf) return;
 		try {
 			const artifactsDir = this.getArtifactsDir();
-			const ownArtifactsDir = artifactsDirectoryFor(sessionFile);
 			const deleted = await this.#storage.deleteSessionWithArtifactsIf(sessionFile, content => {
 				// An `/annotate` draft is work in progress the session must keep.
 				if (artifactsDir && hasAnnotationDraftsSync(artifactsDir, this.#header.id)) return false;
 				// A resumed process may have saved definitions while this manager still sees only the draft.
-				if (
-					ownArtifactsDir &&
-					(this.#storage.existsSync(path.join(ownArtifactsDir, "agents")) ||
-						this.#storage.existsSync(path.join(ownArtifactsDir, PERSONA_STATE_FILE)))
-				)
-					return false;
+				if (hasSessionDefinitions(sessionFile, this.#storage)) return false;
 				const onDisk = parseSessionContent(content);
 				return (
 					!onDisk.invalidHeader &&
@@ -4917,7 +4907,7 @@ export class SessionManager {
 							path.resolve(session.path) !== breadcrumbFile &&
 							session.cwd &&
 							path.resolve(session.cwd) === resolvedCwd &&
-							!isEmptySession(session),
+							!isEmptySession(session, storage),
 					);
 					if (localSession) {
 						newestInTargetDir = localSession.path;

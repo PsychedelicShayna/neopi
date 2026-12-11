@@ -11,6 +11,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
+import { hasSessionDefinitions } from "./definition-artifacts";
 import { hasFileAsPathComponent, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
@@ -736,24 +737,28 @@ export async function listAllSessions(
  * lifecycle shows no assistant activity (pending user-only or unscannable)
  * and neither a title nor a first prompt worth showing. Covers header-only
  * records (`newSession()` boundaries, `ensureOnDisk()` stubs, drafts) and
- * user-only sessions with no prompt text. A title or first prompt is user
- * intent worth resuming, so named 0-turn sessions stay discoverable. The
+ * user-only sessions with no prompt text. A title, first prompt, or saved
+ * Session definition is user intent worth resuming, even before the first turn. The
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
  * consumer (GC, ACP, `resolveResumableSession`) keeps the unfiltered scan.
  */
-export function isEmptySession(session: SessionInfo): boolean {
+export function isEmptySession(session: SessionInfo, storage?: SessionStorage): boolean {
 	if (session.status !== undefined && session.status !== "pending" && session.status !== "unknown") return false;
 	if ((session.assistantTurns ?? 1) > 0) return false;
 	if (sanitizeSessionName(session.title)) return false;
 	if (sanitizeSessionName(session.firstMessage === "(no messages)" ? undefined : session.firstMessage)) return false;
-	return true;
+	return !hasSessionDefinitions(session.path, storage);
 }
 
 /** Picker-facing view of a session list: empties dropped, pinned sessions kept. */
-export function filterSessionsForPicker(sessions: SessionInfo[], pinnedIds: ReadonlySet<string>): SessionInfo[] {
-	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session));
+export function filterSessionsForPicker(
+	sessions: SessionInfo[],
+	pinnedIds: ReadonlySet<string>,
+	storage?: SessionStorage,
+): SessionInfo[] {
+	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session, storage));
 }
 
 /**
@@ -871,7 +876,7 @@ async function pickerListing(
 			bucketReadError !== undefined && transcriptReadError !== undefined
 				? `${bucketReadError}; ${transcriptReadError}`
 				: (bucketReadError ?? transcriptReadError);
-		return { sessions: filterSessionsForPicker(scanned, pinnedIds), readError };
+		return { sessions: filterSessionsForPicker(scanned, pinnedIds, storage), readError };
 	})();
 	if (sessions.length === 0) return { ...(await complete), complete };
 	// A caller can leave before observing the full scan (e.g. switch scope
@@ -956,8 +961,9 @@ export async function findMostRecentNonEmptySession(
 	// prefix is never skipped.
 	const sessions = await scanSessionDir(sessionDir, storage, true);
 	return (
-		sessions.find(session => !isEmptySession(session) && !session.inUse && !exclude?.has(path.resolve(session.path)))
-			?.path ?? null
+		sessions.find(
+			session => !session.inUse && !exclude?.has(path.resolve(session.path)) && !isEmptySession(session, storage),
+		)?.path ?? null
 	);
 }
 
@@ -1643,7 +1649,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 	for (const { file, stat } of files) {
 		if (sessions.length >= query.limit) break;
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (info && !isEmptySession(info)) sessions.push(info);
+		if (info && !isEmptySession(info, storage)) sessions.push(info);
 	}
 	return sessions;
 }
@@ -1684,7 +1690,7 @@ export async function listRecentProjects(
 		if (projects.length >= limit) break;
 		for (const { file, stat } of files) {
 			const info = await scanSessionFile(file, storage, true, stat);
-			if (!info || isEmptySession(info)) continue;
+			if (!info || isEmptySession(info, storage)) continue;
 			if (info.cwd && !listed.has(info.cwd)) {
 				listed.add(info.cwd);
 				projects.push({ cwd: info.cwd, sessionCount: files.length, latest: info });
@@ -1736,7 +1742,7 @@ export async function getRecentSessions(
 			continue;
 		}
 		const info = await scanSessionFile(file, storage, true, stat);
-		if (!info || isEmptySession(info)) continue;
+		if (!info || isEmptySession(info, storage)) continue;
 		const title = sanitizeSessionName(info.title);
 		if (useIndex && title && info.id) recordSessionTitle(info.id, title);
 		recent.push({ path: file, name: sessionDisplayName(info), timeAgo: formatTimeAgo(info.modified) });

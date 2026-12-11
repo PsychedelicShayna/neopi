@@ -2,11 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentsHubDeps } from "../src/modes/agents-hub-deps";
+import { listSessionsForPicker } from "../src/session/session-listing";
 import { SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage } from "../src/session/session-storage";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { personaFeature, sessionPersonaLocation } from "../src/neopi/persona";
@@ -389,10 +391,20 @@ describe("agents hub scoped definitions", () => {
 		b.deps.dispose?.();
 	});
 
-	it.each(["agent", "persona", "both"] as const)(
+	it.each(["agent", "persona", "both", "both via symlinked container"] as const)(
 		"keeps a resumed draft-only transcript and its Session definitions on empty exit (%s)",
 		async type => {
-			const first = await fixture();
+			let location: { root: string; sessionsDir: string } | undefined;
+			if (type === "both via symlinked container") {
+				const root = await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-"));
+				cleanup.push(root);
+				const container = path.join(root, "sessions-real");
+				const sessionsDir = path.join(root, "sessions-link");
+				await fs.mkdir(container);
+				await fs.symlink(container, sessionsDir);
+				location = { root, sessionsDir };
+			}
+			const first = await fixture(location);
 			await first.owner!.saveDraft("resume me");
 			const transcript = first.owner!.getSessionFile()!;
 			const resumed = SessionManager.create(first.cwd, path.dirname(transcript));
@@ -450,6 +462,70 @@ describe("agents hub scoped definitions", () => {
 		expect(await exists(location.sessionDir!)).toBe(false);
 		first.deps.dispose?.();
 	});
+
+	it("refuses both Session definition writers when the artifacts directory points into another session", async () => {
+		const b = await fixture();
+		const c = await fixture({ root: b.root, sessionsDir: path.join(b.root, "sessions-c") });
+		await fs.mkdir(c.artifacts, { recursive: true });
+		await fs.symlink(c.artifacts, b.artifacts);
+		const message = /artifact directory.*transcript/;
+		const definition = { name: "dev", description: "dev agent", systemPrompt: "Private" };
+		const results = await Promise.allSettled([
+			b.deps.saveDefinition("session", definition),
+			personaFeature().create(
+				"private",
+				{ mode: "replace", source: { kind: "inline", content: "Private" } },
+				{ ...sessionPersonaLocation(b.owner!), scope: "session" },
+			),
+		]);
+		expect(results.map(result => (result.status === "rejected" ? String(result.reason) : "saved"))).toEqual([
+			expect.stringMatching(message),
+			expect.stringMatching(message),
+		]);
+		expect(await fs.readdir(c.artifacts)).toEqual([]);
+		b.deps.dispose?.();
+		c.deps.dispose?.();
+	});
+
+	it.each(["agent", "persona"] as const)(
+		"offers a definition-only session to /resume and --continue (%s)",
+		async type => {
+			const f = await fixture();
+			const profile = path.join(getAgentDir(), `definition-resume-${Bun.randomUUIDv7()}`);
+			cleanup.push(profile);
+			setAgentDir(profile);
+			const sessionDir = path.join(f.root, "resume-sessions");
+			const fresh = SessionManager.inMemory(f.cwd);
+			owners.push(fresh);
+			// No terminal breadcrumb: --continue must choose from the same real files seen by /resume.
+			const saved = await fresh.persistCopy({ sessionDir, suppressBreadcrumb: true });
+			const b = await fixture({ root: f.root, owner: saved });
+			const file = saved.getSessionFile()!;
+			if (type === "agent")
+				await b.deps.saveDefinition("session", { name: "dev", description: "dev agent", systemPrompt: "Private" });
+			else
+				await personaFeature().create(
+					"private",
+					{ mode: "replace", source: { kind: "inline", content: "Private" } },
+					{ ...sessionPersonaLocation(saved), scope: "session" },
+				);
+			await saved.close();
+			const empty = await fresh.persistCopy({ sessionDir, suppressBreadcrumb: true });
+			owners.push(empty);
+			await empty.close();
+			await fs.utimes(file, 1, 1);
+			await fs.utimes(empty.getSessionFile()!, 2, 2);
+			const picked = await listSessionsForPicker(sessionDir, new FileSessionStorage(), new Set());
+			const resumed = await SessionManager.continueRecent(f.cwd, sessionDir);
+			owners.push(resumed);
+			expect({
+				picker: (await picked.complete).sessions.map(session => session.path),
+				continued: resumed.getSessionFile(),
+			}).toEqual({ picker: [file], continued: file });
+			f.deps.dispose?.();
+			b.deps.dispose?.();
+		},
+	);
 
 	it("keeps the active session's own agents writable beneath the sessions root", async () => {
 		const f = await fixture({ sessionStorage: true });

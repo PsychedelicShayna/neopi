@@ -651,6 +651,32 @@ describe("NeoPi personas", () => {
 				},
 			);
 
+			it("keeps X's settled User pin when that session renames the User persona in Y", async () => {
+				const x = path.join(dir, "repo-x");
+				const y = path.join(dir, "repo-y");
+				const bx = scoped("b", { cwd: x });
+				const by = scoped("b", { cwd: y });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				const other = otherProcess();
+				await personas.create("old", inline("USER"));
+				await personas.create("old", inline("PROJECT OLD"), { cwd: x, scope: "project" });
+				await personas.use("old", bx);
+				await other.delete("old", scoped("a", { cwd: x }), "project");
+				expect(await personas.apply(BASE, bx)).toEqual(["USER"]);
+				await other.create("new", inline("PROJECT NEW"), { cwd: x, scope: "project" });
+
+				await personas.saveAll({ new: inline("USER") }, new Map([["old", "new"]]), undefined, by, {
+					keepSelection: true,
+				});
+				expect(await personas.apply(BASE, bx)).toEqual(["USER"]);
+				expect((await stored()).sessionPersonas.b).toBe("new");
+				expect((await stored()).sessionSources?.b).toEqual({
+					scope: "global",
+					project: path.join(x, ".omp"),
+					pinned: true,
+				});
+			});
+
 			it("keeps a User pin when the session saves or deletes unrelated User personas", async () => {
 				const cwd = path.join(dir, "repo");
 				const b = scoped("b", { cwd });
