@@ -124,6 +124,8 @@ interface UserLedgerTurn {
 	forcedDelegationId?: string;
 	composerReceipt?: LiveComposerReceipt;
 	delivering?: boolean;
+	/** Began while a parked after-speech delegate could still be cancelled by it. */
+	overlapsParked?: boolean;
 }
 
 type HeldContextKind = "report" | "thinking" | "progress" | "overflow-alert";
@@ -975,19 +977,18 @@ export class LiveSessionController {
 	}
 
 	/**
-	 * A second delegate with new words takes over the parked route. It keeps the parked overlap
-	 * state (speech that could cancel the first still can) and carries the words that justified it.
-	 * While overlap may still cancel (an unexpired settle window, or mic overlap before the reply
-	 * ended), only finalized words are claimed now. Otherwise its still-open turn is its request.
+	 * A second delegate with new finalized words takes over the parked route. It keeps the parked
+	 * overlap state (speech that could cancel the first still can) and carries the words that
+	 * justified it.
 	 */
 	#takeOverParked(
 		parked: ParkedVoiceDelegation,
 		event: Extract<LiveServerEvent, { type: "delegation.created" }>,
 	): void {
+		// Only finalized words justify a takeover, so it claims through the newest final. A partial
+		// past it is judged on replay like any other: claimed only once it can no longer cancel.
 		let claimThrough = parked.afterTurn ?? 0;
-		const overlapPending = parked.replyEnded ? this.#parkedSettleOpen(parked) : parked.overlap === true;
-		for (const turn of this.#turnsWhere(turn => (overlapPending ? turn.final : true)))
-			claimThrough = Math.max(claimThrough, turn.turn);
+		for (const turn of this.#turnsWhere(turn => turn.final)) claimThrough = Math.max(claimThrough, turn.turn);
 		const { contender: _contender, ...rest } = parked;
 		this.#deferredVoiceDelegation = { ...rest, event, claimThrough, takeoverTurn: this.#userLedgerTurn };
 	}
@@ -1104,23 +1105,25 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		// After-speech barge-in: a partial begun while parked may still cancel this handoff, so it is
-		// neither new work nor part of the request until it finalizes; it stays in the composer. Words
-		// that finalized after parking without cancelling it are ordinary speech and ride along, as
-		// they would under immediate timing.
-		// A partial can still cancel only while the reply is on, or inside an unexpired settle window.
-		const partialMayCancel =
-			replayed !== undefined && (!replayed.replyEnded || (replayed.settleUntil ?? 0) > Date.now());
+		// After-speech barge-in: a partial that may still cancel this handoff is neither new work nor
+		// part of the request; it stays in the composer, and its final decides. It may still cancel
+		// while the reply is on, inside an unexpired settle window, while the reply is still audible,
+		// or when it began in one of those (the overlap set), even if that window has since lapsed.
+		// Words that finalized after parking without cancelling are ordinary speech and ride along,
+		// as they would under immediate timing; so does a partial that began after all of that.
 		const overlapCutoff =
 			replayed &&
-			partialMayCancel &&
 			this.#delegationTiming() === "after-speech" &&
 			this.#delegationBargeIn() &&
 			this.#serverDelegationIds.has(event.item.id)
 				? (replayed.claimThrough ?? replayed.afterTurn)
 				: undefined;
+		const partialMayCancel = replayed !== undefined && this.#parkedOverlapLive(replayed);
 		const afterCutoff = (turn: UserLedgerTurn) =>
-			overlapCutoff !== undefined && turn.turn > overlapCutoff && !turn.final;
+			overlapCutoff !== undefined &&
+			turn.turn > overlapCutoff &&
+			!turn.final &&
+			(partialMayCancel || turn.overlapsParked === true);
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
 		// While a handoff is held, only actual words can authorize taking it over; a finalized
 		// `[noise]` turn stays part of the exchange.
@@ -1284,6 +1287,24 @@ export class LiveSessionController {
 		const playback = this.#transport?.playbackQueueStats?.();
 		if (playback && (playback.queuedMs > 0 || !settleOpen)) return "speaking";
 		return settleOpen ? "settling" : undefined;
+	}
+
+	/**
+	 * Whether new speech could still cancel a parked delegate: its reply is still on, its settle
+	 * window hasn't expired, or the reply is still audible (native playback not yet drained).
+	 */
+	#parkedOverlapLive(parked: { replyEnded?: boolean; settleUntil?: number }): boolean {
+		if (!parked.replyEnded || (parked.settleUntil ?? 0) > Date.now()) return true;
+		return (this.#transport?.playbackQueueStats?.()?.queuedMs ?? 0) > 0;
+	}
+
+	/**
+	 * After the reply ended, whether a parked delegate's operator final still decides it: inside
+	 * an open settle window, or while the reply is still audible, unless a window already lapsed.
+	 */
+	#parkedFinalMayCancel(parked: ParkedVoiceDelegation): boolean {
+		if (this.#parkedSettleOpen(parked)) return true;
+		return !parked.settleLapsed && (this.#transport?.playbackQueueStats?.()?.queuedMs ?? 0) > 0;
 	}
 
 	/**
@@ -1511,7 +1532,7 @@ export class LiveSessionController {
 			this.#delegationTiming() !== "after-speech" ||
 			!this.#delegationBargeIn() ||
 			!this.#serverDelegationIds.has(parked.event.item.id) ||
-			(parked.replyEnded && !(turn.final && this.#parkedSettleOpen(parked)))
+			(parked.replyEnded && !(turn.final && this.#parkedFinalMayCancel(parked)))
 		)
 			return false;
 		if (!hasSpeechWords(turn.text)) {
@@ -2839,6 +2860,14 @@ export class LiveSessionController {
 		}
 		if (!current || current.final) {
 			current = { turn: ++this.#userLedgerTurn, text: normalized, final };
+			const parked = this.#deferredVoiceDelegation;
+			if (
+				parked &&
+				this.#delegationTiming() === "after-speech" &&
+				this.#serverDelegationIds.has(parked.event.item.id) &&
+				this.#parkedOverlapLive(parked)
+			)
+				current.overlapsParked = true;
 			this.#putTurn(current);
 		} else if (final) {
 			// turn.done is authoritative, including contractions of a partial.

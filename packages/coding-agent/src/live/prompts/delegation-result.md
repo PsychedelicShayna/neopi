@@ -11,7 +11,7 @@ These words already reached the main agent with your previous delegation, so not
 {{#if pending}}
 "Delegation Pending":
 
-Your previous delegation already carries these words; it reaches the main agent as soon as it can be delivered. Nothing new was sent, and NEVER say the main agent is already working on it.
+These words are being held with your previous delegation's request and may be included once they are fully recognized. Nothing new was sent; NEVER promise they will reach the main agent, and NEVER say it is already working on them.
 {{else}}
 "Nothing Delegated":
 

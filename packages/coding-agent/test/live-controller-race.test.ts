@@ -3912,13 +3912,9 @@ describe("after-speech delegation timing", () => {
 		h.fireLive({ type: "input_transcript.added", item: { text: "[noise]" } });
 		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
 		await wait(SPEECH_SETTLE_MS + 400);
-		// The window lapsed, so the partial can't cancel: it is claimed, and the handoff waits for its final.
-		expect(h.prompts).toEqual([]);
-		expect(results(h, "lapsed-partial")).toEqual([]);
-		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
-		await wait(SPEECH_SETTLE_MS + 400);
-		expect(h.prompts).toHaveLength(1);
-		expect(h.prompts[0]).toStartWith("fix the cache");
+		// The partial belongs to the lapsed overlap: the handoff goes without it after the timeout.
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(h.controller.pendingUserTurnCount()).toBe(1);
 		await h.controller.stop();
 	});
 
@@ -4550,6 +4546,79 @@ describe("after-speech delegation timing", () => {
 		h.fireLive(delegation("after-retract", ""));
 		await settle();
 		expect(results(h, "after-retract").join("")).toContain('"Already Delegated"');
+		await h.controller.stop();
+	});
+
+	it.each([
+		["just before", true],
+		["just after", false],
+	])("cancels on a No that starts %s the floor opens while the reply is still audible", async (_label, before) => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("audible", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		if (before) {
+			await wait(30);
+			h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+			await wait(60);
+		} else {
+			await wait(80);
+			h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		}
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "audible").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("cancels on a No finalized while still parked and the reply is still audible", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 200, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("parked-audible", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "parked-audible").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(600);
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("does not let a takeover claim an audible partial No past its own words", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 200, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("take-a", ""));
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "and the tests" } });
+		playbackQueue.queuedMs = 400;
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		h.fireLive(delegation("take-b", ""));
+		await wait(300);
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "take-b").join("")).toContain('"Delegation Cancelled"');
+		playbackQueue.queuedMs = 0;
+		await wait(600);
+		expect(h.prompts).toEqual([]);
 		await h.controller.stop();
 	});
 
