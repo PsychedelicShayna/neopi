@@ -34,7 +34,7 @@ import { removeSyncWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-util
 import { type LiveDelegationDelivery, LiveSessionController } from "../src/live/controller";
 import type { LiveClientMessage, LiveServerEvent } from "../src/live/protocol";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
-import { buildLiveDelegationMessage, type LiveDelegationDetails } from "../src/live/delegation-note";
+import type { LiveDelegationDetails } from "../src/live/handoff-transcript";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "../src/modes/types";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -274,7 +274,7 @@ describe("AgentSession queued steer delivery", () => {
 	);
 
 	it.each(["steer", "followUp"] as const)(
-		"restores queued vocal %s text on Esc without voice-agent prose",
+		"restores queued vocal %s text on Esc without the envelope markup",
 		async mode => {
 			const { session } = await createSession([{ content: ["active answer"], delayMs: 1_000 }]);
 			const streaming = Promise.withResolvers<void>();
@@ -284,11 +284,9 @@ describe("AgentSession queued steer delivery", () => {
 			const run = session.prompt("existing task").catch(() => {});
 			try {
 				await withTimeout(streaming.promise, 2_000, "Active response did not start");
-				const { content, details } = buildLiveDelegationMessage(
-					"canonical operator request",
-					"Iris routing prose",
-					true,
-				);
+				const details: LiveDelegationDetails = { operator: "canonical operator request" };
+				const content =
+					"<realtime_delegation>\n  <input>canonical operator request</input>\n</realtime_delegation>";
 				const delivery = session.sendCustomMessageWithReceipt(
 					{ customType: LIVE_DELEGATION_MESSAGE_TYPE, content, details, display: true, attribution: "agent" },
 					{ triggerTurn: true, deliverAs: mode, steeringInterruptMode: "wait" },
@@ -312,10 +310,14 @@ describe("AgentSession queued steer delivery", () => {
 		},
 	);
 
-	it("dequeues only canonical operator speech and leaves voice-only provenance unrestorable", async () => {
+	it("dequeues only canonical operator speech and leaves a historical voice-only note unrestorable", async () => {
 		const { session } = await createSession([]);
-		const operator = buildLiveDelegationMessage("spoken request", "Iris routing prose", true);
-		const note = buildLiveDelegationMessage("", "Iris question", true);
+		const operator = { content: "spoken request", details: { operator: "spoken request" } };
+		// Sessions recorded before voice notes were removed carry these note-only handoffs.
+		const note = {
+			content: "<voice-agent-note>\nIris question\n</voice-agent-note>",
+			details: { operator: "", voice: "Iris question", noteId: "legacy-note" },
+		};
 		session.agent.followUp({
 			role: "custom",
 			customType: LIVE_DELEGATION_MESSAGE_TYPE,
@@ -2167,5 +2169,106 @@ describe("AgentSession queued steer delivery", () => {
 				expect(session.agent.hasQueuedMessages()).toBe(false);
 			});
 		}
+	});
+
+	describe("live-mode notice", () => {
+		const NOTICE = "**Live mode started:**";
+		function liveController(target: AgentSession, onEvent: (fire: (event: LiveServerEvent) => void) => void) {
+			return new LiveSessionController({
+				session: target,
+				liveModeNotice: () => true,
+				extractAssistantText: () => "",
+				callbacks: { onPhase() {}, onLevels() {}, onTranscript() {}, onTerminal() {} },
+				createTransport: options => {
+					onEvent(options.callbacks.onEvent);
+					return {
+						async connect() {},
+						async send() {},
+						async close() {},
+						async setMuted() {},
+						pushAudio: () => true,
+					};
+				},
+				createRecorder: () => ({ stop() {} }),
+			});
+		}
+		const requestText = (mock: MockModel, index: number) => JSON.stringify(mock.calls[index]?.context.messages ?? []);
+		const noticeCount = (text: string) => text.split(NOTICE).length - 1;
+
+		it("waits for the next ordinary prompt when the call starts idle and ends without a handoff", async () => {
+			const { session, mock } = await createSession([{ content: ["hello back"] }]);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await controller.stop();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+			await session.prompt("hello");
+			expect(mock.calls).toHaveLength(1);
+			expect(noticeCount(requestText(mock, 0))).toBe(1);
+		});
+
+		it("reaches the model with the first handoff steered into a run that began before the call", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				{ content: ["handled"] },
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			let fire: ((event: LiveServerEvent) => void) | undefined;
+			const accepted = Promise.withResolvers<void>();
+			const controller = new LiveSessionController({
+				session,
+				liveModeNotice: () => true,
+				extractAssistantText: () => "",
+				callbacks: {
+					onPhase() {},
+					onLevels() {},
+					onTranscript() {},
+					onTerminal() {},
+					onSpeechSent: () => accepted.resolve(),
+				},
+				createTransport: options => {
+					fire = options.callbacks.onEvent;
+					return {
+						async connect() {},
+						async send() {},
+						async close() {},
+						async setMuted() {},
+						pushAudio: () => true,
+					};
+				},
+				createRecorder: () => ({ stop() {} }),
+			});
+			try {
+				await withTimeout(entered.promise, 2_000, "Provider was not called");
+				await controller.start();
+				expect(mock.calls).toHaveLength(1);
+				fire?.({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+				fire?.({
+					type: "delegation.created",
+					item: { type: "delegation", target: "client", id: "first", content: [] },
+				});
+				await withTimeout(accepted.promise, 2_000, "Handoff was not accepted");
+				release.resolve();
+				await run;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+				const handoffRequest = requestText(mock, 1);
+				expect(handoffRequest).toContain("realtime_delegation");
+				expect(noticeCount(handoffRequest)).toBeGreaterThanOrEqual(1);
+				await session.prompt("anything else");
+				expect(noticeCount(requestText(mock, 2))).toBeGreaterThanOrEqual(1);
+			} finally {
+				release.resolve();
+				await controller.stop();
+				await session.waitForIdle();
+			}
+		});
 	});
 });

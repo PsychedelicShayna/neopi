@@ -62,7 +62,8 @@ function createHarness(factory?: (options: LiveSessionControllerOptions) => Live
 	const sentToVoice: Array<[string, string]> = [];
 	const submitted: string[] = [];
 	const presented: unknown[] = [];
-	const settings = Settings.isolated({ "live.voice": "vale" });
+	// Routing assertions read the bare envelope; the live-mode notice has its own coverage.
+	const settings = Settings.isolated({ "live.voice": "vale", "live.backendNotice": false });
 	const chatContainer = new TranscriptContainer();
 	const liveTranscriptContainer = new Container();
 	const primarySession = {
@@ -1340,7 +1341,6 @@ describe("LiveSessionController with a caller-owned peer", () => {
 			session: agentSession,
 			extractAssistantText: () => "",
 			sdpOffer: "v=0 offer",
-			includeVoiceNote: () => false,
 			delegationDelivery: () => "interrupt",
 			createTransport: options => {
 				onEvent = options.callbacks.onEvent;

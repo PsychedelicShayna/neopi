@@ -15,18 +15,20 @@ import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE, USER_INTERRUPT_LABEL 
 import { getMessageEntryId } from "../session/message-entry-ids";
 import { sharedAudioCapture } from "../stt/shared-audio-capture";
 import {
-	buildLiveDelegationMessage,
-	LIVE_VOICE_NOTE_ENTRY_TYPE,
+	hasSpeechWords,
 	type LiveDelegationDetails,
-	type LiveVoiceNoteEntry,
-} from "./delegation-note";
-import { LiveHandoffTranscript } from "./handoff-transcript";
+	LiveHandoffTranscript,
+	renderDelegationEnvelope,
+	resolveDelegationEnvelopeTemplate,
+} from "./handoff-transcript";
 import { buildLiveHistorySeed } from "./history-seed";
 import { resolveLiveIngestSettings } from "./ingest-settings";
 import { stripLiveKeyword } from "./keywords";
 import { resolveLiveInstructions } from "./personas";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
+import backendNoticeTemplate from "./prompts/backend-notice.md" with { type: "text" };
 import codexFinalMessageTemplate from "./prompts/codex-final-message.md" with { type: "text" };
+import delegationResultTemplate from "./prompts/delegation-result.md" with { type: "text" };
 import eventGapTemplate from "./prompts/event-gap.md" with { type: "text" };
 import operatorSharedMessageTemplate from "./prompts/operator-shared-message.md" with { type: "text" };
 import operatorTurnAnswerTemplate from "./prompts/operator-turn-answer.md" with { type: "text" };
@@ -64,6 +66,11 @@ const DEFAULT_THINKING_FLUSH_MS = 3_000;
 /** Voice-triggering items retained while the operator is active. Thinking and progress collapse to one slot each. */
 const HELD_CONTEXT_CAP = 8;
 const ALWAYS_DELIVER = (): boolean => true;
+/** A held handoff whose voice agent never starts speaking releases after this grace. */
+export const SPEECH_ONSET_GRACE_MS = 1_500;
+/** After the voice agent's turn.done, at most this long for overlapping operator words to finish recognition. */
+export const SPEECH_SETTLE_MS = 1_500;
+const LIVE_MODE_NOTICE_TYPE = "live-mode-notice";
 
 function truncateToChunk(text: string): string {
 	const chunks = chunkLiveContext(text);
@@ -163,6 +170,8 @@ export interface LiveRecorderLike {
 }
 /** Delivery parity with typed input: interrupt, non-cancelling steer, or follow-up at yield. */
 export type LiveDelegationDelivery = "interrupt" | "steer" | "followUp";
+/** When a voice agent's handoff is delivered: as soon as it is made, or once its utterance ends. */
+export type LiveDelegationTiming = "immediate" | "after-speech";
 
 /** Dependencies and presentation callbacks for a live session. */
 export interface LiveSessionControllerOptions {
@@ -178,8 +187,14 @@ export interface LiveSessionControllerOptions {
 	ircRelayAllowed?: (message: CustomMessage) => boolean;
 	/** Operator-configured handoff delivery, read once for each new delegation; defaults to steer. */
 	delegationDelivery?: () => LiveDelegationDelivery;
-	/** Whether a voice-authored note reaches the main agent (read at dispatch). */
-	includeVoiceNote?: () => boolean;
+	/** Whether the main agent is told, on its next turn, that this call started (read at start). */
+	liveModeNotice?: () => boolean;
+	/** Handoff template text; blank or undefined uses the `live/delegation-envelope.md` asset (read at dispatch). */
+	delegationEnvelope?: () => string | undefined;
+	/** `after-speech` holds a voice agent's handoff until its current utterance ends; defaults to `immediate`. */
+	delegationTiming?: () => LiveDelegationTiming;
+	/** In `after-speech`, operator words spoken over the voice agent cancel the held handoff; defaults to true. */
+	delegationBargeIn?: () => boolean;
 	/** A local composer dictation is recording right now; speech that starts meanwhile is its own. */
 	dictationRecording?: () => boolean;
 	/** Standalone Codex prompt for the transcript-aware command. */
@@ -274,12 +289,21 @@ export class LiveSessionController {
 	readonly #blockDelegateKeyword: string;
 	readonly #ircRelayTransform: (message: CustomMessage, body: string) => string | undefined;
 	readonly #ircRelayAllowed: (message: CustomMessage) => boolean;
-	readonly #includeVoiceNote: () => boolean;
+	readonly #liveModeNotice: () => boolean;
+	readonly #delegationEnvelope: () => string | undefined;
+	readonly #delegationTiming: () => LiveDelegationTiming;
+	readonly #delegationBargeIn: () => boolean;
+	/** Rendered live-mode notice and its per-call id, once staged for this call. */
+	#notice: { id: string; text: string } | undefined;
+	/** Grace, settle, or onset deadline of a handoff held for the voice agent's utterance. */
+	#speechHoldTimer: NodeJS.Timeout | undefined;
+	/** Local microphone input crossed the barge-in level while a handoff was held. */
+	#speechHoldOverlap = false;
+	/** Generation whose hold the pending timer belongs to; a stale timer never releases a newer hold. */
+	#speechHoldGeneration = 0;
 	readonly #dictationRecording: () => boolean;
 	/** The live user turn that began while composer dictation recorded; latched through its final. */
 	#dictationTurnOpen = false;
-	/** The latest operator speech was dictation-owned: a handoff it prompts must not carry its paraphrase. */
-	#latestSpeechDictated = false;
 	readonly #handoffTranscript = new LiveHandoffTranscript();
 	readonly #codexInstructions: string | undefined;
 	#transcriptFlush: Promise<void> | undefined;
@@ -391,12 +415,16 @@ export class LiveSessionController {
 				delivery: LiveDelegationDelivery;
 				dispatchEnabled: boolean;
 				dispatching: boolean;
-				voiceText: string;
+				/**
+				 * Held for the voice agent's utterance (`after-speech`): `onset` until it starts
+				 * speaking, `speaking` until its turn.done, `settling` while late operator words may
+				 * still arrive. Abort, snapshot and send all wait for release.
+				 */
+				speechHold?: "onset" | "speaking" | "settling";
 				transcriptThrough?: number;
 		  }
 		| undefined;
 	#pendingDelivery: CustomMessageDelivery | undefined;
-	#voiceNotes = new Set<{ noteId: string; consumed: boolean }>();
 	/** Coalesced in-flight live abort, so rapid handoffs never overlap AgentSession.abort(). */
 	#liveAbortPromise: Promise<void> | undefined;
 	/**
@@ -445,7 +473,10 @@ export class LiveSessionController {
 		this.#blockDelegateKeyword = options.blockDelegateKeyword ?? "";
 		this.#ircRelayTransform = options.ircRelayTransform ?? ((_, body) => body);
 		this.#ircRelayAllowed = options.ircRelayAllowed ?? (() => true);
-		this.#includeVoiceNote = options.includeVoiceNote ?? (() => true);
+		this.#liveModeNotice = options.liveModeNotice ?? (() => false);
+		this.#delegationEnvelope = options.delegationEnvelope ?? (() => undefined);
+		this.#delegationTiming = options.delegationTiming ?? (() => "immediate");
+		this.#delegationBargeIn = options.delegationBargeIn ?? (() => true);
 		this.#dictationRecording = options.dictationRecording ?? (() => false);
 		this.#codexInstructions = options.codexInstructions;
 		this.#delegationDelivery = options.delegationDelivery ?? (() => "steer");
@@ -572,6 +603,8 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while loading settings.");
 			}
 			this.#transport = transport;
+			// Prepared before connect: a handoff made while connecting already carries the notice.
+			this.#prepareLiveModeNotice();
 			this.refreshTurnGate();
 			await transport.connect();
 			if (this.#stopped) {
@@ -585,6 +618,7 @@ export class LiveSessionController {
 				}
 			}
 			this.#connected = true;
+			this.#stageLiveModeNotice();
 			const queued = this.#pendingOperatorText;
 			this.#pendingOperatorText = [];
 			for (const { message, sent } of queued) void this.#queueSend(message).then(sent);
@@ -668,6 +702,7 @@ export class LiveSessionController {
 		}
 		this.#pendingDelegation = undefined;
 		this.#pendingDelivery = undefined;
+		this.#clearSpeechHold();
 		this.#stopped = true;
 		if (
 			this.#phase === "connecting" ||
@@ -690,7 +725,6 @@ export class LiveSessionController {
 		this.#speakableIdleDeadline = 0;
 		for (const item of this.#heldContext) item.onDiscard?.();
 		this.#heldContext = [];
-		this.#voiceNotes.clear();
 		for (const { sent } of this.#pendingOperatorText) sent(false);
 		this.#pendingOperatorText = [];
 		this.#outputActivity.dispose();
@@ -758,11 +792,6 @@ export class LiveSessionController {
 
 	#handleLiveEvent(event: LiveServerEvent, serverCreated = true): void {
 		if (event.type === "delegation.created" && serverCreated) this.#serverDelegationIds.add(event.item.id);
-		// A handoff prompted by dictated speech carries only earlier pending turns: the voice model's
-		// paraphrase of the dictated words never rides along as a note, held or not.
-		if (event.type === "delegation.created" && this.#latestSpeechDictated && event.item.content.length) {
-			event = { ...event, item: { ...event.item, content: [] } };
-		}
 		const assistantOutput =
 			event.type === "output_transcript.added" ||
 			event.type === "output_audio.delta" ||
@@ -773,6 +802,8 @@ export class LiveSessionController {
 		}
 		if (assistantOutput && this.#voiceOutputBlocked()) {
 			this.#suppressedResponse = true;
+			// Suppressed output still ends the utterance a held handoff waits for.
+			if (event.type === "turn.done") this.#noteUtteranceEnd();
 			return;
 		}
 		switch (event.type) {
@@ -780,8 +811,12 @@ export class LiveSessionController {
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
 				this.#refreshAudioPhase();
 				break;
-			case "session.updated":
 			case "output_audio.delta":
+				// Remote calls report no output level; wire audio starts the voice agent's response
+				// as a loud output window does, until its turn.done.
+				this.#noteResponseStart();
+				break;
+			case "session.updated":
 			case "unknown":
 				break;
 			case "input_transcript.added":
@@ -803,6 +838,7 @@ export class LiveSessionController {
 					this.#handoffTranscript.assistantDone(event.turn.transcript);
 					this.#noteResponseStart();
 					this.#retireAnsweredTurns();
+					this.#noteUtteranceEnd();
 				}
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
 				void this.#flushHandoffTranscript(false);
@@ -859,10 +895,12 @@ export class LiveSessionController {
 	 * canonical user turns recorded by this controller. Newest intent wins:
 	 * unaccepted claims move to the newest routing id, while accepted turns are
 	 * retired and later speech is delivered according to the operator's delivery setting.
+	 * `replayed` marks a server event released by Hold or the quiet floor after it was parked.
 	 */
 	async #handleDelegation(
 		event: Extract<LiveServerEvent, { type: "delegation.created" }>,
 		forced = false,
+		replayed = false,
 	): Promise<void> {
 		if (this.#seenDelegationIds.has(event.item.id)) return;
 		this.#seenDelegationIds.add(event.item.id);
@@ -889,12 +927,12 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		const voiceText = event.item.content.map(part => part.text).join("");
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
 		const newOperatorWork =
 			this.#turnsWhere(turn => this.#mayDelegateTurn(turn) && turn.claim === undefined).length > 0;
 		if (!newOperatorWork) {
-			this.#dispatchVoiceOnly(voiceText);
+			// A delegation carries only the operator's words; the voice model's own text is never delivered.
+			this.#sendDelegationResult(event.item.id, false);
 			return;
 		}
 
@@ -935,19 +973,40 @@ export class LiveSessionController {
 		// The voice agent is acting on the operator's words now; hold nothing back.
 		this.#releaseHeldContext();
 		for (const turn of claimed) turn.claim = generation;
+		const speechHold = this.#initialSpeechHold(
+			event.item.id,
+			forced,
+			replayed,
+			this.#pendingDelegation?.generation === previousGeneration ? previousPending?.speechHold : undefined,
+		);
 		this.#pendingDelegation = {
 			id: event.item.id,
 			generation,
 			forced,
 			delivery: this.#delegationDelivery(),
 			turns: claimed.map(turn => turn.turn),
-			voiceText,
 			dispatchEnabled: false,
 			dispatching: false,
+			...(speechHold ? { speechHold } : {}),
 		};
 		this.#refreshAudioPhase();
+		if (speechHold) {
+			if (speechHold === previousPending?.speechHold) this.#speechHoldGeneration = generation;
+			else if (speechHold === "onset") this.#armSpeechHold(generation, SPEECH_ONSET_GRACE_MS);
+			else this.#speechHoldGeneration = generation;
+			return;
+		}
+		// A forced or local handoff that superseded a held one leaves no hold behind.
+		this.#clearSpeechHold();
+		await this.#admitPendingDelegation(generation);
+	}
+
+	/** Interrupt if configured, then dispatch: the part of a handoff a speech hold postpones. */
+	async #admitPendingDelegation(generation: number): Promise<void> {
+		const pending = this.#pendingDelegation;
+		if (!pending || pending.generation !== generation || pending.speechHold) return;
 		if (
-			this.#pendingDelegation.delivery === "interrupt" &&
+			pending.delivery === "interrupt" &&
 			(this.#session.isStreaming || this.#session.isBashRunning || this.#session.isEvalRunning)
 		) {
 			// Coalesce concurrent live aborts: AgentSession.abort() is not
@@ -973,9 +1032,159 @@ export class LiveSessionController {
 		await this.#dispatchPendingDelegation(generation);
 	}
 
+	/**
+	 * Whether a new server handoff waits for the voice agent's utterance. Forced and local
+	 * handoffs never wait. One that supersedes a held handoff takes over its place in the
+	 * utterance; a replayed event whose announcement already ended has nothing to wait for.
+	 */
+	#initialSpeechHold(
+		id: string,
+		forced: boolean,
+		replayed: boolean,
+		superseded: "onset" | "speaking" | "settling" | undefined,
+	): "onset" | "speaking" | "settling" | undefined {
+		if (forced || this.#delegationTiming() !== "after-speech" || !this.#serverDelegationIds.has(id)) return;
+		if (superseded) return superseded;
+		// Between the first output and turn.done; a playback tail after turn.done is not a new utterance.
+		if (this.#responding) return "speaking";
+		return replayed ? undefined : "onset";
+	}
+
+	#armSpeechHold(generation: number, ms: number): void {
+		clearTimeout(this.#speechHoldTimer);
+		this.#speechHoldGeneration = generation;
+		this.#speechHoldTimer = setTimeout(() => {
+			this.#speechHoldTimer = undefined;
+			this.#guardEvent(() => {
+				if (this.#pendingDelegation?.generation === this.#speechHoldGeneration) this.#releaseSpeechHold();
+			});
+		}, ms);
+	}
+
+	#clearSpeechHold(): void {
+		clearTimeout(this.#speechHoldTimer);
+		this.#speechHoldTimer = undefined;
+		this.#speechHoldOverlap = false;
+	}
+
+	/** The voice agent began speaking: a held handoff now waits for the end of that utterance. */
+	#noteSpeechOnset(): void {
+		const pending = this.#pendingDelegation;
+		if (pending?.speechHold !== "onset") return;
+		clearTimeout(this.#speechHoldTimer);
+		this.#speechHoldTimer = undefined;
+		pending.speechHold = "speaking";
+	}
+
+	/** The voice agent's turn.done: release, or briefly settle when the operator may be talking over it. */
+	#noteUtteranceEnd(): void {
+		const pending = this.#pendingDelegation;
+		if (!pending?.speechHold || pending.speechHold === "settling") return;
+		const tail = this.#tailTurn();
+		const overlapping = this.#speechHoldOverlap || (tail !== undefined && !tail.final && tail.claim === undefined);
+		if (this.#delegationBargeIn() && overlapping) {
+			pending.speechHold = "settling";
+			this.#armSpeechHold(pending.generation, SPEECH_SETTLE_MS);
+			return;
+		}
+		this.#releaseSpeechHold();
+	}
+
+	#releaseSpeechHold(): void {
+		const pending = this.#pendingDelegation;
+		this.#clearSpeechHold();
+		if (!pending?.speechHold) return;
+		delete pending.speechHold;
+		this.#refreshAudioPhase();
+		void this.#admitPendingDelegation(pending.generation).catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * New operator words while a handoff is held. With barge-in on, actual words cancel it: the
+	 * claims are released (the words stay in the composer) and the voice model learns that nothing
+	 * was delegated. A recognizer final without words ends a settle.
+	 */
+	#noteHeldSpeech(text: string, final: boolean): void {
+		const pending = this.#pendingDelegation;
+		if (!pending?.speechHold) return;
+		if (this.#delegationBargeIn() && hasSpeechWords(text)) {
+			this.#clearSpeechHold();
+			this.#delegationGeneration += 1;
+			this.#pendingDelegation = undefined;
+			for (const turn of this.#userTurns.values()) {
+				if (turn.claim === pending.generation) turn.claim = undefined;
+			}
+			this.#sendDelegationResult(pending.id, true);
+			this.#refreshAudioPhase();
+			return;
+		}
+		if (final && pending.speechHold === "settling") this.#releaseSpeechHold();
+	}
+
+	/** Tell the voice model that its delegation `id` delivered nothing: interrupted, or no new words. */
+	#sendDelegationResult(id: string, interrupted: boolean): void {
+		if (!this.#serverDelegationIds.has(this.#delegationAliases.get(id) ?? id)) return;
+		const text = renderPromptAsset(
+			"live/delegation-result.md",
+			delegationResultTemplate,
+			{ interrupted },
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		);
+		void this.#queueSend(this.#voiceContext(id, text));
+	}
+
+	/** Render this call's live-mode notice; it rides ahead of handoffs until its queued copy reaches context. */
+	#prepareLiveModeNotice(): void {
+		if (!this.#liveModeNotice()) return;
+		const text = renderPromptAsset(
+			"live/backend-notice.md",
+			backendNoticeTemplate,
+			{},
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		).trim();
+		this.#notice = { id: crypto.randomUUID(), text };
+	}
+
+	/** Once the call is up, queue the notice for the main agent's next turn; it never starts or interrupts one. */
+	#stageLiveModeNotice(): void {
+		const notice = this.#notice;
+		if (!notice) return;
+		const delivery = this.#session.sendCustomMessageWithReceipt(
+			{
+				customType: LIVE_MODE_NOTICE_TYPE,
+				content: notice.text,
+				display: true,
+				attribution: "agent",
+				details: { id: notice.id },
+			},
+			{ deliverAs: "nextTurn", triggerTurn: false },
+		);
+		void delivery.accepted.catch(cause => logger.warn("Live mode notice failed", { error: String(cause) }));
+		void delivery.completed.catch(() => {});
+	}
+
+	/**
+	 * The notice text to carry ahead of a handoff while this call's queued notice has not reached
+	 * the agent's context. The queued copy stays authoritative; repeating it is preferable to a
+	 * handoff the agent reads without knowing a voice call is under way.
+	 */
+	#noticePrefix(): string {
+		const notice = this.#notice;
+		if (!notice) return "";
+		const delivered = this.#session.messages.some(
+			message =>
+				message.role === "custom" &&
+				message.customType === LIVE_MODE_NOTICE_TYPE &&
+				(message.details as { id?: string } | undefined)?.id === notice.id,
+		);
+		return delivered ? "" : `${notice.text}\n\n`;
+	}
+
 	#flushHandoffTranscript(tail: boolean): Promise<void> | undefined {
 		const transcript = this.#handoffTranscript;
-		if (this.#transcriptFlush || (!tail && (this.#stopped || this.#pendingDelegation))) return;
+		// A handoff parked by Hold or the quiet floor keeps the exchange it will carry once released.
+		const parked = this.#deferredVoiceDelegation !== undefined && this.#delegationTiming() === "after-speech";
+		if (this.#transcriptFlush || (!tail && (this.#stopped || this.#pendingDelegation || parked))) return;
 		const entries = tail ? transcript.tail() : transcript.completed();
 		if (!entries.length) return;
 		const delivery = this.#session.sendCustomMessageWithReceipt(
@@ -1015,14 +1224,14 @@ export class LiveSessionController {
 			.trim();
 		if (!merged) return;
 		pending.dispatching = true;
-		// The operator's claimed words are canonical; the voice model's text is only its note.
-		const transcript = this.#handoffTranscript.snapshot(
-			merged,
-			!pending.forced && this.#includeVoiceNote() ? pending.voiceText : "",
-		);
+		const transcript = this.#handoffTranscript.snapshot(merged);
 		pending.transcriptThrough = transcript.through;
-		const { details } = buildLiveDelegationMessage(merged, pending.voiceText, false);
-		const handoffContent = transcript.content;
+		const envelope = renderDelegationEnvelope(
+			resolveDelegationEnvelopeTemplate(this.#delegationEnvelope(), this.#session.sessionManager.getCwd()),
+			transcript.values,
+		);
+		const handoffContent = `${this.#noticePrefix()}${envelope}`;
+		const details: LiveDelegationDetails = { operator: merged };
 		if (pending.delivery !== "interrupt") details.delegationId = pending.id;
 		const delivery = this.#session.sendCustomMessageWithReceipt(
 			{
@@ -1077,43 +1286,6 @@ export class LiveSessionController {
 			}
 			throw cause;
 		}
-	}
-
-	#dispatchVoiceOnly(voiceText: string): void {
-		if (!voiceText) return;
-		if (!this.#includeVoiceNote()) {
-			this.#session.sessionManager.appendCustomEntry(LIVE_VOICE_NOTE_ENTRY_TYPE, {
-				voice: voiceText,
-				operator: "",
-				delivered: false,
-				timestamp: Date.now(),
-			} satisfies LiveVoiceNoteEntry);
-			return;
-		}
-		const noteId = crypto.randomUUID();
-		const { content, details } = buildLiveDelegationMessage("", voiceText, true);
-		details.noteId = noteId;
-		const record = { noteId, consumed: false };
-		this.#voiceNotes.add(record);
-		const delivery = this.#session.sendCustomMessageWithReceipt(
-			{ customType: LIVE_DELEGATION_MESSAGE_TYPE, content, display: true, attribution: "agent", details },
-			this.#session.isStreaming
-				? { deliverAs: "steer", steeringInterruptMode: "wait", triggerTurn: true }
-				: { triggerTurn: true },
-		);
-		void delivery.completed.catch(() => {});
-		void delivery.accepted.catch(() => {
-			this.#voiceNotes.delete(record);
-		});
-	}
-
-	#hasConsumedVoiceNote(): boolean {
-		for (const record of this.#voiceNotes) if (record.consumed) return true;
-		return false;
-	}
-
-	#retireConsumedVoiceNotes(): void {
-		for (const record of this.#voiceNotes) if (record.consumed) this.#voiceNotes.delete(record);
 	}
 
 	#acceptSpeech(
@@ -1218,9 +1390,6 @@ export class LiveSessionController {
 				this.#lastRelayedResponse = undefined;
 				this.#thinkingRelayedLength = 0;
 			}
-			if (details?.noteId) {
-				for (const record of this.#voiceNotes) if (record.noteId === details.noteId) record.consumed = true;
-			}
 			return;
 		}
 		if (event.type === "irc_message") {
@@ -1300,6 +1469,7 @@ export class LiveSessionController {
 	 * handoff. Classified once per response, before output releases any held context.
 	 */
 	#noteResponseStart(): void {
+		this.#noteSpeechOnset();
 		if (this.#responding) return;
 		this.#responding = true;
 		// The response consumes the context sent before it; context sent during it counts for the next.
@@ -1330,8 +1500,7 @@ export class LiveSessionController {
 	#appendFinalResponse(messages: readonly AgentMessage[], options: { closeDelegation: boolean }): void {
 		const delegationId = this.#activeDelegationId;
 		if (!delegationId) {
-			if (this.#operatorTurnPending || this.#hasConsumedVoiceNote())
-				this.#relayOperatorTurnResult(messages, options);
+			if (this.#operatorTurnPending) this.#relayOperatorTurnResult(messages, options);
 			else if (this.#silentOperatorTurn) this.#mirrorOperatorTurnResult(messages, options);
 			return;
 		}
@@ -1370,7 +1539,6 @@ export class LiveSessionController {
 			this.#awaitingDelegatedResponse = false;
 			this.#lastRelayedResponse = undefined;
 			this.#silentOperatorTurn = false;
-			this.#retireConsumedVoiceNotes();
 		}
 		this.#refreshAudioPhase();
 	}
@@ -1405,7 +1573,6 @@ export class LiveSessionController {
 			this.#operatorTurnPending = false;
 			this.#silentOperatorTurn = false;
 			this.#lastRelayedResponse = undefined;
-			this.#retireConsumedVoiceNotes();
 		}
 	}
 
@@ -1500,6 +1667,7 @@ export class LiveSessionController {
 			this.#delegationGeneration += 1;
 			this.#pendingDelegation = undefined;
 			this.#pendingDelivery = undefined;
+			this.#clearSpeechHold();
 			this.#deleteTurns(turn => turn.claim === pending.generation && !preserveTurns?.includes(turn.turn));
 			for (const turn of this.#userTurns.values()) {
 				if (turn.claim === pending.generation) turn.claim = undefined;
@@ -1510,6 +1678,8 @@ export class LiveSessionController {
 		// A partial turn retired mid-utterance: the rest of it, final included, is already handled.
 		if (last && !last.final && !this.#userTurns.has(last.turn)) this.#retiredPartialTurn = last.turn;
 		this.#answeredTurns = undefined;
+		// A handoff parked by Hold or the quiet floor must not claim words spoken after this.
+		this.#deferredVoiceDelegation = undefined;
 		this.#releasedReplyTurns = undefined;
 		// The submitted (possibly edited) composer supersedes every transcript line heard so far.
 		this.#handoffTranscript.retireAll();
@@ -1837,7 +2007,7 @@ export class LiveSessionController {
 				this.#rejectDirectDelegation(delegation.event.item.id, turn.text);
 			}
 		} else if (delegation && this.#turnsWhere(turn => !turn.blocked && turn.claim === undefined).length > 0) {
-			void this.#handleDelegation(delegation.event).catch(cause => this.#reportFailure(toError(cause)));
+			void this.#handleDelegation(delegation.event, false, true).catch(cause => this.#reportFailure(toError(cause)));
 		} else if (this.#suppressedResponse) {
 			// Only speech addressed to Iris is hers to answer; other pending speech waits for a handoff.
 			const turns = this.#turnsWhere(
@@ -2004,7 +2174,10 @@ export class LiveSessionController {
 			this.#framesDroppedAtGate += 1;
 			return;
 		}
-		if (this.#inputLevel >= MIN_BARGE_IN_LEVEL) this.noteComposerActivity();
+		if (this.#inputLevel >= MIN_BARGE_IN_LEVEL) {
+			if (this.#pendingDelegation?.speechHold) this.#speechHoldOverlap = true;
+			this.noteComposerActivity();
+		}
 		try {
 			if (this.#transport.pushAudio(samples)) this.#framesSent += 1;
 			else this.#framesDroppedAtNativeQueue += 1;
@@ -2098,17 +2271,18 @@ export class LiveSessionController {
 		const startsTurn = !this.#tailTurn() || this.#tailTurn()!.final;
 		if (this.#dictationTurnOpen || (normalized && startsTurn && this.#dictationRecording())) {
 			this.#dictationTurnOpen = !final;
-			this.#latestSpeechDictated = true;
+			// Dictated words land in the composer: they are the operator talking over the voice agent.
+			if (normalized) this.#noteHeldSpeech(normalized, final);
 			if (final) this.#handoffTranscript.userDiscard();
 			return;
 		}
-		if (normalized) this.#latestSpeechDictated = false;
 		let current = this.#tailTurn();
 		if (!normalized) {
 			// An empty authoritative final retracts the partial it closes.
 			if (final) {
 				this.#handoffTranscript.userDiscard();
 				if (current && !current.final) this.#retractPartialTurn(current);
+				this.#noteHeldSpeech("", true);
 			}
 			return;
 		}
@@ -2127,6 +2301,8 @@ export class LiveSessionController {
 			current.text += /^\s/.test(text) ? ` ${normalized}` : normalized;
 		}
 		this.#latestUtterance = current;
+		// Only words beyond the held handoff's own claim can interrupt it.
+		if (current.claim === undefined) this.#noteHeldSpeech(current.text, final);
 		if (final) {
 			const block = stripLiveKeyword(current.text, this.#blockDelegateKeyword);
 			if (block.matched) {
@@ -2404,7 +2580,7 @@ export class LiveSessionController {
 		if (this.#stopped) return;
 		if (this.#muted) {
 			this.#emitPhase("muted");
-		} else if (this.#activeDelegationId || this.#pendingDelegation) {
+		} else if (this.#activeDelegationId || (this.#pendingDelegation && !this.#pendingDelegation.speechHold)) {
 			this.#emitPhase("working");
 		} else if (this.#outputActivity.active) {
 			this.#emitPhase("speaking");

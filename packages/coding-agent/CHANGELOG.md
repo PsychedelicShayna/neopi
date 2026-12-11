@@ -17,6 +17,9 @@
 
 ### Added
 
+- Live mode tells the main agent, on its next turn and with its first handoff, that a voice call started and it is the backend for an unseen voice agent. Turn it off with **Live Mode Notice**, or edit the `live/backend-notice.md` prompt.
+- **Live Delegation Envelope** sets the template each live handoff is wrapped in, with `{{input}}`, `{{delta}}`, `{{userdelta}}` and `{{agentdelta}}`; tag names are free text and `{{#if delta}}` skips empty sections.
+- **Live Delegation Timing** can wait until the voice agent finishes speaking before handing off, so the handoff carries its whole reply. Speaking over it cancels the handoff and keeps your words in the composer (**Live Barge-In Cancels Handoff**); bracketed noises like `[laugh]` don't count.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.
@@ -438,6 +441,7 @@
 
 ### Removed
 
+- Removed voice-agent notes from live handoffs and the **Include voice agent's note in delegations** context source; a delegation now carries only your words and the recent exchange. Sessions recorded with notes still open and resume.
 - Removed the fork Ruby/Julia eval extension to avoid its startup and maintenance overhead; Python and JavaScript eval remain available.
 - Removed `advisor.immuneTurns`; each advisor severity now retains its delivery timing without a cooldown downgrade.
 

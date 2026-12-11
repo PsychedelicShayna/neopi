@@ -8,7 +8,11 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-profile";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
 import {
+	cfgLiveBackendNotice,
 	cfgLiveBlockDelegateKeyword,
+	cfgLiveDelegationBargeIn,
+	cfgLiveDelegationEnvelope,
+	cfgLiveDelegationTiming,
 	cfgLiveDelegationDelivery,
 	cfgLiveForceDelegateKeyword,
 	cfgLiveForceUtteranceKeyword,
@@ -109,6 +113,10 @@ export class RpcLiveBridge {
 			codexInstructions: profile.codex?.instructions,
 			blockDelegateKeyword: cfgLiveBlockDelegateKeyword.get(this.#session.settings),
 			delegationDelivery: () => cfgLiveDelegationDelivery.get(this.#session.settings),
+			liveModeNotice: () => cfgLiveBackendNotice.get(this.#session.settings),
+			delegationEnvelope: () => cfgLiveDelegationEnvelope.get(this.#session.settings),
+			delegationTiming: () => cfgLiveDelegationTiming.get(this.#session.settings),
+			delegationBargeIn: () => cfgLiveDelegationBargeIn.get(this.#session.settings),
 			delegationKeywords: () => ({
 				suppress: cfgLiveSuppressDelegateKeyword.get(this.#session.settings),
 				force: cfgLiveForceUtteranceKeyword.get(this.#session.settings),

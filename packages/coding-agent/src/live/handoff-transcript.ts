@@ -1,6 +1,9 @@
 // Frameless Bidi transcript assembly and handoff format follow openai/codex
 // 1145028, codex-api/src/endpoint/realtime_websocket/methods.rs and
 // core/src/context/realtime_delegation.rs (Apache-2.0).
+import { logger, prompt, resolvePromptAsset } from "@oh-my-pi/pi-utils";
+import delegationEnvelopeTemplate from "./prompts/delegation-envelope.md" with { type: "text" };
+
 type Speaker = "user" | "assistant";
 
 interface TranscriptTurn {
@@ -13,16 +16,72 @@ interface TranscriptTurn {
 
 const FIELD_BYTES = 4096;
 
+export const DELEGATION_ENVELOPE_ASSET_ID = "live/delegation-envelope.md";
+
+/** XML-escaped values a delegation envelope template can place: `{{input}}`, `{{delta}}`, `{{userdelta}}`, `{{agentdelta}}`. */
+export interface DelegationEnvelopeValues {
+	/** The operator's claimed words; the combined delta when no words were claimed. */
+	input: string;
+	/** Every exchange line since the last handoff, labelled `user:` or `assistant:`. */
+	delta: string;
+	/** Only the operator's lines of {@link delta}, still labelled. */
+	userdelta: string;
+	/** Only the voice agent's lines of {@link delta}, still labelled. */
+	agentdelta: string;
+}
+
 function escapeXml(text: string): string {
 	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-function boundedXml(text: string): string {
-	const bytes = Buffer.from(escapeXml(text));
-	if (bytes.length <= FIELD_BYTES) return bytes.toString();
-	let end = FIELD_BYTES - Buffer.byteLength("…");
-	while ((bytes[end]! & 0xc0) === 0x80) end--;
-	return `${bytes.subarray(0, end).toString()}…`;
+/** Details of a `live-delegation` session message. Older sessions may also carry `voice`/`noteId`; nothing reads them. */
+export interface LiveDelegationDetails {
+	/** The operator's canonical words, restored to the composer if the queued handoff is withdrawn. */
+	operator: string;
+	/** Queued handoff routing becomes active when this message is consumed, not when it is queued. */
+	delegationId?: string;
+}
+
+/**
+ * Whether recognized speech holds actual words: bracketed non-speech tokens (`[noise]`, `[laugh]`,
+ * and a still-open `[la` of a partial) are removed, then a Unicode letter or digit must remain.
+ * A bare "No" counts.
+ */
+export function hasSpeechWords(text: string): boolean {
+	const spoken = text.replace(/\[[^\]]*\]/g, " ").replace(/\[[^\]]*$/, " ");
+	return /[\p{L}\p{N}]/u.test(spoken);
+}
+
+/**
+ * The envelope template in effect: the `live.delegationEnvelope` setting when it is not blank,
+ * otherwise the `live/delegation-envelope.md` prompt asset (project, then user override, then bundled).
+ */
+export function resolveDelegationEnvelopeTemplate(configured: string | undefined, cwd: string): string {
+	if (configured?.trim()) return configured;
+	return resolvePromptAsset(DELEGATION_ENVELOPE_ASSET_ID, delegationEnvelopeTemplate, { cwd }).text;
+}
+
+let warnedTemplateFailure = false;
+
+/**
+ * Render the handoff with the template verbatim: no prompt formatting runs afterwards, so
+ * whitespace, Markdown and blank lines stay as written (only trailing whitespace is trimmed). Values arrive already escaped. A template
+ * that fails to render falls back to the bundled envelope, so a handoff is never lost to a typo.
+ */
+export function renderDelegationEnvelope(template: string, values: DelegationEnvelopeValues): string {
+	try {
+		return prompt
+			.compile(template)({ ...values })
+			.trimEnd();
+	} catch (error) {
+		if (!warnedTemplateFailure) {
+			logger.warn("Live delegation envelope template failed; using the bundled envelope", { error: String(error) });
+			warnedTemplateFailure = true;
+		}
+		return prompt
+			.compile(delegationEnvelopeTemplate)({ ...values })
+			.trimEnd();
+	}
 }
 
 /** Active Frameless Bidi entries in first-observed order, with one open entry per speaker. */
@@ -68,12 +127,16 @@ export class LiveHandoffTranscript {
 		this.#open.delete("user");
 	}
 
-	/** The assistant's authoritative turn text; user turns settle through userFinal/userDiscard. */
+	/**
+	 * The assistant's authoritative turn text, corrections and contractions included. An empty
+	 * final keeps the streamed deltas: the wire cannot tell "no final transcript" from a retraction.
+	 * User turns settle through userFinal/userDiscard.
+	 */
 	assistantDone(text: string): void {
 		const current = this.#open.get("assistant");
 		if (text) {
 			if (!current) this.#append("assistant", text);
-			else if (text.startsWith(current.text)) current.text = text;
+			else current.text = text;
 		}
 		this.#open.delete("assistant");
 	}
@@ -100,18 +163,20 @@ export class LiveHandoffTranscript {
 	}
 
 	/**
-	 * Handoff content: `input` is the operator's canonical words (claimed or edited turns); the
-	 * voice model's own delegation text, when it adds anything, rides separately as a voice note
-	 * and is never attributed to the operator.
+	 * Envelope values for a handoff. `input` is the operator's canonical words (claimed or edited
+	 * turns); the deltas hold only observed exchange lines, filtered by speaker before joining.
 	 */
-	snapshot(input: string, voiceNote = ""): { through: number; content: string } {
-		// transcript_delta holds only observed events; `input` alone carries the canonical request.
-		const delta = this.#format(this.#visible());
-		const trimmed = input.trim();
-		const note = voiceNote.trim();
+	snapshot(input: string): { through: number; values: DelegationEnvelopeValues } {
+		const visible = this.#visible();
+		const delta = this.#format(visible);
 		return {
 			through: this.#sequence,
-			content: `<realtime_delegation>\n  <input>${escapeXml(input || delta)}</input>\n${delta ? `  <transcript_delta>${escapeXml(delta)}</transcript_delta>\n` : ""}${note && note !== trimmed ? `  <voice_note>${boundedXml(note)}</voice_note>\n` : ""}</realtime_delegation>`,
+			values: {
+				input: escapeXml(input || delta),
+				delta: escapeXml(delta),
+				userdelta: escapeXml(this.#format(visible.filter(turn => turn.role === "user"))),
+				agentdelta: escapeXml(this.#format(visible.filter(turn => turn.role === "assistant"))),
+			},
 		};
 	}
 
