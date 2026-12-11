@@ -138,6 +138,11 @@ export function createAgentsHubDeps(
 		author?: AuthorGenerationDeps;
 		assertTarget?: () => void;
 		sessionProvider?: () => string | undefined;
+		/**
+		 * Write the transcript that owns `sessionDir()` to disk. A Session save calls it after validation, then
+		 * requires that transcript, so other sessions' guards recognize the new definitions as this session's.
+		 */
+		ensureSessionTranscript?: () => Promise<void>;
 		/** The foreground session's persona scopes from `sessionPersonaLocation`; absent means no Session personas. */
 		personaLocation?: () => PersonaLocation;
 	},
@@ -482,6 +487,19 @@ export function createAgentsHubDeps(
 				throw new Error("Agent names cannot contain path separators or NUL characters.");
 			const raw = serializeAgentDefinitionDocument(definition);
 			parseAgentDefinitionDocument(raw);
+			if (scope === "session") {
+				// Materialize before authorizing: the checks below then see the transcript's final layout.
+				editorContext?.assertTarget?.();
+				await editorContext?.ensureSessionTranscript?.();
+				editorContext?.assertTarget?.();
+				// Another session's guard recognizes this directory only by its companion transcript.
+				const artifacts = sessionDir();
+				const transcript = artifacts ? `${path.resolve(artifacts)}.jsonl` : undefined;
+				if (transcript && !(await isSessionTranscript(transcript)))
+					throw new Error(
+						`Session definitions need this conversation's transcript on disk: ${shortenPath(transcript)} is missing.`,
+					);
+			}
 			const discovery = await discover();
 			lastDirs = scopeDirs(discovery);
 			const targetDir = lastDirs[scope];

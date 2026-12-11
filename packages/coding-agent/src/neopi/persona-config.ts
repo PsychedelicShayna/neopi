@@ -181,7 +181,8 @@ export async function loadPersonaConfigDoc(
  * `selection`, a changed active entry is written to `live.persona` in that scope;
  * an unchanged selection writes nothing, so saving never pins an inherited value.
  * System-prompt personas replace `definitionScope`'s definitions (default
- * global); an inherited selection is kept as it is.
+ * global). The session's selection is kept, following renames and deletions
+ * of its definition, unless the doc marks an explicit selection change.
  */
 export async function savePersonaConfigDoc(
 	scope: PersonaScope,
@@ -225,7 +226,7 @@ export async function savePersonaConfigDoc(
 	}
 	return personaFeature().saveAll(personas, renames, doc.active, host, {
 		scope: definitionScope,
-		keepSelection: doc.inheritSelection === true,
+		keepSelection: doc.selectionChanged !== true,
 	});
 }
 

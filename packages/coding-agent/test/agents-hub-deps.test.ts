@@ -13,12 +13,14 @@ import { personaFeature } from "../src/neopi/persona";
 
 let state: SettingsTestState | undefined;
 const cleanup: string[] = [];
+const owners: SessionManager[] = [];
 
 beforeEach(() => {
 	state = beginSettingsTest();
 });
 
 afterEach(async () => {
+	for (const owner of owners.splice(0)) await owner.close();
 	for (const dir of cleanup.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 	restoreSettingsTestState(state);
 });
@@ -40,19 +42,22 @@ async function fixture(
 		cwd?: string;
 		personaLocation?: boolean;
 		extension?: boolean;
-		/** Put the active conversation's artifacts beneath the sessions root, where real sessions live. */
+		/**
+		 * Where the active conversation's lazy transcript lives: beneath the sessions root, where real sessions
+		 * live, or a custom directory. "separate custom" writes it to disk before the test starts.
+		 */
 		sessionStorage?: boolean | "separate custom";
+		/** Custom session directory for the lazy transcript; defaults to one inside the fixture root. */
+		sessionsDir?: string;
+		root?: string;
 	} = {},
 ) {
 	// Project discovery stops at HOME; keep the fixture beneath it.
-	const root = await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-"));
-	cleanup.push(root);
+	const root = options.root ?? (await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-")));
+	if (!options.root) cleanup.push(root);
 	const project = path.join(root, "project");
-	let artifacts =
-		options.sessionStorage === true
-			? path.join(getSessionsDir(), "-project-", path.basename(root))
-			: path.join(root, "artifacts");
-	if (options.sessionStorage === true) cleanup.push(artifacts);
+	let artifacts: string;
+	let ensureSessionTranscript: (() => Promise<void>) | undefined;
 	if (options.sessionStorage === "separate custom") {
 		const active = SessionManager.create(root, path.join(root, "sessions-a"));
 		try {
@@ -61,6 +66,17 @@ async function fixture(
 		} finally {
 			await active.close();
 		}
+	} else {
+		// The Session directory belongs to a conversation with no turns yet; Save materializes it.
+		const sessionsDir =
+			options.sessionStorage === true
+				? path.join(getSessionsDir(), "-project-", path.basename(root))
+				: (options.sessionsDir ?? path.join(root, "sessions"));
+		if (options.sessionStorage === true) cleanup.push(sessionsDir);
+		const owner = SessionManager.create(root, sessionsDir);
+		owners.push(owner);
+		artifacts = owner.getArtifactsDir()!;
+		ensureSessionTranscript = () => owner.ensureOnDisk();
 	}
 	// An explicit extension root stands in for every borrowed plugin or extension agents directory.
 	const extension = path.join(root, "extension");
@@ -88,6 +104,7 @@ async function fixture(
 			tools: () => [],
 			sessionDir: () => (options.session === false ? undefined : artifacts),
 			assertTarget: options.assertTarget,
+			ensureSessionTranscript,
 			personaLocation: options.personaLocation ? () => ({ cwd, sessionDir: artifacts }) : undefined,
 		},
 	);
@@ -259,7 +276,7 @@ describe("agents hub scoped definitions", () => {
 			if (storage !== "default") {
 				const manager = SessionManager.create(
 					f.root,
-					storage === "separate custom" ? path.join(f.root, "sessions-b") : f.root,
+					storage === "separate custom" ? path.join(f.root, "sessions-b") : path.dirname(f.artifacts),
 				);
 				try {
 					await manager.ensureOnDisk();
@@ -308,6 +325,35 @@ describe("agents hub scoped definitions", () => {
 			f.deps.dispose?.();
 		},
 	);
+
+	it("materializes a no-turn session's transcript on Session save so another session's Project link is refused", async () => {
+		const a = await fixture();
+		// Session B has no turns and a custom session directory; nothing writes its transcript beforehand.
+		const b = await fixture({ root: a.root, sessionsDir: path.join(a.root, "sessions-b") });
+		expect(await exists(`${b.artifacts}.jsonl`)).toBe(false);
+		const saved = await b.deps.saveDefinition("session", {
+			name: "dev",
+			description: "dev agent",
+			systemPrompt: "Session B prompt.",
+		});
+		expect(saved).toBe(path.join(b.sessionAgents, "dev.md"));
+		expect(await exists(`${b.artifacts}.jsonl`)).toBe(true);
+		const original = await Bun.file(saved).text();
+
+		const link = path.join(a.projectAgents, "dev.md");
+		await fs.symlink(saved, link);
+		const dev = (await a.deps.loadAgents()).find(agent => agent.name === "dev")!;
+		expect(dev.scope).toBe("project");
+		await expect(a.deps.saveDefinition("project", { ...dev, systemPrompt: "Changed." }, dev)).rejects.toThrow(
+			/another session's storage/,
+		);
+		await expect(a.deps.deleteDefinition!(dev)).rejects.toThrow(/another session's storage/);
+		await expect(a.deps.assertDefinitionWritable(link)).rejects.toThrow(/another session's storage/);
+		expect(await exists(`${a.artifacts}.jsonl`)).toBe(false);
+		expect(await Bun.file(saved).text()).toBe(original);
+		a.deps.dispose?.();
+		b.deps.dispose?.();
+	});
 
 	it("keeps the active session's own agents writable beneath the sessions root", async () => {
 		const f = await fixture({ sessionStorage: true });

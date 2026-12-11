@@ -12,8 +12,10 @@ import {
 	type PersonaDefinition,
 	type PersonaHost,
 	PersonaStore,
+	personaFeature,
 	sessionPersonaLocation,
 } from "@oh-my-pi/pi-coding-agent/neopi/persona";
+import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -589,6 +591,86 @@ describe("NeoPi personas", () => {
 				expect((await stored()).sessionPersonas.b).toBe("renamed");
 				expect((await stored()).redirects).toBeUndefined();
 			});
+
+			it("carries a dormant below-Project fallback along a later User rename", async () => {
+				const cwd = path.join(dir, "repo");
+				const b = scoped("b", { cwd });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("review", inline("USER"));
+				await personas.create("review", inline("PROJECT"), { cwd, scope: "project" });
+				await personas.use("review", b);
+
+				const other = otherProcess();
+				await other.delete("review", scoped("a", { cwd }), "project");
+				await other.saveAll({ audit: inline("USER") }, new Map([["review", "audit"]]), undefined, host("z"));
+
+				expect(await personas.apply(BASE, b)).toEqual(["USER"]);
+				expect((await stored()).sessionPersonas.b).toBe("audit");
+				expect((await stored()).sessionSources?.b).toEqual({
+					scope: "global",
+					project: path.join(cwd, ".omp"),
+					pinned: true,
+				});
+			});
+
+			it("keeps a User pin when the session saves or deletes unrelated User personas", async () => {
+				const cwd = path.join(dir, "repo");
+				const b = scoped("b", { cwd });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("work", inline("USER"));
+				await personas.create("work", inline("PROJECT"), { cwd, scope: "project" });
+				await personas.use("work", b);
+				await otherProcess().delete("work", scoped("a", { cwd }), "project");
+				expect(await personas.apply(BASE, b)).toEqual(["USER"]);
+				await otherProcess().create("work", inline("PROJECT AGAIN"), { cwd, scope: "project" });
+
+				await personas.saveAll({ work: inline("USER"), extra: inline("EXTRA") }, new Map(), undefined, b, {
+					keepSelection: true,
+				});
+				await personas.delete("extra", b, "global");
+
+				expect(await personas.apply(BASE, b)).toEqual(["USER"]);
+				expect((await stored()).sessionSources?.b?.pinned).toBe(true);
+			});
+
+			it("keeps another project's pending rename through the session's unrelated User delete", async () => {
+				const x = path.join(dir, "repo-x");
+				const y = path.join(dir, "repo-y");
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("junk", inline("JUNK"));
+				await personas.create("old", inline("X OLD"), { cwd: x, scope: "project" });
+				await personas.use("old", scoped("b", { cwd: x }));
+				await otherProcess().saveAll(
+					{ new: inline("X NEW") },
+					new Map([["old", "new"]]),
+					undefined,
+					scoped("a", { cwd: x }),
+					{ scope: "project", keepSelection: true },
+				);
+
+				await personas.delete("junk", scoped("b", { cwd: y }), "global");
+
+				expect(await personas.apply(BASE, scoped("b", { cwd: x }))).toEqual(["X NEW"]);
+				expect((await stored()).sessionPersonas.b).toBe("new");
+			});
+
+			it("judges the session's own User deletion by the source it chose", async () => {
+				const cwd = path.join(dir, "repo");
+				const b = scoped("b", { cwd });
+				const c = scoped("c", { cwd });
+				const personas = createPersonaFeature(new PersonaStore(statePath()), () => dir);
+				await personas.create("old", inline("USER"));
+				await personas.use("old", b);
+				await otherProcess().create("old", inline("PROJECT"), { cwd, scope: "project" });
+				await personas.use("old", c);
+
+				await personas.delete("old", b, "global");
+				expect(await personas.apply(BASE, b)).toBeUndefined();
+
+				await personas.create("old", inline("USER AGAIN"));
+				await personas.delete("old", c, "global");
+				expect(await personas.apply(BASE, c)).toEqual(["PROJECT"]);
+			});
 		});
 
 		describe("Session file sources", () => {
@@ -641,6 +723,36 @@ describe("NeoPi personas", () => {
 					),
 				).rejects.toThrow("need a saved transcript");
 			});
+		});
+
+		it("the editor keeps a same-scope loaded selection unless the doc marks an explicit change", async () => {
+			const cwd = path.join(dir, "repo");
+			const statePath = path.join(dir, "neopi-persona.json");
+			const b = scoped("b", { cwd });
+			const personas = personaFeature();
+			await personas.create("work", inline("USER"));
+			await personas.create("work", inline("PROJECT"), { cwd, scope: "project" });
+			await personas.use("work", b);
+			await createPersonaFeature(new PersonaStore(statePath), () => dir).delete(
+				"work",
+				scoped("a", { cwd }),
+				"project",
+			);
+			expect(await personas.apply(BASE, b)).toEqual(["USER"]);
+			await personas.create("work", inline("PROJECT AGAIN"), { cwd, scope: "project" });
+
+			const doc = await loadPersonaConfigDoc("persona", "b", undefined, { cwd, scope: "global" });
+			expect(doc.active).toBe("work");
+			expect(doc.inheritSelection).toBeUndefined();
+			await savePersonaConfigDoc("persona", doc, b);
+			expect(await personas.apply(BASE, b)).toEqual(["USER"]);
+			expect((await new PersonaStore(statePath).read()).sessionSources?.b?.pinned).toBe(true);
+
+			await savePersonaConfigDoc("persona", { ...doc, active: undefined, selectionChanged: true }, b);
+			expect(await personas.apply(BASE, b)).toBeUndefined();
+			// A stale preview of the selection does not revive it once the session is off.
+			await savePersonaConfigDoc("persona", doc, b);
+			expect(await personas.apply(BASE, b)).toBeUndefined();
 		});
 
 		it("an inherited selection survives saving another scope", async () => {

@@ -16,11 +16,15 @@
  * A name a higher scope defines there is left alone, unless the session's
  * recorded selection source shows it chose the lower definition in this same
  * project (a same-named definition added since is not its selection).
- * Otherwise the selection follows the rename or is cleared. Deleting a Project
+ * Otherwise the selection follows the rename or is cleared; the session editing
+ * User definitions judges its own selection by the same rule. Deleting a Project
  * persona moves sessions that used it, including through a pending rename to
  * it, to the User persona of that name, pinned below that project so a later
  * Project or Session definition of the name is not adopted there; without a
- * User persona of that name the selection is cleared.
+ * User persona of that name the selection is cleared. Such a fallback, pending
+ * or pinned, follows later User renames and deletions of that definition.
+ * Edits made in another project leave a session's pins and pending redirects
+ * for other projects in place while its selection keeps that name.
  * The session applies its selection in {@link PersonaFeature.apply} while
  * preparing each agent turn, before extension `before_agent_start` handlers
  * see the prompt.
@@ -390,8 +394,7 @@ export function createPersonaFeature(
 			for (const [name, definition] of Object.entries(personas)) effective.set(name, { scope, definition });
 		}
 		const pinned =
-			belowProjectRedirect(state, location) !== undefined ||
-			(pendingHere(state, location).length === 0 && pinnedAt(state.sessionSources?.[id], location));
+			belowProjectRedirect(state, location) !== undefined || pinnedAt(state.sessionSources?.[id], location);
 		const activeScope = active
 			? pinned
 				? (await resolveSelection(active, location, true))?.scope
@@ -519,14 +522,49 @@ export function createPersonaFeature(
 		if (Object.keys(sources).length > 0) state.sessionSources = sources;
 		else delete state.sessionSources;
 		if (state.redirects && Object.hasOwn(state.redirects, id)) {
+			// A below-Project fallback a User rename carried to this name stays with it.
 			const kept =
 				elsewhere === undefined || name === undefined
 					? []
-					: state.redirects[id].filter(r => r.scope === "project" && r.project !== elsewhere && r.from === name);
+					: state.redirects[id]
+							.filter(
+								r =>
+									r.scope === "project" &&
+									r.project !== elsewhere &&
+									(r.from === name || (r.belowProject === true && r.to === name)),
+							)
+							.map(r => (r.from === name ? r : { ...r, from: name }));
 			if (kept.length > 0) state.redirects[id] = kept;
 			else delete state.redirects[id];
 			if (Object.keys(state.redirects).length === 0) delete state.redirects;
 		}
+	}
+
+	/**
+	 * Source to record for this session's `name` after an edit or settlement at
+	 * `location`. While the session keeps its stored name, a pin made in another
+	 * project stays while its User definition exists, and a source recorded in
+	 * another project stays while the name resolves nowhere here; each is judged
+	 * when the session is back there. A new pin here replaces either.
+	 */
+	function sourceAt(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+		name: string | undefined,
+		resolved: Resolved | undefined,
+		pinned: boolean,
+	): PersonaSelectionSource | undefined {
+		const recorded = state.sessionSources?.[location.sessionId];
+		if (
+			!pinned &&
+			name !== undefined &&
+			name === state.sessionPersonas[location.sessionId] &&
+			recorded?.project !== undefined &&
+			recorded.project !== projectRoot(location) &&
+			(recorded.pinned ? Object.hasOwn(state.personas, name) : !resolved)
+		)
+			return recorded;
+		return sourceOf(resolved, location, pinned);
 	}
 
 	/**
@@ -541,7 +579,7 @@ export function createPersonaFeature(
 		pinned = false,
 	) {
 		const id = location.sessionId;
-		const source = sourceOf(await resolveSelection(selection, location, pinned), location, pinned);
+		const source = sourceAt(state, location, selection, await resolveSelection(selection, location, pinned), pinned);
 		if (
 			state.sessionPersonas[id] === selection &&
 			pendingHere(state, location).length === 0 &&
@@ -588,8 +626,10 @@ export function createPersonaFeature(
 		const redirects: Record<string, PersonaRedirect[]> = {};
 		for (const [id, list] of Object.entries(state.redirects ?? {})) {
 			redirects[id] = list.map(r =>
-				// A Project deletion's User target does not move with a later Project definition of its name.
-				r.scope === origin.scope && r.project === project && r.to !== null && removed.has(r.to) && !r.belowProject
+				r.to !== null &&
+				removed.has(r.to) &&
+				// A Project deletion's fallback names the User definition: it follows User renames and deletions only.
+				(r.belowProject ? origin.scope === "global" : r.scope === origin.scope && r.project === project)
 					? { ...r, to: removed.get(r.to) ?? null }
 					: r,
 			);
@@ -666,26 +706,61 @@ export function createPersonaFeature(
 		const name = state.sessionPersonas[location.sessionId];
 		const pending = pendingHere(state, location);
 		if (name === undefined || pending.length === 0) return name;
-		const all = await layers(location);
-		const defines = (scope: PersonaDefinitionScope, n: string) =>
-			Object.hasOwn(all.find(layer => layer.scope === scope)?.personas ?? {}, n);
-		const live = projectRoot(location);
+		const defines = await definer(location);
 		const source = state.sessionSources?.[location.sessionId];
-		const choseUser = source?.scope === "global" && source.project === live;
 
 		const below = belowProjectRedirect(state, location);
 		if (below) return below.to !== null && defines("global", below.to) ? below.to : undefined;
+		const user = pending.find(r => r.scope === "global");
+		// A pin here resolves from User only, so only User renames and deletions move it.
+		if (pinnedAt(source, location))
+			return !user ? name : user.to !== null && defines("global", user.to) ? user.to : undefined;
+		const choseUser = source?.scope === "global" && source.project === projectRoot(location);
 		const project = pending.find(r => r.scope === "project" && !r.belowProject);
 		if (defines("session", name)) return name;
 		if (project?.to && !choseUser)
 			return defines("project", project.to) && !defines("session", project.to) ? project.to : undefined;
-		const user = pending.find(r => r.scope === "global");
 		if (!user) return name;
+		return followUser(name, user.to, defines, choseUser);
+	}
+
+	/** Which scopes define a name at `location`, with `override` standing in for one scope. */
+	async function definer(location: PersonaLocation | undefined, override?: Override) {
+		const all = await layers(location, override);
+		return (scope: PersonaDefinitionScope, n: string) =>
+			Object.hasOwn(all.find(layer => layer.scope === scope)?.personas ?? {}, n);
+	}
+
+	/**
+	 * Where a User rename (`to`) or deletion (null) of selected `name` leaves a
+	 * selection no Session definition of `name` holds: a Project definition of
+	 * `name` keeps it unless the session chose the User persona in this project;
+	 * otherwise it follows a new name resolving to User, or clears.
+	 */
+	function followUser(
+		name: string,
+		to: string | null,
+		defines: (scope: PersonaDefinitionScope, n: string) => boolean,
+		choseUser: boolean,
+	): string | undefined {
 		if (!choseUser && defines("project", name)) return name;
-		const to = user.to;
 		return to !== null && !defines("project", to) && !defines("session", to) && defines("global", to)
 			? to
 			: undefined;
+	}
+
+	/** Where this session's own User rename or deletion of its selection leaves it, judged as {@link selected} judges another session. */
+	async function ownUserRemoval(
+		state: PersonaState,
+		location: SessionPersonaLocation,
+		name: string,
+		to: string | null,
+		override: Override,
+	): Promise<string | undefined> {
+		const defines = await definer(location, override);
+		if (defines("session", name)) return name;
+		const source = state.sessionSources?.[location.sessionId];
+		return followUser(name, to, defines, source?.scope === "global" && source.project === projectRoot(location));
 	}
 
 	/**
@@ -696,7 +771,9 @@ export function createPersonaFeature(
 	async function settleSelection(state: PersonaState, location: SessionPersonaLocation): Promise<string | undefined> {
 		if (pendingHere(state, location).length === 0) return state.sessionPersonas[location.sessionId];
 		return withUserState(async current => {
-			const pinned = belowProjectRedirect(current, location) !== undefined;
+			const pinned =
+				belowProjectRedirect(current, location) !== undefined ||
+				pinnedAt(current.sessionSources?.[location.sessionId], location);
 			const name = await selected(current, location);
 			await persistSelection(current, location, name, pinned);
 			return name;
@@ -771,24 +848,30 @@ export function createPersonaFeature(
 		},
 		async delete(name, host, explicitScope) {
 			const currentId = host.sessionId;
-			const { currentSelection, before, after } = await withUserState(async state => {
+			const { selection, before, after } = await withUserState(async state => {
 				const scope = explicitScope ?? (await required(name, host)).scope;
 				const remaining = scope === "global" ? { ...state.personas } : await readScope(scope, host);
 				if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
 				delete remaining[name];
+				const override: Override = { scope, personas: remaining };
 				const currentSelection = await selected(state, host);
 				const wasPinned =
 					pinnedAt(state.sessionSources?.[currentId], host) || belowProjectRedirect(state, host) !== undefined;
 				const before = await resolveSelection(currentSelection, host, wasPinned);
+				const kept =
+					scope === "global" && !wasPinned && currentSelection === name
+						? await ownUserRemoval(state, host, name, null, override)
+						: currentSelection;
 				const fallback =
 					wasPinned || (scope === "project" && before?.scope === "project" && currentSelection === name);
-				const after = await resolveSelection(currentSelection, host, fallback, { scope, personas: remaining });
-				const selection = after ? currentSelection : undefined;
+				const after = await resolveSelection(kept, host, fallback, override);
+				// A selection that resolved nowhere here was not this deletion's to clear.
+				const selection = after || !before ? kept : undefined;
 				const pinned = fallback && after?.scope === "global";
 				if (scope === "global") {
 					redirectSelections(state, currentId, new Map([[name, null]]), { scope: "global" });
 					state.personas = remaining;
-					select(state, currentId, selection, sourceOf(after, host, pinned));
+					select(state, currentId, selection, sourceAt(state, host, selection, after, pinned), projectRoot(host));
 					await store.write(state);
 				} else {
 					await writeScope(scope, remaining, host);
@@ -799,15 +882,15 @@ export function createPersonaFeature(
 						await store.write(state);
 					await persistSelection(state, host, selection, pinned);
 				}
-				return { currentSelection, before, after };
+				return { selection, before, after };
 			});
 			if (!sameResolution(before, after)) {
 				warnings.delete(currentId);
 				clearAnnotations(currentId);
 				host.invalidatePromptCache();
-				setUi(host.ui, after ? currentSelection : undefined);
+				setUi(host.ui, after ? selection : undefined);
 			} else {
-				setUi(host.ui, currentSelection, warnings.get(currentId));
+				setUi(host.ui, selection, warnings.get(currentId));
 			}
 			return `Deleted persona '${name}'.`;
 		},
@@ -862,28 +945,36 @@ export function createPersonaFeature(
 				const wasPinned =
 					pinnedAt(state.sessionSources?.[id], host) || belowProjectRedirect(state, host) !== undefined;
 				const previous = await resolveSelection(previousName, host, wasPinned);
-				let selection = active;
-				if (keepSelection)
+				const before = scope === "global" ? state.personas : await readScope(scope, host);
+				const removed = removedNames(before, personas, renames);
+				const override: Override = { scope, personas };
+				let selection = keepSelection ? previousName : active;
+				if (keepSelection && previousName !== undefined) {
 					selection =
-						previousName && previous?.scope === scope
-							? (renames.get(previousName) ?? previousName)
-							: previousName;
+						scope === "global" && !wasPinned && removed.has(previousName)
+							? await ownUserRemoval(state, host, previousName, removed.get(previousName) ?? null, override)
+							: previous?.scope === scope
+								? (renames.get(previousName) ?? previousName)
+								: previousName;
+				}
+				// A User pin follows its definition's rename; a removed Project definition falls to User.
 				const fallback =
 					keepSelection &&
 					selection !== undefined &&
-					selection === previousName &&
 					(wasPinned ||
-						(scope === "project" && previous?.scope === "project" && !Object.hasOwn(personas, selection)));
-				const next = await resolveSelection(selection, host, fallback, { scope, personas });
-				if (!next) selection = undefined;
+						(scope === "project" &&
+							previous?.scope === "project" &&
+							selection === previousName &&
+							!Object.hasOwn(personas, selection)));
+				const next = await resolveSelection(selection, host, fallback, override);
+				// A kept selection that resolved nowhere here was not this save's to clear.
+				if (!next && !(keepSelection && !previous && selection === previousName)) selection = undefined;
 
-				const before = scope === "global" ? state.personas : await readScope(scope, host);
-				const removed = removedNames(before, personas, renames);
 				const pinned = fallback && next?.scope === "global";
 				if (scope === "global") {
 					redirectSelections(state, id, removed, { scope: "global" });
 					state.personas = personas;
-					select(state, id, selection, sourceOf(next, host, pinned));
+					select(state, id, selection, sourceAt(state, host, selection, next, pinned), projectRoot(host));
 					await store.write(state);
 				} else {
 					await writeScope(scope, personas, host);

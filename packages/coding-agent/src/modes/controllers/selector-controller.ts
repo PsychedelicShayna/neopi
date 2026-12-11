@@ -114,7 +114,7 @@ import type { TurnAct, TurnMessage } from "@oh-my-pi/pi-tui/chat/transcript-acti
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import { inspectSessionLease, SessionInUseError } from "../../session/session-lease";
 import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { artifactsDirectoryFor, SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -2008,6 +2008,13 @@ export class SelectorController {
 					skills: () => this.ctx.session.skills,
 					promptTemplates: () => this.ctx.session.promptTemplates,
 					sessionDir: () => this.ctx.session.getSessionDefinitionsDir(),
+					// Only materialize this manager's own transcript. A different owner must already be on disk.
+					ensureSessionTranscript: async () => {
+						const manager = this.ctx.session.sessionManager;
+						const dir = this.ctx.session.getSessionDefinitionsDir();
+						if (dir !== undefined && dir === artifactsDirectoryFor(manager.getSessionFile()))
+							await manager.ensureOnDisk();
+					},
 					personaLocation,
 					externalEditor: text => {
 						const env = this.ctx.session.environment.snapshot();
