@@ -3584,6 +3584,82 @@ describe("after-speech delegation timing", () => {
 		await h.controller.stop();
 	});
 
+	it("carries a playback-tail settle window through native replay and drain", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("tail-replay", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		await wait(80);
+		playbackQueue.queuedMs = 0;
+		await wait(300);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "No" } });
+		await settle();
+		expect(results(h, "tail-replay").join("")).toContain('"Delegation Cancelled"');
+		expect(h.prompts).toEqual([]);
+		await h.controller.stop();
+	});
+
+	it("replays a parked delegate whose reply already played out into settling, not speaking", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await parkedWithMicOverlap(h, "drained-replay");
+		h.fireLive({ type: "input_transcript.added", item: { text: "No" } });
+		await settle();
+		expect(results(h, "drained-replay")).toEqual([]);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "[noise]" } });
+		await wait(80);
+		await settle();
+		expect(results(h, "drained-replay")).toEqual([]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not restart a parked settle window that lapsed before native replay", async () => {
+		const playbackQueue = { queuedMs: 0, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => SPEECH_SETTLE_MS + 300, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.fireLive(delegation("lapsed-replay", ""));
+		h.fireMicrophone(new Float32Array(160).fill(0.2));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		await wait(SPEECH_SETTLE_MS + 800);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("does not release a native replay on a playback underrun at floor release", async () => {
+		const playbackQueue = { queuedMs: 400, droppedMs: 0 };
+		const h = afterSpeech({}, { quietFloorMs: () => 40, playbackQueue });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		await wait(60);
+		h.fireLive({ type: "output_transcript.added", item: { text: "Handing" } });
+		h.controller.noteComposerActivity();
+		h.fireLive(delegation("replay-underrun", ""));
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Handing off." } });
+		playbackQueue.queuedMs = 0;
+		await wait(80);
+		playbackQueue.queuedMs = 300;
+		await wait(100);
+		await settle();
+		expect(h.prompts).toEqual([]);
+		playbackQueue.queuedMs = 0;
+		await wait(400);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		await h.controller.stop();
+	});
+
 	it("stops accepting a parked overlap's final once its settle window lapsed", async () => {
 		const h = afterSpeech({}, { quietFloorMs: () => 5_000 });
 		await h.controller.start();

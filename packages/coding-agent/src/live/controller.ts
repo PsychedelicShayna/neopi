@@ -1054,8 +1054,8 @@ export class LiveSessionController {
 			else {
 				// A fresh hold never inherits a timer left by a discarded handoff.
 				this.#clearSpeechHold();
-				// Overlap heard while parked still counts at the end of the reply.
-				if (replayed?.overlap) this.#speechHoldOverlap = true;
+				// Overlap heard while parked, or a settle window still open, counts at the end of the reply.
+				if (replayed?.overlap || replayed?.settleUntil !== undefined) this.#speechHoldOverlap = true;
 				if (speechHold === "onset")
 					this.#armSpeechHold(generation, SPEECH_ONSET_GRACE_MS, () => this.#finishUtterance());
 				else if (speechHold === "settling")
@@ -1122,9 +1122,14 @@ export class LiveSessionController {
 		// tail after turn.done is not a new utterance.
 		if (this.#replyOpen) return "speaking";
 		if (!replayed?.replyEnded) return "onset";
-		// Local playback drains first; a carried overlap settles afterwards.
-		if (this.#transport?.playbackQueueStats?.() !== undefined) return "speaking";
-		return this.#parkedSettleOpen(replayed) ? "settling" : undefined;
+		// Closes (and logs) a window that lapsed while parked, so it never restarts after the drain.
+		const settleOpen = this.#parkedSettleOpen(replayed);
+		// Native playback still queued drains first; an open window settles afterwards. With nothing
+		// queued, an open window settles at once, so a partial cannot cancel as if the reply were
+		// still audible; otherwise the drain still requires the queue to stay empty.
+		const playback = this.#transport?.playbackQueueStats?.();
+		if (playback && (playback.queuedMs > 0 || !settleOpen)) return "speaking";
+		return settleOpen ? "settling" : undefined;
 	}
 
 	/**
