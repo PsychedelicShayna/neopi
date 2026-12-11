@@ -93,14 +93,15 @@ kbd{font:500 10.5px/1 var(--mono);color:var(--ink3);border:1px solid var(--line2
 
 /* ───────────── stage & canvas ───────────── */
 .stage{position:relative;min-height:0;overflow:hidden}
-.canvas{position:absolute;inset:0;overflow:hidden;cursor:default;touch-action:none;user-select:none;
+.canvas-grid{position:absolute;inset:0;pointer-events:none;
   background:
     radial-gradient(1200px 700px at 38% 42%,#1a1430 0,#0000 70%),
     radial-gradient(circle,#ffffff17 1px,#0000 1.4px) var(--gx,0) var(--gy,0)/var(--gs,24px) var(--gs,24px),
     var(--bg)}
+.canvas{position:absolute;inset:0;overflow:hidden;cursor:default;touch-action:none;user-select:none}
 .canvas[data-pan]{cursor:grabbing}
 .canvas[data-connect]{cursor:crosshair}
-.world{position:absolute;left:0;top:0;transform-origin:0 0}
+.world{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
 #wires{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
 #labels,#nodes,#pills{position:absolute;left:0;top:0}
 
@@ -148,7 +149,7 @@ kbd{font:500 10.5px/1 var(--mono);color:var(--ink3);border:1px solid var(--line2
 .pill.dim{opacity:.3}
 
 /* cards */
-.node{position:absolute;width:252px;border-radius:14px;background:linear-gradient(180deg,#1b1826,#141119);border:1px solid var(--line2);box-shadow:0 18px 44px -20px #000,inset 0 1px 0 #ffffff0d;cursor:grab;user-select:none;transition:border-color .15s,box-shadow .15s,opacity .15s}
+.node{position:absolute;width:252px;border-radius:14px;background:linear-gradient(180deg,#1b1826,#141119);border:1px solid var(--line2);box-shadow:0 18px 44px -20px #000,inset 0 1px 0 #ffffff0d;cursor:grab;user-select:none;contain:layout style;transition:border-color .15s,box-shadow .15s,opacity .15s}
 .node:hover{border-color:var(--line3)}
 .node.sel{border-color:var(--sel);box-shadow:0 0 0 4px var(--sel-d),0 18px 44px -20px #000}
 .node.multi{border-color:var(--flow);box-shadow:0 0 0 4px var(--flow-d)}
@@ -270,7 +271,7 @@ button.chip:hover{border-color:var(--line3);color:var(--ink)}
 .starter span{color:var(--ink3);font-size:12px;line-height:1.4;display:block}
 
 /* ───────────── side panel ───────────── */
-.panel{position:absolute;top:12px;right:12px;bottom:12px;width:var(--pw,360px);display:flex;flex-direction:column;border-radius:16px;border:1px solid var(--line2);background:#13111bf2;backdrop-filter:blur(18px);box-shadow:0 30px 80px -30px #000;z-index:3;transition:transform .28s var(--ease),opacity .2s}
+.panel{position:absolute;top:12px;right:12px;bottom:12px;width:var(--pw,360px);display:flex;flex-direction:column;border-radius:16px;border:1px solid var(--line2);background:#13111bf2;box-shadow:0 30px 80px -30px #000;z-index:3;transition:transform .28s var(--ease),opacity .2s}
 .panel.shut{transform:translateX(calc(100% + 24px));opacity:0;pointer-events:none}
 .ptabs{flex:none;display:flex;align-items:center;gap:2px;padding:8px 8px 0 10px}
 .ptabs button{height:30px;padding:0 10px;border-radius:8px;font-weight:600;font-size:12px;color:var(--ink3)}
@@ -450,7 +451,7 @@ button.chip:hover{border-color:var(--line3);color:var(--ink)}
 /* ───────────── floating layer ───────────── */
 #layer{position:fixed;inset:0;pointer-events:none;z-index:20}
 #layer>*{pointer-events:auto}
-.pop{position:absolute;min-width:200px;max-width:420px;padding:6px;border-radius:12px;border:1px solid var(--line2);background:#1a1724f7;backdrop-filter:blur(16px);box-shadow:0 24px 60px -18px #000;animation:pop .14s var(--ease)}
+.pop{position:absolute;min-width:200px;max-width:420px;padding:6px;border-radius:12px;border:1px solid var(--line2);background:#1a1724f7;box-shadow:0 24px 60px -18px #000;animation:pop .14s var(--ease)}
 @keyframes pop{from{opacity:0;transform:translateY(-4px) scale(.98)}}
 .pop h4{margin:6px 8px 6px;font:700 9.5px/1 var(--ui);letter-spacing:.12em;text-transform:uppercase;color:var(--ink3)}
 .pop hr{border:0;border-top:1px solid var(--line);margin:5px 0}
@@ -513,7 +514,7 @@ button.chip:hover{border-color:var(--line3);color:var(--ink)}
 .keys span{display:flex;gap:4px}
 
 /* trial run */
-.trial{position:absolute;left:var(--cx,50%);bottom:72px;transform:translateX(-50%);width:min(640px,calc(100% - 440px));border-radius:16px;border:1px solid #5fe3d055;background:#121820f5;backdrop-filter:blur(16px);box-shadow:0 30px 80px -24px #000,0 0 60px -30px var(--flow);z-index:3;overflow:hidden;transition:left .25s var(--ease)}
+.trial{position:absolute;left:var(--cx,50%);bottom:72px;transform:translateX(-50%);width:min(640px,calc(100% - 440px));border-radius:16px;border:1px solid #5fe3d055;background:#121820f5;box-shadow:0 30px 80px -24px #000,0 0 60px -30px var(--flow);z-index:3;overflow:hidden;transition:left .25s var(--ease)}
 .trial>header{display:flex;align-items:center;gap:10px;padding:10px 12px 8px 14px}
 .trial>header b{font-weight:650}
 .trial>header span{color:var(--ink3);font-size:11.5px}
@@ -601,7 +602,7 @@ button.chip:hover{border-color:var(--line3);color:var(--ink)}
 .switch .scope.user{color:var(--judge);background:var(--judge-d)}
 .switch .nm{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .ledger>span.one{display:none}
-.side{position:absolute;left:0;top:0;bottom:0;width:min(340px,calc(100vw - 44px));display:flex;flex-direction:column;background:#110f19f7;backdrop-filter:blur(18px);border-right:1px solid var(--line2);box-shadow:30px 0 80px -30px #000;z-index:6;transform:translateX(-101%);transition:transform .22s var(--ease);will-change:transform}
+.side{position:absolute;left:0;top:0;bottom:0;width:min(340px,calc(100vw - 44px));display:flex;flex-direction:column;background:#110f19f7;border-right:1px solid var(--line2);box-shadow:30px 0 80px -30px #000;z-index:6;transform:translateX(-101%);transition:transform .22s var(--ease);will-change:transform}
 .side.open{transform:none}
 .edge{position:absolute;left:0;top:0;bottom:0;width:18px;z-index:5;cursor:e-resize}
 .edge::after{content:"";position:absolute;left:5px;top:50%;width:4px;height:64px;margin-top:-32px;border-radius:9px;background:var(--line3);transition:background .15s,height .15s,margin .15s}
@@ -788,6 +789,7 @@ body.stacked .toasts{justify-items:center}
   <button class="btn primary" id="save"></button>
 </header>
 <main class="stage" id="stage">
+  <div class="canvas-grid" id="canvas-grid" aria-hidden="true"></div>
   <div class="canvas" id="canvas" tabindex="0">
     <div class="world" id="world">
       <svg id="wires" aria-hidden="true"></svg>
