@@ -2317,6 +2317,87 @@ describe("AgentSession queued steer delivery", () => {
 			expect(request).not.toContain("**Live mode ended:**");
 		});
 
+		/** In the model's final request, every "started" is followed by an "ended". */
+		function endsAfterStart(request: string): boolean {
+			const started = request.lastIndexOf(NOTICE);
+			return started < 0 || request.indexOf("**Live mode ended:**", started) > started;
+		}
+
+		it("announces the end when the hidden next-turn path took the notice before the call ended", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const hiddenEntered = Promise.withResolvers<void>();
+			const hiddenRelease = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				async () => {
+					hiddenEntered.resolve();
+					await hiddenRelease.promise;
+					return { content: ["noted"] };
+				},
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			// A waking hidden next-turn message drains the queue, notice included, after the run.
+			session.sendCustomMessage(
+				{ customType: "test-wake", content: "wake up", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			release.resolve();
+			// The run awaits its post-prompt hidden turn, so stop while that turn is in flight.
+			await withTimeout(hiddenEntered.promise, 2_000, "Hidden prompt did not run");
+			expect(noticeCount(requestText(mock, 1))).toBe(1);
+			try {
+				await controller.stop();
+			} finally {
+				hiddenRelease.resolve();
+			}
+			await run;
+			await session.waitForIdle();
+			await session.prompt("anything else");
+			const request = requestText(mock, mock.calls.length - 1);
+			expect(noticeCount(request)).toBe(1);
+			expect(request).toContain("**Live mode ended:**");
+			expect(endsAfterStart(request)).toBe(true);
+		});
+
+		it("announces the end whenever the queued notice can no longer be withdrawn (simulated at the controller boundary)", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			// A prompt took the queued notice and committed (for example, while it waits behind an
+			// autonomous run): it is neither queued, reserved nor in context yet.
+			vi.spyOn(session, "withdrawNextTurnMessages").mockReturnValue(false);
+			const sent = session.sendCustomMessageWithReceipt as unknown as { mock: { calls: Array<[unknown]> } };
+			await controller.stop();
+			release.resolve();
+			await run;
+			expect(
+				sent.mock.calls.some(([message]) => (message as { customType?: string }).customType === "live-mode-ended"),
+			).toBe(true);
+		});
+
 		it("tears the call down even when the end notice override cannot be read", async () => {
 			const { session } = await createSession([{ content: ["hello back"] }]);
 			vi.spyOn(session.sessionManager, "getCwd").mockReturnValue(tempDir);
