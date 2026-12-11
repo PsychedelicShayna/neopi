@@ -179,7 +179,7 @@ export class IrcMessageBlock implements Component {
 	#route(): { group: string } | { to: string; toId: string } | undefined {
 		const view = this.#view;
 		if (view.remote?.direction === "outbound") {
-			return { to: lineLabel(ircRemotePartyLabel(view.remote)), toId: view.remote.primaryId };
+			return { to: lineLabel(ircRemotePartyLabel(view.remote)), toId: view.remote.actingId };
 		}
 		const group = lineLabel(view.group);
 		if (group && view.sentToGroup) return { group };

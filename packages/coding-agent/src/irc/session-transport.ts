@@ -22,7 +22,7 @@ const MAX_FRAME_BYTES = 6 * MAX_MESSAGE_BYTES + 4096; // worst-case JSON string 
 const PROBE_MS = 1500;
 const DELIVERY_MS = 40_000;
 const MAX_CONNECTIONS = 32;
-const MAX_WAKE_MESSAGES = 20;
+export const SESSION_IRC_WAKE_LIMIT = 20;
 const WAKE_WINDOW_MS = 10 * 60_000;
 
 export interface SessionIrcPeer {
@@ -37,9 +37,13 @@ export interface SessionIrcOrigin extends SessionIrcPeer {
 	role: "primary" | "agent";
 }
 
+export type SessionIrcTarget = { peer: string } | { group: string };
+
 export interface SessionIrcPayload {
 	actingId: string;
 	to: string;
+	/** The published primary binds the envelope; only the receiver resolves an explicit target. */
+	target?: SessionIrcTarget;
 	body: string;
 	progress?: boolean;
 }
@@ -52,7 +56,11 @@ interface SessionIrcOptions {
 	canSendFrom: (actingId: string) => boolean;
 	/** Reject while a session is switching, even before its old publication has been removed. */
 	isCurrent?: () => boolean;
-	receive: (origin: SessionIrcOrigin, payload: SessionIrcPayload) => Promise<IrcDeliveryReceipt>;
+	receive: (
+		origin: SessionIrcOrigin,
+		payload: SessionIrcPayload,
+		reserveWakes: (count: number) => boolean,
+	) => Promise<IrcDeliveryReceipt>;
 	dir?: string;
 }
 
@@ -75,7 +83,8 @@ interface Route {
 
 type Request = Route & ({ op: "probe" } | { op: "send"; message: SessionIrcPayload });
 
-function validSelector(value: unknown): value is string {
+/** Session and peer IDs use the same wire selector in either direction. */
+export function isSessionIrcSelector(value: unknown): value is string {
 	return typeof value === "string" && SELECTOR.test(value);
 }
 
@@ -99,7 +108,7 @@ function parsePublication(value: unknown): Publication | undefined {
 	if (!isRecord(value) || value.version !== VERSION || !isRecord(value.peer) || !validScope(value.scope)) return;
 	const { peer, scope, pid, startTicks } = value;
 	const { sessionId, primaryId, title } = peer;
-	if (!validSelector(sessionId) || !validSelector(primaryId)) return;
+	if (!isSessionIrcSelector(sessionId) || !isSessionIrcSelector(primaryId)) return;
 	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return;
 	if (typeof startTicks !== "number" || !Number.isSafeInteger(startTicks) || startTicks < 0) return;
 	if (title !== undefined && (typeof title !== "string" || title.length > 2 * MAX_LABEL)) return;
@@ -113,12 +122,25 @@ function parsePublication(value: unknown): Publication | undefined {
 
 function parsePayload(value: unknown): SessionIrcPayload | undefined {
 	if (!isRecord(value)) return;
-	const { actingId, to, body, progress } = value;
-	if (!validSelector(actingId) || !validSelector(to) || typeof body !== "string" || !body.trim()) return;
+	const { actingId, to, body, progress, target } = value;
+	if (!isSessionIrcSelector(actingId) || !isSessionIrcSelector(to) || typeof body !== "string" || !body.trim()) return;
 	if (Buffer.byteLength(body) > MAX_MESSAGE_BYTES || (progress !== undefined && typeof progress !== "boolean")) return;
-	if (Object.keys(value).some(key => key !== "actingId" && key !== "to" && key !== "body" && key !== "progress"))
-		return;
-	return { actingId, to, body, ...(progress ? { progress } : {}) };
+	if (Object.keys(value).some(key => !["actingId", "to", "body", "progress", "target"].includes(key))) return;
+	if (target === undefined) return { actingId, to, body, ...(progress ? { progress } : {}) };
+	if (!isRecord(target) || Object.keys(target).length !== 1) return;
+	const { peer, group } = target;
+	if (isSessionIrcSelector(peer)) {
+		return { actingId, to, body, ...(progress ? { progress } : {}), target: { peer } };
+	}
+	if (
+		!progress &&
+		typeof group === "string" &&
+		group.trim() === group &&
+		group &&
+		Buffer.byteLength(group) <= MAX_LABEL
+	) {
+		return { actingId, to, body, target: { group } };
+	}
 }
 
 function parseRequest(value: unknown): Request | undefined {
@@ -243,7 +265,7 @@ export class SessionIrcTransport {
 			process.platform === "linux" && peerCredentialsSupported() ? procStartTicks(process.pid) : null;
 		if (startTicks === null) throw new Error("Session IRC requires local Unix peer PID credentials (Linux).");
 		const { sessionId, primaryId, title } = options.identity;
-		if (!validSelector(sessionId) || !validSelector(primaryId) || !validScope(options.scope)) {
+		if (!isSessionIrcSelector(sessionId) || !isSessionIrcSelector(primaryId) || !validScope(options.scope)) {
 			throw new Error("Session IRC requires a valid session identity and authorized scope.");
 		}
 		const dir = path.resolve(options.dir ?? path.join(getBaseConfigRoot(), "run", "session-irc"));
@@ -363,7 +385,7 @@ export class SessionIrcTransport {
 		const message = parsePayload(payload);
 		if (!message) return fail(payload.to, "Invalid or oversized session IRC message.");
 		if (!this.#current()) return fail(message.to, "Session IRC is not active in this session.");
-		if (!validSelector(sessionId) || sessionId === this.#entry.peer.sessionId) {
+		if (!isSessionIrcSelector(sessionId) || sessionId === this.#entry.peer.sessionId) {
 			return fail(message.to, "Session IRC requires a different peer's exact session ID.");
 		}
 		const authorized = () => this.#options.canSendFrom(message.actingId) && (isSenderCurrent?.() ?? true);
@@ -490,11 +512,17 @@ export class SessionIrcTransport {
 		const { message } = request;
 		if (message.to !== this.#entry.peer.primaryId)
 			return fail(message.to, "Recipient is not this session's published primary.");
-		if (!message.progress && !this.#spendWake(sender.peer.sessionId))
+		const reserveWakes = (count: number) =>
+			this.#current() && !socket.destroyed && this.#spendWakes(sender.peer.sessionId, count);
+		if (!message.progress && !(message.target && "group" in message.target) && !reserveWakes(1))
 			return fail(message.to, "Peer session wake limit reached.");
 		const role = message.actingId === sender.peer.primaryId ? "primary" : "agent";
 		try {
-			const receipt = await this.#options.receive({ ...sender.peer, actingId: message.actingId, role }, message);
+			const receipt = await this.#options.receive(
+				{ ...sender.peer, actingId: message.actingId, role },
+				message,
+				reserveWakes,
+			);
 			return (
 				parseReceipt(receipt, message.to) ?? fail(message.to, "Recipient returned an invalid delivery receipt.")
 			);
@@ -504,16 +532,17 @@ export class SessionIrcTransport {
 		}
 	}
 
-	#spendWake(sessionId: string): boolean {
+	#spendWakes(sessionId: string, count: number): boolean {
 		const now = Date.now();
 		for (const [id, budget] of this.#wakes) if (now - budget.since >= WAKE_WINDOW_MS) this.#wakes.delete(id);
+		if (count > SESSION_IRC_WAKE_LIMIT) return false;
 		const budget = this.#wakes.get(sessionId);
 		if (!budget) {
-			this.#wakes.set(sessionId, { since: now, count: 1 });
+			this.#wakes.set(sessionId, { since: now, count });
 			return true;
 		}
-		if (budget.count >= MAX_WAKE_MESSAGES) return false;
-		budget.count++;
+		if (budget.count + count > SESSION_IRC_WAKE_LIMIT) return false;
+		budget.count += count;
 		return true;
 	}
 }

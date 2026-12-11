@@ -12,8 +12,8 @@ export interface IrcRemoteSession {
 
 export interface IrcRemoteMessage extends IrcRemoteSession {
 	readonly actingId: string;
-	/** Attested sender role inbound; the addressed primary role outbound. */
-	readonly role: "primary" | "agent";
+	/** Attested sender role inbound; addressed agent role or group outbound. */
+	readonly role: "primary" | "agent" | "group";
 	readonly direction: "inbound" | "outbound";
 }
 
@@ -24,8 +24,8 @@ export function ircRemoteSessionLabel({ sessionId, title }: Pick<IrcRemoteSessio
 
 /** The remote endpoint's agent and role, for views whose heading already names the session. */
 export function ircRemoteAgentLabel(remote: IrcRemoteMessage): string {
-	const agent = remote.direction === "inbound" ? remote.actingId : remote.primaryId;
-	return `${agent} (${remote.role === "primary" ? "primary" : "agent"})`;
+	if (remote.role === "group") return `#${remote.actingId}`;
+	return `${remote.actingId} (${remote.role === "primary" ? "primary" : "agent"})`;
 }
 
 /** Name only the remote endpoint; do not resolve it against the local roster. */
@@ -76,7 +76,7 @@ export interface IrcMessage {
 	sharedGroups?: string[];
 	/** Shared by every leg of one group send or `all` broadcast, so one UI shows that send once. */
 	fanoutId?: string;
-	/** Present only on session-addressed DMs; never inferred from an agent name. */
+	/** Present only on session-addressed messages; never inferred from an agent name. */
 	remote?: IrcRemoteMessage;
 }
 

@@ -352,6 +352,13 @@ export class IrcGroups {
 		return actor ? Array.from(this.#groups, ([name, group]) => this.#room(actor, name, group)) : [];
 	}
 
+	/** Resolve an authenticated intersession group send without assuming a local sender identity. */
+	sessionRecipients(name: string): string[] | undefined {
+		const group = this.#groups.get(name);
+		if (!group || !this.#isCurrent() || this.#restorePending) return;
+		return [...group.members].filter(id => this.#mayReceive(group, id));
+	}
+
 	#mayReceive(group: Group, id: string): boolean {
 		if (!group.members.has(id) || activeMute(group.policies.get(id))) return false;
 		const ref = this.registry.get(id);

@@ -16,6 +16,7 @@ import type {
 	IrcLocalMessage,
 	IrcSend,
 	IrcSendOptions,
+	IrcSessionSendOptions,
 	IrcSessionSendResult,
 	IrcWaitFilter,
 	UnansweredSend,
@@ -306,7 +307,7 @@ export class RemoteIrcBus implements IrcBusApi {
 		sender: string,
 		sessionId: string,
 		body: string,
-		options?: { progress?: boolean },
+		options?: IrcSessionSendOptions,
 	): Promise<IrcSessionSendResult> {
 		return this.#remote.call("sendToSession", sender, sessionId, body, options);
 	}

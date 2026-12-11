@@ -27,15 +27,18 @@ function grouping(
 	traffic: boolean,
 ): { day: boolean; joined: boolean } {
 	const day = previous !== undefined && new Date(previous.ts).toDateString() !== new Date(message.ts).toDateString();
+	const inbound = message.remote?.direction === "inbound";
 	const joined =
 		previous !== undefined &&
 		!day &&
 		previous.from === message.from &&
 		previous.remote?.direction === message.remote?.direction &&
 		previous.remote?.sessionId === message.remote?.sessionId &&
-		previous.remote?.primaryId === message.remote?.primaryId &&
+		previous.remote?.actingId === message.remote?.actingId &&
+		previous.remote?.role === message.remote?.role &&
 		message.ts - previous.ts < GROUP_WINDOW_MS &&
-		(!traffic || (previous.group === message.group && previous.to === message.to));
+		(!(traffic || inbound) || previous.group === message.group) &&
+		(!(traffic || (inbound && message.group === undefined)) || previous.to === message.to);
 	return { day, joined };
 }
 
@@ -48,13 +51,13 @@ function entryParties(entry: IrcLogEntry, name: (id: string) => string, traffic:
 	const to =
 		remote?.direction === "outbound"
 			? label
-			: traffic
-				? message.group
-					? `#${message.group}`
-					: broadcast
+			: message.group && (traffic || remote?.direction === "inbound")
+				? `#${message.group}`
+				: traffic || remote?.direction === "inbound"
+					? broadcast
 						? "all"
 						: name(message.to)
-				: undefined;
+					: undefined;
 	return { from: sanitizeDisplaySingleLine(from), to: to === undefined ? undefined : sanitizeDisplaySingleLine(to) };
 }
 

@@ -49,7 +49,9 @@ function isJournalRow(data: unknown): data is JournalRow {
 				typeof remote.primaryId === "string" &&
 				typeof remote.actingId === "string" &&
 				(remote.title === undefined || typeof remote.title === "string") &&
-				(remote.role === "primary" || remote.role === "agent") &&
+				(remote.role === "primary" ||
+					remote.role === "agent" ||
+					(remote.role === "group" && remote.direction === "outbound")) &&
 				(remote.direction === "inbound" || remote.direction === "outbound")))
 	);
 }
