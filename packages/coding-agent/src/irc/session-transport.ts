@@ -350,12 +350,17 @@ export class SessionIrcTransport {
 	async #entries(): Promise<Entry[]> {
 		assertOwnerPrivateDir(this.#dir, "Session IRC registry");
 		const names = await fs.promises.readdir(this.#dir);
-		const entries: Entry[] = [];
+		const ids: string[] = [];
 		for (const name of names) {
 			if (!name.endsWith(".json")) continue;
 			const id = name.slice(0, -5);
 			if (!validPublicationId(id) || id === this.#entry.id) continue;
-			const entry = await readEntry(this.#dir, id);
+			ids.push(id);
+		}
+		if (ids.length === 0) return [];
+		const loaded = await Promise.all(ids.map(id => readEntry(this.#dir, id)));
+		const entries: Entry[] = [];
+		for (const entry of loaded) {
 			if (entry?.scope === this.#entry.scope) entries.push(entry);
 		}
 		return entries;
@@ -364,17 +369,23 @@ export class SessionIrcTransport {
 	/** List live, compatible, mutually opted-in peers. Ambiguous session IDs are not advertised. */
 	async list(): Promise<SessionIrcPeer[]> {
 		if (!this.#current()) return [];
-		const peers: SessionIrcPeer[] = [];
 		const entries = await this.#entries();
 		const counts = new Map([[this.#entry.peer.sessionId, 1]]);
 		for (const entry of entries) counts.set(entry.peer.sessionId, (counts.get(entry.peer.sessionId) ?? 0) + 1);
-		for (const entry of entries) {
-			if (!this.#current()) return [];
-			if (counts.get(entry.peer.sessionId) !== 1) continue;
-			const result = await this.#query(entry, { version: VERSION, from: this.#entry.id, to: entry.id, op: "probe" });
-			if (isRecord(result) && result.ok === true) peers.push(entry.peer);
+		const candidates = entries.filter(entry => counts.get(entry.peer.sessionId) === 1);
+		if (candidates.length === 0 || !this.#current()) return [];
+		const probeResults = await Promise.all(
+			candidates.map(entry =>
+				this.#query(entry, { version: VERSION, from: this.#entry.id, to: entry.id, op: "probe" }),
+			),
+		);
+		if (!this.#current()) return [];
+		const peers: SessionIrcPeer[] = [];
+		for (let i = 0; i < candidates.length; i++) {
+			const result = probeResults[i];
+			if (isRecord(result) && result.ok === true) peers.push(candidates[i]!.peer);
 		}
-		return this.#current() ? peers : [];
+		return peers;
 	}
 
 	async send(

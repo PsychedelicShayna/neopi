@@ -330,9 +330,12 @@ export class IrcBus implements IrcBusApi {
 		this.#lifecycle = () => lifecycle ?? AgentLifecycleManager.global();
 		this.#unsubscribeDeferredDelivery = registry.onChange(({ type, ref }) => {
 			if (type === "removed" || ref.status === "aborted") this.#deferredDelivery.delete(ref);
-			if (type === "removed" && ref.kind === "main") {
-				this.#fallbackGroups.get(ref)?.dispose();
-				this.#fallbackGroups.delete(ref);
+			if (type === "removed") {
+				this.#mailboxes.delete(ref.id);
+				if (ref.kind === "main") {
+					this.#fallbackGroups.get(ref)?.dispose();
+					this.#fallbackGroups.delete(ref);
+				}
 			}
 			// Revival can attach before initialization finishes, but only publishes
 			// idle once it is safe to deliver to the rebuilt session.

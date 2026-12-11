@@ -62,6 +62,7 @@ export class IrcHistoryJournal {
 	#nextOrder = 0;
 	#directoryReady = false;
 	#storedRows = 0;
+	#entriesCache: IrcLogEntry[] | undefined;
 
 	constructor(
 		readonly sessionId: string,
@@ -93,8 +94,10 @@ export class IrcHistoryJournal {
 		const row: JournalRow = { order, entry };
 		let index = this.#rows.length;
 		while (index > 0 && this.#rows[index - 1]!.order > order) index--;
-		this.#rows.splice(index, 0, row);
+		if (index === this.#rows.length) this.#rows.push(row);
+		else this.#rows.splice(index, 0, row);
 		this.#trim(cap);
+		this.#entriesCache = undefined;
 		if (!this.filePath) return;
 		try {
 			if (!this.#directoryReady) {
@@ -120,7 +123,8 @@ export class IrcHistoryJournal {
 	}
 
 	entries(): IrcLogEntry[] {
-		return this.#rows.map(row => row.entry);
+		this.#entriesCache ??= this.#rows.map(row => row.entry);
+		return this.#entriesCache;
 	}
 
 	#trim(cap: number): void {

@@ -277,14 +277,24 @@ export class OperatorIrcClient {
 			: undefined;
 	}
 
+	#snapshotDirReadyFile: string | undefined;
+	#lastSavedSnapshotJson: string | undefined;
+
 	#save(snapshot: IrcClientSnapshot): void {
 		if (!this.#isCurrent()) return;
 		const file = this.#snapshotFile();
 		if (!file) return;
+		const serialized = JSON.stringify(snapshot);
+		if (this.#snapshotDirReadyFile === file && serialized === this.#lastSavedSnapshotJson) return;
 		try {
-			ensureIrcOperatorStateDirectory(file);
-			writeFileAtomicallySync(file, JSON.stringify(snapshot));
+			if (this.#snapshotDirReadyFile !== file) {
+				ensureIrcOperatorStateDirectory(file);
+				this.#snapshotDirReadyFile = file;
+			}
+			writeFileAtomicallySync(file, serialized);
+			this.#lastSavedSnapshotJson = serialized;
 		} catch (error) {
+			this.#snapshotDirReadyFile = undefined;
 			logger.warn("Could not save IRC client state", { error });
 		}
 	}
