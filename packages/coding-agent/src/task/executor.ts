@@ -8,6 +8,7 @@ import { buildAgentAdvisorSpawnConfig, ROLE_SELECTED_ADVISOR } from "./agent-adv
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, ThinkingLevel, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
@@ -44,10 +45,12 @@ import {
 } from "../config/effort-policy";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
+	flattenLine,
 	previewLine,
 	replaceTabs,
 	shortenToolArgumentPaths,
 	TRUNCATE_LENGTHS,
+	truncateToWidth,
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type EditMode, getEditInputPaths } from "@oh-my-pi/pi-tui/tools/edit";
 import {
@@ -999,9 +1002,40 @@ export function finalizeSubprocessOutput(args: FinalizeSubprocessOutputArgs): Fi
 	return { rawOutput, exitCode, stderr, abortedViaYield, hasYield, structuredOutput };
 }
 
+/** Raw characters a long argument's preview reads first; it reads further only while that cannot fill the row. */
+const PREVIEW_PREFIX_CHARS = 256;
+/** Cells past the row a prefix's preview must reach, so the cell clusters shown end well before the cut. */
+const PREVIEW_PREFIX_MARGIN = 8;
+/** Characters sanitizing removes or that start an escape sequence: C0/C1 controls (tab and line feed aside) and U+FFFD. */
+const PREVIEW_UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]/;
+
+/**
+ * One-row preview of a streamed argument, re-derived on every progress emit while the call streams.
+ * A long value is previewed from a prefix ending at a space when that gives the same row, so the cost
+ * stays bounded as the argument grows (backported from upstream 309f8e2823).
+ */
 function formatToolArgsPreview(value: string, key: string): { value: string; key: string } {
+	const width = TRUNCATE_LENGTHS.CONTENT;
+	if (key !== "url" && homeCannotSpanSpaces()) {
+		for (let from = PREVIEW_PREFIX_CHARS; from * 2 <= value.length; from *= 4) {
+			const cut = value.indexOf(" ", from);
+			if (cut < 0) break;
+			const prefix = value.slice(0, cut + 1);
+			if (PREVIEW_UNSAFE.test(prefix) || !prefix.isWellFormed()) break;
+			const row = flattenLine(shortenToolArgumentPaths(replaceTabs(prefix), key));
+			if (truncateToWidth(row, width + PREVIEW_PREFIX_MARGIN) !== row) {
+				return { value: truncateToWidth(row, width), key };
+			}
+		}
+	}
 	const safe = shortenToolArgumentPaths(replaceTabs(sanitizeText(value)), key);
-	return { value: previewLine(safe, TRUNCATE_LENGTHS.CONTENT), key };
+	return { value: previewLine(safe, width), key };
+}
+
+/** Whether every spelling of home is free of whitespace: a POSIX home without any. */
+function homeCannotSpanSpaces(): boolean {
+	const home = os.homedir();
+	return !/\s/.test(home) && !/^[A-Za-z]:[\\/]/.test(home) && !home.startsWith("\\\\");
 }
 
 /**
@@ -1801,14 +1835,22 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const PROGRESS_COALESCE_MS = 150;
 	let lastProgressEmitMs = 0;
 	let progressTimeoutId: NodeJS.Timeout | null = null;
+	// An unchanged activity gist is re-reported at most once per second so
+	// lastActivity stays fresh without firing cross-thread notifies every 150ms.
+	const ACTIVITY_REFRESH_MS = 1_000;
+	let reportedGist: string | undefined;
+	let reportedAtMs = 0;
+	const reportActivity = (gist: string, now: number) => {
+		if (gist === reportedGist && now - reportedAtMs < ACTIVITY_REFRESH_MS) return;
+		reportedGist = gist;
+		reportedAtMs = now;
+		AgentRegistry.global().setActivity(id, gist);
+	};
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
-	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
-	// runs synchronously here, immediately before the ONLY places the progress
-	// object is snapshotted ({...progress} for onProgress and the eventBus
-	// progress channel, both inside emitProgressNow — including the
-	// scheduleProgress(flush) finalize/error/cancel paths). Observers therefore
-	// always see exact state; no staleness beyond the existing 150ms coalescing.
+	// appends only extend the tail and mark it dirty; scan backwards from the end
+	// and stop as soon as 8 non-blank lines are collected instead of splitting
+	// and filtering the full 8KB buffer.
 	const refreshRecentOutput = () => {
 		if (!recentOutputDirty) return;
 		recentOutputDirty = false;
@@ -1816,17 +1858,25 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			recentOutputTail.length > RECENT_OUTPUT_TAIL_BYTES
 				? recentOutputTail.slice(-RECENT_OUTPUT_TAIL_BYTES)
 				: recentOutputTail;
-		const filtered = tail.split("\n").filter(line => line.trim());
-		progress.recentOutput = filtered.slice(-8).reverse();
+		const recent: string[] = [];
+		let end = tail.length;
+		while (end > 0 && recent.length < 8) {
+			const nl = tail.lastIndexOf("\n", end - 1);
+			const line = tail.slice(nl + 1, end);
+			if (line.trim().length > 0) recent.push(line);
+			end = nl;
+		}
+		progress.recentOutput = recent;
 	};
 
 	const emitProgressNow = () => {
 		refreshRecentOutput();
-		progress.durationMs = Date.now() - startTime;
+		const now = Date.now();
+		progress.durationMs = now - startTime;
 		onProgress?.({ ...progress });
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist) AgentRegistry.global().setActivity(id, activityGist);
+		if (activityGist) reportActivity(activityGist, now);
 		const progressPayload = {
 			runToken: args.runToken,
 			owned,

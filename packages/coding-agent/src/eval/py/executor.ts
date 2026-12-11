@@ -589,6 +589,7 @@ export async function shadowPlanPythonIfPresent(options: {
 	kernelOwnerId?: string;
 	code: string;
 	timeoutMs?: number;
+	includeValues?: boolean;
 }): Promise<PythonShadowPlan | null> {
 	const cwd = normalizeKernelSessionCwd(options.cwd);
 	const session = sessionRegistry.getPresentSession(cwd, {
@@ -596,7 +597,7 @@ export async function shadowPlanPythonIfPresent(options: {
 		kernelOwnerId: options.kernelOwnerId,
 	});
 	if (!session?.kernel.isAlive()) return null;
-	return await session.kernel.shadowPlan(options.code, options.timeoutMs);
+	return await session.kernel.shadowPlan(options.code, options.timeoutMs, options.includeValues);
 }
 
 /** Captures the current retained-namespace token without planning or starting a kernel. */
