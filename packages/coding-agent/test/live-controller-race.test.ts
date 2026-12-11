@@ -206,6 +206,7 @@ function makeHarness(options?: {
 		sessionId: "live-race-test",
 		sessionManager: {
 			getCwd: () => process.cwd(),
+			getSessionId: () => "live-race-test",
 			allocateArtifactPath: async () => (artifactPath ? { id: "t", path: artifactPath } : {}),
 		},
 		subscribe(callback: (event: AgentSessionEvent) => void) {
