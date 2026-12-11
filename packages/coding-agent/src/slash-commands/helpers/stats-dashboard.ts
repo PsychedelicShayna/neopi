@@ -1,8 +1,15 @@
-import * as stats from "@oh-my-pi/omp-stats";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { getLocale } from "@oh-my-pi/pi-utils/i18n";
+import type { StatsJudgeProvider } from "@oh-my-pi/omp-stats";
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { openTernPage } from "../../tools/browser/tern/user-page";
 import * as openUtils from "../../utils/open";
+
+type StatsModule = typeof import("@oh-my-pi/omp-stats");
+let loadedStatsModule: StatsModule | undefined;
+
+async function loadStatsModule(): Promise<StatsModule> {
+	loadedStatsModule ??= await import("@oh-my-pi/omp-stats");
+	return loadedStatsModule;
+}
 
 export const DEFAULT_STATS_DASHBOARD_PORT = 3847;
 
@@ -84,8 +91,9 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
  */
 export async function launchStatsDashboard(
 	args: StatsDashboardArgs,
-	judge?: stats.StatsJudgeProvider,
+	judge?: StatsJudgeProvider,
 ): Promise<StatsDashboardLaunchResult> {
+	const stats = await loadStatsModule();
 	let requestedAddressIgnored = false;
 
 	if (!activeStatsServer) {
@@ -112,5 +120,5 @@ export function stopStatsDashboard(): void {
 	if (!activeStatsServer) return;
 	activeStatsServer.stop();
 	activeStatsServer = undefined;
-	stats.closeDb();
+	loadedStatsModule?.closeDb();
 }
