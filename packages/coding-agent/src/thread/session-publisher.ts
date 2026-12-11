@@ -584,6 +584,13 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	prepareTranscriptRelocation: async (publisher, source, destination) =>
+		settle(publisher, publisher.session.prepareTranscriptRelocation(source, destination)),
+	claimRelocatedTranscript: (publisher, destination) => publisher.session.claimRelocatedTranscript(destination),
+	finishTranscriptRelocation: async (publisher, destination, moved, stranded) => {
+		await settle(publisher, publisher.session.finishTranscriptRelocation(destination, moved, stranded));
+		return publisher.session.sessionFile;
+	},
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),

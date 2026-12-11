@@ -1,6 +1,7 @@
 import type { InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
 import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type {
 	ImageContent,
@@ -23,6 +24,8 @@ import {
 	isFsError,
 	logger,
 	pathIsWithin,
+	relativePathWithinNormalizedRoot,
+	resolveEquivalentPath,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -31,9 +34,13 @@ import {
 import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import type { FinishAdvisorTranscriptRelocation } from "../advisor/transcript-recorder";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
+import { AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import type { AgentSessionHandle } from "./agent-session-handle";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -91,7 +98,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
-import { type SessionLease, SessionInUseError } from "./session-lease";
+import { type SessionLease, type SessionLeaseOptions, SessionInUseError, sessionLeasePath } from "./session-lease";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
 	findMostRecentNonEmptySession,
@@ -122,10 +129,12 @@ import { setMessageEntryId } from "./message-entry-ids";
 import { SessionJournalEvents, type SessionJournalEvent, type SessionJournalIdentity } from "./session-journal-events";
 import { generateId, hasUnindexedSessionEntries, migrateToCurrentVersion } from "./session-migrations";
 import {
+	artifactsDirectoryFor,
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
+	strandedTranscriptRoutePath,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
@@ -146,7 +155,6 @@ import {
 } from "./session-workspace";
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
 
-const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
@@ -182,11 +190,6 @@ function fileSafeTimestamp(iso: string): string {
 	return iso.replace(/[:.]/g, "-");
 }
 
-export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
-	if (!sessionFile?.endsWith(".jsonl")) return null;
-	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
-}
-
 /**
  * Copy a session's artifact directory to another session, matching interactive
  * `/fork`. Never overwrites: a destination file written while the copy runs
@@ -210,6 +213,16 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// A stranded journal's history lives where its route points: the fork
+			// gets those bytes in its own slot, never the route or the occupant.
+			const routedSlots = new Map<string, string>();
+			const routeSuffix = strandedTranscriptRoutePath("");
+			for (const entry of await fs.promises.readdir(sourceArtifactsDir, { recursive: true, withFileTypes: true })) {
+				if (!entry.isFile() || !entry.name.endsWith(strandedTranscriptRoutePath(".jsonl"))) continue;
+				const slot = path.join(entry.parentPath, entry.name.slice(0, -routeSuffix.length));
+				const routed = (await fs.promises.readFile(path.join(entry.parentPath, entry.name), "utf8")).trim();
+				if (path.isAbsolute(routed) && path.basename(routed) === path.basename(slot)) routedSlots.set(slot, routed);
+			}
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
@@ -222,10 +235,18 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 						relative !== "chronicler.lock" &&
 						relative !== "chronicler.lock.claim" &&
 						!/^chronicler\.lock\.[0-9a-f-]+\.tmp$/i.test(relative) &&
-						!/^chronicler[/\\]\.__chronicler\.jsonl\.(?:lease|lock)(?:\.os)?$/.test(relative)
+						!/^chronicler[/\\]\.__chronicler\.jsonl\.(?:lease|lock)(?:\.os)?$/.test(relative) &&
+						!source.endsWith(strandedTranscriptRoutePath(".jsonl")) &&
+						!routedSlots.has(source)
 					);
 				},
 			});
+			for (const [slot, routed] of routedSlots) {
+				const copy = path.join(destinationArtifactsDir, path.relative(sourceArtifactsDir, slot));
+				await fs.promises.copyFile(routed, copy, fs.constants.COPYFILE_EXCL).catch((error: unknown) => {
+					logger.warn("Could not copy a stranded journal into a fork", { routed, error: String(error) });
+				});
+			}
 		}
 	} catch (error) {
 		if (!isEnoent(error)) {
@@ -252,7 +273,93 @@ function artifactIdOf(name: string, prefix: string): string | undefined {
  * unavailable an exclusive copy keeps the same guarantee. A directory rename
  * only ever replaces an empty directory, which is harmless.
  */
-async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
+/**
+ * Placement gate for one relocating transcript, keyed by its destination: a
+ * physical step (rename, link then unlink) holds it, and a fenced writer's
+ * `flushSync` takes it before choosing which name to write, so a flush in
+ * any thread lands on the name that survives. The gate lives outside both
+ * trees: a Linux abstract socket or Windows mutex creates nothing, and a
+ * `flock(2)` sidecar goes to the temp directory.
+ */
+export function placementGatePath(destination: string): string {
+	return path.join(os.tmpdir(), `omp-transcript-placement-${Bun.hash(path.resolve(destination)).toString(16)}`);
+}
+
+/**
+ * Destinations whose placement gate this thread holds, each with the name a
+ * same-thread flush must write while the step is between link and unlink.
+ */
+const heldPlacements = new Map<string, string | undefined>();
+
+const PLACEMENT_WAIT_MS = 10_000;
+
+async function holdPlacements(destinations: readonly string[]): Promise<() => void> {
+	const gates: FileLock[] = [];
+	const held: string[] = [];
+	const release = () => {
+		for (const key of held.splice(0)) heldPlacements.delete(key);
+		for (const gate of gates.splice(0)) gate.release();
+	};
+	try {
+		// Sorted and distinct: two refs can name one file, and the gate is not reentrant.
+		for (const key of [...new Set(destinations.map(destination => path.resolve(destination)))].sort()) {
+			const deadline = Date.now() + PLACEMENT_WAIT_MS;
+			for (;;) {
+				const gate = FileLock.tryAcquire(placementGatePath(key));
+				if (gate.acquired) {
+					gates.push(gate);
+					break;
+				}
+				gate.release();
+				if (Date.now() >= deadline) throw new Error(`Transcript placement is held elsewhere: ${key}`);
+				await Bun.sleep(1);
+			}
+			heldPlacements.set(key, undefined);
+			held.push(key);
+		}
+	} catch (error) {
+		release();
+		throw error;
+	}
+	return release;
+}
+
+/**
+ * Run `write` under the placement gate for `destination`. Another thread's
+ * step is waited out (it takes milliseconds). This thread's own gate means
+ * `write` runs at an await point of that step; between link and unlink it is
+ * handed the name that survives.
+ */
+function withPlacementSync(destination: string, write: (survivor?: string) => void): void {
+	const key = path.resolve(destination);
+	if (heldPlacements.has(key)) {
+		write(heldPlacements.get(key));
+		return;
+	}
+	const deadline = Date.now() + PLACEMENT_WAIT_MS;
+	for (;;) {
+		const gate = FileLock.tryAcquire(placementGatePath(destination));
+		if (gate.acquired) {
+			try {
+				write();
+			} finally {
+				gate.release();
+			}
+			return;
+		}
+		gate.release();
+		if (Date.now() >= deadline) throw new Error(`Transcript placement did not finish: ${destination}`);
+		Bun.sleepSync(1);
+	}
+}
+
+async function moveEntryWithoutReplacing(
+	from: string,
+	to: string,
+	isDirectory: boolean,
+	strict = false,
+	onLinked?: () => void,
+): Promise<void> {
 	if (isDirectory) {
 		await fs.promises.rename(from, to);
 		return;
@@ -263,9 +370,14 @@ async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: 
 		if (isEexist(err)) throw err;
 		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
 	}
+	onLinked?.();
 	try {
 		await fs.promises.unlink(from);
 	} catch (err) {
+		if (strict && !isEnoent(err)) {
+			await fs.promises.unlink(to);
+			throw err;
+		}
 		// The entry has landed; a second copy left behind is not a failed move.
 		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
 	}
@@ -300,14 +412,20 @@ async function mergeDirectoryInto(
 	destination: string,
 	stranded: string[] = [],
 	prefix = "",
+	skip?: ReadonlySet<string>,
 ): Promise<string[]> {
 	let { occupants, takenIds } = await destinationOccupancy(destination, prefix);
 	const strandedBefore = stranded.length;
+	let skipped = false;
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
 		const id = artifactIdOf(entry.name, prefix);
+		if (skip?.has(from)) {
+			skipped = true;
+			continue;
+		}
 		try {
 			// A writer can publish another `<id>.*` file while earlier entries move,
 			// and a different file name slips past link(2)'s EEXIST; list again right
@@ -323,13 +441,13 @@ async function mergeDirectoryInto(
 					} catch (err) {
 						if (!isFsError(err) || err.code !== "EXDEV") throw err;
 						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
+						await mergeDirectoryInto(from, to, stranded, `${label}/`, skip);
 					}
 				} else {
 					await moveEntryWithoutReplacing(from, to, false);
 				}
 			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
+				await mergeDirectoryInto(from, to, stranded, `${label}/`, skip);
 			} else {
 				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
 			}
@@ -342,24 +460,142 @@ async function mergeDirectoryInto(
 		await fs.promises.rmdir(source);
 	} catch (err) {
 		// Still occupied by a collision recorded above, by an entry a writer landed
-		// mid-merge, or held open (EBUSY): the directory stays behind.
-		if (!isEnoent(err) && (stranded.length === strandedBefore || !isEnotempty(err))) {
+		// mid-merge, by a skipped lease sidecar the caller removes later, or held
+		// open (EBUSY): the directory stays behind.
+		if (
+			!isEnoent(err) &&
+			(stranded.length === strandedBefore || !isEnotempty(err)) &&
+			!(skipped && isEnotempty(err))
+		) {
 			stranded.push(`${prefix || "."} (${isFsError(err) ? err.code : String(err)})`);
 		}
 	}
 	return stranded;
 }
 
+interface TranscriptMove {
+	source: string;
+	destination: string;
+	atDestination?: boolean;
+}
+
+/**
+ * Transcripts stored under a session's artifacts directory, at any depth, in
+ * the layout `sub-sessions.ts` reads: `<dir>/<Id>.jsonl` (or its `.gz`
+ * archive), advisor journals included, with a child's own children under
+ * `<dir>/<Id>/`. Registered or not, each names a slot a merge must not take.
+ */
+async function transcriptsWithin(directory: string): Promise<string[]> {
+	let entries: fs.Dirent[];
+	try {
+		entries = await fs.promises.readdir(directory, { withFileTypes: true });
+	} catch (err) {
+		if (isEnoent(err) || (isFsError(err) && err.code === "ENOTDIR")) return [];
+		throw err;
+	}
+	const files = new Set(entries.filter(entry => entry.isFile()).map(entry => entry.name));
+	const found: string[] = [];
+	for (const name of files) {
+		if (!name.includes(".bak") && (name.endsWith(".jsonl") || name.endsWith(".jsonl.gz"))) {
+			found.push(path.join(directory, name));
+		}
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		if (!files.has(`${entry.name}.jsonl`) && !files.has(`${entry.name}.jsonl.gz`)) continue;
+		found.push(...(await transcriptsWithin(path.join(directory, entry.name))));
+	}
+	return found;
+}
+
+/**
+ * Refuse a relocation of the artifacts directory `source` onto `destination`
+ * before anything moves, so a refusal changes nothing.
+ *
+ * A merge happens when the destination exists or the descendants' destination
+ * lease claims will create it (`claimsCreateDestination`). It needs a real
+ * directory on each side: a symlink is never merged through, whichever end it
+ * is on, since the destination's target is not this session's directory and a
+ * symlinked source would have its target's contents moved out from under it.
+ * Unlike a spill, a transcript whose slot is taken cannot be left behind: a
+ * live writer would repoint at unrelated bytes, and a parked one, an advisor
+ * journal or an unregistered nested transcript would revive against them.
+ */
+async function assertArtifactsRelocatable(
+	source: string,
+	destination: string,
+	transcripts: readonly TranscriptMove[],
+): Promise<Set<string>> {
+	const lstatOrNull = (file: string) =>
+		fs.promises.lstat(file).catch((err: unknown) => {
+			if (isEnoent(err)) return null;
+			throw err;
+		});
+	const [origin, occupant] = await Promise.all([lstatOrNull(source), lstatOrNull(destination)]);
+	const refuse = (reason: string) =>
+		new SessionMoveRefusedError(`Cannot move session artifacts to "${destination}": ${reason}. Nothing was moved.`);
+	if (occupant !== null && ((origin !== null && !origin.isDirectory()) || !occupant.isDirectory())) {
+		throw refuse("only a real directory can be merged");
+	}
+	// Registered slots count even when their transcript (or the whole source
+	// directory) does not exist yet: a lazy writer would otherwise be
+	// repointed onto whatever already holds its destination.
+	const slots = new Set(transcripts.map(file => file.destination));
+	if (origin !== null) {
+		for (const file of await transcriptsWithin(source))
+			slots.add(path.join(destination, path.relative(source, file)));
+	}
+	if (occupant === null) return slots;
+	const canonicalDestination = await fs.promises.realpath(destination);
+	for (const file of transcripts) {
+		const folder = path.dirname(file.destination);
+		if (
+			resolveEquivalentPath(folder, { throughMissing: true }) !==
+			path.join(canonicalDestination, path.relative(destination, folder))
+		) {
+			throw refuse(`the transcript destination traverses a symlink: "${file.destination}"`);
+		}
+	}
+	return slots;
+}
+
+/**
+ * Refuse when a transcript slot is taken. Run once every slot's destination
+ * lease is held, so no cooperating writer can create one afterwards.
+ */
+function assertSlotsFree(destination: string, slots: ReadonlySet<string>): void {
+	for (const slot of slots) {
+		if (fs.lstatSync(slot, { throwIfNoEntry: false })) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session artifacts to "${destination}": a transcript already exists at "${slot}". Nothing was moved.`,
+			);
+		}
+	}
+}
+
+/** Lease sidecars a transcript's writer keeps beside it: the holder record and its OS gate. */
+function leaseSidecarsOf(transcript: string): string[] {
+	const record = sessionLeasePath(transcript);
+	return [record, `${record}.os`];
+}
+
 /**
  * Relocate a session's artifacts directory for {@link SessionManager.moveTo}.
+ *
+ * Callers run {@link assertArtifactsRelocatable} and claim every live
+ * descendant's destination lease first, so nothing here refuses a move; what
+ * can still throw is I/O. A whole-directory rename lands or moves nothing. A
+ * merge moves the registered transcripts first and, if one of those moves
+ * fails, puts the moved ones back before any other entry follows.
  *
  * The destination may already exist: a session moving back into a bucket it
  * lived in before finds its own `<id>/` there whenever a writer that captured
  * the old path — subagents adopt the parent's `ArtifactManager`, eval
- * subprocesses inherit `PI_ARTIFACTS_DIR` — kept writing after the move away.
- * Renaming onto an existing directory fails with a platform-specific code
- * (ENOTEMPTY, EEXIST, EPERM on Windows), so the fallback is decided by what is
- * there, not by the code: an existing directory is merged into.
+ * subprocesses inherit `PI_ARTIFACTS_DIR` — kept writing after the move away;
+ * claiming a live descendant's destination lease also creates it. Renaming
+ * onto an existing directory fails with a platform-specific code (ENOTEMPTY,
+ * EEXIST, EPERM on Windows), so the fallback is decided by what is there, not
+ * by the code: an existing directory is merged into.
  *
  * A name or spill id taken on both sides is left at the source rather than
  * resolved: `local://<id>.log` names one file of one directory, so
@@ -370,15 +606,18 @@ async function mergeDirectoryInto(
  * but not reachable as a spill — two writers that shared one id
  * space cannot both be.
  */
-async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
+async function relocateArtifactsDirectory(
+	source: string,
+	destination: string,
+	transcripts: readonly TranscriptMove[],
+): Promise<void> {
+	const releasePlacements = await holdPlacements(transcripts.map(file => file.destination));
 	try {
 		await fs.promises.rename(source, destination);
-		return "renamed";
+		for (const file of transcripts) file.atDestination = fs.existsSync(file.destination);
+		return;
 	} catch (err) {
-		// lstat on both sides: a symlink is never merged through, whichever end it
-		// is on — the destination's target is not this session's directory, and a
-		// symlinked source would have its target's contents moved out from under
-		// it. Only a real directory on each side is a merge.
+		releasePlacements();
 		const [occupant, origin] = await Promise.all([
 			fs.promises.lstat(destination).catch((statErr: unknown) => {
 				if (isEnoent(statErr)) return null;
@@ -391,8 +630,44 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
 		} else if (occupant === null || !occupant.isDirectory() || !origin.isDirectory()) {
 			throw err;
 		}
+		await mergeRelocatedArtifacts(source, destination, transcripts);
+	} finally {
+		releasePlacements();
 	}
-	const stranded = await mergeDirectoryInto(source, destination);
+}
+
+async function mergeRelocatedArtifacts(
+	source: string,
+	destination: string,
+	transcripts: readonly TranscriptMove[],
+): Promise<void> {
+	let stranded: string[];
+	try {
+		for (const file of transcripts) {
+			if (!fs.existsSync(file.source)) continue;
+			await fs.promises.mkdir(path.dirname(file.destination), { recursive: true });
+			const release = await holdPlacements([file.destination]);
+			try {
+				await moveEntryWithoutReplacing(file.source, file.destination, false, true, () =>
+					heldPlacements.set(path.resolve(file.destination), file.destination),
+				);
+				file.atDestination = true;
+			} finally {
+				release();
+			}
+		}
+		// A moved transcript's lease sidecars stay at the source until its writer
+		// releases them at commit, and the caller removes them then; merging them
+		// would only strand each against its destination counterpart. The merge
+		// throws only when its first listing fails, before any entry moved.
+		const sidecars = new Set(
+			transcripts.filter(file => file.atDestination).flatMap(file => leaseSidecarsOf(file.source)),
+		);
+		stranded = await mergeDirectoryInto(source, destination, [], "", sidecars);
+	} catch (error) {
+		await restoreMovedTranscripts(source, transcripts, error);
+		throw error;
+	}
 	if (stranded.length > 0) {
 		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
 			source,
@@ -402,7 +677,46 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
 	} else {
 		logger.info("Merged session artifacts into an existing directory", { source, destination });
 	}
-	return "merged";
+}
+
+async function restoreMovedTranscripts(
+	source: string,
+	transcripts: readonly TranscriptMove[],
+	cause: unknown,
+): Promise<void> {
+	const stranded: string[] = [];
+	const canonicalSource = resolveEquivalentPath(source, { throughMissing: true });
+	for (const file of transcripts) {
+		if (!file.atDestination) continue;
+		try {
+			const folder = path.dirname(file.source);
+			if (
+				fs.lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink() ||
+				resolveEquivalentPath(folder, { throughMissing: true }) !==
+					path.join(canonicalSource, path.relative(source, folder))
+			) {
+				throw new Error("Transcript source traverses a symlink");
+			}
+			await fs.promises.mkdir(folder, { recursive: true });
+			// Exclusive, like the forward move. A fenced writer's `flushSync`
+			// landing between link and unlink is replayed to the source when
+			// the descendant's relocation settles.
+			const release = await holdPlacements([file.destination]);
+			try {
+				await moveEntryWithoutReplacing(file.destination, file.source, false, true, () =>
+					heldPlacements.set(path.resolve(file.destination), file.source),
+				);
+				file.atDestination = false;
+			} finally {
+				release();
+			}
+		} catch (error) {
+			stranded.push(`${file.destination}: ${String(error)}`);
+		}
+	}
+	if (stranded.length) {
+		throw new Error(`Could not restore relocated transcripts: ${stranded.join("; ")}`, { cause });
+	}
 }
 
 /**
@@ -1081,11 +1395,32 @@ export class SessionManager {
 	#atomicRewriteDirty = false;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
-	 * full body to the live path: source while it still exists, destination
-	 * once rename has landed (source gone). Never recreates a vacated source.
+	 * full body to the live path: the source until the rename starts, then
+	 * whichever path holds the file (see {@link #liveRelocationWritePath}).
+	 * An inactive journal already at the destination is never written before
+	 * the rename replaces it, so a refused move leaves it untouched.
 	 * `null` outside an active relocation.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#sessionFileRelocating: { source: string; dest: string; renaming?: boolean } | null = null;
+	/**
+	 * A parent owns the physical move. Writes accumulate in memory until it
+	 * settles, except a `flushSync`, which writes the whole body synchronously
+	 * to whichever path holds the file; the replay at settle rewrites the same
+	 * whole body, so nothing is written twice.
+	 */
+	#transcriptRelocation:
+		| {
+				destination: string;
+				done: Promise<void>;
+				resume: () => void;
+				dirty: boolean;
+				finishAdvisors?: FinishAdvisorTranscriptRelocation;
+				claimSucceeded?: boolean;
+				destinationLease?: SessionLease;
+		  }
+		| undefined;
+	#relocateAdvisorTranscripts?: (source: string, destination: string) => Promise<FinishAdvisorTranscriptRelocation>;
+	#agentRegistry: AgentRegistryApi | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -1154,9 +1489,9 @@ export class SessionManager {
 	 *
 	 * @throws SessionInUseError when another live process holds the file.
 	 */
-	#takeLease(sessionFile: string | undefined): SessionLease | undefined {
+	#takeLease(sessionFile: string | undefined, options?: SessionLeaseOptions): SessionLease | undefined {
 		if (!this.#persist || !sessionFile || !this.#storage.acquireSessionLease) return undefined;
-		return this.#storage.acquireSessionLease(sessionFile);
+		return this.#storage.acquireSessionLease(sessionFile, options);
 	}
 
 	/** Hold `next` as this manager's lease and release the previous one. */
@@ -1263,7 +1598,7 @@ export class SessionManager {
 	 * rewrites never race the other process's appends.
 	 */
 	#sessionOwnedElsewhere(): boolean {
-		if (this.#released || this.#sessionFileRelocating) return false;
+		if (this.#released || this.#sessionFileRelocating || this.#transcriptRelocation) return false;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
 		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
@@ -1471,6 +1806,95 @@ export class SessionManager {
 			return await operation();
 		} finally {
 			turn.resolve();
+		}
+	}
+
+	/** Select the registry used by the owning SDK session, when it does not use the global one. */
+	setAgentRegistry(registry: AgentRegistryApi): void {
+		this.#agentRegistry = registry;
+	}
+
+	/** Bind the advisor recorders owned by the live session using this manager. */
+	setAdvisorTranscriptRelocator(
+		relocate: (source: string, destination: string) => Promise<FinishAdvisorTranscriptRelocation>,
+	): void {
+		this.#relocateAdvisorTranscripts = relocate;
+	}
+
+	/** Close the only append handle and fence new writes before a parent moves our directory. */
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<void> {
+		const prepared = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
+		void this.#withAtomicPersistenceLock(async () => {
+			if (this.#sessionFile !== source || this.#sessionFileRelocating || this.#transcriptRelocation) {
+				throw new Error(`Transcript is no longer available for relocation: ${source}`);
+			}
+			this.#transcriptRelocation = {
+				destination,
+				done: settled.promise,
+				resume: settled.resolve,
+				dirty: false,
+			};
+			try {
+				this.#transcriptRelocation.finishAdvisors = await this.#relocateAdvisorTranscripts?.(source, destination);
+				await this.#pendingArtifactCopy?.done;
+				await this.#drainAndCloseWriter();
+				if (this.#diskFailure) throw this.#diskFailure;
+			} catch (error) {
+				await this.finishTranscriptRelocation(destination, false);
+				throw error;
+			}
+			prepared.resolve();
+			await settled.promise;
+		}).catch(prepared.reject);
+		await prepared.promise;
+	}
+
+	/** Claim the new physical file while the parent can still undo its relocation. */
+	async claimRelocatedTranscript(destination: string): Promise<void> {
+		const relocation = this.#transcriptRelocation;
+		if (!relocation || relocation.destination !== destination) {
+			throw new Error(`Transcript was not prepared for relocation: ${destination}`);
+		}
+		// The parent claims every destination before anything moves. The source
+		// lease stays held until the move commits, so a refusal needs no re-claim.
+		// Claimed before anything moves, without creating the destination
+		// directory, so the parent's artifacts can still move in one rename.
+		relocation.destinationLease = this.#takeLease(destination, { create: false });
+		relocation.claimSucceeded = true;
+	}
+
+	/** Repoint, or resume at the unchanged source after a failed move. */
+	async finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void> {
+		const relocation = this.#transcriptRelocation;
+		if (!relocation || relocation.destination !== destination) return;
+		try {
+			if (moved) {
+				this.#sessionFile = destination;
+				this.#sessionDir = path.dirname(destination);
+				this.#artifactManager = null;
+				this.#artifactManagerLocalRoot = null;
+				this.#adoptLease(relocation.destinationLease);
+				if (!relocation.claimSucceeded) {
+					// Rollback left this transcript at the destination, but we
+					// cannot safely publish more entries without its lease.
+					this.seal();
+					this.#noteDiskFailure(
+						new Error(`Cannot write stranded transcript without its destination lease: ${destination}`),
+					);
+				}
+				this.#journal.state();
+			} else {
+				relocation.destinationLease?.release();
+			}
+		} finally {
+			this.#transcriptRelocation = undefined;
+			try {
+				relocation.finishAdvisors?.(moved, stranded);
+				if (relocation.dirty) this.#rewriteSynchronously();
+			} finally {
+				relocation.resume();
+			}
 		}
 	}
 
@@ -1770,18 +2194,18 @@ export class SessionManager {
 
 	/**
 	 * Live path for concurrent completed appends during {@link moveTo}.
-	 * Prefers destination once rename has landed (source gone); otherwise
-	 * source. Never invents a path that does not already exist.
+	 * Before the rename starts this is always the source, even when a same-named
+	 * inactive journal sits at the destination: a move can still be refused
+	 * then, and must leave that journal as it found it. While the rename (or a
+	 * cross-device copy, or the rollback's inverse rename) is in flight, it is
+	 * the source while the source exists, otherwise the destination, so a
+	 * vacated source is never recreated.
 	 */
 	#liveRelocationWritePath(): string | null {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
-		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
-		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
-		if (this.#storage.existsSync(relocating.source)) return relocating.source;
-		// Rename in flight with neither path visible (rare cross-device edge):
-		// fall back to destination so we do not recreate a vacated source.
-		return relocating.dest;
+		if (!relocating.renaming) return relocating.source;
+		return this.#storage.existsSync(relocating.source) ? relocating.source : relocating.dest;
 	}
 
 	/**
@@ -1793,11 +2217,39 @@ export class SessionManager {
 	 * rename, destination post-rename) rather than always `#sessionFile`, so
 	 * concurrent completed entries are durable without recreating a vacated source.
 	 */
-	#rewriteSynchronously(): void {
+	#rewriteSynchronously(durable = false): void {
 		if (this.#released) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
-		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
+		const fence = this.#transcriptRelocation;
+		if (fence && !durable) {
+			fence.dirty = true;
+			this.#rewriteRequired = true;
+			return;
+		}
+		if (fence) {
+			// A fenced descendant writes where its parent has put the file: the
+			// destination once placed there (claimed before anything moved), else
+			// the unchanged source. Chosen and written under the placement gate,
+			// so a parent mid-rename or mid-link in any thread cannot unlink it.
+			withPlacementSync(fence.destination, survivor =>
+				this.#rewriteSynchronouslyTo(
+					survivor ??
+						(fence.claimSucceeded && this.#storage.existsSync(fence.destination)
+							? fence.destination
+							: this.#sessionFile),
+				),
+			);
+			return;
+		}
+		this.#rewriteSynchronouslyTo(this.#liveRelocationWritePath() ?? this.#sessionFile);
+	}
+
+	#rewriteSynchronouslyTo(initialTarget: string | undefined): void {
+		const fence = this.#transcriptRelocation;
+		let targetPath = initialTarget;
 		if (!targetPath) return;
+		// The replay at settle rewrites this same body where the file ends up.
+		if (fence) fence.dirty = true;
 
 		try {
 			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
@@ -1900,6 +2352,7 @@ export class SessionManager {
 	async #rewriteAtomically(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		if (this.#transcriptRelocation) await this.#transcriptRelocation.done;
 
 		const startEpoch = this.#diskEpoch;
 		await this.#scheduleDiskWork(
@@ -2008,6 +2461,11 @@ export class SessionManager {
 			this.#fileIsCurrent = false;
 			return;
 		}
+		if (this.#transcriptRelocation) {
+			this.#transcriptRelocation.dirty = true;
+			this.#rewriteRequired = true;
+			return;
+		}
 
 		// The first durable entry after draft consumption races the old manager's
 		// close-time GC. Serialize that one transition with the GC; once any
@@ -2101,6 +2559,12 @@ export class SessionManager {
 
 	async #persistTitleChangeEntry(entry: TitleChangeEntry, update: SessionTitleUpdate): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#transcriptRelocation) {
+			this.#transcriptRelocation.dirty = true;
+			await this.#transcriptRelocation.done;
+			if (this.#diskFailure) throw this.#diskFailure;
+			return;
+		}
 		if (this.#diskFailure) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
@@ -2558,9 +3022,17 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
-	/** Switch to a different session file (resume / branch). */
+	/**
+	 * Switch to a different session file (resume / branch).
+	 *
+	 * Identity changes (this, {@link newSession}, {@link fork}) hold the
+	 * atomic persistence lock, which a parent's transcript relocation fence also
+	 * holds: a switch waits out a fence already in place, and a fence that
+	 * arrives during a switch finds the new file and refuses, so a relocation
+	 * never commits onto a different conversation.
+	 */
 	async setSessionFile(sessionFile: string): Promise<void> {
-		await this.#setSessionFile(sessionFile);
+		await this.#withAtomicPersistenceLock(() => this.#setSessionFile(sessionFile));
 	}
 
 	async #setSessionFile(
@@ -2686,14 +3158,17 @@ export class SessionManager {
 	 * once it has content.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
-		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
+		return this.#withAtomicPersistenceLock(async () => {
+			await this.#drainAndCloseWriter();
+			const sessionFile = this.#resetToNewSession(options);
+			if (options?.drop !== true) await this.ensureOnDisk();
+			return sessionFile;
+		});
 	}
 
 	/** Delete a session file and its artifact directory. ENOENT is treated as success. */
 	async dropSession(sessionPath: string): Promise<void> {
+		if (this.#transcriptRelocation) await this.#transcriptRelocation.done;
 		await this.#drainAndCloseWriter();
 		try {
 			await this.#storage.deleteSessionWithArtifacts(sessionPath);
@@ -2707,7 +3182,13 @@ export class SessionManager {
 	 * Optionally copy artifacts, keeping relocation and artifact reads behind the copy.
 	 * @returns the old and new session file paths, or undefined when not persisting.
 	 */
-	async fork(options?: {
+	fork(options?: {
+		copyArtifacts?: boolean;
+	}): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		return this.#withAtomicPersistenceLock(() => this.#fork(options));
+	}
+
+	async #fork(options?: {
 		copyArtifacts?: boolean;
 	}): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
@@ -2764,6 +3245,7 @@ export class SessionManager {
 
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		if (this.#transcriptRelocation) await this.#transcriptRelocation.done;
 		// A fork may still be filling this session's artifact directory. Relocate
 		// only after that copy settles, or it will write into the abandoned path.
 		await this.#pendingArtifactCopy?.done;
@@ -2834,6 +3316,10 @@ export class SessionManager {
 		}
 
 		let sessionFileExisted = false;
+		let releaseTranscriptMove: (() => void) | undefined;
+		let finishAdvisors: FinishAdvisorTranscriptRelocation | undefined;
+		let strandedTranscripts: readonly string[] | undefined;
+		let filesMoved = false;
 		// Track source+dest for concurrent completed appends during relocation
 		// (see `#sessionFileRelocating`). Existence of either path decides the
 		// live write target — not a `#diskEpoch` bump, which would cancel any
@@ -2860,68 +3346,161 @@ export class SessionManager {
 					oldArtifactsDir !== null &&
 					newArtifactsDir !== null &&
 					path.resolve(oldArtifactsDir) !== path.resolve(newArtifactsDir);
-				sessionFileExisted = this.#storage.existsSync(oldSessionFile);
 				// Own the destination before moving the file into it. Taken right
 				// before the guarded block, whose failure path releases it.
 				const destinationLease = sessionPathChanged ? this.#takeLease(newSessionFile) : undefined;
 
 				let sessionMoved = false;
-				let artifactsRenamed = false;
+				const registry = this.#agentRegistry ?? AgentRegistry.global();
+				const transcripts: Array<TranscriptMove & { session: AgentSessionHandle | null }> = [];
+				const prepared: typeof transcripts = [];
+				// Parked, unregistered and nested slots, held from the preflight until the move settles.
+				const slotLeases: SessionLease[] = [];
 
 				try {
-					if (sessionFileExisted && sessionPathChanged) {
+					if (artifactPathChanged) {
+						releaseTranscriptMove = await registry.beginTranscriptMove(oldSessionFile, newSessionFile);
+						finishAdvisors = await this.#relocateAdvisorTranscripts?.(oldSessionFile, newSessionFile);
+						for (const ref of registry.list()) {
+							if (!ref.sessionFile) continue;
+							const relative = relativePathWithinNormalizedRoot(oldArtifactsDir, ref.sessionFile);
+							if (!relative) continue;
+							transcripts.push({
+								source: ref.sessionFile,
+								destination: path.join(newArtifactsDir, relative),
+								session: ref.session,
+							});
+						}
+						const results = await Promise.allSettled(
+							transcripts.map(async file => {
+								if (!file.session?.prepareTranscriptRelocation) return;
+								await file.session.prepareTranscriptRelocation(file.source, file.destination);
+								prepared.push(file);
+							}),
+						);
+						for (const result of results) {
+							if (result.status === "rejected") throw result.reason;
+						}
+					}
+					// Every check that can refuse the move runs here, before any
+					// physical change, so a refusal changes nothing: the root's
+					// source and destination owners, each transcript slot at the
+					// destination, then a destination lease on every slot (live,
+					// parked, unregistered and nested), held until commit so no
+					// other process can open one between this check and the move.
+					// What follows can fail only on I/O.
+					if (sessionPathChanged) {
 						// The drain awaited: re-check that both paths still hold the
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
+					}
+					let artifactsToMove = false;
+					if (artifactPathChanged) {
+						try {
+							artifactsToMove = (await fs.promises.stat(oldArtifactsDir)).isDirectory();
+						} catch (err) {
+							if (!isEnoent(err)) throw err;
+						}
+						const slots = await assertArtifactsRelocatable(oldArtifactsDir, newArtifactsDir, transcripts);
+						const live = new Set(prepared.map(file => file.destination));
+						const claims = await Promise.allSettled([
+							...prepared.map(file => file.session?.claimRelocatedTranscript(file.destination)),
+							...[...slots]
+								.filter(slot => !live.has(slot))
+								.map(async slot => {
+									const lease = this.#storage.acquireSessionLease?.(slot, { create: false });
+									if (lease) slotLeases.push(lease);
+								}),
+						]);
+						for (const result of claims) {
+							if (result.status === "rejected") throw result.reason;
+						}
+						assertSlotsFree(newArtifactsDir, slots);
+					}
+
+					// Decided synchronously, so no root write can land between this
+					// check and the flag that routes writes. A lazy root that became
+					// real during the preflight moves; one still absent at both
+					// paths takes its first write at the destination, as on base.
+					sessionFileExisted = this.#storage.existsSync(oldSessionFile);
+					if (this.#sessionFileRelocating) this.#sessionFileRelocating.renaming = true;
+					if (sessionFileExisted && sessionPathChanged) {
+						// Like base, this may replace an inactive copy of this same
+						// journal at the destination; the move is committed to by now.
 						try {
 							await fs.promises.rename(oldSessionFile, newSessionFile);
 						} catch (error) {
 							if (!isFsError(error) || error.code !== "EXDEV") throw error;
-							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
 							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
 						}
 						sessionMoved = true;
 					}
 
-					if (artifactPathChanged) {
-						let artifactStat: fs.Stats | null = null;
-						try {
-							artifactStat = await fs.promises.stat(oldArtifactsDir);
-						} catch (err) {
-							if (!isEnoent(err)) throw err;
-						}
-						if (artifactStat?.isDirectory()) {
-							// Only a whole-directory rename can be undone by renaming back;
-							// a merge leaves the rollback below to the session file alone.
-							artifactsRenamed =
-								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
-						}
+					if (artifactsToMove && oldArtifactsDir && newArtifactsDir) {
+						await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir, transcripts);
 					}
 				} catch (err) {
 					destinationLease?.release();
-					if (artifactsRenamed && oldArtifactsDir && newArtifactsDir) {
-						try {
-							await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
-						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
-						}
-					}
-
-					if (sessionMoved) {
-						try {
+					for (const lease of slotLeases) lease.release();
+					try {
+						if (sessionMoved) {
 							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								try {
+									await fs.promises.rename(newSessionFile, oldSessionFile);
+								} catch (error) {
+									if (!isFsError(error) || error.code !== "EXDEV") throw error;
+									await moveFileAcrossDevices(newSessionFile, oldSessionFile);
+								}
+							} catch (rollbackErr) {
+								throw new Error(
+									`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+								);
 							}
-						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
+						}
+					} finally {
+						// Only I/O after the preflight reaches here: a transcript that
+						// could not be put back stays at the destination, and its
+						// writer and any advisor route follow it there.
+						const stranded = transcripts.filter(file => file.atDestination);
+						if (stranded.length && oldArtifactsDir) {
+							strandedTranscripts = stranded.map(file => file.source);
+							logger.warn("Failed session move left transcripts at the destination", {
+								source: oldArtifactsDir,
+								destination: newArtifactsDir,
+								stranded: strandedTranscripts,
+							});
+							for (const file of stranded) {
+								// Never through a symlinked folder: restoration refuses those too.
+								try {
+									const folder = path.dirname(file.source);
+									if (
+										fs.lstatSync(oldArtifactsDir).isSymbolicLink() ||
+										fs.realpathSync(folder) !==
+											path.join(fs.realpathSync(oldArtifactsDir), path.relative(oldArtifactsDir, folder))
+									) {
+										throw new Error("Transcript source traverses a symlink");
+									}
+									fs.writeFileSync(strandedTranscriptRoutePath(file.source), file.destination, { flag: "wx" });
+								} catch (error) {
+									logger.warn("Could not record a stranded transcript's route", {
+										transcript: file.destination,
+										error: String(error),
+									});
+								}
+							}
+						}
+						await Promise.allSettled(
+							prepared.map(file =>
+								file.session?.finishTranscriptRelocation(
+									file.destination,
+									file.atDestination === true,
+									strandedTranscripts,
+								),
+							),
+						);
+						for (const file of transcripts) {
+							if (file.atDestination) registry.rebaseSessionFiles(file.source, file.destination, true);
 						}
 					}
 
@@ -2933,8 +3512,27 @@ export class SessionManager {
 						...new Set([...(this.#header.previousSessionFiles ?? []), path.resolve(oldSessionFile)]),
 					];
 				}
+				// Destination claims are already verified. A worker lost during commit
+				// cannot put the bytes back; finish the workspace move and report that
+				// worker separately instead of presenting a half-move as a refusal.
+				const finished = await Promise.allSettled(
+					prepared.map(file => file.session?.finishTranscriptRelocation(file.destination, true)),
+				);
+				for (const [index, result] of finished.entries()) {
+					if (result.status === "rejected") {
+						logger.warn("Could not notify a descendant of its committed transcript move", {
+							transcript: prepared[index]?.destination,
+							error: String(result.reason),
+						});
+					}
+				}
+				for (const lease of slotLeases) lease.release();
+				// Source lease gates stay where they are: on `flock(2)` platforms
+				// removing one would let two writers hold the same path. An old
+				// artifacts directory holding only those gates is left behind.
 
 				this.#sessionFile = newSessionFile;
+				filesMoved = sessionPathChanged;
 				if (destinationLease) this.#adoptLease(destinationLease);
 				// The freshness expectation must describe the NEW path. A successful
 				// rename carried this manager's tracked bytes to `newSessionFile`, so
@@ -2946,6 +3544,9 @@ export class SessionManager {
 				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
+				// An advisor can refresh its registry ref on its home worker as the
+				// move settles. Rebase after those homes point at their new files.
+				if (sessionPathChanged) registry.rebaseSessionFiles(oldSessionFile, newSessionFile);
 				this.#journal.state();
 			}
 
@@ -2982,6 +3583,8 @@ export class SessionManager {
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} finally {
 			this.#sessionFileRelocating = null;
+			finishAdvisors?.(filesMoved, strandedTranscripts);
+			releaseTranscriptMove?.();
 			// The destination is ours or untouched now.
 			destination?.release();
 		}
@@ -3111,6 +3714,7 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#transcriptRelocation) await this.#transcriptRelocation.done;
 		await this.#scheduleDiskWork(async () => {
 			if (this.#writer?.isOpen()) await this.#writer.flush();
 		});
@@ -3139,7 +3743,9 @@ export class SessionManager {
 			if (writerError) throw writerError;
 			return;
 		}
-		this.#rewriteSynchronously();
+		// Durable even while a parent's relocation fences ordinary writes: the
+		// process-exit record relies on this returning with the bytes written.
+		this.#rewriteSynchronously(true);
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
@@ -3198,6 +3804,7 @@ export class SessionManager {
 	/** Flush, then close the append writer and release the session lease. */
 	async close(): Promise<void> {
 		if (!this.#persist) return;
+		if (this.#transcriptRelocation) await this.#transcriptRelocation.done;
 		try {
 			// Closing gives up this process's ownership claim; a later write reclaims it.
 			const claim = this.#sessionClaim;
@@ -5058,7 +5665,7 @@ export class SessionManager {
  * lease, so a failed setup never keeps the transcript locked against other
  * processes for the rest of this process's life.
  */
-export class PendingSessionManager implements Disposable {
+export class PendingSessionManager implements Disposable, AsyncDisposable {
 	#manager: SessionManager | undefined;
 
 	constructor(manager: SessionManager) {
@@ -5071,10 +5678,14 @@ export class PendingSessionManager implements Disposable {
 	}
 
 	[Symbol.dispose](): void {
+		void this[Symbol.asyncDispose]();
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
 		const manager = this.#manager;
 		if (!manager) return;
 		this.#manager = undefined;
-		void manager.close().catch(error => {
+		await manager.close().catch(error => {
 			logger.warn("Failed to close an abandoned session manager", { error: String(error) });
 		});
 	}

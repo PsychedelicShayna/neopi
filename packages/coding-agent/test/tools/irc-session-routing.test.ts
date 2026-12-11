@@ -347,18 +347,27 @@ describe("session-addressed IRC", () => {
 	it("routes direct and everyone IRC to a file-backed child across /move and its later grandchild", async () => {
 		using temp = TempDir.createSync("irc-session-move-");
 		const manager = SessionManager.create(temp.path(), temp.join("before"));
+		const child = SessionManager.create(temp.path(), path.join(manager.getArtifactsDir()!, "nested"));
 		const { bus, registry, root, send, list } = fixture(undefined, manager);
+		manager.setAgentRegistry(registry);
 		const deliverIrcMessage = vi.fn(async (_message: IrcMessage) => "injected" as const);
 		try {
 			await manager.ensureOnDisk();
-			const sessionFile = await persistChildTranscript(manager, "nested");
+			await child.ensureOnDisk();
+			const sessionFile = child.getSessionFile()!;
 			registry.register({
 				id: "Child",
 				kind: "sub",
 				displayName: "Child",
 				parentId: root.id,
 				sessionFile,
-				session: { deliverIrcMessage } as unknown as AgentSessionHandle,
+				session: {
+					sessionManager: child,
+					deliverIrcMessage,
+					prepareTranscriptRelocation: child.prepareTranscriptRelocation.bind(child),
+					claimRelocatedTranscript: child.claimRelocatedTranscript.bind(child),
+					finishTranscriptRelocation: child.finishTranscriptRelocation.bind(child),
+				} as unknown as AgentSessionHandle,
 			});
 			const origin: SessionIrcOrigin = { ...peer, actingId: peer.primaryId, role: "primary" };
 			const payload = { actingId: peer.primaryId, to: root.id, body: "Hello" };
@@ -387,8 +396,7 @@ describe("session-addressed IRC", () => {
 			bus.setSessionTransport(root, { send, list });
 			await exercise("after");
 
-			// The retained child still allocates below the artifact path it opened before /move.
-			const grandchild = SessionManager.create(temp.path(), sessionFile.slice(0, -".jsonl".length));
+			const grandchild = SessionManager.create(temp.path(), child.getArtifactsDir()!);
 			try {
 				await grandchild.ensureOnDisk();
 				const deliver = vi.fn(async (_message: IrcMessage) => "injected" as const);
@@ -405,6 +413,7 @@ describe("session-addressed IRC", () => {
 				await grandchild.close();
 			}
 		} finally {
+			await child.close();
 			await manager.close();
 		}
 	});

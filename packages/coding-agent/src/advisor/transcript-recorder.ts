@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -5,6 +6,7 @@ import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
+import { artifactsDirectoryFor, strandedTranscriptRoutePath } from "../session/session-paths";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /**
@@ -53,6 +55,46 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * scan (#10129).
 	 */
 	providersBySlug?: Map<string, Set<string>>;
+}
+
+/** On a partial rollback, the old paths of journals that stayed at the destination. */
+export type FinishAdvisorTranscriptRelocation = (ownerMoved: boolean, stranded?: readonly string[]) => void;
+
+/** Owner transcript move in flight: session dirs (owner path minus `.jsonl`) and its outcome. */
+interface TranscriptRelocation {
+	from: string | undefined;
+	to: string | undefined;
+	moved: boolean;
+	pinnedFile?: string;
+}
+
+/** Rebase `file` from directory `from` onto `to`; unrelated paths are returned unchanged. */
+function rebasePath(file: string, from: string | undefined, to: string | undefined): string {
+	if (!from || !to) return file;
+	if (file === from) return to;
+	return file.startsWith(from + path.sep) ? to + file.slice(from.length) : file;
+}
+
+/** Update retained journal routes even when no recorder for that advisor is currently enabled. */
+export function relocatePinnedAdvisorJournals(
+	journals: Map<string, string>,
+	source: string,
+	destination: string,
+	ownerMoved: boolean,
+	stranded?: readonly string[],
+): void {
+	if (!journals.size) return;
+	const from = artifactsDirectoryFor(source);
+	const to = artifactsDirectoryFor(destination);
+	if (!from || !to) return;
+	for (const [logical, actual] of [...journals]) {
+		if (path.dirname(logical) !== from) continue;
+		const nextLogical = ownerMoved ? rebasePath(logical, from, to) : logical;
+		const journalMoved = stranded === undefined ? ownerMoved : stranded.includes(actual);
+		const nextActual = journalMoved ? rebasePath(actual, from, to) : actual;
+		journals.delete(logical);
+		if (nextLogical !== nextActual) journals.set(nextLogical, nextActual);
+	}
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -187,6 +229,8 @@ export class AdvisorTranscriptRecorder {
 	#replayCursor = 0;
 	/** Target file {@link #replayWindow} belongs to; a switch starts a fresh window. */
 	#windowFile: string | undefined;
+	/** Active owner-transcript move; records captured while set are fenced and retargeted on commit. */
+	#relocation: TranscriptRelocation | undefined;
 
 	/**
 	 * @param filename Transcript filename within the session dir. Defaults to
@@ -195,12 +239,18 @@ export class AdvisorTranscriptRecorder {
 	 * @param after Optional barrier the queue starts behind — used on the advisor
 	 *   on→off→on toggle so a fresh recorder's first `open` waits for the prior
 	 *   recorder's `close` and the two never hold the same file at once.
+	 * @param relocatedJournals Maps exact logical paths to the actual journal after a partial
+	 *   rollback. The owning session shares it with any replacement recorder.
 	 */
+	/** Journals with no route on disk as of the last check; cleared when a move settles. */
+	readonly #unroutedJournals = new Set<string>();
+
 	constructor(
 		private readonly resolveSessionFile: () => string | undefined,
 		private readonly resolveCwd: () => string,
 		filename: string = ADVISOR_TRANSCRIPT_FILENAME,
 		after?: Promise<unknown>,
+		private readonly relocatedJournals?: Map<string, string>,
 	) {
 		this.#filename = filename;
 		this.#queue = after
@@ -233,7 +283,11 @@ export class AdvisorTranscriptRecorder {
 			default:
 				return;
 		}
-		const file = this.targetFile();
+		const relocation = this.#relocation;
+		let file = this.targetFile();
+		// Mid-move the owner may already resolve to the destination; capture the
+		// source form so a rollback keeps the record where the transcript stays.
+		if (file && relocation && file !== relocation.pinnedFile) file = rebasePath(file, relocation.to, relocation.from);
 		if (!file) return;
 		// A new target file starts a fresh replay window: positions from the prior
 		// session's turns must never suppress the new file's first delta.
@@ -266,13 +320,16 @@ export class AdvisorTranscriptRecorder {
 		}
 		const cwd = this.resolveCwd();
 		this.#enqueue(async () => {
-			if (file !== this.#file) {
+			// Retarget only when this record was captured during a committed move:
+			// a `/new` or switch target outside the moved session dir is unchanged.
+			const target = relocation?.moved ? rebasePath(file, relocation.from, relocation.to) : file;
+			if (target !== this.#file) {
 				await this.#closeManager();
-				this.#manager = await SessionManager.open(file, undefined, undefined, {
+				this.#manager = await SessionManager.open(target, undefined, undefined, {
 					initialCwd: cwd,
 					suppressBreadcrumb: true,
 				});
-				this.#file = file;
+				this.#file = target;
 			}
 			this.#manager?.appendMessage(persisted);
 		});
@@ -300,7 +357,30 @@ export class AdvisorTranscriptRecorder {
 	targetFile(): string | undefined {
 		const sessionFile = this.resolveSessionFile();
 		if (!sessionFile?.endsWith(JSONL_SUFFIX)) return undefined;
-		return path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
+		const logicalFile = path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
+		const routed = this.relocatedJournals?.get(logicalFile);
+		if (routed) return routed;
+		if (this.#unroutedJournals.has(logicalFile)) return logicalFile;
+		// A failed move that could not put this journal back left a route on
+		// disk; a revived owner has no in-memory one. Trust it only while it
+		// names a journal of this same advisor that still exists.
+		let stranded: string;
+		try {
+			stranded = readFileSync(strandedTranscriptRoutePath(logicalFile), "utf8");
+		} catch {
+			// Routes appear only when a move fails; check again after the next one.
+			this.#unroutedJournals.add(logicalFile);
+			return logicalFile;
+		}
+		if (
+			!path.isAbsolute(stranded) ||
+			path.basename(stranded) !== this.#filename ||
+			!statSync(stranded, { throwIfNoEntry: false })?.isFile()
+		) {
+			return logicalFile;
+		}
+		this.relocatedJournals?.set(logicalFile, stranded);
+		return stranded;
 	}
 
 	/** Discard replay identity for a failed batch that will not be retried. */
@@ -320,6 +400,61 @@ export class AdvisorTranscriptRecorder {
 			await release;
 		});
 		return ready.promise;
+	}
+
+	/**
+	 * Fence writes for an owner transcript move from `source` to `destination`
+	 * (owner session-file paths). Resolves once every record accepted so far is
+	 * written and the writer closed; records accepted afterwards stay queued until
+	 * the returned commit runs, then land in the destination when `moved` and in
+	 * the source otherwise. Replay identity follows the move. Commit is idempotent
+	 * and MUST be called to release the fence.
+	 */
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<FinishAdvisorTranscriptRelocation> {
+		const from = source.endsWith(JSONL_SUFFIX) ? source.slice(0, -JSONL_SUFFIX.length) : undefined;
+		const to = destination.endsWith(JSONL_SUFFIX) ? destination.slice(0, -JSONL_SUFFIX.length) : undefined;
+		const logicalSource = from && path.join(from, this.#filename);
+		const logicalDestination = to && path.join(to, this.#filename);
+		const relocation: TranscriptRelocation = {
+			from,
+			to,
+			moved: false,
+			pinnedFile: logicalSource ? this.relocatedJournals?.get(logicalSource) : undefined,
+		};
+		const gate = Promise.withResolvers<void>();
+		const drained = Promise.withResolvers<void>();
+		this.#enqueue(async () => {
+			try {
+				await this.#closeManager();
+			} finally {
+				drained.resolve();
+			}
+			await gate.promise;
+		});
+		this.#relocation = relocation;
+		let released = false;
+		const commit: FinishAdvisorTranscriptRelocation = (ownerMoved, stranded) => {
+			if (released) return;
+			released = true;
+			this.#unroutedJournals.clear();
+			const sourceFile = relocation.pinnedFile ?? logicalSource;
+			relocation.moved = stranded === undefined ? ownerMoved : !!sourceFile && stranded.includes(sourceFile);
+			const actualFile =
+				sourceFile && (relocation.moved ? rebasePath(sourceFile, relocation.from, relocation.to) : sourceFile);
+			const logicalFile = ownerMoved ? logicalDestination : logicalSource;
+			if (logicalSource && logicalSource !== logicalFile) this.relocatedJournals?.delete(logicalSource);
+			if (logicalFile && this.relocatedJournals) {
+				if (actualFile && actualFile !== logicalFile) this.relocatedJournals.set(logicalFile, actualFile);
+				else this.relocatedJournals.delete(logicalFile);
+			}
+			if (this.#relocation === relocation) this.#relocation = undefined;
+			if (relocation.moved && this.#windowFile) {
+				this.#windowFile = rebasePath(this.#windowFile, relocation.from, relocation.to);
+			}
+			gate.resolve();
+		};
+		await drained.promise;
+		return commit;
 	}
 
 	#clearReplayWindow(): void {

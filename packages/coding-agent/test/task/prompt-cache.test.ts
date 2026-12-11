@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -11,13 +12,17 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isCurrentSessionRosterRef } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
+import * as structuredSubagent from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 
@@ -572,6 +577,7 @@ describe("task sibling prompt-cache routing", () => {
 		if (!optedModel) throw new Error("Model missing from offline catalog fixture: opencode-go/gpt-6-luna");
 		const sessionSettings = Settings.isolated({
 			"async.enabled": false,
+			"task.maxRecursionDepth": 3,
 			"task.structured": true,
 			"marketplace.autoUpdate": "off",
 			"compaction.enabled": false,
@@ -590,6 +596,7 @@ describe("task sibling prompt-cache routing", () => {
 					description: "Review",
 					systemPrompt: "Review the assignment.",
 					source: "bundled",
+					spawns: "*",
 				},
 			],
 			projectAgentsDir: null,
@@ -604,11 +611,15 @@ describe("task sibling prompt-cache routing", () => {
 		});
 		const chatMock = createMockModel({ handler: { content: [{ type: "text", text: "Review complete." }] } });
 		let inTaskExecute = false;
+		let beforeRequest: (() => Promise<void>) | undefined;
 		const realSettingsStream = settingsStream.createSettingsAwareStreamFn;
 		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slowMode) =>
 			realSettingsStream(
 				settings,
 				async (model, context, options) => {
+					const hook = beforeRequest;
+					beforeRequest = undefined;
+					await hook?.();
 					const cacheOptions = {
 						sessionId: options?.sessionId,
 						promptCacheKey: options?.promptCacheKey,
@@ -675,8 +686,276 @@ describe("task sibling prompt-cache routing", () => {
 			createParent,
 			runTask,
 			childFor,
+			beforeNextRequest: (hook: () => Promise<void>) => {
+				beforeRequest = hook;
+			},
 		};
 	}
+
+	it("keeps a live Task tree's transcripts and roster together across /move and rollback", async () => {
+		using directory = TempDir.createSync("@omp-task-transcript-move-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			const manager = root.sessionManager;
+			await manager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const registry = AgentRegistry.global();
+			const childRef = registry.get(child.getAgentId()!)!;
+			const oldRoot = manager.getArtifactsDir()!;
+			const oldChild = child.sessionManager.getSessionFile()!;
+			const before = manager.captureState();
+
+			const project = directory.join("project");
+			fs.mkdirSync(project);
+			const moved = fs.promises.rename.bind(fs.promises);
+			const oldRootFile = manager.getSessionFile()!;
+			let flushedDuringMove: string | undefined;
+			// Live descendants claim their destinations first, so the artifacts
+			// merge rather than rename; hook the root journal's rename instead.
+			// The child is fenced there, yet its flushSync must reach the disk.
+			const rename = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				await moved(source, destination);
+				if (source === oldRootFile) {
+					child.sessionManager.appendCustomEntry("during-move", "exactly once");
+					child.sessionManager.flushSync();
+					flushedDuringMove = await Bun.file(oldChild).text();
+				}
+			});
+			try {
+				await manager.moveTo(project, directory.join("after"));
+			} finally {
+				rename.mockRestore();
+			}
+			expect(flushedDuringMove).toContain('"during-move"');
+			await child.prompt("Child wrote after the move.");
+			await runTask(child.getToolByName("task") as TaskTool, "Grandchild");
+			const grandchild = childFor(requests.at(-1)?.sessionId);
+			const grandchildRef = registry.get(grandchild.getAgentId()!)!;
+
+			const newRoot = manager.getArtifactsDir()!;
+			const newChild = path.join(newRoot, path.relative(oldRoot, oldChild));
+			const newGrandchild = path.join(newChild.slice(0, -".jsonl".length), `${grandchildRef.id}.jsonl`);
+			const checkPaths = (childFile: string, grandchildFile: string) => {
+				const rootFile = manager.getSessionFile()!;
+				for (const [ref, session, file] of [
+					[childRef, child, childFile],
+					[grandchildRef, grandchild, grandchildFile],
+				] as const) {
+					expect(ref.sessionFile).toBe(file);
+					expect(ref.ownerSessionFile).toBe(rootFile);
+					expect(isCurrentSessionRosterRef(ref, rootFile)).toBe(true);
+					expect(session.sessionManager.getSessionFile()).toBe(file);
+				}
+			};
+			// A refused or failed move may leave destination lease gates, which
+			// stay in place by design; nothing else may be left there.
+			const leftAtDestination = () =>
+				fs.existsSync(newRoot)
+					? fs
+							.readdirSync(newRoot, { recursive: true, withFileTypes: true })
+							.filter(entry => entry.isFile() && !/\.lease(?:\.os)?$/.test(entry.name))
+							.map(entry => entry.name)
+					: [];
+			const readTranscript = async (file: string) => Bun.JSONL.parse(await Bun.file(file).text()) as SessionEntry[];
+			const userMessages = async (file: string) =>
+				(await readTranscript(file)).flatMap(entry => {
+					if (entry.type !== "message" || entry.message.role !== "user") return [];
+					const content = entry.message.content;
+					return typeof content === "string"
+						? [content]
+						: content.flatMap(part => (part.type === "text" ? [part.text] : []));
+				});
+			checkPaths(newChild, newGrandchild);
+			expect(await userMessages(newChild)).toEqual([
+				expect.stringContaining("Review Child."),
+				"Child wrote after the move.",
+			]);
+			expect(await userMessages(newGrandchild)).toEqual([expect.stringContaining("Review Grandchild.")]);
+			expect(
+				(await readTranscript(newChild)).filter(
+					entry => entry.type === "custom" && entry.customType === "during-move",
+				),
+			).toHaveLength(1);
+			expect(fs.existsSync(oldRoot)).toBe(false);
+
+			const reachedAllocation = Promise.withResolvers<void>();
+			const reserve = registry.reserveSubagentTranscript.bind(registry);
+			const allocation = vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((id, file) => {
+				const reservation = reserve(id, file);
+				if (id === childRef.id) reachedAllocation.resolve();
+				return reservation;
+			});
+			let concurrentSpawn: Promise<void> | undefined;
+			const movedRootFile = manager.getSessionFile()!;
+			const rollbackRename = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				await moved(source, destination);
+				if (source === movedRootFile) {
+					concurrentSpawn = runTask(child.getToolByName("task") as TaskTool, "Concurrent");
+					await Promise.race([reachedAllocation.promise, concurrentSpawn]);
+				}
+			});
+			try {
+				await manager.rollbackMove(before);
+			} finally {
+				rollbackRename.mockRestore();
+				allocation.mockRestore();
+			}
+			await concurrentSpawn;
+			const concurrent = childFor(requests.at(-1)?.sessionId);
+			expect(concurrent.sessionManager.getSessionFile()).toBe(
+				path.join(oldChild.slice(0, -".jsonl".length), `${concurrent.getAgentId()}.jsonl`),
+			);
+			await child.prompt("Child wrote after rollback.");
+			await grandchild.prompt("Grandchild wrote after rollback.");
+			const oldGrandchild = path.join(oldRoot, path.relative(newRoot, newGrandchild));
+			checkPaths(oldChild, oldGrandchild);
+			expect(await userMessages(oldChild)).toEqual([
+				expect.stringContaining("Review Child."),
+				"Child wrote after the move.",
+				"Child wrote after rollback.",
+			]);
+			expect(await userMessages(oldGrandchild)).toEqual([
+				expect.stringContaining("Review Grandchild."),
+				"Grandchild wrote after rollback.",
+			]);
+			expect(fs.existsSync(newRoot)).toBe(false);
+
+			// Every refusal is checked before the root journal moves; an I/O
+			// failure moving the artifacts afterwards rolls the root back.
+			const rejectMove = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				if (source === oldRoot) {
+					grandchild.sessionManager.appendCustomEntry("during-failed-move", "exactly once");
+					throw Object.assign(new Error("artifact move denied"), { code: "EACCES" });
+				}
+				await moved(source, destination);
+			});
+			try {
+				await expect(manager.moveTo(project, directory.join("after"))).rejects.toThrow("artifact move denied");
+			} finally {
+				rejectMove.mockRestore();
+			}
+			checkPaths(oldChild, oldGrandchild);
+			expect(
+				(await readTranscript(oldGrandchild)).filter(
+					entry => entry.type === "custom" && entry.customType === "during-failed-move",
+				),
+			).toHaveLength(1);
+			expect(leftAtDestination()).toEqual([]);
+
+			const acquireLease = FileSessionStorage.prototype.acquireSessionLease;
+			const denyLease = vi
+				.spyOn(FileSessionStorage.prototype, "acquireSessionLease")
+				.mockImplementation(function (this: FileSessionStorage, file) {
+					if (file === newChild) {
+						// A local:// reader can recreate the vacated spill directory
+						// before a failed destination lease claim triggers rollback.
+						fs.mkdirSync(path.join(oldRoot, "local"), { recursive: true });
+						throw new Error("destination child transcript lease denied");
+					}
+					return acquireLease.call(this, file);
+				});
+			try {
+				await expect(manager.moveTo(project, directory.join("after"))).rejects.toThrow(
+					"destination child transcript lease denied",
+				);
+			} finally {
+				denyLease.mockRestore();
+			}
+			expect(manager.getSessionFile()).toBe(before.sessionFile);
+			checkPaths(oldChild, oldGrandchild);
+			expect(fs.existsSync(oldChild)).toBe(true);
+			expect(leftAtDestination()).toEqual([]);
+			expect(fs.existsSync(path.join(oldRoot, "local"))).toBe(true);
+			await child.prompt("Still writing after a denied destination lease.");
+			expect((await userMessages(oldChild)).at(-1)).toBe("Still writing after a denied destination lease.");
+
+			// The exit record a disposing descendant writes while fenced must be
+			// on disk when flushSync returns, and land exactly once after replay.
+			const exitRecords = async (file: string) =>
+				(await readTranscript(file)).filter(
+					entry => entry.type === "custom" && entry.customType === "session_exit",
+				);
+			let disposal: Promise<void> | undefined;
+			let exitsDuringMove: number | undefined;
+			const exitDuringMove = vi.spyOn(fs.promises, "rename").mockImplementation(async (source, destination) => {
+				await moved(source, destination);
+				if (source === before.sessionFile) {
+					disposal = child.dispose();
+					exitsDuringMove = (await exitRecords(oldChild)).length;
+				}
+			});
+			try {
+				await manager.moveTo(project, directory.join("after"));
+			} finally {
+				exitDuringMove.mockRestore();
+			}
+			await disposal;
+			expect(exitsDuringMove).toBe(1);
+			expect(await exitRecords(newChild)).toHaveLength(1);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it("publishes a one-shot result beside its moved parent after relocations during and after the run", async () => {
+		using directory = TempDir.createSync("@omp-task-one-shot-move-");
+		const { authStorage, initialModel, createParent, beforeNextRequest } = await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			const manager = root.sessionManager;
+			await manager.ensureOnDisk();
+			const spawnRoot = manager.getArtifactsDir()!;
+			const registry = AgentRegistry.global();
+			for (const project of ["first", "second"]) fs.mkdirSync(directory.join(project));
+
+			let childId: string | undefined;
+			let midRunRoot: string | undefined;
+			beforeNextRequest(async () => {
+				childId = registry.list().find(ref => ref.kind === "sub")?.id;
+				await manager.moveTo(directory.join("first"), directory.join("first-sessions"));
+				midRunRoot = manager.getArtifactsDir()!;
+			});
+			// The one-shot child has left the registry by the time its result is
+			// published; move the parent again in exactly that window.
+			let lateMove: Promise<void> | undefined;
+			const reserve = registry.reserveSubagentTranscript.bind(registry);
+			vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((id, file) => {
+				if (!childId || registry.get(childId) || lateMove) return reserve(id, file);
+				lateMove = manager.moveTo(directory.join("second"), directory.join("second-sessions"));
+				return lateMove.then(() => reserve(id, file));
+			});
+			// The real Task call, as a one-shot helper like eval's agent().
+			const runStructured = structuredSubagent.runStructuredSubagent;
+			vi.spyOn(structuredSubagent, "runStructuredSubagent").mockImplementation(request =>
+				runStructured({ ...request, keepAlive: false }),
+			);
+
+			const task = root.getToolByName("task") as TaskTool;
+			const response = await task.execute("OneShot", { name: "OneShot", task: "Review OneShot." });
+			const result = response.details?.results[0];
+			if (!result) throw new Error(`Expected a Task result: ${JSON.stringify(response)}`);
+
+			expect(result.exitCode, JSON.stringify(result)).toBe(0);
+			expect(childId).toBe(result.id);
+			expect(midRunRoot).toBeDefined();
+			expect(lateMove).toBeDefined();
+			expect(registry.get(result.id)).toBeUndefined();
+			const finalRoot = manager.getArtifactsDir()!;
+			expect(finalRoot).not.toBe(midRunRoot);
+			expect(result.outputPath).toBe(path.join(finalRoot, `${result.id}.md`));
+			expect(await Bun.file(result.outputPath!).text()).toBe("Review complete.");
+			expect(fs.existsSync(path.join(finalRoot, `${result.id}.jsonl`))).toBe(true);
+			expect(fs.existsSync(spawnRoot)).toBe(false);
+			expect(fs.existsSync(midRunRoot!)).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
 
 	// The executor seeds the sibling family candidate from the nonempty parent
 	// lineage once the child session exists; the per-request policy gate then

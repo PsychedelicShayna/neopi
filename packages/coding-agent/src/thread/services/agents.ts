@@ -148,6 +148,10 @@ export class MainSessionBridge {
 	 * the worker can unsubscribe without a round trip of its own.
 	 */
 	track(stop: () => void): () => void {
+		if (this.exited.signal.aborted) {
+			stop();
+			throw this.exited.signal.reason;
+		}
 		return trackWorkerSubscription(this.#subscriptions, stop);
 	}
 
@@ -256,6 +260,11 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
+		prepareTranscriptRelocation: (_bridge, session, source, destination) =>
+			session.prepareTranscriptRelocation(source, destination),
+		claimRelocatedTranscript: (_bridge, session, destination) => session.claimRelocatedTranscript(destination),
+		finishTranscriptRelocation: (_bridge, session, destination, moved, stranded) =>
+			session.finishTranscriptRelocation(destination, moved, stranded),
 		setSubagentThinkingLevel: (_bridge, session, level) => session.setSubagentThinkingLevel(level),
 		cycleSubagentThinkingLevel: (_bridge, session) => session.cycleSubagentThinkingLevel(),
 		setSubagentModel: (_bridge, session, model, thinkingLevel) => session.setSubagentModel(model, thinkingLevel),
@@ -280,6 +289,15 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 		attachSession: (registry, id, session, sessionFile, expected) =>
 			registry.attachSession(id, session, sessionFile, expected),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
+		beginTranscriptMove: async (registry, source, destination) =>
+			bridge.track(await registry.beginTranscriptMove(source, destination)),
+		reserveSubagentTranscript: async (registry, parentId, parentFile) => {
+			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile);
+			return { ...reservation, release: bridge.track(reservation.release) };
+		},
+		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
+		rebaseSessionFiles: (registry, source, destination, onlyTranscript) =>
+			registry.rebaseSessionFiles(source, destination, onlyTranscript),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),

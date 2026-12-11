@@ -170,9 +170,10 @@ export function createPersistedSubagentReviverFactory(
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
 	return async ref => {
-		const sessionFile = ref.sessionFile;
-		if (!sessionFile) return undefined;
-		const peek = await SessionManager.peekSessionInit(sessionFile);
+		if (!ref.sessionFile) return undefined;
+		const reservation = await registry.reserveSubagentTranscript(ref.id, ref.sessionFile);
+		const sessionFile = reservation.parentFile;
+		const peek = await SessionManager.peekSessionInit(sessionFile).finally(reservation.release);
 		// No persisted contract (pre-session_init file) or the recorded workspace
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
@@ -237,8 +238,12 @@ export function createPersistedSubagentReviverFactory(
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
-	const { sessionFile, taskDepth } = spec;
+	const { taskDepth } = spec;
 	const registry = AgentRegistry.global();
+	const reservation = await registry.reserveSubagentTranscript(spec.id, expectedRef.sessionFile ?? spec.sessionFile);
+	using transcriptLocation = new DisposableStack();
+	transcriptLocation.defer(reservation.release);
+	const sessionFile = reservation.parentFile;
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
 	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
@@ -259,7 +264,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
-	using pendingManager = new PendingSessionManager(reopened);
+	await using pendingManager = new PendingSessionManager(reopened);
 	const thinkingOptions = restoredSubagentThinkingOptions(reopened);
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
@@ -495,6 +500,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpToolScope: mcpFollower?.scope,
 					}),
 		}));
+		transcriptLocation.dispose();
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;
@@ -557,6 +563,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		return session;
 	} catch (error) {
 		mcpFollower?.dispose();
+		using cleanup = new DisposableStack();
+		const held = await registry.reserveSubagentTranscript(ref.id, reopened.getSessionFile() ?? sessionFile);
+		cleanup.defer(held.release);
 		// Leave the exact parked generation retriable after any partial initialization failure.
 		if (registry.get(ref.id) === expectedRef && expectedRef.session === session) {
 			registry.detachSession(ref.id, session);

@@ -17,7 +17,13 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
-import { acquireSessionLease, inspectSessionLease, type SessionLease, type SessionLeaseHolder } from "./session-lease";
+import {
+	acquireSessionLease,
+	inspectSessionLease,
+	type SessionLease,
+	type SessionLeaseHolder,
+	type SessionLeaseOptions,
+} from "./session-lease";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
@@ -256,7 +262,7 @@ export interface SessionStorage {
 	 *
 	 * @throws SessionInUseError when another live process holds it.
 	 */
-	acquireSessionLease?(sessionPath: string): SessionLease;
+	acquireSessionLease?(sessionPath: string, options?: SessionLeaseOptions): SessionLease;
 	/** Holder of the lease on `sessionPath` when another live process owns it. */
 	inspectSessionLease?(sessionPath: string): SessionLeaseHolder | undefined;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
@@ -1318,8 +1324,8 @@ export class FileSessionStorage implements SessionStorage {
 		});
 	}
 
-	acquireSessionLease(sessionPath: string): SessionLease {
-		return acquireSessionLease(sessionPath);
+	acquireSessionLease(sessionPath: string, options?: SessionLeaseOptions): SessionLease {
+		return acquireSessionLease(sessionPath, options);
 	}
 
 	inspectSessionLease(sessionPath: string): SessionLeaseHolder | undefined {

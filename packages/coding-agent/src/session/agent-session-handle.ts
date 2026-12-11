@@ -176,6 +176,22 @@ export interface AgentSessionHandle {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
+	/**
+	 * Fence transcript writes and close the append handle at `source` before a
+	 * root `/move` relocates this descendant's transcript to `destination`
+	 * (exact transcript paths; the working directory is unchanged).
+	 */
+	prepareTranscriptRelocation(source: string, destination: string): Promise<void>;
+	/** Claim the relocated file while the parent can still undo the physical move. */
+	claimRelocatedTranscript(destination: string): Promise<void>;
+	/**
+	 * End the fence opened by {@link prepareTranscriptRelocation}: repoint to
+	 * `destination` when `moved`, else resume at the unchanged source. Once it
+	 * resolves, `sessionManager.getSessionFile()` reports the result on this handle.
+	 * During a partial rollback, `stranded` identifies advisor journals that
+	 * landed at the destination independently of their owner.
+	 */
+	finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

@@ -511,6 +511,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
 				if (cancelled) return;
+				// Detach and close as one participant. If the move won, wait
+				// before hiding this writer; if park won, the move waits for close.
+				using transcript = new DisposableStack();
+				if (ref.sessionFile) {
+					const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+					transcript.defer((held instanceof Promise ? await held : held).release);
+				}
+				if (cancelled) return;
 
 				// Re-check liveness: release/unregister/replace may have raced us.
 				const live = this.#registry.get(id);
@@ -774,6 +782,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (!park.detached) park.cancel();
 			await park.promise;
 		}
+		using transcript = new DisposableStack();
+		if (ref.sessionFile) {
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			transcript.defer((held instanceof Promise ? await held : held).release);
+		}
 		// A guarded cancellation release may have yielded to an in-flight park.
 		// Revalidate after that await: ensureLive can cancel the park, retain the
 		// same ref, and start a new turn while release is suspended.
@@ -933,10 +946,19 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
 		const session = await revive(ref);
+		const disposeRejectedRevival = async () => {
+			const file = session.sessionManager?.getSessionFile?.() ?? ref.sessionFile;
+			const held = file ? await this.#registry.reserveSubagentTranscript(id, file) : undefined;
+			try {
+				await session.dispose();
+			} finally {
+				held?.release();
+			}
+		};
 		if (this.#disposed || (adopted.root && disposedRoots.has(adopted.root))) {
 			// The owning lifecycle tore down while the reviver was in flight; dispose
 			// the freshly built session instead of attaching it, and fail the waiter.
-			await session.dispose();
+			await disposeRejectedRevival();
 			throw new Error(
 				`Agent "${id}" revival aborted: its lifecycle was disposed while its persisted session was reviving.`,
 			);
@@ -946,7 +968,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// A simple reviver returned a session without claiming the parked ref;
 			// attach it here while the exact ref is still revivable.
 			if (!this.#registry.attachSession(id, session, ref.sessionFile, ref)) {
-				await session.dispose();
+				await disposeRejectedRevival();
 				throw new Error(`Agent "${id}" changed before its persisted session could attach.`);
 			}
 			liveRef = ref;
@@ -961,13 +983,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// createAgentSession may have already claimed this exact parked ref and
 			// attached the returned session. Any other state — especially an
 			// `aborted` tombstone set while revive() was in flight — is stale.
-			await session.dispose();
+			await disposeRejectedRevival();
 			throw new Error(`Agent "${id}" was replaced or became terminal while its persisted session was reviving.`);
 		}
 		adopted.ref = liveRef;
 		// Emits status_changed → "idle", which re-arms the TTL timer below.
 		if (!this.#registry.setStatus(id, "idle", liveRef)) {
-			await session.dispose();
+			await disposeRejectedRevival();
 			throw new Error(`Agent "${id}" changed before its persisted session became idle.`);
 		}
 		return session;

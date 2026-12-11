@@ -63,7 +63,9 @@ import {
 	type AdvisorSeverity,
 	type AdvisorSyncBacklog,
 	AdvisorTranscriptRecorder,
+	type FinishAdvisorTranscriptRelocation,
 	advisorTranscriptFilename,
+	relocatePinnedAdvisorJournals,
 	buildAdvisorQuarantineSourceText,
 	compareAdvisorNotes,
 	formatAdvisorBatchContent,
@@ -652,8 +654,12 @@ export class SessionAdvisors {
 	 */
 	#advisorSubscriptionSlugs = new Set<string>();
 	#advisorRecorderClosed: Promise<void> = Promise.resolve();
+	/** Maps a journal's exact logical path to its physical path after a partial rollback. */
+	readonly #relocatedAdvisorJournals = new Map<string, string>();
 	/** Holds recorder writes behind the active resume-cost byte snapshot. */
 	#advisorCostSnapshotBarrier: Promise<void> | undefined;
+	/** Owner transcript move in flight; recorders created meanwhile join its fence. */
+	#advisorTranscriptRelocation: { enlist: (recorder: AdvisorTranscriptRecorder) => void } | undefined;
 	#advisorAutoResumeSuppressed = false;
 	#advisorAdviceHeldForAbort = false;
 	#preserveAdvisorAdvice = false;
@@ -1017,6 +1023,42 @@ export class SessionAdvisors {
 				gate.resolve();
 			},
 		};
+	}
+
+	/**
+	 * Fence every recorder for an owner transcript move (owner session-file
+	 * paths). Resolves after pre-move records drain and writers close; the
+	 * returned commit releases all fences, retargeting fenced records to
+	 * `destination` only when `moved`. Recorders created before commit join.
+	 */
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<FinishAdvisorTranscriptRelocation> {
+		const prepared: Promise<FinishAdvisorTranscriptRelocation>[] = [];
+		let outcome: boolean | undefined;
+		const relocation = {
+			enlist: (recorder: AdvisorTranscriptRecorder): void => {
+				prepared.push(recorder.prepareTranscriptRelocation(source, destination));
+			},
+		};
+		this.#advisorTranscriptRelocation = relocation;
+		for (const advisor of this.#advisors) relocation.enlist(advisor.recorder);
+		// Readiness covers recorders present now plus closes already in flight (a
+		// removed recorder may still be writing). Late enrollees queue behind those
+		// closes and are only released by commit, so awaiting them would deadlock.
+		const ready = Promise.all([...prepared, this.#advisorRecorderClosed]);
+		const commitAll: FinishAdvisorTranscriptRelocation = (moved, stranded) => {
+			if (outcome !== undefined) return;
+			outcome = moved;
+			if (this.#advisorTranscriptRelocation === relocation) this.#advisorTranscriptRelocation = undefined;
+			relocatePinnedAdvisorJournals(this.#relocatedAdvisorJournals, source, destination, moved, stranded);
+			for (const commit of prepared) void commit.then(release => release(moved, stranded));
+		};
+		try {
+			await ready;
+		} catch (err) {
+			commitAll(false);
+			throw err;
+		}
+		return commitAll;
 	}
 
 	/**
@@ -2011,7 +2053,9 @@ export class SessionAdvisors {
 					this.#advisorCostSnapshotBarrier
 						? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 						: this.#advisorRecorderClosed,
+					this.#relocatedAdvisorJournals,
 				);
+			if (!previous) this.#advisorTranscriptRelocation?.enlist(recorder);
 
 			const advisorRef: ActiveAdvisor = {
 				name: advisorName,

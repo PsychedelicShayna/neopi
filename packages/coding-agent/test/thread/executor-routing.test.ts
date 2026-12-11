@@ -4,7 +4,7 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -139,6 +139,11 @@ class FakeModelServer {
 			].join("\n"),
 		);
 		return file;
+	}
+
+	/** Answer every held {@link HANG_TASK} request. */
+	releaseHangs(): void {
+		for (const release of this.#hangs.splice(0)) release();
 	}
 
 	stop(): void {
@@ -343,6 +348,17 @@ function rootSession(): AgentSession {
 	});
 	cleanups.push(() => session.dispose());
 	return session;
+}
+
+/** User-message texts persisted in a transcript, read from disk. */
+async function persistedUserTexts(file: string): Promise<string[]> {
+	const entries: unknown[] = Bun.JSONL.parse(await Bun.file(file).text());
+	return entries.flatMap(entry => {
+		if (typeof entry !== "object" || entry === null || Reflect.get(entry, "type") !== "message") return [];
+		const message: unknown = Reflect.get(entry, "message");
+		if (!isChatMessage(message) || message.role !== "user") return [];
+		return [messageText(message.content)];
+	});
 }
 
 describe("subagent runs routed into pooled workers", () => {
@@ -583,6 +599,207 @@ describe("subagent runs routed into pooled workers", () => {
 				message: "again",
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"writes a worker-homed one-shot result beside its transcript after the parent moves twice",
+		async () => {
+			const model = modelRegistry.find("fake", "fake-model");
+			if (!model) throw new Error("fake model missing from the main registry");
+			const manager = SessionManager.create(cwd, path.join(root, "one-shot-a"));
+			await manager.ensureOnDisk();
+			const rootAgent = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm }),
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				agentId: MAIN_AGENT_ID,
+			});
+			cleanups.push(() => rootAgent.dispose());
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: rootAgent,
+				sessionFile: manager.getSessionFile(),
+				status: "idle",
+			});
+			const movedCwd = path.join(root, "one-shot-moved");
+			await fs.mkdir(movedCwd);
+
+			const running = runSubprocess(
+				runOptions("OneShot", HANG_TASK, {
+					artifactsDir: manager.getArtifactsDir()!,
+					sessionFile: manager.getSessionFile()!,
+					parentAgentId: MAIN_AGENT_ID,
+					keepAlive: false,
+				}),
+			);
+			await server.hung();
+			expect(pool.forThread(mirrorOf(registry.get("OneShot")?.session).home)?.alive).toBe(true);
+			// A -> B after the run captured its parent, just before the disposal
+			// reservation is granted (the advisor catch-up window).
+			let firstMove: Promise<void> | undefined;
+			const reserve = registry.reserveSubagentTranscript.bind(registry);
+			const disposal = vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((id, file) => {
+				if (id !== "OneShot" || firstMove) return reserve(id, file);
+				firstMove = manager.moveTo(movedCwd, path.join(root, "one-shot-b"));
+				return firstMove.then(() => reserve(id, file));
+			});
+
+			// B -> C after the child leaves the registry, before its result is written.
+			let secondMove: Promise<void> | undefined;
+			const unregister = registry.unregister.bind(registry);
+			const leaving = vi.spyOn(registry, "unregister").mockImplementation((id, expected) => {
+				const removed = unregister(id, expected);
+				if (id === "OneShot" && removed && !secondMove) {
+					secondMove = manager.moveTo(cwd, path.join(root, "one-shot-c"));
+				}
+				return removed;
+			});
+			server.releaseHangs();
+			let result: Awaited<typeof running>;
+			try {
+				result = await running;
+				await firstMove;
+				await secondMove;
+			} finally {
+				leaving.mockRestore();
+				disposal.mockRestore();
+			}
+			expect(firstMove).toBeDefined();
+			expect(secondMove).toBeDefined();
+			const finalArtifacts = manager.getArtifactsDir()!;
+			expect(finalArtifacts.startsWith(path.join(root, "one-shot-c"))).toBe(true);
+			expect(result.outputPath).toBe(path.join(finalArtifacts, "OneShot.md"));
+			expect(await Bun.file(path.join(finalArtifacts, "OneShot.jsonl")).exists()).toBe(true);
+			expect(await Bun.file(path.join(finalArtifacts, "OneShot.md")).exists()).toBe(true);
+			expect(registry.get("OneShot")).toBeUndefined();
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"rebases a live worker-homed child's transcript and registry paths across a root move and its rollback",
+		async () => {
+			// A persisted root registered as main, so the child's ref records its owner transcript.
+			const model = modelRegistry.find("fake", "fake-model");
+			if (!model) throw new Error("fake model missing from the main registry");
+			const manager = SessionManager.create(cwd, path.join(root, "sessions-before"));
+			await manager.ensureOnDisk();
+			const rootAgent = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm }),
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				agentId: MAIN_AGENT_ID,
+			});
+			cleanups.push(() => rootAgent.dispose());
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: rootAgent,
+				sessionFile: manager.getSessionFile(),
+				status: "idle",
+			});
+			const oldRootFile = manager.getSessionFile()!;
+			const oldArtifacts = manager.getArtifactsDir()!;
+
+			const first = await runSubprocess(
+				runOptions("Mover", "ping", {
+					artifactsDir: oldArtifacts,
+					sessionFile: oldRootFile,
+					parentAgentId: MAIN_AGENT_ID,
+				}),
+			);
+			expect(first.output).toBe("pong");
+			const mirror = mirrorOf(registry.get("Mover")?.session);
+			expect(pool.forThread(mirror.home)?.alive).toBe(true);
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			const oldChild = path.join(oldArtifacts, "Mover.jsonl");
+			expect(registry.get("Mover")?.sessionFile).toBe(oldChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(oldRootFile);
+			const textsBeforeMove = await persistedUserTexts(oldChild);
+
+			const before = manager.captureState();
+			const movedCwd = path.join(root, "moved");
+			await fs.mkdir(movedCwd);
+			await manager.moveTo(movedCwd, path.join(root, "sessions-after"));
+			const newRootFile = manager.getSessionFile()!;
+			const newArtifacts = manager.getArtifactsDir()!;
+			const newChild = path.join(newArtifacts, "Mover.jsonl");
+			expect(newRootFile).not.toBe(oldRootFile);
+
+			// Background telemetry can append independently, but chat entries must move exactly once.
+			expect(await persistedUserTexts(newChild)).toEqual(textsBeforeMove);
+			expect(mirror.sessionManager.getSessionFile()).toBe(newChild);
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(newChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(newRootFile);
+
+			// The worker-homed writer appends its next turn to the relocated transcript.
+			const afterMove = `after-move-${SCRIPT_ID}`;
+			const moved = await runSubagentFollowUpTurn({ id: "Mover", agent: AGENT, message: afterMove });
+			expect(moved.error).toBeUndefined();
+			expect(moved.output).toBe("pong");
+			expect(mirrorOf(registry.get("Mover")?.session)).toBe(mirror);
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			const movedTexts = await persistedUserTexts(newChild);
+			expect(movedTexts).toEqual([...textsBeforeMove, expect.stringContaining(afterMove)]);
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(newChild);
+
+			// Rolling the root back returns the child, its bytes and its ref paths to the source.
+			await manager.rollbackMove(before);
+			expect(manager.getSessionFile()).toBe(oldRootFile);
+			expect(await persistedUserTexts(oldChild)).toEqual(movedTexts);
+			expect(mirror.sessionManager.getSessionFile()).toBe(oldChild);
+			expect(await Bun.file(newChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(oldChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(oldRootFile);
+
+			const afterRollback = `after-rollback-${SCRIPT_ID}`;
+			const rolled = await runSubagentFollowUpTurn({ id: "Mover", agent: AGENT, message: afterRollback });
+			expect(rolled.error).toBeUndefined();
+			expect(rolled.output).toBe("pong");
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			expect(await persistedUserTexts(oldChild)).toEqual([...movedTexts, expect.stringContaining(afterRollback)]);
+			expect(await Bun.file(newChild).exists()).toBe(false);
+
+			// A park during relocation must not detach the writer or close its
+			// worker publisher until the move has sent the final outcome.
+			const reachedMove = Promise.withResolvers<void>();
+			const continueMove = Promise.withResolvers<void>();
+			const prepare = mirror.prepareTranscriptRelocation.bind(mirror);
+			const prepareGate = vi.spyOn(mirror, "prepareTranscriptRelocation").mockImplementation(async (from, to) => {
+				await prepare(from, to);
+				reachedMove.resolve();
+				await continueMove.promise;
+			});
+			const moving = manager.moveTo(movedCwd, path.join(root, "sessions-after"));
+			const lifecycle = AgentLifecycleManager.global();
+			let parking: Promise<void> | undefined;
+			try {
+				await Promise.race([reachedMove.promise, moving]);
+				parking = lifecycle.park("Mover");
+				await Promise.resolve();
+				expect(registry.get("Mover")?.session).toBe(mirror);
+			} finally {
+				continueMove.resolve();
+				await moving;
+				await parking;
+				prepareGate.mockRestore();
+			}
+			expect(registry.get("Mover")).toMatchObject({ session: null, sessionFile: newChild, status: "parked" });
+			expect((await lifecycle.ensureLive("Mover")).sessionManager.getSessionFile()).toBe(newChild);
 		},
 		TEST_TIMEOUT_MS,
 	);

@@ -3,11 +3,16 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AdvisorTranscriptRecorder } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { placementGatePath, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
 
@@ -1019,5 +1024,713 @@ describe("SessionManager.moveTo", () => {
 
 		expect(fs.existsSync(oldFile)).toBe(true);
 		expect(hasAssistantEntry(await loadEntriesFromFile(oldFile))).toBe(true);
+	});
+
+	/** User message texts in a journal, in order. */
+	async function userTexts(file: string): Promise<unknown[]> {
+		return (await loadEntriesFromFile(file)).flatMap(entry =>
+			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+		);
+	}
+
+	/**
+	 * A persisted session with a registered parked descendant whose transcript
+	 * sits in the session's artifacts dir, plus a destination session dir whose
+	 * matching child transcript slot already holds unrelated bytes.
+	 */
+	async function sessionWithOccupiedChildSlot(registry: AgentRegistry) {
+		const session = SessionManager.create(cwdA, path.join(testAgentDir, "source"));
+		session.setAgentRegistry(registry);
+		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const sourceFile = session.getSessionFile()!;
+		const sourceArtifacts = sourceFile.slice(0, -6);
+		const childSource = path.join(sourceArtifacts, "Child.jsonl");
+		await fsp.mkdir(sourceArtifacts, { recursive: true });
+		await Bun.write(childSource, "descendant transcript\n");
+		registry.register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			session: null,
+			sessionFile: childSource,
+			status: "parked",
+		});
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationFile = path.join(destinationDir, path.basename(sourceFile));
+		const destinationArtifacts = path.join(destinationDir, path.basename(sourceArtifacts));
+		const childDestination = path.join(destinationArtifacts, "Child.jsonl");
+		await fsp.mkdir(destinationArtifacts, { recursive: true });
+		await Bun.write(childDestination, "unrelated transcript\n");
+		return {
+			session,
+			sourceFile,
+			childSource,
+			destinationDir,
+			destinationFile,
+			destinationArtifacts,
+			childDestination,
+		};
+	}
+
+	it("refuses a move onto a same-named inactive journal and an occupied child slot without touching either", async () => {
+		// The occupied child slot fails the move only after the root journal
+		// would have been published; the inactive destination journal with the
+		// same name must neither be replaced on the way there nor lost by rollback.
+		const registry = new AgentRegistry();
+		const { session, sourceFile, childSource, destinationDir, destinationFile, childDestination } =
+			await sessionWithOccupiedChildSlot(registry);
+		try {
+			await Bun.write(
+				destinationFile,
+				`${JSON.stringify({
+					type: "session",
+					id: "019e84ed-b4cc-7000-9c87-5afe6df99999",
+					cwd: cwdB,
+					timestamp: new Date(0).toISOString(),
+				})}\n`,
+			);
+			const sourceBytes = await fsp.readFile(sourceFile);
+			const destinationBytes = await fsp.readFile(destinationFile);
+
+			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
+
+			expect(session.getSessionFile()).toBe(sourceFile);
+			expect(session.getCwd()).toBe(path.resolve(cwdA));
+			expect(await fsp.readFile(sourceFile)).toEqual(sourceBytes);
+			expect(await fsp.readFile(destinationFile)).toEqual(destinationBytes);
+			expect(await fsp.readFile(childSource, "utf8")).toBe("descendant transcript\n");
+			expect(await fsp.readFile(childDestination, "utf8")).toBe("unrelated transcript\n");
+			expect(registry.get("Child")?.sessionFile).toBe(childSource);
+
+			// The refused move must leave the manager writing to its source.
+			session.appendMessage({ role: "user", content: "after refused move", timestamp: 2 });
+			await session.flush();
+			expect(await userTexts(sourceFile)).toEqual(["before move", "after refused move"]);
+			expect(await fsp.readFile(destinationFile)).toEqual(destinationBytes);
+		} finally {
+			registry.unregister("Child");
+			await session.close();
+		}
+	});
+
+	it("refuses a move onto an occupied child transcript slot when the destination has no root journal", async () => {
+		// No root collision here, so the refusal must come from the
+		// descendant's occupied slot itself.
+		const registry = new AgentRegistry();
+		const {
+			session,
+			sourceFile,
+			childSource,
+			destinationDir,
+			destinationFile,
+			destinationArtifacts,
+			childDestination,
+		} = await sessionWithOccupiedChildSlot(registry);
+		try {
+			const sourceBytes = await fsp.readFile(sourceFile);
+			expect(fs.existsSync(destinationFile)).toBe(false);
+
+			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
+
+			expect(session.getSessionFile()).toBe(sourceFile);
+			expect(session.getCwd()).toBe(path.resolve(cwdA));
+			expect(await fsp.readFile(sourceFile)).toEqual(sourceBytes);
+			expect(await fsp.readdir(destinationDir)).toEqual([path.basename(destinationArtifacts)]);
+			expect(await fsp.readdir(destinationArtifacts)).toEqual(["Child.jsonl"]);
+			expect(await fsp.readFile(childSource, "utf8")).toBe("descendant transcript\n");
+			expect(await fsp.readFile(childDestination, "utf8")).toBe("unrelated transcript\n");
+			expect(registry.get("Child")?.sessionFile).toBe(childSource);
+
+			session.appendMessage({ role: "user", content: "after refused move", timestamp: 2 });
+			await session.flush();
+			expect(await userTexts(sourceFile)).toEqual(["before move", "after refused move"]);
+			expect(fs.existsSync(destinationFile)).toBe(false);
+		} finally {
+			registry.unregister("Child");
+			await session.close();
+		}
+	});
+
+	it("keeps root writes at the source while a refused move is still deciding", async () => {
+		const registry = new AgentRegistry();
+		const { session, sourceFile, destinationDir, destinationFile, destinationArtifacts } =
+			await sessionWithOccupiedChildSlot(registry);
+		try {
+			await Bun.write(destinationFile, "inactive journal\n");
+			const lstat = fs.promises.lstat.bind(fs.promises);
+			const during = spyOn(fs.promises, "lstat").mockImplementation((async file => {
+				if (file === destinationArtifacts) {
+					session.appendMessage({ role: "user", content: "during refused move", timestamp: 2 });
+					session.flushSync();
+				}
+				return lstat(file);
+			}) as typeof fs.promises.lstat);
+			try {
+				await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("already exists");
+			} finally {
+				during.mockRestore();
+			}
+			expect(await fsp.readFile(destinationFile, "utf8")).toBe("inactive journal\n");
+			expect(await userTexts(sourceFile)).toEqual(["before move", "during refused move"]);
+		} finally {
+			registry.unregister("Child");
+			await session.close();
+		}
+	});
+
+	it("refuses a move onto an unregistered nested transcript slot", async () => {
+		const session = SessionManager.create(cwdA);
+		session.appendMessage({ role: "user", content: "before move", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const sourceFile = session.getSessionFile()!;
+		const sourceArtifacts = sourceFile.slice(0, -6);
+		await fsp.mkdir(path.join(sourceArtifacts, "Child"), { recursive: true });
+		await Bun.write(path.join(sourceArtifacts, "Child.jsonl"), "child\n");
+		await Bun.write(path.join(sourceArtifacts, "Child", "__advisor.reviewer.jsonl"), "nested advisor\n");
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationArtifacts = path.join(destinationDir, path.basename(sourceArtifacts));
+		const occupied = path.join(destinationArtifacts, "Child", "__advisor.reviewer.jsonl");
+		await fsp.mkdir(path.dirname(occupied), { recursive: true });
+		await Bun.write(occupied, "unrelated\n");
+		try {
+			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow("already exists");
+			expect(session.getSessionFile()).toBe(sourceFile);
+			expect(await fsp.readFile(occupied, "utf8")).toBe("unrelated\n");
+			expect(fs.existsSync(path.join(destinationDir, path.basename(sourceFile)))).toBe(false);
+			expect(await fsp.readFile(path.join(sourceArtifacts, "Child", "__advisor.reviewer.jsonl"), "utf8")).toBe(
+				"nested advisor\n",
+			);
+		} finally {
+			await session.close();
+		}
+	});
+
+	/** A live descendant whose transcript moves with `root`, driven through its own manager. */
+	async function liveChild(root: SessionManager, registry: AgentRegistry) {
+		const child = SessionManager.create(cwdA, root.getArtifactsDir()!);
+		child.appendMessage({ role: "user", content: "child before move", timestamp: 1 });
+		child.appendMessage(makeAssistantMessage());
+		await child.flush();
+		const handle = {
+			prepareTranscriptRelocation: (source: string, destination: string) =>
+				child.prepareTranscriptRelocation(source, destination),
+			claimRelocatedTranscript: (destination: string) => child.claimRelocatedTranscript(destination),
+			finishTranscriptRelocation: (destination: string, moved: boolean, stranded?: readonly string[]) =>
+				child.finishTranscriptRelocation(destination, moved, stranded),
+		} as unknown as AgentSessionHandle;
+		registry.register({
+			id: "Live",
+			displayName: "Live",
+			kind: "sub",
+			session: handle,
+			sessionFile: child.getSessionFile()!,
+			status: "running",
+		});
+		return child;
+	}
+
+	async function persistedRoot(registry: AgentRegistry) {
+		const root = SessionManager.create(cwdA);
+		root.setAgentRegistry(registry);
+		root.appendMessage({ role: "user", content: "root", timestamp: 1 });
+		root.appendMessage(makeAssistantMessage());
+		await root.flush();
+		return root;
+	}
+
+	it.each(["newSession", "fork"] as const)(
+		"refuses a move when a descendant's %s already holds its identity",
+		async transition => {
+			const registry = new AgentRegistry();
+			const root = await persistedRoot(registry);
+			const child = await liveChild(root, registry);
+			const childFile = child.getSessionFile()!;
+			const childBytes = await fsp.readFile(childFile);
+			try {
+				const changed = transition === "newSession" ? child.newSession() : child.fork();
+				const move = root.moveTo(cwdB, path.join(testAgentDir, "destination"));
+				const [changeResult, moveResult] = await Promise.allSettled([changed, move]);
+				expect(changeResult.status).toBe("fulfilled");
+				expect(moveResult.status).toBe("rejected");
+				expect(child.getSessionFile()).not.toBe(childFile);
+				expect(path.dirname(child.getSessionFile()!)).toBe(path.dirname(childFile));
+				expect(await fsp.readFile(childFile)).toEqual(childBytes);
+				expect(root.getCwd()).toBe(path.resolve(cwdA));
+			} finally {
+				registry.unregister("Live");
+				await child.close();
+				await root.close();
+			}
+		},
+	);
+
+	it.each(["newSession", "fork"] as const)(
+		"runs a descendant's %s only after a move it raced has committed",
+		async transition => {
+			const registry = new AgentRegistry();
+			const root = await persistedRoot(registry);
+			const child = await liveChild(root, registry);
+			const childFile = child.getSessionFile()!;
+			const handle = registry.get("Live")!.session!;
+			let changed: Promise<unknown> | undefined;
+			const prepare = handle.prepareTranscriptRelocation.bind(handle);
+			(handle as { prepareTranscriptRelocation: typeof prepare }).prepareTranscriptRelocation = async (s, d) => {
+				await prepare(s, d);
+				// The fence is up and the writer drained: a /new or fork now waits.
+				changed = transition === "newSession" ? child.newSession() : child.fork();
+			};
+			try {
+				await root.moveTo(cwdB, path.join(testAgentDir, "destination"));
+				await changed;
+				const movedChild = path.join(root.getArtifactsDir()!, path.basename(childFile));
+				expect(await userTexts(movedChild)).toEqual(["child before move"]);
+				expect(child.getSessionFile()).not.toBe(movedChild);
+				expect(path.dirname(child.getSessionFile()!)).toBe(root.getArtifactsDir()!);
+				expect(fs.existsSync(childFile)).toBe(false);
+			} finally {
+				registry.unregister("Live");
+				await child.close();
+				await root.close();
+			}
+		},
+	);
+
+	it("refuses before anything moves when a descendant's destination lease is denied", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const child = await liveChild(root, registry);
+		const rootFile = root.getSessionFile()!;
+		const childFile = child.getSessionFile()!;
+		const rootBytes = await fsp.readFile(rootFile);
+		const childBytes = await fsp.readFile(childFile);
+		const rename = spyOn(fs.promises, "rename");
+		const claim = spyOn(child, "claimRelocatedTranscript").mockRejectedValue(new Error("lease denied"));
+		try {
+			await expect(root.moveTo(cwdB, path.join(testAgentDir, "destination"))).rejects.toThrow("lease denied");
+			expect(rename).not.toHaveBeenCalled();
+			expect(await fsp.readFile(rootFile)).toEqual(rootBytes);
+			expect(await fsp.readFile(childFile)).toEqual(childBytes);
+			child.appendMessage({ role: "user", content: "child after refusal", timestamp: 2 });
+			await child.flush();
+			expect(await userTexts(childFile)).toEqual(["child before move", "child after refusal"]);
+		} finally {
+			claim.mockRestore();
+			rename.mockRestore();
+			registry.unregister("Live");
+			await child.close();
+			await root.close();
+		}
+	});
+
+	it("leaves a route that a revived owner's advisor follows to its stranded journal", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const rootFile = root.getSessionFile()!;
+		const sourceArtifacts = root.getArtifactsDir()!;
+		const advisorFile = path.join(sourceArtifacts, "__advisor.reviewer.jsonl");
+		const firstRecorder = new AdvisorTranscriptRecorder(
+			() => rootFile,
+			() => cwdA,
+			"__advisor.reviewer.jsonl",
+		);
+		firstRecorder.record(makeAssistantMessage());
+		await firstRecorder.close();
+		await Bun.write(path.join(sourceArtifacts, "Child.jsonl"), "parked child\n");
+		for (const [id, file] of [
+			["Advisor", advisorFile],
+			["Child", path.join(sourceArtifacts, "Child.jsonl")],
+		] as const) {
+			registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile: file, status: "parked" });
+		}
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationArtifacts = path.join(destinationDir, path.basename(sourceArtifacts));
+		const strandedAdvisor = path.join(destinationArtifacts, "__advisor.reviewer.jsonl");
+		// Occupied, so the artifacts merge entry by entry instead of renaming.
+		await fsp.mkdir(destinationArtifacts, { recursive: true });
+		await Bun.write(path.join(destinationArtifacts, "unrelated.txt"), "kept\n");
+		const mkdir = fs.promises.mkdir.bind(fs.promises);
+		const failing = spyOn(fs.promises, "mkdir").mockImplementation((async (folder, options) => {
+			if (folder === destinationArtifacts && fs.existsSync(strandedAdvisor)) {
+				// The advisor journal moved; an unrelated writer takes its old
+				// slot, then placing the next transcript fails.
+				await Bun.write(advisorFile, "unrelated\n");
+				throw Object.assign(new Error("placement failed"), { code: "EIO" });
+			}
+			return mkdir(folder, options);
+		}) as typeof fs.promises.mkdir);
+		try {
+			await expect(root.moveTo(cwdB, destinationDir)).rejects.toThrow("Could not restore");
+		} finally {
+			failing.mockRestore();
+			registry.unregister("Advisor");
+			registry.unregister("Child");
+		}
+		try {
+			expect(root.getSessionFile()).toBe(rootFile);
+			expect(await fsp.readFile(advisorFile, "utf8")).toBe("unrelated\n");
+			// A revived owner starts with no in-memory routes.
+			const revived = new AdvisorTranscriptRecorder(
+				() => rootFile,
+				() => cwdA,
+				"__advisor.reviewer.jsonl",
+				undefined,
+				new Map(),
+			);
+			expect(revived.targetFile()).toBe(strandedAdvisor);
+			revived.record(makeAssistantMessage());
+			await revived.close();
+			const assistants = (await loadEntriesFromFile(strandedAdvisor)).filter(
+				entry => entry.type === "message" && entry.message.role === "assistant",
+			);
+			expect(assistants).toHaveLength(2);
+			expect(await fsp.readFile(advisorFile, "utf8")).toBe("unrelated\n");
+
+			// A fork copies the routed history into its own slot, not the route
+			// or the occupant: its advisor continues a copy of that history.
+			const forked = await root.fork({ copyArtifacts: true });
+			const forkedAdvisor = path.join(forked!.newSessionFile.slice(0, -6), "__advisor.reviewer.jsonl");
+			expect(fs.existsSync(`${forkedAdvisor}.route`)).toBe(false);
+			const forkRecorder = new AdvisorTranscriptRecorder(
+				() => forked!.newSessionFile,
+				() => cwdA,
+				"__advisor.reviewer.jsonl",
+				undefined,
+				new Map(),
+			);
+			const strandedBefore = await fsp.readFile(strandedAdvisor);
+			forkRecorder.record(makeAssistantMessage());
+			await forkRecorder.close();
+			expect(await fsp.readFile(strandedAdvisor)).toEqual(strandedBefore);
+			const forkedTurns = (await loadEntriesFromFile(forkedAdvisor)).filter(
+				entry => entry.type === "message" && entry.message.role === "assistant",
+			);
+			expect(forkedTurns).toHaveLength(3);
+		} finally {
+			await root.close();
+		}
+	});
+
+	it.each(["newSession", "fork", "setSessionFile"] as const)(
+		"never relocates onto a descendant's %s while its writer drain is held",
+		async transition => {
+			const registry = new AgentRegistry();
+			const root = await persistedRoot(registry);
+			const elsewhere = SessionManager.create(cwdA, path.join(testAgentDir, "elsewhere"));
+			elsewhere.appendMessage({ role: "user", content: "other conversation", timestamp: 1 });
+			elsewhere.appendMessage(makeAssistantMessage());
+			await elsewhere.flush();
+			const otherFile = elsewhere.getSessionFile()!;
+			await elsewhere.close();
+
+			const hold: { promise?: Promise<void> } = {};
+			class HeldCloseStorage extends FileSessionStorage {
+				override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
+					const writer = super.openWriter(...args);
+					const close = writer.close.bind(writer);
+					writer.close = async () => {
+						await hold.promise;
+						await close();
+					};
+					return writer;
+				}
+			}
+			const child = SessionManager.create(cwdA, root.getArtifactsDir()!, new HeldCloseStorage());
+			child.appendMessage({ role: "user", content: "child before move", timestamp: 1 });
+			child.appendMessage(makeAssistantMessage());
+			await child.flush();
+			child.appendMessage({ role: "user", content: "child appended", timestamp: 2 });
+			await child.flush();
+			const childFile = child.getSessionFile()!;
+			registry.register({
+				id: "Live",
+				displayName: "Live",
+				kind: "sub",
+				session: {
+					prepareTranscriptRelocation: (a: string, b: string) => child.prepareTranscriptRelocation(a, b),
+					claimRelocatedTranscript: (d: string) => child.claimRelocatedTranscript(d),
+					finishTranscriptRelocation: (d: string, m: boolean, x?: readonly string[]) =>
+						child.finishTranscriptRelocation(d, m, x),
+				} as unknown as AgentSessionHandle,
+				sessionFile: childFile,
+				status: "running",
+			});
+			const gate = Promise.withResolvers<void>();
+			hold.promise = gate.promise;
+			try {
+				const changed =
+					transition === "newSession"
+						? child.newSession()
+						: transition === "fork"
+							? child.fork()
+							: child.setSessionFile(otherFile);
+				const move = root.moveTo(cwdB, path.join(testAgentDir, "destination"));
+				// Let the move reach its descendant fence while the drain is held.
+				await Bun.sleep(20);
+				gate.resolve();
+				const [changeResult, moveResult] = await Promise.allSettled([changed, move]);
+				expect(changeResult.status).toBe("fulfilled");
+				expect(moveResult.status).toBe("rejected");
+				expect(child.getSessionFile()).not.toBe(childFile);
+				expect(child.getSessionFile()!.startsWith(path.join(testAgentDir, "destination"))).toBe(false);
+				expect(await userTexts(childFile)).toEqual(["child before move", "child appended"]);
+			} finally {
+				gate.resolve();
+				registry.unregister("Live");
+				await child.close();
+				await root.close();
+			}
+		},
+	);
+
+	/** Hold `file`'s lease from another process until the returned release is called. */
+	async function holdLeaseElsewhere(file: string): Promise<() => Promise<void>> {
+		const script = `
+			const { acquireSessionLease } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../../src/session/session-lease.ts"))});
+			acquireSessionLease(${JSON.stringify(file)}, { create: false });
+			console.log("held");
+			await new Promise(resolve => process.stdin.once("data", resolve));
+		`;
+		const child = Bun.spawn(["bun", "-e", script], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+		const reader = child.stdout.getReader();
+		const { value } = await reader.read();
+		expect(new TextDecoder().decode(value)).toContain("held");
+		return async () => {
+			child.stdin.write("x");
+			await child.stdin.end();
+			await child.exited;
+		};
+	}
+
+	/** Whether another process may take `file`'s lease right now. */
+	async function leaseFreeElsewhere(file: string): Promise<boolean> {
+		const script = `
+			const { acquireSessionLease } = await import(${JSON.stringify(path.resolve(import.meta.dir, "../../src/session/session-lease.ts"))});
+			try { acquireSessionLease(${JSON.stringify(file)}, { create: false }).release(); console.log("free"); }
+			catch { console.log("taken"); }
+		`;
+		const child = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "inherit" });
+		const out = await new Response(child.stdout).text();
+		await child.exited;
+		return out.includes("free");
+	}
+
+	it("holds every destination slot from the preflight until the move settles", async () => {
+		const registry = new AgentRegistry();
+		const { session, sourceFile, childSource, destinationDir, destinationFile, destinationArtifacts } =
+			await sessionWithOccupiedChildSlot(registry);
+		const parkedSlot = path.join(destinationArtifacts, "Child.jsonl");
+		await fsp.rm(destinationArtifacts, { recursive: true });
+		await Bun.write(destinationFile, "inactive journal\n");
+		try {
+			// Another process already holds the parked child's slot: refused, untouched.
+			const release = await holdLeaseElsewhere(parkedSlot);
+			try {
+				await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
+			} finally {
+				await release();
+			}
+			expect(await fsp.readFile(destinationFile, "utf8")).toBe("inactive journal\n");
+			expect(fs.existsSync(destinationArtifacts)).toBe(false);
+			expect(session.getSessionFile()).toBe(sourceFile);
+
+			// After the preflight, the slot stays ours until the move settles.
+			let freeDuringMove: boolean | undefined;
+			const rename = fs.promises.rename.bind(fs.promises);
+			const during = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+				if (from === sourceFile) freeDuringMove = await leaseFreeElsewhere(parkedSlot);
+				return rename(from, to);
+			});
+			try {
+				await session.moveTo(cwdB, destinationDir);
+			} finally {
+				during.mockRestore();
+			}
+			expect(freeDuringMove).toBe(false);
+			expect(await fsp.readFile(parkedSlot, "utf8")).toBe("descendant transcript\n");
+			expect(fs.existsSync(childSource)).toBe(false);
+		} finally {
+			registry.unregister("Child");
+			await session.close();
+		}
+	});
+
+	it("moves a lazy root whose first assistant message lands during the preflight", async () => {
+		const registry = new AgentRegistry();
+		const session = SessionManager.create(cwdA);
+		session.setAgentRegistry(registry);
+		session.appendMessage({ role: "user", content: "lazy", timestamp: 1 });
+		const sourceFile = session.getSessionFile()!;
+		expect(fs.existsSync(sourceFile)).toBe(false);
+		const sourceArtifacts = sourceFile.slice(0, -6);
+		await fsp.mkdir(sourceArtifacts, { recursive: true });
+		await Bun.write(path.join(sourceArtifacts, "Parked.jsonl"), "parked\n");
+		registry.register({
+			id: "Parked",
+			displayName: "Parked",
+			kind: "sub",
+			session: null,
+			sessionFile: path.join(sourceArtifacts, "Parked.jsonl"),
+			status: "parked",
+		});
+		const destinationDir = path.join(testAgentDir, "destination");
+		const lstat = fs.promises.lstat.bind(fs.promises);
+		let wrote = false;
+		const during = spyOn(fs.promises, "lstat").mockImplementation((async (file: fs.PathLike) => {
+			if (!wrote && String(file) === sourceArtifacts) {
+				wrote = true;
+				session.appendMessage(makeAssistantMessage());
+			}
+			return lstat(file);
+		}) as typeof fs.promises.lstat);
+		try {
+			await session.moveTo(cwdB, destinationDir);
+		} finally {
+			during.mockRestore();
+			registry.unregister("Parked");
+		}
+		try {
+			expect(wrote).toBe(true);
+			const moved = path.join(destinationDir, path.basename(sourceFile));
+			expect(session.getSessionFile()).toBe(moved);
+			expect(fs.existsSync(sourceFile)).toBe(false);
+			expect(hasAssistantEntry(await loadEntriesFromFile(moved))).toBe(true);
+		} finally {
+			await session.close();
+		}
+	});
+
+	it("moves the artifacts directory in one rename when a live descendant moves with it", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const child = await liveChild(root, registry);
+		const sourceArtifacts = root.getArtifactsDir()!;
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationArtifacts = path.join(destinationDir, path.basename(sourceArtifacts));
+		const rename = spyOn(fs.promises, "rename");
+		try {
+			await root.moveTo(cwdB, destinationDir);
+			expect(rename.mock.calls.some(([from, to]) => from === sourceArtifacts && to === destinationArtifacts)).toBe(
+				true,
+			);
+			expect(fs.existsSync(sourceArtifacts)).toBe(false);
+			expect(child.getSessionFile()).toBe(path.join(destinationArtifacts, path.basename(child.getSessionFile()!)));
+		} finally {
+			rename.mockRestore();
+			registry.unregister("Live");
+			await child.close();
+			await root.close();
+		}
+	});
+
+	it("leaves no destination artifacts directory behind a refused move", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const child = await liveChild(root, registry);
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationArtifacts = path.join(destinationDir, path.basename(root.getArtifactsDir()!));
+		const claim = spyOn(child, "claimRelocatedTranscript").mockRejectedValue(new Error("lease denied"));
+		try {
+			await expect(root.moveTo(cwdB, destinationDir)).rejects.toThrow("lease denied");
+			expect(fs.existsSync(destinationArtifacts)).toBe(false);
+		} finally {
+			claim.mockRestore();
+			registry.unregister("Live");
+			await child.close();
+			await root.close();
+		}
+	});
+
+	it("flushes a fenced descendant to the name that survives placement in either direction", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const kept = await liveChild(root, registry);
+		const keptFile = kept.getSessionFile()!;
+		const sourceArtifacts = root.getArtifactsDir()!;
+		const destinationDir = path.join(testAgentDir, "destination");
+		const destinationArtifacts = path.join(destinationDir, path.basename(sourceArtifacts));
+		const keptDestination = path.join(destinationArtifacts, path.basename(keptFile));
+		// An occupied destination forces the per-entry merge.
+		await fsp.mkdir(destinationArtifacts, { recursive: true });
+		await Bun.write(path.join(destinationArtifacts, "unrelated.txt"), "kept\n");
+		const failing = path.join(sourceArtifacts, "Failing.jsonl");
+		await Bun.write(failing, "failing\n");
+		registry.register({
+			id: "Failing",
+			displayName: "Failing",
+			kind: "sub",
+			session: null,
+			sessionFile: failing,
+			status: "parked",
+		});
+		const link = fs.promises.link.bind(fs.promises);
+		const unlink = fs.promises.unlink.bind(fs.promises);
+		const gateHeld: boolean[] = [];
+		const forward: string[] = [];
+		const reverse: string[] = [];
+		const linkSpy = spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+			if (from === failing) throw Object.assign(new Error("placement failed"), { code: "EIO" });
+			return link(from, to);
+		});
+		const copyFile = fs.promises.copyFile.bind(fs.promises);
+		const copySpy = spyOn(fs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			if (from === failing) throw Object.assign(new Error("placement failed"), { code: "EIO" });
+			return copyFile(from, to, mode);
+		});
+		const unlinkSpy = spyOn(fs.promises, "unlink").mockImplementation(async file => {
+			if (file === keptFile || file === keptDestination) {
+				const survivor = file === keptFile ? keptDestination : keptFile;
+				// Writers in other threads wait on this gate before choosing a name.
+				gateHeld.push(FileLock.isHeld(placementGatePath(keptDestination)));
+				kept.appendCustomEntry(file === keptFile ? "forward" : "reverse", "once");
+				kept.flushSync();
+				(file === keptFile ? forward : reverse).push(await Bun.file(survivor).text());
+			}
+			return unlink(file);
+		});
+		try {
+			await expect(root.moveTo(cwdB, destinationDir)).rejects.toThrow("placement failed");
+		} finally {
+			linkSpy.mockRestore();
+			copySpy.mockRestore();
+			unlinkSpy.mockRestore();
+			registry.unregister("Failing");
+		}
+		try {
+			expect(gateHeld).toEqual([true, true]);
+			expect(forward).toHaveLength(1);
+			expect(forward[0]).toContain('"forward"');
+			expect(reverse).toHaveLength(1);
+			expect(reverse[0]).toContain('"reverse"');
+			const entries = await loadEntriesFromFile(keptFile);
+			for (const type of ["forward", "reverse"]) {
+				expect(entries.filter(entry => entry.type === "custom" && entry.customType === type)).toHaveLength(1);
+			}
+			expect(await fsp.readFile(path.join(destinationArtifacts, "unrelated.txt"), "utf8")).toBe("kept\n");
+		} finally {
+			registry.unregister("Live");
+			await kept.close();
+			await root.close();
+		}
+	});
+
+	it("moves when two registry refs name the same transcript", async () => {
+		const registry = new AgentRegistry();
+		const root = await persistedRoot(registry);
+		const shared = path.join(root.getArtifactsDir()!, "Shared.jsonl");
+		await Bun.write(shared, "shared\n");
+		for (const id of ["SharedA", "SharedB"]) {
+			registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile: shared, status: "parked" });
+		}
+		try {
+			await root.moveTo(cwdB, path.join(testAgentDir, "destination"));
+			expect(await fsp.readFile(path.join(root.getArtifactsDir()!, "Shared.jsonl"), "utf8")).toBe("shared\n");
+		} finally {
+			registry.unregister("SharedA");
+			registry.unregister("SharedB");
+			await root.close();
+		}
 	});
 });

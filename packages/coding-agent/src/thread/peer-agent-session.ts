@@ -268,6 +268,18 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("waitForIrcReplies", this);
 	}
 
+	prepareTranscriptRelocation(source: string, destination: string): Promise<void> {
+		return mainBridge().remote.call("prepareTranscriptRelocation", this, source, destination);
+	}
+
+	claimRelocatedTranscript(destination: string): Promise<void> {
+		return mainBridge().remote.call("claimRelocatedTranscript", this, destination);
+	}
+
+	finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void> {
+		return mainBridge().remote.call("finishTranscriptRelocation", this, destination, moved, stranded);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return mainBridge().remote.call("prompt", this, text, options);
 	}

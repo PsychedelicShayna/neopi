@@ -24,6 +24,7 @@ import type {
 	AgentStatus,
 	RegisterInput,
 	RegistryListener,
+	SubagentTranscriptReservation,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
@@ -54,6 +55,10 @@ export type AgentRegistryProtocol = {
 		boolean
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	beginTranscriptMove: RpcMethod<[source: string, destination: string], () => void>;
+	reserveSubagentTranscript: RpcMethod<[parentId: string, parentFile: string], SubagentTranscriptReservation>;
+	resolveSubagentParent: RpcMethod<[parentId: string, parentFile: string], string>;
+	rebaseSessionFiles: RpcMethod<[source: string, destination: string, onlyTranscript?: boolean], void>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], AgentRef[]>;

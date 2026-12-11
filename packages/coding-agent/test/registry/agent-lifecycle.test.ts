@@ -1100,7 +1100,7 @@ describe("AgentLifecycleManager", () => {
 		expect(revived.disposeCalls()).toBe(0);
 	});
 
-	it("a cold revive whose session resolves after dispose disposes that session and rejects", async () => {
+	it("a cold revive rejected by teardown waits for transcript relocation before disposing", async () => {
 		const gate = deferred();
 		const revived = makeSessionStub();
 		registry.register({
@@ -1124,8 +1124,17 @@ describe("AgentLifecycleManager", () => {
 		const revival = lifecycle.ensureLive("Cold-SessionRace");
 		await flushAsync(); // reach the reviver await
 		await lifecycle.dispose(Date.now()); // teardown while the reviver is in flight
-		gate.resolve(); // reviver hands back a live session for a disposed owner
-
+		const endMove = await registry.beginTranscriptMove(
+			"/tmp/Cold-SessionRace.jsonl",
+			"/tmp/new/Cold-SessionRace.jsonl",
+		);
+		try {
+			gate.resolve(); // reviver hands back a live session for a disposed owner
+			await flushAsync();
+			expect(revived.disposeCalls()).toBe(0);
+		} finally {
+			endMove();
+		}
 		await expect(revival).rejects.toThrow(/disposed/);
 		expect(revived.disposeCalls()).toBe(1);
 		expect(lifecycle.has("Cold-SessionRace")).toBe(false);
