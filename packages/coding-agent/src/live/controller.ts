@@ -65,15 +65,27 @@ const DEFAULT_THINKING_FLUSH_MS = 3_000;
 const HELD_CONTEXT_CAP = 8;
 const ALWAYS_DELIVER = (): boolean => true;
 
+function utf8CharBytes(cp: number): number {
+	return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+}
+
 function truncateToChunk(text: string): string {
 	const chunks = chunkLiveContext(text);
 	let item = chunks[0] ?? "";
 	if (chunks.length > 1) {
-		let units = [...item];
-		while (units.length > 0 && Buffer.byteLength(units.join(""), "utf8") > CONTEXT_CHUNK_BYTES - 3) {
-			units = units.slice(0, -4);
+		const limit = CONTEXT_CHUNK_BYTES - 3;
+		let used = 0;
+		let cut = 0;
+		for (let i = 0; i < item.length; ) {
+			const cp = item.codePointAt(i)!;
+			const step = cp > 0xffff ? 2 : 1;
+			const w = utf8CharBytes(cp);
+			if (used + w > limit) break;
+			used += w;
+			i += step;
+			cut = i;
 		}
-		item = `${units.join("").trimEnd()}…`;
+		item = `${item.slice(0, cut).trimEnd()}…`;
 	}
 	return item;
 }

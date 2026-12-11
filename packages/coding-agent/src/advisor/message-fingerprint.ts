@@ -19,7 +19,21 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
  * Returns `undefined` when the payload cannot be serialized; callers treat that
  * as "no identity" and fall back to always delivering/persisting.
  */
+interface CachedFingerprint {
+	content: unknown;
+	details: unknown;
+	output: unknown;
+	value: bigint | undefined;
+}
+
+const fingerprintCache = new WeakMap<AgentMessage, CachedFingerprint>();
+
 export function fingerprintMessage(message: AgentMessage): bigint | undefined {
+	const m = message as unknown as Record<string, unknown>;
+	const cached = fingerprintCache.get(message);
+	if (cached && cached.content === m.content && cached.details === m.details && cached.output === m.output) {
+		return cached.value;
+	}
 	try {
 		// Rendered fields (from session-history-format.ts): role, content,
 		// customType, display, isError, toolResult: cancelled/exitCode/output,
@@ -27,7 +41,6 @@ export function fingerprintMessage(message: AgentMessage): bigint | undefined {
 		// the formatter reads: excludeFromContext, command (bashExecution), code
 		// (pythonExecution), summary + fromId (branch/compaction), files
 		// (fileMention).
-		const m = message as unknown as Record<string, unknown>;
 		const payload = JSON.stringify({
 			r: m.role ?? null,
 			c: m.content ?? null,
@@ -47,9 +60,11 @@ export function fingerprintMessage(message: AgentMessage): bigint | undefined {
 			from: m.fromId ?? null,
 			files: m.files ?? null,
 		});
-		if (payload === undefined) return undefined;
-		return Bun.hash.wyhash(payload);
+		const value = payload === undefined ? undefined : Bun.hash.wyhash(payload);
+		fingerprintCache.set(message, { content: m.content, details: m.details, output: m.output, value });
+		return value;
 	} catch {
+		fingerprintCache.set(message, { content: m.content, details: m.details, output: m.output, value: undefined });
 		return undefined;
 	}
 }

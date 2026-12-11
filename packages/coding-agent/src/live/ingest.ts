@@ -146,22 +146,46 @@ const letterOf = (effort?: string): string | undefined =>
 	({ minimal: "L", low: "L", medium: "M", high: "H", xhigh: "E", max: "X" })[effort ?? ""];
 const lowBase = (model?: string) => /luna|haiku|glm/i.test(model ?? "");
 const bytes = (s: string) => Buffer.byteLength(s, "utf8");
+function utf8CodePointBytes(cp: number): number {
+	return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+}
 function fit(text: string, max = 500): string {
 	if (bytes(text) <= max) return text;
-	let out = "";
-	for (const c of text) {
-		if (bytes(out) + bytes(c) + 3 > max) break;
-		out += c;
+	const limit = max - 3;
+	let used = 0;
+	let cut = 0;
+	for (let i = 0; i < text.length; ) {
+		const cp = text.codePointAt(i)!;
+		const step = cp > 0xffff ? 2 : 1;
+		const w = utf8CodePointBytes(cp);
+		if (used + w > limit) break;
+		used += w;
+		i += step;
+		cut = i;
 	}
-	return out + "…";
+	return text.slice(0, cut) + "…";
 }
 function excerpt(text: string, cap: number): string {
 	if (bytes(text) <= cap) return text;
-	let tail = "";
-	for (const c of [...text].reverse()) {
-		if (bytes(tail) + bytes(c) > cap) break;
-		tail = c + tail;
+	let used = 0;
+	let start = text.length;
+	for (let i = text.length; i > 0; ) {
+		let step = 1;
+		let cp = text.charCodeAt(i - 1);
+		if (cp >= 0xdc00 && cp <= 0xdfff && i >= 2) {
+			const hi = text.charCodeAt(i - 2);
+			if (hi >= 0xd800 && hi <= 0xdbff) {
+				cp = ((hi - 0xd800) << 10) + (cp - 0xdc00) + 0x10000;
+				step = 2;
+			}
+		}
+		const w = utf8CodePointBytes(cp);
+		if (used + w > cap) break;
+		used += w;
+		i -= step;
+		start = i;
 	}
+	const tail = text.slice(start);
 	const i = Math.min(...[tail.indexOf(". "), tail.indexOf("\n")].filter(n => n >= 0));
 	return "…" + (Number.isFinite(i) && i < tail.length - 40 ? tail.slice(i + 1) : tail).trim();
 }

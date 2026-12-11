@@ -119,6 +119,8 @@ function matchBracket(text: string, start: number): number {
 }
 
 /** Python repr (single quotes, None/True/False, tuples) → JSON text, or undefined when it isn't a plain literal. */
+const PY_WORD_RE = /[A-Za-z_][A-Za-z_0-9.]*/y;
+
 function pyToJson(src: string): string | undefined {
 	let out = "";
 	for (let i = 0; i < src.length; i++) {
@@ -138,7 +140,8 @@ function pyToJson(src: string): string | undefined {
 		} else if (c === "(") out += "[";
 		else if (c === ")") out += "]";
 		else if (/[A-Za-z_]/.test(c)) {
-			const word = /^[A-Za-z_][A-Za-z_0-9.]*/.exec(src.slice(i))?.[0] ?? c;
+			PY_WORD_RE.lastIndex = i;
+			const word = PY_WORD_RE.exec(src)?.[0] ?? c;
 			if (word === "None") out += "null";
 			else if (word === "True") out += "true";
 			else if (word === "False") out += "false";
@@ -266,23 +269,35 @@ function salvageTruncated(text: string): string {
 		let j = i + 1;
 		while (j < lines.length && /^\s/.test(lines[j])) j++;
 		if ((j < lines.length && /^[}\]]/.test(lines[j])) || j - i < 20) continue;
-		for (let k = j - 1; k > i; k--) {
-			if (!/^\s+[}\]],?$/.test(lines[k])) continue;
-			const head = [line, ...lines.slice(i + 1, k), lines[k].replace(/,$/, "")].join("\n");
-			const stack: string[] = [];
-			let quote = false;
-			for (let c = 0; c < head.length; c++) {
-				const ch = head[c];
+		// Compute brace stack state once forward over lines[i..j-1] so each
+		// candidate cut k avoids rescanning head[0..k] from scratch (O(L^2) -> O(L)).
+		const stackByLine: string[][] = [];
+		const runningStack: string[] = [];
+		let quote = false;
+		const scanLine = (textLine: string): void => {
+			for (let c = 0; c < textLine.length; c++) {
+				const ch = textLine[c];
 				if (quote) {
 					if (ch === "\\") c++;
 					else if (ch === '"') quote = false;
 				} else if (ch === '"') quote = true;
-				else if (ch === "{") stack.push("}");
-				else if (ch === "[") stack.push("]");
-				else if (ch === "}" || ch === "]") stack.pop();
+				else if (ch === "{") runningStack.push("}");
+				else if (ch === "[") runningStack.push("]");
+				else if (ch === "}" || ch === "]") runningStack.pop();
 			}
-			const open = line.search(/[{[]\s*$/);
-			const repaired = `${head}\n${stack.reverse().join("\n")}`;
+		};
+		scanLine(line);
+		stackByLine.push(runningStack.slice());
+		for (let m = i + 1; m < j; m++) {
+			scanLine(lines[m]);
+			stackByLine.push(runningStack.slice());
+		}
+		const open = line.search(/[{[]\s*$/);
+		for (let k = j - 1; k > i; k--) {
+			if (!/^\s+[}\]],?$/.test(lines[k])) continue;
+			const head = [line, ...lines.slice(i + 1, k), lines[k].replace(/,$/, "")].join("\n");
+			const closing = stackByLine[k - i]!.slice().reverse().join("\n");
+			const repaired = `${head}\n${closing}`;
 			try {
 				JSON.parse(repaired.slice(open));
 			} catch {

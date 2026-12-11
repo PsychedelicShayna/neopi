@@ -44,8 +44,20 @@ export function watchAdvisorConfigs(
 	};
 	candidatesChanged();
 	let timer: NodeJS.Timeout | undefined;
+	let renameProbeTimer: NodeJS.Timeout | undefined;
 	let revision = 0;
 	let disposed = false;
+
+	const scheduleRenameProbe = (): void => {
+		if (renameProbeTimer) return;
+		renameProbeTimer = setTimeout(() => {
+			renameProbeTimer = undefined;
+			if (disposed || !candidatesChanged()) return;
+			refresh();
+			schedule();
+		}, 50);
+		renameProbeTimer.unref();
+	};
 
 	const schedule = (): void => {
 		revision++;
@@ -77,8 +89,11 @@ export function watchAdvisorConfigs(
 						const watcher = fs.watch(directory, { persistent: false }, (_event, name) => {
 							if (disposed) return;
 							const tracked = name && filenames.get(directory)?.has(String(name));
-							if (!tracked && (_event !== "rename" || !candidatesChanged())) return;
-							if (tracked) candidatesChanged();
+							if (!tracked) {
+								if (_event === "rename") scheduleRenameProbe();
+								return;
+							}
+							candidatesChanged();
 							refresh();
 							schedule();
 						});
@@ -121,6 +136,7 @@ export function watchAdvisorConfigs(
 		disposed = true;
 		revision++;
 		if (timer) clearTimeout(timer);
+		if (renameProbeTimer) clearTimeout(renameProbeTimer);
 		for (const watcher of watchers.values()) watcher.close();
 		watchers.clear();
 	};
