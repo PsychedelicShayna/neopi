@@ -342,6 +342,10 @@ export interface AgentGenerationResult {
 	fields: Partial<AgentDefinitionDraft>;
 	conversationId?: string;
 }
+/** Writable homes of a task-agent definition, in the order the shared scope strip shows them. */
+export const AGENT_DEFINITION_SCOPES = ["user", "project", "session"] as const;
+export type AgentDefinitionScope = (typeof AGENT_DEFINITION_SCOPES)[number];
+
 export interface AgentEditorDeps {
 	tools: readonly { name: string; description?: string }[];
 	/** Built-in tools the harness classifies as read-only; drives the Read-only preset. */
@@ -369,7 +373,11 @@ export interface AgentEditorDeps {
 	}) => Promise<AgentGenerationResult>;
 	existing: readonly AgentDefinitionDraft[];
 	/** `asCopy` writes a new file from this draft instead of overwriting the definition being edited. */
-	save: (definition: AgentDefinitionDraft, scope: "project" | "user", options?: { asCopy?: boolean }) => Promise<void>;
+	save: (
+		definition: AgentDefinitionDraft,
+		scope: AgentDefinitionScope,
+		options?: { asCopy?: boolean },
+	) => Promise<void>;
 	/** Deletes the file backing the edited definition; absent when there is none. */
 	remove?: () => Promise<void>;
 	/** Opens a fresh draft with this name, for a `spawns` target that does not exist yet. */

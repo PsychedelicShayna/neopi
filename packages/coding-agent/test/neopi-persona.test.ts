@@ -123,6 +123,115 @@ describe("NeoPi personas", () => {
 		expect(await personas.apply(BASE, host("s1"))).toEqual(["LEGACY"]);
 	});
 
+	describe("scoped definitions", () => {
+		const scoped = (sessionId: string, extra: { cwd: string; sessionDir?: string }): PersonaHost => ({
+			...host(sessionId),
+			...extra,
+		});
+
+		it("stores each scope in its own file and resolves session > project > global", async () => {
+			const statePath = path.join(dir, "neopi-persona.json");
+			const cwd = path.join(dir, "repo");
+			const sessionDir = path.join(dir, "sessions", "s1");
+			const h = scoped("s1", { cwd, sessionDir });
+			const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
+			await personas.create("p", inline("USER"), h);
+			await personas.create("p", inline("PROJECT"), { ...h, scope: "project" });
+			await personas.use("p", h);
+			expect(await personas.apply(BASE, h)).toEqual(["PROJECT"]);
+			await personas.create("p", inline("SESSION"), { ...h, scope: "session" });
+			expect(await personas.apply(BASE, h)).toEqual(["SESSION"]);
+
+			expect((await new PersonaStore(path.join(cwd, ".omp", "neopi-persona.json")).read()).personas).toEqual({
+				p: inline("PROJECT"),
+			});
+			expect((await new PersonaStore(path.join(sessionDir, "neopi-persona.json")).read()).personas).toEqual({
+				p: inline("SESSION"),
+			});
+			const user = await new PersonaStore(statePath).read();
+			expect(user.personas).toEqual({ p: inline("USER") });
+			expect(user.sessionPersonas).toEqual({ s1: "p" });
+
+			const projectOnly = await personas.data("s1", { ...h, scope: "project" });
+			expect(projectOnly.items.map(i => [i.name, i.scope, i.active])).toEqual([["p", "project", false]]);
+			expect(projectOnly.activeScope).toBe("session");
+
+			await personas.delete("p", h, "session");
+			expect(await personas.apply(BASE, h)).toEqual(["PROJECT"]);
+		});
+
+		it("keeps session definitions in memory without a session directory", async () => {
+			const cwd = path.join(dir, "repo");
+			const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
+			await personas.create("m", inline("MEM"), { ...scoped("s1", { cwd }), scope: "session" });
+			await personas.use("m", scoped("s1", { cwd }));
+			expect(await personas.apply(BASE, scoped("s1", { cwd }))).toEqual(["MEM"]);
+			expect(await personas.apply(BASE, scoped("s2", { cwd }))).toBeUndefined();
+		});
+
+		it("a project-only save without a selection change leaves the user file absent", async () => {
+			const statePath = path.join(dir, "neopi-persona.json");
+			const h = scoped("s1", { cwd: path.join(dir, "repo") });
+			const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
+			await personas.saveAll({ q: inline("Q") }, new Map(), undefined, h, { scope: "project" });
+			expect(await Bun.file(statePath).exists()).toBe(false);
+		});
+
+		it("a global save keeps another session's project-scoped selection", async () => {
+			const statePath = path.join(dir, "neopi-persona.json");
+			const cwd = path.join(dir, "repo");
+			const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
+			await personas.create("proj", inline("PROJ"), { ...scoped("b", { cwd }), scope: "project" });
+			await personas.use("proj", scoped("b", { cwd }));
+			await personas.saveAll({ u: inline("U") }, new Map(), "u", scoped("a", { cwd }));
+			expect((await new PersonaStore(statePath).read()).sessionPersonas).toEqual({ a: "u", b: "proj" });
+			expect(await personas.apply(BASE, scoped("b", { cwd }))).toEqual(["PROJ"]);
+		});
+
+		it("an inherited selection survives saving another scope", async () => {
+			const cwd = path.join(dir, "repo");
+			const h = scoped("s1", { cwd });
+			const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
+			await personas.create("u", inline("U"), h);
+			await personas.use("u", h);
+			await personas.saveAll({ q: inline("Q") }, new Map(), "q", h, { scope: "project", keepSelection: true });
+			expect(await personas.apply(BASE, h)).toEqual(["U"]);
+		});
+
+		it("resolves prototype-named user personas beneath empty scopes", async () => {
+			const h = scoped("s1", { cwd: path.join(dir, "repo") });
+			const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
+			await personas.create("constructor", inline("CTOR"), h);
+			await personas.use("constructor", h);
+			expect(await personas.apply(BASE, h)).toEqual(["CTOR"]);
+		});
+
+		it("contains project file sources in the project config directory", async () => {
+			const cwd = path.join(dir, "repo");
+			await fs.mkdir(path.join(cwd, ".omp"), { recursive: true });
+			await Bun.write(path.join(cwd, ".omp", "p.md"), "FROM FILE");
+			await Bun.write(path.join(dir, "p.md"), "USER FILE");
+			await Bun.write(path.join(cwd, "outside.md"), "OUTSIDE");
+			const h = scoped("s1", { cwd });
+			const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
+			await personas.create(
+				"f",
+				{ mode: "replace", source: { kind: "file", path: "p.md" } },
+				{ ...h, scope: "project" },
+			);
+			expect(await personas.instructions("f", h)).toBe("FROM FILE");
+			expect(await personas.fileInstructions("p.md", "project", h)).toBe("FROM FILE");
+			expect(await personas.fileInstructions("p.md", "global", h)).toBe("USER FILE");
+			await expect(
+				personas.create(
+					"g",
+					{ mode: "replace", source: { kind: "file", path: "../outside.md" } },
+					{ ...h, scope: "project" },
+				),
+			).rejects.toThrow("escapes the project config directory");
+		});
+	});
+
 	it("applies the session persona to the provider prompt before extensions see it", async () => {
 		const model: Model<"openai-responses"> = buildModel({
 			id: "mock",
@@ -148,7 +257,8 @@ describe("NeoPi personas", () => {
 				return mock.stream(m, context, options);
 			},
 		});
-		const sessionManager = SessionManager.inMemory();
+		await fs.mkdir(path.join(dir, "project"), { recursive: true });
+		const sessionManager = SessionManager.inMemory(path.join(dir, "project"));
 		const session = new AgentSession({
 			agent,
 			sessionManager,
@@ -167,8 +277,10 @@ describe("NeoPi personas", () => {
 		try {
 			// The session reads the default store in the active agent dir.
 			const personas = createPersonaFeature(new PersonaStore(), () => dir);
-			await personas.create("pirate", inline("Talk like a pirate.", "append"));
-			await personas.use("pirate", host(sessionManager.getSessionId()));
+			// Defined only in the session's project scope; the runtime host must locate it.
+			const location = { cwd: sessionManager.getCwd() };
+			await personas.create("pirate", inline("Talk like a pirate.", "append"), { ...location, scope: "project" });
+			await personas.use("pirate", { ...host(sessionManager.getSessionId()), ...location });
 
 			await session.prompt("hello");
 			await session.waitForIdle();

@@ -210,7 +210,7 @@ import type {
 	TreePreparation,
 } from "../extensibility/extensions";
 import { isDeferredSubmissionActive } from "../neopi/defer";
-import { type PersonaHost, personaFeature } from "../neopi/persona";
+import { type PersonaHost, personaFeature, sessionPersonaLocation } from "../neopi/persona";
 import { emitSessionShutdownEvent, TOP_LEVEL_AGENT, UNAVAILABLE_ANNOTATIONS } from "../extensibility/extensions";
 import { extensionEventFromSessionEvent } from "../extensibility/extensions/lifecycle-mirror";
 import { ManagedTimers } from "../extensibility/extensions/managed-timers";
@@ -11206,6 +11206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#personaHost(): PersonaHost {
 		// Resolved per call: the UI context is only needed when a persona is selected.
 		return {
+			...sessionPersonaLocation(this.sessionManager),
 			sessionId: this.sessionManager.getSessionId(),
 			ui: {
 				setStatus: (key, text) => this.#extensionRunner?.getUIContext().setStatus(key, text),

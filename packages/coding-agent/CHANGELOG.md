@@ -18,6 +18,7 @@
 ### Added
 
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
+- `/agents`, `/persona`, and `/personality` now share the User / Project / Session strip and Ctrl+S scope shortcut. Tab moves between panes, and `/agents` can manage project definitions.
 - New portable installs boot the entire system into RAM, load optional tools on demand, and save whole-system snapshots to encrypted storage only on request ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)).
 - Draft personas, live personas, personalities, agents, and advisors with the model and effort saved for Agent author, or choose a one-run override. Drafts stay in their original destination until you save or discard them; menu history cannot reopen retired drafts.
 - Manage per-person gateway keys with `npi auth-gateway key create|list|set|revoke`: model grants, combined or separate input/output dollar caps (`--cap-usd`, `--input-cap-usd`, `--output-cap-usd`, `--period`), token shown once; `auth-gateway serve` loads them from the default clients file, keeps spend across restarts, serves the owner `/admin` page, and measures per-key account drain without enforcing it ([#735](https://github.com/PsychedelicShayna/neopi/issues/735)).

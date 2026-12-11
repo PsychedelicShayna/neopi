@@ -271,6 +271,21 @@ it("completes discovered types while keeping bare Enter and removing the /agent 
 	expect(await command?.getTuiArgumentCompletions?.("scout Inspect", f.runtime)).toBeNull();
 });
 
+it("offers and resolves the launching session's private agent definitions", async () => {
+	const f = await fixture();
+	// The fixture's artifact directory is its cwd, so session definitions live in `<cwd>/agents`.
+	await Bun.write(
+		path.join(f.cwd, "agents", "session-scout.md"),
+		"---\nname: session-scout\ndescription: Session-only scout.\ntools: read\n---\nScout this session.",
+	);
+	const command = lookupBuiltinSlashCommand("spawn");
+	expect(await command?.getTuiArgumentCompletions?.("session-", f.runtime)).toEqual([
+		expect.objectContaining({ value: "session-scout" }),
+	]);
+	const launcher = await createAgentLauncher(f.session);
+	expect(launcher.resolveSpec("session-scout")).toMatchObject({ type: "session-scout", tools: ["read"] });
+});
+
 it.each([
 	["not-a-spawn-type", /not-a-spawn-type/],
 	["scout@openai/gpt-4o", /gpt-4o|exact/i],

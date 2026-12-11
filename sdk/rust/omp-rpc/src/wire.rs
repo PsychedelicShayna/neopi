@@ -3742,6 +3742,8 @@ pub enum AgentSource {
 	User,
 	#[serde(rename = "project")]
 	Project,
+	#[serde(rename = "session")]
+	Session,
 }
 
 impl AgentSource {
@@ -3751,6 +3753,7 @@ impl AgentSource {
 			Self::Bundled => "bundled",
 			Self::User => "user",
 			Self::Project => "project",
+			Self::Session => "session",
 		}
 	}
 }

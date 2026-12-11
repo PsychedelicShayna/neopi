@@ -50,8 +50,10 @@ import type { AdvisorConfig } from "./advisor-config";
 import {
 	AGENT_DEFINITION_FIELDS,
 	AGENT_INHERITANCE_VALUES,
+	AGENT_DEFINITION_SCOPES,
 	type AgentDefinitionDraft,
 	type AgentDefinitionField,
+	type AgentDefinitionScope,
 	type AgentDefinitionInspection,
 	type AgentEditorDeps,
 	type AgentGenerationResult,
@@ -68,7 +70,9 @@ export * from "./agent-definition-fields";
 
 /** What each field means to the harness; shown beside the field while it is highlighted or edited. */
 const FIELD_HELP: Record<AgentDefinitionField, string> = {
-	name: "Exact identifier used by spawns lists and task calls. main and sub are reserved. Saved as <name>.md in the chosen scope; the first definition found with a name wins (project, then user, then plugins, then bundled).",
+	get name() {
+		return `${t("overlays.agent_definition_editor.name_help")} ${t("overlays.agents_hub.precedence_order")}.`;
+	},
 	get description() {
 		return t("overlays.agent_definition_editor.description_help");
 	},
@@ -246,7 +250,7 @@ const FRAME_EDGE_RIGHT = () => ` ${theme.fg("border", theme.boxRound.vertical)}`
 export interface AgentDefinitionNavigationState {
 	definition: AgentDefinitionDraft;
 	saved: string;
-	scope: "project" | "user";
+	scope: AgentDefinitionScope;
 	detail?: SelectListNavigationState;
 	/** Set once a generated patch lands; pins the save scope until Save or discard. */
 	reviewing?: boolean;
@@ -257,7 +261,9 @@ export class AgentDefinitionEditor implements Component {
 	#deps: AgentEditorDeps;
 	#tui: TUI;
 	#close: () => void;
-	#scope: "project" | "user";
+	#scope: AgentDefinitionScope;
+	/** Where Save a copy writes; independent of the in-place file's scope. */
+	#copyScope: AgentDefinitionScope;
 	#saved: string;
 	readonly #savedName: string;
 	#title: string;
@@ -311,7 +317,7 @@ export class AgentDefinitionEditor implements Component {
 		deps: AgentEditorDeps,
 		definition: AgentDefinitionDraft,
 		close: () => void,
-		scope: "project" | "user" = "project",
+		scope: AgentDefinitionScope = "project",
 		// History can restore a draft whose name differs from the saved removal target.
 		savedName = definition.name,
 		navigation?: AgentDefinitionNavigationState,
@@ -321,6 +327,7 @@ export class AgentDefinitionEditor implements Component {
 		this.#draft = structuredClone(navigation?.definition ?? definition);
 		this.#close = close;
 		this.#scope = navigation?.scope ?? scope;
+		this.#copyScope = this.#scope;
 		this.#saved = navigation?.saved ?? deps.serialize(this.#draft);
 		this.#reviewing = navigation?.reviewing ?? false;
 		this.#savedName = savedName;
@@ -686,6 +693,11 @@ export class AgentDefinitionEditor implements Component {
 				label: t("overlays.agent_definition_editor.save_copy"),
 				description: t("overlays.agent_definition_editor.save_copy_hint"),
 			},
+			{
+				value: "copy-scope",
+				label: t("overlays.agent_definition_editor.copy_scope"),
+				description: this.#copyScope,
+			},
 		);
 		if (this.#deps.remove) items.push({ value: "delete", label: t("overlays.agent_definition_editor.delete_file") });
 		const list = this.#list(items, selected ?? "name");
@@ -736,13 +748,22 @@ export class AgentDefinitionEditor implements Component {
 			case "scope":
 				// A generated patch stays bound to the destination it was written for until Save or discard.
 				if (this.#deps.saveScopeEditable !== false && !this.#reviewing)
-					this.#scope = this.#scope === "project" ? "user" : "project";
+					this.#scope =
+						AGENT_DEFINITION_SCOPES[
+							(AGENT_DEFINITION_SCOPES.indexOf(this.#scope) + 1) % AGENT_DEFINITION_SCOPES.length
+						]!;
 				return;
 			case "save":
 				void this.#save();
 				return;
 			case "copy":
 				this.#showCopy();
+				return;
+			case "copy-scope":
+				this.#copyScope =
+					AGENT_DEFINITION_SCOPES[
+						(AGENT_DEFINITION_SCOPES.indexOf(this.#copyScope) + 1) % AGENT_DEFINITION_SCOPES.length
+					]!;
 				return;
 			case "delete":
 				this.#confirmDelete();
@@ -2215,7 +2236,13 @@ export class AgentDefinitionEditor implements Component {
 			} · ${
 				this.#deps.definitionPath
 					? sanitizeDisplaySingleLine(shortenPath(this.#deps.definitionPath))
-					: t(this.#scope === "user" ? "overlays.agents_hub.source_user" : "overlays.agents_hub.source_project")
+					: t(
+							this.#scope === "user"
+								? "overlays.agents_hub.source_user"
+								: this.#scope === "session"
+									? "overlays.agents_hub.source_session"
+									: "overlays.agents_hub.source_project",
+						)
 			}`,
 			references: options.sources
 				? async () => {
@@ -2311,7 +2338,7 @@ export class AgentDefinitionEditor implements Component {
 		if (this.#busy) return;
 		this.#busy = true;
 		try {
-			await this.#deps.save(structuredClone(draft), this.#scope, options);
+			await this.#deps.save(structuredClone(draft), options?.asCopy ? this.#copyScope : this.#scope, options);
 			if (!this.#closed) {
 				this.dispose();
 				this.#close();

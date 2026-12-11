@@ -126,7 +126,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
-		sessionManager: { getCwd: () => process.cwd() },
+		sessionManager: { getCwd: () => process.cwd(), getArtifactsDir: () => null },
 		getMountedXdevToolNames: () => [],
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
@@ -236,6 +236,7 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
+			getArtifactsDir: () => null,
 			getArtifactManager: () => undefined,
 		},
 		get sessionFile() {
@@ -1041,6 +1042,7 @@ describe("persisted subagent revival", () => {
 		});
 		const registry = AgentRegistry.global();
 		const parentId = "persisted-local-mention-parent";
+		const parentArtifacts = path.join(parentCwd, "parent-artifacts");
 		const childId = "persisted-local-mention-child";
 		registry.register({
 			id: parentId,
@@ -1051,7 +1053,7 @@ describe("persisted subagent revival", () => {
 			sessionFile: null,
 			session: {
 				model: parentModel,
-				sessionManager: { getCwd: () => parentCwd },
+				sessionManager: { getCwd: () => parentCwd, getArtifactsDir: () => parentArtifacts },
 				effectiveExtensionRoots: parentRoots,
 				getSessionAgents: () => parentAgents,
 			} as unknown as AgentSession,
@@ -1072,7 +1074,8 @@ describe("persisted subagent revival", () => {
 		);
 		try {
 			expect((await lifecycle.ensureLive(childId)).model).toBe(target);
-			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots);
+			// File definitions follow the parent session, including its private agent directory.
+			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots, { sessionDir: parentArtifacts });
 			expect(options?.assertDispatchModel).toBeDefined();
 			expect(options!.assertDispatchModel!(target)).toBeUndefined();
 			expect(() => options!.assertDispatchModel!(rootMentionModel)).toThrow(/not approved/);
@@ -1161,7 +1164,7 @@ describe("persisted subagent revival", () => {
 					sessionFile: null,
 					session: {
 						model: parentModel,
-						sessionManager: { getCwd: () => cwd },
+						sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null },
 						effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 						getSessionAgents: () => agents,
 					} as unknown as AgentSession,
@@ -1287,7 +1290,7 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null, getArtifactManager: () => undefined },
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,
@@ -1312,7 +1315,7 @@ describe("persisted subagent revival", () => {
 			parentId: "Main",
 			session: {
 				model: parentModel,
-				sessionManager: { getCwd: () => "/tmp" },
+				sessionManager: { getCwd: () => "/tmp", getArtifactsDir: () => null },
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				getSessionAgents: () => [],
 			} as unknown as AgentSession,

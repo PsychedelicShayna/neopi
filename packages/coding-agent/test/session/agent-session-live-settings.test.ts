@@ -58,6 +58,22 @@ describe("AgentSession live settings", () => {
 		expect(live.systemPrompt.join("\n")).toContain("A distinct custom personality");
 	});
 
+	it("renders a scoped override for a built-in personality before falling back to its preset", async () => {
+		const settings = Settings.isolated();
+		selectPersonality(settings, "session", "default");
+		saveCustomPersonality(settings, "project", "default", "Project-specific communication style");
+		saveCustomPersonality(settings, "session", "default", "Session-specific communication style");
+		const live = await start(settings);
+		expect(live.systemPrompt.join("\n")).toContain("Session-specific communication style");
+		expect(live.systemPrompt.join("\n")).not.toContain("Project-specific communication style");
+		deleteCustomPersonality(settings, "session", "default");
+		await live.refreshBaseSystemPrompt();
+		expect(live.baseSystemPrompt.join("\n")).toContain("Project-specific communication style");
+		deleteCustomPersonality(settings, "project", "default");
+		await live.refreshBaseSystemPrompt();
+		expect(live.baseSystemPrompt.join("\n")).not.toContain("Project-specific communication style");
+	});
+
 	it("previews a personality without changing the active prompt", async () => {
 		const settings = Settings.isolated();
 		const live = await start(settings);

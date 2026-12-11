@@ -4,6 +4,7 @@ import {
 	type AgentDefinitionDraft,
 	type AgentEditorDeps,
 } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import type { AgentDefinitionScope } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { TUI } from "@oh-my-pi/pi-tui";
@@ -47,7 +48,7 @@ const SAVE_BRIEF = "\x11";
 
 interface SaveCall {
 	draft: AgentDefinitionDraft;
-	scope: "project" | "user";
+	scope: AgentDefinitionScope;
 	asCopy?: boolean;
 }
 
@@ -750,6 +751,7 @@ describe("agent definition editor", () => {
 		const ui = setup();
 		ui.memory.remember("agent", ONCE);
 		ui.activate("scope"); // manual edits before generation still retarget the save
+		ui.activate("scope"); // project → session → user
 		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user" });
 		ui.select("description");
 		ui.press("R", DOWN, DOWN, ENTER, ENTER);

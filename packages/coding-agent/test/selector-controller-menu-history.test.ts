@@ -860,9 +860,8 @@ it.each(["Back and Forward before Save", "Ctrl+O immediately after detail Save"]
 			const press = (...keys: string[]) => {
 				for (const key of keys) editor.handleInput(key);
 			};
-			const rendered = () => Bun.stripANSI(editor.render(120).join("\n"));
-			expect(rendered()).toContain("[project]");
-			const session = until(() => !editor.blocksMenuHistory && rendered().includes("[session]"));
+			expect(editor.navigationSnapshot().scope).toBe("project");
+			const session = until(() => !editor.blocksMenuHistory && editor.navigationSnapshot().scope === "session");
 			press("\x13");
 			await session;
 			const rows = BUILTIN_PERSONALITIES.length + listCustomPersonalitiesForScope(settings, "session").length;
@@ -877,7 +876,7 @@ it.each(["Back and Forward before Save", "Ctrl+O immediately after detail Save"]
 			press("\r");
 			await generated;
 
-			expect(rendered()).toContain("[session]");
+			expect(editor.navigationSnapshot().scope).toBe("session");
 			let active = editor;
 			if (scenario === "Back and Forward before Save") {
 				expect(h.controller.navigateMenuHistory(-1)).toBe(true);

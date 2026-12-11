@@ -1,14 +1,21 @@
 /**
- * Session-scoped system-prompt personas (`/persona`).
+ * Session-selected system-prompt personas (`/persona`).
  *
- * State lives in `<agentDir>/neopi-persona.json` (legacy `omomp-persona.json`
- * is read until the first write). A persona is selected per session id; the
- * session applies it in {@link PersonaFeature.apply} while preparing each
- * agent turn, before extension `before_agent_start` handlers see the prompt.
+ * Definitions live in three scopes, resolved session > project > global:
+ * - global: `<agentDir>/neopi-persona.json` (legacy `omomp-persona.json` is
+ *   read until the first write), which also holds every session's selection;
+ * - project: `<cwd>/.omp/neopi-persona.json`;
+ * - session: `neopi-persona.json` in the session's artifact directory, or
+ *   process memory for a session without a transcript file.
+ * The session applies its selection in {@link PersonaFeature.apply} while
+ * preparing each agent turn, before extension `before_agent_start` handlers
+ * see the prompt.
  */
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
-import { getAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getProjectAgentDir, getProjectDir } from "@oh-my-pi/pi-utils";
+import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
+import { artifactsDirectoryFor } from "../session/session-manager";
 import { isRecord, isStringRecord, JsonStateStore } from "./json-state";
 
 export type PersonaMode = "replace" | "prepend" | "append" | "literal-substitute";
@@ -24,6 +31,37 @@ export interface PersonaState {
 	schemaVersion: 1;
 	personas: Record<string, PersonaDefinition>;
 	sessionPersonas: Record<string, string>;
+	/** Scope each selection resolved to when chosen; absent means global (pre-scope state). */
+	sessionPersonaScopes?: Record<string, PersonaDefinitionScope>;
+}
+
+/** Where a persona definition is stored; the same names as settings scopes. */
+export type PersonaDefinitionScope = "global" | "project" | "session";
+/** Lowest to highest precedence. */
+export const PERSONA_DEFINITION_SCOPES: readonly PersonaDefinitionScope[] = ["global", "project", "session"];
+
+/** Locates a session's project and session definitions. */
+export interface PersonaLocation {
+	/** Keys the in-memory session scope when `sessionDir` is absent. */
+	sessionId?: string;
+	/** Project root; defaults to the process project directory. */
+	cwd?: string;
+	/** Session artifact directory; absent for a session without a transcript file. */
+	sessionDir?: string;
+}
+
+/** Locate a session's persona scopes from its manager. */
+export function sessionPersonaLocation(manager: AgentSessionManagerHandle): PersonaLocation {
+	return {
+		sessionId: manager.getSessionId(),
+		cwd: manager.getCwd(),
+		sessionDir: artifactsDirectoryFor(manager.getSessionFile()) ?? undefined,
+	};
+}
+
+export interface PersonaScopeOptions extends PersonaLocation {
+	/** Restrict to one scope; omitted means the effective merge (or global for writes). */
+	scope?: PersonaDefinitionScope;
 }
 
 export const emptyPersonaState = (): PersonaState => ({ schemaVersion: 1, personas: {}, sessionPersonas: {} });
@@ -43,13 +81,21 @@ export function validatePersonaState(v: unknown): PersonaState {
 		v.schemaVersion !== 1 ||
 		!isRecord(v.personas) ||
 		!Object.values(v.personas).every(isPersona) ||
-		!isStringRecord(v.sessionPersonas)
+		!isStringRecord(v.sessionPersonas) ||
+		(v.sessionPersonaScopes !== undefined &&
+			!(
+				isRecord(v.sessionPersonaScopes) &&
+				Object.values(v.sessionPersonaScopes).every(scope =>
+					PERSONA_DEFINITION_SCOPES.includes(scope as PersonaDefinitionScope),
+				)
+			))
 	)
 		throw new Error("Invalid schema-v1 neopi-persona.json");
 	return v as unknown as PersonaState;
 }
 
-export const defaultPersonaStatePath = (): string => nodePath.join(getAgentDir(), "neopi-persona.json");
+export const PERSONA_STATE_FILE = "neopi-persona.json";
+export const defaultPersonaStatePath = (): string => nodePath.join(getAgentDir(), PERSONA_STATE_FILE);
 
 export class PersonaStore extends JsonStateStore<PersonaState> {
 	constructor(path: string | (() => string) = defaultPersonaStatePath) {
@@ -67,7 +113,7 @@ export interface PersonaUi {
 }
 
 /** Session capabilities a persona command needs. */
-export interface PersonaHost {
+export interface PersonaHost extends PersonaLocation {
 	sessionId: string;
 	ui?: PersonaUi;
 	invalidatePromptCache(): void;
@@ -75,35 +121,51 @@ export interface PersonaHost {
 }
 
 export interface PersonaData {
-	items: Array<{ name: string; definition: PersonaDefinition; active: boolean }>;
+	items: Array<{ name: string; definition: PersonaDefinition; active: boolean; scope: PersonaDefinitionScope }>;
+	/** The session's selected name, wherever it resolves. */
 	active?: string;
+	/** Scope the selection resolves to; absent when it resolves nowhere. */
+	activeScope?: PersonaDefinitionScope;
 	warning?: string;
 }
 
+export interface PersonaSaveOptions {
+	/** Scope whose definitions are replaced; default global. */
+	scope?: PersonaDefinitionScope;
+	/** Leave this session's selection as it is instead of applying `active`. */
+	keepSelection?: boolean;
+}
+
 export interface PersonaFeature {
-	data(sessionId: string): Promise<PersonaData>;
-	list(sessionId: string): Promise<string>;
-	show(name: string): Promise<string>;
-	status(sessionId: string): Promise<string>;
-	/** Resolve a stored persona's instructions, including profile-contained files. */
-	instructions(name: string): Promise<string>;
+	/** Effective definitions, or one scope's definitions with `options.scope`. */
+	data(sessionId: string, options?: PersonaScopeOptions): Promise<PersonaData>;
+	list(sessionId: string, location?: PersonaLocation): Promise<string>;
+	show(name: string, location?: PersonaLocation): Promise<string>;
+	status(sessionId: string, location?: PersonaLocation): Promise<string>;
+	/** Resolve a persona's effective instructions, including scope-contained files. */
+	instructions(name: string, location?: PersonaLocation): Promise<string>;
+	fileInstructions(filePath: string, scope: PersonaDefinitionScope, location?: PersonaLocation): Promise<string>;
 	use(name: string, host: PersonaHost): Promise<string>;
 	off(host: PersonaHost): Promise<string>;
-	delete(name: string, host: PersonaHost): Promise<string>;
-	create(name: string, definition: PersonaDefinition): Promise<string>;
-	edit(name: string, definition: PersonaDefinition): Promise<string>;
-	clone(source: string, name: string): Promise<string>;
+	/** Delete from `scope`, or from the scope the name resolves to. */
+	delete(name: string, host: PersonaHost, scope?: PersonaDefinitionScope): Promise<string>;
+	create(name: string, definition: PersonaDefinition, options?: PersonaScopeOptions): Promise<string>;
+	edit(name: string, definition: PersonaDefinition, options?: PersonaScopeOptions): Promise<string>;
+	/** Copy the effective `source` into the scope it resolves from. */
+	clone(source: string, name: string, location?: PersonaLocation): Promise<string>;
 	/**
-	 * Replace every persona definition at once (the configuration menu's save).
-	 * `renames` maps on-disk names to their new names so other sessions keep
-	 * their selection; selections of removed personas are dropped. `active`
-	 * becomes this session's selection.
+	 * Replace every persona definition of one scope at once (the configuration
+	 * menu's save). For the global scope, `renames` maps on-disk names to their
+	 * new names so other sessions keep their selection, and other sessions'
+	 * selections of removed personas are dropped. `active` becomes this
+	 * session's selection unless `options.keepSelection`.
 	 */
 	saveAll(
 		personas: Record<string, PersonaDefinition>,
 		renames: ReadonlyMap<string, string>,
 		active: string | undefined,
 		host: PersonaHost,
+		options?: PersonaSaveOptions,
 	): Promise<string>;
 	/**
 	 * Return the persona-adjusted system prompt for this session's next turn, or
@@ -127,77 +189,249 @@ function validName(name: string) {
 		throw new Error("Persona name must contain only letters, numbers, '.', '_' or '-'");
 }
 
+interface Resolved {
+	scope: PersonaDefinitionScope;
+	definition: PersonaDefinition;
+}
+
+/** One scope's pending definitions, standing in for its stored ones. */
+interface Override {
+	scope: PersonaDefinitionScope;
+	personas: Record<string, PersonaDefinition>;
+}
+
+const sameResolution = (a: Resolved | undefined, b: Resolved | undefined) =>
+	a?.scope === b?.scope && JSON.stringify(a?.definition) === JSON.stringify(b?.definition);
+
 export function createPersonaFeature(
 	store: PersonaStore = new PersonaStore(),
 	agentRoot: () => string = getAgentDir,
 ): PersonaFeature {
 	const warnings = new Map<string, string>();
 	const annotated = new Set<string>();
+	/** Session-scope definitions of sessions without an artifact directory. */
+	const memory = new Map<string, Record<string, PersonaDefinition>>();
 
-	async function source(definition: PersonaDefinition): Promise<string> {
+	const projectRoot = (location: PersonaLocation | undefined) => getProjectAgentDir(location?.cwd ?? getProjectDir());
+
+	function scopeStore(scope: "project" | "session", location: PersonaLocation | undefined): PersonaStore | undefined {
+		if (scope === "project") return new PersonaStore(nodePath.join(projectRoot(location), PERSONA_STATE_FILE));
+		return location?.sessionDir
+			? new PersonaStore(nodePath.join(location.sessionDir, PERSONA_STATE_FILE))
+			: undefined;
+	}
+
+	async function readScope(
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+	): Promise<Record<string, PersonaDefinition>> {
+		if (scope === "global") return (await store.read()).personas;
+		const scoped = scopeStore(scope, location);
+		if (scoped) return (await scoped.read()).personas;
+		return { ...(memory.get(location?.sessionId ?? "") ?? {}) };
+	}
+
+	/** Replace a project or session scope's definitions; global writes go through `store`. */
+	async function writeScope(
+		scope: "project" | "session",
+		personas: Record<string, PersonaDefinition>,
+		location: PersonaLocation | undefined,
+	): Promise<void> {
+		const scoped = scopeStore(scope, location);
+		if (!scoped) {
+			memory.set(location?.sessionId ?? "", personas);
+			return;
+		}
+		const state = await scoped.read();
+		state.personas = personas;
+		await scoped.write(state);
+	}
+
+	async function layers(location: PersonaLocation | undefined, override?: Override) {
+		return Promise.all(
+			PERSONA_DEFINITION_SCOPES.map(async scope => ({
+				scope,
+				personas: override?.scope === scope ? override.personas : await readScope(scope, location),
+			})),
+		);
+	}
+
+	async function resolve(
+		name: string | undefined,
+		location: PersonaLocation | undefined,
+		override?: Override,
+	): Promise<Resolved | undefined> {
+		if (!name) return undefined;
+		for (const { scope, personas } of (await layers(location, override)).reverse()) {
+			const definition = Object.hasOwn(personas, name) ? personas[name] : undefined;
+			if (definition) return { scope, definition };
+		}
+		return undefined;
+	}
+
+	async function source(
+		definition: PersonaDefinition,
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+	): Promise<string> {
 		if (definition.source.kind === "inline") {
 			if (!definition.source.content.trim()) throw new Error("persona content is empty");
 			return definition.source.content;
 		}
-		const root = await fs.realpath(agentRoot());
-		const candidate = await fs.realpath(nodePath.resolve(root, definition.source.path));
+		return fileInstructions(definition.source.path, scope, location);
+	}
+
+	async function fileInstructions(
+		filePath: string,
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+	): Promise<string> {
+		const root = await fs.realpath(scope === "project" ? projectRoot(location) : agentRoot());
+		const candidate = await fs.realpath(nodePath.resolve(root, filePath));
 		const rel = nodePath.relative(root, candidate);
 		if (rel === "" || rel.startsWith("..") || nodePath.isAbsolute(rel))
-			throw new Error("persona file escapes profile agent root");
+			throw new Error(
+				scope === "project"
+					? "persona file escapes the project config directory"
+					: "persona file escapes profile agent root",
+			);
 		const content = await Bun.file(candidate).text();
 		if (!content.trim()) throw new Error("persona file is empty");
 		return content;
 	}
 
-	async function data(id: string): Promise<PersonaData> {
-		const state = await store.read();
-		const active = state.sessionPersonas[id];
+	async function data(id: string, options?: PersonaScopeOptions): Promise<PersonaData> {
+		const location = { ...options, sessionId: id };
+		const active = (await store.read()).sessionPersonas[id];
+		const all = await layers(location);
+		const effective = new Map<string, Resolved>();
+		for (const { scope, personas } of all) {
+			for (const [name, definition] of Object.entries(personas)) effective.set(name, { scope, definition });
+		}
+		const activeScope = active ? effective.get(active)?.scope : undefined;
+		const only = options?.scope;
+		const items = only
+			? ordered(all.find(layer => layer.scope === only)?.personas ?? {}).map(([name, definition]) => ({
+					name,
+					definition,
+					scope: only,
+				}))
+			: [...effective.entries()]
+					.sort(([a], [b]) => a.localeCompare(b))
+					.map(([name, { scope, definition }]) => ({ name, definition, scope }));
 		return {
-			items: ordered(state.personas).map(([name, definition]) => ({ name, definition, active: name === active })),
+			items: items.map(item => ({ ...item, active: item.name === active && item.scope === activeScope })),
 			active,
+			activeScope,
 			warning: warnings.get(id),
 		};
+	}
+
+	async function required(name: string, location: PersonaLocation | undefined): Promise<Resolved> {
+		const resolved = await resolve(name, location);
+		if (!resolved) throw new Error(`Unknown persona: ${name}`);
+		return resolved;
+	}
+
+	async function updateScope(
+		scope: PersonaDefinitionScope,
+		location: PersonaLocation | undefined,
+		update: (personas: Record<string, PersonaDefinition>) => void,
+	): Promise<void> {
+		if (scope === "global") {
+			const state = await store.read();
+			update(state.personas);
+			await store.write(state);
+			return;
+		}
+		const personas = await readScope(scope, location);
+		update(personas);
+		await writeScope(scope, personas, location);
 	}
 
 	function clearAnnotations(id: string) {
 		for (const key of annotated) if (key.startsWith(`${id}\0`)) annotated.delete(key);
 	}
 
+	function select(state: PersonaState, id: string, selection?: { name: string; scope: PersonaDefinitionScope }) {
+		if (selection) {
+			state.sessionPersonas[id] = selection.name;
+			state.sessionPersonaScopes = { ...state.sessionPersonaScopes, [id]: selection.scope };
+			return;
+		}
+		delete state.sessionPersonas[id];
+		if (state.sessionPersonaScopes) delete state.sessionPersonaScopes[id];
+	}
+
+	/** Record this session's selection unless it is already stored as given. */
+	async function persistSelection(id: string, selection: { name: string; scope: PersonaDefinitionScope } | undefined) {
+		const state = await store.read();
+		const name = state.sessionPersonas[id];
+		const scope = name ? (state.sessionPersonaScopes?.[id] ?? "global") : undefined;
+		if (name === selection?.name && scope === selection?.scope) return;
+		select(state, id, selection);
+		await store.write(state);
+	}
+
+	/**
+	 * Carry other sessions' global selections across a global save or delete.
+	 * Their project and session scopes are unknown here, so selections made
+	 * from those scopes are left alone.
+	 */
+	function reconcileGlobalSelections(
+		state: PersonaState,
+		currentId: string,
+		renames: ReadonlyMap<string, string>,
+		personas: Record<string, PersonaDefinition>,
+	) {
+		for (const [id, selected] of Object.entries(state.sessionPersonas)) {
+			if (id === currentId || (state.sessionPersonaScopes?.[id] ?? "global") !== "global") continue;
+			const renamed = renames.get(selected) ?? selected;
+			if (Object.hasOwn(personas, renamed)) state.sessionPersonas[id] = renamed;
+			else select(state, id);
+		}
+	}
+
+	function announce(host: PersonaHost, name: string, definition: PersonaDefinition) {
+		host.appendEntry("neopi_persona", {
+			name,
+			sessionId: host.sessionId,
+			metadata: definition.inheritToTasks ? { inheritToTasks: true } : {},
+		});
+	}
+
 	return {
 		data,
-		async list(id) {
-			const d = await data(id);
-			return d.items.length ? d.items.map(x => `${x.active ? "*" : "-"} ${x.name}`).join("\n") : "No personas.";
+		async list(id, location) {
+			const d = await data(id, location);
+			return d.items.length
+				? d.items
+						.map(x => `${x.active ? "*" : "-"} ${x.name}${x.scope === "global" ? "" : ` (${x.scope})`}`)
+						.join("\n")
+				: "No personas.";
 		},
-		async instructions(name) {
-			const definition = (await store.read()).personas[name];
-			if (!definition) throw new Error(`Unknown persona: ${name}`);
-			return source(definition);
+		async instructions(name, location) {
+			const { scope, definition } = await required(name, location);
+			return source(definition, scope, location);
 		},
-		async show(name) {
-			const definition = (await store.read()).personas[name];
-			if (!definition) throw new Error(`Unknown persona: ${name}`);
-			return JSON.stringify(definition, null, 2);
+		fileInstructions,
+		async show(name, location) {
+			return JSON.stringify((await required(name, location)).definition, null, 2);
 		},
-		async status(id) {
-			const d = await data(id);
+		async status(id, location) {
+			const d = await data(id, location);
 			return d.active ? `Persona: ${d.active}${d.warning ? ` (warning: ${d.warning})` : ""}` : "Persona: off";
 		},
 		async use(name, host) {
 			const id = host.sessionId;
+			const { scope, definition } = await required(name, host);
+			await source(definition, scope, host);
 			const state = await store.read();
-			const definition = state.personas[name];
-			if (!definition) throw new Error(`Unknown persona: ${name}`);
-			await source(definition);
-			state.sessionPersonas[id] = name;
+			select(state, id, { name, scope });
 			await store.write(state);
 			warnings.delete(id);
 			clearAnnotations(id);
-			host.appendEntry("neopi_persona", {
-				name,
-				sessionId: id,
-				metadata: definition.inheritToTasks ? { inheritToTasks: true } : {},
-			});
+			announce(host, name, definition);
 			host.invalidatePromptCache();
 			setUi(host.ui, name);
 			return `Persona '${name}' active for this session.`;
@@ -205,111 +439,128 @@ export function createPersonaFeature(
 		async off(host) {
 			const id = host.sessionId;
 			const state = await store.read();
-			delete state.sessionPersonas[id];
+			select(state, id);
 			await store.write(state);
 			warnings.delete(id);
 			host.invalidatePromptCache();
 			setUi(host.ui);
 			return "Persona off.";
 		},
-		async delete(name, host) {
+		async delete(name, host, explicitScope) {
 			const currentId = host.sessionId;
+			const scope = explicitScope ?? (await required(name, host)).scope;
+			const remaining = await readScope(scope, host);
+			if (!Object.hasOwn(remaining, name)) throw new Error(`Unknown persona: ${name}`);
+			delete remaining[name];
 			const state = await store.read();
-			if (!state.personas[name]) throw new Error(`Unknown persona: ${name}`);
 			const currentSelection = state.sessionPersonas[currentId];
-			delete state.personas[name];
-			for (const [id, selected] of Object.entries(state.sessionPersonas)) {
-				if (selected === name) delete state.sessionPersonas[id];
+			const before = await resolve(currentSelection, host);
+			const after = await resolve(currentSelection, host, { scope, personas: remaining });
+			const selection = currentSelection && after ? { name: currentSelection, scope: after.scope } : undefined;
+			if (scope === "global") {
+				state.personas = remaining;
+				reconcileGlobalSelections(state, currentId, new Map(), remaining);
+				select(state, currentId, selection);
+				await store.write(state);
+			} else {
+				await writeScope(scope, remaining, host);
+				await persistSelection(currentId, selection);
 			}
-			await store.write(state);
-			if (currentSelection === name) {
+			if (!sameResolution(before, after)) {
 				warnings.delete(currentId);
+				clearAnnotations(currentId);
 				host.invalidatePromptCache();
-				setUi(host.ui);
+				setUi(host.ui, after ? currentSelection : undefined);
 			} else {
 				setUi(host.ui, currentSelection, warnings.get(currentId));
 			}
 			return `Deleted persona '${name}'.`;
 		},
-		async create(name, definition) {
+		async create(name, definition, options) {
 			validName(name);
-			const state = await store.read();
-			if (state.personas[name]) throw new Error(`Persona already exists: ${name}`);
-			await source(definition);
-			state.personas[name] = definition;
-			await store.write(state);
+			const scope = options?.scope ?? "global";
+			if (Object.hasOwn(await readScope(scope, options), name)) throw new Error(`Persona already exists: ${name}`);
+			await source(definition, scope, options);
+			await updateScope(scope, options, personas => {
+				personas[name] = definition;
+			});
 			return `Created persona '${name}'.`;
 		},
-		async edit(name, definition) {
+		async edit(name, definition, options) {
 			validName(name);
-			const state = await store.read();
-			if (!state.personas[name]) throw new Error(`Unknown persona: ${name}`);
-			await source(definition);
-			state.personas[name] = definition;
-			await store.write(state);
+			const scope = options?.scope ?? "global";
+			if (!Object.hasOwn(await readScope(scope, options), name)) throw new Error(`Unknown persona: ${name}`);
+			await source(definition, scope, options);
+			await updateScope(scope, options, personas => {
+				personas[name] = definition;
+			});
 			return `Updated persona '${name}'.`;
 		},
-		async clone(from, name) {
+		async clone(from, name, location) {
 			validName(name);
-			const state = await store.read();
-			const definition = state.personas[from];
-			if (!definition) throw new Error(`Unknown persona: ${from}`);
-			if (state.personas[name]) throw new Error(`Persona already exists: ${name}`);
-			state.personas[name] = structuredClone(definition);
-			await store.write(state);
+			const { scope, definition } = await required(from, location);
+			if (Object.hasOwn(await readScope(scope, location), name)) throw new Error(`Persona already exists: ${name}`);
+			await updateScope(scope, location, personas => {
+				personas[name] = structuredClone(definition);
+			});
 			return `Cloned persona '${from}' to '${name}'.`;
 		},
-		async saveAll(personas, renames, active, host) {
+		async saveAll(personas, renames, active, host, options) {
+			const scope = options?.scope ?? "global";
+			const keepSelection = options?.keepSelection === true;
 			for (const [name, definition] of Object.entries(personas)) {
 				validName(name);
 				try {
-					await source(definition);
+					await source(definition, scope, host);
 				} catch (error) {
 					throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
 				}
 			}
-			if (active !== undefined && !personas[active]) throw new Error(`Unknown persona: ${active}`);
+			if (!keepSelection && active !== undefined && !Object.hasOwn(personas, active))
+				throw new Error(`Unknown persona: ${active}`);
 			const id = host.sessionId;
 			const state = await store.read();
 			const previousName = state.sessionPersonas[id];
-			const previous = previousName ? state.personas[previousName] : undefined;
-			const sessionPersonas: Record<string, string> = {};
-			for (const [sessionId, selected] of Object.entries(state.sessionPersonas)) {
-				const renamed = renames.get(selected) ?? selected;
-				if (personas[renamed]) sessionPersonas[sessionId] = renamed;
+			const previous = await resolve(previousName, host);
+			let selection = active;
+			if (keepSelection)
+				selection =
+					previousName && previous?.scope === scope ? (renames.get(previousName) ?? previousName) : previousName;
+			const next = await resolve(selection, host, { scope, personas });
+			if (!next) selection = undefined;
+
+			const nextSelection = selection && next ? { name: selection, scope: next.scope } : undefined;
+			if (scope === "global") {
+				state.personas = personas;
+				reconcileGlobalSelections(state, id, renames, personas);
+				select(state, id, nextSelection);
+				await store.write(state);
+			} else {
+				await writeScope(scope, personas, host);
+				await persistSelection(id, nextSelection);
 			}
-			if (active === undefined) delete sessionPersonas[id];
-			else sessionPersonas[id] = active;
-			state.personas = personas;
-			state.sessionPersonas = sessionPersonas;
-			await store.write(state);
-			const next = active ? personas[active] : undefined;
-			const promptChanged = JSON.stringify(previous) !== JSON.stringify(next);
+
+			const promptChanged = !sameResolution(previous, next);
 			if (promptChanged) {
 				warnings.delete(id);
 				clearAnnotations(id);
 				host.invalidatePromptCache();
-				if (active && next) {
-					host.appendEntry("neopi_persona", {
-						name: active,
-						sessionId: id,
-						metadata: next.inheritToTasks ? { inheritToTasks: true } : {},
-					});
-				}
+				if (selection && next) announce(host, selection, next.definition);
 			}
-			setUi(host.ui, active, promptChanged ? undefined : warnings.get(id));
+			setUi(host.ui, selection, promptChanged ? undefined : warnings.get(id));
 			const count = Object.keys(personas).length;
-			return `Saved ${count} persona${count === 1 ? "" : "s"} · active: ${active ?? "off"}.`;
+			return `Saved ${count} persona${count === 1 ? "" : "s"} · active: ${selection ?? "off"}.`;
 		},
 		async apply(systemPrompt, host) {
 			const id = host.sessionId;
 			const state = await store.read();
 			const name = state.sessionPersonas[id];
 			if (!name) return undefined;
-			const definition = state.personas[name];
 			try {
-				if (!definition) throw new Error("selected persona no longer exists");
-				const text = await source(definition);
+				const resolved = await resolve(name, host);
+				if (!resolved) throw new Error("selected persona no longer exists");
+				const { definition } = resolved;
+				const text = await source(definition, resolved.scope, host);
 				let result: string[];
 				switch (definition.mode) {
 					case "replace":

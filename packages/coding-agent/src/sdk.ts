@@ -5208,9 +5208,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							: "default",
 				customPersonalityPrompt:
 					personalityPreview ??
-					(agentKind === "sub" || isBuiltinPersonality(selectedPersonality)
-						? undefined
-						: cfgCustomPersonalities.get(settings)[selectedPersonality]),
+					(agentKind === "sub" ? undefined : cfgCustomPersonalities.get(settings)[selectedPersonality]),
 				subagent: agentKind === "sub",
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),

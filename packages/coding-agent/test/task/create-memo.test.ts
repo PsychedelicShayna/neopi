@@ -24,9 +24,10 @@ const REFRESHED_AGENTS = [
 	},
 ];
 
-function createSession(cwd: string, extensions: readonly string[] = []): ToolSession {
+function createSession(cwd: string, extensions: readonly string[] = [], artifactsDir?: string): ToolSession {
 	return {
 		cwd,
+		getArtifactsDir: () => artifactsDir ?? null,
 		hasUI: false,
 		settings: Settings.isolated({ extensions: [...extensions] }),
 		effectiveExtensionRoots: () => ({
@@ -141,5 +142,32 @@ describe("TaskTool.create discovery memo", () => {
 		const future = await TaskTool.create(session);
 		expect(future.description).toContain("Refreshed task agent");
 		expect(spy).toHaveBeenCalledTimes(2);
+	});
+
+	it("keeps one session's private agents out of another session sharing the cwd", async () => {
+		const privateAgent = {
+			name: "private-scout",
+			description: "Session-only scout",
+			systemPrompt: "Scout privately.",
+			source: "session" as const,
+		};
+		const spy = vi
+			.spyOn(discoveryModule, "discoverAgents")
+			.mockImplementation(async (_cwd, _home, _roots, options) => ({
+				agents: options?.sessionDir === "/tmp/omp-memo-a" ? [privateAgent, ...TEST_AGENTS] : TEST_AGENTS,
+				projectAgentsDir: null,
+			}));
+		const first = createSession("/tmp/omp-memo-sessions", [], "/tmp/omp-memo-a");
+		const second = createSession("/tmp/omp-memo-sessions", [], "/tmp/omp-memo-b");
+
+		expect((await TaskTool.create(first)).description).toContain("private-scout");
+		const other = await TaskTool.create(second);
+		expect(other.description).not.toContain("private-scout");
+		expect(spy).toHaveBeenCalledTimes(2);
+
+		// A project/user reload from one session rescans the other without leaking.
+		await refreshAgentDiscovery(first.cwd, first.effectiveExtensionRoots?.(), "/tmp/omp-memo-a");
+		expect(spy).toHaveBeenCalledTimes(4);
+		expect(other.description).not.toContain("private-scout");
 	});
 });

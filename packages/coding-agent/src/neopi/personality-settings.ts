@@ -20,16 +20,21 @@ export function listCustomPersonalities(settings: Settings): ScopedPersonality[]
 
 /** Names offered by the slash command, with built-ins followed by custom entries. */
 export function listPersonalityNames(settings: Settings): string[] {
-	return [...BUILTIN_PERSONALITIES, ...listCustomPersonalities(settings).map(item => item.name)];
+	return [
+		...BUILTIN_PERSONALITIES,
+		...listCustomPersonalities(settings)
+			.map(item => item.name)
+			.filter(name => !isBuiltinPersonality(name)),
+	];
 }
 
-/** Show the selected layer's definition when present, including shadowed definitions. */
+/** Show only definitions owned by the selected layer, including shadowed ones. */
 export function listCustomPersonalitiesForScope(settings: Settings, scope: SettingsScope): ScopedPersonality[] {
 	const value = settings.readScopeValue(cfgCustomPersonalities, scope);
 	const own = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, string>) : {};
-	return listCustomPersonalities(settings).map(entry =>
-		Object.hasOwn(own, entry.name) ? { name: entry.name, prompt: own[entry.name]!, scope } : entry,
-	);
+	return Object.entries(own)
+		.map(([name, prompt]) => ({ name, prompt, scope }))
+		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function currentPersonalityName(settings: Settings): string {
@@ -79,13 +84,12 @@ export function selectPersonality(settings: Settings, scope: SettingsScope, name
 	settings.writeScopeValue(cfgPersonality, name, scope);
 }
 
-/** Replace a scope's edited definitions in one validated update, preserving inherited entries. */
+/** Replace only the selected scope's definitions in one validated update. */
 export function savePersonalityDefinitions(
 	settings: Settings,
 	scope: SettingsScope,
 	definitions: readonly PersonalityDefinition[],
 ): void {
-	const existing = new Map(listCustomPersonalitiesForScope(settings, scope).map(entry => [entry.name, entry]));
 	const own: Record<string, string> = {};
 	const names = new Set<string>();
 	for (const definition of definitions) {
@@ -93,14 +97,12 @@ export function savePersonalityDefinitions(
 		if (error) throw new Error(error);
 		if (names.has(definition.name)) throw new Error(`Duplicate personality: ${definition.name}`);
 		names.add(definition.name);
-		const previous = existing.get(definition.name);
-		if (!previous || previous.scope === scope || previous.prompt !== definition.prompt)
-			Object.defineProperty(own, definition.name, {
-				value: definition.prompt,
-				enumerable: true,
-				configurable: true,
-				writable: true,
-			});
+		Object.defineProperty(own, definition.name, {
+			value: definition.prompt,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
 	}
 	settings.writeScopeValue(cfgCustomPersonalities, Object.keys(own).length ? own : undefined, scope);
 }

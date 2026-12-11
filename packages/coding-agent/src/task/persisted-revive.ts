@@ -290,6 +290,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 								discoverySession.sessionManager.getCwd(),
 								undefined,
 								discoverySession.effectiveExtensionRoots,
+								{ sessionDir: discoverySession.sessionManager.getArtifactsDir() ?? undefined },
 							)
 						).agents,
 						...(parentSession?.getSessionAgents() ?? []),

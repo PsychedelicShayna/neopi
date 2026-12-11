@@ -16,7 +16,12 @@ import * as authorTarget from "../src/config/author-target";
 import type { ModelRegistry } from "../src/config/model-registry";
 import { createLivePersonaGeneration } from "../src/live/persona-generation";
 import { defaultLiveInstructions } from "../src/live/personas";
-import { createPersonaFeature, PersonaStore, type PersonaFeature } from "../src/neopi/persona";
+import {
+	createPersonaFeature,
+	PersonaStore,
+	type PersonaDefinitionScope,
+	type PersonaFeature,
+} from "../src/neopi/persona";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
 
 const model = buildModel({
@@ -115,7 +120,7 @@ describe("persona generation catalogue and completion", () => {
 		resetSettingsForTest();
 		await fs.rm(dir, { recursive: true, force: true });
 	});
-	function generation(variant: PersonaConfigVariant = "live") {
+	function generation(variant: PersonaConfigVariant = "live", definitionScope?: PersonaDefinitionScope) {
 		return createLivePersonaGeneration({
 			variant,
 			registry,
@@ -124,6 +129,7 @@ describe("persona generation catalogue and completion", () => {
 			personas,
 			sessionId: "generation-test",
 			cwd: dir,
+			definitionScope: definitionScope === undefined ? undefined : () => definitionScope,
 			templates: [
 				{
 					name: "storyteller",
@@ -284,6 +290,45 @@ describe("persona generation catalogue and completion", () => {
 		const input = completion.mock.calls[0][1].messages[0].content;
 		expect(input).toContain("File-backed creative example.");
 		expect(input).not.toContain("Unselected secret example.");
+	});
+
+	test("reads the file owned by the selected persona scope even when a higher layer shadows the name", async () => {
+		await Bun.write(path.join(dir, ".omp", "file.md"), "Project-only reference.");
+		await personas.create(
+			"file",
+			{ mode: "replace", source: { kind: "file", path: "file.md" } },
+			{
+				scope: "project",
+				cwd: dir,
+			},
+		);
+		await personas.create(
+			"file",
+			{ mode: "replace", source: { kind: "inline", content: "Session-only reference." } },
+			{
+				scope: "session",
+				cwd: dir,
+				sessionId: "generation-test",
+			},
+		);
+		const personaDoc: PersonaConfigDoc = {
+			entries: [
+				{
+					...doc.entries[1]!,
+					name: "file",
+					originalName: "file",
+					sourceKind: "file",
+					path: "file.md",
+					content: "",
+				},
+			],
+		};
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response("Draft."));
+		await generation("persona", "project").generate({ ...request(["persona:0"]), doc: personaDoc });
+		const input = completion.mock.calls[0][1].messages[0].content;
+		expect(input).toContain("Project-only reference.");
+		expect(input).not.toContain("Session-only reference.");
+		expect(input).not.toContain("File-backed creative example.");
 	});
 
 	test("refuses an ordinary file reference with unsaved source changes", async () => {

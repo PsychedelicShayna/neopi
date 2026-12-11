@@ -674,25 +674,38 @@ class TaskJobError extends AsyncJobError {}
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
 const discoverySnapshots = new Map<string, AgentDefinition[]>();
+/** Arguments behind each memo key, so a reload can rescan every session that shares a cwd. */
+const discoveryKeyArgs = new Map<string, { extensionRoots?: EffectiveExtensionRoots; sessionDir?: string }>();
 let discoveryMemoFn: typeof discoverAgents | undefined;
 
-/** Stable cache identity for the filesystem root and the full effective extension-root struct. */
-function discoveryCacheKey(cwd: string, extensionRoots?: EffectiveExtensionRoots): string {
-	return `${path.resolve(cwd)}\0${JSON.stringify(extensionRoots ?? null)}`;
+/** Cache prefix shared by sessions with one filesystem root and effective extension-root struct. */
+function discoveryRootKey(cwd: string, extensionRoots?: EffectiveExtensionRoots): string {
+	return `${path.resolve(cwd)}\0${JSON.stringify(extensionRoots ?? null)}\0`;
 }
 
-function discoverAgentsForCreate(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+/** Stable cache identity: root, extension roots and the session's private agent directory. */
+function discoveryCacheKey(cwd: string, extensionRoots?: EffectiveExtensionRoots, sessionDir?: string): string {
+	return `${discoveryRootKey(cwd, extensionRoots)}${sessionDir ? path.resolve(sessionDir) : ""}`;
+}
+
+function discoverAgentsForCreate(
+	cwd: string,
+	extensionRoots?: EffectiveExtensionRoots,
+	sessionDir?: string,
+): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	if (discoveryMemoFn !== fn) {
 		discoveryMemoFn = fn;
 		discoveryMemo.clear();
 		discoverySnapshots.clear();
+		discoveryKeyArgs.clear();
 	}
-	const key = discoveryCacheKey(cwd, extensionRoots);
+	const key = discoveryCacheKey(cwd, extensionRoots, sessionDir);
 	let pending = discoveryMemo.get(key);
 	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots);
+		pending = fn(cwd, undefined, extensionRoots, sessionDir ? { sessionDir } : undefined);
 		discoveryMemo.set(key, pending);
+		discoveryKeyArgs.set(key, { extensionRoots, sessionDir });
 		pending.catch(() => {
 			if (discoveryMemo.get(key) === pending) discoveryMemo.delete(key);
 		});
@@ -700,15 +713,28 @@ function discoverAgentsForCreate(cwd: string, extensionRoots?: EffectiveExtensio
 	return pending;
 }
 
-/** Rescan one cwd and publish its definitions to existing and future task tools. */
-export async function refreshAgentDiscovery(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<void> {
-	const key = discoveryCacheKey(cwd, extensionRoots);
-	discoveryMemo.delete(key);
-	const pending = discoverAgentsForCreate(cwd, extensionRoots);
-	const { agents } = await pending;
-	if (discoveryMemo.get(key) === pending) {
-		discoverySnapshots.set(key, agents);
-	}
+/**
+ * Rescan one cwd and publish its definitions to existing and future task tools.
+ * Project and user changes reach every cached session sharing the cwd; a
+ * session's private definitions only reach that session's key.
+ */
+export async function refreshAgentDiscovery(
+	cwd: string,
+	extensionRoots?: EffectiveExtensionRoots,
+	sessionDir?: string,
+): Promise<void> {
+	const root = discoveryRootKey(cwd, extensionRoots);
+	const requested = discoveryCacheKey(cwd, extensionRoots, sessionDir);
+	const keys = new Set([requested, ...[...discoveryKeyArgs.keys()].filter(key => key.startsWith(root))]);
+	await Promise.all(
+		[...keys].map(async key => {
+			const args = key === requested ? { extensionRoots, sessionDir } : discoveryKeyArgs.get(key)!;
+			discoveryMemo.delete(key);
+			const pending = discoverAgentsForCreate(cwd, args.extensionRoots, args.sessionDir);
+			const { agents } = await pending;
+			if (discoveryMemo.get(key) === pending) discoverySnapshots.set(key, agents);
+		}),
+	);
 }
 
 /** A spawn's `assignment`, labelling and displaying the run: its `task`, or every step as one brief. */
@@ -923,8 +949,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	get description(): string {
 		const disabledAgents = cfgTaskDisabledAgents.get(this.session.settings);
 		const agents =
-			discoverySnapshots.get(discoveryCacheKey(this.session.cwd, this.session.effectiveExtensionRoots?.())) ??
-			this.#discoveredAgents;
+			discoverySnapshots.get(
+				discoveryCacheKey(
+					this.session.cwd,
+					this.session.effectiveExtensionRoots?.(),
+					this.session.getArtifactsDir?.() ?? undefined,
+				),
+			) ?? this.#discoveredAgents;
 		const sessionAgents = this.session.advertisedSessionAgents?.() ?? this.session.getSessionAgents?.() ?? [];
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
@@ -1117,9 +1148,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		});
 	}
 
-	/** Agents a TaskTool for `session` offers at construction; memoized per cwd and extension roots. */
+	/** Agents a TaskTool for `session` offers at construction; memoized per cwd, extension roots and session directory. */
 	static async discoverAgents(session: ToolSession): Promise<AgentDefinition[]> {
-		return (await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.())).agents;
+		return (
+			await discoverAgentsForCreate(
+				session.cwd,
+				session.effectiveExtensionRoots?.(),
+				session.getArtifactsDir?.() ?? undefined,
+			)
+		).agents;
 	}
 
 	/** Create a TaskTool synchronously from agents found by {@link TaskTool.discoverAgents}. */

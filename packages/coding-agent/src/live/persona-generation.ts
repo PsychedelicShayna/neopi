@@ -11,7 +11,12 @@ import { resolveAuthorTarget } from "../config/author-target";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
-import { personaFeature, type PersonaFeature } from "../neopi/persona";
+import {
+	personaFeature,
+	type PersonaDefinitionScope,
+	type PersonaFeature,
+	type PersonaScopeOptions,
+} from "../neopi/persona";
 import generationSystem from "./prompts/generate-persona.md" with { type: "text" };
 import personalityGenerationSystem from "../neopi/prompts/generate-personality.md" with { type: "text" };
 import sessionPersonaGenerationSystem from "../neopi/prompts/generate-session-persona.md" with { type: "text" };
@@ -46,12 +51,16 @@ function draftLabel(variant: PersonaConfigVariant, entry: PersonaConfigDoc["entr
 async function savedFileInstructions(
 	personas: PersonaFeature,
 	entry: PersonaConfigDoc["entries"][number],
+	location: PersonaScopeOptions,
 ): Promise<string> {
 	const name = entry.originalName;
-	const saved = name ? (await personas.data("")).items.find(item => item.name === name)?.definition.source : undefined;
+	const saved = name
+		? (await personas.data(location.sessionId ?? "", location)).items.find(item => item.name === name)?.definition
+				.source
+		: undefined;
 	if (!name || saved?.kind !== "file" || saved.path !== entry.path)
 		throw new Error(t("overlaysModel.personaConfig.generationError.saveFileFirst", { name: entry.name }));
-	return personas.instructions(name);
+	return personas.fileInstructions(entry.path, location.scope ?? "global", location);
 }
 
 /** Keep file-backed instructions lazy: only explicitly selected references are read. */
@@ -60,22 +69,23 @@ async function catalogue(
 	variant: PersonaConfigVariant,
 	personas: PersonaFeature,
 	templates: readonly PromptTemplate[],
+	location: PersonaScopeOptions,
 ): Promise<Reference[]> {
 	const drafts = doc.entries.map((entry, index) => ({
 		id: `${variant === "persona" ? "persona" : "live"}:${index}`,
 		label: draftLabel(variant, entry),
 		instructions:
 			variant === "persona" && entry.sourceKind === "file"
-				? () => savedFileInstructions(personas, entry)
+				? () => savedFileInstructions(personas, entry, location)
 				: async () => entry.content,
 	}));
 	const ordinary =
 		variant === "persona"
 			? []
-			: (await personas.data("")).items.map(item => ({
+			: (await personas.data(location.sessionId ?? "", location)).items.map(item => ({
 					id: `persona:${item.name}`,
 					label: t("overlaysModel.personaConfig.referenceLabel.persona", { name: item.name }),
-					instructions: () => personas.instructions(item.name),
+					instructions: () => personas.instructions(item.name, location),
 				}));
 	return [
 		...drafts,
@@ -104,16 +114,27 @@ export function createLivePersonaGeneration(options: {
 	sessionId: string;
 	personas?: PersonaFeature;
 	cwd?: string;
+	sessionDir?: string;
+	definitionScope?: () => PersonaDefinitionScope;
 	variant: PersonaConfigVariant;
 	/** The foreground session's provider; offline, the only provider the author may use. */
 	sessionProvider?: () => string | undefined;
 }): PersonaGenerationDeps {
 	const personas = options.personas ?? personaFeature();
 	const { variant } = options;
+	const location = (): PersonaScopeOptions => ({
+		sessionId: options.sessionId,
+		cwd: options.cwd,
+		sessionDir: options.sessionDir,
+		scope: variant === "persona" ? (options.definitionScope?.() ?? "global") : undefined,
+	});
 	return {
 		author: options.author,
 		references: async doc =>
-			(await catalogue(doc, variant, personas, options.templates)).map(({ id, label }) => ({ id, label })),
+			(await catalogue(doc, variant, personas, options.templates, location())).map(({ id, label }) => ({
+				id,
+				label,
+			})),
 		async generate({ target, references: selected, description, doc, signal }) {
 			if (variant === "persona" ? !selected.length && !description.trim() : !selected.length)
 				throw new Error(
@@ -123,7 +144,7 @@ export function createLivePersonaGeneration(options: {
 							: "overlaysModel.personaConfig.generationError.referenceRequired",
 					),
 				);
-			const available = await catalogue(doc, variant, personas, options.templates);
+			const available = await catalogue(doc, variant, personas, options.templates, location());
 			const references = await Promise.all(
 				selected.map(async id => {
 					const reference = available.find(item => item.id === id);
