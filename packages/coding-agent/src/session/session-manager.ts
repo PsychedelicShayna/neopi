@@ -211,6 +211,16 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
 			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+			// A stranded journal's history lives where its route points: the fork
+			// gets those bytes in its own slot, never the route or the occupant.
+			const routedSlots = new Map<string, string>();
+			const routeSuffix = strandedTranscriptRoutePath("");
+			for (const entry of await fs.promises.readdir(sourceArtifactsDir, { recursive: true, withFileTypes: true })) {
+				if (!entry.isFile() || !entry.name.endsWith(strandedTranscriptRoutePath(".jsonl"))) continue;
+				const slot = path.join(entry.parentPath, entry.name.slice(0, -routeSuffix.length));
+				const routed = (await fs.promises.readFile(path.join(entry.parentPath, entry.name), "utf8")).trim();
+				if (path.isAbsolute(routed) && path.basename(routed) === path.basename(slot)) routedSlots.set(slot, routed);
+			}
 			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
 				recursive: true,
 				force: false,
@@ -218,27 +228,20 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				filter: source => {
 					const relative = path.relative(sourceArtifactsDir, source);
 					// Copy committed Chronicle data and recorder transcripts, never
-					// the live writer's cooperative or recorder ownership sidecars, nor
-					// a stranded journal's route: it points at the original owner's file.
+					// the live writer's cooperative or recorder ownership sidecars.
 					return (
 						relative !== "chronicler.lock" &&
 						relative !== "chronicler.lock.claim" &&
 						!/^chronicler\.lock\.[0-9a-f-]+\.tmp$/i.test(relative) &&
 						!/^chronicler[/\\]\.__chronicler\.jsonl\.(?:lease|lock)(?:\.os)?$/.test(relative) &&
-						!source.endsWith(strandedTranscriptRoutePath(".jsonl"))
+						!source.endsWith(strandedTranscriptRoutePath(".jsonl")) &&
+						!routedSlots.has(source)
 					);
 				},
 			});
-			// A stranded journal's history lives where its route points; the
-			// fork gets those bytes in its own slot, not the occupant there.
-			const entries = await fs.promises.readdir(sourceArtifactsDir, { recursive: true, withFileTypes: true });
-			for (const entry of entries) {
-				if (!entry.isFile() || !entry.name.endsWith(strandedTranscriptRoutePath(".jsonl"))) continue;
-				const slot = path.join(entry.parentPath, entry.name.slice(0, -strandedTranscriptRoutePath("").length));
-				const routed = (await fs.promises.readFile(path.join(entry.parentPath, entry.name), "utf8")).trim();
-				if (!path.isAbsolute(routed) || path.basename(routed) !== path.basename(slot)) continue;
+			for (const [slot, routed] of routedSlots) {
 				const copy = path.join(destinationArtifactsDir, path.relative(sourceArtifactsDir, slot));
-				await fs.promises.copyFile(routed, copy).catch((error: unknown) => {
+				await fs.promises.copyFile(routed, copy, fs.constants.COPYFILE_EXCL).catch((error: unknown) => {
 					logger.warn("Could not copy a stranded journal into a fork", { routed, error: String(error) });
 				});
 			}

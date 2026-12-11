@@ -1424,13 +1424,13 @@ describe("SessionManager.moveTo", () => {
 			const otherFile = elsewhere.getSessionFile()!;
 			await elsewhere.close();
 
-			let held: Promise<void> | undefined;
+			const hold: { promise?: Promise<void> } = {};
 			class HeldCloseStorage extends FileSessionStorage {
 				override openWriter(...args: Parameters<FileSessionStorage["openWriter"]>) {
 					const writer = super.openWriter(...args);
 					const close = writer.close.bind(writer);
 					writer.close = async () => {
-						await held;
+						await hold.promise;
 						await close();
 					};
 					return writer;
@@ -1457,7 +1457,7 @@ describe("SessionManager.moveTo", () => {
 				status: "running",
 			});
 			const gate = Promise.withResolvers<void>();
-			held = gate.promise;
+			hold.promise = gate.promise;
 			try {
 				const changed =
 					transition === "newSession"
