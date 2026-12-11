@@ -1083,7 +1083,6 @@ it("labels a transcript-less Session persona as temporary settings", () => {
 });
 
 it("Back cannot restore deleted entries after saving within the same destination", async () => {
-	let onRender: (() => void) | undefined;
 	const h = makeOverlay(
 		{ entries: [entry("work")] },
 		"persona",
@@ -1091,16 +1090,12 @@ it("Back cannot restore deleted entries after saving within the same destination
 		{
 			historyTarget: "same-session",
 			editingScope: () => "session",
-			requestRender: () => onRender?.(),
 		},
 	);
 	const before = h.overlay.navigationSnapshot();
-	const settled = Promise.withResolvers<void>();
-	onRender = () => {
-		if (!h.overlay.blocksMenuHistory) settled.resolve();
-	};
 	h.press(DELETE, DELETE, "s");
-	await settled.promise;
+	await Promise.resolve();
+	expect(h.overlay.blocksMenuHistory).toBe(false);
 	expect(h.saved[0]?.entries).toEqual([]);
 	h.overlay.restoreNavigation(before);
 	h.press("s");
