@@ -5,6 +5,7 @@ import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /**
@@ -55,11 +56,15 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	providersBySlug?: Map<string, Set<string>>;
 }
 
+/** On a partial rollback, the old paths of journals that stayed at the destination. */
+export type FinishAdvisorTranscriptRelocation = (ownerMoved: boolean, stranded?: readonly string[]) => void;
+
 /** Owner transcript move in flight: session dirs (owner path minus `.jsonl`) and its outcome. */
 interface TranscriptRelocation {
 	from: string | undefined;
 	to: string | undefined;
 	moved: boolean;
+	pinnedFile?: string;
 }
 
 /** Rebase `file` from directory `from` onto `to`; unrelated paths are returned unchanged. */
@@ -67,6 +72,28 @@ function rebasePath(file: string, from: string | undefined, to: string | undefin
 	if (!from || !to) return file;
 	if (file === from) return to;
 	return file.startsWith(from + path.sep) ? to + file.slice(from.length) : file;
+}
+
+/** Update retained journal routes even when no recorder for that advisor is currently enabled. */
+export function relocatePinnedAdvisorJournals(
+	journals: Map<string, string>,
+	source: string,
+	destination: string,
+	ownerMoved: boolean,
+	stranded?: readonly string[],
+): void {
+	if (!journals.size) return;
+	const from = artifactsDirectoryFor(source);
+	const to = artifactsDirectoryFor(destination);
+	if (!from || !to) return;
+	for (const [logical, actual] of [...journals]) {
+		if (path.dirname(logical) !== from) continue;
+		const nextLogical = ownerMoved ? rebasePath(logical, from, to) : logical;
+		const journalMoved = stranded === undefined ? ownerMoved : stranded.includes(actual);
+		const nextActual = journalMoved ? rebasePath(actual, from, to) : actual;
+		journals.delete(logical);
+		if (nextLogical !== nextActual) journals.set(nextLogical, nextActual);
+	}
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -211,12 +238,15 @@ export class AdvisorTranscriptRecorder {
 	 * @param after Optional barrier the queue starts behind — used on the advisor
 	 *   on→off→on toggle so a fresh recorder's first `open` waits for the prior
 	 *   recorder's `close` and the two never hold the same file at once.
+	 * @param relocatedJournals Maps exact logical paths to the actual journal after a partial
+	 *   rollback. The owning session shares it with any replacement recorder.
 	 */
 	constructor(
 		private readonly resolveSessionFile: () => string | undefined,
 		private readonly resolveCwd: () => string,
 		filename: string = ADVISOR_TRANSCRIPT_FILENAME,
 		after?: Promise<unknown>,
+		private readonly relocatedJournals?: Map<string, string>,
 	) {
 		this.#filename = filename;
 		this.#queue = after
@@ -253,7 +283,7 @@ export class AdvisorTranscriptRecorder {
 		let file = this.targetFile();
 		// Mid-move the owner may already resolve to the destination; capture the
 		// source form so a rollback keeps the record where the transcript stays.
-		if (file && relocation) file = rebasePath(file, relocation.to, relocation.from);
+		if (file && relocation && file !== relocation.pinnedFile) file = rebasePath(file, relocation.to, relocation.from);
 		if (!file) return;
 		// A new target file starts a fresh replay window: positions from the prior
 		// session's turns must never suppress the new file's first delta.
@@ -323,7 +353,8 @@ export class AdvisorTranscriptRecorder {
 	targetFile(): string | undefined {
 		const sessionFile = this.resolveSessionFile();
 		if (!sessionFile?.endsWith(JSONL_SUFFIX)) return undefined;
-		return path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
+		const logicalFile = path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
+		return this.relocatedJournals?.get(logicalFile) ?? logicalFile;
 	}
 
 	/** Discard replay identity for a failed batch that will not be retried. */
@@ -353,11 +384,16 @@ export class AdvisorTranscriptRecorder {
 	 * the source otherwise. Replay identity follows the move. Commit is idempotent
 	 * and MUST be called to release the fence.
 	 */
-	async prepareTranscriptRelocation(source: string, destination: string): Promise<(moved: boolean) => void> {
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<FinishAdvisorTranscriptRelocation> {
+		const from = source.endsWith(JSONL_SUFFIX) ? source.slice(0, -JSONL_SUFFIX.length) : undefined;
+		const to = destination.endsWith(JSONL_SUFFIX) ? destination.slice(0, -JSONL_SUFFIX.length) : undefined;
+		const logicalSource = from && path.join(from, this.#filename);
+		const logicalDestination = to && path.join(to, this.#filename);
 		const relocation: TranscriptRelocation = {
-			from: source.endsWith(JSONL_SUFFIX) ? source.slice(0, -JSONL_SUFFIX.length) : undefined,
-			to: destination.endsWith(JSONL_SUFFIX) ? destination.slice(0, -JSONL_SUFFIX.length) : undefined,
+			from,
+			to,
 			moved: false,
+			pinnedFile: logicalSource ? this.relocatedJournals?.get(logicalSource) : undefined,
 		};
 		const gate = Promise.withResolvers<void>();
 		const drained = Promise.withResolvers<void>();
@@ -371,12 +407,21 @@ export class AdvisorTranscriptRecorder {
 		});
 		this.#relocation = relocation;
 		let released = false;
-		const commit = (moved: boolean): void => {
+		const commit: FinishAdvisorTranscriptRelocation = (ownerMoved, stranded) => {
 			if (released) return;
 			released = true;
-			relocation.moved = moved;
+			const sourceFile = relocation.pinnedFile ?? logicalSource;
+			relocation.moved = stranded === undefined ? ownerMoved : !!sourceFile && stranded.includes(sourceFile);
+			const actualFile =
+				sourceFile && (relocation.moved ? rebasePath(sourceFile, relocation.from, relocation.to) : sourceFile);
+			const logicalFile = ownerMoved ? logicalDestination : logicalSource;
+			if (logicalSource && logicalSource !== logicalFile) this.relocatedJournals?.delete(logicalSource);
+			if (logicalFile && this.relocatedJournals) {
+				if (actualFile && actualFile !== logicalFile) this.relocatedJournals.set(logicalFile, actualFile);
+				else this.relocatedJournals.delete(logicalFile);
+			}
 			if (this.#relocation === relocation) this.#relocation = undefined;
-			if (moved && this.#windowFile) {
+			if (relocation.moved && this.#windowFile) {
 				this.#windowFile = rebasePath(this.#windowFile, relocation.from, relocation.to);
 			}
 			gate.resolve();

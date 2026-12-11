@@ -33,6 +33,7 @@ import {
 import { isTaskToolDetails, type StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import type { FinishAdvisorTranscriptRelocation } from "../advisor/transcript-recorder";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
@@ -358,6 +359,12 @@ async function mergeDirectoryInto(
 	return stranded;
 }
 
+interface TranscriptMove {
+	source: string;
+	destination: string;
+	atDestination?: boolean;
+}
+
 /**
  * Relocate a session's artifacts directory for {@link SessionManager.moveTo}.
  *
@@ -381,7 +388,7 @@ async function mergeDirectoryInto(
 async function relocateArtifactsDirectory(
 	source: string,
 	destination: string,
-	transcripts: readonly { source: string; destination: string }[],
+	transcripts: readonly TranscriptMove[],
 	claimWriters: () => Promise<void>,
 ): Promise<void> {
 	try {
@@ -408,10 +415,19 @@ async function relocateArtifactsDirectory(
 		await mergeRelocatedArtifacts(source, destination, transcripts, claimWriters);
 		return;
 	}
+	for (const file of transcripts) file.atDestination = fs.existsSync(file.destination);
 	try {
 		await claimWriters();
 	} catch (error) {
-		await fs.promises.rename(destination, source);
+		try {
+			await fs.promises.rename(destination, source);
+			for (const file of transcripts) file.atDestination = false;
+		} catch {
+			// An ordinary spill reader may have recreated the source. Return
+			// the journals without replacing any entries already there.
+			await restoreMovedTranscripts(source, transcripts, error);
+			await mergeDirectoryInto(destination, source);
+		}
 		throw error;
 	}
 }
@@ -419,10 +435,9 @@ async function relocateArtifactsDirectory(
 async function mergeRelocatedArtifacts(
 	source: string,
 	destination: string,
-	transcripts: readonly { source: string; destination: string }[],
+	transcripts: readonly TranscriptMove[],
 	claimWriters: () => Promise<void>,
 ): Promise<void> {
-	const placed: (typeof transcripts)[number][] = [];
 	let stranded: string[];
 	try {
 		const canonicalDestination = await fs.promises.realpath(destination);
@@ -442,14 +457,12 @@ async function mergeRelocatedArtifacts(
 			}
 			await fs.promises.mkdir(folder, { recursive: true });
 			await moveEntryWithoutReplacing(file.source, file.destination, false, true);
-			placed.push(file);
+			file.atDestination = true;
 		}
 		await claimWriters();
 		stranded = await mergeDirectoryInto(source, destination);
 	} catch (error) {
-		for (const file of placed.reverse()) {
-			await moveEntryWithoutReplacing(file.destination, file.source, false, true);
-		}
+		await restoreMovedTranscripts(source, transcripts, error);
 		throw error;
 	}
 	if (stranded.length > 0) {
@@ -460,6 +473,36 @@ async function mergeRelocatedArtifacts(
 		});
 	} else {
 		logger.info("Merged session artifacts into an existing directory", { source, destination });
+	}
+}
+
+async function restoreMovedTranscripts(
+	source: string,
+	transcripts: readonly TranscriptMove[],
+	cause: unknown,
+): Promise<void> {
+	const stranded: string[] = [];
+	const canonicalSource = resolveEquivalentPath(source, { throughMissing: true });
+	for (const file of transcripts) {
+		if (!file.atDestination) continue;
+		try {
+			const folder = path.dirname(file.source);
+			if (
+				fs.lstatSync(source, { throwIfNoEntry: false })?.isSymbolicLink() ||
+				resolveEquivalentPath(folder, { throughMissing: true }) !==
+					path.join(canonicalSource, path.relative(source, folder))
+			) {
+				throw new Error("Transcript source traverses a symlink");
+			}
+			await fs.promises.mkdir(folder, { recursive: true });
+			await moveEntryWithoutReplacing(file.destination, file.source, false, true);
+			file.atDestination = false;
+		} catch (error) {
+			stranded.push(`${file.destination}: ${String(error)}`);
+		}
+	}
+	if (stranded.length) {
+		throw new Error(`Could not restore relocated transcripts: ${stranded.join("; ")}`, { cause });
 	}
 }
 
@@ -1151,12 +1194,13 @@ export class SessionManager {
 				done: Promise<void>;
 				resume: () => void;
 				dirty: boolean;
-				finishAdvisors?: (moved: boolean) => void;
+				finishAdvisors?: FinishAdvisorTranscriptRelocation;
 				sourceLeaseReleased?: boolean;
+				claimSucceeded?: boolean;
 				destinationLease?: SessionLease;
 		  }
 		| undefined;
-	#relocateAdvisorTranscripts?: (source: string, destination: string) => Promise<(moved: boolean) => void>;
+	#relocateAdvisorTranscripts?: (source: string, destination: string) => Promise<FinishAdvisorTranscriptRelocation>;
 	#agentRegistry: AgentRegistryApi | undefined;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
@@ -1553,7 +1597,7 @@ export class SessionManager {
 
 	/** Bind the advisor recorders owned by the live session using this manager. */
 	setAdvisorTranscriptRelocator(
-		relocate: (source: string, destination: string) => Promise<(moved: boolean) => void>,
+		relocate: (source: string, destination: string) => Promise<FinishAdvisorTranscriptRelocation>,
 	): void {
 		this.#relocateAdvisorTranscripts = relocate;
 	}
@@ -1599,10 +1643,11 @@ export class SessionManager {
 		relocation.sourceLeaseReleased = true;
 		this.#adoptLease(undefined);
 		relocation.destinationLease = this.#takeLease(destination);
+		relocation.claimSucceeded = true;
 	}
 
 	/** Repoint, or resume at the unchanged source after a failed move. */
-	async finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
+	async finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void> {
 		const relocation = this.#transcriptRelocation;
 		if (!relocation || relocation.destination !== destination) return;
 		try {
@@ -1612,6 +1657,14 @@ export class SessionManager {
 				this.#artifactManager = null;
 				this.#artifactManagerLocalRoot = null;
 				this.#adoptLease(relocation.destinationLease);
+				if (!relocation.claimSucceeded) {
+					// Rollback left this transcript at the destination, but we
+					// cannot safely publish more entries without its lease.
+					this.seal();
+					this.#noteDiskFailure(
+						new Error(`Cannot write stranded transcript without its destination lease: ${destination}`),
+					);
+				}
 				this.#journal.state();
 			} else if (relocation.sourceLeaseReleased) {
 				relocation.destinationLease?.release();
@@ -1625,7 +1678,7 @@ export class SessionManager {
 		} finally {
 			this.#transcriptRelocation = undefined;
 			try {
-				relocation.finishAdvisors?.(moved);
+				relocation.finishAdvisors?.(moved, stranded);
 				if (relocation.dirty) this.#rewriteSynchronously();
 			} finally {
 				relocation.resume();
@@ -3016,7 +3069,8 @@ export class SessionManager {
 
 		let sessionFileExisted = false;
 		let releaseTranscriptMove: (() => void) | undefined;
-		let finishAdvisors: ((moved: boolean) => void) | undefined;
+		let finishAdvisors: FinishAdvisorTranscriptRelocation | undefined;
+		let strandedTranscripts: readonly string[] | undefined;
 		let filesMoved = false;
 		// Track source+dest for concurrent completed appends during relocation
 		// (see `#sessionFileRelocating`). Existence of either path decides the
@@ -3051,7 +3105,7 @@ export class SessionManager {
 
 				let sessionMoved = false;
 				const registry = this.#agentRegistry ?? AgentRegistry.global();
-				const transcripts: Array<{ source: string; destination: string; session: AgentSessionHandle | null }> = [];
+				const transcripts: Array<TranscriptMove & { session: AgentSessionHandle | null }> = [];
 				const prepared: typeof transcripts = [];
 
 				try {
@@ -3133,9 +3187,20 @@ export class SessionManager {
 							}
 						}
 					} finally {
+						const stranded = transcripts.filter(file => file.atDestination).map(file => file.source);
+						if (stranded.length) strandedTranscripts = stranded;
 						await Promise.allSettled(
-							prepared.map(file => file.session?.finishTranscriptRelocation(file.destination, false)),
+							prepared.map(file =>
+								file.session?.finishTranscriptRelocation(
+									file.destination,
+									file.atDestination === true,
+									strandedTranscripts,
+								),
+							),
 						);
+						for (const file of transcripts) {
+							if (file.atDestination) registry.rebaseSessionFiles(file.source, file.destination, true);
+						}
 					}
 
 					throw err;
@@ -3213,7 +3278,7 @@ export class SessionManager {
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		} finally {
 			this.#sessionFileRelocating = null;
-			finishAdvisors?.(filesMoved);
+			finishAdvisors?.(filesMoved, strandedTranscripts);
 			releaseTranscriptMove?.();
 			// The destination is ours or untouched now.
 			destination?.release();

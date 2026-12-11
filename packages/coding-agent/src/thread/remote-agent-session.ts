@@ -932,8 +932,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Applies the home's resulting session file before resolving; the normal patch may also carry it. */
-	async finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
-		const sessionFile = await this.#command("finishTranscriptRelocation", destination, moved);
+	async finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void> {
+		const sessionFile = await this.#command("finishTranscriptRelocation", destination, moved, stranded);
 		this.applyPatch({ sessionFile });
 	}
 

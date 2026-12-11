@@ -188,8 +188,10 @@ export interface AgentSessionHandle {
 	 * End the fence opened by {@link prepareTranscriptRelocation}: repoint to
 	 * `destination` when `moved`, else resume at the unchanged source. Once it
 	 * resolves, `sessionManager.getSessionFile()` reports the result on this handle.
+	 * During a partial rollback, `stranded` identifies advisor journals that
+	 * landed at the destination independently of their owner.
 	 */
-	finishTranscriptRelocation(destination: string, moved: boolean): Promise<void>;
+	finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

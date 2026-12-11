@@ -263,8 +263,8 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		prepareTranscriptRelocation: (_bridge, session, source, destination) =>
 			session.prepareTranscriptRelocation(source, destination),
 		claimRelocatedTranscript: (_bridge, session, destination) => session.claimRelocatedTranscript(destination),
-		finishTranscriptRelocation: (_bridge, session, destination, moved) =>
-			session.finishTranscriptRelocation(destination, moved),
+		finishTranscriptRelocation: (_bridge, session, destination, moved, stranded) =>
+			session.finishTranscriptRelocation(destination, moved, stranded),
 		setSubagentThinkingLevel: (_bridge, session, level) => session.setSubagentThinkingLevel(level),
 		cycleSubagentThinkingLevel: (_bridge, session) => session.cycleSubagentThinkingLevel(),
 		setSubagentModel: (_bridge, session, model, thinkingLevel) => session.setSubagentModel(model, thinkingLevel),
@@ -295,7 +295,8 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile);
 			return { ...reservation, release: bridge.track(reservation.release) };
 		},
-		rebaseSessionFiles: (registry, source, destination) => registry.rebaseSessionFiles(source, destination),
+		rebaseSessionFiles: (registry, source, destination, onlyTranscript) =>
+			registry.rebaseSessionFiles(source, destination, onlyTranscript),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),

@@ -4817,7 +4817,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		const mcpFollower = mcpManager
 			? followMCPTools(mcpManager, { scope: reopened.getSessionId() }, explicitSubagentToolNames(capture.spec))
 			: undefined;
-		let revived: AgentSession;
+		let revived: AgentSession | undefined;
 		// Account pools are owner policy: take the live exact-name entry, as
 		// dispatch and persisted revival do, never the spawn-time copy.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(capture.settings.parent));
@@ -4887,6 +4887,28 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				filterActiveTools: withoutParentOwnedTools,
 			});
 			await replayRevivedAgentStart(revived);
+		} catch (error) {
+			if (revived) {
+				pendingManager.handOff();
+				startupTranscript.dispose();
+				const registry = AgentRegistry.global();
+				const held = await registry.reserveSubagentTranscript(
+					id,
+					reopened.getSessionFile() ?? reservation.parentFile,
+				);
+				try {
+					if (registry.get(id) === expectedAgentRef && expectedAgentRef.session === revived) {
+						registry.detachSession(id, revived);
+						registry.setStatus(id, "parked", expectedAgentRef);
+					}
+					await revived.dispose();
+				} catch (disposeError) {
+					logger.warn("Failed to dispose a partially revived subagent", { error: String(disposeError) });
+				} finally {
+					held.release();
+				}
+			}
+			throw error;
 		} finally {
 			capture.spec.prompt.reviving = false;
 		}

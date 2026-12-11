@@ -563,6 +563,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		return session;
 	} catch (error) {
 		mcpFollower?.dispose();
+		using cleanup = new DisposableStack();
+		const held = await registry.reserveSubagentTranscript(ref.id, reopened.getSessionFile() ?? sessionFile);
+		cleanup.defer(held.release);
 		// Leave the exact parked generation retriable after any partial initialization failure.
 		if (registry.get(ref.id) === expectedRef && expectedRef.session === session) {
 			registry.detachSession(ref.id, session);

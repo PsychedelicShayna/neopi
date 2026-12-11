@@ -221,7 +221,7 @@ export interface AgentRegistryApi {
 		parentFile: string,
 	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
 	/** Rebase registry paths after a session and its artifacts have physically moved. */
-	rebaseSessionFiles(source: string, destination: string): void;
+	rebaseSessionFiles(source: string, destination: string, onlyTranscript?: boolean): void;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** The current ref for `id`. */
@@ -572,9 +572,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		};
 	}
 
-	rebaseSessionFiles(source: string, destination: string): void {
-		const oldArtifacts = artifactsDirectoryFor(source);
-		const newArtifacts = artifactsDirectoryFor(destination);
+	rebaseSessionFiles(source: string, destination: string, onlyTranscript = false): void {
+		const oldArtifacts = onlyTranscript ? null : artifactsDirectoryFor(source);
+		const newArtifacts = onlyTranscript ? null : artifactsDirectoryFor(destination);
 		for (const ref of this.#refs.values()) {
 			if (ref.ownerSessionFile === source) ref.ownerSessionFile = destination;
 			if (ref.sessionFile === source) {

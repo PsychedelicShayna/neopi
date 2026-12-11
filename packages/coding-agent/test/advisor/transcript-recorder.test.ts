@@ -21,6 +21,7 @@ import {
 	AdvisorTranscriptRecorder,
 	advisorTranscriptFilename,
 	loadAdvisorTranscriptCosts,
+	relocatePinnedAdvisorJournals,
 } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -472,6 +473,79 @@ describe("AdvisorTranscriptRecorder transcript relocation", () => {
 			expect(await fs.exists(path.join(dir, "moved"))).toBe(false);
 		});
 	});
+
+	it.each([true, false])(
+		"keeps writing to the advisor journal when its owner's rollback differs (%s)",
+		async ownerMoved => {
+			await withTempDir(async dir => {
+				const sourceDir = path.join(dir, "source", "owner");
+				const destinationDir = path.join(dir, "moved", "owner");
+				const sourceOwner = `${sourceDir}.jsonl`;
+				const destinationOwner = `${destinationDir}.jsonl`;
+				const sourceAdvisor = path.join(sourceDir, ADVISOR_TRANSCRIPT_FILENAME);
+				const destinationAdvisor = path.join(destinationDir, ADVISOR_TRANSCRIPT_FILENAME);
+				let owner = sourceOwner;
+				const relocatedJournals = new Map<string, string>();
+				const recorder = new AdvisorTranscriptRecorder(
+					() => owner,
+					() => dir,
+					ADVISOR_TRANSCRIPT_FILENAME,
+					undefined,
+					relocatedJournals,
+				);
+				recorder.record(assistantMessage("before", 1));
+				await recorder.flush();
+
+				const commit = await recorder.prepareTranscriptRelocation(sourceOwner, destinationOwner);
+				recorder.record(assistantMessage("during", 2));
+				await fs.mkdir(path.dirname(destinationDir), { recursive: true });
+				await fs.rename(sourceDir, destinationDir);
+				const journal = ownerMoved ? sourceAdvisor : destinationAdvisor;
+				const occupied = ownerMoved ? destinationAdvisor : sourceAdvisor;
+				await fs.mkdir(sourceDir);
+				if (ownerMoved) await fs.rename(destinationAdvisor, sourceAdvisor);
+				await Bun.write(occupied, "unrelated");
+				owner = ownerMoved ? destinationOwner : sourceOwner;
+				commit(ownerMoved, [ownerMoved ? sourceOwner : sourceAdvisor]);
+				recorder.record(assistantMessage("after", 3));
+				await recorder.close();
+
+				expect(recorder.targetFile()).toBe(journal);
+				expect(await texts(journal)).toEqual(["before", "during", "after"]);
+				expect(await Bun.file(occupied).text()).toBe("unrelated");
+
+				// The advisor was disabled while the owner moved again. The
+				// unrelated slot follows the owner; the pinned journal does not.
+				const inactiveOwner = path.join(dir, "later", "owner.jsonl");
+				const inactiveDirectory = inactiveOwner.slice(0, -".jsonl".length);
+				await fs.mkdir(path.dirname(inactiveDirectory));
+				await fs.rename(path.dirname(occupied), inactiveDirectory);
+				relocatePinnedAdvisorJournals(relocatedJournals, owner, inactiveOwner, true);
+				owner = inactiveOwner;
+				const movedOccupied = path.join(inactiveDirectory, ADVISOR_TRANSCRIPT_FILENAME);
+				// Re-enabling builds a new recorder with the owning session's routes.
+				const rebuilt = new AdvisorTranscriptRecorder(
+					() => owner,
+					() => dir,
+					ADVISOR_TRANSCRIPT_FILENAME,
+					undefined,
+					relocatedJournals,
+				);
+				rebuilt.record(assistantMessage("rebuilt", 4));
+				await rebuilt.flush();
+				expect(await texts(journal)).toEqual(["before", "during", "after", "rebuilt"]);
+
+				// A different owner's journal can have the same basename.
+				owner = path.join(dir, "unrelated", "owner.jsonl");
+				const other = path.join(dir, "unrelated", "owner", ADVISOR_TRANSCRIPT_FILENAME);
+				rebuilt.record(assistantMessage("other owner", 5));
+				await rebuilt.close();
+				expect(await texts(other)).toEqual(["other owner"]);
+				expect(await texts(journal)).toEqual(["before", "during", "after", "rebuilt"]);
+				expect(await Bun.file(movedOccupied).text()).toBe("unrelated");
+			});
+		},
+	);
 
 	it("does not redirect records after switching to an unrelated owner", async () => {
 		await withTempDir(async dir => {

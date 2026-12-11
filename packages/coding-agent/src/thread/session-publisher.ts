@@ -587,8 +587,8 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	prepareTranscriptRelocation: async (publisher, source, destination) =>
 		settle(publisher, publisher.session.prepareTranscriptRelocation(source, destination)),
 	claimRelocatedTranscript: (publisher, destination) => publisher.session.claimRelocatedTranscript(destination),
-	finishTranscriptRelocation: async (publisher, destination, moved) => {
-		await settle(publisher, publisher.session.finishTranscriptRelocation(destination, moved));
+	finishTranscriptRelocation: async (publisher, destination, moved, stranded) => {
+		await settle(publisher, publisher.session.finishTranscriptRelocation(destination, moved, stranded));
 		return publisher.session.sessionFile;
 	},
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),

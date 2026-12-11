@@ -819,7 +819,12 @@ describe("task sibling prompt-cache routing", () => {
 			const denyLease = vi
 				.spyOn(FileSessionStorage.prototype, "acquireSessionLease")
 				.mockImplementation(function (this: FileSessionStorage, file) {
-					if (file === newChild) throw new Error("destination child transcript lease denied");
+					if (file === newChild) {
+						// A local:// reader can recreate the vacated spill directory
+						// before a failed destination lease claim triggers rollback.
+						fs.mkdirSync(path.join(oldRoot, "local"), { recursive: true });
+						throw new Error("destination child transcript lease denied");
+					}
 					return acquireLease.call(this, file);
 				});
 			try {
@@ -833,6 +838,7 @@ describe("task sibling prompt-cache routing", () => {
 			checkPaths(oldChild, oldGrandchild);
 			expect(fs.existsSync(oldChild)).toBe(true);
 			expect(fs.existsSync(newRoot)).toBe(false);
+			expect(fs.existsSync(path.join(oldRoot, "local"))).toBe(true);
 			await child.prompt("Still writing after a denied destination lease.");
 			expect((await userMessages(oldChild)).at(-1)).toBe("Still writing after a denied destination lease.");
 		} finally {

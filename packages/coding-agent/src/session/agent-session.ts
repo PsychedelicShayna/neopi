@@ -16042,8 +16042,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Repoint to `destination` when `moved`, else resume at the unchanged source. */
-	finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
-		return this.sessionManager.finishTranscriptRelocation(destination, moved);
+	finishTranscriptRelocation(destination: string, moved: boolean, stranded?: readonly string[]): Promise<void> {
+		return this.sessionManager.finishTranscriptRelocation(destination, moved, stranded);
 	}
 
 	/** Whether a message from `from` still waits here for a turn of its own (a reply can still come). */
