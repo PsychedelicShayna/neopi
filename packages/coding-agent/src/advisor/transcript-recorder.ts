@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -5,7 +6,7 @@ import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
-import { artifactsDirectoryFor } from "../session/session-paths";
+import { artifactsDirectoryFor, strandedTranscriptRoutePath } from "../session/session-paths";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /**
@@ -354,7 +355,26 @@ export class AdvisorTranscriptRecorder {
 		const sessionFile = this.resolveSessionFile();
 		if (!sessionFile?.endsWith(JSONL_SUFFIX)) return undefined;
 		const logicalFile = path.join(sessionFile.slice(0, -JSONL_SUFFIX.length), this.#filename);
-		return this.relocatedJournals?.get(logicalFile) ?? logicalFile;
+		const routed = this.relocatedJournals?.get(logicalFile);
+		if (routed) return routed;
+		// A failed move that could not put this journal back left a route on
+		// disk; a revived owner has no in-memory one. Trust it only while it
+		// names a journal of this same advisor that still exists.
+		let stranded: string;
+		try {
+			stranded = readFileSync(strandedTranscriptRoutePath(logicalFile), "utf8");
+		} catch {
+			return logicalFile;
+		}
+		if (
+			!path.isAbsolute(stranded) ||
+			path.basename(stranded) !== this.#filename ||
+			!statSync(stranded, { throwIfNoEntry: false })?.isFile()
+		) {
+			return logicalFile;
+		}
+		this.relocatedJournals?.set(logicalFile, stranded);
+		return stranded;
 	}
 
 	/** Discard replay identity for a failed batch that will not be retried. */

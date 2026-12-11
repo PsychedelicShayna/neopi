@@ -25,6 +25,16 @@ export function artifactsDirectoryFor(sessionFile: string | undefined): string |
 }
 
 /**
+ * Sidecar beside a transcript's own slot naming where a failed move left it.
+ * Written when rollback cannot put a transcript back, so a writer revived
+ * later (a parked owner's advisor, with no in-memory route) still finds its
+ * history. Holds the absolute path of the stranded file.
+ */
+export function strandedTranscriptRoutePath(transcript: string): string {
+	return `${transcript}.route`;
+}
+
+/**
  * Merge or rename a legacy session directory into its canonical target.
  * Best effort: callers decide whether migration failures should surface.
  */
