@@ -423,16 +423,32 @@ function queryGet(beam: BeamMemoryState, sql: string, params: readonly DbValue[]
 	return (beam.db.query(sql).get(...params) as Row | null) ?? null;
 }
 
+const knownTablesByDb = new WeakMap<object, Set<string>>();
+const factsScopeColumnByDb = new WeakMap<object, boolean>();
+const parsedEmbeddingsByDb = new WeakMap<object, Map<string, { raw: string; vector: Float32Array | null }>>();
+
 function tableExists(beam: BeamMemoryState, table: string): boolean {
-	return (
+	let known = knownTablesByDb.get(beam.db);
+	if (known?.has(table)) return true;
+	const found =
 		queryGet(beam, "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = ?", [table]) !==
-		null
-	);
+		null;
+	if (found) {
+		if (!known) {
+			known = new Set<string>();
+			knownTablesByDb.set(beam.db, known);
+		}
+		known.add(table);
+	}
+	return found;
 }
 
 function factsHaveScopeColumn(beam: BeamMemoryState): boolean {
+	if (factsScopeColumnByDb.get(beam.db) === true) return true;
 	const rows = queryAll(beam, "PRAGMA table_info(facts)");
-	return rows.some(row => asString(row.name) === "scope");
+	const hasScope = rows.some(row => asString(row.name) === "scope");
+	if (hasScope) factsScopeColumnByDb.set(beam.db, true);
+	return hasScope;
 }
 
 function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where: string; params: DbValue[] } {
@@ -572,13 +588,12 @@ function normalizeRanks(rows: readonly Row[], key: string): Map<string | number,
 	return out;
 }
 
-function parseEmbedding(raw: unknown): number[] | null {
+function parseEmbedding(raw: unknown): Float32Array | null {
 	if (typeof raw !== "string") return null;
 	try {
 		const parsed = JSON.parse(raw) as unknown;
 		if (!Array.isArray(parsed)) return null;
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const vector = new Array<number>(parsed.length);
+		const vector = new Float32Array(parsed.length);
 		for (let i = 0; i < parsed.length; i += 1) {
 			const value = Number(parsed[i]);
 			if (!Number.isFinite(value)) return null;
@@ -588,6 +603,27 @@ function parseEmbedding(raw: unknown): number[] | null {
 	} catch {
 		return null;
 	}
+}
+
+function cachedEmbedding(
+	beam: BeamMemoryState,
+	model: string | null,
+	id: string,
+	raw: unknown,
+): Float32Array | null {
+	if (typeof raw !== "string") return null;
+	let cache = parsedEmbeddingsByDb.get(beam.db);
+	if (!cache) {
+		cache = new Map();
+		parsedEmbeddingsByDb.set(beam.db, cache);
+	}
+	const key = `${model ?? ""}\0${id}`;
+	const hit = cache.get(key);
+	if (hit && hit.raw === raw) return hit.vector;
+	if (cache.size >= 8192) cache.clear();
+	const vector = parseEmbedding(raw);
+	cache.set(key, { raw, vector });
+	return vector;
 }
 
 function vectorSimilarities(
@@ -615,9 +651,10 @@ function vectorSimilarities(
 			[model, ...chunk],
 		);
 		for (const row of rows) {
-			const vector = parseEmbedding(row.embedding_json);
 			const id = asString(row.memory_id);
-			if (vector !== null && id.length > 0) out.set(id, Math.max(0, cosineSimilarity(queryEmbedding, vector)));
+			if (id.length === 0) continue;
+			const vector = cachedEmbedding(beam, model, id, row.embedding_json);
+			if (vector !== null) out.set(id, Math.max(0, cosineSimilarity(queryEmbedding, vector)));
 		}
 	}
 	return out;
@@ -998,19 +1035,27 @@ function diversifyByCoverage(
 ): RecallResult[] {
 	const selected: RecallResult[] = [];
 	const covered = new Set<string>();
-	const pool = [...results];
 	const querySet = new Set(tokens);
+	// Pre-extract only query-relevant tokens per candidate once instead of
+	// re-tokenizing every remaining candidate on every selection round.
+	const pool = results.map(row => {
+		const relevant: string[] = [];
+		for (const token of tokenize(row.content)) {
+			if (querySet.has(token)) relevant.push(token);
+		}
+		return { row, relevant };
+	});
 	while (pool.length > 0 && selected.length < topK) {
 		let bestIdx = 0;
 		let bestScore = Number.NEGATIVE_INFINITY;
 		for (let i = 0; i < pool.length; i += 1) {
-			const row = pool[i];
-			if (row === undefined) continue;
+			const item = pool[i];
+			if (item === undefined) continue;
 			let additions = 0;
-			for (const token of tokenize(row.content)) {
-				if (querySet.has(token) && !covered.has(token)) additions += 1;
+			for (const token of item.relevant) {
+				if (!covered.has(token)) additions += 1;
 			}
-			const score = (row.score ?? 0) + 0.06 * additions;
+			const score = (item.row.score ?? 0) + 0.06 * additions;
 			if (score > bestScore) {
 				bestScore = score;
 				bestIdx = i;
@@ -1018,8 +1063,8 @@ function diversifyByCoverage(
 		}
 		const picked = pool.splice(bestIdx, 1)[0];
 		if (picked === undefined) break;
-		selected.push(picked);
-		for (const token of tokenize(picked.content)) if (querySet.has(token)) covered.add(token);
+		selected.push(picked.row);
+		for (const token of picked.relevant) covered.add(token);
 	}
 	return selected;
 }

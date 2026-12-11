@@ -571,33 +571,45 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const failures: Array<{ bank: string; error: Error }> = [];
 		let successfulTargets = 0;
 		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank);
-		for (const target of scoped.recall) {
-			const queries =
-				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
-			let targetSucceeded = false;
-			try {
-				for (const recallQuery of queries) {
-					const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
-						includeFacts: true,
-						channelId: target.bank,
-					});
-					targetSucceeded = true;
-					withLoopPhase("mnemopi.recall", () => {
-						for (const result of results) {
-							mergeRecallResult(merged, byId, byContent, result);
-						}
+		const targetOutcomes = await Promise.all(
+			scoped.recall.map(async target => {
+				const queries =
+					target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
+				const batches: RecallResult[][] = [];
+				let targetSucceeded = false;
+				let error: Error | undefined;
+				try {
+					for (const recallQuery of queries) {
+						const results = await target.memory.recallEnhanced(recallQuery, this.config.recallLimit, {
+							includeFacts: true,
+							channelId: target.bank,
+						});
+						targetSucceeded = true;
+						batches.push(results);
+					}
+				} catch (err) {
+					error = toError(err);
+				}
+				return { bank: target.bank, batches, targetSucceeded, error };
+			}),
+		);
+		withLoopPhase("mnemopi.recall", () => {
+			for (const outcome of targetOutcomes) {
+				for (const results of outcome.batches) {
+					for (const result of results) {
+						mergeRecallResult(merged, byId, byContent, result);
+					}
+				}
+				if (outcome.error) {
+					failures.push({ bank: outcome.bank, error: outcome.error });
+					logger.warn("Mnemopi: scoped recall target failed", {
+						bank: outcome.bank,
+						error: outcome.error.message,
 					});
 				}
-			} catch (error) {
-				const failure = toError(error);
-				failures.push({ bank: target.bank, error: failure });
-				logger.warn("Mnemopi: scoped recall target failed", {
-					bank: target.bank,
-					error: failure.message,
-				});
+				if (outcome.targetSucceeded) successfulTargets++;
 			}
-			if (targetSucceeded) successfulTargets++;
-		}
+		});
 		return withLoopPhase("mnemopi.recall", () => {
 			if (successfulTargets === 0 && failures.length > 0) {
 				if (failures.length === 1) throw failures[0].error;
