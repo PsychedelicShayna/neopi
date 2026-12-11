@@ -18,6 +18,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -813,6 +814,27 @@ describe("task sibling prompt-cache routing", () => {
 				),
 			).toHaveLength(1);
 			expect(fs.existsSync(newRoot)).toBe(false);
+
+			const acquireLease = FileSessionStorage.prototype.acquireSessionLease;
+			const denyLease = vi
+				.spyOn(FileSessionStorage.prototype, "acquireSessionLease")
+				.mockImplementation(function (this: FileSessionStorage, file) {
+					if (file === newChild) throw new Error("destination child transcript lease denied");
+					return acquireLease.call(this, file);
+				});
+			try {
+				await expect(manager.moveTo(project, directory.join("after"))).rejects.toThrow(
+					"destination child transcript lease denied",
+				);
+			} finally {
+				denyLease.mockRestore();
+			}
+			expect(manager.getSessionFile()).toBe(before.sessionFile);
+			checkPaths(oldChild, oldGrandchild);
+			expect(fs.existsSync(oldChild)).toBe(true);
+			expect(fs.existsSync(newRoot)).toBe(false);
+			await child.prompt("Still writing after a denied destination lease.");
+			expect((await userMessages(oldChild)).at(-1)).toBe("Still writing after a denied destination lease.");
 		} finally {
 			await Promise.all(sessions.splice(0).map(session => session.dispose()));
 			authStorage.close();

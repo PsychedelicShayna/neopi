@@ -511,6 +511,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
 				if (cancelled) return;
+				// Detach and close as one participant. If the move won, wait
+				// before hiding this writer; if park won, the move waits for close.
+				using transcript = new DisposableStack();
+				if (ref.sessionFile) {
+					const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+					transcript.defer((held instanceof Promise ? await held : held).release);
+				}
+				if (cancelled) return;
 
 				// Re-check liveness: release/unregister/replace may have raced us.
 				const live = this.#registry.get(id);
@@ -773,6 +781,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// Prefer cancel when the session is still live so release owns dispose.
 			if (!park.detached) park.cancel();
 			await park.promise;
+		}
+		using transcript = new DisposableStack();
+		if (ref.sessionFile) {
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			transcript.defer((held instanceof Promise ? await held : held).release);
 		}
 		// A guarded cancellation release may have yielded to an in-flight park.
 		// Revalidate after that await: ensureLive can cancel the park, retain the

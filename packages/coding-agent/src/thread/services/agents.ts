@@ -262,6 +262,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		prepareTranscriptRelocation: (_bridge, session, source, destination) =>
 			session.prepareTranscriptRelocation(source, destination),
+		claimRelocatedTranscript: (_bridge, session, destination) => session.claimRelocatedTranscript(destination),
 		finishTranscriptRelocation: (_bridge, session, destination, moved) =>
 			session.finishTranscriptRelocation(destination, moved),
 		setSubagentThinkingLevel: (_bridge, session, level) => session.setSubagentThinkingLevel(level),

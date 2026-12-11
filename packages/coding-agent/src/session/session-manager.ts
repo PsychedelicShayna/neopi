@@ -382,10 +382,10 @@ async function relocateArtifactsDirectory(
 	source: string,
 	destination: string,
 	transcripts: readonly { source: string; destination: string }[],
+	claimWriters: () => Promise<void>,
 ): Promise<void> {
 	try {
 		await fs.promises.rename(source, destination);
-		return;
 	} catch (err) {
 		// lstat on both sides: a symlink is never merged through, whichever end it
 		// is on — the destination's target is not this session's directory, and a
@@ -403,7 +403,25 @@ async function relocateArtifactsDirectory(
 		} else if (occupant === null || !occupant.isDirectory() || !origin.isDirectory()) {
 			throw err;
 		}
+		// Place protected files separately when a directory must be merged. Do
+		// not publish unrelated artifacts until all destination writers own their files.
+		await mergeRelocatedArtifacts(source, destination, transcripts, claimWriters);
+		return;
 	}
+	try {
+		await claimWriters();
+	} catch (error) {
+		await fs.promises.rename(destination, source);
+		throw error;
+	}
+}
+
+async function mergeRelocatedArtifacts(
+	source: string,
+	destination: string,
+	transcripts: readonly { source: string; destination: string }[],
+	claimWriters: () => Promise<void>,
+): Promise<void> {
 	const placed: (typeof transcripts)[number][] = [];
 	let stranded: string[];
 	try {
@@ -426,6 +444,7 @@ async function relocateArtifactsDirectory(
 			await moveEntryWithoutReplacing(file.source, file.destination, false, true);
 			placed.push(file);
 		}
+		await claimWriters();
 		stranded = await mergeDirectoryInto(source, destination);
 	} catch (error) {
 		for (const file of placed.reverse()) {
@@ -1133,6 +1152,8 @@ export class SessionManager {
 				resume: () => void;
 				dirty: boolean;
 				finishAdvisors?: (moved: boolean) => void;
+				sourceLeaseReleased?: boolean;
+				destinationLease?: SessionLease;
 		  }
 		| undefined;
 	#relocateAdvisorTranscripts?: (source: string, destination: string) => Promise<(moved: boolean) => void>;
@@ -1566,6 +1587,20 @@ export class SessionManager {
 		await prepared.promise;
 	}
 
+	/** Claim the new physical file while the parent can still undo its relocation. */
+	async claimRelocatedTranscript(destination: string): Promise<void> {
+		const relocation = this.#transcriptRelocation;
+		if (!relocation || relocation.destination !== destination) {
+			throw new Error(`Transcript was not prepared for relocation: ${destination}`);
+		}
+		// File-backed lock implementations can follow the inode during a rename.
+		// Release the old handle before claiming the new name, while writes stay
+		// fenced. On refusal the parent puts the file back before we re-claim it.
+		relocation.sourceLeaseReleased = true;
+		this.#adoptLease(undefined);
+		relocation.destinationLease = this.#takeLease(destination);
+	}
+
 	/** Repoint, or resume at the unchanged source after a failed move. */
 	async finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
 		const relocation = this.#transcriptRelocation;
@@ -1576,25 +1611,22 @@ export class SessionManager {
 				this.#sessionDir = path.dirname(destination);
 				this.#artifactManager = null;
 				this.#artifactManagerLocalRoot = null;
-				this.#adoptLease(undefined);
+				this.#adoptLease(relocation.destinationLease);
+				this.#journal.state();
+			} else if (relocation.sourceLeaseReleased) {
+				relocation.destinationLease?.release();
 				try {
 					this.#syncLease();
 				} catch (error) {
 					this.seal();
 					this.#noteDiskFailure(error);
-					throw error;
-				} finally {
-					this.#journal.state();
 				}
 			}
 		} finally {
 			this.#transcriptRelocation = undefined;
 			try {
 				relocation.finishAdvisors?.(moved);
-				if (relocation.dirty) {
-					this.#rewriteSynchronously();
-					if (this.#diskFailure) throw this.#diskFailure;
-				}
+				if (relocation.dirty) this.#rewriteSynchronously();
 			} finally {
 				relocation.resume();
 			}
@@ -3064,13 +3096,23 @@ export class SessionManager {
 
 					if (artifactPathChanged) {
 						let artifactStat: fs.Stats | null = null;
+						const claimWriters = async () => {
+							const results = await Promise.allSettled(
+								prepared.map(file => file.session?.claimRelocatedTranscript(file.destination)),
+							);
+							for (const result of results) {
+								if (result.status === "rejected") throw result.reason;
+							}
+						};
 						try {
 							artifactStat = await fs.promises.stat(oldArtifactsDir);
 						} catch (err) {
 							if (!isEnoent(err)) throw err;
 						}
 						if (artifactStat?.isDirectory()) {
-							await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir, transcripts);
+							await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir, transcripts, claimWriters);
+						} else {
+							await claimWriters();
 						}
 					}
 				} catch (err) {
@@ -3104,6 +3146,20 @@ export class SessionManager {
 						...new Set([...(this.#header.previousSessionFiles ?? []), path.resolve(oldSessionFile)]),
 					];
 				}
+				// Destination claims are already verified. A worker lost during commit
+				// cannot put the bytes back; finish the workspace move and report that
+				// worker separately instead of presenting a half-move as a refusal.
+				const finished = await Promise.allSettled(
+					prepared.map(file => file.session?.finishTranscriptRelocation(file.destination, true)),
+				);
+				for (const [index, result] of finished.entries()) {
+					if (result.status === "rejected") {
+						logger.warn("Could not notify a descendant of its committed transcript move", {
+							transcript: prepared[index]?.destination,
+							error: String(result.reason),
+						});
+					}
+				}
 
 				this.#sessionFile = newSessionFile;
 				filesMoved = sessionPathChanged;
@@ -3118,14 +3174,10 @@ export class SessionManager {
 				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
-				this.#journal.state();
+				// An advisor can refresh its registry ref on its home worker as the
+				// move settles. Rebase after those homes point at their new files.
 				if (sessionPathChanged) registry.rebaseSessionFiles(oldSessionFile, newSessionFile);
-				const finished = await Promise.allSettled(
-					prepared.map(file => file.session?.finishTranscriptRelocation(file.destination, true)),
-				);
-				for (const result of finished) {
-					if (result.status === "rejected") throw result.reason;
-				}
+				this.#journal.state();
 			}
 
 			this.#cwd = resolvedCwd;

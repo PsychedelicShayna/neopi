@@ -254,6 +254,7 @@ export type SessionHostProtocol = {
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
 	prepareTranscriptRelocation: RpcMethod<[source: string, destination: string], void>;
+	claimRelocatedTranscript: RpcMethod<[destination: string], void>;
 	/** Resolves with the session file after the outcome, so main's mirror is current before the call settles. */
 	finishTranscriptRelocation: RpcMethod<[destination: string, moved: boolean], string | undefined>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
@@ -349,6 +350,7 @@ export type SessionBridgeProtocol = {
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	prepareTranscriptRelocation: RpcMethod<[session: AgentSessionHandle, source: string, destination: string], void>;
+	claimRelocatedTranscript: RpcMethod<[session: AgentSessionHandle, destination: string], void>;
 	finishTranscriptRelocation: RpcMethod<[session: AgentSessionHandle, destination: string, moved: boolean], void>;
 	setSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle, level: ThinkingLevel], string | undefined>;
 	cycleSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle], ConfiguredThinkingLevel | undefined>;

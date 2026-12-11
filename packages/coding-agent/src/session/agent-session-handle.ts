@@ -182,6 +182,8 @@ export interface AgentSessionHandle {
 	 * (exact transcript paths; the working directory is unchanged).
 	 */
 	prepareTranscriptRelocation(source: string, destination: string): Promise<void>;
+	/** Claim the relocated file while the parent can still undo the physical move. */
+	claimRelocatedTranscript(destination: string): Promise<void>;
 	/**
 	 * End the fence opened by {@link prepareTranscriptRelocation}: repoint to
 	 * `destination` when `moved`, else resume at the unchanged source. Once it

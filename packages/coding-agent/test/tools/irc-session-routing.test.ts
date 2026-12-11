@@ -365,6 +365,7 @@ describe("session-addressed IRC", () => {
 					sessionManager: child,
 					deliverIrcMessage,
 					prepareTranscriptRelocation: child.prepareTranscriptRelocation.bind(child),
+					claimRelocatedTranscript: child.claimRelocatedTranscript.bind(child),
 					finishTranscriptRelocation: child.finishTranscriptRelocation.bind(child),
 				} as unknown as AgentSessionHandle,
 			});

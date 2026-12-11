@@ -586,6 +586,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
 	prepareTranscriptRelocation: async (publisher, source, destination) =>
 		settle(publisher, publisher.session.prepareTranscriptRelocation(source, destination)),
+	claimRelocatedTranscript: (publisher, destination) => publisher.session.claimRelocatedTranscript(destination),
 	finishTranscriptRelocation: async (publisher, destination, moved) => {
 		await settle(publisher, publisher.session.finishTranscriptRelocation(destination, moved));
 		return publisher.session.sessionFile;

@@ -16037,6 +16037,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.sessionManager.prepareTranscriptRelocation(source, destination);
 	}
 
+	claimRelocatedTranscript(destination: string): Promise<void> {
+		return this.sessionManager.claimRelocatedTranscript(destination);
+	}
+
 	/** Repoint to `destination` when `moved`, else resume at the unchanged source. */
 	finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
 		return this.sessionManager.finishTranscriptRelocation(destination, moved);

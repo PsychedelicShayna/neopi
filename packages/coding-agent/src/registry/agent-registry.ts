@@ -215,8 +215,11 @@ export interface AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
 	/** Wait for child startups and stop new transcript allocations until relocation finishes. */
 	beginTranscriptMove(source: string, destination: string): Promise<() => void>;
-	/** Choose the parent location and hold it until the new writer is registered. */
-	reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation>;
+	/** Hold a transcript location through startup or teardown. Synchronous unless a move is active. */
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation>;
 	/** Rebase registry paths after a session and its artifacts have physically moved. */
 	rebaseSessionFiles(source: string, destination: string): void;
 	/** Remove `id` when it still matches `expected`. */
@@ -544,30 +547,29 @@ export class AgentRegistry implements AgentRegistryApi {
 		};
 	}
 
-	async reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation> {
-		for (;;) {
-			const parent = this.#refs.get(parentId);
-			const current = parent?.session ? parent.session.sessionManager?.getSessionFile?.() : parent?.sessionFile;
-			// /move preserves the journal basename. A /new that raced startup
-			// must not move a pending spawn into its replacement conversation.
-			const file = current && path.basename(current) === path.basename(parentFile) ? current : parentFile;
-			const move = [...this.#transcriptMoves].find(
-				active => belongsToTranscriptTree(file, active.source) || belongsToTranscriptTree(file, active.destination),
-			);
-			if (move) {
-				await move.done;
-				continue;
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+	): SubagentTranscriptReservation | Promise<SubagentTranscriptReservation> {
+		const parent = this.#refs.get(parentId);
+		const current = parent?.session ? parent.session.sessionManager?.getSessionFile?.() : parent?.sessionFile;
+		// /move preserves the journal basename. A /new that raced startup
+		// must not move a pending spawn into its replacement conversation.
+		const file = current && path.basename(current) === path.basename(parentFile) ? current : parentFile;
+		for (const move of this.#transcriptMoves) {
+			if (belongsToTranscriptTree(file, move.source) || belongsToTranscriptTree(file, move.destination)) {
+				return move.done.then(() => this.reserveSubagentTranscript(parentId, parentFile));
 			}
-			const settled = Promise.withResolvers<void>();
-			this.#startingTranscripts.set(settled.promise, file);
-			return {
-				parentFile: file,
-				release: () => {
-					this.#startingTranscripts.delete(settled.promise);
-					settled.resolve();
-				},
-			};
 		}
+		const settled = Promise.withResolvers<void>();
+		this.#startingTranscripts.set(settled.promise, file);
+		return {
+			parentFile: file,
+			release: () => {
+				this.#startingTranscripts.delete(settled.promise);
+				settled.resolve();
+			},
+		};
 	}
 
 	rebaseSessionFiles(source: string, destination: string): void {

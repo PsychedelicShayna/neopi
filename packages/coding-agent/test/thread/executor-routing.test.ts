@@ -4,7 +4,7 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -689,6 +689,33 @@ describe("subagent runs routed into pooled workers", () => {
 			await mirror.sessionManager.flush();
 			expect(await persistedUserTexts(oldChild)).toEqual([...movedTexts, expect.stringContaining(afterRollback)]);
 			expect(await Bun.file(newChild).exists()).toBe(false);
+
+			// A park during relocation must not detach the writer or close its
+			// worker publisher until the move has sent the final outcome.
+			const reachedMove = Promise.withResolvers<void>();
+			const continueMove = Promise.withResolvers<void>();
+			const prepare = mirror.prepareTranscriptRelocation.bind(mirror);
+			const prepareGate = vi.spyOn(mirror, "prepareTranscriptRelocation").mockImplementation(async (from, to) => {
+				await prepare(from, to);
+				reachedMove.resolve();
+				await continueMove.promise;
+			});
+			const moving = manager.moveTo(movedCwd, path.join(root, "sessions-after"));
+			const lifecycle = AgentLifecycleManager.global();
+			let parking: Promise<void> | undefined;
+			try {
+				await Promise.race([reachedMove.promise, moving]);
+				parking = lifecycle.park("Mover");
+				await Promise.resolve();
+				expect(registry.get("Mover")?.session).toBe(mirror);
+			} finally {
+				continueMove.resolve();
+				await moving;
+				await parking;
+				prepareGate.mockRestore();
+			}
+			expect(registry.get("Mover")).toMatchObject({ session: null, sessionFile: newChild, status: "parked" });
+			expect((await lifecycle.ensureLive("Mover")).sessionManager.getSessionFile()).toBe(newChild);
 		},
 		TEST_TIMEOUT_MS,
 	);

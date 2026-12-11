@@ -4067,7 +4067,15 @@ export async function finalizeSubagentLifecycle(args: {
 			args.session.prepareForHeadlessAdvisorDrain();
 			await args.session.waitForAdvisorCatchup(Math.max(0, cleanupDeadlineAt - Date.now()));
 		}
-		const disposal = args.session.dispose(options);
+		const file = args.session.sessionManager?.getSessionFile?.();
+		const reservation = file ? await registry.reserveSubagentTranscript(args.id, file) : undefined;
+		const disposal = (async () => {
+			try {
+				await args.session.dispose(options);
+			} finally {
+				reservation?.release();
+			}
+		})();
 		const remainingMs = Math.max(0, cleanupDeadlineAt - Date.now());
 		try {
 			await untilAborted(AbortSignal.timeout(remainingMs), () => disposal);
@@ -4858,6 +4866,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			}
 			mcpFollower?.bind(revived);
 			pendingManager.handOff();
+			startupTranscript.dispose();
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
