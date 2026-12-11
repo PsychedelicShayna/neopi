@@ -216,6 +216,8 @@ type StripState =
 export interface AgentsHubDeps {
 	browserSource: ModelBrowserSource;
 	loadAgents: () => Promise<HubAgent[]>;
+	/** Concrete session and project that supplied this roster, for menu history. */
+	historyTarget?: string;
 	getAvailableModels: () => Model[];
 	effectiveModelPatterns: (agent: HubAgent) => string[];
 	resolvePatterns: (patterns: string[]) => string | undefined;
@@ -265,6 +267,7 @@ export type AgentDefinitionDestinations = Readonly<Partial<Record<AgentDefinitio
 
 interface AgentsHubNavigationSnapshot {
 	scope: SettingsFileScope;
+	target?: string;
 	selectedRow?: string;
 	search: MenuSearchState;
 	listViewport?: MenuViewportPosition;
@@ -2411,6 +2414,7 @@ export class AgentsHubComponent implements Component, ScopeView {
 		const selected = this.#rows[this.#rowIndex];
 		return {
 			scope: this.#scope,
+			target: this.#deps.historyTarget,
 			selectedRow: selected ? listRowId(selected) : undefined,
 			search: this.#search.navigationSnapshot(),
 			listViewport: this.#viewport.top,
@@ -2452,6 +2456,24 @@ export class AgentsHubComponent implements Component, ScopeView {
 			const selected = this.#rows.findIndex(rowDef => listRowId(rowDef) === state.selectedRow);
 			this.#rowIndex = selected >= 0 ? selected : 0;
 			this.#viewport.setTop(state.listViewport);
+			const sameTarget = state.target === this.#deps.historyTarget;
+			const original = sameTarget ? state.create?.original : undefined;
+			const definitionIndex = original
+				? this.#rows.findIndex(
+						row =>
+							row.kind === "agent" &&
+							(original.filePath
+								? row.agent.filePath === original.filePath
+								: row.agent.source === original.source && row.agent.name === original.name),
+					)
+				: -1;
+			// History can still move the roster cursor, but can't reopen a stale definition.
+			if (!sameTarget || (original && definitionIndex < 0)) {
+				this.#notice = null;
+				this.#strip = null;
+				this.#requestRender();
+				return;
+			}
 			this.#notice = state.notice;
 			this.#restoreStrip(state.strip);
 			if (state.assigning) {
@@ -2462,19 +2484,14 @@ export class AgentsHubComponent implements Component, ScopeView {
 					this.#browser.restoreNavigation(state.assigning.browser);
 				}
 			} else if (state.create) {
-				const original = state.create.original;
-				const current =
-					original &&
-					this.#allAgents.find(agent =>
-						original.filePath
-							? agent.filePath === original.filePath
-							: agent.source === original.source && agent.name === original.name,
-					);
-				if (current) {
-					const index = this.#rows.findIndex(rowDef => rowDef.kind === "agent" && rowDef.agent === current);
-					if (index >= 0) this.#rowIndex = index;
-				}
-				this.#beginCreateFlow(current ?? original, undefined, state.definitionFocused ?? true, state.create);
+				const row = this.#rows[definitionIndex];
+				if (definitionIndex >= 0) this.#rowIndex = definitionIndex;
+				this.#beginCreateFlow(
+					row?.kind === "agent" ? row.agent : undefined,
+					undefined,
+					state.definitionFocused ?? true,
+					state.create,
+				);
 			}
 		} finally {
 			this.#restoringNavigation = false;

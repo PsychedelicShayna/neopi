@@ -44,6 +44,10 @@ import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import {
+	pinSessionDefinitionsRoot,
+	trackSessionDefinitionsRoot,
+} from "@oh-my-pi/pi-coding-agent/task/session-definitions";
+import {
 	buildStructuredSubagentRecoveryHint,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -504,6 +508,39 @@ describe("structured subagent primitive", () => {
 			await expect(runStructuredSubagent(request({ session: childSession, agent: "child-only" }))).rejects.toThrow();
 		},
 	);
+
+	it("a child spawned before /move dispatches its next child using the moved root's Session definitions", async () => {
+		using temp = TempDir.createSync("@npi-structured-root-move-");
+		const first = temp.join("project-a");
+		const second = temp.join("project-b");
+		await fs.mkdir(first);
+		await fs.mkdir(second);
+		const root = SessionManager.create(first, temp.join("sessions-a"));
+		const tracker = trackSessionDefinitionsRoot(root);
+		try {
+			await root.ensureOnDisk();
+			const before = tracker.root().dir;
+			const pinned = pinSessionDefinitionsRoot(tracker.root);
+			if (!before || !pinned) throw new Error("The root conversation did not start");
+			const child = { ...session(), getSessionDefinitionsRoot: pinned } as ToolSession;
+			await root.moveTo(second, temp.join("sessions-b"));
+			const moved = root.getArtifactsDir();
+			if (!moved || moved === before) throw new Error("The root conversation did not move");
+			const discover = vi
+				.spyOn(discoveryModule, "discoverAgents")
+				.mockImplementation(async (_cwd, _home, _roots, options) => ({
+					agents: options?.sessionDir === moved ? [{ ...AGENT, name: "moved-agent", source: "session" }] : [],
+					projectAgentsDir: null,
+				}));
+			const launch = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(result());
+			await runStructuredSubagent(request({ session: child, agent: "moved-agent" }));
+			expect(discover.mock.calls.some(call => call[3]?.sessionDir === moved)).toBe(true);
+			expect(launch.mock.calls[0]?.[0].sessionDefinitionsRoot).toBe(pinned);
+		} finally {
+			tracker.dispose();
+			await root.close();
+		}
+	});
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
 		mockDiscovery();
 		const awaits = AgentRegistry.global().awaits;

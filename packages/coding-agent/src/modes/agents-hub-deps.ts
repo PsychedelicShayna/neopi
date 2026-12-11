@@ -10,7 +10,7 @@ import type {
 } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { frontmatterSidecarPath, getAgentDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
+import { frontmatterSidecarPath, getAgentDir, getSessionsDir, isEnoent, saveFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { listNamedAdvisors } from "../advisor/config";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { getConfigDirs } from "../config";
@@ -50,14 +50,28 @@ import {
 import { createModelBrowserSource } from "./model-browser-source";
 import { isJTDSchema } from "../tools/jtd-to-json-schema";
 
-/** Resolve a path through symlinks; a missing path resolves its nearest existing parent. */
-async function realTarget(target: string): Promise<string> {
+/**
+ * Resolve a path through symlinks. A missing path resolves its nearest existing parent; a dangling link resolves
+ * to where a write through it would land, never to the link's own name.
+ */
+async function realTarget(target: string, hops = 0): Promise<string> {
 	try {
 		return await fs.realpath(target);
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 		const parent = path.dirname(target);
-		return parent === target ? target : path.join(await realTarget(parent), path.basename(target));
+		if (parent === target) return target;
+		const realParent = await realTarget(parent, hops);
+		let link: string | undefined;
+		try {
+			link = await fs.readlink(target);
+		} catch (readError) {
+			// ENOENT: nothing there yet; EINVAL: an entry that is not a link.
+			if (!isEnoent(readError) && (readError as NodeJS.ErrnoException).code !== "EINVAL") throw readError;
+		}
+		if (link === undefined) return path.join(realParent, path.basename(target));
+		if (hops >= 40) throw new Error(`Too many symbolic links resolving ${shortenPath(target)}`);
+		return realTarget(path.resolve(realParent, link), hops + 1);
 	}
 }
 
@@ -145,6 +159,8 @@ export function createAgentsHubDeps(
 	 * The one write rule shared by Save, Delete and the external editor. Only a definition that a user, project
 	 * or session directory lists can change. Its Markdown and its TOML sidecar must each resolve into that
 	 * directory, or to an exterior file (a dotfiles link) that no other agents directory or definition reaches.
+	 * Nothing beneath the sessions root is exterior: there only the active conversation's own agents directory
+	 * is writable, so no link reaches another conversation's definitions or transcripts.
 	 * Discovery follows symlinked entries, so this stops a scoped link from changing another scope's, a plugin's
 	 * or an extension's definition. Returns the owning scope.
 	 */
@@ -165,6 +181,31 @@ export function createAgentsHubDeps(
 		const foreignRoots = new Set<string>();
 		for (const dir of [...(discovery.searchedDirs ?? []), ...SCOPES.map(candidate => dirs[candidate])])
 			if (dir && path.resolve(dir) !== ownDir) foreignRoots.add(await realTarget(dir));
+		const sessionsRoot = await realTarget(getSessionsDir());
+		// The active conversation owns its artifact directory's `agents` by name, never by where links there lead:
+		// an artifact or agents directory linked into another conversation grants no authority over that one.
+		const artifacts = dirs.session ? path.dirname(path.resolve(dirs.session)) : undefined;
+		const container = artifacts ? await realTarget(path.dirname(artifacts)) : undefined;
+		const activeSessionAgents =
+			container && artifacts && dirs.session
+				? path.join(container, path.basename(artifacts), path.basename(dirs.session))
+				: undefined;
+		// Delete and create change the directory holding the entry as well as the entry's target: guard all three.
+		const otherSession = async (real: string) => {
+			if (activeSessionAgents && isWithin(real, activeSessionAgents)) return false;
+			if (isWithin(real, sessionsRoot)) return true;
+			if (!container || !isWithin(real, container)) return false;
+			// A custom session container can also hold ordinary project/dotfiles directories.
+			// Sibling artifacts are the ones whose basename has a matching transcript.
+			const relative = path.relative(container, real);
+			const sibling = relative.split(path.sep, 1)[0];
+			if (sibling === relative && sibling?.endsWith(".jsonl")) return true;
+			return !!sibling && (await Bun.file(path.join(container, `${sibling}.jsonl`)).exists());
+		};
+		if (await otherSession(ownRoot))
+			throw new Error(
+				`Refusing to write outside the ${scope} agents directory: ${shortenPath(ownDir)} resolves into another session's storage.`,
+			);
 		const shared = new Set<string>();
 		for (const agent of discovery.candidates ?? discovery.agents) {
 			if (!agent.filePath || !path.isAbsolute(agent.filePath) || path.resolve(agent.filePath) === resolved) continue;
@@ -177,6 +218,10 @@ export function createAgentsHubDeps(
 			if ([...foreignRoots].some(root => isWithin(real, root)))
 				throw new Error(
 					`Refusing to write outside the ${scope} agents directory: ${shortenPath(target)} links into another agents directory.`,
+				);
+			if (await otherSession(real))
+				throw new Error(
+					`Refusing to write outside the ${scope} agents directory: ${shortenPath(target)} resolves into another session's storage.`,
 				);
 			if (path.dirname(real) === ownRoot) continue;
 			if (shared.has(real))
@@ -428,12 +473,15 @@ export function createAgentsHubDeps(
 				throw new Error(
 					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
 				);
-			// A new definition or copy goes where its draft started: a directory that moved since then
-			// (e.g. a nearer project `.omp/agents` appeared) is refused, never silently retargeted.
+			// Every save goes where its draft started, in place or not: a directory that moved since then (a nearer
+			// project `.omp/agents` appeared, or a symlinked scope directory was repointed) is refused, never
+			// silently retargeted.
 			const pinned = destinations[scope];
-			if (!existing && pinned !== undefined && (await realTarget(targetDir)) !== pinned)
+			if (pinned !== undefined && (await realTarget(targetDir)) !== pinned)
 				throw new Error(
-					`The ${scope} agents directory changed since this draft started; reopen /agents before saving.`,
+					existing
+						? `The ${scope} agents directory changed since ${original!.name} was loaded; reopen /agents before saving.`
+						: `The ${scope} agents directory changed since this draft started; reopen /agents before saving.`,
 				);
 			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
 			if (!existing) {

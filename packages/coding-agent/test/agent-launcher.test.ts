@@ -148,6 +148,8 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 		for (const id of ids) await AgentLifecycleManager.global().release(id);
 	});
 	const getMcpTools = vi.fn(() => []);
+	const definitionsRoot = trackSessionDefinitionsRoot(root);
+	cleanup.push(async () => definitionsRoot.dispose());
 	const toolSession = {
 		cwd,
 		hasUI: false,
@@ -155,7 +157,7 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 		authStorage: auth,
 		modelRegistry: registry,
 		getSessionFile: () => root.getSessionFile() ?? null,
-		getSessionDefinitionsRoot: trackSessionDefinitionsRoot(root),
+		getSessionDefinitionsRoot: definitionsRoot.root,
 		getSessionSpawns: () => "*" as const,
 		getAgentId: () => "Main",
 		getArtifactsDir: () => cwd,

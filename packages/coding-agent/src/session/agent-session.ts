@@ -9269,7 +9269,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Owner and directory behind {@link getSessionDefinitionsDir}; children pin this at dispatch. */
 	getSessionDefinitionsRoot(): SessionDefinitionsRoot {
-		this.#sessionDefinitionsRoot ??= trackSessionDefinitionsRoot(this.sessionManager);
+		if (!this.#sessionDefinitionsRoot) {
+			const tracker = trackSessionDefinitionsRoot(this.sessionManager);
+			this.#sessionDefinitionsRoot = tracker.root;
+			// A disposed session's disposers already ran: stop following at once.
+			if (this.#isDisposed) tracker.dispose();
+			else this.addDisposer(tracker.dispose);
+		}
 		return this.#sessionDefinitionsRoot();
 	}
 

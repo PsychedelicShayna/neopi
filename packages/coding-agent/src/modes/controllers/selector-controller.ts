@@ -938,19 +938,19 @@ export class SelectorController {
 	#capturePersonaTarget(): () => void {
 		const settings = this.ctx.settings;
 		const manager = this.ctx.sessionManager;
-		const target = this.#personaHistoryTarget();
+		const target = this.#definitionHistoryTarget();
 		return () => {
 			if (
 				this.ctx.settings !== settings ||
 				this.ctx.sessionManager !== manager ||
-				this.#personaHistoryTarget() !== target
+				this.#definitionHistoryTarget() !== target
 			) {
 				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
 			}
 		};
 	}
 
-	#personaHistoryTarget(): string {
+	#definitionHistoryTarget(): string {
 		const manager = this.ctx.sessionManager;
 		return JSON.stringify([
 			manager.getCwd(),
@@ -998,7 +998,7 @@ export class SelectorController {
 	): Promise<PersonaConfigOverlayComponent> {
 		let scope = initialScope;
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
-		const historyTarget = this.#personaHistoryTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		const cwd = this.ctx.sessionManager.getCwd();
 		const confirm = async (title: string, message: string): Promise<boolean> => {
 			const yes = t("overlaysModel.controller.menu.yes");
@@ -1759,7 +1759,7 @@ export class SelectorController {
 		assertTarget?: () => void,
 	): Promise<PersonaConfigOverlayComponent> {
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
-		const historyTarget = this.#personaHistoryTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		const host = sessionPersonaHost(this.ctx.session, {
 			setStatus: (key, text) => this.ctx.setHookStatus(key, text),
 			setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
@@ -1978,6 +1978,7 @@ export class SelectorController {
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const assertTarget = this.#capturePersonaTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		let closed = false;
 		const done = () => {
 			if (closed) return;
@@ -2019,6 +2020,7 @@ export class SelectorController {
 				this.ctx.ui,
 				{
 					...deps,
+					historyTarget,
 					openDefinitionFile: async filePath => {
 						await deps.assertDefinitionWritable(filePath);
 						const env = this.ctx.session.environment.snapshot();

@@ -6,6 +6,7 @@
  * artifact manager, so a subagent resolves exactly its root's definitions
  * whether or not it borrowed the root's manager.
  */
+import type { SessionJournalEvent } from "../session/session-journal-events";
 import { artifactsDirectoryFor, type SessionPersistenceNotice } from "../session/session-manager";
 
 /** The conversation that owns Session-scope definitions, and its definitions directory. */
@@ -16,10 +17,12 @@ export interface SessionDefinitionsRoot {
 	readonly dir: string | null;
 }
 
-/** One conversation's live record: relocation notices move its transcript in place. */
+/** One conversation's live record: moves and relocations update its transcript in place. */
 class ConversationRecord implements SessionDefinitionsRoot {
 	constructor(
 		readonly owner: string,
+		/** The manager's id for this conversation now; a relocation mints a new one. */
+		public sessionId: string,
 		public file: string | undefined,
 	) {}
 
@@ -28,29 +31,54 @@ class ConversationRecord implements SessionDefinitionsRoot {
 	}
 }
 
+/** A tracked root conversation: `root` reads it, `dispose` stops following the manager. */
+export interface SessionDefinitionsRootTracker {
+	readonly root: () => SessionDefinitionsRoot;
+	readonly dispose: () => void;
+}
+
 /**
  * Follow a top-level conversation's own transcript. Each conversation gets one
- * record: a relocation notice (from its current transcript) moves that record,
- * so holders keep following the same conversation without polling; any other
- * transcript change (`/new`, switch, fork) starts a new record and leaves the
- * old one where its conversation last was.
+ * record, updated as the manager reports it so holders follow it without
+ * reading in between: an explicit move (`/move`, its rollback) keeps the
+ * session id and changes the file; a relocation notice from the record's
+ * transcript mints a new id for the same conversation. Any other identity
+ * change (`/new`, switch, fork) starts a new record and leaves the old one
+ * where its conversation last was.
  */
 export function trackSessionDefinitionsRoot(manager: {
 	getSessionId(): string;
 	getSessionFile(): string | undefined;
 	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
-}): () => SessionDefinitionsRoot {
-	let record = new ConversationRecord(manager.getSessionId(), manager.getSessionFile());
-	manager.onPersistenceNotice(notice => {
-		record =
-			record.file === notice.from
-				? Object.assign(record, { file: notice.to })
-				: new ConversationRecord(manager.getSessionId(), notice.to);
-	});
-	return () => {
+	subscribeJournal(listener: (event: SessionJournalEvent) => void): () => void;
+}): SessionDefinitionsRootTracker {
+	const initialId = manager.getSessionId();
+	let record = new ConversationRecord(initialId, initialId, manager.getSessionFile());
+	const reconcile = (): ConversationRecord => {
+		const sessionId = manager.getSessionId();
 		const file = manager.getSessionFile();
-		if (file !== record.file) record = new ConversationRecord(manager.getSessionId(), file);
+		if (sessionId !== record.sessionId) record = new ConversationRecord(sessionId, sessionId, file);
+		else record.file = file;
 		return record;
+	};
+	// Identity events cover explicit moves and `/new`/switch/fork; the journal canonicalizes its
+	// path, so the record reads the manager's own.
+	const unsubscribeJournal = manager.subscribeJournal(event => {
+		if (event.type === "journal_state" && event.reason !== "leaf") reconcile();
+	});
+	// A relocation off this conversation's transcript keeps the conversation under a new id.
+	const unsubscribeNotices = manager.onPersistenceNotice(notice => {
+		if (record.file === notice.from) record.sessionId = manager.getSessionId();
+		reconcile();
+	});
+	return {
+		// Reads never reconcile: an earlier notice observer reading here would see the relocated
+		// id before this tracker's own notice handler and strand pinned children.
+		root: () => record,
+		dispose: () => {
+			unsubscribeJournal();
+			unsubscribeNotices();
+		},
 	};
 }
 

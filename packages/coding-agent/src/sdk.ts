@@ -2794,6 +2794,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let releaseAgentDiscovery: (() => void) | undefined;
+	let releaseSessionDefinitionsRoot: (() => void) | undefined;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
 	const goalToolGranted = !restrictToolNames || options.toolNames?.includes("goal") === true;
@@ -3270,9 +3271,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			LocalProtocolHandler.setOverride(options.localProtocolOptions);
 		}
 		toolSession.getArtifactsDir = getArtifactsDir;
-		toolSession.getSessionDefinitionsRoot = options.sessionDefinitionsRoot
-			? inheritedSessionDefinitionsRoot(options.sessionDefinitionsRoot)
-			: trackSessionDefinitionsRoot(sessionManager);
+		if (options.sessionDefinitionsRoot) {
+			toolSession.getSessionDefinitionsRoot = inheritedSessionDefinitionsRoot(options.sessionDefinitionsRoot);
+		} else {
+			const tracker = trackSessionDefinitionsRoot(sessionManager);
+			toolSession.getSessionDefinitionsRoot = tracker.root;
+			releaseSessionDefinitionsRoot = tracker.dispose;
+		}
 		// Task-agent discovery keeps only live sessions' keys; retain before the first scan.
 		releaseAgentDiscovery = retainAgentDiscovery(toolSession);
 		toolSession.localProtocolOptions = localProtocolOptions;
@@ -6407,6 +6412,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		credentialNoticeSession = session;
 		// The session now owns its task-agent discovery retention until dispose.
 		if (releaseAgentDiscovery) session.addDisposer(releaseAgentDiscovery);
+		if (releaseSessionDefinitionsRoot) session.addDisposer(releaseSessionDefinitionsRoot);
 		session.attachMixtureHost(sessionMixtureHost);
 		sessionMixtureHost.restoreConversation();
 		// Tool state belongs to one conversation: /new and switchSession fire the
@@ -7350,6 +7356,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 	} catch (error) {
 		releaseAgentDiscovery?.();
+		releaseSessionDefinitionsRoot?.();
 		try {
 			if (hasSession) {
 				await session.dispose();

@@ -22,6 +22,7 @@ import {
 import { SettingsList, type SettingsListTheme } from "@oh-my-pi/pi-tui/components/settings-list";
 import type { Component, OverlayHandle, OverlayOptions, TUI } from "@oh-my-pi/pi-tui";
 import type { DescribeContext, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
+import { AgentsHubComponent } from "@oh-my-pi/pi-tui/overlays/agents-hub";
 import { ModelHubComponent, type ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { PersonaConfigOverlayComponent } from "@oh-my-pi/pi-tui/overlays/persona-config";
 import { PluginSelectorComponent } from "@oh-my-pi/pi-tui/overlays/plugin-selector";
@@ -869,6 +870,44 @@ describe("controller menu timeline", () => {
 			}
 		},
 	);
+
+	it("does not reopen or save a private Session agent from the previous conversation after /new", async () => {
+		using temp = piUtils.TempDir.createSync("@pi-agent-menu-history-");
+		const manager = SessionManager.create(temp.path(), temp.join("sessions"));
+		await manager.ensureOnDisk();
+		const h = harness({ getAllToolInfos: () => [] }, manager, Settings.isolated());
+		const oldDir = manager.getArtifactsDir();
+		if (!oldDir) throw new Error("Expected a persisted session");
+		const privateFile = path.join(oldDir, "agents", "history-private.md");
+		const source = "---\nname: history-private\ndescription: Private history agent.\n---\nPrivate instructions.";
+		await Bun.write(privateFile, source);
+		try {
+			const firstMount = h.nextMount();
+			await h.controller.showAgentsDashboard();
+			const first = await firstMount;
+			if (!(first instanceof AgentsHubComponent)) throw new Error("Agents did not mount");
+			first.handleInput("\x13");
+			first.handleNativeEvent({ type: "select", key: "", item: "agent:session:history-private" });
+			first.handleNativeEvent({ type: "action", key: "", act: "edit-definition", mods: [] });
+			expect(first.navigationSnapshot().create?.original?.name).toBe("history-private");
+
+			await manager.newSession();
+			h.open("settings");
+			const nextMount = h.nextMount();
+			expect(h.controller.navigateMenuHistory(-1)).toBe(true);
+			const reopened = await nextMount;
+			if (!(reopened instanceof AgentsHubComponent)) throw new Error("Agents history did not reopen");
+			expect(reopened.navigationSnapshot()).toMatchObject({ scope: "session", create: undefined });
+			expect(Bun.stripANSI(reopened.render(138).join("\n"))).not.toContain("history-private");
+			reopened.handleNativeEvent({ type: "action", key: "", act: "edit", value: "save", mods: [] });
+			const newDir = manager.getArtifactsDir();
+			if (!newDir) throw new Error("Expected a new persisted session");
+			expect(await Bun.file(path.join(newDir, "agents", "history-private.md")).exists()).toBe(false);
+			expect(await Bun.file(privateFile).text()).toBe(source);
+		} finally {
+			await manager.close();
+		}
+	});
 
 	it("keeps an unregistered blocking overlay mounted without changing history", () => {
 		const h = harness();

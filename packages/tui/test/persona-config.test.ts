@@ -1005,13 +1005,14 @@ describe.each(["persona", "personality"] as const)("%s scope strip", variant => 
 		const scopeLine = h.overlay.render(80)[1]!;
 		expect(scopeLine.indexOf(t("tui.scope.user"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.project")));
 		expect(scopeLine.indexOf(t("tui.scope.project"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.session")));
-		const described = h.overlay.describe({
+		const cx = {
 			cols: 80,
 			dark: true,
 			reduceMotion: true,
 			supports: () => true,
 			feature: () => false,
-		});
+		};
+		const described = h.overlay.describe(cx);
 		expect(described?.c?.[1]).toMatchObject({
 			k: "row",
 			key: "scope",
@@ -1027,6 +1028,10 @@ describe.each(["persona", "personality"] as const)("%s scope strip", variant => 
 			],
 		});
 		expect(described?.c?.[2]).toMatchObject({ k: "rule" });
+		h.press("?");
+		expect(h.overlay.describe(cx)).toMatchObject({ k: "card", p: { role: "omp.menu.vim-help" } });
+		h.press("\x1b");
+		expect(h.overlay.describe(cx)?.c?.[1]).toMatchObject({ key: "scope" });
 		h.press("\t");
 		expect(h.overlay.navigationSnapshot().previewFocused).toBe(true);
 		expect(h.overlay.navigationSnapshot().scope).toBe("global");

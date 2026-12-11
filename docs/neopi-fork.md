@@ -83,6 +83,8 @@ The active persona is selected by name per session. Deleting its definition reve
 
 `/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Without a top-level transcript, Session remains visible but cannot store definitions; other scopes still resolve. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
 
+Agent drafts stay bound to the actual directory they opened from, even if the `agents` symlink is later repointed. Saving, deleting or opening an agent in the external editor never crosses into another scope's or conversation's definitions. A link to a dotfiles directory outside the definition and session roots can still be edited.
+
 ### Loadouts
 
 `/loadout` lists loadouts; picking one applies it, and "Turn loadout off" restores the configured models. `/loadout set|use|off|list|show|status` do the same from the composer; `use <name>` is an alias for `set <name>`. The normal command catalogue includes its description and icon, and argument completion offers subcommands and loadout names. Accepting `set` or `use` waits for the required name before submitting. `AgentSession.applyRuntimeModelLoadout` swaps model roles, retry fallback chains, and task-agent model overrides as one volatile overlay, and only while the session is idle.

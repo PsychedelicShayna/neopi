@@ -1965,6 +1965,7 @@ export class PersonaConfigOverlayComponent implements Component {
 
 	describe(cx: DescribeContext): NativeNode | null {
 		if (this.#author) return this.#author.describe();
+		if (this.#help.open) return this.#help.describe();
 		if (!this.#scopeSection) return null;
 		const frame = this.render(cx.cols);
 		return col([

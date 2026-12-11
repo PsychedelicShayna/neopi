@@ -1146,6 +1146,43 @@ describe("AgentsHub definition editing", () => {
 		},
 	);
 
+	test.each(["missing from the current roster", "present in a different target"] as const)(
+		"history cannot mount a definition %s",
+		async scenario => {
+			const agent: HubAgent = {
+				name: "retired-agent",
+				description: "Retired definition",
+				systemPrompt: "Retired instructions",
+				source: "project",
+				scope: "project",
+				disabled: false,
+				filePath: "/project/.omp/agents/retired.md",
+			};
+			const original = await createHub(new TestSettings(), {
+				historyTarget: "same-target",
+				loadAgents: async () => [agent],
+			});
+			const current = await createHub(new TestSettings(), {
+				historyTarget: scenario === "present in a different target" ? "new-target" : "same-target",
+				loadAgents: async () =>
+					scenario === "present in a different target"
+						? [{ ...agent, description: "New definition", systemPrompt: "New instructions" }]
+						: [],
+			});
+			try {
+				original.hub.handleNativeEvent({ type: "action", key: "", act: "edit-definition", mods: [] });
+				const snapshot = original.hub.navigationSnapshot();
+				expect(snapshot.create?.original?.name).toBe(agent.name);
+				current.hub.restoreNavigation(snapshot);
+				expect(current.hub.navigationSnapshot().create).toBeUndefined();
+				expect(current.strip()).not.toContain(agent.description);
+			} finally {
+				original.hub.dispose();
+				current.hub.dispose();
+			}
+		},
+	);
+
 	test.each([
 		["the session has no artifact directory", { sessionScopeAvailable: () => false }],
 		[
