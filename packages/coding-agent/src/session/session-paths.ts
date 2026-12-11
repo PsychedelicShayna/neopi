@@ -19,6 +19,11 @@ import type { SessionStorage } from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 
+export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
+	if (!sessionFile?.endsWith(".jsonl")) return null;
+	return sessionFile.slice(0, -".jsonl".length);
+}
+
 /**
  * Merge or rename a legacy session directory into its canonical target.
  * Best effort: callers decide whether migration failures should surface.

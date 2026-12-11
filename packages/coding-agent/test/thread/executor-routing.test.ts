@@ -345,6 +345,17 @@ function rootSession(): AgentSession {
 	return session;
 }
 
+/** User-message texts persisted in a transcript, read from disk. */
+async function persistedUserTexts(file: string): Promise<string[]> {
+	const entries: unknown[] = Bun.JSONL.parse(await Bun.file(file).text());
+	return entries.flatMap(entry => {
+		if (typeof entry !== "object" || entry === null || Reflect.get(entry, "type") !== "message") return [];
+		const message: unknown = Reflect.get(entry, "message");
+		if (!isChatMessage(message) || message.role !== "user") return [];
+		return [messageText(message.content)];
+	});
+}
+
 describe("subagent runs routed into pooled workers", () => {
 	it(
 		"warms a worker with a throwaway session sealed off from main, then runs subagents there",
@@ -583,6 +594,101 @@ describe("subagent runs routed into pooled workers", () => {
 				message: "again",
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"rebases a live worker-homed child's transcript and registry paths across a root move and its rollback",
+		async () => {
+			// A persisted root registered as main, so the child's ref records its owner transcript.
+			const model = modelRegistry.find("fake", "fake-model");
+			if (!model) throw new Error("fake model missing from the main registry");
+			const manager = SessionManager.create(cwd, path.join(root, "sessions-before"));
+			await manager.ensureOnDisk();
+			const rootAgent = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["root"], tools: [] }, convertToLlm }),
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+				agentId: MAIN_AGENT_ID,
+			});
+			cleanups.push(() => rootAgent.dispose());
+			const registry = AgentRegistry.global();
+			registry.register({
+				id: MAIN_AGENT_ID,
+				displayName: "main",
+				kind: "main",
+				session: rootAgent,
+				sessionFile: manager.getSessionFile(),
+				status: "idle",
+			});
+			const oldRootFile = manager.getSessionFile()!;
+			const oldArtifacts = manager.getArtifactsDir()!;
+
+			const first = await runSubprocess(
+				runOptions("Mover", "ping", {
+					artifactsDir: oldArtifacts,
+					sessionFile: oldRootFile,
+					parentAgentId: MAIN_AGENT_ID,
+				}),
+			);
+			expect(first.output).toBe("pong");
+			const mirror = mirrorOf(registry.get("Mover")?.session);
+			expect(pool.forThread(mirror.home)?.alive).toBe(true);
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			const oldChild = path.join(oldArtifacts, "Mover.jsonl");
+			expect(registry.get("Mover")?.sessionFile).toBe(oldChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(oldRootFile);
+			const textsBeforeMove = await persistedUserTexts(oldChild);
+
+			const before = manager.captureState();
+			const movedCwd = path.join(root, "moved");
+			await fs.mkdir(movedCwd);
+			await manager.moveTo(movedCwd, path.join(root, "sessions-after"));
+			const newRootFile = manager.getSessionFile()!;
+			const newArtifacts = manager.getArtifactsDir()!;
+			const newChild = path.join(newArtifacts, "Mover.jsonl");
+			expect(newRootFile).not.toBe(oldRootFile);
+
+			// Background telemetry can append independently, but chat entries must move exactly once.
+			expect(await persistedUserTexts(newChild)).toEqual(textsBeforeMove);
+			expect(mirror.sessionManager.getSessionFile()).toBe(newChild);
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(newChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(newRootFile);
+
+			// The worker-homed writer appends its next turn to the relocated transcript.
+			const afterMove = `after-move-${SCRIPT_ID}`;
+			const moved = await runSubagentFollowUpTurn({ id: "Mover", agent: AGENT, message: afterMove });
+			expect(moved.error).toBeUndefined();
+			expect(moved.output).toBe("pong");
+			expect(mirrorOf(registry.get("Mover")?.session)).toBe(mirror);
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			const movedTexts = await persistedUserTexts(newChild);
+			expect(movedTexts).toEqual([...textsBeforeMove, expect.stringContaining(afterMove)]);
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(newChild);
+
+			// Rolling the root back returns the child, its bytes and its ref paths to the source.
+			await manager.rollbackMove(before);
+			expect(manager.getSessionFile()).toBe(oldRootFile);
+			expect(await persistedUserTexts(oldChild)).toEqual(movedTexts);
+			expect(mirror.sessionManager.getSessionFile()).toBe(oldChild);
+			expect(await Bun.file(newChild).exists()).toBe(false);
+			expect(registry.get("Mover")?.sessionFile).toBe(oldChild);
+			expect(registry.get("Mover")?.ownerSessionFile).toBe(oldRootFile);
+
+			const afterRollback = `after-rollback-${SCRIPT_ID}`;
+			const rolled = await runSubagentFollowUpTurn({ id: "Mover", agent: AGENT, message: afterRollback });
+			expect(rolled.error).toBeUndefined();
+			expect(rolled.output).toBe("pong");
+			await waitFor(() => !mirror.isStreaming);
+			await mirror.sessionManager.flush();
+			expect(await persistedUserTexts(oldChild)).toEqual([...movedTexts, expect.stringContaining(afterRollback)]);
+			expect(await Bun.file(newChild).exists()).toBe(false);
 		},
 		TEST_TIMEOUT_MS,
 	);

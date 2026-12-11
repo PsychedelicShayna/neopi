@@ -923,6 +923,16 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForIrcReplies");
 	}
 
+	prepareTranscriptRelocation(source: string, destination: string): Promise<void> {
+		return this.#command("prepareTranscriptRelocation", source, destination);
+	}
+
+	/** Applies the home's resulting session file before resolving; the normal patch may also carry it. */
+	async finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
+		const sessionFile = await this.#command("finishTranscriptRelocation", destination, moved);
+		this.applyPatch({ sessionFile });
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
 	}

@@ -372,15 +372,7 @@ export class IrcBus implements IrcBusApi {
 		const rootFile = manager?.getSessionFile();
 		const sessionId = manager?.getSessionId();
 		const sameConversation = sessionId !== undefined && ref.ownerSessionId === sessionId;
-		if (rootFile && ref.sessionFile) {
-			// /move preserves the ID but relocates artifacts without rewriting a live child's ref.
-			return (
-				sessionFileBelongsToRoot(ref.sessionFile, rootFile) ||
-				(sameConversation &&
-					ref.ownerSessionFile !== undefined &&
-					sessionFileBelongsToRoot(ref.sessionFile, ref.ownerSessionFile))
-			);
-		}
+		if (rootFile && ref.sessionFile) return sessionFileBelongsToRoot(ref.sessionFile, rootFile);
 		return sameConversation;
 	}
 

@@ -9,8 +9,10 @@
  * revival) and are only removed on explicit release/teardown.
  */
 
-import { logger } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import { logger, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -81,8 +83,8 @@ export interface AgentRef {
 	parentId?: string;
 	/** Root conversation at registration, including children without a transcript path. */
 	readonly ownerSessionId?: string;
-	/** Exact root transcript path at registration, retained if that conversation moves. */
-	readonly ownerSessionFile?: string;
+	/** Current path of the root transcript that owned this ref at registration. */
+	ownerSessionFile?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -95,6 +97,22 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+}
+
+export interface SubagentTranscriptReservation {
+	parentFile: string;
+	release: () => void;
+}
+
+interface TranscriptMoveBarrier {
+	readonly source: string;
+	readonly destination: string;
+	readonly done: Promise<void>;
+}
+
+function belongsToTranscriptTree(file: string, root: string): boolean {
+	const artifacts = artifactsDirectoryFor(root);
+	return file === root || (artifacts !== null && !!relativePathWithinNormalizedRoot(artifacts, file));
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -195,6 +213,12 @@ export interface AgentRegistryApi {
 	): boolean;
 	/** Detach the live session of `id` when it still matches `expected`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
+	/** Wait for child startups and stop new transcript allocations until relocation finishes. */
+	beginTranscriptMove(source: string, destination: string): Promise<() => void>;
+	/** Choose the parent location and hold it until the new writer is registered. */
+	reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation>;
+	/** Rebase registry paths after a session and its artifacts have physically moved. */
+	rebaseSessionFiles(source: string, destination: string): void;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** The current ref for `id`. */
@@ -244,6 +268,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	/** Run epoch keyed by ref identity; incremented whenever an existing ref starts another turn. */
 	readonly #runGenerations = new WeakMap<AgentRef, number>();
 	readonly #listeners = new Set<RegistryListener>();
+	readonly #transcriptMoves = new Set<TranscriptMoveBarrier>();
+	readonly #startingTranscripts = new Map<Promise<void>, string>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
 	/** Which of these agents are blocked until others finish. */
@@ -268,7 +294,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
-			// Nested spawns allocate beneath their parent's transcript, even after the root moves.
+			// Nested spawns inherit the owning conversation, not their parent's transcript identity.
 			ownerSessionId: parent?.kind === "sub" ? parent.ownerSessionId : manager?.getSessionId(),
 			ownerSessionFile: parent?.kind === "sub" ? parent.ownerSessionFile : manager?.getSessionFile?.(),
 			status: input.status ?? "running",
@@ -490,6 +516,76 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = null;
 		return true;
+	}
+
+	async beginTranscriptMove(source: string, destination: string): Promise<() => void> {
+		for (const active of this.#transcriptMoves) {
+			for (const moving of [active.source, active.destination]) {
+				if (
+					[source, destination].some(
+						file => belongsToTranscriptTree(file, moving) || belongsToTranscriptTree(moving, file),
+					)
+				) {
+					throw new Error("A session transcript in this tree is already moving.");
+				}
+			}
+		}
+		const settled = Promise.withResolvers<void>();
+		const move = { source, destination, done: settled.promise };
+		this.#transcriptMoves.add(move);
+		await Promise.all(
+			[...this.#startingTranscripts].flatMap(([done, parentFile]) =>
+				belongsToTranscriptTree(parentFile, source) ? [done] : [],
+			),
+		);
+		return () => {
+			this.#transcriptMoves.delete(move);
+			settled.resolve();
+		};
+	}
+
+	async reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation> {
+		for (;;) {
+			const parent = this.#refs.get(parentId);
+			const current = parent?.session ? parent.session.sessionManager?.getSessionFile?.() : parent?.sessionFile;
+			// /move preserves the journal basename. A /new that raced startup
+			// must not move a pending spawn into its replacement conversation.
+			const file = current && path.basename(current) === path.basename(parentFile) ? current : parentFile;
+			const move = [...this.#transcriptMoves].find(
+				active => belongsToTranscriptTree(file, active.source) || belongsToTranscriptTree(file, active.destination),
+			);
+			if (move) {
+				await move.done;
+				continue;
+			}
+			const settled = Promise.withResolvers<void>();
+			this.#startingTranscripts.set(settled.promise, file);
+			return {
+				parentFile: file,
+				release: () => {
+					this.#startingTranscripts.delete(settled.promise);
+					settled.resolve();
+				},
+			};
+		}
+	}
+
+	rebaseSessionFiles(source: string, destination: string): void {
+		const oldArtifacts = artifactsDirectoryFor(source);
+		const newArtifacts = artifactsDirectoryFor(destination);
+		for (const ref of this.#refs.values()) {
+			if (ref.ownerSessionFile === source) ref.ownerSessionFile = destination;
+			if (ref.sessionFile === source) {
+				ref.sessionFile = destination;
+			} else if (ref.sessionFile && oldArtifacts && newArtifacts) {
+				const relative = relativePathWithinNormalizedRoot(oldArtifacts, ref.sessionFile);
+				if (relative) ref.sessionFile = path.join(newArtifacts, relative);
+			}
+			if (ref.ownerSessionFile && oldArtifacts && newArtifacts) {
+				const relative = relativePathWithinNormalizedRoot(oldArtifacts, ref.ownerSessionFile);
+				if (relative) ref.ownerSessionFile = path.join(newArtifacts, relative);
+			}
+		}
 	}
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {

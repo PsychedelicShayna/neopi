@@ -39,6 +39,7 @@ import type {
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
+	SubagentTranscriptReservation,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -166,6 +167,18 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("detachSession", id, expected);
+	}
+
+	beginTranscriptMove(source: string, destination: string): Promise<() => void> {
+		return this.#remote.call("beginTranscriptMove", source, destination);
+	}
+
+	reserveSubagentTranscript(parentId: string, parentFile: string): Promise<SubagentTranscriptReservation> {
+		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile);
+	}
+
+	rebaseSessionFiles(source: string, destination: string): void {
+		this.#remote.callSync("rebaseSessionFiles", source, destination);
 	}
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {

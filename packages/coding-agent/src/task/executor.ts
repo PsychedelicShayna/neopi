@@ -112,6 +112,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { getPrewalkPatterns, resolvePrewalkCrewSelection } from "../session/prewalk-crew";
 import { hasConversationalHistory, PendingSessionManager, SessionManager } from "../session/session-manager";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	PREWALK_MODEL_CHANGE_ROLE,
@@ -3287,6 +3288,14 @@ interface FinalizeRunArgs {
  * event.
  */
 async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
+	// An active task can finish after its parent moved. Keep its result
+	// beside the transcript, not beside the path captured at spawn.
+	using resultLocation = new DisposableStack();
+	if (args.sessionFile && args.artifactsDir === path.dirname(args.sessionFile)) {
+		const reservation = await AgentRegistry.global().reserveSubagentTranscript(args.id, args.sessionFile);
+		resultLocation.defer(reservation.release);
+		args = { ...args, sessionFile: reservation.parentFile, artifactsDir: path.dirname(reservation.parentFile) };
+	}
 	const { monitor, done, index, id, agent, task, assignment, signal, modelOverride, modelRole } = args;
 	const progress = monitor.progress;
 	let exitCode = done.exitCode;
@@ -4544,6 +4553,7 @@ function buildSubagentSessionOptions(
 		// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 		awaitingAssignment: launch !== undefined,
 		systemPrompt: defaultPrompt => {
+			const registry = AgentRegistry.global();
 			// A revive shows the roster the parked session's prompt held, and a rebuild that leaves the
 			// rest of the prompt unchanged keeps the roster the prompt it replaces showed: peer rows carry
 			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
@@ -4554,7 +4564,11 @@ function buildSubagentSessionOptions(
 				: inputs.reviving && inputs.ircRoster
 					? inputs.ircRoster
 					: (heldIrcRoster(inputs, defaultPrompt) ??
-						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
+						collectIrcPeerRoster(
+							registry,
+							inputs.id,
+							registry.get(inputs.id)?.ownerSessionFile ?? inputs.ircRoot.sessionFile,
+						));
 			const subagentPrompt = renderPromptAsset(
 				"system/subagent-system-prompt.md",
 				subagentSystemPromptTemplate,
@@ -4664,7 +4678,6 @@ function restoreSubagentSettings(recipe: SubagentSettingsRecipe): Settings {
 
 /** Everything the lifecycle reviver of a kept-alive subagent needs, captured explicitly. */
 interface WarmReviveCapture {
-	sessionFile: string;
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
@@ -4763,18 +4776,24 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	return async expectedAgentRef => {
 		const { id } = capture.spec.prompt;
-		const reopened = await SessionManager.open(capture.sessionFile, undefined, undefined, {
+		// Parked refs move too; the launch-time filename may no longer exist.
+		const sessionFile = expectedAgentRef.sessionFile;
+		if (!sessionFile) throw new Error(`Cannot revive subagent "${id}" without a transcript.`);
+		const reservation = await AgentRegistry.global().reserveSubagentTranscript(id, sessionFile);
+		using startupTranscript = new DisposableStack();
+		startupTranscript.defer(reservation.release);
+		const reopened = await SessionManager.open(reservation.parentFile, undefined, undefined, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
 		if (!hasConversationalHistory(reopened.getEntries())) {
 			await reopened.close();
 			throw new Error(
-				`Cannot revive subagent "${id}": session file "${capture.sessionFile}" has no message history ` +
+				`Cannot revive subagent "${id}": session file "${reservation.parentFile}" has no message history ` +
 					`(truncated to header/session_init). The agent was not revived.`,
 			);
 		}
-		using pendingManager = new PendingSessionManager(reopened);
+		await using pendingManager = new PendingSessionManager(reopened);
 		if (capture.parentArtifactManager) {
 			reopened.adoptArtifactManager(capture.parentArtifactManager);
 		}
@@ -4784,7 +4803,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		if (capture.pendingCacheCandidate !== undefined) {
 			reopened.setTaskSiblingCandidate(capture.pendingCacheCandidate);
 		}
-		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, capture.sessionFile);
+		await refreshSubagentIrcRoot(capture.spec.prompt, reopened, reservation.parentFile);
 		const mcpManager = capture.spec.options.mcpManager;
 		// The revived session reopens its own view, keeping the tools its earlier requests rendered.
 		const mcpFollower = mcpManager
@@ -5098,6 +5117,17 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 
 	// Set up artifact paths and write input file upfront if artifacts dir provided
+	using startupTranscript = new DisposableStack();
+	const parentFile = options.sessionFile;
+	if (parentFile && options.parentAgentId && options.artifactsDir === artifactsDirectoryFor(parentFile)) {
+		const reservation = await AgentRegistry.global().reserveSubagentTranscript(options.parentAgentId, parentFile);
+		startupTranscript.defer(reservation.release);
+		options = {
+			...options,
+			sessionFile: reservation.parentFile,
+			artifactsDir: artifactsDirectoryFor(reservation.parentFile)!,
+		};
+	}
 	let subtaskSessionFile: string | undefined;
 	if (options.artifactsDir) {
 		subtaskSessionFile = path.join(options.artifactsDir, `${id}.jsonl`);
@@ -5333,7 +5363,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		 * Closes the opened session manager (releasing its session lease) while no
 		 * AgentSession has adopted it; cleared once createAgentSession takes over.
 		 */
-		let closeUnadoptedSessionManager: (() => void) | undefined;
+		let closeUnadoptedSessionManager: (() => Promise<void>) | undefined;
 
 		try {
 			checkAbort();
@@ -5692,9 +5722,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						}
 					: undefined;
 
-			closeUnadoptedSessionManager = () => {
-				void sessionManagerPromise.then(manager => manager.close()).catch(() => {});
-			};
+			closeUnadoptedSessionManager = () => sessionManagerPromise.then(manager => manager.close()).catch(() => {});
 			if (prewalk && prewalkWouldBeNoop(model, effectiveThinkingLevel, prewalk.target, prewalk.thinkingLevel)) {
 				// Equal model and effort need no planning nudges. An effort-only
 				// handoff on the same model still arms prewalk.
@@ -5885,6 +5913,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				);
 				closeUnadoptedSessionManager = undefined;
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				startupTranscript.dispose();
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -5909,7 +5938,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 						() => {},
 						() => {},
 					);
-				void disposal;
+				if (disposal && !startupTranscript.disposed) {
+					const held = startupTranscript.move();
+					void disposal.finally(() => held.dispose());
+				}
 				throw err;
 			}
 			mcpFollower?.bind(session);
@@ -5970,7 +6002,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const isParentOwnedTool = (name: string): boolean => !prewalk && name === "todo";
 			if (sessionFile !== null) {
 				const reviveCapture: WarmReviveCapture = {
-					sessionFile,
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
 					settings: captureSubagentSettings(settings, subagentSettings),
@@ -6153,7 +6184,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							: String(err);
 			}
 		} finally {
-			closeUnadoptedSessionManager?.();
+			if (closeUnadoptedSessionManager) {
+				const held = startupTranscript.move();
+				void closeUnadoptedSessionManager().finally(() => held.dispose());
+			} else {
+				startupTranscript.dispose();
+			}
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;
 			const cleanupChangeStatus =
 				worktree === undefined

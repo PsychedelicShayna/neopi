@@ -3447,6 +3447,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				config.createAdvisorTransformProviderContext ??
 				(sharedTransformProviderContext ? () => sharedTransformProviderContext : undefined),
 		});
+		this.sessionManager.setAdvisorTranscriptRelocator(
+			this.#advisors.prepareTranscriptRelocation.bind(this.#advisors),
+		);
 		this.#chronicler = new SessionChronicler({
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -16027,6 +16030,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Waits for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void> {
 		return this.#irc.waitForReplies();
+	}
+
+	/** Fence transcript writes at `source` before a root `/move` relocates it to `destination`. */
+	prepareTranscriptRelocation(source: string, destination: string): Promise<void> {
+		return this.sessionManager.prepareTranscriptRelocation(source, destination);
+	}
+
+	/** Repoint to `destination` when `moved`, else resume at the unchanged source. */
+	finishTranscriptRelocation(destination: string, moved: boolean): Promise<void> {
+		return this.sessionManager.finishTranscriptRelocation(destination, moved);
 	}
 
 	/** Whether a message from `from` still waits here for a turn of its own (a reply can still come). */

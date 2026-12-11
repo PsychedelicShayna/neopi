@@ -33,6 +33,7 @@ interface AdvisorEntry {
 		usage?: { input?: number };
 		synthetic?: boolean;
 		attribution?: string;
+		content?: Array<{ type?: string; text?: string }>;
 	};
 }
 
@@ -388,6 +389,121 @@ describe("AdvisorTranscriptRecorder", () => {
 			await fs.writeFile(transcript, `${lines.join("\n")}\n`);
 
 			expect((await loadAdvisorTranscriptCosts(sessionFile)).get("")).toBe(0.25);
+		});
+	});
+});
+
+/**
+ * Contracts: `prepareTranscriptRelocation(source, destination)` fences the
+ * recorder across an owner move of `<source>.jsonl` → `<destination>.jsonl`.
+ * Once the fence resolves the writer has released the source artifacts dir, so
+ * the real directory rename can happen; records accepted while fenced queue.
+ * Commit `true` retargets records aimed at the source to the destination;
+ * commit `false` (aborted move) keeps them at the source. Each entry lands
+ * exactly once and the losing path is never recreated. Records for an
+ * unrelated owner are never redirected.
+ */
+describe("AdvisorTranscriptRecorder transcript relocation", () => {
+	async function texts(file: string): Promise<string[]> {
+		return (await readMessageEntries(file)).map(entry => entry.message?.content?.[0]?.text ?? "");
+	}
+
+	it("lands records from before, during and after a successful rename exactly once at the destination", async () => {
+		await withTempDir(async dir => {
+			const sourceOwner = path.join(dir, "source.jsonl");
+			const destinationOwner = path.join(dir, "moved.jsonl");
+			const sourceDir = path.join(dir, "source");
+			const destinationDir = path.join(dir, "moved");
+			let owner = sourceOwner;
+			const recorder = new AdvisorTranscriptRecorder(
+				() => owner,
+				() => dir,
+			);
+
+			recorder.record(assistantMessage("before", 1));
+			await recorder.flush();
+			expect(await texts(path.join(sourceDir, ADVISOR_TRANSCRIPT_FILENAME))).toEqual(["before"]);
+
+			const commit = await recorder.prepareTranscriptRelocation(sourceOwner, destinationOwner);
+			// Owner not switched yet: these records target the source path.
+			recorder.record(assistantMessage("during-source", 2));
+			await fs.rename(sourceDir, destinationDir);
+			// Accepted after the rename but still aimed at the stale source path: an
+			// unfenced write here would recreate the source dir.
+			recorder.record(assistantMessage("after-rename-source", 3));
+			owner = destinationOwner;
+			recorder.record(assistantMessage("during-destination", 4));
+			commit(true);
+			recorder.record(assistantMessage("after", 5));
+			await recorder.close();
+
+			expect(await texts(path.join(destinationDir, ADVISOR_TRANSCRIPT_FILENAME))).toEqual([
+				"before",
+				"during-source",
+				"after-rename-source",
+				"during-destination",
+				"after",
+			]);
+			expect(await fs.exists(sourceDir)).toBe(false);
+		});
+	});
+
+	it("keeps every record at the source exactly once when the move aborts", async () => {
+		await withTempDir(async dir => {
+			const sourceOwner = path.join(dir, "source.jsonl");
+			const destinationOwner = path.join(dir, "moved.jsonl");
+			const sourceDir = path.join(dir, "source");
+			const recorder = new AdvisorTranscriptRecorder(
+				() => sourceOwner,
+				() => dir,
+			);
+
+			recorder.record(assistantMessage("before", 1));
+			await recorder.flush();
+
+			const commit = await recorder.prepareTranscriptRelocation(sourceOwner, destinationOwner);
+			recorder.record(assistantMessage("during", 2));
+			// The rename never happened.
+			commit(false);
+			recorder.record(assistantMessage("after", 3));
+			await recorder.close();
+
+			expect(await texts(path.join(sourceDir, ADVISOR_TRANSCRIPT_FILENAME))).toEqual(["before", "during", "after"]);
+			expect(await fs.exists(path.join(dir, "moved"))).toBe(false);
+		});
+	});
+
+	it("does not redirect records after switching to an unrelated owner", async () => {
+		await withTempDir(async dir => {
+			const sourceOwner = path.join(dir, "source.jsonl");
+			const destinationOwner = path.join(dir, "moved.jsonl");
+			const sourceDir = path.join(dir, "source");
+			const destinationDir = path.join(dir, "moved");
+			let owner = sourceOwner;
+			const recorder = new AdvisorTranscriptRecorder(
+				() => owner,
+				() => dir,
+			);
+
+			recorder.record(assistantMessage("source-turn", 1));
+			owner = path.join(dir, "other.jsonl");
+			recorder.record(assistantMessage("other-before", 2));
+			await recorder.flush();
+
+			const commit = await recorder.prepareTranscriptRelocation(sourceOwner, destinationOwner);
+			recorder.record(assistantMessage("other-during", 3));
+			await fs.rename(sourceDir, destinationDir);
+			commit(true);
+			recorder.record(assistantMessage("other-after", 4));
+			await recorder.close();
+
+			expect(await texts(path.join(dir, "other", ADVISOR_TRANSCRIPT_FILENAME))).toEqual([
+				"other-before",
+				"other-during",
+				"other-after",
+			]);
+			expect(await texts(path.join(destinationDir, ADVISOR_TRANSCRIPT_FILENAME))).toEqual(["source-turn"]);
+			expect(await fs.exists(sourceDir)).toBe(false);
 		});
 	});
 });

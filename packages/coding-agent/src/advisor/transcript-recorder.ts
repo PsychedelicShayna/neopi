@@ -55,6 +55,20 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	providersBySlug?: Map<string, Set<string>>;
 }
 
+/** Owner transcript move in flight: session dirs (owner path minus `.jsonl`) and its outcome. */
+interface TranscriptRelocation {
+	from: string | undefined;
+	to: string | undefined;
+	moved: boolean;
+}
+
+/** Rebase `file` from directory `from` onto `to`; unrelated paths are returned unchanged. */
+function rebasePath(file: string, from: string | undefined, to: string | undefined): string {
+	if (!from || !to) return file;
+	if (file === from) return to;
+	return file.startsWith(from + path.sep) ? to + file.slice(from.length) : file;
+}
+
 interface AdvisorTranscriptCostFileSnapshot {
 	file: string;
 	slug: string;
@@ -187,6 +201,8 @@ export class AdvisorTranscriptRecorder {
 	#replayCursor = 0;
 	/** Target file {@link #replayWindow} belongs to; a switch starts a fresh window. */
 	#windowFile: string | undefined;
+	/** Active owner-transcript move; records captured while set are fenced and retargeted on commit. */
+	#relocation: TranscriptRelocation | undefined;
 
 	/**
 	 * @param filename Transcript filename within the session dir. Defaults to
@@ -233,7 +249,11 @@ export class AdvisorTranscriptRecorder {
 			default:
 				return;
 		}
-		const file = this.targetFile();
+		const relocation = this.#relocation;
+		let file = this.targetFile();
+		// Mid-move the owner may already resolve to the destination; capture the
+		// source form so a rollback keeps the record where the transcript stays.
+		if (file && relocation) file = rebasePath(file, relocation.to, relocation.from);
 		if (!file) return;
 		// A new target file starts a fresh replay window: positions from the prior
 		// session's turns must never suppress the new file's first delta.
@@ -266,13 +286,16 @@ export class AdvisorTranscriptRecorder {
 		}
 		const cwd = this.resolveCwd();
 		this.#enqueue(async () => {
-			if (file !== this.#file) {
+			// Retarget only when this record was captured during a committed move:
+			// a `/new` or switch target outside the moved session dir is unchanged.
+			const target = relocation?.moved ? rebasePath(file, relocation.from, relocation.to) : file;
+			if (target !== this.#file) {
 				await this.#closeManager();
-				this.#manager = await SessionManager.open(file, undefined, undefined, {
+				this.#manager = await SessionManager.open(target, undefined, undefined, {
 					initialCwd: cwd,
 					suppressBreadcrumb: true,
 				});
-				this.#file = file;
+				this.#file = target;
 			}
 			this.#manager?.appendMessage(persisted);
 		});
@@ -320,6 +343,46 @@ export class AdvisorTranscriptRecorder {
 			await release;
 		});
 		return ready.promise;
+	}
+
+	/**
+	 * Fence writes for an owner transcript move from `source` to `destination`
+	 * (owner session-file paths). Resolves once every record accepted so far is
+	 * written and the writer closed; records accepted afterwards stay queued until
+	 * the returned commit runs, then land in the destination when `moved` and in
+	 * the source otherwise. Replay identity follows the move. Commit is idempotent
+	 * and MUST be called to release the fence.
+	 */
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<(moved: boolean) => void> {
+		const relocation: TranscriptRelocation = {
+			from: source.endsWith(JSONL_SUFFIX) ? source.slice(0, -JSONL_SUFFIX.length) : undefined,
+			to: destination.endsWith(JSONL_SUFFIX) ? destination.slice(0, -JSONL_SUFFIX.length) : undefined,
+			moved: false,
+		};
+		const gate = Promise.withResolvers<void>();
+		const drained = Promise.withResolvers<void>();
+		this.#enqueue(async () => {
+			try {
+				await this.#closeManager();
+			} finally {
+				drained.resolve();
+			}
+			await gate.promise;
+		});
+		this.#relocation = relocation;
+		let released = false;
+		const commit = (moved: boolean): void => {
+			if (released) return;
+			released = true;
+			relocation.moved = moved;
+			if (this.#relocation === relocation) this.#relocation = undefined;
+			if (moved && this.#windowFile) {
+				this.#windowFile = rebasePath(this.#windowFile, relocation.from, relocation.to);
+			}
+			gate.resolve();
+		};
+		await drained.promise;
+		return commit;
 	}
 
 	#clearReplayWindow(): void {

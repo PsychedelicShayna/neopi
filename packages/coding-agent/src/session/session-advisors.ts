@@ -654,6 +654,8 @@ export class SessionAdvisors {
 	#advisorRecorderClosed: Promise<void> = Promise.resolve();
 	/** Holds recorder writes behind the active resume-cost byte snapshot. */
 	#advisorCostSnapshotBarrier: Promise<void> | undefined;
+	/** Owner transcript move in flight; recorders created meanwhile join its fence. */
+	#advisorTranscriptRelocation: { enlist: (recorder: AdvisorTranscriptRecorder) => void } | undefined;
 	#advisorAutoResumeSuppressed = false;
 	#advisorAdviceHeldForAbort = false;
 	#preserveAdvisorAdvice = false;
@@ -1017,6 +1019,41 @@ export class SessionAdvisors {
 				gate.resolve();
 			},
 		};
+	}
+
+	/**
+	 * Fence every recorder for an owner transcript move (owner session-file
+	 * paths). Resolves after pre-move records drain and writers close; the
+	 * returned commit releases all fences, retargeting fenced records to
+	 * `destination` only when `moved`. Recorders created before commit join.
+	 */
+	async prepareTranscriptRelocation(source: string, destination: string): Promise<(moved: boolean) => void> {
+		const prepared: Promise<(moved: boolean) => void>[] = [];
+		let outcome: boolean | undefined;
+		const relocation = {
+			enlist: (recorder: AdvisorTranscriptRecorder): void => {
+				prepared.push(recorder.prepareTranscriptRelocation(source, destination));
+			},
+		};
+		this.#advisorTranscriptRelocation = relocation;
+		for (const advisor of this.#advisors) relocation.enlist(advisor.recorder);
+		// Readiness covers recorders present now plus closes already in flight (a
+		// removed recorder may still be writing). Late enrollees queue behind those
+		// closes and are only released by commit, so awaiting them would deadlock.
+		const ready = Promise.all([...prepared, this.#advisorRecorderClosed]);
+		const commitAll = (moved: boolean): void => {
+			if (outcome !== undefined) return;
+			outcome = moved;
+			if (this.#advisorTranscriptRelocation === relocation) this.#advisorTranscriptRelocation = undefined;
+			for (const commit of prepared) void commit.then(release => release(moved));
+		};
+		try {
+			await ready;
+		} catch (err) {
+			commitAll(false);
+			throw err;
+		}
+		return commitAll;
 	}
 
 	/**
@@ -2012,6 +2049,7 @@ export class SessionAdvisors {
 						? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 						: this.#advisorRecorderClosed,
 				);
+			if (!previous) this.#advisorTranscriptRelocation?.enlist(recorder);
 
 			const advisorRef: ActiveAdvisor = {
 				name: advisorName,
