@@ -293,6 +293,21 @@ export class Row implements Component, MouseRoutable {
 			return memo.result;
 		}
 
+		// Each child slot is already exact-fitted via fitLayoutLine() to `slotWidth`,
+		// so the composed row width is deterministic without re-scanning every joined
+		// ANSI row with visibleWidth() + fitLayoutLine().
+		const prefixWidth = visibleWidth(prefix);
+		const gapWidth = visibleWidth(gap);
+		const suffixWidth = visibleWidth(suffix);
+		let slotsTotalWidth = prefixWidth;
+		for (let index = 0; index < this.#children.length; index++) {
+			slotsTotalWidth += widths[index] ?? 0;
+			if (index + 1 < this.#children.length) slotsTotalWidth += gapWidth;
+		}
+		const exactRowWidth = slotsTotalWidth + suffixWidth;
+		const tailPadding = exactRowWidth < width ? padding(width - exactRowWidth) : "";
+		const needsFinalClip = exactRowWidth > width;
+
 		const result: string[] = [];
 		for (let line = 0; line < rowHeight; line++) {
 			let rendered = prefix;
@@ -310,9 +325,8 @@ export class Row implements Component, MouseRoutable {
 				rendered += padding(inset.left) + fitLayoutLine(content, contentWidth) + padding(inset.right);
 				if (index + 1 < this.#children.length) rendered += gap;
 			}
-			const currentWidth = visibleWidth(rendered) + visibleWidth(suffix);
-			rendered += padding(Math.max(0, width - currentWidth)) + suffix;
-			result.push(fitLayoutLine(rendered, width));
+			rendered += tailPadding + suffix;
+			result.push(needsFinalClip ? fitLayoutLine(rendered, width) : rendered);
 		}
 		this.#memo = { width, height: this.#height, prefix, gap, suffix, widths, lines: childLines, result };
 		return result;
