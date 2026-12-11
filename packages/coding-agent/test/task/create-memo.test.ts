@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { refreshAgentDiscovery, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { refreshAgentDiscovery, refreshSessionAgentDiscovery, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
@@ -169,5 +169,44 @@ describe("TaskTool.create discovery memo", () => {
 		await refreshAgentDiscovery(first.cwd, first.effectiveExtensionRoots?.(), "/tmp/omp-memo-a");
 		expect(spy).toHaveBeenCalledTimes(4);
 		expect(other.description).not.toContain("private-scout");
+	});
+
+	it("advertises only the current session directory's agents from one retained tool", async () => {
+		const agent = (name: string, description: string) => ({
+			name,
+			description,
+			systemPrompt: `Act as ${name}.`,
+			source: "session" as const,
+		});
+		const privateAgents = new Map([
+			["/tmp/omp-memo-switch-a", [agent("alpha-private", "Alpha session scout")]],
+			["/tmp/omp-memo-switch-b", [agent("beta-private", "Beta session scout")]],
+		]);
+		vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async (_cwd, _home, _roots, options) => ({
+			agents: [...(privateAgents.get(options?.sessionDir ?? "") ?? []), ...TEST_AGENTS],
+			projectAgentsDir: null,
+		}));
+		let artifactsDir = "/tmp/omp-memo-switch-a";
+		const session = {
+			...createSession("/tmp/omp-memo-switch"),
+			getArtifactsDir: () => artifactsDir,
+		} as ToolSession;
+		const tool = await TaskTool.create(session);
+		expect(tool.description).toContain("alpha-private");
+
+		// Before the destination publishes, the roster never falls back to the previous directory's agents.
+		artifactsDir = "/tmp/omp-memo-switch-b";
+		expect(tool.description).not.toContain("alpha-private");
+		await refreshSessionAgentDiscovery(session.cwd, session.effectiveExtensionRoots?.(), artifactsDir);
+		expect(tool.description).toContain("beta-private");
+		expect(tool.description).not.toContain("alpha-private");
+
+		// Re-entering a directory rescans it: an agent added while it was inactive appears.
+		privateAgents.get("/tmp/omp-memo-switch-a")!.push(agent("gamma-private", "Gamma session scout"));
+		artifactsDir = "/tmp/omp-memo-switch-a";
+		await refreshSessionAgentDiscovery(session.cwd, session.effectiveExtensionRoots?.(), artifactsDir);
+		expect(tool.description).toContain("alpha-private");
+		expect(tool.description).toContain("gamma-private");
+		expect(tool.description).not.toContain("beta-private");
 	});
 });

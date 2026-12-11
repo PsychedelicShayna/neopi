@@ -7,6 +7,7 @@ import { Settings } from "../src/config/settings";
 import { createAgentsHubDeps } from "../src/modes/agents-hub-deps";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { personaFeature } from "../src/neopi/persona";
 
 let state: SettingsTestState | undefined;
 const cleanup: string[] = [];
@@ -23,7 +24,9 @@ afterEach(async () => {
 const definition = (name: string, prompt = "Do the work.") =>
 	`---\nname: ${name}\ndescription: ${name} agent\ntools: read\n---\n${prompt}\n`;
 
-async function fixture(options: { session?: boolean; assertTarget?: () => void } = {}) {
+async function fixture(
+	options: { session?: boolean; assertTarget?: () => void; cwd?: string; personaLocation?: boolean } = {},
+) {
 	// Project discovery stops at HOME; keep the fixture beneath it.
 	const root = await fs.mkdtemp(path.join(os.homedir(), ".agents-hub-deps-"));
 	cleanup.push(root);
@@ -33,8 +36,10 @@ async function fixture(options: { session?: boolean; assertTarget?: () => void }
 	const settings = Settings.isolated({});
 	const models = new ModelRegistry(await createInMemoryAuthStorage());
 	vi.spyOn(models, "getAvailable").mockReturnValue([]);
+	const cwd = options.cwd ? path.join(project, options.cwd) : project;
+	await fs.mkdir(cwd, { recursive: true });
 	const deps = createAgentsHubDeps(
-		project,
+		cwd,
 		settings,
 		models,
 		() => ({ explicit: [], configured: [], configuredLevel: "user", mode: "explicit-only" }),
@@ -45,12 +50,15 @@ async function fixture(options: { session?: boolean; assertTarget?: () => void }
 			tools: () => [],
 			sessionDir: () => (options.session === false ? undefined : artifacts),
 			assertTarget: options.assertTarget,
+			personaLocation: options.personaLocation ? () => ({ cwd, sessionDir: artifacts }) : undefined,
 		},
 	);
 	return {
 		deps,
 		projectAgents: path.join(project, ".omp", "agents"),
 		sessionAgents: path.join(artifacts, "agents"),
+		artifacts,
+		cwd,
 		root,
 	};
 }
@@ -137,6 +145,38 @@ describe("agents hub scoped definitions", () => {
 			/outside the scope/,
 		);
 		expect(await Bun.file(outside).text()).toBe(definition("linked"));
+		f.deps.dispose?.();
+	});
+
+	it("refuses an in-place save after a nearer project directory appears, and keeps refusing", async () => {
+		const f = await fixture({ cwd: "nested" });
+		await Bun.write(path.join(f.projectAgents, "dev.md"), definition("dev"));
+		const dev = (await f.deps.loadAgents()).find(agent => agent.name === "dev")!;
+		expect(dev.scope).toBe("project");
+		const nearer = path.join(f.cwd, ".omp", "agents");
+		await fs.mkdir(nearer, { recursive: true });
+		// The second attempt runs after the first refreshed the scope directories; it must not create a file either.
+		for (let attempt = 0; attempt < 2; attempt++)
+			await expect(f.deps.saveDefinition("project", { ...dev, systemPrompt: "Edited." }, dev)).rejects.toThrow(
+				/changed since dev was loaded/,
+			);
+		expect(await Bun.file(path.join(nearer, "dev.md")).exists()).toBe(false);
+		expect(await Bun.file(path.join(f.projectAgents, "dev.md")).text()).toBe(definition("dev"));
+		f.deps.dispose?.();
+	});
+
+	it("offers the foreground session's persona over a same-named project persona", async () => {
+		const f = await fixture({ personaLocation: true });
+		const personas = personaFeature();
+		const inline = (content: string) => ({ mode: "append" as const, source: { kind: "inline" as const, content } });
+		await personas.create("p", inline("PROJECT"), { cwd: f.cwd, scope: "project" });
+		await personas.create("p", inline("SESSION"), { cwd: f.cwd, sessionDir: f.artifacts, scope: "session" });
+		const sources = (await f.deps.editor.listGenerationSources!()).filter(
+			source => source.kind === "persona" && source.name === "p",
+		);
+		expect(sources.map(source => [source.description, source.content])).toEqual([
+			["session persona · append", "SESSION"],
+		]);
 		f.deps.dispose?.();
 	});
 });

@@ -1099,10 +1099,8 @@ export class SelectorController {
 					settings: this.ctx.settings,
 					author: this.#authorGenerationDeps(false),
 					templates: this.ctx.session.promptTemplates,
-					sessionId: this.ctx.session.sessionId,
-					sessionDir: sessionPersonaLocation(this.ctx.sessionManager).sessionDir,
+					location: sessionPersonaLocation(this.ctx.sessionManager),
 					sessionProvider: () => this.ctx.session.model?.provider,
-					cwd,
 					variant: "personality",
 				}),
 			},
@@ -1778,11 +1776,9 @@ export class SelectorController {
 					settings: this.ctx.settings,
 					author: this.#authorGenerationDeps(false),
 					templates: this.ctx.session.promptTemplates,
-					sessionId: host.sessionId,
-					sessionDir: host.sessionDir,
+					location: host,
 					definitionScope: () => selectionScope,
 					sessionProvider: () => this.ctx.session.model?.provider,
-					cwd: this.ctx.sessionManager.getCwd(),
 					variant: scope,
 				}),
 				...(scope === "live"
@@ -1809,7 +1805,7 @@ export class SelectorController {
 			{
 				save: async next => {
 					validateTarget();
-					return savePersonaConfigDoc(
+					const message = await savePersonaConfigDoc(
 						scope,
 						next,
 						host,
@@ -1817,6 +1813,15 @@ export class SelectorController {
 						validateTarget,
 						selectionScope,
 					);
+					if (scope === "persona") {
+						validateTarget();
+						const saved = await load(selectionScope);
+						validateTarget();
+						next.active = saved.active;
+						next.inheritSelection = saved.inheritSelection;
+						for (const entry of next.entries) entry.originalName = entry.name;
+					}
+					return message;
 				},
 				editingScope: () => selectionScope,
 				readFileSource:
@@ -1995,6 +2000,7 @@ export class SelectorController {
 							skills: () => this.ctx.session.skills,
 							promptTemplates: () => this.ctx.session.promptTemplates,
 							sessionDir: () => this.ctx.session.sessionManager.getArtifactsDir() ?? undefined,
+							personaLocation: () => sessionPersonaLocation(this.ctx.session.sessionManager),
 							externalEditor: text => {
 								const env = this.ctx.session.environment.snapshot();
 								const command = getEditorCommand(env);

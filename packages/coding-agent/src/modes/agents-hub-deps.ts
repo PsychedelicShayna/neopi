@@ -24,6 +24,7 @@ import {
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { PersonaLocation } from "../neopi/persona";
 import { refreshAgentDiscovery } from "../task";
 import { createAgentFieldGenerator } from "../task/agent-generation";
 import { listAgentGenerationSources } from "../task/agent-generation-sources";
@@ -101,6 +102,8 @@ export function createAgentsHubDeps(
 		author?: AuthorGenerationDeps;
 		assertTarget?: () => void;
 		sessionProvider?: () => string | undefined;
+		/** The foreground session's persona scopes from `sessionPersonaLocation`; absent means no Session personas. */
+		personaLocation?: () => PersonaLocation;
 	},
 ): AgentsHubDeps {
 	const tools = () => listAgentDefinitionTools(editorContext?.tools() ?? []);
@@ -274,6 +277,7 @@ export function createAgentsHubDeps(
 					cwd,
 					settings,
 					extensionRoots: extensionRoots(),
+					personaLocation: editorContext?.personaLocation?.() ?? { cwd },
 					agents: async () => (await discover()).agents,
 					advisors: listAdvisors,
 					promptTemplates: editorContext?.promptTemplates?.() ?? [],
@@ -342,11 +346,17 @@ export function createAgentsHubDeps(
 						? "This session has no artifact directory for session definitions."
 						: `Cannot resolve ${scope} agents directory.`,
 				);
-			// Only a definition this scope owns is rewritten in place; anything else becomes a new file here.
+			// An in-place save rewrites the file it loaded, never a fresh path: if that file's scope directory
+			// moved (e.g. a nearer project `.omp/agents` appeared), refuse rather than create a second definition.
 			const existing =
-				original && original.source !== "bundled" && ownedScope(original.filePath) === scope
-					? original.filePath
-					: undefined;
+				original && original.source !== "bundled" && original.scope === scope ? original.filePath : undefined;
+			if (
+				original?.scope === scope &&
+				(!existing || path.dirname(path.resolve(existing)) !== path.resolve(targetDir))
+			)
+				throw new Error(
+					`The ${scope} agents directory changed since ${original.name} was loaded; reopen /agents before saving.`,
+				);
 			const filePath = existing ?? path.join(targetDir, `${definition.name}.md`);
 			if (!existing) {
 				const sidecar = frontmatterSidecarPath(filePath);

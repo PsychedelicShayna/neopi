@@ -238,7 +238,6 @@ export function newPersonaContent(scope: PersonaScope): string {
 export function sessionPersonaHost(session: AgentSession, ui?: PersonaUi): PersonaHost {
 	return {
 		...sessionPersonaLocation(session.sessionManager),
-		sessionId: session.sessionManager.getSessionId(),
 		ui,
 		invalidatePromptCache: () => session.invalidatePromptCache(),
 		appendEntry: (customType, data) => {

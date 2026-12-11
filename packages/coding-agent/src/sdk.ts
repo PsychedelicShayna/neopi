@@ -5990,11 +5990,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames: undefined,
 		});
 		// Advisor rosters build synchronously; `task` is the one built-in that
-		// discovers asynchronously, so resolve its agents once up front.
-		const advisorTaskAgents = await TaskTool.discoverAgents(createAdvisorToolSession());
+		// discovers asynchronously, so publish its agents once up front. The
+		// advisor's task roster then follows the live session's discovery key.
+		await TaskTool.discoverAgents(createAdvisorToolSession());
 		const advisorBuiltinNames = Object.keys(BUILTIN_TOOLS) as Array<keyof typeof BUILTIN_TOOLS>;
 		const buildAdvisorTool = (name: keyof typeof BUILTIN_TOOLS, advisorSession: ToolSession): Tool | null => {
-			if (name === "task") return TaskTool.withAgents(advisorSession, advisorTaskAgents);
+			if (name === "task") return TaskTool.fromDiscovery(advisorSession);
 			if (name === "irc" && advisorSession.enableIrcTool === false) return null;
 			const tool = BUILTIN_TOOLS[name](advisorSession);
 			if (tool instanceof Promise) throw new Error(`Advisor tool "${name}" must build synchronously`);
@@ -6801,7 +6802,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				queueProjectScopeReconcile().then(() => session.refreshSkillsAndCommands()),
 			);
 			session.setProjectScopeRefresher(async () => {
-				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
+				await refreshAgentDiscovery(
+					sessionManager.getCwd(),
+					buildSessionExtensionRoots(),
+					sessionManager.getArtifactsDir() ?? undefined,
+				);
 				await queueProjectScopeReconcile();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.

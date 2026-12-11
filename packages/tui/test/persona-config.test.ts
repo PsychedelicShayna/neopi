@@ -1047,6 +1047,24 @@ describe.each(["persona", "personality"] as const)("%s scope strip", variant => 
 	});
 });
 
+it("removing the active scoped persona saves definitions without explicitly turning the persona off", async () => {
+	const saved = Promise.withResolvers<PersonaConfigDoc>();
+	const h = makeOverlay(
+		{ entries: [entry("work")], active: "work" },
+		"persona",
+		{},
+		{
+			editingScope: () => "project",
+			save: async doc => {
+				saved.resolve(structuredClone(doc));
+				return "saved";
+			},
+		},
+	);
+	h.press(DELETE, DELETE, "s");
+	expect(await saved.promise).toMatchObject({ entries: [], inheritSelection: true });
+});
+
 it("copies an ordinary persona on demand after switching scopes", async () => {
 	let scope: SettingsFileScope = "global";
 	const settled = Promise.withResolvers<void>();

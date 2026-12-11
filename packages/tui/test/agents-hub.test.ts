@@ -695,6 +695,39 @@ describe("AgentsHub peer panes", () => {
 		hub.dispose();
 	});
 
+	test("a dirty new definition keeps its Save scope while Copy destination stays independent", async () => {
+		const { hub } = await createHub(new TestSettings());
+		hub.handleInput("n");
+		const field = (id: string) =>
+			prefsProps(hub)
+				.sections.flatMap(section => section.rows)
+				.find(row => row.id === id);
+		expect(field("scope")?.control).toMatchObject({ label: "project" });
+		hub.handleNativeEvent(prefsAction("edit", "description"));
+		hub.handleInput("draft");
+		hub.handleInput("\r");
+		hub.handleInput(tab);
+		expect(field("scope")?.disabled).toBeTruthy();
+		hub.handleNativeEvent(prefsAction("edit", "scope"));
+		expect(field("scope")?.control).toMatchObject({ label: "project" });
+		hub.handleNativeEvent(prefsAction("edit", "copy-scope"));
+		expect(field("copy-scope")?.control).toMatchObject({ label: "session" });
+		hub.dispose();
+	});
+
+	test("native Preferences landing shows the shared scope strip, not a Scope action row", async () => {
+		const { hub } = await createHub(new TestSettings());
+		const root = hub.describe(prefsCx);
+		if (root.k !== "prefs" || !root.p) throw new Error(`expected prefs, got ${root.k}`);
+		const props = root.p as TspPrefsProps;
+		expect(props.sections[0]).toMatchObject({ id: "agents-chrome", rows: [] });
+		expect(props.sections.flatMap(section => section.rows).some(row => row.id === "roster-scope")).toBe(false);
+		expect(JSON.stringify(root.c)).toContain("Session");
+		hub.handleNativeEvent({ type: "select", key: "agents-chrome/scope/tabs", item: "session" });
+		expect(JSON.stringify(hub.describe(prefsCx).c)).toMatch(/session/);
+		hub.dispose();
+	});
+
 	test.each(["keyboard", "native"])("%s confirms a definition filter without activating Save", async confirm => {
 		const writes: string[] = [];
 		const { hub, type } = await createHub(new TestSettings(), {

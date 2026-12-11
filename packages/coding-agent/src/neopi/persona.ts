@@ -31,8 +31,6 @@ export interface PersonaState {
 	schemaVersion: 1;
 	personas: Record<string, PersonaDefinition>;
 	sessionPersonas: Record<string, string>;
-	/** Scope each selection resolved to when chosen; absent means global (pre-scope state). */
-	sessionPersonaScopes?: Record<string, PersonaDefinitionScope>;
 }
 
 /** Where a persona definition is stored; the same names as settings scopes. */
@@ -50,11 +48,14 @@ export interface PersonaLocation {
 	sessionDir?: string;
 }
 
+export type SessionPersonaLocation = PersonaLocation & { sessionId: string };
+
 /** Locate a session's persona scopes from its manager. */
-export function sessionPersonaLocation(manager: AgentSessionManagerHandle): PersonaLocation {
+export function sessionPersonaLocation(manager: AgentSessionManagerHandle): SessionPersonaLocation {
 	return {
 		sessionId: manager.getSessionId(),
 		cwd: manager.getCwd(),
+		// Tasks may borrow their parent's artifact manager, not its private definitions.
 		sessionDir: artifactsDirectoryFor(manager.getSessionFile()) ?? undefined,
 	};
 }
@@ -81,14 +82,7 @@ export function validatePersonaState(v: unknown): PersonaState {
 		v.schemaVersion !== 1 ||
 		!isRecord(v.personas) ||
 		!Object.values(v.personas).every(isPersona) ||
-		!isStringRecord(v.sessionPersonas) ||
-		(v.sessionPersonaScopes !== undefined &&
-			!(
-				isRecord(v.sessionPersonaScopes) &&
-				Object.values(v.sessionPersonaScopes).every(scope =>
-					PERSONA_DEFINITION_SCOPES.includes(scope as PersonaDefinitionScope),
-				)
-			))
+		!isStringRecord(v.sessionPersonas)
 	)
 		throw new Error("Invalid schema-v1 neopi-persona.json");
 	return v as unknown as PersonaState;
@@ -154,11 +148,8 @@ export interface PersonaFeature {
 	/** Copy the effective `source` into the scope it resolves from. */
 	clone(source: string, name: string, location?: PersonaLocation): Promise<string>;
 	/**
-	 * Replace every persona definition of one scope at once (the configuration
-	 * menu's save). For the global scope, `renames` maps on-disk names to their
-	 * new names so other sessions keep their selection, and other sessions'
-	 * selections of removed personas are dropped. `active` becomes this
-	 * session's selection unless `options.keepSelection`.
+	 * Replace definitions in one scope. Apply `active` to this session only,
+	 * or keep its current selection (following a rename in its owned scope).
 	 */
 	saveAll(
 		personas: Record<string, PersonaDefinition>,
@@ -353,43 +344,17 @@ export function createPersonaFeature(
 		for (const key of annotated) if (key.startsWith(`${id}\0`)) annotated.delete(key);
 	}
 
-	function select(state: PersonaState, id: string, selection?: { name: string; scope: PersonaDefinitionScope }) {
-		if (selection) {
-			state.sessionPersonas[id] = selection.name;
-			state.sessionPersonaScopes = { ...state.sessionPersonaScopes, [id]: selection.scope };
-			return;
-		}
-		delete state.sessionPersonas[id];
-		if (state.sessionPersonaScopes) delete state.sessionPersonaScopes[id];
+	function select(state: PersonaState, id: string, name?: string) {
+		if (name === undefined) delete state.sessionPersonas[id];
+		else state.sessionPersonas[id] = name;
 	}
 
 	/** Record this session's selection unless it is already stored as given. */
-	async function persistSelection(id: string, selection: { name: string; scope: PersonaDefinitionScope } | undefined) {
+	async function persistSelection(id: string, selection: string | undefined) {
 		const state = await store.read();
-		const name = state.sessionPersonas[id];
-		const scope = name ? (state.sessionPersonaScopes?.[id] ?? "global") : undefined;
-		if (name === selection?.name && scope === selection?.scope) return;
+		if (state.sessionPersonas[id] === selection) return;
 		select(state, id, selection);
 		await store.write(state);
-	}
-
-	/**
-	 * Carry other sessions' global selections across a global save or delete.
-	 * Their project and session scopes are unknown here, so selections made
-	 * from those scopes are left alone.
-	 */
-	function reconcileGlobalSelections(
-		state: PersonaState,
-		currentId: string,
-		renames: ReadonlyMap<string, string>,
-		personas: Record<string, PersonaDefinition>,
-	) {
-		for (const [id, selected] of Object.entries(state.sessionPersonas)) {
-			if (id === currentId || (state.sessionPersonaScopes?.[id] ?? "global") !== "global") continue;
-			const renamed = renames.get(selected) ?? selected;
-			if (Object.hasOwn(personas, renamed)) state.sessionPersonas[id] = renamed;
-			else select(state, id);
-		}
 	}
 
 	function announce(host: PersonaHost, name: string, definition: PersonaDefinition) {
@@ -427,7 +392,7 @@ export function createPersonaFeature(
 			const { scope, definition } = await required(name, host);
 			await source(definition, scope, host);
 			const state = await store.read();
-			select(state, id, { name, scope });
+			select(state, id, name);
 			await store.write(state);
 			warnings.delete(id);
 			clearAnnotations(id);
@@ -456,10 +421,9 @@ export function createPersonaFeature(
 			const currentSelection = state.sessionPersonas[currentId];
 			const before = await resolve(currentSelection, host);
 			const after = await resolve(currentSelection, host, { scope, personas: remaining });
-			const selection = currentSelection && after ? { name: currentSelection, scope: after.scope } : undefined;
+			const selection = after ? currentSelection : undefined;
 			if (scope === "global") {
 				state.personas = remaining;
-				reconcileGlobalSelections(state, currentId, new Map(), remaining);
 				select(state, currentId, selection);
 				await store.write(state);
 			} else {
@@ -529,15 +493,13 @@ export function createPersonaFeature(
 			const next = await resolve(selection, host, { scope, personas });
 			if (!next) selection = undefined;
 
-			const nextSelection = selection && next ? { name: selection, scope: next.scope } : undefined;
 			if (scope === "global") {
 				state.personas = personas;
-				reconcileGlobalSelections(state, id, renames, personas);
-				select(state, id, nextSelection);
+				select(state, id, selection);
 				await store.write(state);
 			} else {
 				await writeScope(scope, personas, host);
-				await persistSelection(id, nextSelection);
+				await persistSelection(id, selection);
 			}
 
 			const promptChanged = !sameResolution(previous, next);

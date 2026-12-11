@@ -16,7 +16,7 @@ import type { Skill } from "../extensibility/skills";
 import { createLivePersonaFeature } from "../live/personas";
 import { BUILTIN_PERSONALITIES } from "../neopi/personalities";
 import { listCustomPersonalities } from "../neopi/personality-settings";
-import { personaFeature } from "../neopi/persona";
+import { type PersonaLocation, personaFeature } from "../neopi/persona";
 import { previewBuiltinPersonality } from "../system-prompt";
 import { serializeAgentDefinitionDocument } from "./agent-definition-document";
 import type { AgentDefinition } from "./types";
@@ -61,6 +61,8 @@ async function readSource(
 /** Discover local reference material; only selections are forwarded to the author model. */
 export async function listAgentGenerationSources(options: {
 	cwd: string;
+	/** The foreground session's persona scopes, so Session personas list and read from that session. */
+	personaLocation: PersonaLocation;
 	settings: Settings;
 	extensionRoots: EffectiveExtensionRoots;
 	agents: () => Promise<readonly AgentDefinition[]>;
@@ -69,10 +71,10 @@ export async function listAgentGenerationSources(options: {
 	skills: readonly SkillReference[];
 }): Promise<AgentGenerationSource[]> {
 	const personas = personaFeature();
-	const [agents, advisors, sessionPersonas, livePersonas, documents] = await Promise.all([
+	const [agents, advisors, scopedPersonas, livePersonas, documents] = await Promise.all([
 		options.agents(),
 		options.advisors(),
-		personas.data(""),
+		personas.data(options.personaLocation.sessionId ?? "", options.personaLocation),
 		createLivePersonaFeature().data(),
 		Promise.all(
 			DOCUMENT_CAPABILITIES.map(async ([id, kind]) => {
@@ -98,9 +100,9 @@ export async function listAgentGenerationSources(options: {
 				previewBuiltinPersonality(name, options.cwd),
 			),
 		),
-		...sessionPersonas.items.map(({ name, definition }) =>
-			readSource({ kind: "persona", name, description: `Session persona · ${definition.mode}` }, () =>
-				personas.instructions(name),
+		...scopedPersonas.items.map(({ name, scope, definition }) =>
+			readSource({ kind: "persona", name, description: `${scope} persona · ${definition.mode}` }, () =>
+				personas.instructions(name, options.personaLocation),
 			),
 		),
 		...options.skills.flatMap(({ name, description, filePath, containRoot }) =>

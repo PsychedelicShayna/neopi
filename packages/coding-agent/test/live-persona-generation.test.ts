@@ -127,8 +127,7 @@ describe("persona generation catalogue and completion", () => {
 			settings,
 			author,
 			personas,
-			sessionId: "generation-test",
-			cwd: dir,
+			location: { sessionId: "generation-test", cwd: dir },
 			definitionScope: definitionScope === undefined ? undefined : () => definitionScope,
 			templates: [
 				{

@@ -1160,7 +1160,10 @@ export class PersonaConfigOverlayComponent implements Component {
 			delete entry.originalName;
 		} else {
 			this.#doc.entries.splice(index, 1);
-			if (this.#isActive(entry)) this.#doc.active = undefined;
+			if (this.#isActive(entry)) {
+				this.#doc.active = undefined;
+				if (this.#deps.variant === "persona" && this.#scopeSection) this.#doc.inheritSelection = true;
+			}
 		}
 	}
 

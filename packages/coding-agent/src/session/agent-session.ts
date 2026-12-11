@@ -191,6 +191,7 @@ import type { ExecutorBackendResult } from "../eval/backend";
 import type { PythonResult } from "../eval/py/executor";
 import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
+import { refreshSessionAgentDiscovery } from "../task";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
@@ -9130,9 +9131,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Rediscovers skills and file-based slash commands for the current cwd, rebuilds the
-	 * system prompt, and notifies command-metadata listeners (TUI autocomplete, RPC/ACP
-	 * command lists). Serialized so overlapping reloads apply in call order.
+	 * Rediscovers skills, file-based slash commands and task agents for the current cwd and
+	 * extension roots, rebuilds the system prompt, and notifies command-metadata listeners
+	 * (TUI autocomplete, RPC/ACP command lists). Serialized so overlapping reloads apply in
+	 * call order.
 	 */
 	refreshSkillsAndCommands(): Promise<void> {
 		const refresh = this.#skillsAndCommandsRefresh
@@ -9143,6 +9145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					cwd: this.sessionManager.getCwd(),
 					extensionRoots: this.effectiveExtensionRoots,
 				});
+				await this.#refreshTaskAgentDiscovery();
 				// Resets the capability cache again, rediscovers skills, rebuilds the prompt,
 				// and fires the command-metadata notification after both lists are current.
 				await this.#tools.refreshSkills();
@@ -9237,6 +9240,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. */
 	refreshBaseSystemPrompt(commitIf?: () => boolean): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf);
+	}
+
+	/**
+	 * Rescan and publish the current session's task-agent definitions for its
+	 * cwd, extension roots and artifacts directory. The task tool outlives
+	 * session transitions and extension-root changes, and its roster reads only
+	 * the current key, so callers run this before the prompt rebuild; a failed
+	 * scan is logged and leaves the caller's operation intact.
+	 */
+	async #refreshTaskAgentDiscovery(): Promise<void> {
+		try {
+			await refreshSessionAgentDiscovery(
+				this.sessionManager.getCwd(),
+				this.effectiveExtensionRoots,
+				this.sessionManager.getArtifactsDir() ?? undefined,
+			);
+		} catch (error) {
+			logger.warn("Failed to refresh task agents", { error: String(error) });
+		}
 	}
 
 	/** Preview a personality without selecting it or publishing a new system prompt. */
@@ -11207,7 +11229,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Resolved per call: the UI context is only needed when a persona is selected.
 		return {
 			...sessionPersonaLocation(this.sessionManager),
-			sessionId: this.sessionManager.getSessionId(),
 			ui: {
 				setStatus: (key, text) => this.#extensionRunner?.getUIContext().setStatus(key, text),
 				setWidget: (key, lines) => this.#extensionRunner?.getUIContext().setWidget(key, lines),
@@ -14643,6 +14664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// turn goes out.
 			resetCapabilities();
 			this.#transcriptEpoch++;
+			await this.#refreshTaskAgentDiscovery();
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
@@ -14771,6 +14793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
@@ -16843,6 +16866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					error: String(error),
 				});
 			}
+			await this.#refreshTaskAgentDiscovery();
 			// Refresh the workspace-roots block to match the resumed session's directory set.
 			// Wrapped so a rebuild failure (e.g. a gate that intentionally fails in tests)
 			// doesn't roll back an otherwise-successful session switch.
@@ -17144,6 +17168,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			// Reload messages from entries (works for both file and in-memory mode)
 			const sessionContext = this.buildDisplaySessionContext();
@@ -17292,6 +17317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
+			await this.#refreshTaskAgentDiscovery();
 
 			const sessionContext = this.buildDisplaySessionContext();
 

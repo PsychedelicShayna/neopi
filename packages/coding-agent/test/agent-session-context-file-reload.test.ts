@@ -188,6 +188,55 @@ describe("AgentSession context-file reload on session reset", () => {
 	});
 });
 
+describe("task agent roster across session transitions", () => {
+	it("advertises the destination session's private agents from the retained task tool", async () => {
+		using tempDir = TempDir.createSync("@pi-task-roster-");
+		const cwd = tempDir.join("project");
+		await fs.mkdir(cwd);
+		const { session, close } = await openReloadSession(tempDir, cwd, {
+			sessionManager: SessionManager.create(cwd, tempDir.join("sessions")),
+		});
+		const writePrivateAgent = (artifactsDir: string, name: string) =>
+			Bun.write(
+				path.join(artifactsDir, "agents", `${name}.md`),
+				`---\nname: ${name}\ndescription: ${name} session scout.\n---\nScout for ${name}.`,
+			);
+		try {
+			const task = session.getToolByName("task");
+			if (!task) throw new Error("Expected the task tool");
+			const originalDir = session.sessionManager.getArtifactsDir();
+			if (!originalDir) throw new Error("Expected an artifacts directory");
+			await writePrivateAgent(originalDir, "alpha-private");
+
+			const earlier = SessionManager.create(cwd, tempDir.join("sessions"));
+			earlier.appendMessage({ role: "user", content: "earlier", timestamp: 1 });
+			await earlier.ensureOnDisk();
+			await earlier.flush();
+			const earlierFile = earlier.getSessionFile();
+			const earlierDir = earlier.getArtifactsDir();
+			await earlier.close();
+			if (!earlierFile || !earlierDir) throw new Error("Expected the earlier session to be on disk");
+			await writePrivateAgent(earlierDir, "beta-private");
+
+			expect(await session.switchSession(earlierFile)).toBe(true);
+			expect(session.getToolByName("task")).toBe(task);
+			expect(task.description).toContain("beta-private");
+			expect(task.description).not.toContain("alpha-private");
+
+			expect(await session.newSession()).toBe(true);
+			expect(task.description).not.toContain("beta-private");
+
+			// Re-entry rescans: an agent added while the session was inactive is advertised.
+			await writePrivateAgent(earlierDir, "gamma-private");
+			expect(await session.switchSession(earlierFile)).toBe(true);
+			expect(task.description).toContain("beta-private");
+			expect(task.description).toContain("gamma-private");
+		} finally {
+			await close();
+		}
+	});
+});
+
 describe("workspace tree in the system prompt", () => {
 	it("keeps the tree within a transcript and rescans it after a context reset", async () => {
 		await withTreeSession(async (session, tempDir) => {

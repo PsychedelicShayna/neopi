@@ -110,6 +110,8 @@ const SOURCE_LABEL: Record<AgentSource | "plugin", string> = {
 /** The scope strip sits on frame row 1, above a divider on row 2. */
 const SCOPE_ROW = 1;
 const SCOPE_ROWS = 2;
+/** Reserved Preferences section hosting the shared scope strip. */
+const PREFS_CHROME = "agents-chrome";
 
 /** The strip's file scope names the user scope `global`; agent definitions call it `user`. */
 function definitionScope(scope: SettingsFileScope): AgentDefinitionScope {
@@ -1544,29 +1546,37 @@ export class AgentsHubComponent implements Component, ScopeView {
 							control: { k: "action", act: "edit", label: t("overlays.agents_hub.create_ellipsis") },
 						},
 					];
-		rows.push({
-			id: "roster-scope",
-			label: t("tui.scope.label"),
-			hint: this.lockReason,
-			disabled: this.lockReason,
-			control: { k: "action", act: "edit", label: scopeLabel(this.#scope) },
-		});
-		return node("prefs", {
-			title: editor?.dirty ? t("overlays.agents_hub.title_unsaved") : t("settings.option.sidebar.view.agents.label"),
-			pages: lock ? pages.map(item => (item.id === page ? item : { ...item, disabled: lock })) : pages,
-			page,
-			lead:
-				this.#loadError ??
-				editor?.detailNotice ??
-				(this.#retargetBlocked ? lock : undefined) ??
-				this.#notice ??
-				(agent ? sanitizeDisplaySingleLine(agent.description) : undefined),
-			sections: [
-				...(editor?.detailSections() ?? []),
-				{ id: "roster", title: t("overlays.agents_hub.roster"), rows },
-			],
-			focus: this.#definitionFocused ? editor?.selectedDetailItem : null,
-		});
+		// Preferences places a section-slot child even when its section has no rows: the shared
+		// User/Project/Session strip occupies a reserved first section, as in Settings.
+		const chrome = node(
+			"col",
+			{ slot: `section:${PREFS_CHROME}`, gap: "xs" },
+			[this.#scopeSection.describe(), node("rule", undefined, undefined, "after-scope")],
+			PREFS_CHROME,
+		);
+		return node(
+			"prefs",
+			{
+				title: editor?.dirty
+					? t("overlays.agents_hub.title_unsaved")
+					: t("settings.option.sidebar.view.agents.label"),
+				pages: lock ? pages.map(item => (item.id === page ? item : { ...item, disabled: lock })) : pages,
+				page,
+				lead:
+					this.#loadError ??
+					editor?.detailNotice ??
+					(this.#retargetBlocked ? lock : undefined) ??
+					this.#notice ??
+					(agent ? sanitizeDisplaySingleLine(agent.description) : undefined),
+				sections: [
+					{ id: PREFS_CHROME, title: "", rows: [] },
+					...(editor?.detailSections() ?? []),
+					{ id: "roster", title: t("overlays.agents_hub.roster"), rows },
+				],
+				focus: this.#definitionFocused ? editor?.selectedDetailItem : null,
+			} satisfies TspPrefsProps,
+			[chrome],
+		);
 	}
 
 	#handlePrefsEvent(event: NativeUiEvent): boolean {
@@ -1612,10 +1622,6 @@ export class AgentsHubComponent implements Component, ScopeView {
 			if (event.type !== "select") this.#newAgent();
 			return true;
 		}
-		if (item === "roster-scope") {
-			if (event.type !== "select") this.cycleScope(1);
-			return true;
-		}
 		if (item === "overrides") {
 			if (event.type !== "select" && agent && this.#canRetargetDraft()) {
 				this.#focusDefinition(false);
@@ -1646,7 +1652,10 @@ export class AgentsHubComponent implements Component, ScopeView {
 			this.#requestRender();
 			return;
 		}
-		if (this.#scopeSection.handleNativeEvent(event)) {
+		const scopeEvent = event.key.startsWith(`${PREFS_CHROME}/`)
+			? { ...event, key: event.key.slice(PREFS_CHROME.length + 1) }
+			: event;
+		if (this.#scopeSection.handleNativeEvent(scopeEvent)) {
 			this.#requestRender();
 			return;
 		}

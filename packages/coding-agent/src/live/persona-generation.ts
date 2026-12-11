@@ -16,6 +16,7 @@ import {
 	type PersonaDefinitionScope,
 	type PersonaFeature,
 	type PersonaScopeOptions,
+	type SessionPersonaLocation,
 } from "../neopi/persona";
 import generationSystem from "./prompts/generate-persona.md" with { type: "text" };
 import personalityGenerationSystem from "../neopi/prompts/generate-personality.md" with { type: "text" };
@@ -111,10 +112,8 @@ export function createLivePersonaGeneration(options: {
 	settings: Settings;
 	author: AuthorGenerationDeps;
 	templates: readonly PromptTemplate[];
-	sessionId: string;
+	location: SessionPersonaLocation;
 	personas?: PersonaFeature;
-	cwd?: string;
-	sessionDir?: string;
 	definitionScope?: () => PersonaDefinitionScope;
 	variant: PersonaConfigVariant;
 	/** The foreground session's provider; offline, the only provider the author may use. */
@@ -123,9 +122,7 @@ export function createLivePersonaGeneration(options: {
 	const personas = options.personas ?? personaFeature();
 	const { variant } = options;
 	const location = (): PersonaScopeOptions => ({
-		sessionId: options.sessionId,
-		cwd: options.cwd,
-		sessionDir: options.sessionDir,
+		...options.location,
 		scope: variant === "persona" ? (options.definitionScope?.() ?? "global") : undefined,
 	});
 	return {
@@ -169,7 +166,7 @@ export function createLivePersonaGeneration(options: {
 			const message = await completeSimple(
 				route.model,
 				{
-					systemPrompt: [compilePromptAsset(system.id, system.text, { cwd: options.cwd })({})],
+					systemPrompt: [compilePromptAsset(system.id, system.text, { cwd: options.location.cwd })({})],
 					messages: [
 						{
 							role: "user",
@@ -177,7 +174,7 @@ export function createLivePersonaGeneration(options: {
 								"live/generate-persona-user.md",
 								generationUser,
 								{ description, references },
-								{ cwd: options.cwd },
+								{ cwd: options.location.cwd },
 							),
 							timestamp: Date.now(),
 						},
@@ -185,7 +182,7 @@ export function createLivePersonaGeneration(options: {
 				},
 				{
 					apiKey: options.registry.resolver(route.model),
-					sessionId: options.sessionId,
+					sessionId: options.location.sessionId,
 					signal,
 					maxTokens: 8192,
 					reasoning: route.reasoning,

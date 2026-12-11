@@ -12,6 +12,7 @@ import {
 	type PersonaDefinition,
 	type PersonaHost,
 	PersonaStore,
+	sessionPersonaLocation,
 } from "@oh-my-pi/pi-coding-agent/neopi/persona";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -92,22 +93,24 @@ describe("NeoPi personas", () => {
 		).rejects.toThrow();
 	});
 
-	it("saveAll carries other sessions' selections across renames and drops removed personas", async () => {
+	it("saveAll leaves another session's selection untouched when its current scope is unknown", async () => {
 		const statePath = path.join(dir, "neopi-persona.json");
 		const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
 		await personas.create("old", inline("OLD"));
 		await personas.create("gone", inline("GONE"));
 		await personas.use("old", host("s1"));
 		await personas.use("gone", host("s2"));
+		const s1 = { ...host("s1"), cwd: path.join(dir, "repo") };
+		await personas.create("old", inline("PROJECT"), { ...s1, scope: "project" });
 		invalidations = 0;
 
 		await personas.saveAll({ new: inline("OLD") }, new Map([["old", "new"]]), "new", host("s3"));
 
 		const state = await new PersonaStore(statePath).read();
-		expect(state.sessionPersonas).toEqual({ s1: "new", s3: "new" });
+		expect(state.sessionPersonas).toEqual({ s1: "old", s2: "gone", s3: "new" });
 		// s3 went from no persona to one, so its cached prompt is stale.
 		expect(invalidations).toBe(1);
-		expect(await personas.apply(BASE, host("s1"))).toEqual(["OLD"]);
+		expect(await personas.apply(BASE, s1)).toEqual(["PROJECT"]);
 	});
 
 	it("reads the pre-rename omomp-persona.json state", async () => {
@@ -160,13 +163,36 @@ describe("NeoPi personas", () => {
 			expect(await personas.apply(BASE, h)).toEqual(["PROJECT"]);
 		});
 
-		it("keeps session definitions in memory without a session directory", async () => {
+		it("creates, lists and edits transcript-less Session definitions without leaking across scopes", async () => {
 			const cwd = path.join(dir, "repo");
+			const manager = SessionManager.inMemory(cwd);
+			const location = sessionPersonaLocation(manager);
+			const h = { ...host(location.sessionId), ...location };
 			const personas = createPersonaFeature(new PersonaStore(path.join(dir, "neopi-persona.json")), () => dir);
-			await personas.create("m", inline("MEM"), { ...scoped("s1", { cwd }), scope: "session" });
-			await personas.use("m", scoped("s1", { cwd }));
-			expect(await personas.apply(BASE, scoped("s1", { cwd }))).toEqual(["MEM"]);
-			expect(await personas.apply(BASE, scoped("s2", { cwd }))).toBeUndefined();
+			expect(manager.getSessionFile()).toBeUndefined();
+			const other = SessionManager.create(cwd, path.join(dir, "sessions"));
+			try {
+				manager.adoptArtifactManager(other.getArtifactManager());
+				expect(manager.getArtifactsDir()).toBe(other.getArtifactsDir());
+				expect(sessionPersonaLocation(manager)).toEqual(location);
+			} finally {
+				await other.close();
+			}
+			expect(location.sessionDir).toBeUndefined();
+			const sessionScope = { ...location, scope: "session" } as const;
+			expect((await personas.data(location.sessionId, sessionScope)).items).toEqual([]);
+			await personas.create("memory", inline("Original"), sessionScope);
+			await personas.edit("memory", inline("Edited"), sessionScope);
+			expect((await personas.data(location.sessionId, sessionScope)).items).toMatchObject([
+				{ name: "memory", definition: inline("Edited") },
+			]);
+			for (const scope of ["global", "project"] as const) {
+				expect((await personas.data(location.sessionId, { ...location, scope })).items).toEqual([]);
+			}
+			expect((await personas.data("another-session", sessionScope)).items).toEqual([]);
+			await personas.use("memory", h);
+			expect(await personas.apply(BASE, h)).toEqual(["Edited"]);
+			expect(await personas.apply(BASE, scoped("another-session", { cwd }))).toBeUndefined();
 		});
 
 		it("a project-only save without a selection change leaves the user file absent", async () => {
@@ -196,6 +222,20 @@ describe("NeoPi personas", () => {
 			await personas.use("u", h);
 			await personas.saveAll({ q: inline("Q") }, new Map(), "q", h, { scope: "project", keepSelection: true });
 			expect(await personas.apply(BASE, h)).toEqual(["U"]);
+		});
+
+		it("keeps the selected name only when removing its owning definition reveals a fallback", async () => {
+			const h = scoped("s1", { cwd: path.join(dir, "repo") });
+			const statePath = path.join(dir, "neopi-persona.json");
+			const personas = createPersonaFeature(new PersonaStore(statePath), () => dir);
+			await personas.create("work", inline("USER"), h);
+			await personas.create("work", inline("PROJECT"), { ...h, scope: "project" });
+			await personas.use("work", h);
+			await personas.saveAll({}, new Map(), undefined, h, { scope: "project", keepSelection: true });
+			expect(await personas.apply(BASE, h)).toEqual(["USER"]);
+			await personas.saveAll({}, new Map(), undefined, h, { scope: "global", keepSelection: true });
+			expect(await personas.apply(BASE, h)).toBeUndefined();
+			expect((await new PersonaStore(statePath).read()).sessionPersonas).toEqual({});
 		});
 
 		it("resolves prototype-named user personas beneath empty scopes", async () => {

@@ -679,7 +679,7 @@ export class AgentDefinitionEditor implements Component {
 						? t("overlays.agent_definition_editor.file_scope_in_place")
 						: t("overlays.agent_definition_editor.save_scope"),
 				description: this.#scope,
-				disabled: this.#reviewing,
+				disabled: this.#reviewing || dirty,
 			},
 			{
 				value: "save",
@@ -746,8 +746,9 @@ export class AgentDefinitionEditor implements Component {
 				);
 				return;
 			case "scope":
-				// A generated patch stays bound to the destination it was written for until Save or discard.
-				if (this.#deps.saveScopeEditable !== false && !this.#reviewing)
+				// A generated patch or unsaved edit stays bound to the destination it started in until
+				// Save or discard; Save a copy keeps its own independent destination.
+				if (this.#deps.saveScopeEditable !== false && !this.#reviewing && !this.dirty)
 					this.#scope =
 						AGENT_DEFINITION_SCOPES[
 							(AGENT_DEFINITION_SCOPES.indexOf(this.#scope) + 1) % AGENT_DEFINITION_SCOPES.length
