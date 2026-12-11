@@ -89,6 +89,7 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	speech?: Record<string, unknown>;
 	billedUsd?: number;
 }
 

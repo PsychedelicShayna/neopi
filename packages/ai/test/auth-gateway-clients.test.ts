@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import {
 	type AuthGatewayClient,
+	authGatewayPriceDisposition,
 	AuthGatewayClientTable,
 	type AuthGatewayServerHandle,
 	hashAuthGatewayToken,
@@ -700,6 +701,28 @@ describe("auth-gateway client spend caps", () => {
 
 		table.set([{ name: "ci", tokenSha256: digest }, ops]);
 		expect(table.authenticate(CI_TOKEN)?.spend).toBeUndefined();
+	});
+});
+
+describe("authGatewayPriceDisposition", () => {
+	const speechModel = (speech?: { audioInputPerHour: number }) =>
+		buildModel({
+			id: "stt",
+			name: "STT",
+			api: "assemblyai-stt",
+			provider: "assemblyai",
+			baseUrl: "https://speech.example",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, ...(speech && { speech }) },
+			contextWindow: null,
+			maxTokens: null,
+			kind: "stt",
+		});
+
+	it("lets capped keys use models priced only by speech rates, but not unpriced ones", () => {
+		expect(authGatewayPriceDisposition(speechModel({ audioInputPerHour: 0.21 }))).toBe("priced");
+		expect(authGatewayPriceDisposition(speechModel())).toBe("unknown");
 	});
 });
 

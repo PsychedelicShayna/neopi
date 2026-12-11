@@ -30,6 +30,7 @@ import {
 	type KindApiKind,
 	type KnownApi,
 	runnerApiKind,
+	type SpeechUnitCost,
 	type TokenCost,
 } from "../../src/types";
 import { axisFor, collectAxis, type RuleAxes } from "./compile-axes";
@@ -73,7 +74,15 @@ const BUNDLE_POLICIES = ["always", "fallback", "empty", "never"] as const satisf
 const DEFAULT_BUNDLE: SeedBundlePolicy = "always";
 const SEED_PROPS = ["api", "base-url", "bundle", "precedence"] as const;
 const MODEL_PROPS = ["name", "api", "base-url"] as const;
-const COST_PROPS = ["input", "output", "cache-read", "cache-write"] as const;
+const COST_PROPS = [
+	"input",
+	"output",
+	"cache-read",
+	"cache-write",
+	"audio-input-hour",
+	"audio-output-hour",
+	"input-characters",
+] as const;
 const LIMIT_PROPS = ["context", "max-tokens"] as const;
 const DISCOVERY_PROPS = ["label", "oauth-provider", "allow-unauthenticated"] as const;
 
@@ -145,7 +154,8 @@ function stringList(node: KdlNodeView): string[] {
 	return values;
 }
 
-function parseCost(node: KdlNodeView): TokenCost {
+/** Token rates per million, plus speech rates: USD per audio hour in/out and per million input characters. */
+function parseCost(node: KdlNodeView): TokenCost & { speech?: SpeechUnitCost } {
 	validateProps(node, COST_PROPS);
 	if (node.args.length > 0 || node.children) malformed(node);
 	const input = propNumber(node, "input");
@@ -155,7 +165,14 @@ function parseCost(node: KdlNodeView): TokenCost {
 	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
 		malformed(node);
 	}
-	return { input, output, cacheRead, cacheWrite };
+	const speech: SpeechUnitCost = {};
+	const audioInputPerHour = propNumber(node, "audio-input-hour");
+	const audioOutputPerHour = propNumber(node, "audio-output-hour");
+	const inputCharactersPerMillion = propNumber(node, "input-characters");
+	if (audioInputPerHour !== undefined) speech.audioInputPerHour = audioInputPerHour;
+	if (audioOutputPerHour !== undefined) speech.audioOutputPerHour = audioOutputPerHour;
+	if (inputCharactersPerMillion !== undefined) speech.inputCharactersPerMillion = inputCharactersPerMillion;
+	return { input, output, cacheRead, cacheWrite, ...(Object.keys(speech).length > 0 && { speech }) };
 }
 
 function parseInput(node: KdlNodeView): ("text" | "image")[] {
@@ -181,7 +198,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 
 	let reasoning: boolean | undefined;
 	let input: ("text" | "image")[] | undefined;
-	let cost: TokenCost | undefined;
+	let cost: (TokenCost & { speech?: SpeechUnitCost }) | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;
 	let requestModelId: string | undefined;

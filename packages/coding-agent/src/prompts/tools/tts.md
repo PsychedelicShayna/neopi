@@ -8,6 +8,12 @@ Models are selected through the speech role and its fallback chain:
   - built-in voices: {{xaiVoices}}; custom voice IDs accepted
 - openai-speech: the selected model's compatible cloud endpoint; MP3 or WAV
   - voice_id is forwarded only when explicitly set
+- assemblyai-tts: AssemblyAI TTS; MP3 or WAV; max 5,000 characters
+  - default voice aai-kyla; voice_id takes a library slug or voice UUID
+- elevenlabs-tts: ElevenLabs; MP3 or WAV; per-model limits (5,000 to 100,000 characters)
+  - default voice George (JBFqnCBsd6RMkjVDRZzb); voice_id takes any ElevenLabs voice ID
+- soniox-tts: Soniox TTS v2; MP3 or WAV; max 5,000 characters
+  - default voice Adrian; voice_id takes a built-in voice name or cloned voice ID
 
 Ordering and output:
 - MP3 request: unconfigured cloud candidates are tried before unconfigured local candidates; explicitly configured speech candidates keep their order.

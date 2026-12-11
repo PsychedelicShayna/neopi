@@ -364,6 +364,7 @@ class Usage(TypedDict):
     cttl: NotRequired[JsonObject]
     server: NotRequired[JsonObject]
     credits: NotRequired[JsonObject]
+    speech: NotRequired[JsonObject]
     billedUsd: NotRequired[float]
 
 

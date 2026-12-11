@@ -682,6 +682,7 @@ pub struct Usage {
 	pub cttl: Option<Map<String, Value>>,
 	pub server: Option<Map<String, Value>>,
 	pub credits: Option<Map<String, Value>>,
+	pub speech: Option<Map<String, Value>>,
 	pub billed_usd: Option<f64>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
@@ -729,6 +730,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.credits {
 			map.serialize_entry("credits", value)?;
 		}
+		if let Some(value) = &self.speech {
+			map.serialize_entry("speech", value)?;
+		}
 		if let Some(value) = &self.billed_usd {
 			map.serialize_entry("billedUsd", value)?;
 		}
@@ -747,6 +751,7 @@ impl Serialize for Usage {
 				"cttl" if self.cttl.is_some() => continue,
 				"server" if self.server.is_some() => continue,
 				"credits" if self.credits.is_some() => continue,
+				"speech" if self.speech.is_some() => continue,
 				"billedUsd" if self.billed_usd.is_some() => continue,
 				_ => {}
 			}
@@ -773,6 +778,7 @@ impl<'de> Deserialize<'de> for Usage {
 			cttl: take(&mut extra, "cttl"),
 			server: take(&mut extra, "server"),
 			credits: take(&mut extra, "credits"),
+			speech: take(&mut extra, "speech"),
 			billed_usd: take(&mut extra, "billedUsd"),
 			extra,
 		})

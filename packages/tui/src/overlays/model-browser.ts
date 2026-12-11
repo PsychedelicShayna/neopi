@@ -15,6 +15,7 @@ import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
 	getModelPricingStatus,
+	hasSpeechUnitCost,
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
 import { modelKind, type ModelKind, type ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
@@ -905,9 +906,21 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return declared === "free";
+	if (hasSpeechUnitCost(model.cost)) return false;
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	const credits = getFactoryDroidCreditRate(model)?.rate;
 	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
+}
+
+/** Speech rates in their billed units (`$0.21/h`, `$15/Mchar`, `$0.70/h out`), or `undefined` when token-priced. */
+function formatSpeechCost(model: Model): string | undefined {
+	if (!hasSpeechUnitCost(model.cost)) return undefined;
+	const speech = model.cost.speech!;
+	const legs: string[] = [];
+	if (speech.audioInputPerHour) legs.push(`$${formatCostLeg(speech.audioInputPerHour)}/h`);
+	if (speech.inputCharactersPerMillion) legs.push(`$${formatCostLeg(speech.inputCharactersPerMillion)}/Mchar`);
+	if (speech.audioOutputPerHour) legs.push(`$${formatCostLeg(speech.audioOutputPerHour)}/h out`);
+	return legs.join(" ");
 }
 
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
@@ -984,6 +997,8 @@ const PRICING_STATUS_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { shor
 function formatCostPair(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].short;
+	const speech = formatSpeechCost(model);
+	if (speech !== undefined) return speech;
 	if (isFreeModel(model)) return t("overlaysModel.browser.price.free");
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}/${formatCostLeg(cost.output)}`);
@@ -992,9 +1007,8 @@ function formatCostPair(model: Model): string {
 /** Detail-pane price fact: `$3/15 per M`, or the declared pricing state in words. */
 function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined
-		? PRICING_STATUS_LABELS[declared].detail
-		: t("overlaysModel.browser.price.perMillion", { price: formatCostPair(model) });
+	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].detail;
+	return formatSpeechCost(model) ?? t("overlaysModel.browser.price.perMillion", { price: formatCostPair(model) });
 }
 
 /** Fact columns of a model picker (Stencil `NATIVE_REDESIGN.md` §4.7); the lowest priority hides first. */
@@ -1028,6 +1042,8 @@ export const NEW_MODEL_PICKER_COLUMNS: readonly TspPickerColumn[] = [
 function pickerPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].short;
+	const speech = formatSpeechCost(model);
+	if (speech !== undefined) return speech;
 	if (isFreeModel(model)) return t("overlaysModel.browser.price.free");
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}·${formatCostLeg(cost.output)}`);
@@ -2924,7 +2940,7 @@ export class ModelBrowser implements Component {
 			t("overlaysModel.browser.preview.price"),
 			isFreeModel(model)
 				? t("overlaysModel.browser.price.free")
-				: t("overlaysModel.browser.price.perMillion", { price: previewPrice(model) }),
+				: (formatSpeechCost(model) ?? t("overlaysModel.browser.price.perMillion", { price: previewPrice(model) })),
 		);
 		fact(t("overlaysModel.browser.preview.speed"), speed.length > 0 ? speed.join(" · ") : undefined);
 		fact(

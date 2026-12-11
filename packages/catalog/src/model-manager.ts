@@ -817,6 +817,9 @@ function mergeDynamicModel<TApi extends Api>(
 			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
 			...(longContextCost ? { longContext: longContextCost } : {}),
 			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
+			...((dynamicModel.cost.speech ?? existingModel.cost.speech)
+				? { speech: dynamicModel.cost.speech ?? existingModel.cost.speech }
+				: {}),
 		},
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),

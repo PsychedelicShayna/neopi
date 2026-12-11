@@ -33,7 +33,7 @@
  * the old restriction until they finish, and only then is it lifted. A
  * version's requests share that session's account pin.
  */
-import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { getEffectiveTokenCost, getModelPricingStatus, hasSpeechUnitCost } from "@oh-my-pi/pi-catalog/models";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import {
@@ -174,6 +174,7 @@ export function authGatewayPriceDisposition(model: Model<Api>): AuthGatewayPrice
 	const rates = [input, output, cacheRead, cacheWrite];
 	if (rates.some(rate => !Number.isFinite(rate) || rate < 0)) return "unknown";
 	if (rates.some(rate => rate > 0)) return "priced";
+	if (hasSpeechUnitCost(model.cost)) return "priced";
 	return getModelPricingStatus(model) === "free" ? "free" : "unknown";
 }
 

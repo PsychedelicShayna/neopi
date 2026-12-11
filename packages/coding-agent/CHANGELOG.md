@@ -17,6 +17,7 @@
 
 ### Added
 
+- Dictation, the `tts` tool, `say` and voice-mode replies can use AssemblyAI, ElevenLabs and Soniox models (`ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`, `SONIOX_API_KEY`, or `/login`); the `tts` tool reports the cost of cloud synthesis.
 - Settings → Tools now lists this session's tools and how the agent can call them, with links to their settings. Tasks → Messaging explains how to opt in to messages from other NeoPi sessions.
 - `/agents`, `/persona`, and `/personality` use the same User / Project / Session strip: Ctrl+S switches scopes, while Tab moves between panes. `/agents` lists and edits definitions in the selected scope, including project agents in `.omp/agents`.
 - RPC agent records can now report `agentSource: "session"`. Update older SDK clients that validate this field against a closed enum before reading session-agent records.

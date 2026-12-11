@@ -95,6 +95,7 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
+	if (hasSpeechUnitCost(model.cost)) return "fixed";
 	return model.pricingStatus ?? "unknown";
 }
 
@@ -232,8 +233,28 @@ export function calculateUsageCost(cost: ModelCost, usage: Usage, timestamp?: nu
 	usage.cost.cacheRead =
 		(rates.cacheRead / 1000000) * (usage.cacheRead + (orchestration?.cacheRead ?? 0)) * multiplier;
 	usage.cost.cacheWrite = cacheWriteCost(rates, usage) * multiplier;
+	const speechRates = cost.speech;
+	const speech = usage.speech;
+	if (speechRates && speech) {
+		// Input audio and characters bill as input, generated audio as output.
+		usage.cost.input +=
+			((speechRates.audioInputPerHour ?? 0) * (speech.audioInputSeconds ?? 0)) / 3600 +
+			((speechRates.inputCharactersPerMillion ?? 0) * (speech.inputCharacters ?? 0)) / 1_000_000;
+		usage.cost.output += ((speechRates.audioOutputPerHour ?? 0) * (speech.audioOutputSeconds ?? 0)) / 3600;
+	}
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 	return usage.cost;
+}
+
+/** Whether a rate card prices speech by audio duration or characters. */
+export function hasSpeechUnitCost(cost: ModelCost | undefined): boolean {
+	const speech = cost?.speech;
+	return (
+		!!speech &&
+		((speech.audioInputPerHour ?? 0) > 0 ||
+			(speech.audioOutputPerHour ?? 0) > 0 ||
+			(speech.inputCharactersPerMillion ?? 0) > 0)
+	);
 }
 
 /** Price usage at its request timestamp (Unix ms); preserve the resulting monetary amounts for display. */
