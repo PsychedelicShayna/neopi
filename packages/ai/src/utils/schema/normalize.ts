@@ -1295,51 +1295,68 @@ export function normalizeSchema(value: unknown, options: NormalizeSchemaOptions)
 	return normalized;
 }
 
+const kGoogleNormalized = Symbol("omp.schema.google");
+const kCCANormalized = Symbol("omp.schema.cca");
+const kMoonshotNormalized = Symbol("omp.schema.moonshot");
+const kGrammarSanitized = Symbol("omp.schema.grammar");
+const kOpenAIResponsesSanitized = Symbol("omp.schema.openaiResponses");
+const kOpenAIResponsesSanitizedRepair = Symbol("omp.schema.openaiResponsesRepair");
+
+const GOOGLE_NORMALIZE_OPTIONS: NormalizeSchemaOptions = {
+	coerceBooleanSubschemas: "standard",
+	unsupportedFields: isGoogleUnsupportedSchemaField,
+	normalizeFieldNames: true,
+	collapseNullFields: true,
+	scalarizeTypeArrays: true,
+	stripNullableKeyword: false,
+	autoPropertyOrdering: true,
+	ensureObjectProperties: true,
+	liftStrippedToDescription: { format: "spill" },
+	mergeObjectCombiners: false,
+	collapseSameTypeCombiners: false,
+	collapseMixedTypeCombiners: false,
+	stripResidualCombinersFixpoint: false,
+	extractNullableFromUnions: false,
+	inferTypeForBareEnum: true,
+	dropNonScalarEnum: false,
+	stringEnumsOnly: true,
+	foldOneOfIntoAnyOf: false,
+};
+
 export function normalizeSchemaForGoogle(value: unknown): unknown {
-	return normalizeSchema(value, {
-		coerceBooleanSubschemas: "standard",
-		unsupportedFields: isGoogleUnsupportedSchemaField,
-		normalizeFieldNames: true,
-		collapseNullFields: true,
-		scalarizeTypeArrays: true,
-		stripNullableKeyword: false,
-		autoPropertyOrdering: true,
-		ensureObjectProperties: true,
-		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
-		inferTypeForBareEnum: true,
-		dropNonScalarEnum: false,
-		stringEnumsOnly: true,
-		foldOneOfIntoAnyOf: false,
-	});
+	if (value !== null && typeof value === "object") {
+		return stamp(value, kGoogleNormalized, s => normalizeSchema(s, GOOGLE_NORMALIZE_OPTIONS));
+	}
+	return normalizeSchema(value, GOOGLE_NORMALIZE_OPTIONS);
 }
 
+const CCA_NORMALIZE_OPTIONS: NormalizeSchemaOptions = {
+	coerceBooleanSubschemas: "standard",
+	unsupportedFields: isGoogleUnsupportedSchemaField,
+	normalizeFieldNames: true,
+	collapseNullFields: false,
+	scalarizeTypeArrays: true,
+	stripNullableKeyword: true,
+	autoPropertyOrdering: false,
+	ensureObjectProperties: true,
+	liftStrippedToDescription: { format: "spill" },
+	mergeObjectCombiners: true,
+	collapseSameTypeCombiners: true,
+	collapseMixedTypeCombiners: true,
+	stripResidualCombinersFixpoint: true,
+	extractNullableFromUnions: true,
+	inferTypeForBareEnum: true,
+	dropNonScalarEnum: false,
+	foldOneOfIntoAnyOf: false,
+	rejectResidualIncompatibilities: ["type-array", "type-null", "nullable", "combiners", "not"],
+	validateAndFallback: { fallback: CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA },
+};
+
 export function normalizeSchemaForCCA(value: unknown): unknown {
-	return normalizeSchema(value, {
-		coerceBooleanSubschemas: "standard",
-		unsupportedFields: isGoogleUnsupportedSchemaField,
-		normalizeFieldNames: true,
-		collapseNullFields: false,
-		scalarizeTypeArrays: true,
-		stripNullableKeyword: true,
-		autoPropertyOrdering: false,
-		ensureObjectProperties: true,
-		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: true,
-		collapseSameTypeCombiners: true,
-		collapseMixedTypeCombiners: true,
-		stripResidualCombinersFixpoint: true,
-		extractNullableFromUnions: true,
-		inferTypeForBareEnum: true,
-		dropNonScalarEnum: false,
-		foldOneOfIntoAnyOf: false,
-		rejectResidualIncompatibilities: ["type-array", "type-null", "nullable", "combiners", "not"],
-		validateAndFallback: { fallback: CLOUD_CODE_ASSIST_CLAUDE_FALLBACK_SCHEMA },
-	});
+	if (value !== null && typeof value === "object") {
+		return stamp(value, kCCANormalized, s => normalizeSchema(s, CCA_NORMALIZE_OPTIONS));
+	}
+	return normalizeSchema(value, CCA_NORMALIZE_OPTIONS);
 }
 
 export function normalizeSchemaForMCP(value: unknown): unknown {
@@ -1394,26 +1411,31 @@ export function normalizeSchemaForMCP(value: unknown): unknown {
  * rewrite blindly): `allOf` intersection merging, external/recursive `$ref`,
  * and the depth-10 limit.
  */
+const MOONSHOT_NORMALIZE_OPTIONS: NormalizeSchemaOptions = {
+	coerceBooleanSubschemas: "permissive",
+	unsupportedFields: isMoonshotUnsupportedSchemaField,
+	normalizeFieldNames: false,
+	collapseNullFields: false,
+	scalarizeTypeArrays: true,
+	stripNullableKeyword: true,
+	autoPropertyOrdering: false,
+	ensureObjectProperties: false,
+	liftStrippedToDescription: { format: "spill" },
+	mergeObjectCombiners: false,
+	collapseSameTypeCombiners: false,
+	collapseMixedTypeCombiners: false,
+	stripResidualCombinersFixpoint: false,
+	extractNullableFromUnions: false,
+	inferTypeForBareEnum: true,
+	dropNonScalarEnum: true,
+	foldOneOfIntoAnyOf: true,
+};
+
 export function normalizeSchemaForMoonshot(value: unknown): unknown {
-	return normalizeSchema(value, {
-		coerceBooleanSubschemas: "permissive",
-		unsupportedFields: isMoonshotUnsupportedSchemaField,
-		normalizeFieldNames: false,
-		collapseNullFields: false,
-		scalarizeTypeArrays: true,
-		stripNullableKeyword: true,
-		autoPropertyOrdering: false,
-		ensureObjectProperties: false,
-		liftStrippedToDescription: { format: "spill" },
-		mergeObjectCombiners: false,
-		collapseSameTypeCombiners: false,
-		collapseMixedTypeCombiners: false,
-		stripResidualCombinersFixpoint: false,
-		extractNullableFromUnions: false,
-		inferTypeForBareEnum: true,
-		dropNonScalarEnum: true,
-		foldOneOfIntoAnyOf: true,
-	});
+	if (value !== null && typeof value === "object") {
+		return stamp(value, kMoonshotNormalized, s => normalizeSchema(s, MOONSHOT_NORMALIZE_OPTIONS));
+	}
+	return normalizeSchema(value, MOONSHOT_NORMALIZE_OPTIONS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1597,10 @@ const GRAMMAR_SCHEMA_VALUE_KEYS: Record<string, true> = {
  * every declared object.
  */
 export function sanitizeSchemaForGrammar(schema: JsonObject): JsonObject {
+	return stamp(schema, kGrammarSanitized, s => sanitizeSchemaForGrammarUncached(s));
+}
+
+function sanitizeSchemaForGrammarUncached(schema: JsonObject): JsonObject {
 	const normalizeNode = (value: unknown, isSubschema: boolean): unknown => {
 		if (value === true) return isSubschema ? OPEN_SUBSCHEMA_WIDENING : value;
 		if (value === false) return isSubschema ? { not: OPEN_SUBSCHEMA_WIDENING } : value;
@@ -1685,8 +1711,12 @@ export function sanitizeSchemaForOpenAIResponses(
 	schema: JsonObject,
 	options?: { repairArrayItems?: boolean },
 ): JsonObject {
-	const repairArrayItems = options?.repairArrayItems === true && !containsUnevaluatedItems(schema);
-	return normalizeOpenAIResponsesSchemaNode(schema, new WeakMap(), repairArrayItems) as JsonObject;
+	const repair = options?.repairArrayItems === true;
+	const key = repair ? kOpenAIResponsesSanitizedRepair : kOpenAIResponsesSanitized;
+	return stamp(schema, key, s => {
+		const repairArrayItems = repair && !containsUnevaluatedItems(s);
+		return normalizeOpenAIResponsesSchemaNode(s, new WeakMap(), repairArrayItems) as JsonObject;
+	});
 }
 
 function containsUnevaluatedItems(value: unknown, epoch: number = epochNext()): boolean {
