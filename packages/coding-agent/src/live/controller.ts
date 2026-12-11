@@ -160,7 +160,8 @@ export interface LiveSessionCallbacks {
 export type LiveTransportLike = Pick<LiveTransport, "connect" | "send" | "close" | "setMuted" | "pushAudio"> & {
 	readonly sdpAnswer?: string;
 	readonly provider?: LiveProvider;
-	playbackQueueStats?(): { queuedMs: number; droppedMs: number };
+	/** Native playback backlog; undefined when the call has no local playback. */
+	playbackQueueStats?(): { queuedMs: number; droppedMs: number } | undefined;
 	setOutputSuppressed?(suppressed: boolean): void;
 	/** Cancel a sideband reconnection in progress. */
 	stopRecovery?(): void;
@@ -306,8 +307,7 @@ export class LiveSessionController {
 	 * `#responding`, native speaker levels never open it, so a playback tail cannot reopen a reply.
 	 */
 	#replyOpen = false;
-	/** Local playback held audio during this hold, and since when its queue has been empty. */
-	#playbackHeard = false;
+	/** Since when the native playback queue has been empty while a held handoff waits for it to drain. */
 	#playbackEmptySince: number | undefined;
 	/** Generation whose hold the pending timer belongs to; a stale timer never releases a newer hold. */
 	#speechHoldGeneration = 0;
@@ -944,7 +944,7 @@ export class LiveSessionController {
 	async #handleDelegation(
 		event: Extract<LiveServerEvent, { type: "delegation.created" }>,
 		forced = false,
-		replayed?: { replyEnded?: boolean; overlap?: boolean; settleUntil?: number },
+		replayed?: { replyEnded?: boolean; overlap?: boolean; settleUntil?: number; afterTurn?: number },
 	): Promise<void> {
 		if (this.#seenDelegationIds.has(event.item.id)) return;
 		this.#seenDelegationIds.add(event.item.id);
@@ -1013,10 +1013,20 @@ export class LiveSessionController {
 			await previousDelivery.completed.catch(() => false);
 		}
 		if (generation !== this.#delegationGeneration) return;
+		// After-speech barge-in: speech begun while parked and still being recognized after the reply
+		// ended may yet cancel this handoff, so it is not part of the request.
+		const overlapCutoff =
+			replayed?.replyEnded &&
+			this.#delegationTiming() === "after-speech" &&
+			this.#delegationBargeIn() &&
+			this.#serverDelegationIds.has(event.item.id)
+				? replayed.afterTurn
+				: undefined;
 		const claimed = this.#turnsWhere(
 			turn =>
 				this.#mayDelegateTurn(turn) &&
-				(turn.claim === undefined || turn.claim === this.#pendingDelegation?.generation),
+				(turn.claim === undefined || turn.claim === this.#pendingDelegation?.generation) &&
+				!(overlapCutoff !== undefined && turn.turn > overlapCutoff && !turn.final),
 		);
 		if (claimed.length === 0) return;
 		// The voice agent is acting on the operator's words now; hold nothing back.
@@ -1112,9 +1122,24 @@ export class LiveSessionController {
 		// tail after turn.done is not a new utterance.
 		if (this.#replyOpen) return "speaking";
 		if (!replayed?.replyEnded) return "onset";
-		// A reply still playing locally drains first; its settle reopens afterwards with the carried overlap.
-		if ((this.#transport?.playbackQueueStats?.().queuedMs ?? 0) > 0) return "speaking";
-		return (replayed.settleUntil ?? 0) > Date.now() ? "settling" : undefined;
+		// Local playback drains first; a carried overlap settles afterwards.
+		if (this.#transport?.playbackQueueStats?.() !== undefined) return "speaking";
+		return this.#parkedSettleOpen(replayed) ? "settling" : undefined;
+	}
+
+	/**
+	 * Whether a parked delegate's settle window is still open. A lapsed window is closed once, with
+	 * a log line: the overlapping speech produced no final transcript in time.
+	 */
+	#parkedSettleOpen(parked: { settleUntil?: number; overlap?: boolean }): boolean {
+		if (parked.settleUntil === undefined) return false;
+		if (parked.settleUntil > Date.now()) return true;
+		delete parked.settleUntil;
+		delete parked.overlap;
+		logger.info("Live parked handoff kept: overlapping speech produced no final transcript in time", {
+			settleMs: SPEECH_SETTLE_MS,
+		});
+		return false;
 	}
 
 	#armSpeechHold(generation: number, ms: number, expire: () => void = () => this.#releaseSpeechHold()): void {
@@ -1132,7 +1157,6 @@ export class LiveSessionController {
 		clearTimeout(this.#speechHoldTimer);
 		this.#speechHoldTimer = undefined;
 		this.#speechHoldOverlap = false;
-		this.#playbackHeard = false;
 		this.#playbackEmptySince = undefined;
 	}
 
@@ -1169,17 +1193,17 @@ export class LiveSessionController {
 	#finishUtterance(): void {
 		const pending = this.#pendingDelegation;
 		if (!pending?.speechHold || pending.speechHold === "settling") return;
-		const queuedMs = this.#transport?.playbackQueueStats?.().queuedMs ?? 0;
-		if (queuedMs > 0) {
-			this.#playbackHeard = true;
-			this.#playbackEmptySince = undefined;
-		} else if (this.#playbackHeard) this.#playbackEmptySince ??= Date.now();
-		// The operator is still hearing the reply from the native playback queue. An empty queue
-		// counts as drained once it stays empty as long as an output level takes to expire, so a
-		// network underrun mid-reply is not mistaken for its end.
-		if (queuedMs > 0 || Date.now() - (this.#playbackEmptySince ?? Number.NEGATIVE_INFINITY) < OUTPUT_SILENCE_MS) {
-			this.#armSpeechHold(pending.generation, PLAYBACK_DRAIN_POLL_MS, () => this.#finishUtterance());
-			return;
+		const playback = this.#transport?.playbackQueueStats?.();
+		if (playback) {
+			// The operator is still hearing the reply from the native playback queue. It counts as
+			// drained once empty for as long as an output level takes to expire, so a network
+			// underrun, even at turn.done, is not mistaken for the end of the reply.
+			if (playback.queuedMs > 0) this.#playbackEmptySince = undefined;
+			else this.#playbackEmptySince ??= Date.now();
+			if (playback.queuedMs > 0 || Date.now() - this.#playbackEmptySince! < OUTPUT_SILENCE_MS) {
+				this.#armSpeechHold(pending.generation, PLAYBACK_DRAIN_POLL_MS, () => this.#finishUtterance());
+				return;
+			}
 		}
 		if (this.#operatorOverlapping(this.#speechHoldOverlap)) {
 			pending.speechHold = "settling";
@@ -1235,8 +1259,8 @@ export class LiveSessionController {
 	/**
 	 * Barge-in on a server delegation still parked by Hold or the quiet floor: words in a turn begun
 	 * after it was parked and before the voice agent's reply ended cancel it as they would a held one.
-	 * After the reply ended, overlapping speech counts once final, including a turn first recognized
-	 * inside the settle window.
+	 * After the reply ended, only a final inside the settle window counts, including a turn first
+	 * recognized after the reply ended.
 	 */
 	#noteParkedSpeech(turn: UserLedgerTurn): void {
 		const parked = this.#deferredVoiceDelegation;
@@ -1244,11 +1268,10 @@ export class LiveSessionController {
 			!parked ||
 			parked.directAnswerTurn !== undefined ||
 			turn.turn <= (parked.afterTurn ?? 0) ||
-			(parked.endTurn !== undefined && turn.turn > parked.endTurn && !((parked.settleUntil ?? 0) > Date.now())) ||
-			(parked.replyEnded && !turn.final) ||
 			this.#delegationTiming() !== "after-speech" ||
 			!this.#delegationBargeIn() ||
-			!this.#serverDelegationIds.has(parked.event.item.id)
+			!this.#serverDelegationIds.has(parked.event.item.id) ||
+			(parked.replyEnded && !(turn.final && this.#parkedSettleOpen(parked)))
 		)
 			return;
 		if (!hasSpeechWords(turn.text)) {
@@ -2321,6 +2344,9 @@ export class LiveSessionController {
 			if (this.#pendingDelegation?.speechHold) this.#speechHoldOverlap = true;
 			const parked = this.#deferredVoiceDelegation;
 			if (parked && !parked.replyEnded) parked.overlap = true;
+			// Speaking over the reply's playback tail opens (or extends) the parked settle window.
+			else if (parked && (this.#transport?.playbackQueueStats?.()?.queuedMs ?? 0) > 0)
+				parked.settleUntil = Date.now() + SPEECH_SETTLE_MS;
 			this.noteComposerActivity();
 		}
 		try {
