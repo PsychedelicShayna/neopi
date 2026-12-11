@@ -1,18 +1,77 @@
 import "@oh-my-pi/pi-utils/env";
-import { APP_NAME } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { APP_NAME, isRecord, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { CONFIG_DIR_NAME } from "@oh-my-pi/pi-utils/dirs";
-import { logger } from "@oh-my-pi/pi-utils";
-import { setLocale, t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
-import { Settings } from "../config/settings";
+import { CONFIG_DIR_NAME, getAgentDir, getProjectAgentDir, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { LOCALES, type Locale, setLocale, t, type TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import { BUILTIN_TOOL_HELP, type BuiltinToolHelp } from "../tools/builtin-names";
-import { cfgLanguage } from "../modes/settings";
 
-/** Load the configured language without initializing the interactive session or writing settings. */
+const LOCALE_SET = new Set<string>(LOCALES);
+
+async function readLanguageField(filePath: string, format: "yaml" | "toml" | "json"): Promise<Locale | undefined> {
+	let content: string;
+	try {
+		content = await fs.readFile(filePath, "utf8");
+	} catch {
+		return undefined;
+	}
+	if (!content.includes("language")) return undefined;
+	try {
+		const parsed: unknown =
+			format === "yaml"
+				? Bun.YAML.parse(content)
+				: format === "toml"
+					? Bun.TOML.parse(content)
+					: JSON.parse(content);
+		if (!isRecord(parsed)) return undefined;
+		const value = parsed.language;
+		return typeof value === "string" && LOCALE_SET.has(value) ? (value as Locale) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Load the configured language without importing Settings, catalog data, or running capability discovery. */
 export async function initializeCliLanguage(): Promise<void> {
 	try {
-		const settings = await Settings.loadReadOnly();
-		setLocale(cfgLanguage.get(settings));
+		const agentDir = getAgentDir();
+		const projectDir = getProjectDir();
+		const projectConfigDir = getProjectAgentDir(projectDir);
+		// Precedence matches Settings.loadReadOnly(): global YAML < global TOML < project JSON/YAML < project TOML.
+		const [
+			globalYml,
+			globalYaml,
+			globalConfigToml,
+			globalSettingsToml,
+			claudeJson,
+			projectJson,
+			projectYml,
+			projectConfigToml,
+			projectSettingsToml,
+		] = await Promise.all([
+			readLanguageField(path.join(agentDir, "config.yml"), "yaml"),
+			readLanguageField(path.join(agentDir, "config.yaml"), "yaml"),
+			readLanguageField(path.join(agentDir, "config.toml"), "toml"),
+			readLanguageField(path.join(agentDir, "settings.toml"), "toml"),
+			readLanguageField(path.join(projectDir, ".claude", "settings.json"), "json"),
+			readLanguageField(path.join(projectConfigDir, "settings.json"), "json"),
+			readLanguageField(path.join(projectConfigDir, "config.yml"), "yaml"),
+			readLanguageField(path.join(projectConfigDir, "config.toml"), "toml"),
+			readLanguageField(path.join(projectConfigDir, "settings.toml"), "toml"),
+		]);
+		const locale =
+			projectSettingsToml ??
+			projectConfigToml ??
+			projectYml ??
+			projectJson ??
+			claudeJson ??
+			globalSettingsToml ??
+			globalConfigToml ??
+			globalYml ??
+			globalYaml ??
+			"en";
+		setLocale(locale);
 	} catch (error) {
 		logger.warn("Could not load language for CLI; using English", { error: String(error) });
 		setLocale("en");

@@ -21,7 +21,7 @@ import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import requestPrompt from "./prompts/request.md" with { type: "text" };
 import reviewPrompt from "./prompts/review.md" with { type: "text" };
 import { CompressProtocol } from "./protocol";
-import { createCompressSession } from "./session";
+import { createCompressSession, createSharedCompressServices, type SharedCompressServices } from "./session";
 import type { CompressDraft, CompressFileResult, CompressResult, CompressStatus } from "./types";
 
 const DEFAULT_MAX_ROUNDS = 3;
@@ -100,6 +100,7 @@ export async function runCompressCommand(options: CompressCommandOptions): Promi
 
 	try {
 		console.error(`Compressing ${targets.length} file(s)${options.model ? ` with ${options.model}` : ""}`);
+		const shared = await createSharedCompressServices({ cwd, model: options.model });
 		progress.start(targets.length);
 		const settled = await mapWithConcurrencyLimitAllSettled(
 			targets,
@@ -118,6 +119,7 @@ export async function runCompressCommand(options: CompressCommandOptions): Promi
 						emitToStdout,
 						signal,
 						index,
+						shared,
 					});
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
@@ -168,8 +170,9 @@ async function compressFile(input: {
 	signal?: AbortSignal;
 	/** Position in the batch; only used to keep concurrent agent ids distinct. */
 	index: number;
+	shared: SharedCompressServices;
 }): Promise<CompressFileResult> {
-	const { target, cwd, options, maxRounds } = input;
+	const { target, cwd, options, maxRounds, shared } = input;
 	const source = await fs.readFile(target, "utf8");
 	if (source.trim().length === 0) {
 		return { path: target, status: "stalled", rounds: 0, error: "no text to compress" };
@@ -183,6 +186,7 @@ async function compressFile(input: {
 		model: options.model,
 		protocol,
 		agentId: `Compress${input.index + 1}-${nonce}`,
+		shared,
 	});
 	const onAbort = (): void => {
 		void session.abort({ reason: "Compress interrupted" });
