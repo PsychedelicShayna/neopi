@@ -77,13 +77,15 @@ export interface RecentSessionInfo {
 	timeAgo: string;
 }
 
-const SESSION_LIST_PREFIX_BYTES = 4096;
+const SESSION_LIST_PREFIX_BYTES = 32_768;
+const SESSION_FIRST_MESSAGE_MAX_CHARS = 4096;
 /**
  * Tail window read to derive {@link SessionStatus}. Large enough to capture a
  * typical final assistant turn (thinking + text); when the final message exceeds
  * it the status falls back to `unknown` rather than misreporting.
  */
 const SESSION_LIST_SUFFIX_BYTES = 32_768;
+const REVERSE_SCAN_CHUNK_BYTES = 256 * 1024;
 const SESSION_LIST_PARALLEL_THRESHOLD = 64;
 const SESSION_LIST_MAX_WORKERS = 16;
 
@@ -315,7 +317,15 @@ function countAssistantMarkers(content: string): number {
  * substring scan. Malformed or partial lines return undefined.
  */
 function parseTurnLine(line: string): Message | undefined {
-	if (!line.includes('"user"') && !line.includes('"assistant"')) return undefined;
+	if (line.charCodeAt(0) !== 123 || !line.includes('"message"')) return undefined;
+	if (
+		!line.includes('"role":"user"') &&
+		!line.includes('"role":"assistant"') &&
+		!line.includes('"role": "user"') &&
+		!line.includes('"role": "assistant"')
+	) {
+		return undefined;
+	}
 	let record: { type?: unknown; message?: Message };
 	try {
 		record = JSON.parse(line);
@@ -447,14 +457,27 @@ async function scanSessionFile(
 		reportReadError?.(error);
 		return undefined;
 	}
-	// Unlike best-effort callers, the picker must notice read failures even
-	// when a file's size and mtime are unchanged.
-	const cache = reportReadError ? undefined : getSessionScanCache(storage);
+	// Keep the scan cache active for FileSessionStorage even when `reportReadError`
+	// is supplied (e.g. /resume picker), verifying readability via a cheap
+	// accessSync check on cache hits so chmod-000 files still surface read errors.
+	// Non-file storages bypass the cache when error reporting is requested so
+	// fault-injecting test doubles still observe readTextSlices.
+	const isFileStorage = storage instanceof FileSessionStorage;
+	const cache = reportReadError && !isFileStorage ? undefined : getSessionScanCache(storage);
 	// `withStatus` changes what a scan reads (tail window) and returns, so the
 	// two variants are cached under distinct keys.
 	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
 	const cached = cache?.get(cacheKey);
 	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+		if (reportReadError && isFileStorage) {
+			try {
+				fs.accessSync(file, fs.constants.R_OK);
+			} catch (error) {
+				cache?.delete(cacheKey);
+				reportReadError(error);
+				return undefined;
+			}
+		}
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
@@ -520,7 +543,7 @@ async function scanSessionFile(
 						needTurn = false;
 					} else if (message?.role === "user" && needPrompt) {
 						// Cap at what a prompt read from the prefix could hold.
-						const text = textContent(message.content, " ").slice(0, SESSION_LIST_PREFIX_BYTES);
+						const text = textContent(message.content, " ").slice(0, SESSION_FIRST_MESSAGE_MAX_CHARS);
 						if (text) {
 							firstMessage = text;
 							allMessages.unshift(text);
@@ -1032,11 +1055,107 @@ interface SessionActivity {
 }
 
 /**
+ * Walk complete lines of a file backwards from EOF in non-overlapping chunks.
+ * Avoids reading any byte twice and keeps memory bounded to O(chunk + maxLine).
+ * Stop early when `onLine` returns `false`.
+ */
+async function scanFileLinesBackward(
+	filePath: string,
+	chunkBytes: number,
+	onLine: (line: Buffer) => boolean | void,
+): Promise<boolean> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const size = (await handle.stat()).size;
+			if (size === 0) return true;
+			let pos = size;
+			let carry: Buffer = Buffer.alloc(0);
+			const readBuf = Buffer.allocUnsafe(Math.min(chunkBytes, size));
+			while (pos > 0) {
+				const readStart = Math.max(0, pos - readBuf.length);
+				const toRead = pos - readStart;
+				let totalRead = 0;
+				while (totalRead < toRead) {
+					const { bytesRead } = await handle.read(readBuf, totalRead, toRead - totalRead, readStart + totalRead);
+					if (bytesRead === 0) break;
+					totalRead += bytesRead;
+				}
+				pos = readStart;
+				const chunk = readBuf.subarray(0, totalRead);
+				const combined = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
+				let end = combined.length;
+				while (end > 0) {
+					const nl = combined.lastIndexOf(0x0a, end - 1);
+					if (nl === -1) break;
+					if (nl + 1 < end) {
+						if (onLine(combined.subarray(nl + 1, end)) === false) return true;
+					}
+					end = nl;
+				}
+				if (pos > 0) {
+					carry = end > 0 ? Buffer.from(combined.subarray(0, end)) : Buffer.alloc(0);
+				} else if (end > 0) {
+					onLine(combined.subarray(0, end));
+				}
+			}
+			return true;
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return false;
+	}
+}
+
+/**
  * The newest entry in `session` that {@link movesConversation}: when the
  * conversation last moved, not when a process last wrote. Falls back to the
  * header's creation time, and to `-Infinity` for an unreadable file.
  */
 async function lastActivity(session: SessionInfo, storage: SessionStorage): Promise<SessionActivity> {
+	const parseActivityLine = (line: string): { activity?: SessionActivity; reachedHeader: boolean } => {
+		// Same cheap rejection as deriveSessionStatus: blank lines and leading partial fragments.
+		if (line.charCodeAt(0) !== 123) return { reachedHeader: false };
+		let entry: {
+			type?: unknown;
+			timestamp?: unknown;
+			id?: unknown;
+			customType?: unknown;
+			message?: { role?: unknown; customType?: unknown };
+		};
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			return { reachedHeader: false };
+		}
+		// The header carries the session id, not an entry id; the creation time below covers it.
+		const reachedHeader = entry.type === "session";
+		if (!movesConversation(entry)) return { reachedHeader };
+		const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+		if (Number.isFinite(time)) {
+			return { activity: { time, id: typeof entry.id === "string" ? entry.id : undefined }, reachedHeader };
+		}
+		return { reachedHeader };
+	};
+
+	if (storage instanceof FileSessionStorage) {
+		let found: SessionActivity | undefined;
+		const ok = await scanFileLinesBackward(session.path, ACTIVITY_TAIL_BYTES, lineBuf => {
+			if (lineBuf[0] !== 0x7b) return;
+			const result = parseActivityLine(lineBuf.toString("utf8"));
+			if (result.activity) {
+				found = result.activity;
+				return false;
+			}
+			if (result.reachedHeader) return false;
+		});
+		if (!ok) return { time: Number.NEGATIVE_INFINITY, id: undefined };
+		if (found) return found;
+		const created = session.created.getTime();
+		return { time: Number.isFinite(created) ? created : Number.NEGATIVE_INFINITY, id: undefined };
+	}
+
 	for (let window = ACTIVITY_TAIL_BYTES; ; window *= 4) {
 		let suffix: string;
 		try {
@@ -1047,26 +1166,9 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		const lines = suffix.split("\n");
 		let reachedHeader = false;
 		for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
-			const line = lines[i];
-			// Same cheap rejection as deriveSessionStatus: blank lines and the leading partial fragment.
-			if (line.charCodeAt(0) !== 123) continue;
-			let entry: {
-				type?: unknown;
-				timestamp?: unknown;
-				id?: unknown;
-				customType?: unknown;
-				message?: { role?: unknown; customType?: unknown };
-			};
-			try {
-				entry = JSON.parse(line);
-			} catch {
-				continue;
-			}
-			// The header carries the session id, not an entry id; the creation time below covers it.
-			reachedHeader = entry.type === "session";
-			if (!movesConversation(entry)) continue;
-			const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
-			if (Number.isFinite(time)) return { time, id: typeof entry.id === "string" ? entry.id : undefined };
+			const result = parseActivityLine(lines[i]);
+			if (result.activity) return result.activity;
+			reachedHeader = result.reachedHeader;
 		}
 		if (reachedHeader || window >= session.size) {
 			const created = session.created.getTime();
@@ -1077,6 +1179,24 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 
 /** True when the session file at `file` holds an entry with id `id`. */
 async function holdsEntry(file: string, id: string, storage: SessionStorage): Promise<boolean> {
+	if (storage instanceof FileSessionStorage) {
+		const idMarker = Buffer.from(`"${id}"`, "utf8");
+		let found = false;
+		await scanFileLinesBackward(file, REVERSE_SCAN_CHUNK_BYTES, lineBuf => {
+			if (lineBuf[0] !== 0x7b || lineBuf.indexOf(idMarker) === -1) return;
+			let entry: { type?: unknown; id?: unknown };
+			try {
+				entry = JSON.parse(lineBuf.toString("utf8"));
+			} catch {
+				return;
+			}
+			// The header's id is the session's, never an entry's.
+			if (entry.type === "session" || entry.id !== id) return;
+			found = true;
+			return false;
+		});
+		return found;
+	}
 	let found = false;
 	try {
 		await visitEntriesFromFile(
@@ -1776,6 +1896,26 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 	return "listFilesSync" in value;
 }
 
+function fileMatchesResumeArg(file: string, normalizedArg: string): boolean {
+	const fileName = path.basename(file, ".jsonl").toLowerCase();
+	if (fileName.startsWith(normalizedArg)) return true;
+	const separator = fileName.lastIndexOf("_");
+	if (separator < 0) return false;
+	return fileName.slice(separator + 1).startsWith(normalizedArg);
+}
+
+async function resolveFastMatchFromFiles(
+	files: readonly string[],
+	sessionArg: string,
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	const normalizedArg = sessionArg.toLowerCase();
+	const candidates = files.filter(file => fileMatchesResumeArg(file, normalizedArg));
+	if (candidates.length === 0) return undefined;
+	const scanned = await collectSessionsFromFiles(candidates, storage, true);
+	return scanned.find(session => sessionMatchesResumeArg(session, sessionArg));
+}
+
 export async function resolveResumableSession(
 	sessionArg: string,
 	cwd: string,
@@ -1786,6 +1926,18 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? computeDefaultSessionDir(cwd, storage);
+
+	// Fast path: match session id or filename prefix directly before scanning every file.
+	if (sessionArg.length > 0) {
+		try {
+			const localFiles = storage.listFilesSync(localSessionDir, "*.jsonl");
+			const fastLocal = await resolveFastMatchFromFiles(localFiles, sessionArg, storage);
+			if (fastLocal) return { session: fastLocal, scope: "local" };
+		} catch {
+			// Fall back to full local directory scan.
+		}
+	}
+
 	const localSessions = await listSessions(localSessionDir, storage);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (localMatch) {
@@ -1794,6 +1946,20 @@ export async function resolveResumableSession(
 
 	if (sessionDir && resolvedOptions.allowGlobalFallback !== true) {
 		return undefined;
+	}
+
+	if (sessionArg.length > 0 && storage instanceof FileSessionStorage) {
+		try {
+			const allFiles = await scanBucketFiles(getSessionsDir(), "*.jsonl");
+			const normalizedArg = sessionArg.toLowerCase();
+			const matchedFiles = allFiles.filter(file => fileMatchesResumeArg(file, normalizedArg));
+			if (matchedFiles.length > 0) {
+				const fastGlobal = await resolveFastMatchFromFiles(await dedupeRealPaths(matchedFiles), sessionArg, storage);
+				if (fastGlobal) return { session: fastGlobal, scope: "global" };
+			}
+		} catch {
+			// Fall back to full global scan.
+		}
 	}
 
 	const globalSessions = await listAllSessions(storage);
