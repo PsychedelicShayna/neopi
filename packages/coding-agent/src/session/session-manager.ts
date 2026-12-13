@@ -107,16 +107,18 @@ import {
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
+import { ColdStore, readColdTransiently } from "./cold-store";
 import {
 	loadEntriesFromFile,
 	loadSessionFile,
 	normalizeAssistantUsage,
 	parseSessionContent,
+	readSessionHeader,
 	readSessionHeaderId,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 	type SessionLoadResult,
-	visitEntriesFromFile,
+	visitMatchingEntriesFromFile,
 } from "./session-loader";
 import { setMessageEntryId } from "./message-entry-ids";
 import { SessionJournalEvents, type SessionJournalEvent, type SessionJournalIdentity } from "./session-journal-events";
@@ -147,6 +149,7 @@ import {
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
+const SESSION_INIT_MARKER = Buffer.from('"session_init"', "utf8");
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
 /** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
@@ -981,6 +984,8 @@ export class SessionManager {
 	#hasTitleSlot = true;
 	#entries: SessionEntry[] = [];
 	#index = new SessionEntryIndex();
+	/** Spill file holding bulky fields of messages outside the model's context; `null` once opening failed. */
+	#cold: ColdStore | null | undefined;
 	/**
 	 * Ids handed out by {@link reserveEntryId} and not yet written. Fresh ids
 	 * avoid them so the entry a caller reserved for cannot lose its id to an
@@ -1739,14 +1744,16 @@ export class SessionManager {
 		const lines = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
 		let pendingEntries: SessionEntry[] | undefined;
-		withLoopPhase("session.rewrite", () => {
-			for (const entry of entries) {
-				const line = this.#lineFor(entry);
-				bytes += Buffer.byteLength(line, "utf8");
-				lines.push(line);
-				if (!this.#journal.isDurable(entry)) (pendingEntries ??= []).push(entry);
-			}
-		});
+		withLoopPhase("session.rewrite", () =>
+			readColdTransiently(() => {
+				for (const entry of entries) {
+					const line = this.#lineFor(entry);
+					bytes += Buffer.byteLength(line, "utf8");
+					lines.push(line);
+					if (!this.#journal.isDurable(entry)) (pendingEntries ??= []).push(entry);
+				}
+			}),
+		);
 		const stamp: SessionBodyStamp = {
 			sessionId: this.#sessionId,
 			sessionFile: this.#sessionFile,
@@ -2207,6 +2214,7 @@ export class SessionManager {
 
 		this.#entries = [];
 		this.#index.clear();
+		this.#cold = undefined;
 		this.#reservedEntryIds.clear();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -2239,6 +2247,7 @@ export class SessionManager {
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
 		this.#header = header;
 		this.#entries = entries;
+		this.#cold = undefined;
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -2670,6 +2679,7 @@ export class SessionManager {
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
 		if (!migrated) this.#journal.loaded(this.#entries);
 		else this.#journal.loaded([]);
+		this.#stowColdEntries();
 	}
 
 	/**
@@ -3015,7 +3025,7 @@ export class SessionManager {
 		manager.#additionalDirectories = [...this.#additionalDirectories];
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
-		manager.#entries = structuredClone(this.#entries);
+		manager.#entries = readColdTransiently(() => structuredClone(this.#entries));
 		manager.#index.rebuild(manager.#entries);
 		manager.#forceFileCreation = true;
 		await manager.#releaseLeaseOnFailure(() => manager.#rewriteAtomically());
@@ -3311,6 +3321,7 @@ export class SessionManager {
 		this.seal();
 		this.#entries = [];
 		this.#index.clear();
+		this.#cold = undefined;
 		this.#closeWriterEventually();
 		this.#entriesReleased = true;
 	}
@@ -3992,6 +4003,7 @@ export class SessionManager {
 			preserveData: options.preserveData,
 		};
 		this.#recordEntry(entry);
+		this.#stowColdEntries();
 		return entry.id;
 	}
 
@@ -4021,6 +4033,57 @@ export class SessionManager {
 		this.#bodyRevision++;
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
+		// A history rewrite (shake, image drop) reads and loads back the fields it walks.
+		this.#stowColdEntries();
+	}
+
+	/**
+	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
+	 * branch's latest compaction, or off the branch) in {@link ColdStore} spill space next to the session
+	 * file. Compaction shrinks the context, never the journal: without this a long session's memory grows
+	 * with its whole history. Reading a stowed field loads it back. File-backed sessions only.
+	 */
+	#stowColdEntries(): void {
+		const sessionFile = this.#sessionFile;
+		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
+		if (this.#cold === null) return;
+		const branch = this.#index.branchView();
+		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
+		let contextStart = 0;
+		if (compactionAt >= 0) {
+			const compaction = branch[compactionAt] as CompactionEntry;
+			let keptAt = -1;
+			for (let index = compactionAt - 1; index >= 0; index--) {
+				if (branch[index].id === compaction.firstKeptEntryId) {
+					keptAt = index;
+					break;
+				}
+			}
+			// A kept point off the branch: leave the branch whole rather than guess the context.
+			contextStart = keptAt === -1 ? 0 : keptAt;
+		}
+		const context = new Set<string>();
+		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
+		for (const entry of this.#entries) {
+			if (entry.type !== "message" || context.has(entry.id)) continue;
+			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
+			if (!this.#cold) return;
+			const message = entry.message;
+			switch (message.role) {
+				case "assistant":
+					this.#cold.stow(message, "content");
+					this.#cold.stow(message, "providerPayload");
+					break;
+				case "toolResult":
+					this.#cold.stow(message, "content");
+					// Task results stay: the usage index reads their details on every rebuild.
+					if (message.toolName !== "task") this.#cold.stow(message, "details");
+					break;
+				case "user":
+					this.#cold.stow(message, "content");
+					break;
+			}
+		}
 	}
 
 	/**
@@ -4681,8 +4744,16 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		options?: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean },
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		let header: SessionHeader | undefined;
+		let preloaded: SessionLoadResult | undefined;
+		if (storage instanceof FileSessionStorage) {
+			// Probe only the leading header bytes to discover recordedCwd without
+			// parsing a large journal twice (especially for throwIfMissing callers).
+			header = await readSessionHeader(filePath);
+		} else {
+			preloaded = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
+			header = preloaded.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		}
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -4699,14 +4770,12 @@ export class SessionManager {
 				: path.dirname(path.resolve(filePath)));
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
-		// Freshness gate for fail-closed callers (revive): the cwd probe above
-		// yields, so re-read after it and adopt only the fresh snapshot. A
-		// transcript deleted, truncated, or replaced mid-probe then fails
-		// closed here (ENOENT / holds-no-entries, without minting) instead of
-		// reviving stale history. Other callers keep the single probe read.
-		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-			: probed;
+		// Load the full journal once after the cwd probe yield so fail-closed
+		// callers (revive/rename) observe the fresh snapshot without double-parsing.
+		const loaded =
+			preloaded && !options?.throwIfMissing
+				? preloaded
+				: await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		await manager.#releaseLeaseOnFailure(() =>
 			manager.#setSessionFile(filePath, loaded, {
 				throwIfMissing: options?.throwIfMissing,
@@ -4823,7 +4892,7 @@ export class SessionManager {
 		};
 
 		try {
-			await visitEntriesFromFile(filePath, visit, storage);
+			await visitMatchingEntriesFromFile(filePath, SESSION_INIT_MARKER, visit, storage);
 		} catch {
 			return null;
 		}

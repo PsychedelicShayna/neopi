@@ -10,11 +10,11 @@ function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHea
 }
 
 /**
- * The header id from a file's leading bytes, past the optional title slot
+ * The session header from a file's leading bytes, past the optional title slot
  * line. Parses only the first record, which may span lines (a pretty-printed
  * header); `undefined` when the window ends inside that record.
  */
-export function sessionHeaderIdFromPrefix(prefix: Uint8Array): string | undefined {
+export function sessionHeaderFromPrefix(prefix: Uint8Array): SessionHeader | undefined {
 	let records = prefix;
 	const newline = prefix.indexOf(0x0a);
 	if (newline !== -1) {
@@ -36,7 +36,16 @@ export function sessionHeaderIdFromPrefix(prefix: Uint8Array): string | undefine
 	const end = jsonContainerEnd(text, 0);
 	if (end === -1) return undefined;
 	const entry = tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined;
-	return isValidSessionHeader(entry) ? entry.id : undefined;
+	return isValidSessionHeader(entry) ? entry : undefined;
+}
+
+/**
+ * The header id from a file's leading bytes, past the optional title slot
+ * line. Parses only the first record, which may span lines (a pretty-printed
+ * header); `undefined` when the window ends inside that record.
+ */
+export function sessionHeaderIdFromPrefix(prefix: Uint8Array): string | undefined {
+	return sessionHeaderFromPrefix(prefix)?.id;
 }
 
 /**
