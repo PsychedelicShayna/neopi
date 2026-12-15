@@ -1021,14 +1021,8 @@ export class LiveSessionController {
 		if (!pending?.speechHold || this.#delegationTiming() !== "after-speech") return false;
 		if (this.#seenDelegationIds.has(event.item.id)) return true;
 		const partial = this.#tailTurn();
-		if (
-			this.#settleClosed ||
-			!partial ||
-			partial.final ||
-			partial.claim !== undefined ||
-			!hasSpeechWords(partial.text)
-		)
-			return false;
+		// A provisional [noise] can still finalize as words and cancel the hold.
+		if (this.#settleClosed || !partial || partial.final || partial.claim !== undefined) return false;
 		for (const turn of this.#userTurns.values()) {
 			if (turn.final && turn.claim === undefined && hasSpeechWords(turn.text) && this.#mayDelegateTurn(turn))
 				return false;
@@ -1161,8 +1155,7 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		// A partial that could cancel a replayed request stays in the composer. When taking over an
-		// active hold, only claim new finalized words: an unclaimed partial must still get to decide.
+		// Keep a partial that may still cancel out of both a replayed request and an active takeover.
 		const overlapCutoff =
 			replayed &&
 			this.#delegationTiming() === "after-speech" &&
@@ -1173,11 +1166,15 @@ export class LiveSessionController {
 		const partialMayCancel =
 			overlapCutoff !== undefined && replayed && (!replayed.replyEnded || this.#parkedFinalMayCancel(replayed));
 		const held = this.#pendingDelegation?.speechHold !== undefined;
-		const activeTakeover =
-			held && !forced && this.#delegationTiming() === "after-speech" && this.#serverDelegationIds.has(event.item.id);
+		const protectsHeldPartial =
+			held &&
+			!forced &&
+			this.#delegationTiming() === "after-speech" &&
+			this.#delegationBargeIn() &&
+			this.#serverDelegationIds.has(event.item.id);
 		const excludedPartial = (turn: UserLedgerTurn) =>
 			!turn.final &&
-			((activeTakeover && turn.claim === undefined) ||
+			((protectsHeldPartial && turn.claim === undefined) ||
 				(overlapCutoff !== undefined &&
 					turn.turn > overlapCutoff &&
 					(partialMayCancel || turn.overlapsParked === true)));
@@ -1432,6 +1429,9 @@ export class LiveSessionController {
 	#noteUtteranceEnd(): void {
 		const parked = this.#deferredVoiceDelegation;
 		if (parked && !parked.replyEnded) {
+			// turn.done may be this reply's first admitted event. The previous reply's empty
+			// samples don't count, but subsequent polls and replay share this observation.
+			this.#playbackEmptySince = undefined;
 			parked.replyEnded = true;
 			if (this.#operatorOverlapping(parked.overlap === true)) parked.settleUntil = Date.now() + SPEECH_SETTLE_MS;
 			if (this.#delegationTiming() === "after-speech" && !this.#parkedDrainTimer) this.#pollParkedDrain();
