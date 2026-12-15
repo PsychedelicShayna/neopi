@@ -923,6 +923,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForIrcReplies");
 	}
 
+	relocateTranscript(source: string, destination: string): Promise<boolean> {
+		return this.#command("relocateTranscript", source, destination);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
 	}

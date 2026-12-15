@@ -14,7 +14,8 @@ import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { artifactsDirectoryFor, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsDirectoryFor } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { acquireFileLock, TempDir } from "@oh-my-pi/pi-utils";
 import { type ChronicleBackfillFlags, runChronicleBackfill } from "../../src/cli/chronicle-backfill-cli";
 import { readCommittedChroniclerBatches } from "../../src/chronicler/store";

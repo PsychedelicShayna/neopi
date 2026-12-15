@@ -3,11 +3,15 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
 
@@ -598,6 +602,176 @@ describe("SessionManager.moveTo", () => {
 		const entries = await loadEntriesFromFile(movedFile);
 		expect(entries.some(entry => entry.type === "title_change" && entry.title === "during move")).toBe(true);
 	});
+
+	it.each([
+		["already published at the source", false],
+		["publishing but not yet visible", true],
+	] as const)("keeps a live child's post-rename title when %s at rebind", async (_state, pendingAtRebind) => {
+		const parent = SessionManager.create(cwdA);
+		await parent.ensureOnDisk();
+		const oldArtifacts = parent.getArtifactsDir()!;
+		const childStorage = new FileSessionStorage();
+		const child = SessionManager.create(cwdA, oldArtifacts, childStorage);
+		await child.ensureOnDisk();
+		const oldChildFile = child.getSessionFile()!;
+
+		const atRebind = Promise.withResolvers<void>();
+		const registry = new AgentRegistry();
+		parent.setAgentRegistry(registry);
+		registry.register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			sessionFile: oldChildFile,
+			session: {
+				sessionManager: { getSessionFile: () => child.getSessionFile() },
+				relocateTranscript(source: string, destination: string) {
+					atRebind.resolve();
+					return child.relocateTranscript(source, destination);
+				},
+			} as AgentSessionHandle,
+		});
+
+		const directoryMoved = Promise.withResolvers<void>();
+		const finishMove = Promise.withResolvers<void>();
+		const rename = fs.promises.rename.bind(fs.promises);
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+			await rename(source, target);
+			if (source !== oldArtifacts) return;
+			directoryMoved.resolve();
+			await finishMove.promise;
+		});
+		const publishEntered = Promise.withResolvers<void>();
+		const finishPublish = Promise.withResolvers<void>();
+		const write = childStorage.writeTextAtomic.bind(childStorage);
+		let held = false;
+		const writeSpy = spyOn(childStorage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+			if (pendingAtRebind && file === oldChildFile && !held) {
+				held = true;
+				publishEntered.resolve();
+				await finishPublish.promise;
+			}
+			await write(file, body, options);
+		});
+
+		const move = parent.moveTo(cwdB);
+		let title: Promise<boolean> | undefined;
+		try {
+			await directoryMoved.promise;
+			title = child.setSessionName("during move", "user");
+			if (pendingAtRebind) {
+				await publishEntered.promise;
+				finishMove.resolve();
+				await atRebind.promise;
+				// A publisher has entered storage but has not created the source.
+				// Give handoff its turn; absence alone cannot license repointing.
+				await setImmediate();
+				expect(fs.existsSync(oldChildFile)).toBe(false);
+				expect(child.getSessionFile()).toBe(oldChildFile);
+				finishPublish.resolve();
+			} else {
+				await title;
+				expect(await Bun.file(oldChildFile).text()).toContain("during move");
+				finishMove.resolve();
+			}
+
+			await move;
+			const movedChildFile = path.join(parent.getArtifactsDir()!, path.basename(oldChildFile));
+			expect(child.getSessionFile()).toBe(movedChildFile);
+			const entries = await loadEntriesFromFile(movedChildFile);
+			expect(entries.some(entry => entry.type === "title_change" && entry.title === "during move")).toBe(true);
+			expect(fs.existsSync(oldChildFile)).toBe(false);
+			await title;
+		} finally {
+			finishMove.resolve();
+			finishPublish.resolve();
+			await Promise.allSettled([move, title]);
+			renameSpy.mockRestore();
+			writeSpy.mockRestore();
+			await Promise.allSettled([parent.close(), child.close()]);
+		}
+	});
+
+	it.each(["ensureOnDisk without an append handle", "rewriteEntries closed the append handle"] as const)(
+		"keeps a live child's post-rename append after %s",
+		async state => {
+			const parent = SessionManager.create(cwdA);
+			await parent.ensureOnDisk();
+			const oldArtifacts = parent.getArtifactsDir()!;
+			const childStorage = new FileSessionStorage();
+			const child = SessionManager.create(cwdA, oldArtifacts, childStorage);
+			const openWriter = spyOn(childStorage, "openWriter");
+			await child.ensureOnDisk();
+			expect(openWriter).not.toHaveBeenCalled();
+			if (state === "rewriteEntries closed the append handle") {
+				child.appendMessage({ role: "user", content: "before move", timestamp: 1 });
+				await child.flush();
+				const writer = openWriter.mock.results[0]?.value as SessionStorageWriter | undefined;
+				expect(writer?.isOpen()).toBe(true);
+				await child.rewriteEntries();
+				expect(writer?.isOpen()).toBe(false);
+			}
+			openWriter.mockRestore();
+
+			const oldChildFile = child.getSessionFile()!;
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: oldChildFile,
+				session: {
+					sessionManager: { getSessionFile: () => child.getSessionFile() },
+					relocateTranscript: (source: string, destination: string) =>
+						child.relocateTranscript(source, destination),
+				} as AgentSessionHandle,
+			});
+
+			const directoryMoved = Promise.withResolvers<string>();
+			const finishMove = Promise.withResolvers<void>();
+			const rename = fs.promises.rename.bind(fs.promises);
+			const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+				await rename(source, target);
+				if (source !== oldArtifacts) return;
+				directoryMoved.resolve(target.toString());
+				await finishMove.promise;
+			});
+			const move = parent.moveTo(cwdB);
+			try {
+				const movedArtifacts = await Promise.race([
+					directoryMoved.promise,
+					move.then(() => {
+						throw new Error("Expected a same-device artifacts directory rename");
+					}),
+				]);
+				const movedChildFile = path.join(movedArtifacts, path.basename(oldChildFile));
+				child.appendMessage({ role: "user", content: "during move", timestamp: 2 });
+				await child.flush();
+				finishMove.resolve();
+				await move;
+
+				// No post-move append or flush should be needed to reconcile the split.
+				expect(child.getSessionFile()).toBe(movedChildFile);
+				const entries = await loadEntriesFromFile(movedChildFile);
+				expect(getHeader(entries)?.id).toBe(child.getSessionId());
+				expect(
+					entries.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "user" &&
+							entry.message.content === "during move",
+					),
+				).toBe(true);
+				expect(fs.existsSync(oldChildFile)).toBe(false);
+			} finally {
+				finishMove.resolve();
+				await Promise.allSettled([move]);
+				renameSpy.mockRestore();
+				await Promise.allSettled([parent.close(), child.close()]);
+			}
+		},
+	);
 
 	it("materializes an ensureOnDisk session when moveTo races the queued rewrite", async () => {
 		// A header-only session (ACP session/new, drafts) forces creation via

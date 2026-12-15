@@ -66,6 +66,7 @@ export interface AgentsProbe {
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
 	openGate(): Promise<void>;
+	readWatchedTranscript(file: string, afterWatch: () => Promise<void>): Promise<[string, string]>;
 	/** Rewrite the second message's text through `replaceMessages`, keeping the first and last objects (as pruning does). */
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
@@ -206,6 +207,16 @@ const probe: AgentsProbe = {
 		gateOpen = true;
 		gate.resolve();
 		gate = Promise.withResolvers<void>();
+	},
+	readWatchedTranscript: async (file, afterWatch) => {
+		const selection = AgentRegistry.global().watchTranscriptTarget(file);
+		try {
+			const before = selection.getFile();
+			await afterWatch();
+			return [before, selection.getFile()];
+		} finally {
+			selection.release();
+		}
 	},
 	localCustomTypes: async id =>
 		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),

@@ -101,6 +101,7 @@ interface RefSnapshot {
 	readonly status: AgentRef["status"];
 	readonly session: AgentSessionHandle | null;
 	readonly sessionFile: string | null;
+	readonly ownerSessionFile: AgentRef["ownerSessionFile"];
 	readonly createdAt: number;
 	readonly lastActivity: number;
 	readonly activity: AgentRef["activity"];
@@ -155,6 +156,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			status: ref.status,
 			session: ref.session,
 			sessionFile: ref.sessionFile,
+			ownerSessionFile: ref.ownerSessionFile,
 			createdAt: ref.createdAt,
 			lastActivity: ref.lastActivity,
 			activity: ref.activity,
@@ -186,6 +188,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.status = snapshot.status;
 	ref.session = snapshot.session;
 	ref.sessionFile = snapshot.sessionFile;
+	ref.ownerSessionFile = snapshot.ownerSessionFile;
 	ref.createdAt = snapshot.createdAt;
 	ref.lastActivity = snapshot.lastActivity;
 	ref.activity = snapshot.activity;

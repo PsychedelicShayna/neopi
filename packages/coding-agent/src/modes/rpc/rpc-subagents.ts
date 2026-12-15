@@ -52,7 +52,17 @@ function isTerminalLifecycleStatus(status: SubagentLifecyclePayload["status"]): 
 	return status !== "started";
 }
 
+/**
+ * The transcript a roster-recorded path names now. A successful `/move` rewrites the live ref's
+ * `sessionFile`, while lifecycle and progress frames recorded the original path; follow only the
+ * committed move of that exact path (never a bare id or basename match).
+ */
+function currentTranscriptFile(subagentId: string, recordedFile: string): string {
+	return AgentRegistry.global().resolveSubagentParent(subagentId, recordedFile);
+}
+
 function hasSameOwner(
+	subagentId: string,
 	payload: Pick<SubagentLifecyclePayload | SubagentProgressPayload, "parentToolCallId" | "sessionFile">,
 	snapshot: RpcSubagentSnapshot,
 ): boolean {
@@ -60,7 +70,11 @@ function hasSameOwner(
 		return payload.parentToolCallId === snapshot.parentToolCallId;
 	}
 	if (payload.sessionFile !== undefined && snapshot.sessionFile !== undefined) {
-		return payload.sessionFile === snapshot.sessionFile;
+		return (
+			payload.sessionFile === snapshot.sessionFile ||
+			currentTranscriptFile(subagentId, payload.sessionFile) ===
+				currentTranscriptFile(subagentId, snapshot.sessionFile)
+		);
 	}
 	return true;
 }
@@ -179,7 +193,8 @@ export class RpcSubagentRegistry {
 	getSubagents(): RpcSubagentSnapshot[] {
 		return [...this.#subagents.values()]
 			.map(snapshot => {
-				const owned = resolveLiveSnapshot(snapshot);
+				const sessionFile = snapshot.sessionFile && currentTranscriptFile(snapshot.id, snapshot.sessionFile);
+				const owned = resolveLiveSnapshot(snapshot, sessionFile);
 				const retainedFacts = snapshot.progress
 					? {
 							resolvedModel: snapshot.progress.resolvedModel,
@@ -190,6 +205,7 @@ export class RpcSubagentRegistry {
 				const facts = (owned ? getLiveSubagentFacts(owned.session) : undefined) ?? retainedFacts;
 				return {
 					...snapshot,
+					...(sessionFile !== undefined ? { sessionFile } : {}),
 					...facts,
 					...(owned && snapshot.progress ? { progress: { ...snapshot.progress, ...facts } } : {}),
 				};
@@ -208,19 +224,26 @@ export class RpcSubagentRegistry {
 		}
 	}
 
-	#hasTranscriptSessionFile(sessionFile: string): boolean {
-		for (const snapshot of this.#subagents.values()) {
-			if (snapshot.sessionFile === sessionFile) return true;
+	/** The current transcript of a recorded file this roster holds, matched by its recorded or moved path. */
+	#findTranscriptSessionFile(sessionFile: string): string | undefined {
+		const recorded: Array<[string, string | undefined]> = [
+			...[...this.#subagents.values()].map((snapshot): [string, string | undefined] => [
+				snapshot.id,
+				snapshot.sessionFile,
+			]),
+			...this.#transcriptSessionFilesBySubagentId,
+		];
+		for (const [subagentId, recordedFile] of recorded) {
+			if (!recordedFile) continue;
+			const current = currentTranscriptFile(subagentId, recordedFile);
+			if (recordedFile === sessionFile || current === sessionFile) return current;
 		}
-		for (const transcriptSessionFile of this.#transcriptSessionFilesBySubagentId.values()) {
-			if (transcriptSessionFile === sessionFile) return true;
-		}
-		return false;
+		return undefined;
 	}
 
 	handleLifecycle(payload: SubagentLifecyclePayload): void {
 		const existing = this.#subagents.get(payload.id);
-		if (existing && !hasSameOwner(payload, existing)) return;
+		if (existing && !hasSameOwner(payload.id, payload, existing)) return;
 		if (!existing && payload.status !== "started") return;
 		if (payload.status === "started") {
 			this.#staleSubagentIds.delete(payload.id);
@@ -256,7 +279,7 @@ export class RpcSubagentRegistry {
 		if (this.#staleSubagentIds.has(progress.id)) return;
 		const existing = this.#subagents.get(progress.id);
 		if (!existing) return;
-		if (!hasSameOwner(payload, existing)) return;
+		if (!hasSameOwner(progress.id, payload, existing)) return;
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
 		this.#rememberTranscriptSession(progress.id, sessionFile);
 		this.#subagents.set(progress.id, {
@@ -291,11 +314,12 @@ export class RpcSubagentRegistry {
 			if (!sessionFile) {
 				throw new Error(`Unknown subagent or session file unavailable: ${selector.subagentId}`);
 			}
-			return sessionFile;
+			return currentTranscriptFile(selector.subagentId, sessionFile);
 		}
 
 		if (selector.sessionFile) {
-			if (this.#hasTranscriptSessionFile(selector.sessionFile)) return selector.sessionFile;
+			const sessionFile = this.#findTranscriptSessionFile(selector.sessionFile);
+			if (sessionFile) return sessionFile;
 			throw new Error("Unknown subagent session file");
 		}
 
@@ -338,13 +362,15 @@ export function resolveOwnedLiveSubagent(
 	return snapshot ? resolveLiveSnapshot(snapshot) : undefined;
 }
 
-function resolveLiveSnapshot(snapshot: RpcSubagentSnapshot): RpcOwnedSubagent | undefined {
+function resolveLiveSnapshot(
+	snapshot: RpcSubagentSnapshot,
+	sessionFile = snapshot.sessionFile,
+): RpcOwnedSubagent | undefined {
 	// Progress may become terminal before the lifecycle frame prunes the roster.
-	if ((snapshot.status !== "running" && snapshot.status !== "pending") || !snapshot.sessionFile) return undefined;
+	if ((snapshot.status !== "running" && snapshot.status !== "pending") || !sessionFile) return undefined;
 	const ref = AgentRegistry.global().get(snapshot.id);
-	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== snapshot.sessionFile) {
+	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== sessionFile)
 		return undefined;
-	}
 	return { ref, session: ref.session };
 }
 

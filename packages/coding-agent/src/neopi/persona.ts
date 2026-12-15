@@ -37,7 +37,6 @@ import { getAgentDir, getProjectAgentDir, getProjectDir, isEnoent, withFileLock 
 import { hasFsCode } from "@oh-my-pi/pi-utils/fs-error";
 import type { AgentSessionManagerHandle } from "../session/agent-session-handle";
 import {
-	artifactsDirectoryFor,
 	createSessionPathGuard,
 	isWithin,
 	readSessionDefinitionDirectory,
@@ -46,6 +45,7 @@ import {
 	writeSessionDefinition,
 } from "../session/definition-artifacts";
 import type { SessionManager } from "../session/session-manager";
+import { artifactsDirectoryFor } from "../session/session-paths";
 import { JsonStateStore } from "./json-state";
 import {
 	emptyPersonaState,

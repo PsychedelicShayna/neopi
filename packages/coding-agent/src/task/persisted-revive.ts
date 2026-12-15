@@ -295,8 +295,12 @@ function reviveSessionDefinitionsRoot(
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
-	const { sessionFile, taskDepth } = spec;
+	const { taskDepth } = spec;
 	const registry = AgentRegistry.global();
+	const held = await registry.reserveSubagentTranscript(spec.id, expectedRef.sessionFile ?? spec.sessionFile);
+	using transcript = new DisposableStack();
+	transcript.defer(held.release);
+	const sessionFile = held.parentFile;
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
 	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
@@ -317,7 +321,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
-	using pendingManager = new PendingSessionManager(reopened);
+	await using pendingManager = new PendingSessionManager(reopened);
 	const thinkingOptions = restoredSubagentThinkingOptions(reopened);
 	const definitionsRoot = spec.sessionDefinitionsRoot;
 	const resolveParentSession = () =>
@@ -555,6 +559,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpToolScope: mcpFollower?.scope,
 					}),
 		}));
+		pendingManager.handOff();
+		transcript.dispose();
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;
@@ -613,10 +619,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			// dir), not the live root session's, matching the spawn callers (#11563).
 			artifactsDir: path.dirname(sessionFile),
 		});
-		pendingManager.handOff();
 		return session;
 	} catch (error) {
 		mcpFollower?.dispose();
+		const location = await registry.reserveSubagentTranscript(ref.id, reopened.getSessionFile() ?? sessionFile);
+		using cleanup = new DisposableStack();
+		cleanup.defer(location.release);
 		// Leave the exact parked generation retriable after any partial initialization failure.
 		if (registry.get(ref.id) === expectedRef && expectedRef.session === session) {
 			registry.detachSession(ref.id, session);

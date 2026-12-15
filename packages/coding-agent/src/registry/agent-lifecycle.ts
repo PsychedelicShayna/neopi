@@ -511,6 +511,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
 				if (cancelled) return;
+				// Keep the writer visible to any move until it can detach and close.
+				using transcript = new DisposableStack();
+				if (ref.sessionFile) {
+					const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+					transcript.defer((held instanceof Promise ? await held : held).release);
+				}
+				if (cancelled) return;
 
 				// Re-check liveness: release/unregister/replace may have raced us.
 				const live = this.#registry.get(id);
@@ -657,6 +664,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (this.#disposed || (root && disposedRoots.has(root))) {
 			throw new Error(`Agent "${id}" revival aborted: its owning lifecycle was disposed.`);
 		}
+		using transcript = new DisposableStack();
+		const held = this.#registry.reserveSubagentTranscript(id, sessionFile);
+		const location = held instanceof Promise ? await held : held;
+		transcript.defer(location.release);
 		// Only decides whether the kill can be undone; the cold-revive path builds
 		// its own reviver for the fresh generation.
 		const reviver = await factory(killed);
@@ -672,7 +683,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const reopened = this.#registry.reopen(id, killed);
 		if (!reopened) throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
-		await removeAgentTombstone(id, sessionFile);
+		await removeAgentTombstone(id, location.parentFile);
 		return reopened;
 	}
 
@@ -691,8 +702,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		let revive = prior?.revive;
 		let coldAdopted = false;
 		const root = prior?.root ?? this.#registry.rootOf(id);
-		if (!revive && ref.status === "parked" && ref.sessionFile && this.#persistedReviverFactory) {
-			revive = await this.#persistedReviverFactory(ref);
+		const factory = this.#persistedReviverFactory;
+		if (!revive && ref.status === "parked" && ref.sessionFile && factory) {
+			// Only reserve the probe here. The reviver reserves again at its actual
+			// open, possibly on another thread; never nest those reservations.
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			const location = held instanceof Promise ? await held : held;
+			try {
+				revive = await factory(ref);
+			} finally {
+				location.release();
+			}
 			// Teardown can complete during the factory await. A late cold revive must
 			// not cold-adopt (and later attach a live session + TTL) into a disposed
 			// manager — reject deterministically before creating any session.
@@ -774,6 +794,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (!park.detached) park.cancel();
 			await park.promise;
 		}
+		using transcript = new DisposableStack();
+		if (ref.sessionFile && (ref.session || options?.tombstone)) {
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			transcript.defer((held instanceof Promise ? await held : held).release);
+		}
 		// A guarded cancellation release may have yielded to an in-flight park.
 		// Revalidate after that await: ensureLive can cancel the park, retain the
 		// same ref, and start a new turn while release is suspended.
@@ -818,6 +843,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
+			transcript.dispose();
 			try {
 				await onRelease?.();
 			} catch (error) {

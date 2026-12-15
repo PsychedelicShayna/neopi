@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { artifactsDirectoryFor, copySessionArtifacts } from "../../src/session/session-manager";
+import { copySessionArtifacts } from "../../src/session/session-manager";
+import { artifactsDirectoryFor } from "../../src/session/session-paths";
 
 const EPHEMERAL = [
 	"chronicler.lock",

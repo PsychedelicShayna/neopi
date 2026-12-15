@@ -39,6 +39,8 @@ import type {
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
+	SubagentTranscriptReservation,
+	SubagentTranscriptSelection,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
@@ -170,6 +172,40 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("unregister", id, expected);
+	}
+
+	beginTranscriptMove(source: string): Promise<() => void> {
+		return this.#remote.call("beginTranscriptMove", source);
+	}
+
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+		targetToken?: number,
+	): Promise<SubagentTranscriptReservation> {
+		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile, targetToken);
+	}
+
+	watchTranscriptTarget(file: string): SubagentTranscriptSelection {
+		return this.#remote.callSync("watchTranscriptTarget", file);
+	}
+
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
+	}
+
+	isTranscriptMoveActive(source: string): boolean {
+		return this.#remote.callSync("isTranscriptMoveActive", source);
+	}
+
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed?: boolean,
+	): void {
+		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed);
 	}
 
 	get(id: string): AgentRef | undefined {

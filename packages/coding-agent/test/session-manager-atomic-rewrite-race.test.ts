@@ -488,6 +488,33 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await moved.close();
 	});
 
+	it("does not replace a headerless file created after a hot append finds its journal missing", async () => {
+		using tempDir = TempDir.createSync("@omp-session-append-missing-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(tempDir.path(), tempDir.path(), storage);
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile()!;
+		// Match the previous durable size so the recovery must require absence,
+		// not merely the size of the journal that disappeared.
+		const unrelated = "x".repeat((await fs.stat(sessionFile)).size);
+		await fs.unlink(sessionFile);
+
+		const write = storage.writeLinesSync.bind(storage);
+		const other = new FileSessionStorage();
+		const publish = vi.spyOn(storage, "writeLinesSync").mockImplementationOnce((file, lines, options) => {
+			other.writeTextSync(file, unrelated);
+			write(file, lines, options);
+		});
+		try {
+			manager.appendMessage(userTurn("after the file disappeared"));
+			await expect(manager.flush()).rejects.toThrow("Session file changed before rewrite");
+			expect(await fs.readFile(sessionFile, "utf8")).toBe(unrelated);
+		} finally {
+			publish.mockRestore();
+			await manager.close().catch(() => undefined);
+		}
+	});
+
 	it("recreates a deleted session file in place on the memory backend instead of moving", async () => {
 		const storage = new MemorySessionStorage();
 		const manager = SessionManager.create("/cwd", "/sessions", storage);

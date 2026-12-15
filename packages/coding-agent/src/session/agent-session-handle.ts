@@ -131,6 +131,8 @@ export interface AgentSessionHandle {
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
 	readonly sessionFile: string | undefined;
+	/** Rebind this live writer after its transcript has moved on disk. */
+	relocateTranscript(source: string, destination: string): boolean | Promise<boolean>;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
 	/** Effective thinking level applied to the agent. */

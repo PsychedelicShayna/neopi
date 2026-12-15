@@ -10,7 +10,14 @@ import {
 	type RpcSessionChangeResult,
 	type RpcSessionChangeSession,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import { RpcSubagentRegistry, readRpcSubagentTranscript } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import {
+	listRpcSubagentHistory,
+	RpcSubagentRegistry,
+	readRpcSubagentTranscript,
+	resolveOwnedLiveSubagent,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
@@ -332,6 +339,80 @@ describe("RPC subagent registry", () => {
 		registry.setSubscriptionLevel("events");
 		eventBus.emit(TASK_SUBAGENT_EVENT_CHANNEL, eventPayload);
 		expect(frames).toHaveLength(2);
+	});
+
+	test("keeps a running child owned and readable across a committed /move", async () => {
+		AgentRegistry.resetGlobalForTests();
+		const agents = AgentRegistry.global();
+		const source = path.resolve("move-a/root.jsonl");
+		const destination = path.resolve("move-b/root.jsonl");
+		const before = path.resolve("move-a/root/SubagentA.jsonl");
+		const after = path.resolve("move-b/root/SubagentA.jsonl");
+		const unrelated = path.resolve("move-c/root/SubagentA.jsonl");
+		let liveFile = before;
+		agents.register({
+			id: "SubagentA",
+			displayName: "SubagentA",
+			kind: "sub",
+			sessionFile: before,
+			session: { sessionManager: { getSessionFile: () => liveFile } } as unknown as AgentSessionHandle,
+		});
+		const eventBus = new EventBus();
+		const registry = new RpcSubagentRegistry(eventBus, () => {});
+		const lifecycle = (status: SubagentLifecyclePayload["status"], sessionFile: string) =>
+			eventBus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+				id: "SubagentA",
+				runToken: "T1",
+				parentToolCallId: "move-tool",
+				index: 0,
+				agent: "task",
+				agentSource: "bundled",
+				status,
+				sessionFile,
+			} satisfies SubagentLifecyclePayload);
+		const progress = (sessionFile: string) =>
+			eventBus.emit(TASK_SUBAGENT_PROGRESS_CHANNEL, {
+				index: 0,
+				runToken: "T1",
+				owned: true,
+				agent: "task",
+				agentSource: "bundled",
+				task: "Do work",
+				assignment: "Implement work",
+				sessionFile,
+				progress: createProgress({ description: sessionFile }),
+			} satisfies SubagentProgressPayload);
+		try {
+			lifecycle("started", before);
+			expect(resolveOwnedLiveSubagent(registry, "SubagentA")?.ref.sessionFile).toBe(before);
+
+			liveFile = after;
+			agents.rebaseSessionFiles(source, destination, [[before, after]]);
+
+			expect(resolveOwnedLiveSubagent(registry, "SubagentA")?.ref.sessionFile).toBe(after);
+			expect(registry.getSubagents()[0]?.sessionFile).toBe(after);
+			const history = await listRpcSubagentHistory({ sessionFile: destination, getAgentId: () => "Main" }, registry);
+			expect(history.subagents).toMatchObject([
+				{ id: "SubagentA", sessionFile: after, parentToolCallId: "move-tool" },
+			]);
+			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(after);
+			expect(registry.resolveSessionFile({ sessionFile: before })).toBe(after);
+			expect(registry.resolveSessionFile({ sessionFile: after })).toBe(after);
+			expect(() => registry.resolveSessionFile({ sessionFile: unrelated })).toThrow("Unknown subagent session file");
+
+			// Frames carrying the moved path still belong to the run recorded at the original path.
+			progress(after);
+			expect(registry.getSubagents()[0]?.description).toBe(after);
+			// An unrelated transcript with the same id is not this run.
+			progress(unrelated);
+			expect(registry.getSubagents()[0]?.description).toBe(after);
+			lifecycle("completed", after);
+			expect(registry.getSubagents()).toHaveLength(0);
+			expect(registry.resolveSessionFile({ subagentId: "SubagentA" })).toBe(after);
+		} finally {
+			registry.dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
 	});
 });
 

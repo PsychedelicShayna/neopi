@@ -28,7 +28,7 @@ import { PromptDroppedError, SessionBusyError } from "../../session/agent-sessio
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe } from "../rpc";
+import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -148,6 +148,10 @@ export class MainSessionBridge {
 	 * the worker can unsubscribe without a round trip of its own.
 	 */
 	track(stop: () => void): () => void {
+		if (this.exited.signal.aborted) {
+			stop();
+			throw this.exited.signal.reason;
+		}
 		return trackWorkerSubscription(this.#subscriptions, stop);
 	}
 
@@ -256,6 +260,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
+		relocateTranscript: (_bridge, session, source, destination) => session.relocateTranscript(source, destination),
 		setSubagentThinkingLevel: (_bridge, session, level) => session.setSubagentThinkingLevel(level),
 		cycleSubagentThinkingLevel: (_bridge, session) => session.cycleSubagentThinkingLevel(),
 		setSubagentModel: (_bridge, session, model, thinkingLevel) => session.setSubagentModel(model, thinkingLevel),
@@ -281,6 +286,19 @@ function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, Agent
 			registry.attachSession(id, session, sessionFile, expected),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
+		beginTranscriptMove: async (registry, source) => bridge.track(await registry.beginTranscriptMove(source)),
+		reserveSubagentTranscript: async (registry, parentId, parentFile, targetFile, targetToken) => {
+			const reservation = await registry.reserveSubagentTranscript(parentId, parentFile, targetFile, targetToken);
+			return { ...reservation, release: bridge.track(reservation.release) };
+		},
+		watchTranscriptTarget: (registry, file) => {
+			const selection = registry.watchTranscriptTarget(file);
+			return { ...selection, getFile: rpcSync(selection.getFile), release: bridge.track(selection.release) };
+		},
+		resolveSubagentParent: (registry, parentId, parentFile) => registry.resolveSubagentParent(parentId, parentFile),
+		isTranscriptMoveActive: (registry, source) => registry.isTranscriptMoveActive(source),
+		rebaseSessionFiles: (registry, source, destination, transcripts, artifactsRenamed) =>
+			registry.rebaseSessionFiles(source, destination, transcripts, artifactsRenamed),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),

@@ -243,6 +243,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- After a successful `/move`, live subagents and queued child switches follow their transcripts. Moved transcripts include writes acknowledged during the move, and one-shot results land beside their transcript. If the move merges artifact directories and a child's destination slot is occupied, its complete transcript stays at the source and the child keeps writing there ([#1052](https://github.com/PsychedelicShayna/neopi/issues/1052)).
 - Live calls made with a Codex sign-in notice when the call's control connection silently stops responding or drops, and reconnect it; if it cannot come back, the call carries on over its media connection. A warning shows when some speech around a given time may be missing from the transcript, and the voice model asks you to check whether anything it handed off in that moment reached the agent.
 - Settings opens the full Personality and Live Persona editors at the selected scope. Use **Inherit** to clear only that layer's selection, and Esc to return to the same Settings tab, search and scroll position. The rows stay up to date with the effective selection, and renaming an inherited Live Persona does not mark the renamed persona active.
 - Pressing `/` in Model Facts no longer activates the highlighted row or saves settings.

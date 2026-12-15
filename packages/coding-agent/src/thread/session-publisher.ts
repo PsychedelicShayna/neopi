@@ -270,6 +270,7 @@ export class SessionPublisher {
 		this.#unsubscribeSubmissionState = session.subscribeSubmissionState(() => {
 			if (this.#watched) this.schedule();
 		});
+		session.sessionManager.setTranscriptRelocationPublisher(() => this.flush());
 		session.addDisposer(() => this.close());
 	}
 
@@ -584,6 +585,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	relocateTranscript: (publisher, source, destination) => publisher.session.relocateTranscript(source, destination),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),

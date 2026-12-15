@@ -23,8 +23,6 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
-/** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
-const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
 
 /**
@@ -316,6 +314,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 */
 	#pathIdentity: { ino: bigint; dev: bigint } | undefined;
 	#fpath: string;
+	#appendFlags: number;
 	#publishLock: ((append: () => void, landed: () => boolean) => void) | undefined;
 	#closed = false;
 	#error: Error | undefined;
@@ -324,6 +323,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	constructor(
 		fpath: string,
 		options?: {
+			existingOnly?: boolean;
 			flags?: "a" | "w";
 			onError?: (err: Error) => void;
 			publishLock?: (append: () => void, landed: () => boolean) => void;
@@ -333,16 +333,16 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		this.#publishLock = options?.publishLock;
 		this.#onError = options?.onError;
 		const flags = options?.flags ?? "a";
-		// Ensure parent directory exists
-		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
-			fs.mkdirSync(dir, { recursive: true });
+		const writeFlags = fs.constants.O_WRONLY | (options?.existingOnly ? 0 : fs.constants.O_CREAT);
+		this.#appendFlags = writeFlags | fs.constants.O_APPEND;
+		if (!options?.existingOnly) {
+			const dir = path.dirname(fpath);
+			if (!fs.existsSync(dir)) {
+				fs.mkdirSync(dir, { recursive: true });
+			}
 		}
 		// Open file once, keep fd for lifetime
-		this.#fd = fs.openSync(
-			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
-		);
+		this.#fd = fs.openSync(fpath, flags === "w" ? writeFlags | fs.constants.O_TRUNC : this.#appendFlags);
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, this.#fd, this);
 	}
@@ -393,7 +393,16 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	 */
 	#reopenIfReplaced(): number {
 		if (this.#pathNamesHeld() !== false) return fs.fstatSync(this.#fd).size;
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		let nextFd: number;
+		try {
+			nextFd = fs.openSync(this.#fpath, this.#appendFlags);
+		} catch (err) {
+			// The path can vanish between the identity check and open. Keep
+			// writing through the held descriptor, just like a missing path at
+			// the identity check: a directory rename may have carried it along.
+			if (!(this.#appendFlags & fs.constants.O_CREAT) && isEnoent(err)) return fs.fstatSync(this.#fd).size;
+			throw err;
+		}
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -1310,7 +1319,11 @@ export class FileSessionStorage implements SessionStorage {
 		return Promise.resolve();
 	}
 
-	openWriter(fpath: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+	/** `existingOnly` opens (and reopens) without creating a journal or its parent directory. */
+	openWriter(
+		fpath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void; existingOnly?: boolean },
+	): SessionStorageWriter {
 		const lockPath = this.#publishLockPath(fpath);
 		const gatePath = this.#osGatePath(lockPath);
 		return new FileSessionStorageWriter(fpath, {
@@ -1346,6 +1359,23 @@ export class FileSessionStorage implements SessionStorage {
 			replaced = true;
 		});
 		return replaced;
+	}
+
+	/** Remove a redundant transcript only if it is still the copy the caller reconciled. */
+	removeSessionFileIfUnchangedSync(fpath: string, previous: fs.BigIntStats): void {
+		this.#withPublishLock(fpath, () => {
+			const current = fs.lstatSync(fpath, { bigint: true, throwIfNoEntry: false });
+			if (
+				current?.isFile() &&
+				current.dev === previous.dev &&
+				current.ino === previous.ino &&
+				current.size === previous.size &&
+				current.mtimeNs === previous.mtimeNs &&
+				current.ctimeNs === previous.ctimeNs
+			) {
+				fs.unlinkSync(fpath);
+			}
+		});
 	}
 
 	/**

@@ -12,10 +12,7 @@ import {
 import { LEGACY_PERSONA_STATE_FILE, PERSONA_STATE_FILE, validatePersonaState } from "../neopi/persona-state";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { readSessionHeaderId } from "./session-loader";
-
-export function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
-	return sessionFile?.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : null;
-}
+import { artifactsDirectoryFor } from "./session-paths";
 
 function matchesOwner(
 	transcript: string,

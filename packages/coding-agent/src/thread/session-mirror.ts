@@ -253,6 +253,7 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	relocateTranscript: RpcMethod<[source: string, destination: string], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -345,6 +346,7 @@ export type SessionBridgeProtocol = {
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	relocateTranscript: RpcMethod<[session: AgentSessionHandle, source: string, destination: string], boolean>;
 	setSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle, level: ThinkingLevel], string | undefined>;
 	cycleSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle], ConfiguredThinkingLevel | undefined>;
 	setSubagentModel: RpcMethod<
