@@ -35,7 +35,7 @@ export function resolvePersonalityRecords(
 	return resolvePersonalities(entries);
 }
 
-/** Built-in names are reserved so custom entries cannot replace immutable presets. */
+/** Bundled presets are the fallback when no scope overrides their exact name. */
 export const BUILTIN_PERSONALITIES = ["default", "friendly", "pragmatic", "none"] as const;
 
 export function isBuiltinPersonality(name: string): name is (typeof BUILTIN_PERSONALITIES)[number] {
@@ -52,7 +52,8 @@ export function validatePersonalityDefinition(definition: PersonalityDefinition)
 	const name = definition.name.trim();
 	if (!name || name !== definition.name) return "Name must not be empty or have surrounding whitespace";
 	if (/[\x00-\x1f\x7f]/.test(name)) return "Name must not contain control characters";
-	if (BUILTIN_PERSONALITIES.some(builtin => builtin === name.toLowerCase())) return "Built-in names are reserved";
+	if (!isBuiltinPersonality(name) && BUILTIN_PERSONALITIES.some(builtin => builtin === name.toLowerCase()))
+		return "Use the built-in name's exact spelling";
 	if (!definition.prompt.trim()) return "Personality prompt must not be empty";
 	return undefined;
 }

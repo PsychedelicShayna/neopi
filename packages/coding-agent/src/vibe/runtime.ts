@@ -59,6 +59,7 @@ import {
 import { type VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
 
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/settings";
+import { pinSessionDefinitionsRoot } from "../task/session-definitions";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -1328,6 +1329,7 @@ export class VibeSessionRegistry {
 			preloadedCustomToolPaths: session.customToolPaths,
 			localProtocolOptions,
 			parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+			sessionDefinitionsRoot: pinSessionDefinitionsRoot(session.getSessionDefinitionsRoot),
 			parentHindsightSessionState: session.getHindsightSessionState?.(),
 			parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 			parentTelemetry: session.getTelemetry?.(),

@@ -372,6 +372,10 @@ A missing name fails preflight with `Unknown agent "...". Available: ...`; no su
 
 `TaskTool.create()` memoizes discovery by resolved working directory plus the complete effective extension-root configuration when building the model-facing tool description. Each description read also includes the user-tagged model agents frozen into the current base prompt surface (see [user-tagged model agents](#user-tagged-model-agents)) rather than the live set, so tagging a model mid-session cannot mutate the provider tool prefix. Execution rediscovers agents and merges the live session agents, so the runtime set can differ from the earlier description if agent or extension files changed mid-session. Blocking behavior is determined after policy resolution rather than from a stale description-time agent object.
 
+The memo key also includes the Session definitions directory: the top-level conversation's own transcript artifacts, never an adopted artifact manager's. Subagents are pinned at dispatch to the conversation that spawned them. They follow it through `/move` and automatic transcript relocation, and they keep that owner after `/new`. Cold revival on either thread consults the same live record when it is still available; a revival restored only from disk uses the recorded transcript instead.
+
+Every Session scan also publishes the same cwd's session-independent snapshot (project, user, plugin and bundled definitions), which a roster shows while its current Session key has no snapshot yet, for example right after a relocation. Keys are kept only for live sessions and active subagents: a refresh drops keys no live session resolves before rescanning, and a disposed session releases its keys immediately.
+
 ## Model and structured-output precedence
 
 For task dispatch, model precedence is:

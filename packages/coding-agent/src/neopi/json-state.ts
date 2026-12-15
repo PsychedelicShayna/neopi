@@ -50,13 +50,14 @@ export class JsonStateStore<T> {
 	}
 
 	/** Inspect state without adopting the legacy filename. Suitable for read-only status surfaces. */
-	async peek(): Promise<T> {
+	async peek(includeLegacy = true): Promise<T> {
 		const target = this.path;
 		try {
 			return this.#validate(await Bun.file(target).json());
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 		}
+		if (!includeLegacy) return this.#empty();
 		try {
 			return this.#validate(await Bun.file(nodePath.join(nodePath.dirname(target), this.#legacyFileName)).json());
 		} catch (error) {

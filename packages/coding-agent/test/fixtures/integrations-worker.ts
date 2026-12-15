@@ -8,6 +8,7 @@ import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-
 import { MCPManager } from "../../src/mcp/manager";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
+import type { SessionDefinitionsRoot } from "../../src/task/session-definitions";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -56,6 +57,10 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	/** Keep a main-side Session definitions provider, as a child revived in this worker does. */
+	holdDefinitionsRoot(provider: () => SessionDefinitionsRoot): Promise<void>;
+	/** Read the held provider synchronously now, as the child's discovery does. */
+	readHeldDefinitionsRoot(): Promise<{ owner: string; dir: string | null }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -112,6 +117,7 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
+	let heldDefinitionsRoot: (() => SessionDefinitionsRoot) | undefined;
 	return {
 		mcpGlobal: async () => {
 			const manager = MCPManager.instance();
@@ -194,6 +200,14 @@ function buildProbe(): IntegrationsProbe {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
 			};
+		},
+		holdDefinitionsRoot: async provider => {
+			heldDefinitionsRoot = provider;
+		},
+		readHeldDefinitionsRoot: async () => {
+			if (!heldDefinitionsRoot) throw new Error("no Session definitions provider held");
+			const { owner, dir } = heldDefinitionsRoot();
+			return { owner, dir };
 		},
 	};
 }

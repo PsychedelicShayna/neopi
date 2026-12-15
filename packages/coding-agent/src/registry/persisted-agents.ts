@@ -517,7 +517,11 @@ function latchOwnershipValid(registry: AgentRegistryApi, owned: Map<string, stri
 	return true;
 }
 
-async function resolveRootSessionFile(registry: AgentRegistryApi, hint?: string | null): Promise<string | undefined> {
+/** The top-level transcript whose artifacts tree holds `hint` (a root or nested subagent transcript). */
+export async function resolveRootSessionFile(
+	registry: AgentRegistryApi,
+	hint?: string | null,
+): Promise<string | undefined> {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")

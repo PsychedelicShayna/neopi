@@ -11,6 +11,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
+import { hasSessionDefinitions } from "./definition-artifacts";
 import { hasFileAsPathComponent, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
@@ -736,8 +737,8 @@ export async function listAllSessions(
  * lifecycle shows no assistant activity (pending user-only or unscannable)
  * and neither a title nor a first prompt worth showing. Covers header-only
  * records (`newSession()` boundaries, `ensureOnDisk()` stubs, drafts) and
- * user-only sessions with no prompt text. A title or first prompt is user
- * intent worth resuming, so named 0-turn sessions stay discoverable. The
+ * user-only sessions with no prompt text. A title, first prompt, or saved
+ * Session definition is user intent worth resuming, even before the first turn. The
  * bounded windows plus the gap scan — not the 4 KB prefix alone — decide
  * answered-ness, so a transcript whose first assistant record starts past the
  * prefix is never elided. The picker and `--continue` skip these; every other
@@ -748,7 +749,12 @@ export function isEmptySession(session: SessionInfo): boolean {
 	if ((session.assistantTurns ?? 1) > 0) return false;
 	if (sanitizeSessionName(session.title)) return false;
 	if (sanitizeSessionName(session.firstMessage === "(no messages)" ? undefined : session.firstMessage)) return false;
-	return true;
+	try {
+		return !hasSessionDefinitions(session.path);
+	} catch {
+		// An unreadable definition store isn't known to be empty; leave it reachable for recovery.
+		return false;
+	}
 }
 
 /** Picker-facing view of a session list: empties dropped, pinned sessions kept. */
@@ -956,7 +962,7 @@ export async function findMostRecentNonEmptySession(
 	// prefix is never skipped.
 	const sessions = await scanSessionDir(sessionDir, storage, true);
 	return (
-		sessions.find(session => !isEmptySession(session) && !session.inUse && !exclude?.has(path.resolve(session.path)))
+		sessions.find(session => !session.inUse && !exclude?.has(path.resolve(session.path)) && !isEmptySession(session))
 			?.path ?? null
 	);
 }

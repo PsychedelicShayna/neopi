@@ -734,7 +734,7 @@ export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | 
 /** Forwarded subagent frames: none, lifecycle and progress, or also raw session events. */
 export type SubagentSubscriptionLevel = "off" | "progress" | "events";
 
-export type AgentSource = "bundled" | "user" | "project";
+export type AgentSource = "bundled" | "user" | "project" | "session";
 
 export type SubagentStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 

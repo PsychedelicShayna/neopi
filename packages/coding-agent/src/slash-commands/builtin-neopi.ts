@@ -48,6 +48,7 @@ import {
 	runPersonaCommand,
 	sessionPersonaHost,
 } from "../neopi/persona-config";
+import { sessionPersonaLocation } from "../neopi/persona";
 import { describeNeoProxy, withNeoProxyLoginUrl } from "../neopi/neoproxy-connect";
 import { parseReplTarget, REPL_TARGETS, type ReplTarget, replTargetLabel } from "../neopi/repl";
 import noticeTemplate from "../prompts/system/operator-notice.md" with { type: "text" };
@@ -199,7 +200,7 @@ function personaArgumentCompletions(
 	runtime: TuiSlashCommandRuntime | undefined,
 ): Promise<AutocompleteItem[] | null> {
 	const names = (): Promise<PersonaNameItem[]> =>
-		personaNameItems(runtime?.ctx.viewSession.sessionManager.getSessionId());
+		personaNameItems(runtime && sessionPersonaLocation(runtime.ctx.viewSession.sessionManager));
 	return subcommandThenNameCompletions(prefix, "", PERSONA_DEFS, PERSONA_NAME_VERBS, names, new Set(["clone"]));
 }
 
@@ -293,7 +294,7 @@ async function focusedRuntimeChoice(runtime: TuiSlashCommandRuntime, command: "p
 	if (!target) return;
 	const items =
 		command === "persona"
-			? await personaNameItems(target.sessionManager.getSessionId())
+			? await personaNameItems(sessionPersonaLocation(target.sessionManager))
 			: (await loadoutFeature().data()).items.map(item => ({
 					name: item.name,
 					description: item.loadout.mainModel,
@@ -367,9 +368,10 @@ function resolvePersonalityName(names: readonly string[], requested: string): st
 }
 
 async function personalityPrompt(settings: Settings, name: string, cwd: string): Promise<string | undefined> {
-	return isBuiltinPersonality(name)
-		? await previewBuiltinPersonality(name, cwd)
-		: listCustomPersonalities(settings).find(item => item.name === name)?.prompt;
+	return (
+		listCustomPersonalities(settings).find(item => item.name === name)?.prompt ??
+		(isBuiltinPersonality(name) ? previewBuiltinPersonality(name, cwd) : undefined)
+	);
 }
 
 function operatorNotice(text: string): string {

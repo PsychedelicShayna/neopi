@@ -1869,6 +1869,13 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"progress"`: lifecycle and progress frames
 - `"events"`: lifecycle, progress, and full subagent event frames
 
+The `get_subagents` records and `subagent_lifecycle` and `subagent_progress`
+frames can carry `agentSource: "session"` alongside `"bundled"`, `"user"`, and
+`"project"`. Session definitions are owned by the top-level conversation.
+Older SDK clients with a closed source enum may reject payloads containing
+`"session"`; update the SDK or accept that value before reading those records.
+Records using the older values are unchanged.
+
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered
 `sessionFile` (`subagentId` takes precedence); arbitrary file paths are rejected.

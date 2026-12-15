@@ -188,8 +188,8 @@ _SUBAGENT_SUBSCRIPTION_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"off", "
 _decode_subagent_subscription_level = cast("Decoder[SubagentSubscriptionLevel]", literal(_SUBAGENT_SUBSCRIPTION_LEVEL_VALUES))
 
 
-AgentSource: TypeAlias = Literal["bundled", "user", "project"]
-_AGENT_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"bundled", "user", "project"})
+AgentSource: TypeAlias = Literal["bundled", "user", "project", "session"]
+_AGENT_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"bundled", "user", "project", "session"})
 _decode_agent_source = cast("Decoder[AgentSource]", literal(_AGENT_SOURCE_VALUES))
 
 

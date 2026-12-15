@@ -86,6 +86,7 @@ import type {
 } from "@oh-my-pi/pi-tui/tools/task";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
+import { pinSessionDefinitionsRoot } from "./session-definitions";
 
 import {
 	cfgIsolationBackend,
@@ -505,17 +506,21 @@ function preflightPerCallModel(
 
 /**
  * In-flight agent discovery, keyed by resolved cwd, the effective extension
- * roots and the provider/source toggles `discoverAgents` consults. Concurrent
- * preflights (task batch items, eval `agent()` fan-out) share one disk scan;
- * the entry is dropped when the scan settles, so any later call rescans and
- * policy resolution stays as fresh as before. A toggle flipped mid-scan changes
- * the key, so later callers rescan under the new policy. The live
- * `discoverAgents` binding is part of the entry so spies swapped mid-flight
- * never receive a stale result.
+ * roots, the session agent directory and the provider/source toggles
+ * `discoverAgents` consults. Concurrent preflights (task batch items, eval
+ * `agent()` fan-out) share one disk scan; the entry is dropped when the scan
+ * settles, so any later call rescans and policy resolution stays as fresh as
+ * before. A toggle flipped mid-scan changes the key, so later callers rescan
+ * under the new policy. The live `discoverAgents` binding is part of the entry
+ * so spies swapped mid-flight never receive a stale result.
  */
 const inflightDiscovery = new Map<string, { fn: typeof discoverAgents; promise: Promise<DiscoveryResult> }>();
 
-function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRoots): Promise<DiscoveryResult> {
+function discoverAgentsShared(
+	cwd: string,
+	extensionRoots?: EffectiveExtensionRoots,
+	sessionDir?: string,
+): Promise<DiscoveryResult> {
 	const fn = discoverAgents;
 	const policy = [
 		isProviderEnabled("omp-plugins"),
@@ -523,10 +528,10 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 		isUserSourceEnabled("claude-plugins"),
 		isUserSourceEnabled("claude"),
 	].join(",");
-	const key = `${path.resolve(cwd)}\0${policy}\0${JSON.stringify(extensionRoots ?? null)}`;
+	const key = `${path.resolve(cwd)}\0${policy}\0${JSON.stringify(extensionRoots ?? null)}\0${sessionDir ? path.resolve(sessionDir) : ""}`;
 	const existing = inflightDiscovery.get(key);
 	if (existing && existing.fn === fn) return existing.promise;
-	const promise = fn(cwd, undefined, extensionRoots);
+	const promise = fn(cwd, undefined, extensionRoots, sessionDir ? { sessionDir } : undefined);
 	const entry = { fn, promise };
 	inflightDiscovery.set(key, entry);
 	const clear = () => {
@@ -579,7 +584,11 @@ export async function resolveEffectiveSubagentPolicy(
 	// after discovery.
 	assertDepthAndSpawnAllowed(request, selectorShaped ? DEFAULT_SPAWN_AGENT : selector);
 
-	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
+	const discovery = await discoverAgentsShared(
+		request.session.cwd,
+		request.session.effectiveExtensionRoots?.(),
+		request.session.getSessionDefinitionsRoot?.().dir ?? undefined,
+	);
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
 	let agent = getAgent(agents, selector);
@@ -980,6 +989,7 @@ function buildExecutorOptions(
 		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
 		localProtocolOptions,
 		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+		sessionDefinitionsRoot: pinSessionDefinitionsRoot(session.getSessionDefinitionsRoot),
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),

@@ -569,7 +569,7 @@ const TOOL_ENUM_VALUES: Record<string, ReadonlySet<string>> = {
 	source: new Set(["interrupt_skipped", "assistant_stop_aborted", "assistant_stop_error"]),
 	execution: new Set(["started", "completed"]),
 	storage: new Set(["session", "file"]),
-	agentSource: new Set(["bundled", "user", "project"]),
+	agentSource: new Set(["bundled", "user", "project", "session"]),
 	modelRole: new Set(["default", "smol", "slow", "plan", "vision", "commit"]),
 	resolvedThinkingLevel: new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]),
 	outcome: new Set(["injected", "woken", "revived", "failed"]),

@@ -2281,7 +2281,7 @@ export const taskToolRenderer = {
 } satisfies ToolRenderer<TaskParams, TaskToolDetails>;
 
 /** Source of an agent definition */
-export type AgentSource = "bundled" | "user" | "project";
+export type AgentSource = "bundled" | "user" | "project" | "session";
 
 /**
  * Enforcement policy for a structured subagent output schema.

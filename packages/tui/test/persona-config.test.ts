@@ -16,6 +16,7 @@ import {
 import { getThemeByName, setThemeInstance } from "../src/theme";
 import { KeybindingsManager } from "../src/app-keybindings";
 import { setKeybindings } from "../src/keybindings";
+import type { SettingsFileScope } from "../src/overlays/settings-defs";
 
 const DOWN = "\x1b[B";
 const ENTER = "\r";
@@ -90,10 +91,15 @@ describe("PersonaConfigOverlayComponent", () => {
 		const { press, saved } = makeOverlay({ entries: [entry("alpha"), entry("beta")] });
 		press(DOWN, SPACE, "s");
 		await Bun.sleep(0);
+		expect(saved.at(-1)).toMatchObject({ active: "beta", selectionChanged: true });
+		press("s");
+		await Bun.sleep(0);
 		expect(saved.at(-1)?.active).toBe("beta");
+		expect(saved.at(-1)?.selectionChanged).toBeUndefined();
 		press(SPACE, "s");
 		await Bun.sleep(0);
 		expect(saved.at(-1)?.active).toBeUndefined();
+		expect(saved.at(-1)?.selectionChanged).toBe(true);
 	});
 
 	it("deletes a persona only on the second Delete, and any other key cancels", async () => {
@@ -106,6 +112,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		await Bun.sleep(0);
 		expect(saved.at(-1)?.entries.map(e => e.name)).toEqual(["alpha"]);
 		expect(saved.at(-1)?.active).toBe("alpha");
+		expect(saved.at(-1)?.selectionChanged).toBeUndefined();
 	});
 
 	it("refuses to save a literal-substitute persona without a literal", async () => {
@@ -340,7 +347,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		press("l", "\x15", "draft hjkl");
 		const draft = overlay.navigationSnapshot();
 		expect(draft.context.screen).toBe("name");
-		const restored = makeOverlay({ entries: [entry("other")] });
+		const restored = makeOverlay({ entries: [entry("hjkl"), entry("beta")] });
 		restored.overlay.restoreNavigation(draft);
 		expect(restored.overlay.navigationSnapshot()).toEqual(draft);
 		restored.press(ENTER, "s");
@@ -369,7 +376,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		original.press(ENTER, "/", "Content", ENTER, ENTER, " draft hjkl");
 		const snapshot = original.overlay.navigationSnapshot();
 		expect(snapshot.context.screen).toBe("content");
-		const restored = makeOverlay({ entries: [entry("beta")] });
+		const restored = makeOverlay({ entries: [entry("alpha")] });
 		restored.overlay.restoreNavigation(snapshot);
 		expect(restored.overlay.navigationSnapshot()).toEqual(snapshot);
 		expect(restored.saved).toEqual([]);
@@ -445,7 +452,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		press(ENTER, "h");
 		expect(overlay.navigationSnapshot().content).toEqual(parent.content);
 		expect(overlay.navigationSnapshot()).toMatchObject({ previewFocused: true, previewScroll: parent.previewScroll });
-		const restored = makeOverlay({ entries: [] });
+		const restored = makeOverlay(structuredClone(parent.doc));
 		restored.overlay.restoreNavigation(parent);
 		expect(restored.overlay.navigationSnapshot()).toEqual(parent);
 		restored.press("/");
@@ -520,7 +527,7 @@ describe("PersonaConfigOverlayComponent", () => {
 		});
 		const count = visits.length;
 		overlay.restoreNavigation(previous);
-		expect(overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["alpha", "beta"]);
+		expect(overlay.navigationSnapshot().doc.entries.map(item => item.name)).toEqual(["beta"]);
 		expect(visits).toHaveLength(count);
 		expect(saved).toEqual([]);
 	});
@@ -708,7 +715,7 @@ describe("persona generation through the author panel", () => {
 			}),
 		});
 		h.press(DOWN, DOWN, ENTER);
-		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationPersona"));
+		expect(h.frame()).toContain(t("overlaysModel.personaConfig.destinationPersona", { scope: t("tui.scope.user") }));
 		writeBrief(h.press, "A terse reviewer");
 		h.press(ENTER);
 		await Bun.sleep(0);
@@ -729,7 +736,7 @@ describe("persona generation through the author panel", () => {
 		h.press(DOWN, DOWN, ENTER);
 		expect(h.frame()).toContain(
 			t("overlaysModel.personaConfig.destinationPersonality", {
-				scope: t("overlaysModel.controller.scope.session"),
+				scope: t("tui.scope.session"),
 			}),
 		);
 	});
@@ -752,7 +759,7 @@ describe("persona generation through the author panel", () => {
 			{ generation: generator(async () => "Generated personality.") },
 			{
 				editingScope: () => "session",
-				cycleScope: async () => {
+				loadScope: async () => {
 					cycles++;
 					return structuredClone(doc);
 				},
@@ -807,12 +814,12 @@ describe("persona generation through the author panel", () => {
 	});
 
 	it("rejects restoring a snapshot into another scope or editor variant", () => {
-		let scope = "project";
+		let scope: SettingsFileScope = "project";
 		const scoped = makeOverlay({ entries: [entry("work")] }, "personality", {}, { editingScope: () => scope });
 		const projectList = scoped.overlay.navigationSnapshot();
 		scope = "session";
 		const reason = t("overlaysModel.personaConfig.historyOtherScope", {
-			scope: t("overlaysModel.controller.scope.project"),
+			scope: t("tui.scope.project"),
 		});
 		expect(scoped.overlay.menuHistoryBlockedReason(projectList)).toBe(reason);
 		scoped.overlay.restoreNavigation({ ...projectList, doc: { entries: [entry("leaked")] }, dirty: true });
@@ -842,7 +849,8 @@ describe("persona generation through the author panel", () => {
 			"live",
 			{ generation: generator(async () => "unused") },
 			{
-				cycleScope: async () => {
+				editingScope: () => "project",
+				loadScope: async () => {
 					cycles++;
 					return structuredClone(doc);
 				},
@@ -926,7 +934,7 @@ describe("standalone personality editor", () => {
 	it("uses personality chrome, saves separately from apply and cycles scopes", async () => {
 		const doc = { entries: [entry("friendly", { builtin: true }), entry("work")], active: "friendly" };
 		let applied = "";
-		let scope = "project";
+		let scope: SettingsFileScope = "project";
 		const h = makeOverlay(
 			doc,
 			"personality",
@@ -936,9 +944,9 @@ describe("standalone personality editor", () => {
 					applied = next.active ?? "";
 					return "applied";
 				},
-				scopeLabel: () => scope,
-				cycleScope: async () => {
-					scope = "session";
+				editingScope: () => scope,
+				loadScope: async next => {
+					scope = next;
 					return structuredClone(doc);
 				},
 			},
@@ -954,7 +962,7 @@ describe("standalone personality editor", () => {
 		expect(applied).toBe("work");
 		h.press("\x13");
 		await Bun.sleep(0);
-		expect(h.frame()).toContain("session");
+		expect(h.overlay.navigationSnapshot().scope).toBe("session");
 	});
 	it("asks only for the clone name and opens the multiline editor with copied content", async () => {
 		let requested = "";
@@ -979,6 +987,237 @@ describe("standalone personality editor", () => {
 		expect(doc.entries[1]?.content).toBe("First line\nSecond line");
 		expect(h.frame()).toContain("First line");
 		expect(h.frame()).toContain("Second line");
+	});
+});
+
+describe.each(["persona", "personality"] as const)("%s scope strip", variant => {
+	it("cycles in Settings order without entering the pane-navigation focus order", async () => {
+		let scope: SettingsFileScope = "global";
+		const doc = { entries: [entry("work")] };
+		let onRender: (() => void) | undefined;
+		const h = makeOverlay(
+			doc,
+			variant,
+			{},
+			{
+				editingScope: () => scope,
+				requestRender: () => onRender?.(),
+				loadScope: async next => {
+					scope = next;
+					return { entries: [entry(`only-${next}`)] };
+				},
+			},
+		);
+		const scopeLine = h.overlay.render(80)[1]!;
+		expect(scopeLine.indexOf(t("tui.scope.user"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.project")));
+		expect(scopeLine.indexOf(t("tui.scope.project"))).toBeLessThan(scopeLine.indexOf(t("tui.scope.session")));
+		const cx = {
+			cols: 80,
+			dark: true,
+			reduceMotion: true,
+			supports: () => true,
+			feature: () => false,
+		};
+		const described = h.overlay.describe(cx);
+		expect(described?.c?.[1]).toMatchObject({
+			k: "row",
+			key: "scope",
+			c: [
+				{ k: "text" },
+				{
+					k: "tabs",
+					p: {
+						active: "global",
+						items: [{ id: "global" }, { id: "project" }, { id: "session" }],
+					},
+				},
+			],
+		});
+		expect(described?.c?.[2]).toMatchObject({ k: "rule" });
+		h.press("?");
+		expect(h.overlay.describe(cx)).toMatchObject({ k: "card", p: { role: "omp.menu.vim-help" } });
+		h.press("\x1b");
+		expect(h.overlay.describe(cx)?.c?.[1]).toMatchObject({ key: "scope" });
+		h.press("\t");
+		expect(h.overlay.navigationSnapshot().previewFocused).toBe(true);
+		expect(h.overlay.navigationSnapshot().scope).toBe("global");
+		h.press("\x1b[Z", "\x1b[A", "\x1b[C");
+		expect(h.overlay.navigationSnapshot().previewFocused).toBe(true);
+		expect(h.overlay.navigationSnapshot().scope).toBe("global");
+		for (const next of ["project", "session", "global"] as const) {
+			const settled = Promise.withResolvers<void>();
+			onRender = () => {
+				if (!h.overlay.blocksMenuHistory && h.overlay.navigationSnapshot().scope === next) settled.resolve();
+			};
+			h.press("\x13");
+			await settled.promise;
+			expect(h.overlay.navigationSnapshot().scope).toBe(next);
+			expect(h.frame()).toContain(`only-${next}`);
+		}
+	});
+
+	it("rejects scope keys while a selected definition is open for editing", () => {
+		let loads = 0;
+		const doc = { entries: [entry("work")] };
+		const h = makeOverlay(
+			doc,
+			variant,
+			{},
+			{
+				editingScope: () => "project",
+				loadScope: async () => {
+					loads++;
+					return { entries: [] };
+				},
+			},
+		);
+		h.press(ENTER, "\x13");
+		expect(loads).toBe(0);
+		expect(h.overlay.navigationSnapshot().scope).toBe("project");
+		expect(h.overlay.navigationSnapshot().context.screen).toBe("detail");
+		h.press(ESC, "\x13");
+		expect(loads).toBe(1);
+	});
+});
+
+it("labels a transcript-less Session persona as temporary settings", () => {
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			temporarySession: true,
+			editingScope: () => "session",
+		},
+	);
+	expect(Bun.stripANSI(h.frame())).toContain(t("overlaysModel.advisorScopes.volatileSessionSettings"));
+});
+
+it("Back cannot restore deleted entries after saving within the same destination", async () => {
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			historyTarget: "same-session",
+			editingScope: () => "session",
+		},
+	);
+	const before = h.overlay.navigationSnapshot();
+	h.press(DELETE, DELETE, "s");
+	await Promise.resolve();
+	expect(h.overlay.blocksMenuHistory).toBe(false);
+	expect(h.saved[0]?.entries).toEqual([]);
+	h.overlay.restoreNavigation(before);
+	h.press("s");
+	expect(h.saved[1]?.entries).toEqual([]);
+});
+
+it("Back preserves ordinary unsaved edits and cannot leave their destination", () => {
+	const h = makeOverlay(
+		{ entries: [entry("work")] },
+		"persona",
+		{},
+		{
+			historyTarget: "same-session",
+			editingScope: () => "session",
+		},
+	);
+	const before = h.overlay.navigationSnapshot();
+	h.press(SPACE);
+	expect(h.overlay.navigationSnapshot().dirty).toBe(true);
+	expect(h.overlay.menuHistoryBlockedReason(undefined)).toBe(t("overlaysModel.personaConfig.historyUnsavedChanges"));
+	h.overlay.restoreNavigation(before);
+	expect(h.overlay.navigationSnapshot()).toMatchObject({ dirty: true, doc: { active: "work" } });
+});
+
+it("removing the active scoped persona saves definitions without explicitly turning the persona off", async () => {
+	const saved = Promise.withResolvers<PersonaConfigDoc>();
+	const h = makeOverlay(
+		{ entries: [entry("work")], active: "work" },
+		"persona",
+		{},
+		{
+			editingScope: () => "project",
+			save: async doc => {
+				saved.resolve(structuredClone(doc));
+				return "saved";
+			},
+		},
+	);
+	h.press(DELETE, DELETE, "s");
+	expect(await saved.promise).toMatchObject({ entries: [], inheritSelection: true });
+});
+
+it("copies an ordinary persona on demand after switching scopes", async () => {
+	let scope: SettingsFileScope = "global";
+	const settled = Promise.withResolvers<void>();
+	const original = entry("work", { mode: "append", inheritToTasks: true });
+	const h = makeOverlay(
+		{ entries: [original] },
+		"persona",
+		{},
+		{
+			editingScope: () => scope,
+			requestRender: () => {
+				if ((scope as SettingsFileScope) === "project" && !h.overlay.blocksMenuHistory) settled.resolve();
+			},
+			loadScope: async next => {
+				scope = next;
+				return { entries: [] };
+			},
+		},
+	);
+	h.press("y", "\x13");
+	await settled.promise;
+	expect(h.overlay.navigationSnapshot().doc.entries).toEqual([]);
+	h.press("p", ENTER);
+	expect(h.overlay.navigationSnapshot().doc.entries).toMatchObject([
+		{ name: "work", mode: "append", content: "work text", inheritToTasks: true },
+	]);
+	expect(h.saved).toHaveLength(0);
+});
+
+it("materializes the origin file when copying a persona from Project to User", async () => {
+	let scope: SettingsFileScope = "project";
+	const original = entry("work", { content: "", path: "prompt.md", sourceKind: "file" });
+	let onRender: (() => void) | undefined;
+	const h = makeOverlay(
+		{ entries: [original] },
+		"persona",
+		{},
+		{
+			editingScope: () => scope,
+			requestRender: () => onRender?.(),
+			loadScope: async next => {
+				scope = next;
+				return { entries: [entry("work", { content: "Different user instructions" })] };
+			},
+			readFileSource: async (path, from) => {
+				expect(path).toBe("prompt.md");
+				expect(from).toBe("project");
+				return "Project instructions";
+			},
+		},
+	);
+	const loaded = Promise.withResolvers<void>();
+	onRender = () => {
+		if (!h.overlay.blocksMenuHistory && scope === "global") loaded.resolve();
+	};
+	h.press("y", "\x1b[115;6u");
+	await loaded.promise;
+	const pasted = Promise.withResolvers<void>();
+	onRender = () => {
+		if (!h.overlay.blocksMenuHistory && h.overlay.navigationSnapshot().context.screen === "name") pasted.resolve();
+	};
+	h.press("p");
+	await pasted.promise;
+	h.press(ENTER);
+	expect(h.overlay.navigationSnapshot().doc.entries[1]).toMatchObject({
+		name: "work-copy",
+		sourceKind: "inline",
+		path: "",
+		content: "Project instructions",
 	});
 });
 

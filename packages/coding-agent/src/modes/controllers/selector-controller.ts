@@ -114,7 +114,7 @@ import type { TurnAct, TurnMessage } from "@oh-my-pi/pi-tui/chat/transcript-acti
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import { inspectSessionLease, SessionInUseError } from "../../session/session-lease";
 import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { artifactsDirectoryFor, SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
@@ -154,6 +154,7 @@ import {
 	savePersonaConfigDoc,
 	sessionPersonaHost,
 } from "../../neopi/persona-config";
+import { personaFeature, sessionPersonaLocation } from "../../neopi/persona";
 import { LIVE_INGEST_DEFAULTS, liveIngestSourceFields } from "../../live/ingest-settings";
 import { createLivePersonaGeneration } from "../../live/persona-generation";
 import {
@@ -200,7 +201,7 @@ import { SessionSelectorComponent, type SessionSelectorOptions } from "@oh-my-pi
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
 import { HookInputComponent } from "@oh-my-pi/pi-tui/overlays/hook-input";
 import { HookSelectorComponent } from "@oh-my-pi/pi-tui/overlays/hook-selector";
-import { BUILTIN_PERSONALITIES, personalityScopeRank } from "../../neopi/personalities";
+import { BUILTIN_PERSONALITIES, isBuiltinPersonality, personalityScopeRank } from "../../neopi/personalities";
 import {
 	currentPersonalityName,
 	personalityAfterDelete,
@@ -937,22 +938,26 @@ export class SelectorController {
 	#capturePersonaTarget(): () => void {
 		const settings = this.ctx.settings;
 		const manager = this.ctx.sessionManager;
-		const cwd = manager.getCwd();
-		const sessionId = manager.getSessionId();
-		const sessionFile = manager.getSessionFile();
-		const sessionSettingsFile = settings.sessionSettingsFile;
+		const target = this.#definitionHistoryTarget();
 		return () => {
 			if (
 				this.ctx.settings !== settings ||
 				this.ctx.sessionManager !== manager ||
-				manager.getCwd() !== cwd ||
-				manager.getSessionId() !== sessionId ||
-				manager.getSessionFile() !== sessionFile ||
-				settings.sessionSettingsFile !== sessionSettingsFile
+				this.#definitionHistoryTarget() !== target
 			) {
 				throw new Error(t("overlaysModel.personaConfig.targetChanged"));
 			}
 		};
+	}
+
+	#definitionHistoryTarget(): string {
+		const manager = this.ctx.sessionManager;
+		return JSON.stringify([
+			manager.getCwd(),
+			manager.getSessionId(),
+			manager.getSessionFile(),
+			this.ctx.settings.sessionSettingsFile,
+		]);
 	}
 
 	#openPersonaEditorMenu(
@@ -993,6 +998,7 @@ export class SelectorController {
 	): Promise<PersonaConfigOverlayComponent> {
 		let scope = initialScope;
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		const cwd = this.ctx.sessionManager.getCwd();
 		const confirm = async (title: string, message: string): Promise<boolean> => {
 			const yes = t("overlaysModel.controller.menu.yes");
@@ -1008,44 +1014,54 @@ export class SelectorController {
 			);
 			return choice === yes;
 		};
-		const load = async (at: SettingsScope): Promise<PersonaConfigDoc> => ({
-			active: currentPersonalityName(this.ctx.settings),
-			entries: [
-				...(await Promise.all(
-					BUILTIN_PERSONALITIES.map(async name => ({
-						name,
-						content: await previewBuiltinPersonality(name, cwd),
-						builtin: true,
-						mode: "replace" as const,
-						sourceKind: "inline" as const,
-						path: "",
-						literal: "",
-						inheritToTasks: false,
-					})),
-				)),
-				...listCustomPersonalitiesForScope(this.ctx.settings, at).map(entry => ({
+		const load = async (at: SettingsScope): Promise<PersonaConfigDoc> => {
+			const own = listCustomPersonalitiesForScope(this.ctx.settings, at);
+			const builtinText = await Promise.all(BUILTIN_PERSONALITIES.map(name => previewBuiltinPersonality(name, cwd)));
+			const entries: PersonaConfigDoc["entries"] = BUILTIN_PERSONALITIES.map((name, index) => {
+				const builtinContent = builtinText[index]!;
+				const override = own.find(entry => entry.name === name);
+				return {
+					name,
+					content: override?.prompt ?? builtinContent,
+					builtinContent,
+					builtin: !override,
+					definitionScope: override?.scope,
+					mode: "replace",
+					sourceKind: "inline",
+					path: "",
+					literal: "",
+					inheritToTasks: false,
+				};
+			});
+			for (const entry of own) {
+				if (isBuiltinPersonality(entry.name)) continue;
+				entries.push({
 					name: entry.name,
 					originalName: entry.name,
 					definitionScope: entry.scope,
 					content: entry.prompt,
-					mode: "replace" as const,
-					sourceKind: "inline" as const,
+					mode: "replace",
+					sourceKind: "inline",
 					path: "",
 					literal: "",
 					inheritToTasks: false,
-				})),
-			],
-		});
+				});
+			}
+			return { active: currentPersonalityName(this.ctx.settings), entries };
+		};
 		const save = async (doc: PersonaConfigDoc): Promise<string> => {
 			validateTarget();
 			const active = currentPersonalityName(this.ctx.settings);
-			const next = doc.entries.find(entry => entry.name === active);
+			const next = doc.entries.find(entry => entry.name === active && !entry.builtin);
 			const effective = listCustomPersonalities(this.ctx.settings).find(entry => entry.name === active);
-			if (effective && personalityScopeRank(scope) >= personalityScopeRank(effective.scope)) {
+			if (
+				(!effective && next) ||
+				(effective && personalityScopeRank(scope) >= personalityScopeRank(effective.scope))
+			) {
 				const candidate =
 					next?.content ??
 					personalityAfterDelete(this.ctx.settings, scope, active) ??
-					(await previewBuiltinPersonality("default", cwd));
+					(await previewBuiltinPersonality(isBuiltinPersonality(active) ? active : "default", cwd));
 				const impact = await personalityCacheImpact(this.ctx.session, candidate);
 				if (
 					impact &&
@@ -1088,9 +1104,8 @@ export class SelectorController {
 					settings: this.ctx.settings,
 					author: this.#authorGenerationDeps(false),
 					templates: this.ctx.session.promptTemplates,
-					sessionId: this.ctx.session.sessionId,
+					location: sessionPersonaLocation(this.ctx.sessionManager),
 					sessionProvider: () => this.ctx.session.model?.provider,
-					cwd,
 					variant: "personality",
 				}),
 			},
@@ -1112,7 +1127,8 @@ export class SelectorController {
 					const name = doc.active ?? "none";
 					const entry = doc.entries.find(item => item.name === name);
 					if (!entry) throw new Error(t("overlaysModel.controller.personality.select_first"));
-					const impact = await personalityCacheImpact(this.ctx.session, entry.content);
+					const effectiveEntry = listCustomPersonalities(this.ctx.settings).find(item => item.name === name);
+					const impact = await personalityCacheImpact(this.ctx.session, effectiveEntry?.prompt ?? entry.content);
 					if (
 						impact &&
 						!(await confirm(
@@ -1148,16 +1164,13 @@ export class SelectorController {
 					),
 				preview: async entry => (await this.ctx.session.previewPersonalityPrompt(entry.content)).join("\n\n"),
 				editingScope: () => scope,
-				scopeLabel: () =>
-					assertTarget
-						? selectorScopeLabel(scope === "global" ? "user" : scope)
-						: ["global", "project", "session"].map(item => (item === scope ? `[${item}]` : item)).join(" / "),
+				historyTarget,
 				...(assertTarget
 					? { returnToSettings: true }
 					: {
-							cycleScope: async () => {
-								const next = scope === "global" ? "project" : scope === "project" ? "session" : "global";
+							loadScope: async next => {
 								const nextDoc = await load(next);
+								validateTarget();
 								scope = next;
 								return nextDoc;
 							},
@@ -1746,6 +1759,7 @@ export class SelectorController {
 		assertTarget?: () => void,
 	): Promise<PersonaConfigOverlayComponent> {
 		const validateTarget = assertTarget ?? this.#capturePersonaTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		const host = sessionPersonaHost(this.ctx.session, {
 			setStatus: (key, text) => this.ctx.setHookStatus(key, text),
 			setWidget: (key, lines) => this.ctx.setHookWidget(key, lines),
@@ -1753,7 +1767,11 @@ export class SelectorController {
 		let selectionScope = initialScope;
 		const selection = (at: SettingsScope) =>
 			scope === "live" ? { settings: this.ctx.settings, scope: at } : undefined;
-		const doc = await loadPersonaConfigDoc(scope, host.sessionId, selection(selectionScope));
+		const load = (at: SettingsScope) =>
+			scope === "live"
+				? loadPersonaConfigDoc(scope, host.sessionId, selection(at))
+				: loadPersonaConfigDoc(scope, host.sessionId, undefined, { ...host, scope: at });
+		const doc = await load(selectionScope);
 		validateTarget();
 		return new PersonaConfigOverlayComponent(
 			this.ctx.ui,
@@ -1765,9 +1783,9 @@ export class SelectorController {
 					settings: this.ctx.settings,
 					author: this.#authorGenerationDeps(false),
 					templates: this.ctx.session.promptTemplates,
-					sessionId: host.sessionId,
+					location: host,
+					definitionScope: () => selectionScope,
 					sessionProvider: () => this.ctx.session.model?.provider,
-					cwd: this.ctx.sessionManager.getCwd(),
 					variant: scope,
 				}),
 				...(scope === "live"
@@ -1794,8 +1812,46 @@ export class SelectorController {
 			{
 				save: async next => {
 					validateTarget();
-					return savePersonaConfigDoc(scope, next, host, selection(selectionScope), validateTarget);
+					const message = await savePersonaConfigDoc(
+						scope,
+						next,
+						host,
+						selection(selectionScope),
+						validateTarget,
+						selectionScope,
+					);
+					if (scope === "persona") {
+						validateTarget();
+						const saved = await load(selectionScope);
+						validateTarget();
+						next.active = saved.active;
+						next.inheritSelection = saved.inheritSelection;
+						for (const entry of next.entries) entry.originalName = entry.name;
+					}
+					return message;
 				},
+				editingScope: () => selectionScope,
+				historyTarget,
+				temporarySession: host.sessionDir === undefined,
+				readFileSource:
+					scope === "persona"
+						? async (path, from) => {
+								validateTarget();
+								const content = await personaFeature().fileInstructions(path, from, host);
+								validateTarget();
+								return content;
+							}
+						: undefined,
+				...(assertTarget
+					? { returnToSettings: true }
+					: {
+							loadScope: async next => {
+								const nextDoc = await load(next);
+								validateTarget();
+								selectionScope = next;
+								return nextDoc;
+							},
+						}),
 				...(scope === "live"
 					? {
 							inherit: async () => {
@@ -1809,28 +1865,6 @@ export class SelectorController {
 									}),
 								};
 							},
-							editingScope: () => selectionScope,
-							scopeLabel: () =>
-								assertTarget
-									? selectorScopeLabel(selectionScope === "global" ? "user" : selectionScope)
-									: ["global", "project", "session"]
-											.map(item => (item === selectionScope ? `[${item}]` : item))
-											.join(" / "),
-							...(assertTarget
-								? { returnToSettings: true }
-								: {
-										cycleScope: async () => {
-											const next =
-												selectionScope === "global"
-													? "project"
-													: selectionScope === "project"
-														? "session"
-														: "global";
-											const nextDoc = await loadPersonaConfigDoc(scope, host.sessionId, selection(next));
-											selectionScope = next;
-											return nextDoc;
-										},
-									}),
 						}
 					: {}),
 				close,
@@ -1944,6 +1978,7 @@ export class SelectorController {
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const assertTarget = this.#capturePersonaTarget();
+		const historyTarget = this.#definitionHistoryTarget();
 		let closed = false;
 		const done = () => {
 			if (closed) return;
@@ -1956,33 +1991,45 @@ export class SelectorController {
 		};
 		let hub: AgentsHubComponent;
 		try {
+			const personaLocation = () => sessionPersonaLocation(this.ctx.session.sessionManager);
+			const deps = createAgentsHubDeps(
+				this.ctx.sessionManager.getCwd(),
+				this.ctx.settings,
+				this.ctx.session.modelRegistry,
+				() => this.ctx.session.effectiveExtensionRoots,
+				activeModelPattern,
+				defaultModelPattern,
+				model => this.ctx.session.effectiveServiceTier(model),
+				{
+					author: this.#authorGenerationDeps(true),
+					assertTarget,
+					sessionProvider: () => this.ctx.session.model?.provider,
+					tools: () => this.ctx.session.getAllToolInfos(),
+					skills: () => this.ctx.session.skills,
+					promptTemplates: () => this.ctx.session.promptTemplates,
+					sessionDir: () => this.ctx.session.getSessionDefinitionsDir(),
+					// Only materialize this manager's own transcript. A different owner must already be on disk.
+					ensureSessionTranscript: async () => {
+						const manager = this.ctx.session.sessionManager;
+						const dir = this.ctx.session.getSessionDefinitionsDir();
+						if (dir !== undefined && dir === artifactsDirectoryFor(manager.getSessionFile()))
+							await manager.ensureDefinitionTranscript();
+					},
+					personaLocation,
+					externalEditor: text => {
+						const env = this.ctx.session.environment.snapshot();
+						const command = getEditorCommand(env);
+						return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
+					},
+				},
+			);
 			hub = await AgentsHubComponent.create(
 				this.ctx.ui,
 				{
-					...createAgentsHubDeps(
-						getProjectDir(),
-						this.ctx.settings,
-						this.ctx.session.modelRegistry,
-						() => this.ctx.session.effectiveExtensionRoots,
-						activeModelPattern,
-						defaultModelPattern,
-						model => this.ctx.session.effectiveServiceTier(model),
-						{
-							author: this.#authorGenerationDeps(true),
-							assertTarget,
-							sessionProvider: () => this.ctx.session.model?.provider,
-							tools: () => this.ctx.session.getAllToolInfos(),
-							skills: () => this.ctx.session.skills,
-							promptTemplates: () => this.ctx.session.promptTemplates,
-							sessionDir: () => this.ctx.session.sessionManager.getArtifactsDir() ?? undefined,
-							externalEditor: text => {
-								const env = this.ctx.session.environment.snapshot();
-								const command = getEditorCommand(env);
-								return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
-							},
-						},
-					),
-					openDefinitionFile: async filePath => {
+					...deps,
+					historyTarget,
+					openDefinitionFile: async (filePath, destinations) => {
+						await deps.assertDefinitionWritable(filePath, destinations);
 						const env = this.ctx.session.environment.snapshot();
 						await withExternalEditor(
 							this.ctx,

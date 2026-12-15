@@ -4125,7 +4125,8 @@
 			"enum": [
 				"bundled",
 				"user",
-				"project"
+				"project",
+				"session"
 			],
 			"type": "string"
 		},

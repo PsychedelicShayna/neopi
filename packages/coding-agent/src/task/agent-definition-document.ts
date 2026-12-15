@@ -34,7 +34,17 @@ export function agentDefinitionMetadata(definition: AgentDefinitionDraft): Recor
 		Object.entries(values).filter(
 			([key, value]) =>
 				value !== undefined &&
-				!["source", "filePath", "disabled", "overrideModel", "prewalkOverride", "advisorOverride"].includes(key),
+				![
+					"source",
+					"filePath",
+					"scope",
+					"plugin",
+					"overriddenBy",
+					"disabled",
+					"overrideModel",
+					"prewalkOverride",
+					"advisorOverride",
+				].includes(key),
 		),
 	);
 }
