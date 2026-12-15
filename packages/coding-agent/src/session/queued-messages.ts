@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
-import type { LiveDelegationDetails } from "../live/delegation-note";
+import type { LiveDelegationDetails } from "../live/handoff-transcript";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, isUserAuthoredMessage, LIVE_DELEGATION_MESSAGE_TYPE, readQueueChipText } from "./messages";
 

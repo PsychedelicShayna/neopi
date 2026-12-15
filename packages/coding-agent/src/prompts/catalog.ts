@@ -168,7 +168,10 @@ import asset157 from "../live/prompts/live-instructions.md" with { type: "text" 
 import asset158 from "../live/prompts/operator-shared-message.md" with { type: "text" };
 import asset159 from "../live/prompts/operator-typed-message.md" with { type: "text" };
 import asset160 from "../live/prompts/subagent-importance.md" with { type: "text" };
-import asset161 from "../live/prompts/voice-agent-note.md" with { type: "text" };
+import liveBackendNotice from "../live/prompts/backend-notice.md" with { type: "text" };
+import liveBackendNoticeEnded from "../live/prompts/backend-notice-ended.md" with { type: "text" };
+import liveDelegationEnvelope from "../live/prompts/delegation-envelope.md" with { type: "text" };
+import liveDelegationResult from "../live/prompts/delegation-result.md" with { type: "text" };
 import livePersonaGenerationSystem from "../live/prompts/generate-persona.md" with { type: "text" };
 import livePersonaGenerationUser from "../live/prompts/generate-persona-user.md" with { type: "text" };
 import personalityGenerationSystem from "../neopi/prompts/generate-personality.md" with { type: "text" };
@@ -3650,16 +3653,69 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
-		id: "live/voice-agent-note.md",
-		relPath: "live/voice-agent-note.md",
-		bundled: asset161,
-		scope: "feature:live/voice-agent-note",
+		id: "live/backend-notice.md",
+		relPath: "live/backend-notice.md",
+		bundled: liveBackendNotice,
+		scope: "feature:live/backend-notice",
 		group: "feature",
-		keys: [{ path: "voice", type: "string", resolution: "session-dependent" }],
-		fixture: { voice: "Example voice" },
+		keys: [],
+		fixture: {},
 		consumerHints: [
-			"packages/coding-agent/src/live/prompts/voice-agent-note.md",
-			"packages/coding-agent/src/live/delegation-note.ts",
+			"packages/coding-agent/src/live/prompts/backend-notice.md",
+			"packages/coding-agent/src/live/controller.ts",
+		],
+	},
+	{
+		id: "live/backend-notice-ended.md",
+		relPath: "live/backend-notice-ended.md",
+		bundled: liveBackendNoticeEnded,
+		scope: "feature:live/backend-notice-ended",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: [
+			"packages/coding-agent/src/live/prompts/backend-notice-ended.md",
+			"packages/coding-agent/src/live/controller.ts",
+		],
+	},
+	{
+		id: "live/delegation-envelope.md",
+		relPath: "live/delegation-envelope.md",
+		bundled: liveDelegationEnvelope,
+		scope: "feature:live/delegation-envelope",
+		group: "feature",
+		keys: [
+			{ path: "input", type: "string", resolution: "session-dependent" },
+			{ path: "delta", type: "string", required: false, resolution: "session-dependent" },
+			{ path: "userdelta", type: "string", required: false, resolution: "session-dependent" },
+			{ path: "agentdelta", type: "string", required: false, resolution: "session-dependent" },
+		],
+		fixture: {
+			input: "Fix the build",
+			delta: "user: Fix the build\nassistant: Handing that off.",
+			userdelta: "user: Fix the build",
+			agentdelta: "assistant: Handing that off.",
+		},
+		consumerHints: [
+			"packages/coding-agent/src/live/prompts/delegation-envelope.md",
+			"packages/coding-agent/src/live/handoff-transcript.ts",
+		],
+	},
+	{
+		id: "live/delegation-result.md",
+		relPath: "live/delegation-result.md",
+		bundled: liveDelegationResult,
+		scope: "feature:live/delegation-result",
+		group: "feature",
+		keys: [
+			{ path: "cancelled", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "already", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "pending", type: "boolean", required: false, resolution: "session-dependent" },
+		],
+		fixture: { cancelled: true },
+		consumerHints: [
+			"packages/coding-agent/src/live/prompts/delegation-result.md",
+			"packages/coding-agent/src/live/controller.ts",
 		],
 	},
 	{

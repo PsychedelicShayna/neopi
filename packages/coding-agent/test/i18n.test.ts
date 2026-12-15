@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import { cfgLiveDelegationTiming } from "../src/live/settings";
 import * as i18n from "@oh-my-pi/pi-utils/i18n";
 import { getCatalog, getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
@@ -107,6 +108,7 @@ function settingsWithVisibleGates(backend: "hindsight" | "mnemopi"): Settings {
 	cfgRetryUsageAwareFallback.set(settings, true);
 	cfgPlanEnabled.set(settings, true);
 	cfgPlanAutosave.set(settings, true);
+	cfgLiveDelegationTiming.set(settings, "after-speech");
 	return settings;
 }
 

@@ -29,6 +29,7 @@ import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEffortPolicyMode } from "./effort-policy";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
+import { cfgLiveDelegationTiming } from "../live/settings";
 
 /** A condition follows its panel's settings owner; an uninitialized default proxy stays hidden. */
 function whenSettings(test: (settings: Settings) => boolean): (scope: Settings) => boolean {
@@ -52,6 +53,7 @@ const CONDITIONS: Record<string, (scope: Settings) => boolean> = {
 	planAutosaveEnabled: whenSettings(s => cfgPlanEnabled.get(s) && cfgPlanAutosave.get(s)),
 	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
 	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
+	liveAfterSpeech: whenSettings(s => cfgLiveDelegationTiming.get(s) === "after-speech"),
 };
 
 const DESCRIPTION_VALUES = {

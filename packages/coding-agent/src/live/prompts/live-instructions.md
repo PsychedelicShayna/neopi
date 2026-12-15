@@ -31,9 +31,9 @@ Returned context:
 Rules of the NeoPi live client. They apply regardless of persona and take precedence over conflicting persona text.
 
 Delegation provenance:
-- The client delivers {{firstName}}'s transcribed words to the main agent verbatim. The text you put in a delegation is delivered separately, in a field labeled as authored by the voice agent. Use it for your own question, clarification, opinion, or context the main agent needs (for example when {{firstName}} is answering a question you asked). NEVER restate {{firstName}}'s words there. Leave it empty when you have nothing of your own to add.
+- The client delivers {{firstName}}'s transcribed words to the main agent verbatim, together with the recent spoken exchange. Text you put in a delegation is never delivered; a delegation only hands off {{firstName}}'s words.
 - You MAY speak to {{firstName}} and create a delegation in the same turn: answer what is yours to answer, and hand the rest off.
-- To ask the main agent something of your own while no utterance of {{firstName}} is pending, create a delegation whose text is only your question. The client delivers it as a non-interrupting note; the main agent's answer returns as an `"Agent Final Message"`.
+- A result labeled `"Delegation Cancelled"` or `"Nothing Delegated"` means the main agent received nothing from that delegation. Do not claim it did.
 
 Returned context labels:
 - Context beginning with `Crew relay from <name> to <name>:`: an exchange between two of the main agent's crew members. Same handling as a crew report, attributed to the sender.

@@ -34,8 +34,9 @@ import { removeSyncWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-util
 import { type LiveDelegationDelivery, LiveSessionController } from "../src/live/controller";
 import type { LiveClientMessage, LiveServerEvent } from "../src/live/protocol";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
-import { buildLiveDelegationMessage, type LiveDelegationDetails } from "../src/live/delegation-note";
+import type { LiveDelegationDetails } from "../src/live/handoff-transcript";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import * as fileMentionsModule from "../src/utils/file-mentions";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "../src/modes/types";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -274,7 +275,7 @@ describe("AgentSession queued steer delivery", () => {
 	);
 
 	it.each(["steer", "followUp"] as const)(
-		"restores queued vocal %s text on Esc without voice-agent prose",
+		"restores queued vocal %s text on Esc without the envelope markup",
 		async mode => {
 			const { session } = await createSession([{ content: ["active answer"], delayMs: 1_000 }]);
 			const streaming = Promise.withResolvers<void>();
@@ -284,11 +285,9 @@ describe("AgentSession queued steer delivery", () => {
 			const run = session.prompt("existing task").catch(() => {});
 			try {
 				await withTimeout(streaming.promise, 2_000, "Active response did not start");
-				const { content, details } = buildLiveDelegationMessage(
-					"canonical operator request",
-					"Iris routing prose",
-					true,
-				);
+				const details: LiveDelegationDetails = { operator: "canonical operator request" };
+				const content =
+					"<realtime_delegation>\n  <input>canonical operator request</input>\n</realtime_delegation>";
 				const delivery = session.sendCustomMessageWithReceipt(
 					{ customType: LIVE_DELEGATION_MESSAGE_TYPE, content, details, display: true, attribution: "agent" },
 					{ triggerTurn: true, deliverAs: mode, steeringInterruptMode: "wait" },
@@ -312,10 +311,14 @@ describe("AgentSession queued steer delivery", () => {
 		},
 	);
 
-	it("dequeues only canonical operator speech and leaves voice-only provenance unrestorable", async () => {
+	it("dequeues only canonical operator speech and leaves a historical voice-only note unrestorable", async () => {
 		const { session } = await createSession([]);
-		const operator = buildLiveDelegationMessage("spoken request", "Iris routing prose", true);
-		const note = buildLiveDelegationMessage("", "Iris question", true);
+		const operator = { content: "spoken request", details: { operator: "spoken request" } };
+		// Sessions recorded before voice notes were removed carry these note-only handoffs.
+		const note = {
+			content: "<voice-agent-note>\nIris question\n</voice-agent-note>",
+			details: { operator: "", voice: "Iris question", noteId: "legacy-note" },
+		};
 		session.agent.followUp({
 			role: "custom",
 			customType: LIVE_DELEGATION_MESSAGE_TYPE,
@@ -2167,5 +2170,361 @@ describe("AgentSession queued steer delivery", () => {
 				expect(session.agent.hasQueuedMessages()).toBe(false);
 			});
 		}
+	});
+
+	describe("live-mode notice", () => {
+		const NOTICE = "**Live mode started:**";
+		function liveController(
+			target: AgentSession,
+			onEvent: (fire: (event: LiveServerEvent) => void) => void,
+			teardown: {
+				recorderStopped?: () => void;
+				closed?: () => void;
+				sent?: (message: LiveClientMessage) => void;
+			} = {},
+		) {
+			return new LiveSessionController({
+				session: target,
+				liveModeNotice: () => true,
+				extractAssistantText: () => "",
+				callbacks: { onPhase() {}, onLevels() {}, onTranscript() {}, onTerminal() {} },
+				createTransport: options => {
+					onEvent(options.callbacks.onEvent);
+					return {
+						async connect() {},
+						async send(message: LiveClientMessage) {
+							teardown.sent?.(message);
+						},
+						async close() {
+							teardown.closed?.();
+						},
+						async setMuted() {},
+						pushAudio: () => true,
+					};
+				},
+				createRecorder: () => ({ stop: () => teardown.recorderStopped?.() }),
+			});
+		}
+		/** Resolves once the live-mode notice's receipt is accepted (queued, or appended when idle). */
+		function noticeAccepted(target: AgentSession): Promise<void> {
+			const original = target.sendCustomMessageWithReceipt.bind(target);
+			const accepted = Promise.withResolvers<void>();
+			vi.spyOn(target, "sendCustomMessageWithReceipt").mockImplementation((message, options) => {
+				const receipt = original(message, options);
+				const customType = typeof message === "string" ? undefined : message.customType;
+				if (customType === "live-mode-notice")
+					receipt.accepted.then(
+						() => accepted.resolve(),
+						() => {},
+					);
+				return receipt;
+			});
+			return accepted.promise;
+		}
+		const requestText = (mock: MockModel, index: number) => JSON.stringify(mock.calls[index]?.context.messages ?? []);
+		const noticeCount = (text: string) => text.split(NOTICE).length - 1;
+
+		it("tells the agent the call ended once the start notice is in its context", async () => {
+			const { session, mock } = await createSession([{ content: ["hello back"] }]);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			// Idle, the notice is appended straight into context once accepted.
+			for (let i = 0; i < 50 && !session.messages.some(message => message.role === "custom"); i++) {
+				await Promise.resolve();
+			}
+			await controller.stop();
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(0);
+			await session.prompt("hello");
+			expect(mock.calls).toHaveLength(1);
+			const request = requestText(mock, 0);
+			expect(noticeCount(request)).toBe(1);
+			expect(request).toContain("**Live mode ended:**");
+		});
+
+		it("sends neither notice when the call stops before the start notice was accepted", async () => {
+			const { session, mock } = await createSession([{ content: ["hello back"] }]);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await controller.stop();
+			await session.waitForIdle();
+			await session.prompt("hello");
+			const request = requestText(mock, 0);
+			expect(noticeCount(request)).toBe(0);
+			expect(request).not.toContain("**Live mode ended:**");
+		});
+
+		it("withdraws a notice the agent never saw when the call ends during a run", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			// The notice is really queued for the next turn before the call ends.
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			await controller.stop();
+			release.resolve();
+			await run;
+			await session.waitForIdle();
+			await session.prompt("anything else");
+			const request = requestText(mock, mock.calls.length - 1);
+			expect(noticeCount(request)).toBe(0);
+			expect(request).not.toContain("**Live mode ended:**");
+		});
+
+		it("withdraws a notice a prompt reserved while still preparing its attachments", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				{ content: ["read it"] },
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			release.resolve();
+			await run;
+			await session.waitForIdle();
+			const file = path.join(tempDir, "attached.txt");
+			fs.writeFileSync(file, "attached text");
+			const preparing = Promise.withResolvers<void>();
+			const attach = Promise.withResolvers<void>();
+			const original = fileMentionsModule.generateFileMentionMessages;
+			vi.spyOn(fileMentionsModule, "generateFileMentionMessages").mockImplementation(async (...args) => {
+				preparing.resolve();
+				await attach.promise;
+				return original(...args);
+			});
+			const prompt = session.prompt(`look at @${file}`);
+			await withTimeout(preparing.promise, 2_000, "Attachments were not prepared");
+			await controller.stop();
+			attach.resolve();
+			await prompt;
+			const request = requestText(mock, mock.calls.length - 1);
+			expect(request).toContain("attached text");
+			expect(noticeCount(request)).toBe(0);
+			expect(request).not.toContain("**Live mode ended:**");
+		});
+
+		/** In the model's final request, every "started" is followed by an "ended". */
+		function endsAfterStart(request: string): boolean {
+			const started = request.lastIndexOf(NOTICE);
+			return started < 0 || request.indexOf("**Live mode ended:**", started) > started;
+		}
+
+		it("announces the end when the hidden next-turn path took the notice before the call ended", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const hiddenEntered = Promise.withResolvers<void>();
+			const hiddenRelease = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				async () => {
+					hiddenEntered.resolve();
+					await hiddenRelease.promise;
+					return { content: ["noted"] };
+				},
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			// A waking hidden next-turn message drains the queue, notice included, after the run.
+			session.sendCustomMessage(
+				{ customType: "test-wake", content: "wake up", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			release.resolve();
+			// The run awaits its post-prompt hidden turn, so stop while that turn is in flight.
+			await withTimeout(hiddenEntered.promise, 2_000, "Hidden prompt did not run");
+			expect(noticeCount(requestText(mock, 1))).toBe(1);
+			try {
+				await controller.stop();
+			} finally {
+				hiddenRelease.resolve();
+			}
+			await run;
+			await session.waitForIdle();
+			await session.prompt("anything else");
+			const request = requestText(mock, mock.calls.length - 1);
+			expect(noticeCount(request)).toBe(1);
+			expect(request).toContain("**Live mode ended:**");
+			expect(endsAfterStart(request)).toBe(true);
+		});
+
+		it("announces the end whenever the queued notice can no longer be withdrawn (simulated at the controller boundary)", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+			]);
+			const run = session.prompt("existing task");
+			await withTimeout(entered.promise, 2_000, "Provider was not called");
+			const queued = noticeAccepted(session);
+			const controller = liveController(session, () => {});
+			await controller.start();
+			await withTimeout(queued, 2_000, "Notice was not queued");
+			// A prompt took the queued notice and committed (for example, while it waits behind an
+			// autonomous run): it is neither queued, reserved nor in context yet.
+			vi.spyOn(session, "withdrawNextTurnMessages").mockReturnValue(false);
+			const sent = session.sendCustomMessageWithReceipt as unknown as { mock: { calls: Array<[unknown]> } };
+			await controller.stop();
+			release.resolve();
+			await run;
+			expect(
+				sent.mock.calls.some(([message]) => (message as { customType?: string }).customType === "live-mode-ended"),
+			).toBe(true);
+		});
+
+		it.each([
+			["malformed", (file: string) => fs.writeFileSync(file, "{{#if}}")],
+			["unreadable", (file: string) => fs.mkdirSync(file)],
+		])("falls back to the bundled live notices and results for a %s override", async (_label, plant) => {
+			const { session } = await createSession([{ content: ["hello back"] }]);
+			vi.spyOn(session.sessionManager, "getCwd").mockReturnValue(tempDir);
+			const dir = path.join(tempDir, ".omp", "builtin-prompts", "live");
+			fs.mkdirSync(dir, { recursive: true });
+			plant(path.join(dir, "backend-notice.md"));
+			plant(path.join(dir, "delegation-result.md"));
+			const sent: LiveClientMessage[] = [];
+			let fire: ((event: LiveServerEvent) => void) | undefined;
+			const controller = liveController(
+				session,
+				onEvent => {
+					fire = onEvent;
+				},
+				{ sent: message => sent.push(message) },
+			);
+			await controller.start();
+			for (let i = 0; i < 50 && !session.messages.some(message => message.role === "custom"); i++) {
+				await Promise.resolve();
+			}
+			expect(JSON.stringify(session.messages)).toContain(NOTICE);
+			fire?.({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id: "empty", content: [] },
+			});
+			for (let i = 0; i < 50 && !sent.some(message => message.type === "delegation.context.append"); i++) {
+				await Promise.resolve();
+			}
+			expect(JSON.stringify(sent)).toContain("Nothing Delegated");
+			await controller.stop();
+		});
+
+		it("tears the call down even when the end notice override cannot be read", async () => {
+			const { session } = await createSession([{ content: ["hello back"] }]);
+			vi.spyOn(session.sessionManager, "getCwd").mockReturnValue(tempDir);
+			// A directory where the override file should be: reading it throws EISDIR.
+			fs.mkdirSync(path.join(tempDir, ".omp", "builtin-prompts", "live", "backend-notice-ended.md"), {
+				recursive: true,
+			});
+			let recorderStopped = 0;
+			let closed = 0;
+			const controller = liveController(session, () => {}, {
+				recorderStopped: () => recorderStopped++,
+				closed: () => closed++,
+			});
+			await controller.start();
+			for (let i = 0; i < 50 && !session.messages.some(message => message.role === "custom"); i++) {
+				await Promise.resolve();
+			}
+			expect(session.messages.some(message => message.role === "custom")).toBe(true);
+			await controller.stop();
+			await controller.stop();
+			expect(recorderStopped).toBe(1);
+			expect(closed).toBe(1);
+		});
+
+		it("reaches the model with the first handoff steered into a run that began before the call", async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["working"] };
+				},
+				{ content: ["handled"] },
+				{ content: ["later"] },
+			]);
+			const run = session.prompt("existing task");
+			let fire: ((event: LiveServerEvent) => void) | undefined;
+			const accepted = Promise.withResolvers<void>();
+			const controller = new LiveSessionController({
+				session,
+				liveModeNotice: () => true,
+				extractAssistantText: () => "",
+				callbacks: {
+					onPhase() {},
+					onLevels() {},
+					onTranscript() {},
+					onTerminal() {},
+					onSpeechSent: () => accepted.resolve(),
+				},
+				createTransport: options => {
+					fire = options.callbacks.onEvent;
+					return {
+						async connect() {},
+						async send() {},
+						async close() {},
+						async setMuted() {},
+						pushAudio: () => true,
+					};
+				},
+				createRecorder: () => ({ stop() {} }),
+			});
+			try {
+				await withTimeout(entered.promise, 2_000, "Provider was not called");
+				await controller.start();
+				expect(mock.calls).toHaveLength(1);
+				fire?.({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+				fire?.({
+					type: "delegation.created",
+					item: { type: "delegation", target: "client", id: "first", content: [] },
+				});
+				await withTimeout(accepted.promise, 2_000, "Handoff was not accepted");
+				release.resolve();
+				await run;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+				const handoffRequest = requestText(mock, 1);
+				expect(handoffRequest).toContain("realtime_delegation");
+				expect(noticeCount(handoffRequest)).toBeGreaterThanOrEqual(1);
+				await session.prompt("anything else");
+				expect(noticeCount(requestText(mock, 2))).toBeGreaterThanOrEqual(1);
+			} finally {
+				release.resolve();
+				await controller.stop();
+				await session.waitForIdle();
+			}
+		});
 	});
 });
