@@ -331,10 +331,12 @@ export async function* iterateWithIdleTimeout<T>(
 				}
 			}
 			let activeTimeoutMs: number | undefined;
+			let timeoutNow = 0;
 			if (awaitingFirstItem) {
 				const deadlineMs = firstItemDeadline();
 				if (deadlineMs !== undefined) {
-					activeTimeoutMs = deadlineMs - Date.now();
+					timeoutNow = Date.now();
+					activeTimeoutMs = deadlineMs - timeoutNow;
 					if (activeTimeoutMs <= 0) {
 						if (!hasPendingLocalWork()) {
 							options.onFirstItemTimeout?.();
@@ -342,11 +344,13 @@ export async function* iterateWithIdleTimeout<T>(
 							throw new AIError.StreamTimeoutError(options.firstItemErrorMessage ?? options.errorMessage);
 						}
 						extendDeadlineForLocalWork();
-						activeTimeoutMs = firstItemDeadline()! - Date.now();
+						timeoutNow = Date.now();
+						activeTimeoutMs = firstItemDeadline()! - timeoutNow;
 					}
 				}
 			} else if (options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0) {
-				activeTimeoutMs = options.idleTimeoutMs - (Date.now() - Math.max(lastProgressAt, localWorkSettledAt()));
+				timeoutNow = Date.now();
+				activeTimeoutMs = options.idleTimeoutMs - (timeoutNow - Math.max(lastProgressAt, localWorkSettledAt()));
 				if (activeTimeoutMs <= 0) {
 					if (!hasPendingLocalWork()) {
 						options.onIdle?.();
@@ -354,6 +358,7 @@ export async function* iterateWithIdleTimeout<T>(
 						throw new AIError.StreamTimeoutError(options.errorMessage);
 					}
 					extendDeadlineForLocalWork();
+					timeoutNow = Date.now();
 					activeTimeoutMs = options.idleTimeoutMs;
 				}
 			}
@@ -371,7 +376,7 @@ export async function* iterateWithIdleTimeout<T>(
 
 			const enforceTimeout = !noTimeoutEnforced && activeTimeoutMs !== undefined && activeTimeoutMs > 0;
 			if (enforceTimeout) {
-				armTimer(Date.now() + activeTimeoutMs!);
+				armTimer(timeoutNow + activeTimeoutMs!);
 				racers.push(timeoutPromise!);
 			}
 			if (abortPromise) {

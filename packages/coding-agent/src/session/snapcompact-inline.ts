@@ -549,6 +549,20 @@ interface InlineContextScan {
 	imagesThroughFirstUser: number;
 }
 
+interface CachedInlineToolResultCandidate {
+	toolCallId: string;
+	toolName: string | undefined;
+	content: unknown;
+	isError: boolean | undefined;
+	details: unknown;
+	shapeKey: string;
+	imageReadResults: boolean;
+	tokenizer: Tokenizer;
+	built: BuiltInlineToolResultCandidate;
+}
+
+const inlineToolResultCandidateCache = new WeakMap<InlineMessageView, CachedInlineToolResultCandidate>();
+
 /**
  * One pass over the outgoing history, stamping each tool result with the
  * images that precede it so the planner can decide from the prefix alone.
@@ -559,6 +573,7 @@ function scanInlineContext(
 	tokenizer: Tokenizer,
 	shape: snapcompact.Shape,
 	imageReadResults: boolean,
+	shapeKey = JSON.stringify(shape),
 ): InlineContextScan {
 	const toolResults: InlineContextScan["toolResults"] = [];
 	let images = 0;
@@ -572,17 +587,50 @@ function scanInlineContext(
 			imagesThroughFirstUser = images;
 		}
 		if (!renderToolResults || message.role !== "toolResult" || typeof message.toolCallId !== "string") continue;
-		const built = buildInlineToolResultCandidate(
-			message.toolCallId,
-			message.toolName,
-			message.content,
-			message.isError,
-			message.details,
-			images,
-			tokenizer,
-			shape,
-			imageReadResults,
-		);
+		const cached = inlineToolResultCandidateCache.get(message);
+		let built: BuiltInlineToolResultCandidate;
+		if (
+			cached &&
+			cached.toolCallId === message.toolCallId &&
+			cached.toolName === message.toolName &&
+			cached.content === message.content &&
+			cached.isError === message.isError &&
+			cached.details === message.details &&
+			cached.shapeKey === shapeKey &&
+			cached.imageReadResults === imageReadResults &&
+			cached.tokenizer === tokenizer
+		) {
+			built =
+				cached.built.candidate.imagesThrough === images
+					? cached.built
+					: {
+							...cached.built,
+							candidate: { ...cached.built.candidate, imagesThrough: images },
+						};
+		} else {
+			built = buildInlineToolResultCandidate(
+				message.toolCallId,
+				message.toolName,
+				message.content,
+				message.isError,
+				message.details,
+				images,
+				tokenizer,
+				shape,
+				imageReadResults,
+			);
+			inlineToolResultCandidateCache.set(message, {
+				toolCallId: message.toolCallId,
+				toolName: message.toolName,
+				content: message.content,
+				isError: message.isError,
+				details: message.details,
+				shapeKey,
+				imageReadResults,
+				tokenizer,
+				built,
+			});
+		}
 		toolResults.push({ ...built, index });
 	}
 	return {
@@ -756,6 +804,7 @@ export class SnapcompactInlineTransformer {
 	/** Rendered tool-result frames keyed by toolCallId. */
 	#toolCache = new Map<string, FrameCacheEntry>();
 	#systemCache?: FrameCacheEntry;
+	#tokenizer?: Tokenizer;
 
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
@@ -780,14 +829,17 @@ export class SnapcompactInlineTransformer {
 
 		const shape = snapcompact.resolveShape(model, options.shape);
 		const shapeKey = JSON.stringify(shape);
-		const tokenizer = new Tokenizer(model);
+		if (!this.#tokenizer || !this.#tokenizer.countsAlike(model)) {
+			this.#tokenizer = new Tokenizer(model);
+		}
+		const tokenizer = this.#tokenizer;
 		const imageLimit = snapcompact.providerImageBudget(model);
 		const messages = [...context.messages];
 
 		// Tool-result candidates (in order) for the planner, plus the text/index
 		// needed to apply swaps and the live ids for cache eviction.
 		const imageReadResults = snapcompact.readerImagesReadResults(model);
-		const scan = scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
+		const scan = scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults, shapeKey);
 		const targets = new Map(scan.toolResults.map(built => [built.candidate.id, built]));
 
 		let systemPromptTarget: SystemPromptImageTarget | undefined;

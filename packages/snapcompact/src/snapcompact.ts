@@ -1346,14 +1346,21 @@ function renderableUnicodeChars(chars: readonly string[], font: Shape["font"] | 
 	return supported;
 }
 
-function normalizedInputChars(text: string): string[] {
+const DIM_ON_CODE = 0x000e;
+const DIM_OFF_CODE = 0x000f;
+const NEWLINE_GLYPH_CODE = 0x2588;
+
+function collapseInputText(text: string): string {
 	const stripped = text.includes("\u001b") ? Bun.stripANSI(text) : text;
-	const collapsed = stripped
+	return stripped
 		// A run of pure format chars (BOM is both \s and Cf) vanishes; only a
 		// run containing genuine whitespace separates words.
 		.replace(COLLAPSIBLE, run => (LINE_BREAK.test(run) ? NEWLINE_GLYPH : /[^\p{Cf}]/u.test(run) ? " " : ""))
 		.replace(EDGE_RUNS, "");
-	return [...collapsed];
+}
+
+function normalizedInputChars(text: string): string[] {
+	return [...collapseInputText(text)];
 }
 
 function candidateUnicodeChars(chars: readonly string[]): string[] {
@@ -1379,7 +1386,30 @@ function candidateUnicodeChars(chars: readonly string[]): string[] {
 }
 
 function normalizeWithStats(text: string, options?: NormalizeOptions): NormalizedText {
-	const chars = normalizedInputChars(text);
+	const collapsed = collapseInputText(text);
+	// Fast path for pure ASCII/Latin-1/sentinel text (the overwhelming majority of
+	// code and tool output): avoids splitting into code-point arrays and scanning
+	// Unicode fold/font tables.
+	let fastGraphics = 0;
+	let allSimple = true;
+	for (let i = 0; i < collapsed.length; i++) {
+		const cp = collapsed.charCodeAt(i);
+		if (isAsciiOrLatin1(cp)) {
+			fastGraphics++;
+		} else if (cp !== DIM_ON_CODE && cp !== DIM_OFF_CODE && cp !== NEWLINE_GLYPH_CODE) {
+			allSimple = false;
+			break;
+		}
+	}
+	if (allSimple) {
+		return {
+			text: collapsed.replace(/ +/g, " ").replace(EDGE_RUNS, ""),
+			totalGraphics: fastGraphics,
+			fallbackCount: 0,
+		};
+	}
+
+	const chars = [...collapsed];
 	const font = options?.font ?? options?.shape?.font;
 	const supported = renderableUnicodeChars(candidateUnicodeChars(chars), font);
 	const out: string[] = [];
@@ -1607,6 +1637,39 @@ function paginateCells(text: string, capacity: number, cols: number, wideCells: 
 	return pages;
 }
 
+/** Count pages {@link paginateCells} would emit without allocating char or page arrays. */
+function countGridPages(text: string, capacity: number, cols: number, wideCells: boolean): number {
+	let pages = 0;
+	let cell = 0;
+	let hasCell = false;
+	for (let i = 0; i < text.length; ) {
+		let cp = text.charCodeAt(i);
+		if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+			const next = text.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				cp = ((cp - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+				i += 2;
+			} else {
+				i += 1;
+			}
+		} else {
+			i += 1;
+		}
+		if (cp === DIM_ON_CODE || cp === DIM_OFF_CODE) continue;
+		const w = wideCells && isWideCodePoint(cp) ? 2 : 1;
+		let at = cell;
+		if (w === 2 && cols >= 2 && at % cols === cols - 1) at += 1;
+		if (hasCell && at + w > capacity) {
+			pages++;
+			at = 0;
+		}
+		cell = at + w;
+		hasCell = true;
+	}
+	if (hasCell) pages++;
+	return pages;
+}
+
 /**
  * Greedy word-wrap, no mid-word breaks (hard split only for width+ words) —
  * ported verbatim from `research/exp14_bestgpt.py` `wrap()`. Zero-width dim
@@ -1796,7 +1859,7 @@ export function frames(text: string, options?: Pick<RenderManyOptions, "shape" |
 	const normalized = normalize(text, { shape });
 	const wideCells = usesWideCells(shape);
 	if (shape.columns === 2) return Math.ceil(wrap(normalized, geo.cols, wideCells).length / (2 * geo.rows));
-	return paginateCells(normalized, geo.capacity, geo.cols, wideCells).length;
+	return countGridPages(normalized, geo.capacity, geo.cols, wideCells);
 }
 
 // ============================================================================

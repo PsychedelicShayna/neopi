@@ -366,17 +366,20 @@ export class GeminiHeaderRunDetector {
 	/** Feed a thinking delta. Returns true the first time the run hits the threshold. */
 	push(delta: string): boolean {
 		if (this.#fired || !delta) return false;
-		this.#pending += delta;
-		let nl = this.#pending.indexOf("\n");
+		const pending = this.#pending.length === 0 ? delta : this.#pending + delta;
+		let pos = 0;
+		let nl = pending.indexOf("\n");
 		while (nl !== -1) {
-			const line = this.#pending.slice(0, nl).trim();
-			this.#pending = this.#pending.slice(nl + 1);
+			const line = pending.slice(pos, nl).trim();
+			pos = nl + 1;
 			if (line !== "" && isReasoningSummaryHeader(line) && ++this.#count >= GEMINI_HEADER_RUNAWAY_THRESHOLD) {
+				this.#pending = pending.slice(pos);
 				this.#fired = true;
 				return true;
 			}
-			nl = this.#pending.indexOf("\n");
+			nl = pending.indexOf("\n", pos);
 		}
+		this.#pending = pos === 0 ? pending : pending.slice(pos);
 		return false;
 	}
 
