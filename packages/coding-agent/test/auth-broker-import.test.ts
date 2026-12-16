@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { type AuthBrokerServerHandle, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
-import { getAgentDbPath, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, getAgentDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const ORIGINAL_STDOUT_WRITE = process.stdout.write.bind(process.stdout);
 
@@ -21,10 +21,12 @@ function silenceStdout(): () => string {
 describe("auth-broker import (CLIProxyAPI)", () => {
 	let agentDir = "";
 	let cliproxyDir = "";
+	let previousAgentDir = "";
 	let originalAgentDir: string | undefined;
 	const savedEnv: Record<string, string | undefined> = {};
 
 	beforeEach(async () => {
+		previousAgentDir = getAgentDir();
 		originalAgentDir = process.env.OMP_AGENT_DIR;
 		savedEnv.OMP_AUTH_BROKER_URL = process.env.OMP_AUTH_BROKER_URL;
 		savedEnv.OMP_AUTH_BROKER_TOKEN = process.env.OMP_AUTH_BROKER_TOKEN;
@@ -37,6 +39,7 @@ describe("auth-broker import (CLIProxyAPI)", () => {
 
 	afterEach(async () => {
 		process.stdout.write = ORIGINAL_STDOUT_WRITE;
+		setAgentDir(previousAgentDir);
 		if (originalAgentDir === undefined) delete process.env.OMP_AGENT_DIR;
 		else process.env.OMP_AGENT_DIR = originalAgentDir;
 		await removeWithRetries(agentDir);
@@ -198,6 +201,7 @@ describe("auth-broker import (CLIProxyAPI)", () => {
 
 describe("auth-broker import (broker-routed)", () => {
 	let agentDir = "";
+	let previousAgentDir = "";
 	let brokerAgentDir = "";
 	let cliproxyDir = "";
 	let brokerStore: SqliteAuthCredentialStore | undefined;
@@ -207,6 +211,7 @@ describe("auth-broker import (broker-routed)", () => {
 	const savedEnv: Record<string, string | undefined> = {};
 
 	beforeEach(async () => {
+		previousAgentDir = getAgentDir();
 		savedEnv.OMP_AUTH_BROKER_URL = process.env.OMP_AUTH_BROKER_URL;
 		savedEnv.OMP_AUTH_BROKER_TOKEN = process.env.OMP_AUTH_BROKER_TOKEN;
 		agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-import-client-"));
@@ -228,6 +233,7 @@ describe("auth-broker import (broker-routed)", () => {
 	});
 
 	afterEach(async () => {
+		setAgentDir(previousAgentDir);
 		await handle?.close();
 		brokerStorage?.close();
 		brokerStore?.close();
