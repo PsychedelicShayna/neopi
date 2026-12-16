@@ -85,10 +85,17 @@ const IC = {
 	info: '<circle cx="8" cy="8" r="5.5"/><path d="M8 7.2v3.6M8 5.2v.1"/>',
 	dup: '<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"/><path d="M3 10.5V4.5A1.5 1.5 0 0 1 4.5 3h6"/>',
 };
+const ICON_CACHE = new Map();
 function icon(name, size = 14) {
-	const t = document.createElement("template");
-	t.innerHTML = `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true">${IC[name] || ""}</svg>`;
-	return t.content.firstChild;
+	const key = `${name}:${size}`;
+	let proto = ICON_CACHE.get(key);
+	if (!proto) {
+		const t = document.createElement("template");
+		t.innerHTML = `<svg class="ic" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true">${IC[name] || ""}</svg>`;
+		proto = t.content.firstChild;
+		ICON_CACHE.set(key, proto);
+	}
+	return proto.cloneNode(true);
 }
 const svgEl = (tag, attrs) => {
 	const el = document.createElementNS("http://www.w3.org/2000/svg", tag);

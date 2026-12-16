@@ -14,6 +14,7 @@ import {
 import { parseMixturesDoc } from "./config";
 import { codedMixtureIssue } from "./findings";
 import { checkMixture, type MixtureRegistrationContext } from "./registration";
+import { allowedModels } from "./resolve";
 import { serializeMixturesConfig } from "./toml";
 import type { MixtureIssue } from "./types";
 import { MAX_FILE_BYTES, prepareDocumentPresets } from "./validate";
@@ -113,12 +114,25 @@ function parseDocument(doc: MixturesConfigDoc): ParsedDraft {
 	} catch (error) {
 		return { doc, toml: "", parseDiagnostics: [`cannot serialize mixture draft: ${toError(error).message}`] };
 	}
-	const result = parseText(toml, "draft MIXTURES.toml");
-	const lossy = structure(withoutWarnings(doc)) !== structure(withoutWarnings(result.doc));
-	const parseDiagnostics = result.parseDiagnostics.filter(line => line !== SOURCE_LOSS);
-	if (lossy)
+	let raw: unknown;
+	try {
+		raw = Bun.TOML.parse(toml);
+	} catch (error) {
+		const invalid = `Invalid TOML: ${toError(error).message}`;
+		return { doc: { mixtures: [] }, toml: "", parseDiagnostics: [invalid], invalid };
+	}
+	const roundTripped = parseMixturesDoc(raw, "draft MIXTURES.toml");
+	const parseDiagnostics = [...(roundTripped.warnings ?? [])];
+	const lossy = structure(withoutWarnings(doc)) !== structure(withoutWarnings(roundTripped));
+	if (lossy) {
+		try {
+			toml = serializeMixturesConfig(roundTripped);
+		} catch (error) {
+			parseDiagnostics.push(`Cannot serialize draft: ${toError(error).message}`);
+		}
 		parseDiagnostics.push("Saving would change or omit the fields above; NeoPi cannot store this draft as shown.");
-	return { ...result, parseDiagnostics };
+	}
+	return { doc: roundTripped, toml, parseDiagnostics };
 }
 
 /** What a model member's selector resolved to: `provider/id`, plus the pinned effort when it has one. */
@@ -146,10 +160,12 @@ export function validateMixtureDraft(
 ): MixtureDefinitionReport[] {
 	const names = doc.mixtures.map(mixture => (typeof mixture?.name === "string" ? mixture.name : ""));
 	const presets = prepareDocumentPresets(doc.envelopes, doc.roles);
+	const available = ctx.registry.getAvailable();
+	const isAllowed = allowedModels(ctx, available);
 	return doc.mixtures.map((definition, index) => {
 		const name = names[index]!;
 		try {
-			const { resolved, errors, warnings } = checkMixture(definition, ctx, presets, names);
+			const { resolved, errors, warnings } = checkMixture(definition, ctx, presets, names, available, isAllowed);
 			const runnable = errors.length === 0;
 			const members: Record<string, MixtureMemberResolution> = {};
 			for (const member of Object.values(resolved.members)) {

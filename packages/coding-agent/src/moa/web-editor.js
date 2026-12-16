@@ -1288,11 +1288,24 @@ function render() {
 	if (connect) markTargets();
 	if (dropStaleInputs()) soft();
 }
+let softRetryTimer = null;
 /* soft(): a keystroke (or the harness's answer) changed what is known. Redraw what depends on it,
    but leave the field being typed in alone. */
 function soft() {
 	if (!mix) return render();
-	if (document.querySelector(".nid-edit") || gesture || connect) return setTimeout(soft, 250); // never rebuild cards under a rename or a drag
+	if (document.querySelector(".nid-edit") || gesture || connect) {
+		if (softRetryTimer === null) {
+			softRetryTimer = setTimeout(() => {
+				softRetryTimer = null;
+				soft();
+			}, 250);
+		}
+		return; // never rebuild cards under a rename or a drag
+	}
+	if (softRetryTimer !== null) {
+		clearTimeout(softRetryTimer);
+		softRetryTimer = null;
+	}
 	pruneBad();
 	issues = [...check(), ...serverFindings()];
 	renderGraph();

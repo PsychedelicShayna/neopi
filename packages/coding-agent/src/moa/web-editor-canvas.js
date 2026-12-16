@@ -835,8 +835,11 @@ canvas.addEventListener("pointerdown", ev => {
 });
 canvas.addEventListener("pointermove", ev => {
 	if (!mix) return;
-	const [wx, wy] = toWorld(ev.clientX, ev.clientY);
-	if (connect && (!gesture || gesture.type === "connect")) {
+	const g = gesture;
+	const activeConnect = connect && (!g || g.type === "connect");
+	if (!activeConnect && (!g || g.pointer !== ev.pointerId)) return;
+	if (activeConnect) {
+		const [wx, wy] = toWorld(ev.clientX, ev.clientY);
 		const over =
 			document.elementsFromPoint(ev.clientX, ev.clientY).find(el => el.classList?.contains("node"))?.dataset.id ??
 			null;
@@ -845,13 +848,11 @@ canvas.addEventListener("pointermove", ev => {
 			markTargets();
 			coachConnect(over && refusal(over));
 		}
-		if (gesture) gesture.moved ||= Math.hypot(ev.clientX - gesture.at[0], ev.clientY - gesture.at[1]) > 5;
+		if (g) g.moved ||= Math.hypot(ev.clientX - g.at[0], ev.clientY - g.at[1]) > 5;
 		previewTo(wx, wy);
 		place();
 		return;
 	}
-	const g = gesture;
-	if (!g || g.pointer !== ev.pointerId) return;
 	const dx = ev.clientX - g.at[0],
 		dy = ev.clientY - g.at[1];
 	if (!g.moved && Math.hypot(dx, dy) < 4) return;
@@ -897,7 +898,7 @@ canvas.addEventListener("pointermove", ev => {
 		}
 		place();
 	} else if (g.type === "marquee") {
-		const r = canvas.getBoundingClientRect(),
+		const r = canvasRect(),
 			m = $("marquee");
 		m.hidden = false;
 		Object.assign(m.style, {
@@ -957,7 +958,10 @@ function endGesture(ev) {
 	if (cancelled) return;
 	if (g.type === "node") {
 		if (g.moved) {
-			render();
+			$("nodes")
+				.querySelector(`[data-id="${CSS.escape(g.id)}"]`)
+				?.classList.remove("dragging");
+			place();
 			return;
 		} // positions are view state: moving a card is not an edit
 		if (trial) {

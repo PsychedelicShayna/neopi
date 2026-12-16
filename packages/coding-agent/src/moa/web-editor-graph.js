@@ -803,14 +803,39 @@ function renderGraph() {
 
 /* ── camera ── */
 let camTouched = false;
-function applyCam() {
+let glideTimer = null;
+let cachedZoomOut = null;
+let lastZoomText = "";
+let cachedCanvasRect = null;
+const invalidateCanvasRect = () => {
+	cachedCanvasRect = null;
+};
+if (typeof ResizeObserver !== "undefined" && typeof canvas !== "undefined" && canvas) {
+	new ResizeObserver(invalidateCanvasRect).observe(canvas);
+}
+addEventListener("resize", invalidateCanvasRect);
+const canvasRect = () => (cachedCanvasRect ??= canvas.getBoundingClientRect());
+function cancelGlide() {
+	if (glideTimer !== null) {
+		clearTimeout(glideTimer);
+		glideTimer = null;
+		world.style.transition = "";
+	}
+}
+function applyCam(keepTransition = false) {
+	if (!keepTransition) cancelGlide();
 	world.style.transform = `translate(${cam.x}px,${cam.y}px) scale(${cam.z})`;
 	const s = 24 * cam.z * (cam.z < 0.55 ? 2 : 1);
-	canvas.style.setProperty("--gs", s + "px");
-	canvas.style.setProperty("--gx", (cam.x % s) + "px");
-	canvas.style.setProperty("--gy", (cam.y % s) + "px");
-	const out = $("zoom").querySelector("output");
-	if (out) out.textContent = Math.round(cam.z * 100) + "%";
+	const grid = $("canvas-grid") || canvas;
+	grid.style.setProperty("--gs", s + "px");
+	grid.style.setProperty("--gx", (cam.x % s) + "px");
+	grid.style.setProperty("--gy", (cam.y % s) + "px");
+	if (!cachedZoomOut || !cachedZoomOut.isConnected) cachedZoomOut = $("zoom")?.querySelector("output") ?? null;
+	const pct = Math.round(cam.z * 100) + "%";
+	if (cachedZoomOut && pct !== lastZoomText) {
+		lastZoomText = pct;
+		cachedZoomOut.textContent = pct;
+	}
 }
 /* How much of the canvas the surrounding chrome covers. In a narrow window the inspector sits under the canvas, not beside it. */
 /* The inspector sits beside the canvas while there is room for both next to a pinned list; otherwise under it.
@@ -872,13 +897,15 @@ function fit(animate) {
 	glide(animate);
 }
 function glide(animate) {
+	cancelGlide();
 	if (animate) {
 		world.style.transition = "transform .35s cubic-bezier(.2,.8,.2,1)";
-		setTimeout(() => {
+		glideTimer = setTimeout(() => {
+			glideTimer = null;
 			world.style.transition = "";
 		}, 380);
 	}
-	applyCam();
+	applyCam(!!animate);
 }
 function zoomAt(z, cx, cy) {
 	if (cx === undefined) [cx, cy] = viewCenter();
@@ -910,7 +937,7 @@ function reveal(id) {
 	glide(true);
 }
 const toWorld = (cx, cy) => {
-	const r = canvas.getBoundingClientRect();
+	const r = canvasRect();
 	return [(cx - r.left - cam.x) / cam.z, (cy - r.top - cam.y) / cam.z];
 };
 function flash(id) {
