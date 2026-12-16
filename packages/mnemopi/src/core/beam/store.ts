@@ -13,6 +13,7 @@ import {
 	insertLiveEmbeddings,
 	type StagedEmbedding,
 	scheduleEmbedding,
+	scheduleEmbeddingBatches,
 	vecAvailable,
 	vecInsert,
 } from "./helpers";
@@ -379,12 +380,10 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	const active = currentEmbeddingModel().trim();
 	if (active === "") return;
 
-	// Re-embed in bounded batches so a corpus-wide rebuild never issues one giant
-	// embedding request; each batch is its own tracked background task.
+	// Re-embed sequentially in bounded chunks inside one tracked task so a
+	// resumed corpus rebuild never fires dozens of parallel embedding requests.
 	const rebuild = (items: readonly EmbedItem[]): void => {
-		for (let offset = 0; offset < items.length; offset += EMBED_REBUILD_BATCH) {
-			scheduleEmbedding(beam, items.slice(offset, offset + EMBED_REBUILD_BATCH));
-		}
+		scheduleEmbeddingBatches(beam, items, EMBED_REBUILD_BATCH);
 	};
 
 	// Stop at the first row whose stamped model differs from the active one
@@ -436,6 +435,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 							});
 						}
 					});
+					if (offset + EMBED_REBUILD_BATCH < toEmbed.length) await Bun.sleep(0);
 				}
 
 				transaction(beam.db, () => {

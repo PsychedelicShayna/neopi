@@ -102,12 +102,15 @@ async function handleInit(message: Extract<MnemopiEmbedWorkerInbound, { type: "i
 	}
 }
 
-/** Serve stdin requests concurrently until stdin closes. */
+/** Serve stdin requests serially (except `ping`) until stdin closes. */
 export async function startMnemopiEmbedWorker(): Promise<void> {
 	// Stdout carries reply lines only; library chatter goes to stderr.
 	stdout = claimWorkerStdout();
 	// A native embed can pin the main thread; the watchdog thread still notices a dead daemon.
 	if (process.ppid > 1) startParentWatchdog(process.ppid);
+	// Serialize model loads and ONNX embedding calls so concurrent startup
+	// rebuilds or multiple omp clients cannot multiply active ORT threads.
+	let queue = Promise.resolve();
 	const decoder = new TextDecoder();
 	let buffered = "";
 	for await (const chunk of Bun.stdin.stream()) {
@@ -129,12 +132,18 @@ export async function startMnemopiEmbedWorker(): Promise<void> {
 				case "ping":
 					send({ type: "pong", id: message.id });
 					break;
-				case "init":
-					void handleInit(message);
+				case "init": {
+					const req = message;
+					const run = (): Promise<void> => handleInit(req);
+					queue = queue.then(run, run);
 					break;
-				case "embed":
-					void handleEmbed(message);
+				}
+				case "embed": {
+					const req = message;
+					const run = (): Promise<void> => handleEmbed(req);
+					queue = queue.then(run, run);
 					break;
+				}
 			}
 		}
 	}

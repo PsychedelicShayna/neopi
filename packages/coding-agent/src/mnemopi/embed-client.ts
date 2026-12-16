@@ -6,6 +6,7 @@
  * shares the unit with every omp process, reaps a wedged child (120 s embed
  * bound), and stops it once idle.
  */
+import * as os from "node:os";
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
 import { $env, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
@@ -41,6 +42,10 @@ function mnemopiEmbedOpenSpec(model: MnemopiEmbedModelId, cacheDir: string): Inf
 	const command = resolveWorkerSpawnCmd(MNEMOPI_EMBED_WORKER_ARG);
 	const [application, ...args] = command.cmd;
 	const idleMs = Number($env[MNEMOPI_EMBED_IDLE_MS_ENV]);
+	const threadCap = String(Math.max(1, Math.min(4, os.availableParallelism())));
+	const threadOverlay: Record<string, string> = {};
+	if (!$env.OMP_NUM_THREADS) threadOverlay.OMP_NUM_THREADS = threadCap;
+	if (!$env.ORT_NUM_THREADS) threadOverlay.ORT_NUM_THREADS = threadCap;
 	return {
 		key: mnemopiEmbedUnitKey(model, cacheDir),
 		params: {
@@ -49,7 +54,7 @@ function mnemopiEmbedOpenSpec(model: MnemopiEmbedModelId, cacheDir: string): Inf
 			application: application!,
 			args,
 			cwd: command.cwd ?? process.cwd(),
-			env: inferenceWorkerEnv(),
+			env: inferenceWorkerEnv(threadOverlay),
 			idleMs: idleMs > 0 ? idleMs : undefined,
 		},
 	};
