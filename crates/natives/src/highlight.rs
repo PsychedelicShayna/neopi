@@ -13,8 +13,6 @@ use std::{
 
 use napi::{JsString, Result};
 use napi_derive::napi;
-use omp_shell::rayon_global_pool_available;
-use rayon::prelude::*;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
@@ -624,11 +622,9 @@ pub fn warm_highlighter() -> task::Promise<()> {
 				}
 			}
 		};
-		if rayon_global_pool_available() {
-			WARM_SNIPPETS.par_iter().for_each(warm);
-		} else {
-			WARM_SNIPPETS.iter().for_each(warm);
-		}
+		// Run sequentially on this background blocking worker so post-paint
+		// resume warmup never fans out across every core on Rayon's global pool.
+		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }

@@ -145,7 +145,10 @@ fn check(halt: &impl Cancelled) -> Result<(), Error> {
 
 /// Worker count of a per-file pool and the files it keeps in flight.
 fn pool() -> (usize, usize) {
-	let workers = thread::available_parallelism().map_or(1, NonZero::get);
+	const MAX_SEARCH_WORKERS: usize = 8;
+	let workers = thread::available_parallelism()
+		.map_or(1, NonZero::get)
+		.clamp(1, MAX_SEARCH_WORKERS);
 	(workers, workers * 4)
 }
 

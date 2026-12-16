@@ -111,6 +111,8 @@ pub fn count_tokens(
 			// amortize the pool handoff across enough independent strings.
 			const PARALLEL_BATCH_MIN: usize = 16;
 			Ok(if spans.len() >= PARALLEL_BATCH_MIN && rayon_global_pool_available() {
+				#[cfg(not(target_os = "windows"))]
+				ensure_rayon_pool_capped();
 				spans
 					.par_iter()
 					.map(|span| enc.count(&units[span.clone()]))
@@ -123,4 +125,19 @@ pub fn count_tokens(
 			})
 		},
 	}
+}
+
+/// Lazily cap Rayon's global pool on non-Windows hosts before the first
+/// `par_iter`, avoiding both `dlopen`-time thread-probe deadlocks and uncapped
+/// all-core fan-out on many-core workstations.
+#[cfg(not(target_os = "windows"))]
+fn ensure_rayon_pool_capped() {
+	static INIT: std::sync::Once = std::sync::Once::new();
+	INIT.call_once(|| {
+		const MAX_RAYON_THREADS: usize = 8;
+		let threads = std::thread::available_parallelism()
+			.map_or(1, std::num::NonZeroUsize::get)
+			.clamp(1, MAX_RAYON_THREADS);
+		let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
+	});
 }

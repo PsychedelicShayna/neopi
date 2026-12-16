@@ -365,7 +365,7 @@ impl CpuLlama {
 		// and every barrier waits for the slowest worker (efficiency cores).
 		let threads = std::thread::available_parallelism()
 			.map_or(4, usize::from)
-			.clamp(1, 8);
+			.clamp(1, 4);
 		let pool = rayon::ThreadPoolBuilder::new()
 			.num_threads(threads)
 			.thread_name(|i| format!("pi-smollm-{i}"))
