@@ -66,6 +66,35 @@ const EMPTY_STABLE_RENDER: readonly string[] = [];
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
 
 /**
+ * Shared DefaultTextStyle objects per theme epoch so Markdown's cross-instance
+ * render cache (which keys defaultTextStyle by objectId) hits across assistant
+ * turns and stable-row replays instead of allocating fresh closures per block.
+ */
+let cachedStyleEpoch = -1;
+let cachedProseTextStyle: DefaultTextStyle | undefined;
+let cachedThinkingTextStyle: DefaultTextStyle | undefined;
+const customTextStyleCache = new WeakMap<(text: string) => string, DefaultTextStyle>();
+
+function getSharedThemeStyles(): { prose: DefaultTextStyle; thinking: DefaultTextStyle } {
+	const epoch = getThemeEpoch();
+	if (epoch !== cachedStyleEpoch || !cachedProseTextStyle || !cachedThinkingTextStyle) {
+		cachedStyleEpoch = epoch;
+		cachedProseTextStyle = { color: (value: string) => theme.fg("assistantMessageText", value), proseFg: true };
+		cachedThinkingTextStyle = { color: (value: string) => theme.fg("thinkingText", value), italic: true };
+	}
+	return { prose: cachedProseTextStyle, thinking: cachedThinkingTextStyle };
+}
+
+function getCachedCustomTextStyle(transform: (text: string) => string): DefaultTextStyle {
+	let style = customTextStyleCache.get(transform);
+	if (!style) {
+		style = { color: transform };
+		customTextStyleCache.set(transform, style);
+	}
+	return style;
+}
+
+/**
  * `source` as the runs a native terminal gets: prose, in which every `<img>`
  * line names a source the terminal can load (an absolute path or URL, see
  * {@link resolveEmbedSource}; it draws the tag itself), split around the
@@ -495,9 +524,9 @@ export class AssistantMessageComponent extends Container {
 	 * the active theme), so prose follows theme switches both ways.
 	 */
 	#getProseTextStyle(): DefaultTextStyle | undefined {
-		if (this.#textColorTransform) return { color: this.#textColorTransform };
+		if (this.#textColorTransform) return getCachedCustomTextStyle(this.#textColorTransform);
 		if (typeof theme === "undefined" || !theme.hasColor("assistantMessageText")) return undefined;
-		return { color: (text: string) => theme.fg("assistantMessageText", text), proseFg: true };
+		return getSharedThemeStyles().prose;
 	}
 
 	#getProseTheme(): MarkdownTheme {
@@ -1605,10 +1634,7 @@ export class AssistantMessageComponent extends Container {
 		const md =
 			kind === "text"
 				? new Markdown(text, 1, 0, this.#getProseTheme(), this.#getProseTextStyle(), 0)
-				: new Markdown(text, 1, 0, getMarkdownTheme(), {
-						color: (value: string) => theme.fg("thinkingText", value),
-						italic: true,
-					});
+				: new Markdown(text, 1, 0, getMarkdownTheme(), getSharedThemeStyles().thinking);
 		md.tableLocks = tableLocks;
 		return md;
 	}
