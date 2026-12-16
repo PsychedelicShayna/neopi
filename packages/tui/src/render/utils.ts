@@ -95,7 +95,11 @@ export function padToWidth(text: string, width: number, bgFn?: (s: string) => st
 	if (width <= 0) return bgFn ? bgFn(text) : text;
 	const w = visibleWidth(text);
 	if (w === width) return bgFn ? bgFn(text) : text;
-	const fitted = w < width ? text + padding(width - w) : truncateToWidth(text, width);
+	if (w < width) {
+		const padded = text + padding(width - w);
+		return bgFn ? bgFn(padded) : padded;
+	}
+	const fitted = truncateToWidth(text, width);
 	const drift = width - visibleWidth(fitted);
 	const padded = drift > 0 ? fitted + padding(drift) : fitted;
 	return bgFn ? bgFn(padded) : padded;

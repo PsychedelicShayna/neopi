@@ -62,7 +62,6 @@ import {
 	isOsc66Line,
 	normalizeTerminalOutput,
 	osc66MaxScale,
-	sliceByColumn,
 	truncateToWidth,
 	visibleWidth,
 } from "./utils";
@@ -991,12 +990,12 @@ export class TUI extends Container {
 	 */
 	#lastFrameCostMs = 0;
 	/**
-	 * Cadence of frames a keystroke is waiting on. Pinned at the historical 30 fps regardless of
+	 * Cadence of frames a keystroke is waiting on. Pinned at 60 fps regardless of
 	 * the `tui.maxFps` ceiling (see {@link minFrameIntervalMs}): the ceiling exists to quiet panes
-	 * nobody is typing in, and the one being typed in must echo within a frame.
+	 * nobody is typing in, and active typing or key-repeat navigation should paint smoothly.
 	 */
-	static readonly #INPUT_FRAME_INTERVAL_MS = 1000 / 30;
-	static readonly #INPUT_RENDER_GRACE_MS = TUI.#INPUT_FRAME_INTERVAL_MS;
+	static readonly #INPUT_FRAME_INTERVAL_MS = 1000 / 60;
+	static readonly #INPUT_RENDER_GRACE_MS = 1000 / 30;
 	/**
 	 * Set when the pending render was requested by terminal input, so `#scheduleRender` paces it
 	 * at `#INPUT_FRAME_INTERVAL_MS` instead of the ceiling; cleared when that frame paints.
@@ -1413,6 +1412,7 @@ export class TUI extends Container {
 		}
 		this.terminal.hideCursor();
 		this.#recordHardwareCursorHidden();
+		this.#inputRenderGraceUntilMs = 0;
 		this.requestRender();
 
 		// Return handle for controlling this overlay. onOverlayShown lets the
@@ -1436,6 +1436,7 @@ export class TUI extends Container {
 					this.terminal.hideCursor();
 					this.#recordHardwareCursorHidden();
 				}
+				this.#inputRenderGraceUntilMs = 0;
 				this.requestRender();
 			}
 			dispose?.();
@@ -1475,6 +1476,7 @@ export class TUI extends Container {
 			this.terminal.hideCursor();
 			this.#recordHardwareCursorHidden();
 		}
+		this.#inputRenderGraceUntilMs = 0;
 		this.requestRender();
 	}
 
@@ -3172,8 +3174,10 @@ export class TUI extends Container {
 		}
 		// Ctrl+C/Esc use app-level double-press windows. Give those gestures one
 		// frame to drain queued input before an ordinary repaint; delaying every
-		// key would make idle navigation pay a full frame of latency.
-		if (matchesKey(data, "ctrl+c") || matchesKey(data, "escape")) {
+		// key would make idle navigation pay a full frame of latency. When a
+		// visible overlay owns Escape (closing a menu or clearing search), paint
+		// immediately instead of holding the repaint for 33ms.
+		if (matchesKey(data, "ctrl+c") || (!this.hasOverlay() && matchesKey(data, "escape"))) {
 			this.#inputRenderGraceUntilMs = this.#renderScheduler.now() + TUI.#INPUT_RENDER_GRACE_MS;
 		}
 
@@ -3465,9 +3469,8 @@ export class TUI extends Container {
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = row + i;
 				if (idx < 0 || idx >= result.length) continue;
-				const truncatedOverlayLine =
-					visibleWidth(overlayLines[i]) > width ? sliceByColumn(overlayLines[i], 0, width, true) : overlayLines[i];
-				result[idx] = compositeLineAt(result[idx], truncatedOverlayLine, col, width, termWidth);
+				// `compositeLineAt` already slices `overlayLines[i]` to `width` with strict=true.
+				result[idx] = compositeLineAt(result[idx], overlayLines[i], col, width, termWidth);
 			}
 		}
 		return result;

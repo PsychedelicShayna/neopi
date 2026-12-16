@@ -214,7 +214,11 @@ export class MenuSearchField {
 		this.#input.setValue(value);
 		this.#query = value;
 		if (!compileMenuRegex(value)?.error) this.#preview = value;
-		this.#editor = undefined;
+		if (this.#editor && this.#editor.vimMode === "insert") {
+			this.#editor.setState({ text: value, cursor: { line: 0, col: this.#input.getCursor() }, scrollTop: 0 });
+		} else {
+			this.#editor = undefined;
+		}
 	}
 
 	handleInput(data: string): "edited" | "exited" | "pass" {
@@ -398,7 +402,9 @@ export class MenuViewport {
 				top = selectedIndex;
 				lineOffset = 0;
 			} else {
-				while (top < selectedIndex && rowsBetween(rowCounts, top, selectedIndex + 1) - lineOffset > budget) {
+				let span = rowsBetween(rowCounts, top, selectedIndex + 1);
+				while (top < selectedIndex && span - lineOffset > budget) {
+					span -= Math.max(0, rowCounts[top] ?? 0);
 					top++;
 					lineOffset = 0;
 				}
