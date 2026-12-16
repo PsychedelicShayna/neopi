@@ -954,6 +954,7 @@ export class SettingsSelectorComponent implements Component {
 	 * (`#refreshItems`, `#onSearchSettingChange`); rebuilt lazily by `#setSearchQuery`.
 	 */
 	#searchCorpora: { tab: SettingTab; corpus: FuzzyCorpus<SettingItem> }[] | null = null;
+	#searchMutated = false;
 	#restoringNavigation = false;
 	#externalEditPending = false;
 	#applyPending = false;
@@ -2016,6 +2017,7 @@ export class SettingsSelectorComponent implements Component {
 		if (this.#currentTabId !== "plugins")
 			this.#refreshCurrentTabItems(getSettingsForTab(this.#context.settings.entries, this.#currentTabId));
 		if (this.#searchList) {
+			this.#searchMutated = true;
 			this.#searchCorpora = null;
 			this.#setSearchQuery(this.#searchQuery);
 		}
@@ -2228,6 +2230,7 @@ export class SettingsSelectorComponent implements Component {
 		this.#preSearchTabId = this.#currentTabId;
 		this.#preSearchList = this.#currentList?.navigationSnapshot();
 		this.#searchCorpora = null;
+		this.#searchMutated = false;
 		this.#tools = this.#context.tools?.() ?? [];
 		this.#heldSearchScope = undefined;
 		this.#search.setValue(initialQuery);
@@ -2291,11 +2294,22 @@ export class SettingsSelectorComponent implements Component {
 		this.#heldSearchScope = undefined;
 		this.#searchQuery = query;
 		this.#changedCounts.clear();
+		this.#searchFirstMatch.clear();
+
+		// Empty search drafts render the underlying tab's sectioned list, never the
+		// global search list, so avoid building FuzzyCorpora or ranking all tabs.
+		if (!query.trim()) {
+			this.#searchItems = [];
+			this.#searchList.setItems([]);
+			this.#searchMatchCount = 0;
+			this.#tabs = getSettingsTabs();
+			this.#tabBar.setTabs(this.#tabs, this.#preSearchTabId);
+			return;
+		}
 
 		const counts = new Map<SettingTab, number>();
 		const items: SettingItem[] = [];
 		const tabResults: { tab: SettingTab; matched: SettingItem[]; bestScore: number; order: number }[] = [];
-		this.#searchFirstMatch.clear();
 		let total = 0;
 		this.#searchCorpora ??= SETTING_TABS.map(tab => {
 			const candidates: SettingItem[] = [];
@@ -2372,7 +2386,17 @@ export class SettingsSelectorComponent implements Component {
 		this.#searchMatchCount = 0;
 		this.#tabs = getSettingsTabs();
 		this.#tabBar.setTabs(this.#tabs, targetTab);
-		this.#switchToTab(targetTab);
+		const canReuseList =
+			!this.#searchMutated && targetTab === this.#preSearchTabId && targetTab !== "plugins" && this.#currentList;
+		if (canReuseList) {
+			const keptList = this.#currentList;
+			this.#currentTabId = targetTab;
+			this.#setContent(() => {
+				this.#currentList = keptList;
+			});
+		} else {
+			this.#switchToTab(targetTab);
+		}
 		if (!jumpToSelection && previousList) this.#currentList?.restoreNavigation(previousList);
 		if (selected) {
 			this.#currentList?.selectItem(selected.id);
@@ -2436,6 +2460,7 @@ export class SettingsSelectorComponent implements Component {
 		}
 		// Values feed the searchable text and condition gates may have flipped:
 		// recompute results in place (selection is preserved by item id).
+		this.#searchMutated = true;
 		this.#searchCorpora = null;
 		this.#setSearchQuery(this.#searchQuery);
 	}

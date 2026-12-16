@@ -299,6 +299,7 @@ class TreeList implements Component {
 	#containsActive: Map<TreeSelectorNode, boolean> = new Map();
 	/** Prepared search text per node; rebuilt when the node's label changes. */
 	#searchTextCache = new WeakMap<TreeSelectorNode, { label: string | undefined; text: FuzzyText }>();
+	#hasTextCache = new WeakMap<TreeSelectorNode, boolean>();
 
 	onSelect?: (entryId: string, options: { summarize: boolean }) => void;
 	onCancel?: () => void;
@@ -669,7 +670,11 @@ class TreeList implements Component {
 			// Always show current leaf so active position is visible
 			if (entry.type === "message" && entry.message.role === "assistant" && !isCurrentLeaf) {
 				const msg = entry.message as { stopReason?: string; content?: unknown };
-				const hasText = this.#hasTextContent(msg.content);
+				let hasText = this.#hasTextCache.get(node);
+				if (hasText === undefined) {
+					hasText = this.#hasTextContent(msg.content);
+					this.#hasTextCache.set(node, hasText);
+				}
 				const isErrorOrAborted = msg.stopReason && msg.stopReason !== "stop" && msg.stopReason !== "toolUse";
 				// Only hide if no text AND not an error/aborted message
 				if (!hasText && !isErrorOrAborted) {
