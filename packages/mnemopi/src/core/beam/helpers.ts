@@ -839,3 +839,29 @@ export function scheduleEmbedding(beam: BeamMemoryState, items: readonly EmbedIt
 		void task.finally(() => pending.delete(task));
 	}
 }
+
+/**
+ * Schedule sequential chunked background embeddings as a single tracked task so
+ * startup corpus reconciliation never fires unbounded concurrent embedding batches.
+ */
+export function scheduleEmbeddingBatches(
+	beam: BeamMemoryState,
+	items: readonly EmbedItem[],
+	batchSize: number,
+): void {
+	const cleaned = items.filter(item => item.content.trim() !== "");
+	if (cleaned.length === 0) return;
+	const chunkSize = Math.max(1, Math.trunc(batchSize));
+	const runtimeOptions = getMnemopiRuntimeOptions();
+	const task = withMnemopiRuntimeOptions(runtimeOptions, async () => {
+		for (let offset = 0; offset < cleaned.length; offset += chunkSize) {
+			await runEmbedding(beam, cleaned.slice(offset, offset + chunkSize));
+			if (offset + chunkSize < cleaned.length) await Bun.sleep(0);
+		}
+	});
+	const pending = beam.pendingExtractions;
+	if (pending !== undefined) {
+		pending.add(task);
+		void task.finally(() => pending.delete(task));
+	}
+}
