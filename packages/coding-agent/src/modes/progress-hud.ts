@@ -256,9 +256,20 @@ export class DownloadActivityHud implements Component {
 	/** Last description and the revealed-row signature it was built for. */
 	#native: { node: NativeNode; revision: number; shown: string; locale: Locale } | undefined;
 	#revision = 0;
+	#renderScheduled = false;
+	#disposed = false;
 
 	constructor(requestRender: () => void) {
 		this.#requestRender = requestRender;
+	}
+
+	#scheduleRender(): void {
+		if (this.#renderScheduled || this.#disposed) return;
+		this.#renderScheduled = true;
+		queueMicrotask(() => {
+			this.#renderScheduled = false;
+			if (!this.#disposed) this.#requestRender();
+		});
 	}
 
 	update(activity: DownloadActivity): void {
@@ -268,7 +279,7 @@ export class DownloadActivityHud implements Component {
 		if (!row) {
 			row = { activity, startedAt: now };
 			this.#rows.set(activity.id, row);
-			row.timer = setTimeout(() => this.#requestRender(), DOWNLOAD_REVEAL_MS);
+			row.timer = setTimeout(() => this.#scheduleRender(), DOWNLOAD_REVEAL_MS);
 			row.timer.unref?.();
 		}
 		row.activity = activity;
@@ -284,16 +295,23 @@ export class DownloadActivityHud implements Component {
 				() => {
 					this.#rows.delete(id);
 					this.#revision++;
-					this.#requestRender();
+					this.#scheduleRender();
 				},
 				activity.state === "failed" ? DOWNLOAD_FAILED_RETAIN_MS : DOWNLOAD_DONE_RETAIN_MS,
 			);
 			row.timer.unref?.();
+			this.#scheduleRender();
+			return;
 		}
-		this.#requestRender();
+		// Unrevealed running rows are omitted by `render()` and `describe()`, so
+		// bursty startup step registrations (e.g. dozens of skills) wait for the
+		// reveal timer instead of scheduling one TUI render per step.
+		if (now - row.startedAt >= DOWNLOAD_REVEAL_MS) this.#scheduleRender();
 	}
 
 	dispose(): void {
+		this.#disposed = true;
+		this.#renderScheduled = false;
 		for (const row of this.#rows.values()) clearTimeout(row.timer);
 		this.#rows.clear();
 		this.#revision++;
