@@ -309,8 +309,8 @@ export function isRowPrefix(prefix: readonly string[], rows: readonly string[]):
  * returned array is still caught.
  */
 export class RowPrefixCheck {
-	#prefix: readonly string[] = EMPTY_ROWS;
-	#rows: readonly string[] = EMPTY_ROWS;
+	#prefix: string[] = [];
+	#rows: string[] = [];
 
 	/** Whether `prefix` matches `rows` byte-for-byte from the top. */
 	holds(prefix: readonly string[], rows: readonly string[]): boolean {
@@ -320,11 +320,18 @@ export class RowPrefixCheck {
 		const carried = Math.min(proven.length, prefix.length);
 		let index = 0;
 		while (index < carried && prefix[index] === proven[index] && rows[index] === provenRows[index]) index++;
-		for (; index < prefix.length; index++) {
-			if (prefix[index] !== rows[index]) return false;
+		for (let i = index; i < prefix.length; i++) {
+			if (prefix[i] !== rows[i]) return false;
 		}
-		this.#prefix = prefix.slice();
-		this.#rows = rows.slice(0, prefix.length);
+		// Already proven byte-identical at the exact same length: skip copying.
+		if (index === prefix.length && prefix.length === proven.length) return true;
+		// Update only the changed/appended tail while keeping detached internal copies.
+		proven.length = prefix.length;
+		provenRows.length = prefix.length;
+		for (let i = index; i < prefix.length; i++) {
+			proven[i] = prefix[i]!;
+			provenRows[i] = rows[i]!;
+		}
 		return true;
 	}
 }
@@ -645,7 +652,10 @@ export class TranscriptContainer extends Container {
 
 	/** Whether visible active capacity and live-block memory permit another admission. */
 	canAdmit(rows: number): boolean {
-		const active = this.#entries.filter(entry => entry.state === "active").length;
+		let active = 0;
+		for (let index = this.#frontier; index < this.#entries.length; index++) {
+			if (this.#entries[index]!.state === "active") active++;
+		}
 		return Math.max(0, Math.trunc(rows)) > active && this.#liveCount() < MAX_LIVE_BLOCKS;
 	}
 
