@@ -4369,21 +4369,27 @@ export class ModelRegistry {
 	#contextWindowResolution(model: Model<Api>, now: number): ContextWindowResolution {
 		const memo = (model as TaggedModel)[kContextWindowResolution];
 		if (memo && now < memo.validUntil) return memo;
+		const maximum = resolveMaxContextWindow(model);
 		// Without a maximum or a long-context tier both resolutions are the row
 		// itself; nothing is built, so the resolution never expires.
-		if (resolveMaxContextWindow(model) === undefined && model.cost.longContext?.inputThreshold === undefined) {
-			const standard = this.#resolveContextWindowPolicies(model, false);
+		if (maximum === undefined && model.cost.longContext?.inputThreshold === undefined) {
 			return tagModel(model, kContextWindowResolution, {
-				standard,
-				extended: standard,
+				standard: model,
+				extended: model,
 				tiers: undefined,
 				validUntil: Number.POSITIVE_INFINITY,
 			});
 		}
 		// Measured before the builds: a card falling due mid-build expires the memo at once.
 		const validUntil = nextBuildPriceChange(model.cost, now);
-		const standard = this.#resolveContextWindowPolicies(model, false);
-		const extended = this.#resolveContextWindowPolicies(model, true);
+		// Compute the standard baseline once when a maximum window is advertised so
+		// standard and extended resolutions do not each invoke buildModel(toModelSpec(model)).
+		const standardBaseline =
+			maximum !== undefined && model.contextWindow !== null
+				? (buildModel(toModelSpec(model)).contextWindow ?? model.contextWindow)
+				: undefined;
+		const standard = this.#resolveContextWindowPolicies(model, false, maximum, standardBaseline);
+		const extended = this.#resolveContextWindowPolicies(model, true, maximum, standardBaseline);
 		const standardWindow = standard.contextWindow;
 		const extendedWindow = extended.contextWindow;
 		const tiers =
@@ -4393,14 +4399,17 @@ export class ModelRegistry {
 		return tagModel(model, kContextWindowResolution, { standard, extended, tiers, validUntil });
 	}
 
-	#resolveContextWindowPolicies(model: Model<Api>, extendedContext: boolean): Model<Api> {
-		const maximum = resolveMaxContextWindow(model);
-		if (maximum !== undefined && model.contextWindow !== null) {
+	#resolveContextWindowPolicies(
+		model: Model<Api>,
+		extendedContext: boolean,
+		maximum: number | undefined,
+		standardWindow: number | undefined,
+	): Model<Api> {
+		if (maximum !== undefined && model.contextWindow !== null && standardWindow !== undefined) {
 			// Only extended-window models need a fresh policy baseline: a
 			// materialized cache row may carry an earlier applied window.
 			// Preserve valid standard capacity when an advertised maximum is
 			// smaller, without retaining an obsolete extended window.
-			const standardWindow = buildModel(toModelSpec(model)).contextWindow ?? model.contextWindow;
 			if (extendedContext) {
 				const window = Math.max(standardWindow, maximum);
 				if (window !== model.contextWindow) {
