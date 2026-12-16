@@ -2727,6 +2727,9 @@ export class Settings {
 	/** Directory → basenames whose events should trigger a reload, for every current config source. */
 	#configWatchTargets(): Map<string, Set<string>> {
 		const targets = new Map<string, Set<string>>();
+		// Memoize lstat/readlink across the ~12+ config paths in this pass so
+		// shared ancestor segments (~/.omp/agent, project root) are probed once.
+		const hopCache = new Map<string, { isLink: true; target: string } | { isLink: false } | null>();
 		const addTarget = (dir: string, name: string) => {
 			const names = targets.get(dir);
 			if (names) names.add(name);
@@ -2749,21 +2752,32 @@ export class Settings {
 				}
 				const current = path.join(dir, segment);
 				if (segments.length === 0) addTarget(dir, segment);
-				try {
-					if (fs.lstatSync(current).isSymbolicLink()) {
-						addTarget(dir, segment);
-						if (++hops > MAX_SYMLINK_HOPS) return;
-						const target = fs.readlinkSync(current);
-						if (path.isAbsolute(target)) dir = path.parse(target).root;
-						segments = [...physicalTargetSegments(target), ...segments];
-					} else {
-						dir = current;
+				let cached = hopCache.get(current);
+				if (cached === undefined) {
+					try {
+						if (fs.lstatSync(current).isSymbolicLink()) {
+							cached = { isLink: true, target: fs.readlinkSync(current) };
+						} else {
+							cached = { isLink: false };
+						}
+					} catch {
+						cached = null;
 					}
-				} catch {
+					hopCache.set(current, cached);
+				}
+				if (cached === null) {
 					// Watch the nearest existing parent, even when several
 					// directories or a symlink's referent are missing.
 					addTarget(dir, segment);
 					return;
+				}
+				if (cached.isLink) {
+					addTarget(dir, segment);
+					if (++hops > MAX_SYMLINK_HOPS) return;
+					if (path.isAbsolute(cached.target)) dir = path.parse(cached.target).root;
+					segments = [...physicalTargetSegments(cached.target), ...segments];
+				} else {
+					dir = current;
 				}
 			}
 		};
@@ -2788,8 +2802,9 @@ export class Settings {
 	/** Poll metadata, not config contents: reload only when a source changed or a watch was rearmed. */
 	#recoverFileWatchers(): void {
 		if (!this.#watchingFiles) return;
+		const targets = this.#configWatchTargets();
 		const next = new Map<string, string>();
-		for (const [dir, names] of this.#configWatchTargets()) {
+		for (const [dir, names] of targets) {
 			for (const name of names) {
 				const file = path.join(dir, name);
 				try {
@@ -2805,7 +2820,7 @@ export class Settings {
 			if (this.#watchFingerprints.get(file) !== fingerprint) changed = true;
 		}
 		this.#watchFingerprints = next;
-		this.#syncFileWatchers();
+		this.#syncFileWatchers(targets);
 		if (changed) this.#scheduleWatchReload();
 	}
 
@@ -2813,9 +2828,8 @@ export class Settings {
 	 * Reconcile directory watchers with the current config sources. Watching
 	 * directories (not files) keeps atomic rename-over writes observable.
 	 */
-	#syncFileWatchers(): void {
+	#syncFileWatchers(targets: Map<string, Set<string>> = this.#configWatchTargets()): void {
 		if (!this.#watchingFiles) return;
-		const targets = this.#configWatchTargets();
 		let armed = false;
 		for (const [dir, entry] of this.#fileWatchers) {
 			let current: fs.Stats | undefined;
