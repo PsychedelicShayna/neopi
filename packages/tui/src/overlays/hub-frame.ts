@@ -208,6 +208,7 @@ export class HubFrame {
 	readonly #sidebarBounds: { min: number; max: number };
 	/** Whether narrow layouts may reduce the body floor to keep the sidebar usable. */
 	readonly #preserveSidebar: boolean;
+	#sidebarWidthCache?: { entries: readonly SidebarEntry<string>[]; length: number; width: number };
 	/** Preferred body floor, reduced only as needed to retain sidebar navigation. */
 	readonly #bodyMinWidth: number;
 	#borderColor: "error" | undefined;
@@ -250,16 +251,23 @@ export class HubFrame {
 
 	/** Invalidate the composed layout. */
 	invalidate(): void {
+		this.#sidebarWidthCache = undefined;
 		this.#stack.invalidate();
 	}
 
 	/** Measure labels and annotations within this hub's sidebar width bounds. */
 	sidebarWidth(entries: readonly SidebarEntry<string>[]): number {
+		const cached = this.#sidebarWidthCache;
+		if (cached && cached.entries === entries && cached.length === entries.length) {
+			return cached.width;
+		}
 		let longest = 0;
 		for (const entry of entries) {
 			longest = Math.max(longest, visibleWidth(entry.label) + visibleWidth(entry.annotation ?? "") + 5);
 		}
-		return Math.max(this.#sidebarBounds.min, Math.min(this.#sidebarBounds.max, longest));
+		const width = Math.max(this.#sidebarBounds.min, Math.min(this.#sidebarBounds.max, longest));
+		this.#sidebarWidthCache = { entries, length: entries.length, width };
+		return width;
 	}
 
 	/** Pan the sidebar within the current viewport's bounds. */
