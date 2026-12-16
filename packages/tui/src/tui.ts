@@ -4063,10 +4063,13 @@ export class TUI extends Container {
 			this.#screenImagePlacements.size === 0
 				? this.#movedRowsSequence(width, height, startTop, newTop, preparedHistory, prepared)
 				: undefined;
+		let rewroteAnyRow = false;
 		if (moved !== undefined) {
 			buffer += moved;
+			rewroteAnyRow = true;
 		} else if (diffable || scrollAppend) {
 			if (scrollAppend) {
+				rewroteAnyRow = true;
 				for (let index = 0; index < preparedHistory.lines.length; index++) {
 					buffer += `\x1b[${index + 1};1H${this.#lineRewriteSequence(preparedHistory.rows[index]!, width, index)}`;
 				}
@@ -4085,6 +4088,7 @@ export class TUI extends Container {
 				) {
 					continue;
 				}
+				rewroteAnyRow = true;
 				const current = prepared.rows[index]!;
 				buffer += `\x1b[${newTop + index + 1};1H${this.#lineRewriteSequence(
 					current,
@@ -4095,9 +4099,11 @@ export class TUI extends Container {
 				)}`;
 			}
 			if (this.#providerWindow.length > rows && newTop + rows < height) {
+				rewroteAnyRow = true;
 				buffer += `\x1b[${newTop + rows + 1};1H\x1b[J`;
 			}
 		} else {
+			rewroteAnyRow = true;
 			// This write scrolls when history + viewport overflow the screen; the
 			// terminal pushes the physical top rows into scrollback. Rows above the
 			// old viewport are committed history (correct to push), but old live
@@ -4153,6 +4159,31 @@ export class TUI extends Container {
 			marker !== undefined && rows > 0
 				? this.#targetHardwareCursorState({ row: newTop + Math.min(marker.row, rows - 1), col: marker.col }, height)
 				: null;
+		const previousCursor = this.#hardwareCursorState;
+		const cursorChanged =
+			target === null
+				? previousCursor?.visible === true || this.#parkedViewportOffset !== 0
+				: previousCursor === null ||
+					previousCursor.row !== target.row ||
+					previousCursor.col !== target.col ||
+					previousCursor.visible !== target.visible;
+		if (
+			diffable &&
+			!scrollAppend &&
+			!rewroteAnyRow &&
+			!cursorChanged &&
+			pendingAltExit === "" &&
+			buffer === this.#paintBeginSequence &&
+			this.#providerWindow.length === rows &&
+			replayViewportRows === 0
+		) {
+			this.#providerWindow = mutablePreparedLines;
+			this.#providerPreparedRows = mutablePreparedRows;
+			this.#previousWidth = width;
+			this.#previousHeight = height;
+			this.#resizeReplaySize = undefined;
+			return;
+		}
 		if (target) {
 			buffer += `\x1b[${target.row + 1};${target.col + 1}H${target.visible ? "\x1b[?25h" : "\x1b[?25l"}`;
 			this.#parkedViewportOffset = Math.max(0, target.row - mutableTop);
