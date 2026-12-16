@@ -423,9 +423,13 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 	}
 
 	/** Projects a candidate against an already-running, idle Python kernel. */
-	async shadowPlan(code: string, timeoutMs?: number): Promise<PythonShadowPlan | null> {
+	async shadowPlan(code: string, timeoutMs?: number, includeValues = true): Promise<PythonShadowPlan | null> {
 		const id = Snowflake.next();
-		const frame = await this.requestControl(JSON.stringify({ type: "shadow_plan", id, code }), id, timeoutMs);
+		const payload =
+			includeValues === false
+				? { type: "shadow_plan", id, code, include_values: false }
+				: { type: "shadow_plan", id, code };
+		const frame = await this.requestControl(JSON.stringify(payload), id, timeoutMs);
 		if (
 			frame.type !== "shadow_plan" ||
 			frame.eligible !== true ||

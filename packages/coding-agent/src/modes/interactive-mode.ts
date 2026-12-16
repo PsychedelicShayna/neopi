@@ -2709,7 +2709,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#inspectableSubagentCount = 0;
 	#agentRegistryUnsubscribe?: () => void;
 	#agentRegistrySubscriptionTarget?: AgentHubRegistry;
-	#subagentHudKey = "";
+	#subagentHudPrev: { lines: string[]; order: string[]; toggleRow: number | undefined } | undefined;
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
 	#subagentCostHydratedRoot?: string;
 	#mcpStatusOrder: string[] = [];
@@ -6467,13 +6467,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!view) {
 			const changed = this.subagentContainer.children.length > 0;
 			if (changed) this.subagentContainer.clear();
-			this.#subagentHudKey = "";
+			this.#subagentHudPrev = undefined;
 			return changed;
 		}
 		this.#armSubagentPreviewTick(view.tickMs);
-		const key = JSON.stringify([view.lines, view.order, view.toggleRow]);
-		if (key === this.#subagentHudKey && this.subagentContainer.children.length > 0) return false;
-		this.#subagentHudKey = key;
+		const prev = this.#subagentHudPrev;
+		if (
+			prev &&
+			prev.toggleRow === view.toggleRow &&
+			prev.lines.length === view.lines.length &&
+			prev.order.length === view.order.length &&
+			this.subagentContainer.children.length > 0 &&
+			prev.lines.every((line, idx) => line === view.lines[idx]) &&
+			prev.order.every((entry, idx) => entry === view.order[idx])
+		) {
+			return false;
+		}
+		this.#subagentHudPrev = { lines: view.lines, order: view.order, toggleRow: view.toggleRow };
 		const hud = this.subagentContainer.children[0];
 		if (hud instanceof SubagentHudComponent) hud.update(view.lines, view.order, view.toggleRow);
 		else this.subagentContainer.addChild(new SubagentHudComponent(view.lines, view.order, view.toggleRow));

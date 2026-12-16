@@ -341,6 +341,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				sessionId: namespacePythonSessionId(this.#options.sessionId),
 				kernelOwnerId: this.#options.kernelOwnerId,
 				code,
+				includeValues: this.#snapshot === undefined,
 			});
 			if (projected) {
 				this.#snapshot ??= projected.snapshot.values;

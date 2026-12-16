@@ -575,6 +575,21 @@ def _shadow_call_kind(node: ast.AST, tool_available: bool = True) -> str | None:
     return None
 
 
+_SHADOW_SNAPSHOT_CACHE: tuple[Any, int, dict[str, Any], str] | None = None
+
+
+def _cached_shadow_snapshot() -> tuple[int, dict[str, Any], str]:
+    global _SHADOW_SNAPSHOT_CACHE
+    rev = _STATE.namespace_revision
+    cached = _SHADOW_SNAPSHOT_CACHE
+    if cached is not None and cached[0] is _STATE and cached[1] == rev:
+        return cached[1], cached[2], cached[3]
+    snapshot = _snapshot_user_namespace()
+    digest = _shadow_snapshot_digest(snapshot)
+    _SHADOW_SNAPSHOT_CACHE = (_STATE, rev, snapshot, digest)
+    return rev, snapshot, digest
+
+
 def _emit_shadow_plan(req: dict) -> None:
     rid = str(req.get("id"))
     if _STATE.active_executions != 0:
@@ -589,7 +604,9 @@ def _emit_shadow_plan(req: dict) -> None:
     except SyntaxError:
         _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "incomplete or invalid Python"})
         return
-    snapshot = _snapshot_user_namespace()
+    include_values = req.get("include_values", True) is not False
+    rev, snapshot, digest = _cached_shadow_snapshot()
+    wire_values = snapshot if include_values else {}
     try:
         # Whole-cell validity gate: `ast.parse` accepts cells that `compile()`
         # rejects (e.g. use-before-global), while authoritative
@@ -603,9 +620,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": rev,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -626,9 +643,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": rev,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -870,9 +887,9 @@ def _emit_shadow_plan(req: dict) -> None:
             "type": "shadow_plan",
             "id": rid,
             "eligible": True,
-            "revision": _STATE.namespace_revision,
-            "digest": _shadow_snapshot_digest(snapshot),
-            "values": snapshot,
+            "revision": rev,
+            "digest": digest,
+            "values": wire_values,
             "operations": operations,
             "controls": controls,
             "barrier": barrier,

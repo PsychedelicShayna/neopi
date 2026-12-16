@@ -265,7 +265,14 @@ export class LocalModuleLoader {
 		}
 	}
 
+	#refreshedThisTurn = false;
+
 	#refreshTrackedLocalModules(): void {
+		if (this.#refreshedThisTurn) return;
+		this.#refreshedThisTurn = true;
+		queueMicrotask(() => {
+			this.#refreshedThisTurn = false;
+		});
 		const changed: string[] = [];
 		for (const [modulePath, previousMtime] of this.#moduleMtimes.entries()) {
 			let nextMtime: number | undefined;

@@ -89,6 +89,21 @@ async function realCommonDir(dir: string): Promise<string | undefined> {
  * targets the source checkout's admin dir; baselining each one re-hashes its
  * whole tree against a foreign index and froze the host (#16068).
  */
+/** Heavy build/cache directories that cannot contain tracked nested repositories. */
+const NESTED_REPO_SKIP_DIRS = new Set([
+	"node_modules",
+	".git",
+	"target",
+	"dist",
+	"build",
+	".venv",
+	"venv",
+	".cache",
+	"__pycache__",
+	".next",
+	".turbo",
+]);
+
 async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]): Promise<string[]> {
 	// Get submodule paths so we can exclude them
 	const submodulePaths = new Set(await vcs.requireGit(repoRoot).submodulePaths());
@@ -106,7 +121,7 @@ async function discoverNestedRepos(repoRoot: string, ownRepos: readonly string[]
 			return;
 		}
 		for (const entry of entries) {
-			if (entry.name === "node_modules" || entry.name === ".git") continue;
+			if (NESTED_REPO_SKIP_DIRS.has(entry.name)) continue;
 			if (!entry.isDirectory()) continue;
 			const full = path.join(dir, entry.name);
 			const rel = path.relative(repoRoot, full);

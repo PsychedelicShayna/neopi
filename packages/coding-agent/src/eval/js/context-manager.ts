@@ -123,6 +123,8 @@ interface JsSession {
 	pending: Map<string, PendingRun>;
 	pendingSnapshots: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-snapshot" }>>>;
 	pendingShadowRuns: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-run" }>>>;
+	/** Cached idle shadow snapshot + digest, invalidated whenever any run starts or the worker dies. */
+	lastIdleSnapshot?: { snapshot: ShadowSnapshot; digest: string };
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
 }
@@ -286,6 +288,7 @@ export async function invokeJsTool(
 		aborted: false,
 		settled: false,
 	};
+	session.lastIdleSnapshot = undefined;
 	session.pending.set(runId, pending);
 
 	const onAbort = (): void => {
@@ -390,11 +393,26 @@ export async function shadowPlanIfPresent(options: {
 	localRoots?: Record<string, string>;
 	timeoutMs?: number;
 }): Promise<JavaScriptShadowPlanningResult | null> {
-	const snapshot = await snapshotVmContext(options);
-	if (!snapshot) return null;
+	const resolvedKey = resolveSessionKey(options.sessionKey, options.ownerId);
+	const session = sessions.get(resolvedKey);
+	if (session?.state !== "alive") return null;
+	let snapshot: ShadowSnapshot;
+	let digest: string;
+	if (session.pending.size === 0 && session.pendingShadowRuns.size === 0 && session.lastIdleSnapshot) {
+		snapshot = session.lastIdleSnapshot.snapshot;
+		digest = session.lastIdleSnapshot.digest;
+	} else {
+		const fresh = await snapshotVmContext(options);
+		if (!fresh) return null;
+		snapshot = fresh;
+		digest = shadowSnapshotDigest(snapshot);
+		if (session.state === "alive" && session.pending.size === 0 && session.pendingShadowRuns.size === 0) {
+			session.lastIdleSnapshot = { snapshot, digest };
+		}
+	}
 	return {
 		snapshot,
-		digest: shadowSnapshotDigest(snapshot),
+		digest,
 		plan: await projectJavaScriptShadowPlan(options.code, {
 			snapshot: snapshot.values,
 			initialGlobals: snapshot.initialGlobals,
@@ -592,6 +610,7 @@ async function runOnce(
 		aborted: false,
 		settled: false,
 	};
+	session.lastIdleSnapshot = undefined;
 	session.pending.set(runId, pending);
 
 	const onAbort = (): void => {
@@ -635,6 +654,7 @@ async function runOnce(
 		if (options.expectedRevision !== undefined && options.expectedDigest !== undefined) {
 			const id = `shadow-run-${Snowflake.next()}`;
 			const admission = Promise.withResolvers<Extract<WorkerOutbound, { type: "shadow-run" }>>();
+			session.lastIdleSnapshot = undefined;
 			session.pendingShadowRuns.set(id, admission);
 			try {
 				session.worker.send({
@@ -956,6 +976,7 @@ async function killSessionFor(session: JsSession, error: Error, options: { force
 async function killSession(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
 	if (session.state === "dead") return;
 	session.state = "dead";
+	session.lastIdleSnapshot = undefined;
 	for (const toolSession of session.stateSessions) {
 		updateEvalState(toolSession, { language: "js", kernelId: session.kernelId, alive: false });
 	}
