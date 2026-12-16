@@ -73,6 +73,7 @@ import {
 	normalizeToolCallId,
 	resolveCacheRetention,
 } from "../utils";
+import { stamp } from "../utils/schema/stamps";
 import { createAbortSourceTracker } from "../utils/abort";
 import {
 	clearStreamingPartialJson,
@@ -611,8 +612,9 @@ function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchor
 	// walk almost the entire payload (benchmarked: 563µs -> 75µs on a 1MB body).
 	const view = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
 
-	// Find the combined system[0] + billing-header prefix marker.
-	const markerIdx = view.indexOf(BILLING_SYSTEM_MARKER);
+	// Find the combined system[0] + billing-header prefix marker from the tail,
+	// where `system` sits after `messages`, instead of scanning the full payload.
+	const markerIdx = view.lastIndexOf(BILLING_SYSTEM_MARKER);
 	if (markerIdx === -1) return "no-billing-header"; // no CC billing header injected
 
 	// Placeholder must sit within CCH_BILLING_SEARCH_WINDOW bytes after the marker.
@@ -635,7 +637,7 @@ function patchCch(body: Uint8Array): "patched" | "no-billing-header" | "unanchor
  */
 export function wrapFetchForCch(base: FetchImpl): FetchImpl {
 	return (input, init) => {
-		if (init?.body && typeof init.body === "string" && init.body.includes(CCH_PLACEHOLDER_STR)) {
+		if (init?.body && typeof init.body === "string" && init.body.lastIndexOf(CCH_PLACEHOLDER_STR) !== -1) {
 			const encoded = cchEncoder.encode(init.body);
 			if (patchCch(encoded) === "unanchored") {
 				// The OAuth billing placeholder is anchored to system[0] but we couldn't
@@ -5867,28 +5869,34 @@ export type AnthropicMessageParam = MessageParam;
  */
 function toWellFormedDeep(value: unknown): unknown {
 	if (typeof value === "string") {
-		const wellFormed = value.toWellFormed();
-		return wellFormed === value ? value : wellFormed;
+		return value.isWellFormed() ? value : value.toWellFormed();
 	}
 	if (Array.isArray(value)) {
-		let changed = false;
-		const next = value.map(entry => {
+		let next: unknown[] | undefined;
+		for (let i = 0; i < value.length; i++) {
+			const entry = value[i];
 			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			return sanitized;
-		});
-		return changed ? next : value;
+			if (sanitized !== entry) {
+				if (next === undefined) next = value.slice();
+				next[i] = sanitized;
+			}
+		}
+		return next ?? value;
 	}
 	if (isRecord(value)) {
-		let changed = false;
-		const next: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) {
+		let next: Record<string, unknown> | undefined;
+		const isCompaction = value.type === "compaction";
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const entry = value[key];
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
-			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+			const sanitized = isCompaction && key === "tool_changes" ? entry : toWellFormedDeep(entry);
+			if (sanitized !== entry) {
+				if (next === undefined) next = { ...value };
+				next[key] = sanitized;
+			}
 		}
-		return changed ? next : value;
+		return next ?? value;
 	}
 	return value;
 }
@@ -7082,19 +7090,30 @@ const ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS = [
  * Runs against the raw wire schema — the base normalizer spills several of
  * these keywords into the description, erasing the evidence.
  */
-function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen = new Set<object>()): boolean {
+const kAnthropicBaseToolSchema = Symbol("omp.anthropic.baseToolSchema");
+const kAnthropicStrictIncompatible = Symbol("omp.anthropic.strictIncompatible");
+
+function hasAnthropicStrictIncompatibleKeyword(schema: unknown, seen?: Set<object>): boolean {
+	if (seen === undefined && typeof schema === "object" && schema !== null) {
+		return stamp(schema, kAnthropicStrictIncompatible, s => hasAnthropicStrictIncompatibleKeyword(s, new Set()));
+	}
+	const visited = seen ?? new Set<object>();
 	if (Array.isArray(schema)) {
-		if (seen.has(schema)) return false;
-		seen.add(schema);
-		return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, seen));
+		if (visited.has(schema)) return false;
+		visited.add(schema);
+		return schema.some(entry => hasAnthropicStrictIncompatibleKeyword(entry, visited));
 	}
 	if (!isRecord(schema)) return false;
-	if (seen.has(schema)) return false;
-	seen.add(schema);
+	if (visited.has(schema)) return false;
+	visited.add(schema);
 	for (const keyword of ANTHROPIC_STRICT_INCOMPATIBLE_KEYWORDS) {
 		if (schema[keyword] !== undefined) return true;
 	}
-	return Object.values(schema).some(value => hasAnthropicStrictIncompatibleKeyword(value, seen));
+	for (const key in schema) {
+		if (!Object.hasOwn(schema, key)) continue;
+		if (hasAnthropicStrictIncompatibleKeyword(schema[key], visited)) return true;
+	}
+	return false;
 }
 
 function normalizeAnthropicStrictSchema(
@@ -7115,12 +7134,14 @@ function normalizeAnthropicStrictSchema(
 
 function buildAnthropicBaseToolInputSchema(tool: Tool): Record<string, unknown> {
 	const jsonSchema = toolWireSchema(tool);
-	return normalizeAnthropicToolSchema({
-		...jsonSchema,
-		type: "object",
-		properties: isRecord(jsonSchema.properties) ? jsonSchema.properties : {},
-		required: stringEntries(jsonSchema.required),
-	}) as Record<string, unknown>;
+	return stamp(jsonSchema, kAnthropicBaseToolSchema, raw =>
+		normalizeAnthropicToolSchema({
+			...raw,
+			type: "object",
+			properties: isRecord(raw.properties) ? raw.properties : {},
+			required: stringEntries(raw.required),
+		}) as Record<string, unknown>,
+	);
 }
 
 function buildAnthropicToolSchemaPlans(tools: Tool[], disableStrictTools = false): AnthropicToolSchemaPlan[] {

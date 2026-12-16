@@ -452,13 +452,22 @@ export function capArchiveFrameBytes(context: Context, model: Model): Context {
  */
 const IMAGE_DECODE_CACHE_MAX_ENTRIES = 512;
 const imageDecodeFailures = new LRUCache<string, string | null>({ max: IMAGE_DECODE_CACHE_MAX_ENTRIES });
+const imageDecodeByRef = new WeakMap<ImageContent, { mimeType: string; data: string; reason: string | null }>();
 
 async function unreadableImageReason(image: ImageContent): Promise<string | null> {
+	const refHit = imageDecodeByRef.get(image);
+	if (refHit && refHit.mimeType === image.mimeType && refHit.data === image.data) {
+		return refHit.reason;
+	}
 	const key = `${image.mimeType}:${image.data.length}:${String(Bun.hash(image.data))}`;
 	const cached = imageDecodeFailures.get(key);
-	if (cached !== undefined) return cached;
+	if (cached !== undefined) {
+		imageDecodeByRef.set(image, { mimeType: image.mimeType, data: image.data, reason: cached });
+		return cached;
+	}
 	const reason = await imageDecodeFailureReason(image);
 	imageDecodeFailures.set(key, reason);
+	imageDecodeByRef.set(image, { mimeType: image.mimeType, data: image.data, reason });
 	return reason;
 }
 

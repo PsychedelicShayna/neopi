@@ -14,6 +14,11 @@
  * so OpenAI/Azure/Codex keep valid object-root unions.
  */
 
+import { stamp } from "./stamps";
+
+const kStrictViolationDefault = Symbol("omp.schema.strictViolation");
+const kStrictViolationRejectRootUnion = Symbol("omp.schema.strictViolationRejectRootUnion");
+
 export interface FindStrictToolSchemaViolationOptions {
 	/** Reject leftover object-root unions; xAI (paid + OAuth) 400s the whole turn when they remain. */
 	rejectRootObjectUnion?: boolean;
@@ -85,9 +90,21 @@ export function findStrictToolSchemaViolation(
 	path = "#",
 	options?: FindStrictToolSchemaViolationOptions,
 ): string | null {
+	if (path === "#" && typeof schema === "object" && schema !== null) {
+		const key = options?.rejectRootObjectUnion ? kStrictViolationRejectRootUnion : kStrictViolationDefault;
+		return stamp(schema, key, s => findStrictToolSchemaViolationUncached(s, "#", options));
+	}
+	return findStrictToolSchemaViolationUncached(schema, path, options);
+}
+
+function findStrictToolSchemaViolationUncached(
+	schema: unknown,
+	path: string,
+	options?: FindStrictToolSchemaViolationOptions,
+): string | null {
 	if (Array.isArray(schema)) {
 		for (let i = 0; i < schema.length; i++) {
-			const hit = findStrictToolSchemaViolation(schema[i], `${path}/${i}`, options);
+			const hit = findStrictToolSchemaViolationUncached(schema[i], `${path}/${i}`, options);
 			if (hit) return hit;
 		}
 		return null;
@@ -129,21 +146,21 @@ export function findStrictToolSchemaViolation(
 		const sub = node[key];
 		if (sub && typeof sub === "object" && !Array.isArray(sub)) {
 			for (const k of Object.keys(sub as JsonRecord)) {
-				const hit = findStrictToolSchemaViolation((sub as JsonRecord)[k], `${path}/${key}/${k}`, options);
+				const hit = findStrictToolSchemaViolationUncached((sub as JsonRecord)[k], `${path}/${key}/${k}`, options);
 				if (hit) return hit;
 			}
 		}
 	}
 	for (const key of CHILD_SCHEMA_KEYS) {
 		if (key in node) {
-			const hit = findStrictToolSchemaViolation(node[key], `${path}/${key}`, options);
+			const hit = findStrictToolSchemaViolationUncached(node[key], `${path}/${key}`, options);
 			if (hit) return hit;
 		}
 	}
 	for (const key of CHILD_ARRAY_KEYS) {
 		const arr = node[key];
 		if (Array.isArray(arr)) {
-			const hit = findStrictToolSchemaViolation(arr, `${path}/${key}`, options);
+			const hit = findStrictToolSchemaViolationUncached(arr, `${path}/${key}`, options);
 			if (hit) return hit;
 		}
 	}

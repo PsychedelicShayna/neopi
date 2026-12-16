@@ -2630,7 +2630,9 @@ export class ExtensionRunner {
 			}
 		}
 
-		for (const message of currentMessages) {
+		let allMatchOriginal = currentMessages.length === messages.length;
+		for (let i = 0; i < currentMessages.length; i++) {
+			const message = currentMessages[i];
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
 			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
@@ -2639,8 +2641,13 @@ export class ExtensionRunner {
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
 				this.#contextProjections.set(historyMessage, null);
+				// Restore the original object reference so downstream WeakMap caches
+				// (steering wrapper, convertToLlm, append-only digest memo) hit across turns.
+				currentMessages[i] = historyMessage;
+				if (historyIndex !== i) allMatchOriginal = false;
 				continue;
 			}
+			allMatchOriginal = false;
 			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {
 				markPerCallContextMessage(message);
 			}
@@ -2649,7 +2656,7 @@ export class ExtensionRunner {
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
-		return currentMessages;
+		return allMatchOriginal ? messages : currentMessages;
 	}
 
 	/**
