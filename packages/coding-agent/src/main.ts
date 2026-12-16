@@ -3075,16 +3075,6 @@ export async function runRootCommand(
 						);
 					}),
 				);
-				void readUpdatePreferences(getAgentDir())
-					.then(preferences =>
-						checkForAutomaticUpdate({
-							channel: preferences.channel,
-							mode: preferences.mode,
-							agentDir: getAgentDir(),
-							onMessage: message => interactive.showStatus(message),
-						}),
-					)
-					.catch(error => logger.warn("NeoPi automatic update check failed", { error: String(error) }));
 				if (showsStartupChangelog) {
 					void resolveStartupChangelogForDisplay({
 						mode: cfgStartupChangelogMode.get(settingsInstance),
@@ -3097,13 +3087,30 @@ export async function runRootCommand(
 				}
 				void session.loadDeferredExtensions();
 				session.startHintCompression();
-				session.startCatalogRefreshCycle();
 				session.validateRetryFallbackChains();
-				if (cfgGcAutoCompress.get(settingsInstance)) {
-					void scheduleGcAutoCompress(getAgentDir()).catch(error =>
-						logger.warn("Background session compression failed to start", { error: String(error) }),
-					);
-				}
+				// Stagger non-urgent background network/GC startup work past the first
+				// interactive input window so catalog refreshes and update checks do not
+				// compete with post-paint typing and menu opens.
+				const backgroundStartupTimer = setTimeout(() => {
+					void readUpdatePreferences(getAgentDir())
+						.then(preferences =>
+							checkForAutomaticUpdate({
+								channel: preferences.channel,
+								mode: preferences.mode,
+								agentDir: getAgentDir(),
+								onMessage: message => interactive.showStatus(message),
+							}),
+						)
+						.catch(error => logger.warn("NeoPi automatic update check failed", { error: String(error) }));
+					session.startCatalogRefreshCycle();
+					if (cfgGcAutoCompress.get(settingsInstance)) {
+						void scheduleGcAutoCompress(getAgentDir()).catch(error =>
+							logger.warn("Background session compression failed to start", { error: String(error) }),
+						);
+					}
+				}, 1_500);
+				backgroundStartupTimer.unref();
+				session.addDisposer(() => clearTimeout(backgroundStartupTimer));
 			};
 			session.setScopedModelsRefresher(async () => {
 				await rebuildScopedModels(session, parsedArgs, modelRegistry, settingsInstance);

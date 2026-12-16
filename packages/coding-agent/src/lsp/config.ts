@@ -353,13 +353,26 @@ function typescriptPackageDir(tscPath: string): string | null {
  * Outside an npm layout (e.g. nixpkgs) ask the compiler for its version, run in
  * `cwd` so version-manager shims resolve the project's pinned TypeScript.
  */
+const typescriptLspProbeCache = new Map<string, boolean>();
+
 function typescriptSpeaksLsp(tscPath: string, cwd: string): boolean {
 	const packageDir = typescriptPackageDir(tscPath);
 	if (packageDir !== null) return !fs.existsSync(path.join(packageDir, "lib", "tsserver.js"));
+	let cacheKey: string | undefined;
+	try {
+		const stat = fs.statSync(tscPath);
+		cacheKey = `${tscPath}\u0000${stat.mtimeMs}\u0000${stat.size}\u0000${cwd}`;
+		const cached = typescriptLspProbeCache.get(cacheKey);
+		if (cached !== undefined) return cached;
+	} catch {
+		// Fall through to uncached probe if stat fails.
+	}
 	try {
 		const { stdout } = Bun.spawnSync([tscPath, "--version"], { cwd, stderr: "ignore", timeout: 3_000 });
 		const major = /^Version (\d+)\./.exec(stdout.toString())?.[1];
-		return major !== undefined && Number(major) >= 7;
+		const result = major !== undefined && Number(major) >= 7;
+		if (cacheKey !== undefined) typescriptLspProbeCache.set(cacheKey, result);
+		return result;
 	} catch {
 		return false;
 	}
@@ -467,7 +480,58 @@ export function loadConfig(cwd: string): LspConfig {
 		}
 	}
 
-	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
+	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH).
+	// Read `cwd` once so marker checks across 30+ default servers and LOCAL_BIN_PATHS
+	// avoid hundreds of redundant synchronous `fs.existsSync` calls on startup.
+	let cwdEntries: Set<string> | null = null;
+	let cwdEntriesLower: Set<string> | null = null;
+	let cwdEntryList: string[] | null = null;
+	try {
+		cwdEntryList = fs.readdirSync(cwd);
+		cwdEntries = new Set(cwdEntryList);
+		if (process.platform !== "linux") {
+			cwdEntriesLower = new Set(cwdEntryList.map(entry => entry.toLowerCase()));
+		}
+	} catch {
+		// Fall back to direct `hasRootMarkers` when `cwd` cannot be listed.
+	}
+	const nestedPathExistsCache = new Map<string, boolean>();
+	const hasCwdRootMarkers = (markers: string[]): boolean => {
+		if (!cwdEntries || !cwdEntryList) return hasRootMarkers(cwd, markers);
+		for (const marker of markers) {
+			if (marker.includes("*")) {
+				const glob = new Bun.Glob(marker);
+				for (const entry of cwdEntryList) {
+					if (glob.match(entry)) return true;
+				}
+				continue;
+			}
+			if (!marker.includes("/") && !marker.includes("\\")) {
+				if (cwdEntries.has(marker)) return true;
+				if (cwdEntriesLower?.has(marker.toLowerCase()) && fs.existsSync(path.join(cwd, marker))) return true;
+				continue;
+			}
+			let exists = nestedPathExistsCache.get(marker);
+			if (exists === undefined) {
+				exists = fs.existsSync(path.join(cwd, marker));
+				nestedPathExistsCache.set(marker, exists);
+			}
+			if (exists) return true;
+		}
+		return false;
+	};
+	const activeLocalBinDirs: string[] = [];
+	for (const { markers, binDir } of LOCAL_BIN_PATHS) {
+		if (hasCwdRootMarkers(markers)) activeLocalBinDirs.push(path.join(cwd, binDir));
+	}
+	const resolveStartupCommand = (command: string): string | null => {
+		for (const binDir of activeLocalBinDirs) {
+			const resolved = resolveLocalCommand(path.join(binDir, command));
+			if (resolved) return resolved;
+		}
+		return $which(command);
+	};
+
 	const servers: Record<string, ServerConfig> = {};
 	const nested: Record<string, ServerConfig> = {};
 	const unresolved: Record<string, ServerConfig> = {};
@@ -475,11 +539,11 @@ export function loadConfig(cwd: string): LspConfig {
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
-		if (!hasRootMarkers(cwd, config.rootMarkers)) {
+		if (!hasCwdRootMarkers(config.rootMarkers)) {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
 		}
-		const resolved = resolveCommand(config.command, cwd);
+		const resolved = resolveStartupCommand(config.command);
 		if (!resolved) {
 			unresolved[name] = config;
 			continue;
