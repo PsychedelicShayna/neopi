@@ -134,6 +134,9 @@ export class IrcClientModel {
 	#observedLegs = new Set<string>();
 	#traffic: IrcLogEntry[] = [];
 	#conversations = new Map<IrcConversationId, IrcLogEntry[]>();
+	#lastSourceLen = 0;
+	#lastSourceFirst: IrcLogEntry | undefined;
+	#lastSourceLast: IrcLogEntry | undefined;
 	#lastConversation: IrcConversationId;
 	#selected: IrcConversationId;
 	/**
@@ -360,9 +363,84 @@ export class IrcClientModel {
 	}
 
 	#refresh(mode: "hydrate" | "open" | "closed"): void {
+		const sourceEntries = this.source.entries();
+		const sourceLen = sourceEntries.length;
+		const sourceFirst = sourceLen > 0 ? sourceEntries[0] : undefined;
+		const sourceLast = sourceLen > 0 ? sourceEntries[sourceLen - 1] : undefined;
+
+		// Fast path: nothing changed since the last refresh.
+		if (
+			mode !== "hydrate" &&
+			sourceLen === this.#lastSourceLen &&
+			sourceFirst === this.#lastSourceFirst &&
+			sourceLast === this.#lastSourceLast
+		) {
+			return;
+		}
+
+		// Incremental append fast path: when new entries were only appended at the
+		// tail of an existing non-empty log, update #rows/#traffic/#conversations
+		// in O(delta) instead of rebuilding every Map, Set, and conversation list.
+		if (
+			mode !== "hydrate" &&
+			this.#lastSourceLen > 0 &&
+			sourceLen > this.#lastSourceLen &&
+			sourceFirst === this.#lastSourceFirst &&
+			sourceEntries[this.#lastSourceLen - 1] === this.#lastSourceLast
+		) {
+			for (let i = this.#lastSourceLen; i < sourceLen; i++) {
+				const entry = sourceEntries[i]!;
+				const key = ircEntryId(entry);
+				const before = this.#rows.get(key);
+				const leg = entry.message.id;
+				const wasNotified = before?.notified === true;
+				const notified = wasNotified || (!this.#observedLegs.has(leg) && this.notifies(entry));
+				this.#observedLegs.add(leg);
+				if (!before) {
+					this.#rows.set(key, { entry, notified });
+					this.#traffic.push(entry);
+					const id = ircEntryConversationId(entry);
+					if (this.#trackingUnviewed && entry.message.from !== this.options.operatorId) {
+						this.#countUnviewed(entry);
+						if (mode === "closed") this.#arrivedSinceOpen = true;
+					}
+					if (id !== IRC_TRAFFIC_ID) {
+						const list = this.#conversations.get(id);
+						if (list) list.push(entry);
+						else this.#conversations.set(id, [entry]);
+					}
+					if (mode === "closed" && notified) this.#pendingNotifications.add(key);
+				} else {
+					before.notified = notified;
+					if (
+						entry.outcome !== "failed" &&
+						(before.entry.outcome === "failed" || entry.message.to === this.options.operatorId)
+					) {
+						const prevEntry = before.entry;
+						before.entry = entry;
+						const tIdx = this.#traffic.lastIndexOf(prevEntry);
+						if (tIdx >= 0) this.#traffic[tIdx] = entry;
+						const id = ircEntryConversationId(entry);
+						if (id !== IRC_TRAFFIC_ID) {
+							const list = this.#conversations.get(id);
+							if (list) {
+								const cIdx = list.lastIndexOf(prevEntry);
+								if (cIdx >= 0) list[cIdx] = entry;
+							}
+						}
+					}
+					if (mode === "closed" && notified && !wasNotified) this.#pendingNotifications.add(key);
+				}
+			}
+			this.#lastSourceLen = sourceLen;
+			this.#lastSourceFirst = sourceFirst;
+			this.#lastSourceLast = sourceLast;
+			return;
+		}
+
 		const rows = new Map<string, ProjectedRow>();
 		const observedLegs = new Set<string>();
-		for (const entry of this.source.entries()) {
+		for (const entry of sourceEntries) {
 			const key = ircEntryId(entry);
 			const before = rows.get(key);
 			const leg = entry.message.id;
@@ -420,6 +498,9 @@ export class IrcClientModel {
 		this.#observedLegs = observedLegs;
 		this.#traffic = traffic;
 		this.#conversations = conversations;
+		this.#lastSourceLen = sourceLen;
+		this.#lastSourceFirst = sourceFirst;
+		this.#lastSourceLast = sourceLast;
 	}
 
 	#isUnread(entry: IrcLogEntry): boolean {
