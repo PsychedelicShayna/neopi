@@ -6,8 +6,7 @@ import type { DescribeContext, NativeNode } from "../native/node";
 import { ImageProtocol, TERMINAL } from "../terminal-capabilities";
 import { getThemeEpoch, type Theme } from "../theme/theme";
 import type { Component } from "../tui";
-import { getPaddingX, getWidthConfigEpoch } from "../utils";
-import { truncateToVisualLines } from "../chrome/visual-truncate";
+import { getPaddingX, getWidthConfigEpoch, padding, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { getSixelLineMask, replaceSixelSequences } from "./sixel";
 import { formatExpandHint, replaceTabs } from "./render-utils";
 
@@ -26,6 +25,12 @@ export interface OutputPaneFormatOptions {
 	/** Content width used by visual capping. Required when `visual` is true. */
 	width?: number;
 	styleLine?: (line: string, index: number) => string;
+	/**
+	 * True when `styleLine` only adds SGR styling / tab expansion without
+	 * changing the visible width of plain printable ASCII lines, enabling
+	 * O(1) hidden-row counting for offscreen lines in visual mode.
+	 */
+	preservesPlainAsciiWidth?: boolean;
 	/** Keep sixel payload rows byte-for-byte and show the complete payload. */
 	uncapSixel?: boolean;
 	/**
@@ -64,6 +69,36 @@ function defaultHiddenLabel(hidden: number, shown: number, total: number, edge: 
 		: `… ${hidden} more line${hidden === 1 ? "" : "s"}`;
 }
 
+function isSingleRowPlainAscii(line: string, width: number): boolean {
+	if (line.length > width) return false;
+	for (let i = 0; i < line.length; i++) {
+		const code = line.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
+function wrapAndPadVisualLine(styled: string, width: number): string[] {
+	const wrapped = wrapTextWithAnsi(replaceTabs(styled), width);
+	const out: string[] = [];
+	for (let i = 0; i < wrapped.length; i++) {
+		const row = wrapped[i]!;
+		const pad = width - visibleWidth(row);
+		out.push(pad > 0 ? row + padding(pad) : row);
+	}
+	return out;
+}
+
+function styleOutputRow(
+	rawLines: readonly string[],
+	sixelMask: readonly boolean[] | undefined,
+	styleLine: OutputPaneFormatOptions["styleLine"],
+	index: number,
+): string {
+	const line = rawLines[index]!;
+	return sixelMask?.[index] ? line : (styleLine?.(line, index) ?? line);
+}
+
 /**
  * Style and cap output rows for code cells, tool cards, and live execution
  * panes. Sixel rows are never styled or split; with `uncapSixel`, the complete
@@ -97,32 +132,110 @@ export function formatOutputPaneLines(options: OutputPaneFormatOptions, theme: T
 		sixelMask = undefined;
 		hasSixel = false;
 	}
-	const styledLines = rawLines.map((line, index) =>
-		sixelMask?.[index] ? line : (options.styleLine?.(line, index) ?? line),
-	);
 
 	const configuredLimit = options.expanded ? options.expandedMaxLines : options.collapsedMaxLines;
 	const limit = sixelSpan && options.uncapSixel ? undefined : configuredLimit;
-	let visibleLines: readonly string[] = styledLines;
+	const styleLine = options.styleLine;
+	let visibleLines: readonly string[];
 	let hiddenCount = 0;
 
 	if (limit !== undefined && Number.isFinite(limit)) {
 		const boundedLimit = Math.max(0, Math.floor(limit));
 		if (boundedLimit === 0) {
 			visibleLines = [];
-			hiddenCount = styledLines.length;
-		} else if (options.visual && edge === "tail") {
-			const visual = truncateToVisualLines(styledLines.join("\n"), boundedLimit, Math.max(1, options.width ?? 1));
-			visibleLines = visual.visualLines;
-			hiddenCount = visual.skippedCount;
+			hiddenCount = rawLines.length;
+		} else if (options.visual && rawLines.length > 0) {
+			const wrapWidth = Math.max(1, options.width ?? 1);
+			const canFastCountPlainAscii = styleLine === undefined || options.preservesPlainAsciiWidth === true;
+			let hasNonBlank = false;
+			for (let i = 0; i < rawLines.length; i++) {
+				if (rawLines[i]!.trim().length > 0) {
+					hasNonBlank = true;
+					break;
+				}
+			}
+			if (!hasNonBlank) {
+				visibleLines = [];
+				hiddenCount = 0;
+			} else if (edge === "tail") {
+				// Walk backwards from the end so only trailing lines that fill the
+				// visible window are styled, wrapped, and padded; earlier hidden lines
+				// only contribute their visual row count.
+				const tailChunks: string[][] = [];
+				let collected = 0;
+				let splitIndex = rawLines.length - 1;
+				for (; splitIndex >= 0; splitIndex--) {
+					const styled = styleOutputRow(rawLines, sixelMask, styleLine, splitIndex);
+					const wrapped = wrapAndPadVisualLine(styled, wrapWidth);
+					tailChunks.push(wrapped);
+					collected += wrapped.length;
+					if (collected >= boundedLimit) {
+						splitIndex--;
+						break;
+					}
+				}
+				const tailRows: string[] = [];
+				for (let c = tailChunks.length - 1; c >= 0; c--) {
+					const chunk = tailChunks[c]!;
+					for (let k = 0; k < chunk.length; k++) tailRows.push(chunk[k]!);
+				}
+				if (tailRows.length > boundedLimit) {
+					hiddenCount += tailRows.length - boundedLimit;
+					visibleLines = tailRows.slice(tailRows.length - boundedLimit);
+				} else {
+					visibleLines = tailRows;
+				}
+				for (let j = 0; j <= splitIndex; j++) {
+					if (sixelMask?.[j] || (canFastCountPlainAscii && isSingleRowPlainAscii(rawLines[j]!, wrapWidth))) {
+						hiddenCount += 1;
+					} else {
+						const styled = styleOutputRow(rawLines, sixelMask, styleLine, j);
+						hiddenCount += wrapTextWithAnsi(replaceTabs(styled), wrapWidth).length;
+					}
+				}
+			} else {
+				// Head-edge visual capping: stop styling/padding once `boundedLimit`
+				// visual rows are collected, then count remaining hidden rows cheaply.
+				const headRows: string[] = [];
+				let splitIndex = 0;
+				for (; splitIndex < rawLines.length; splitIndex++) {
+					const styled = styleOutputRow(rawLines, sixelMask, styleLine, splitIndex);
+					const wrapped = wrapAndPadVisualLine(styled, wrapWidth);
+					for (let k = 0; k < wrapped.length; k++) {
+						if (headRows.length < boundedLimit) headRows.push(wrapped[k]!);
+						else hiddenCount += 1;
+					}
+					if (headRows.length >= boundedLimit) {
+						splitIndex++;
+						break;
+					}
+				}
+				for (let j = splitIndex; j < rawLines.length; j++) {
+					if (sixelMask?.[j] || (canFastCountPlainAscii && isSingleRowPlainAscii(rawLines[j]!, wrapWidth))) {
+						hiddenCount += 1;
+					} else {
+						const styled = styleOutputRow(rawLines, sixelMask, styleLine, j);
+						hiddenCount += wrapTextWithAnsi(replaceTabs(styled), wrapWidth).length;
+					}
+				}
+				visibleLines = headRows;
+			}
 		} else if (options.visual) {
-			const rendered = new Text(styledLines.join("\n"), 0, 0).render(Math.max(1, options.width ?? 1));
-			visibleLines = rendered.slice(0, boundedLimit);
-			hiddenCount = Math.max(0, rendered.length - visibleLines.length);
-		} else if (styledLines.length > boundedLimit) {
-			hiddenCount = styledLines.length - boundedLimit;
-			visibleLines = edge === "tail" ? styledLines.slice(-boundedLimit) : styledLines.slice(0, boundedLimit);
+			visibleLines = [];
+		} else if (rawLines.length > boundedLimit) {
+			// Logical line capping: slice first so hidden rows are never styled.
+			hiddenCount = rawLines.length - boundedLimit;
+			const startIndex = edge === "tail" ? rawLines.length - boundedLimit : 0;
+			const styled: string[] = [];
+			for (let i = 0; i < boundedLimit; i++) {
+				styled.push(styleOutputRow(rawLines, sixelMask, styleLine, startIndex + i));
+			}
+			visibleLines = styled;
+		} else {
+			visibleLines = rawLines.map((_, index) => styleOutputRow(rawLines, sixelMask, styleLine, index));
 		}
+	} else {
+		visibleLines = rawLines.map((_, index) => styleOutputRow(rawLines, sixelMask, styleLine, index));
 	}
 
 	const lines = [...visibleLines];

@@ -216,6 +216,12 @@ export interface EditRenderContext {
  * multi-file patch is discovered mid-stream, so a fixed-size array would
  * silently bypass caching for late files.
  */
+const editCallPreviewCachesKey = Symbol("editCallPreviewCaches");
+
+interface EditCallPreviewCachesCarrier {
+	[editCallPreviewCachesKey]?: RenderedStringCache[];
+}
+
 function previewCacheAt(caches: RenderedStringCache[] | undefined, index: number): RenderedStringCache | undefined {
 	if (!caches) return undefined;
 	let cache = caches[index];
@@ -1141,7 +1147,11 @@ export const editToolRenderer = {
 		if (fileCount <= 1 && !applyPatchError && (op === "delete" || (rename !== undefined && !hasPayload))) {
 			return renderInlineEditRow(uiTheme, { op, rename, rawPath, pending: true });
 		}
-		const callPreviewCaches: RenderedStringCache[] = [];
+		// Persist callPreviewCaches on `options` (matching write.ts's persistent
+		// render-options carrier) so 30 fps streaming updateArgs rebuilds reuse
+		// syntax-highlighted diff caches instead of discarding them every tick.
+		const carrier = options as EditCallPreviewCachesCarrier;
+		const callPreviewCaches = (carrier[editCallPreviewCachesKey] ??= []);
 		return framedToolCard(
 			uiTheme,
 			({ width }) => {
@@ -1192,6 +1202,8 @@ export const editToolRenderer = {
 			{
 				onReleaseRenderCaches: () => {
 					for (const cache of callPreviewCaches) releaseRenderedStringCache(cache);
+					callPreviewCaches.length = 0;
+					carrier[editCallPreviewCachesKey] = undefined;
 				},
 			},
 		);
