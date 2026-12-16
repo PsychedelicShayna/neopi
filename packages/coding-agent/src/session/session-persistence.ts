@@ -163,12 +163,6 @@ function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: 
 		: { ...persisted, withoutThinking: { ...view, archive: viewArchive } };
 }
 
-function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boolean {
-	if (persistenceNodeNeedsRewrite(archive.frames, SNAPCOMPACT_FRAMES_KEY)) return true;
-	const view = archive.withoutThinking;
-	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive);
-}
-
 /**
  * Recursively truncate large strings in an object for session persistence.
  * - Truncates oversized string fields (key-agnostic), except signed/encrypted
@@ -268,183 +262,60 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	}
 
 	if (Array.isArray(obj)) {
-		let changed = false;
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const result: unknown[] = new Array(obj.length);
+		let copy: unknown[] | undefined;
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
 			const newItem = truncateForPersistence(item, blobStore, key);
-			if (newItem !== item) changed = true;
-			result[i] = newItem;
+			if (newItem !== item) {
+				copy ??= obj.slice();
+				copy[i] = newItem;
+			}
 		}
-		return changed ? result : obj;
+		return copy ?? obj;
 	}
 
 	if (typeof obj === "object") {
-		// Two-phase: first a no-allocation scan for the only things that can
-		// change (jsonlEvents presence, oversized/image/signature strings).
-		// The common persisted entry is already clean and returns here with
-		// zero array/tuple allocation; only a dirty node pays for the rebuild.
-		if (!persistenceNodeNeedsRewrite(obj)) return obj;
-		let changed = false;
-		const entries: Array<readonly [string, unknown]> = [];
-		for (const childKey in obj) {
-			if (!Object.hasOwn(obj, childKey)) continue;
-			const value = (obj as Record<string, unknown>)[childKey];
+		// Single-pass copy-on-write: clean objects return immediately with zero
+		// allocations; dirty objects clone only along the modified path in O(nodes)
+		// instead of re-scanning subtrees at every depth.
+		const record = obj as Record<string, unknown>;
+		let copy: Record<string, unknown> | undefined;
+		const ensureCopyBefore = (stopKey: string): Record<string, unknown> => {
+			if (copy) return copy;
+			copy = {};
+			for (const priorKey in record) {
+				if (priorKey === stopKey) break;
+				if (Object.hasOwn(record, priorKey)) copy[priorKey] = record[priorKey];
+			}
+			return copy;
+		};
+		for (const childKey in record) {
+			if (!Object.hasOwn(record, childKey)) continue;
+			const value = record[childKey];
 			// Strip transient/redundant properties that shouldn't be persisted.
 			// - jsonlEvents: raw subprocess streaming events (already saved to artifact files)
 			if (childKey === "jsonlEvents") {
-				changed = true;
+				ensureCopyBefore(childKey);
 				continue;
 			}
 			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
 				? persistSnapcompactArchive(value, blobStore)
 				: truncateForPersistence(value, blobStore, childKey);
-			if (newValue !== value) changed = true;
-			entries.push([childKey, newValue]);
+			if (newValue !== value) {
+				ensureCopyBefore(childKey)[childKey] = newValue;
+			} else if (copy) {
+				copy[childKey] = value;
+			}
 		}
-		if (!changed) return obj;
-
-		const contentEntry = entries.find(([childKey]) => childKey === "content");
-		const lineCountEntry = entries.find(([childKey]) => childKey === "lineCount");
-		if (
-			contentEntry &&
-			typeof contentEntry[1] === "string" &&
-			lineCountEntry &&
-			typeof lineCountEntry[1] === "number"
-		) {
+		if (!copy) return obj;
+		if (typeof copy.content === "string" && typeof copy.lineCount === "number") {
 			// Same count as `content.split("\n").length` without the array.
-			const lineCount = countNewlines(contentEntry[1]) + 1;
-			const updatedEntries = entries.map(([childKey, value]) =>
-				childKey === "lineCount" ? ([childKey, lineCount] as const) : ([childKey, value] as const),
-			);
-			return Object.fromEntries(updatedEntries);
+			copy.lineCount = countNewlines(copy.content) + 1;
 		}
-		return Object.fromEntries(entries);
+		return copy;
 	}
 
 	return obj;
-}
-
-/**
- * Whether this node can possibly change under `truncateForPersistence`:
- * carries `jsonlEvents`, an oversized or image-position string, or (for
- * objects) any child that can. Mirrors the change conditions of the rebuild
- * pass exactly — a false negative silently keeps oversized content, so when
- * in doubt this must return true.
- */
-function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
-	if (obj === null || obj === undefined) return false;
-	if (typeof obj === "string") {
-		if (
-			obj.length > MAX_PERSIST_CHARS &&
-			key !== "thinkingSignature" &&
-			key !== "thoughtSignature" &&
-			key !== "textSignature"
-		)
-			return true;
-		if (key === "image_url" && isImageDataUrl(obj)) return true;
-		return false;
-	}
-	if (Array.isArray(obj)) {
-		for (const item of obj) {
-			if (
-				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
-			)
-				return true;
-		}
-		return false;
-	}
-	if (typeof obj === "object") {
-		if ("jsonlEvents" in obj) return true;
-		// Externalize shapes rewrite (not verbatim): check before the
-		// atomic/verbatim classification below.
-		if (typeof obj === "object" && "type" in obj) {
-			const typed = obj as Record<string, unknown>;
-			if (
-				typed.type === "image_generation_call" &&
-				"result" in typed &&
-				typeof typed.result === "string" &&
-				!isBlobRef(typed.result) &&
-				typed.result.length >= BLOB_EXTERNALIZE_THRESHOLD
-			) {
-				return true;
-			}
-		}
-		if (shouldExternalizeImagePayload(obj, key)) return true;
-		if (isAtomicPersistenceNode(obj, key)) return false;
-		for (const childKey in obj) {
-			if (!Object.hasOwn(obj, childKey)) continue;
-			const value = (obj as Record<string, unknown>)[childKey];
-			if (isSnapcompactArchiveSlot(key, childKey, value)) {
-				if (snapcompactArchiveNeedsRewrite(value)) return true;
-				continue;
-			}
-			if (persistenceNodeNeedsRewrite(value, childKey)) return true;
-		}
-		return false;
-	}
-	return false;
-}
-
-/**
- * True for nodes `truncateForPersistence` returns verbatim without
- * descending: image-generation results, externalizable image payloads,
- * anthropic server-tool/compaction carriers, and signed/encrypted blocks.
- * Must stay in sync with the early-return guards above the recursion.
- */
-function isAtomicPersistenceNode(obj: object, key?: string): boolean {
-	// NOTE: image_generation_call results and externalizable image payloads
-	// are NOT atomic — truncateForPersistence rewrites them via the blob
-	// store. They are checked explicitly in the predicate and must never be
-	// classified here.
-	if (typeof obj === "object" && "type" in obj) {
-		const typed = obj as Record<string, unknown>;
-		// Mirror the truncate guard exactly: only a block that passes
-		// isAnthropicServerToolHistoryBlock is atomic. An interrupted,
-		// corrupt, or forward-version block that FAILS validation falls
-		// through here (and in the main function) into the generic
-		// recursion, so oversized strings and jsonlEvents inside it are
-		// still truncated/stripped instead of bypassing size controls.
-		if (typed.type === "anthropicServerTool" && "block" in typed) {
-			const block = typed.block;
-			if (
-				typeof block === "object" &&
-				block !== null &&
-				"type" in block &&
-				typeof (block as { type?: unknown }).type === "string"
-			) {
-				const asBlock = block as Record<string, unknown>;
-				const validationView = {
-					type: asBlock.type as string,
-					...("name" in asBlock ? { name: asBlock.name } : {}),
-					...("id" in asBlock ? { id: asBlock.id } : {}),
-					...("tool_use_id" in asBlock ? { tool_use_id: asBlock.tool_use_id } : {}),
-					...("content" in asBlock ? { content: asBlock.content } : {}),
-				};
-				if (isAnthropicServerToolHistoryBlock(validationView)) return true;
-			}
-			return false;
-		}
-		if (
-			typed.type === "anthropicCompaction" ||
-			typed.type === "cursorHistory" ||
-			typed.type === "geminiNativeContent" ||
-			(key === "anthropicCompaction" && "content" in typed && typeof typed.content === "string")
-		)
-			return true;
-		const signed =
-			(typed.type === "thinking" && "thinkingSignature" in typed && isNonEmptyString(typed.thinkingSignature)) ||
-			(typed.type === "text" && "textSignature" in typed && isNonEmptyString(typed.textSignature)) ||
-			(typed.type === "toolCall" && "thoughtSignature" in typed && isNonEmptyString(typed.thoughtSignature));
-		const redacted = typed.type === "redactedThinking" && "data" in typed && isNonEmptyString(typed.data);
-		const encryptedReasoning =
-			typed.type === "reasoning" && "encrypted_content" in typed && isNonEmptyString(typed.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return true;
-	}
-	return false;
 }
 
 /**

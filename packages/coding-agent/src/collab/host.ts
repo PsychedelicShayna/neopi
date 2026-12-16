@@ -992,24 +992,40 @@ export class CollabHost {
 			raw.push(json);
 			bytes.push(entryBytes);
 			total += entryBytes;
+			// Once the strip threshold is crossed, stop pre-serializing remaining entries
+			// so image-bearing messages are not JSON.stringify'd just to be JSON.parse'd back.
+			if (unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD) break;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
 		let stripped = 0;
 		const json: string[] = [];
-		for (const [i, entry] of entries.entries()) {
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
 			let text = raw[i] ?? null;
 			let source = entry;
 			// `"image` covers every image carrier the stripper handles: `image`
 			// content blocks, `images` arrays, and file-mention `image` fields.
 			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
 				// The JSON round-trip is exactly what a guest would receive; an entry
-				// that does not serialize goes through the depth-bounded walk instead.
+				// not yet serialized goes through the depth-bounded copy directly.
 				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
 				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
 				if (removed > 0) {
 					stripped += removed;
 					source = copy;
 					text = null;
+				}
+			}
+			if (text === null) {
+				try {
+					const serialized = JSON.stringify(source);
+					const serializedBytes = Buffer.byteLength(serialized, "utf8");
+					if (serializedBytes <= MAX_REPLICATED_PAYLOAD_BYTES) {
+						text = serialized;
+						bytes[i] = serializedBytes;
+					}
+				} catch {
+					// Handled by the bounded fallback serializer below.
 				}
 			}
 			if (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES) {
