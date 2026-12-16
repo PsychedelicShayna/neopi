@@ -199,20 +199,32 @@ function normalizeVector(vector: readonly number[] | Float32Array): Float32Array
 	return out;
 }
 
-function cosineAgainstUnit(unit: Float32Array, raw: unknown): number | null {
-	if (!Array.isArray(raw) || raw.length !== unit.length) return null;
+function parseAndNormalizeEmbedding(raw: string): Float32Array | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw) as unknown;
+	} catch {
+		return null;
+	}
+	if (!Array.isArray(parsed) || parsed.length === 0) return null;
 	let normSq = 0;
-	let dot = 0;
-	for (let i = 0; i < raw.length; i++) {
-		const value = raw[i];
+	for (let i = 0; i < parsed.length; i++) {
+		const value = parsed[i];
 		if (typeof value !== "number" || !Number.isFinite(value)) return null;
 		normSq += value * value;
-		const unitValue = unit[i];
-		if (unitValue === undefined) return null;
-		dot += unitValue * value;
 	}
 	if (normSq === 0) return null;
-	return dot / Math.sqrt(normSq);
+	const norm = Math.sqrt(normSq);
+	const out = new Float32Array(parsed.length);
+	for (let i = 0; i < parsed.length; i++) out[i] = (parsed[i] as number) / norm;
+	return out;
+}
+
+function dotUnitVectors(left: Float32Array, right: Float32Array): number | null {
+	if (left.length !== right.length) return null;
+	let dot = 0;
+	for (let i = 0; i < left.length; i++) dot += left[i]! * right[i]!;
+	return dot;
 }
 
 function queryTokens(query: string): string[] {
@@ -281,6 +293,8 @@ export class PolyphonicRecallEngine {
 		fact: 0.25,
 		temporal: 0.15,
 	});
+	/** Pre-normalized Float32 embeddings keyed by `${model}\0${memoryId}`, refreshed when raw JSON changes. */
+	readonly #vectorCache = new Map<string, { raw: string; unit: Float32Array | null }>();
 
 	constructor(options: PolyphonicEngineOptions = {}) {
 		this.dbPath = options.dbPath ?? ":memory:";
@@ -309,8 +323,14 @@ export class PolyphonicRecallEngine {
 		);
 		const baselineById = new Map<string, RecallResult>();
 		for (const result of baseline) if (!baselineById.has(result.id)) baselineById.set(result.id, result);
+		const missingIds: string[] = [];
+		for (const memoryId of combined.keys()) {
+			if (!baselineById.has(memoryId)) missingIds.push(memoryId);
+		}
+		const prefetched =
+			missingIds.length > 0 ? this.#batchLookupMemories(missingIds, options.channelId) : undefined;
 		const reranked = this.diversityRerank(combined, topK, candidate =>
-			this.#hydrate(candidate, baselineById, options),
+			this.#hydrate(candidate, baselineById, options, prefetched),
 		);
 		return this.assembleContext(reranked, contextBudget);
 	}
@@ -373,14 +393,17 @@ export class PolyphonicRecallEngine {
 		}
 
 		const byId = new Map<string, VoiceRecallResult>();
+		const modelPrefix = `${model ?? ""}\0`;
 		for (const row of rows) {
-			let parsed: unknown;
-			try {
-				parsed = JSON.parse(row.embedding_json) as unknown;
-			} catch {
-				continue;
+			const cacheKey = `${modelPrefix}${row.memory_id}`;
+			let cached = this.#vectorCache.get(cacheKey);
+			if (!cached || cached.raw !== row.embedding_json) {
+				if (this.#vectorCache.size >= 50_000) this.#vectorCache.clear();
+				cached = { raw: row.embedding_json, unit: parseAndNormalizeEmbedding(row.embedding_json) };
+				this.#vectorCache.set(cacheKey, cached);
 			}
-			const cosine = cosineAgainstUnit(queryUnit, parsed);
+			if (cached.unit === null) continue;
+			const cosine = dotUnitVectors(queryUnit, cached.unit);
 			if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
 			const similarity = (cosine + 1) / 2;
 			const existing = byId.get(row.memory_id);
@@ -639,6 +662,7 @@ export class PolyphonicRecallEngine {
 		candidate: PolyphonicResult,
 		baselineById: ReadonlyMap<string, RecallResult>,
 		options: PolyphonicCallOptions,
+		prefetched?: ReadonlyMap<string, MemoryHydrationRow>,
 	): PolyphonicMemoryResult | null {
 		const voiceScores = sortedVoiceScores(candidate.voiceScores);
 		const baseline = baselineById.get(candidate.memoryId);
@@ -658,7 +682,10 @@ export class PolyphonicRecallEngine {
 				tier_label: tier,
 			};
 		}
-		const row = this.#lookupMemory(candidate.memoryId, options.channelId);
+		const row =
+			prefetched !== undefined
+				? (prefetched.get(candidate.memoryId) ?? null)
+				: this.#lookupMemory(candidate.memoryId, options.channelId);
 		if (row === null) return null;
 		return {
 			...row,
@@ -672,6 +699,54 @@ export class PolyphonicRecallEngine {
 			tier: row.tier_name,
 			tier_label: row.tier_name,
 		};
+	}
+
+	#batchLookupMemories(
+		memoryIds: readonly string[],
+		channelId: string | null | undefined,
+	): Map<string, MemoryHydrationRow> {
+		const byId = new Map<string, MemoryHydrationRow>();
+		const now = new Date().toISOString();
+		const visibility = this.#visibility("", channelId);
+		for (let offset = 0; offset < memoryIds.length; offset += 500) {
+			const chunk = memoryIds.slice(offset, offset + 500);
+			const ph = chunk.map(() => "?").join(",");
+			const workingRows = this.db
+				.query(`
+					SELECT id, content, source, timestamp, session_id, importance, metadata_json, veracity,
+						memory_type, recall_count, last_recalled, valid_until, superseded_by, scope,
+						author_id, author_type, channel_id, trust_tier, created_at, 'working' AS tier_name
+					FROM working_memory
+					WHERE id IN (${ph})
+						AND superseded_by IS NULL
+						AND (valid_until IS NULL OR valid_until > ?)
+						AND ${visibility.clause}
+				`)
+				.all(...chunk, now, ...visibility.params) as MemoryHydrationRow[];
+			for (const row of workingRows) {
+				if (!byId.has(row.id)) byId.set(row.id, row);
+			}
+			const remaining = chunk.filter(id => !byId.has(id));
+			if (remaining.length === 0) continue;
+			const epPh = remaining.map(() => "?").join(",");
+			const episodicRows = this.db
+				.query(`
+					SELECT id, content, source, timestamp, session_id, importance, metadata_json, veracity,
+						memory_type, recall_count, last_recalled, valid_until, superseded_by, scope,
+						author_id, author_type, channel_id, trust_tier, created_at, rowid, summary_of,
+						tier, 'episodic' AS tier_name
+					FROM episodic_memory
+					WHERE id IN (${epPh})
+						AND superseded_by IS NULL
+						AND (valid_until IS NULL OR valid_until > ?)
+						AND ${visibility.clause}
+				`)
+				.all(...remaining, now, ...visibility.params) as MemoryHydrationRow[];
+			for (const row of episodicRows) {
+				if (!byId.has(row.id)) byId.set(row.id, row);
+			}
+		}
+		return byId;
 	}
 
 	#lookupMemory(memoryId: string, channelId: string | null | undefined): MemoryHydrationRow | null {

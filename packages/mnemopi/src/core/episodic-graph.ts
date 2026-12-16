@@ -549,7 +549,7 @@ export class EpisodicGraph {
 			const edges: GraphEdge[] = [];
 			const timestamp = nowIso();
 
-			const previousMemoryIds = linkExisting ? this.knownMemoryIds(memoryId) : [];
+			const previousMemoryContents = linkExisting ? this.#loadLiveMemoryContents(memoryId, timestamp) : null;
 			this.storeGist(gist, memoryId);
 			const gistEdge = { source: memoryId, target: gist.id, edgeType: "ctx", weight: 1, timestamp };
 			this.addEdge(gistEdge);
@@ -568,10 +568,10 @@ export class EpisodicGraph {
 				edges.push(edge);
 			}
 
-			if (linkExisting) {
+			if (previousMemoryContents && previousMemoryContents.size > 0) {
 				const sourceTokens = contentTokenSet(content);
-				for (const otherId of previousMemoryIds) {
-					const otherContent = this.memoryContent(otherId, timestamp);
+				const { sourceEntities, targetEntities } = this.#loadEntityOverlapCandidates(memoryId);
+				for (const [otherId, otherContent] of previousMemoryContents) {
 					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
 					let wroteCtxEdge = false;
 					if (lexicalScore >= minLinkScore) {
@@ -595,7 +595,11 @@ export class EpisodicGraph {
 						edges.push(ctxEdge);
 						wroteCtxEdge = true;
 					}
-					const entityScore = this.entityOverlapScore(memoryId, otherId);
+					const rightEntities = targetEntities.get(otherId);
+					const entityScore =
+						rightEntities !== undefined
+							? Math.round(overlapScore(sourceEntities, rightEntities) * 1000) / 1000
+							: 0;
 					if (entityScore > 0) {
 						const edge = {
 							source: memoryId,
@@ -692,73 +696,110 @@ export class EpisodicGraph {
 		return content.slice(0, 100).trim();
 	}
 
-	private knownMemoryIds(exclude: string): string[] {
-		const now = nowIso();
+	/**
+	 * Bulk-load live candidate memory IDs and their effective content (working >
+	 * episodic > gist) in at most 3 queries instead of 3*N point queries.
+	 */
+	#loadLiveMemoryContents(exclude: string, now: string): Map<string, string> {
 		const ids = new Set<string>();
 		const live = new Set<string>();
 		const retired = new Set<string>();
+		const gistContent = new Map<string, string>();
+		const workingContent = new Map<string, string>();
+		const episodicContent = new Map<string, string>();
+
 		const gistRows = this.db
-			.query("SELECT DISTINCT memory_id FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
-			.all(exclude) as { memory_id: string }[];
-		for (const row of gistRows) ids.add(row.memory_id);
+			.query("SELECT memory_id, text FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
+			.all(exclude) as { memory_id: string; text: string }[];
+		for (const row of gistRows) {
+			ids.add(row.memory_id);
+			if (!gistContent.has(row.memory_id)) gistContent.set(row.memory_id, row.text);
+		}
 		try {
 			const workingRows = this.db
-				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM working_memory WHERE id != ?`)
-				.all(now, exclude) as MemoryLivenessRow[];
+				.query(`SELECT id, content, ${LIVE_MEMORY_SQL} AS live FROM working_memory WHERE id != ?`)
+				.all(now, exclude) as (MemoryLivenessRow & { content: string })[];
 			partitionByLiveness(workingRows, live, retired);
+			for (const row of workingRows) {
+				if (row.live === 1 && !workingContent.has(row.id)) workingContent.set(row.id, row.content);
+			}
 		} catch {
 			// Standalone graph stores do not have Beam memory tables.
 		}
 		try {
 			const episodicRows = this.db
-				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM episodic_memory WHERE id != ?`)
-				.all(now, exclude) as MemoryLivenessRow[];
+				.query(`SELECT id, content, ${LIVE_MEMORY_SQL} AS live FROM episodic_memory WHERE id != ?`)
+				.all(now, exclude) as (MemoryLivenessRow & { content: string })[];
 			partitionByLiveness(episodicRows, live, retired);
+			for (const row of episodicRows) {
+				if (row.live === 1 && !episodicContent.has(row.id)) episodicContent.set(row.id, row.content);
+			}
 		} catch {
 			// Standalone graph stores do not have Beam memory tables.
 		}
 		for (const id of live) ids.add(id);
 		for (const id of retired) if (!live.has(id)) ids.delete(id);
-		return [...ids];
+
+		const result = new Map<string, string>();
+		for (const id of ids) {
+			result.set(id, workingContent.get(id) ?? episodicContent.get(id) ?? gistContent.get(id) ?? "");
+		}
+		return result;
 	}
 
-	private memoryContent(memoryId: string, now: string): string {
-		try {
-			const working = this.db
-				.query(`SELECT content FROM working_memory WHERE id = ? AND ${LIVE_MEMORY_SQL}`)
-				.get(memoryId, now) as {
-				content: string;
-			} | null;
-			if (working !== null) return working.content;
-		} catch {
-			// Standalone EpisodicGraph users may not have Beam tables.
-		}
-		try {
-			const episodic = this.db
-				.query(`SELECT content FROM episodic_memory WHERE id = ? AND ${LIVE_MEMORY_SQL}`)
-				.get(memoryId, now) as {
-				content: string;
-			} | null;
-			if (episodic !== null) return episodic.content;
-		} catch {
-			// Fall through to graph-local gist text.
-		}
-		const gist = this.db.query("SELECT text FROM gists WHERE memory_id = ?").get(memoryId) as {
-			text: string;
-		} | null;
-		return gist?.text ?? "";
-	}
-
-	private entityOverlapScore(sourceMemoryId: string, targetMemoryId: string): number {
+	/**
+	 * Load the source memory's entity set and bulk-fetch the full entity sets of
+	 * only those existing memories that share at least one entity with it.
+	 */
+	#loadEntityOverlapCandidates(sourceMemoryId: string): {
+		sourceEntities: Set<string>;
+		targetEntities: Map<string, Set<string>>;
+	} {
 		const leftRows = this.db
 			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
 			.all(sourceMemoryId) as FactRow[];
-		const rightRows = this.db
-			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
-			.all(targetMemoryId) as FactRow[];
-		const left = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
-		const right = lowerSet(rightRows.flatMap(row => [row.subject, row.object]));
-		return Math.round(overlapScore(left, right) * 1000) / 1000;
+		const sourceEntities = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
+		const targetEntities = new Map<string, Set<string>>();
+		if (sourceEntities.size === 0) return { sourceEntities, targetEntities };
+
+		const entityValues = [...sourceEntities];
+		const matchedIds = new Set<string>();
+		for (let offset = 0; offset < entityValues.length; offset += 250) {
+			const chunk = entityValues.slice(offset, offset + 250);
+			const ph = chunk.map(() => "?").join(",");
+			const rows = this.db
+				.query(
+					`SELECT DISTINCT source_msg_id FROM facts WHERE source_msg_id IS NOT NULL AND source_msg_id != ? AND (LOWER(TRIM(subject)) IN (${ph}) OR LOWER(TRIM(object)) IN (${ph}))`,
+				)
+				.all(sourceMemoryId, ...chunk, ...chunk) as { source_msg_id: string }[];
+			for (const row of rows) matchedIds.add(row.source_msg_id);
+		}
+		if (matchedIds.size === 0) return { sourceEntities, targetEntities };
+
+		const idList = [...matchedIds];
+		for (let offset = 0; offset < idList.length; offset += 500) {
+			const chunk = idList.slice(offset, offset + 500);
+			const ph = chunk.map(() => "?").join(",");
+			const rows = this.db
+				.query(`SELECT source_msg_id, subject, object FROM facts WHERE source_msg_id IN (${ph})`)
+				.all(...chunk) as { source_msg_id: string; subject: string | null; object: string | null }[];
+			for (const row of rows) {
+				let set = targetEntities.get(row.source_msg_id);
+				if (set === undefined) {
+					set = new Set<string>();
+					targetEntities.set(row.source_msg_id, set);
+				}
+				if (row.subject !== null) {
+					const sub = row.subject.trim().toLocaleLowerCase();
+					if (sub.length > 0) set.add(sub);
+				}
+				if (row.object !== null) {
+					const obj = row.object.trim().toLocaleLowerCase();
+					if (obj.length > 0) set.add(obj);
+				}
+			}
+		}
+		return { sourceEntities, targetEntities };
 	}
 
 	private memoryFeatures(memoryId: string): Set<string> {

@@ -283,6 +283,8 @@ function proactiveLinkingAllowed(beam: BeamMemoryState): boolean {
 	return override === undefined ? beam.config.proactiveLinking === true : override === "1";
 }
 
+const fallbackEpisodicGraphs = new WeakMap<object, EpisodicGraph>();
+
 function proactiveLinkIfEnabled(
 	beam: BeamMemoryState,
 	memoryId: string,
@@ -291,10 +293,17 @@ function proactiveLinkIfEnabled(
 ): void {
 	if (!proactiveLinkingAllowed(beam)) return;
 	try {
-		const graph =
-			beam.episodicGraph instanceof EpisodicGraph
-				? beam.episodicGraph
-				: new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
+		let graph: EpisodicGraph;
+		if (beam.episodicGraph instanceof EpisodicGraph) {
+			graph = beam.episodicGraph;
+		} else {
+			let cached = fallbackEpisodicGraphs.get(beam.db);
+			if (!cached) {
+				cached = new EpisodicGraph({ db: beam.db, dbPath: beam.dbPath });
+				fallbackEpisodicGraphs.set(beam.db, cached);
+			}
+			graph = cached;
+		}
 		graph.ingestMemory(content, memoryId, {
 			sessionId: beam.sessionId,
 			linkExisting: true,

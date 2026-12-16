@@ -24,10 +24,10 @@ export class BankManager {
 	readonly dataDir: string;
 	readonly banksDir: string;
 
-	constructor(dataDir?: string) {
+	constructor(dataDir?: string, ensureDir = true) {
 		this.dataDir = dataDir ?? configuredDataDir();
 		this.banksDir = join(this.dataDir, "banks");
-		mkdirSync(this.banksDir, { recursive: true });
+		if (ensureDir) mkdirSync(this.banksDir, { recursive: true });
 	}
 
 	createBank(name: string): string {
@@ -106,19 +106,19 @@ export function createBank(name: string, dataDir?: string): string {
 	return manager.createBank(name);
 }
 export function deleteBank(name: string, dataDir?: string, force = false): boolean {
-	const manager = new BankManager(dataDir);
+	const manager = new BankManager(dataDir, false);
 	return manager.deleteBank(name, force);
 }
 export function listBanks(dataDir?: string): string[] {
-	const manager = new BankManager(dataDir);
+	const manager = new BankManager(dataDir, false);
 	return manager.listBanks();
 }
 export function bankExists(name: string, dataDir?: string): boolean {
-	const manager = new BankManager(dataDir);
+	const manager = new BankManager(dataDir, false);
 	return manager.bankExists(name);
 }
 export function bankDbPath(name = defaultBank, dataDir?: string): string {
-	const manager = new BankManager(dataDir);
+	const manager = new BankManager(dataDir, false);
 	return manager.getBankDbPath(name);
 }
 
