@@ -1,4 +1,4 @@
-import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { renderPromptAsset, resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 /**
  * Date/cwd reminder injection.
  *
@@ -16,12 +16,27 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
  */
 import type { Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import dateCwdReminderTemplate from "../prompts/system/date-cwd-reminder.md" with { type: "text" };
 import type { SessionEntry } from "./session-entries";
 
+let lastBundledReminderKey: string | undefined;
+let lastBundledReminderValue = "";
+
 /** Renders the reminder text for the given local calendar date and cwd. */
 export function renderDateCwdReminder(date: string, cwd: string): string {
+	const asset = resolvePromptAsset("system/date-cwd-reminder.md", dateCwdReminderTemplate, {
+		cwd,
+		kind: "notice",
+	});
+	if (asset.source === "bundled") {
+		const key = `${date}\0${cwd}`;
+		if (lastBundledReminderKey === key) return lastBundledReminderValue;
+		const rendered = prompt.render(asset.text, { date, cwd }).trim();
+		lastBundledReminderKey = key;
+		lastBundledReminderValue = rendered;
+		return rendered;
+	}
 	return renderPromptAsset(
 		"system/date-cwd-reminder.md",
 		dateCwdReminderTemplate,
