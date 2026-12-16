@@ -196,6 +196,8 @@ export interface BuildSessionContextOptions {
 	 * transcripts.
 	 */
 	model?: Model;
+	/** Precomputed root-to-leaf branch path when the caller already memoizes it. */
+	branch?: readonly SessionEntry[];
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -275,16 +277,34 @@ export function walkSessionBranch(leafId: string | null, byId: ReadonlyMap<strin
  * {@link BuildSessionContextOptions.model}), or null when there is none.
  * Without a model the newest compaction is the boundary.
  */
+function findEntryIndexBackward(
+	path: readonly SessionEntry[],
+	id: string,
+	endExclusive: number = path.length,
+): number {
+	for (let i = Math.min(endExclusive, path.length) - 1; i >= 0; i--) {
+		if (path[i].id === id) return i;
+	}
+	return -1;
+}
+
+function getReadableCompactionEntryWithIndex(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+): { entry: CompactionEntry; index: number } | null {
+	for (let i = path.length - 1; i >= 0; i--) {
+		const entry = path[i];
+		if (entry.type !== "compaction") continue;
+		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return { entry, index: i };
+	}
+	return null;
+}
+
 export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 ): CompactionEntry | null {
-	for (let i = path.length - 1; i >= 0; i--) {
-		const entry = path[i];
-		if (entry.type !== "compaction") continue;
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
-	}
-	return null;
+	return getReadableCompactionEntryWithIndex(path, model)?.entry ?? null;
 }
 export function buildSessionContext(
 	entries: SessionEntry[],
@@ -329,7 +349,8 @@ export function buildSessionContext(
 		};
 	}
 
-	const path = walkSessionBranch(leaf.id, byId);
+	const path: readonly SessionEntry[] =
+		options?.branch && options.branch.at(-1)?.id === leaf.id ? options.branch : walkSessionBranch(leaf.id, byId);
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
@@ -339,6 +360,8 @@ export function buildSessionContext(
 	let serviceTier: ServiceTierByFamily | undefined;
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
+	let compactionIdx = -1;
+	let resetBoundaryIdx = -1;
 	const injectedTtsrRulesSet = new Set<string>();
 	let mode = "none";
 	let modeData: Record<string, unknown> | undefined;
@@ -367,7 +390,8 @@ export function buildSessionContext(
 	let hasThinkingEntry = false;
 	let previous: SessionEntry | undefined;
 
-	for (const entry of path) {
+	for (let i = 0; i < path.length; i++) {
+		const entry = path[i];
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
@@ -403,6 +427,9 @@ export function buildSessionContext(
 			}
 		} else if (entry.type === "compaction") {
 			compaction = entry;
+			compactionIdx = i;
+		} else if (entry.type === "reset_boundary") {
+			resetBoundaryIdx = i;
 		} else if (entry.type === "ttsr_injection") {
 			// Collect injected TTSR rule names
 			for (const ruleName of entry.injectedRules) {
@@ -422,15 +449,11 @@ export function buildSessionContext(
 	}
 
 	if (options?.model && !options.transcript) {
-		compaction = getReadableCompactionEntry(path, options.model);
+		const readable = getReadableCompactionEntryWithIndex(path, options.model);
+		compaction = readable?.entry ?? null;
+		compactionIdx = readable?.index ?? -1;
 	}
 	const injectedTtsrRules = Array.from(injectedTtsrRulesSet);
-
-	// Index on the path of the latest `/clear` boundary, or -1 when none. The
-	// collapsed live transcript and the model-context rebuild start emission
-	// after it (see the emission branch below); the full-history export path
-	// ignores it.
-	const resetBoundaryIdx = path.reduce((latest, entry, i) => (entry.type === "reset_boundary" ? i : latest), -1);
 
 	// Build messages and collect corresponding entries
 	// When there's a compaction, we need to:
@@ -560,10 +583,7 @@ export function buildSessionContext(
 				appendMessage(entry);
 			}
 		}
-	} else if (
-		resetBoundaryIdx >= 0 &&
-		resetBoundaryIdx > (compaction ? path.findIndex(e => e.type === "compaction" && e.id === compaction.id) : -1)
-	) {
+	} else if (resetBoundaryIdx >= 0 && resetBoundaryIdx > compactionIdx) {
 		// A `/clear` boundary durably starts emission after it — for BOTH the
 		// collapsed live transcript AND the model context (non-transcript) rebuild
 		// that feeds agent.replaceMessages (resume, /shake, reload, image drop).
@@ -588,8 +608,13 @@ export function buildSessionContext(
 		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
 		const providerPayload = remotePayload ?? anthropicPayload;
 
-		// Find compaction index in path
-		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+		const firstKeptIdx =
+			compaction.firstKeptEntryId.length > 0
+				? findEntryIndexBackward(path, compaction.firstKeptEntryId, compactionIdx)
+				: -1;
+		const replayThroughIdx = compaction.providerReplayThroughEntryId
+			? findEntryIndexBackward(path, compaction.providerReplayThroughEntryId, compactionIdx)
+			: -1;
 
 		// A natively replayed summary must not invalidate the retained tail's
 		// bound thinking: the commit timestamp as historyRewriteAt would be newer
@@ -599,11 +624,7 @@ export function buildSessionContext(
 		// still retires the tail's pre-compaction usage reports.
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
-			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
-			const snapshotIdx =
-				compaction.firstKeptEntryId === "" && compaction.providerReplayThroughEntryId
-					? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-					: -1;
+			const snapshotIdx = compaction.firstKeptEntryId === "" ? replayThroughIdx : -1;
 			const firstRetained =
 				(firstKeptIdx >= 0 && firstKeptIdx < compactionIdx ? path[firstKeptIdx] : undefined) ??
 				(snapshotIdx >= 0 && snapshotIdx < compactionIdx - 1 ? path[snapshotIdx + 1] : undefined) ??
@@ -659,7 +680,6 @@ export function buildSessionContext(
 			isRecord(compaction.details) &&
 			compaction.details.kind === "experimental-context-rollover"
 		) {
-			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
 				if (!isRolloverRequestEntry(entry)) continue;
@@ -675,13 +695,7 @@ export function buildSessionContext(
 		// turns visible instead of showing only the summary and post-compaction.
 		if (!remoteReplacementHistory || options?.transcript) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId).
-			const firstKeptIdx = path.findIndex(
-				(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
-			);
-			const snapshotIdx =
-				anthropicPayload && compaction.firstKeptEntryId === "" && compaction.providerReplayThroughEntryId
-					? path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId)
-					: -1;
+			const snapshotIdx = anthropicPayload && compaction.firstKeptEntryId === "" ? replayThroughIdx : -1;
 			const retainedStart = firstKeptIdx >= 0 ? firstKeptIdx : snapshotIdx >= 0 ? snapshotIdx + 1 : -1;
 			if (retainedStart >= 0 && retainedStart < compactionIdx) {
 				let displayStartIdx = retainedStart;
@@ -713,7 +727,6 @@ export function buildSessionContext(
 				}
 			}
 		} else if (compaction.providerReplayThroughEntryId) {
-			const replayThroughIdx = path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId);
 			if (replayThroughIdx >= 0 && replayThroughIdx < compactionIdx) {
 				for (let i = replayThroughIdx + 1; i < compactionIdx; i++) {
 					appendMessage(path[i]);
@@ -745,28 +758,30 @@ export function buildSessionContext(
 
 	if (!options?.transcript) {
 		const notes = getContextNotes(path);
-		const renderedNotes = renderContextNotes(path);
-		if (notes && renderedNotes.length > 0) {
-			const sourceEntry = path.find(entry => entry.id === notes.entryId);
-			if (sourceEntry) {
-				const notesMessage = createCustomMessage(
-					CONTEXT_NOTES_ENTRY_TYPE,
-					renderedNotes,
-					false,
-					undefined,
-					sourceEntry.timestamp,
-				);
-				setMessageEntryId(notesMessage, sourceEntry.id);
-				// Native Anthropic compaction must remain the first request block.
-				// Do not split it from the retained assistant turn and tool results.
-				const head = messages[0];
-				let insertAt = 0;
-				if (head?.role === "compactionSummary" && head.providerPayload?.type === "anthropicCompaction") {
-					insertAt = 1;
-					if (messages[insertAt]?.role === "assistant") insertAt++;
-					while (messages[insertAt]?.role === "toolResult") insertAt++;
+		if (notes && notes.text.length > 0) {
+			const renderedNotes = renderContextNotes(path);
+			if (renderedNotes.length > 0) {
+				const sourceEntry = byId.get(notes.entryId);
+				if (sourceEntry) {
+					const notesMessage = createCustomMessage(
+						CONTEXT_NOTES_ENTRY_TYPE,
+						renderedNotes,
+						false,
+						undefined,
+						sourceEntry.timestamp,
+					);
+					setMessageEntryId(notesMessage, sourceEntry.id);
+					// Native Anthropic compaction must remain the first request block.
+					// Do not split it from the retained assistant turn and tool results.
+					const head = messages[0];
+					let insertAt = 0;
+					if (head?.role === "compactionSummary" && head.providerPayload?.type === "anthropicCompaction") {
+						insertAt = 1;
+						if (messages[insertAt]?.role === "assistant") insertAt++;
+						while (messages[insertAt]?.role === "toolResult") insertAt++;
+					}
+					messages.splice(insertAt, 0, notesMessage);
 				}
-				messages.splice(insertAt, 0, notesMessage);
 			}
 		}
 	}
