@@ -567,6 +567,8 @@ export class ModelRegistry {
 	#catalogMetricRowKeys = new Set<string>();
 	#internedStaticModels: Map<string, Model<Api>> = new Map();
 	#providerLookupSnapshots: Map<string, Model<Api>[]> = new Map();
+	/** Multi-provider static snapshots keyed by sorted provider list; cleared with `#providerLookupSnapshots`. */
+	#availableStaticSnapshots: Map<string, Model<Api>[]> = new Map();
 	#fullKindSnapshots = new WeakMap<Model<Api>[], Partial<Record<ModelKind, Model<Api>[]>>>();
 	#chatIdPrefixes = new WeakMap<Model<Api>[], Map<string, string>>();
 	#customProviderApiKeys: Map<string, string> = new Map();
@@ -1203,6 +1205,7 @@ export class ModelRegistry {
 		this.#hasFullSnapshot = false;
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
 		// lands, not on the next session's model resolution.
 		if (recompose) this.#ensureFullSnapshot();
@@ -1962,6 +1965,7 @@ export class ModelRegistry {
 		this.#runtimeAuthoritativeProviders.clear();
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
 		this.#modelFactResolutions.clear();
 	}
@@ -1995,6 +1999,7 @@ export class ModelRegistry {
 			}
 		}
 		this.#providerLookupSnapshots.delete(providerName);
+		this.#availableStaticSnapshots.clear();
 	}
 
 	/** A modifier runs only for a provider holding OAuth credentials; without one it cannot touch the catalog. */
@@ -2205,6 +2210,7 @@ export class ModelRegistry {
 			);
 			this.#hasFullSnapshot = true;
 			this.#providerLookupSnapshots.clear();
+			this.#availableStaticSnapshots.clear();
 		}
 		return this.#models;
 	}
@@ -2284,6 +2290,7 @@ export class ModelRegistry {
 		this.#modelFactResolutions.clear();
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#availableStaticSnapshots.clear();
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 		this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		this.#scheduleMirrorFlush();
@@ -4624,15 +4631,28 @@ export class ModelRegistry {
 				provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
 			),
 		);
+		if (availableProviders.size === 0) return [];
 		// Reuse the same provider snapshot as find()/getProviderModels(). The
 		// availability gate above stays live, while catalog invalidation remains
 		// owned by refresh, discovery and runtime provider registration. Whole-
 		// catalog modifiers can inspect live credentials, so keep reprojecting
 		// those rather than extending the lifetime of their output.
-		if (availableProviders.size === 1 && !this.#modelModifierCanApply()) {
-			const models = this.#withModelVariants(
-				this.#modelsForProviderLookup(availableProviders.values().next().value!),
-			);
+		if (!this.#modelModifierCanApply()) {
+			let staticModels: Model<Api>[];
+			if (availableProviders.size === 1) {
+				staticModels = this.#modelsForProviderLookup(availableProviders.values().next().value!);
+			} else {
+				const cacheKey = [...availableProviders].sort().join("\u0000");
+				const cached = this.#availableStaticSnapshots.get(cacheKey);
+				if (cached) {
+					staticModels = cached;
+				} else {
+					staticModels = this.#composeStaticModels(availableProviders);
+					if (this.#availableStaticSnapshots.size >= 16) this.#availableStaticSnapshots.clear();
+					this.#availableStaticSnapshots.set(cacheKey, staticModels);
+				}
+			}
+			const models = this.#withModelVariants(staticModels);
 			return kind === "all" ? models.slice() : models.filter(model => modelKind(model) === kind);
 		}
 		const models = this.#withModelVariants(this.#composeStaticModels(availableProviders));
@@ -5286,6 +5306,7 @@ export class ModelRegistry {
 				// provider slice; an ordinary overlay only invalidates its provider.
 				if (config.oauth?.modifyModels) {
 					this.#providerLookupSnapshots.clear();
+					this.#availableStaticSnapshots.clear();
 					this.#internedStaticModels.clear();
 				} else {
 					this.#invalidateProviderModelCache(providerName);
