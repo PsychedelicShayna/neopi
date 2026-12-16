@@ -152,6 +152,16 @@ export class ExtensionList implements Component {
 	#mcpSource: MCPRuntimeSource | undefined;
 	#toolSource: ToolRuntimeSource | undefined;
 	#toolFrame: ToolRuntimeSource | undefined;
+	#toolFrameAt = 0;
+
+	#snapshotToolFrame(force = false): ToolRuntimeSource | undefined {
+		const now = Date.now();
+		if (force || this.#toolFrameAt === 0 || now - this.#toolFrameAt >= 250) {
+			this.#toolFrame = snapshotToolRuntimeSource(this.#toolSource);
+			this.#toolFrameAt = now;
+		}
+		return this.#toolFrame;
+	}
 
 	#extensions: Extension[];
 	readonly #callbacks: ExtensionListCallbacks;
@@ -199,6 +209,8 @@ export class ExtensionList implements Component {
 
 	setToolSource(source: ToolRuntimeSource | undefined): void {
 		this.#toolSource = source;
+		this.#toolFrame = undefined;
+		this.#toolFrameAt = 0;
 	}
 
 	getSearchQuery(): string {
@@ -276,10 +288,12 @@ export class ExtensionList implements Component {
 		this.setSearchQuery("");
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		this.#toolFrame = undefined;
+		this.#toolFrameAt = 0;
+	}
 
 	render(width: number): readonly string[] {
-		this.#toolFrame = snapshotToolRuntimeSource(this.#toolSource);
 		const lines: string[] = [];
 		this.#visibleCount = 0;
 
@@ -299,6 +313,15 @@ export class ExtensionList implements Component {
 				false;
 
 		const { startIndex: startIdx, endIndex: endIdx } = view;
+		// Only snapshot live tools when at least one visible row is a tool extension,
+		// and throttle snapshots during rapid arrow-key repeat.
+		for (let i = startIdx; i < endIdx; i++) {
+			const listItem = items[i];
+			if (listItem && listItem.type === "extension" && listItem.item.kind === "tool") {
+				this.#snapshotToolFrame();
+				break;
+			}
+		}
 
 		// Reserve the rightmost column for the scrollbar when overflowing
 		const rowWidth = contentRowWidth(width, items.length, this.#maxVisible);
@@ -339,7 +362,7 @@ export class ExtensionList implements Component {
 
 	/** The visible rows as `picker` data, joined with live MCP health and tool runtime like {@link render}. */
 	pickerView(): ExtensionListPickerView {
-		this.#toolFrame = snapshotToolRuntimeSource(this.#toolSource);
+		this.#snapshotToolFrame(true);
 		const masterDisabled = this.#isMasterDisabled();
 		const query = this.#menu.query;
 		const items: TspPickerItem[] = [];
@@ -375,7 +398,7 @@ export class ExtensionList implements Component {
 	 * selection matches the keyboard's), for terminals without `picker`.
 	 */
 	describeList(key: string): NativeNode {
-		this.#toolFrame = snapshotToolRuntimeSource(this.#toolSource);
+		this.#snapshotToolFrame(true);
 		const masterDisabled = this.#isMasterDisabled();
 		const rows: NativeNode[] = [];
 		for (const entry of this.#menu.visibleItems) {

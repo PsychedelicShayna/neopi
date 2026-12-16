@@ -264,6 +264,7 @@ export class SettingsList implements Component {
 	#sidebarHitCol = 0;
 	#nativeList?: { props: TspProps<"list">; items: readonly NativeNode[]; node: NativeNode };
 	#nativeRoot?: { body: NativeChild; hint: string; node: NativeNode };
+	#maxLabelWidthCache?: { items: readonly SettingItem[]; width: number };
 	constructor(
 		items: SettingItem[],
 		maxVisible: number,
@@ -776,7 +777,25 @@ export class SettingsList implements Component {
 	}
 
 	invalidate(): void {
+		this.#maxLabelWidthCache = undefined;
 		this.#submenuComponent?.invalidate?.();
+	}
+
+	#getMaxLabelWidth(): number {
+		const cached = this.#maxLabelWidthCache;
+		if (cached && cached.items === this.#filteredItems) return cached.width;
+		let widest = 0;
+		for (const item of this.#filteredItems) {
+			if (item.heading) continue;
+			const w = visibleWidth(item.label + this.#warningMark(item));
+			if (w > widest) {
+				widest = w;
+				if (widest >= 30) break;
+			}
+		}
+		const width = Math.min(30, widest);
+		this.#maxLabelWidthCache = { items: this.#filteredItems, width };
+		return width;
 	}
 
 	/**
@@ -1029,10 +1048,7 @@ export class SettingsList implements Component {
 		} else {
 			const viewportHeight = Math.min(this.#maxVisible, this.#filteredItems.length);
 			const { startIndex } = this.#viewport.layout(this.#rowCounts, this.#selectedIndex, viewportHeight);
-			const labelWidths = this.#filteredItems
-				.filter(item => !item.heading)
-				.map(item => visibleWidth(item.label + this.#warningMark(item)));
-			const maxLabelWidth = Math.min(30, labelWidths.length > 0 ? Math.max(...labelWidths) : 0);
+			const maxLabelWidth = this.#getMaxLabelWidth();
 			const itemRowsOverflow = this.#filteredItems.length > viewportHeight;
 			const itemRowWidth = Math.max(0, width - (itemRowsOverflow ? 1 : 0));
 			const visibleItems = this.#filteredItems.slice(startIndex, startIndex + viewportHeight);
@@ -1147,10 +1163,7 @@ export class SettingsList implements Component {
 		const viewportHeight = Math.min(this.#maxVisible, this.#filteredItems.length);
 		const { startIndex: startRow } = this.#viewport.layout(this.#rowCounts, this.#selectedIndex, viewportHeight);
 		// Label column width spans all items so the layout stays stable across sections.
-		const labelWidths = this.#filteredItems
-			.filter(item => !item.heading)
-			.map(item => visibleWidth(item.label + this.#warningMark(item)));
-		const maxLabelWidth = Math.min(30, labelWidths.length > 0 ? Math.max(...labelWidths) : 0);
+		const maxLabelWidth = this.#getMaxLabelWidth();
 		const overflow = this.#filteredItems.length > viewportHeight;
 		const rowWidth = Math.max(0, paneWidth - (overflow ? 1 : 0));
 		const itemRows: string[] = [];
