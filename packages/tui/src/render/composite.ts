@@ -22,6 +22,21 @@ export function compositeLineAt(
 		return SEGMENT_RESET + overlay.text + " ".repeat(Math.max(0, totalWidth - overlay.width));
 	}
 
+	if (baseLine.length === 0 && startCol === 0) {
+		const maxOverlayWidth = Math.min(overlayWidth, totalWidth);
+		const overlay = sliceWithWidth(overlayLine, 0, maxOverlayWidth, true);
+		const overlayPad = Math.max(0, maxOverlayWidth - overlay.width);
+		const actualOverlayWidth = Math.max(maxOverlayWidth, overlay.width);
+		const afterPad = Math.max(0, totalWidth - actualOverlayWidth);
+		const r = SEGMENT_RESET;
+		const result = r + overlay.text + " ".repeat(overlayPad) + r + " ".repeat(afterPad);
+		const resultWidth = overlay.width + overlayPad + afterPad;
+		if (resultWidth <= totalWidth && !overlay.text.includes("\x1b]")) {
+			return result;
+		}
+		return visibleWidth(result) <= totalWidth ? result : sliceByColumn(result, 0, totalWidth, true);
+	}
+
 	// Single pass through baseLine extracts both before and after segments
 	const afterStart = startCol + overlayWidth;
 	const base = extractSegments(baseLine, startCol, afterStart, totalWidth - afterStart, true);
