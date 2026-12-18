@@ -443,8 +443,10 @@ function getProviderSpellingIndex(availableModels: readonly Model<Api>[]): Map<s
 }
 
 const kProviderWireRouteIndex = Symbol("model-resolver.wireRouteIndex");
+const kProviderRevisionIndex = Symbol("model-resolver.providerRevisionIndex");
 type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
 	[kProviderWireRouteIndex]?: Map<string, Model<Api> | null>;
+	[kProviderRevisionIndex]?: Map<string, Model<Api>>;
 };
 
 /**
@@ -478,6 +480,31 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 		}
 	}
 	tagged[kProviderWireRouteIndex] = index;
+	return index;
+}
+
+/**
+ * Reverse index for catalog-declared revision suffixes (e.g. Vertex
+ * `claude-opus-4-8@default` matched by `claude-opus-4-8`): `provider\0baseId` →
+ * first matching model. Avoids an O(M) `resolveCatalogPolicy` scan on every
+ * lookup miss during large provider discovery merges.
+ */
+function getProviderRevisionIndex(availableModels: readonly Model<Api>[]): Map<string, Model<Api>> {
+	const tagged = availableModels as ModelsWithWireRouteIndex;
+	const cached = tagged[kProviderRevisionIndex];
+	if (cached) return cached;
+	const index = new Map<string, Model<Api>>();
+	for (const model of availableModels) {
+		const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
+		if (typeof suffix !== "string") continue;
+		const modelIdLower = model.id.toLowerCase();
+		const suffixLower = suffix.toLowerCase();
+		if (!modelIdLower.endsWith(suffixLower)) continue;
+		const baseId = modelIdLower.slice(0, modelIdLower.length - suffixLower.length);
+		const key = `${model.provider.toLowerCase()}\u0000${baseId}`;
+		if (!index.has(key)) index.set(key, model);
+	}
+	tagged[kProviderRevisionIndex] = index;
 	return index;
 }
 
@@ -556,11 +583,7 @@ export function resolveProviderModelReference(
 	// Revision-pinned ids (Vertex `claude-opus-4-8@default`) are also named without
 	// the revision the catalog declares for them (`selector-revision-suffix`).
 	if (!normalizedModelId.includes("@")) {
-		const revisioned = availableModels.find(model => {
-			if (model.provider.toLowerCase() !== normalizedProvider) return false;
-			const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
-			return typeof suffix === "string" && model.id.toLowerCase() === `${normalizedModelId}${suffix.toLowerCase()}`;
-		});
+		const revisioned = getProviderRevisionIndex(availableModels).get(`${normalizedProvider}\u0000${normalizedModelId}`);
 		if (revisioned) return revisioned;
 	}
 
