@@ -23,6 +23,8 @@ import {
 	formatOnnxRuntimeCudaDiagnostics,
 	loadTransformersRuntime,
 	MemoizedRuntime,
+	type OnnxSessionOptions,
+	onnxSessionOptions,
 	sendProgress,
 	TRANSFORMERS_VERSION,
 	type TransformersRuntimeMetadata,
@@ -61,6 +63,7 @@ export interface TransformersRuntime extends TransformersRuntimeMetadata {
 		options: {
 			device: TinyOnnxDevice;
 			dtype: TinyModelDtype;
+			session_options?: OnnxSessionOptions;
 			progress_callback: (info: ProgressInfo) => void;
 		},
 	) => Promise<TextGenerationPipeline>;
@@ -163,6 +166,7 @@ class OnnxModel {
 				const generator = await transformers.pipeline("text-generation", this.#spec.repo, {
 					device,
 					dtype: this.#dtypeOverride ?? this.#spec.dtype,
+					session_options: onnxSessionOptions(),
 					progress_callback: info => sendProgress(reply, requestId, this.#modelKey, info),
 				});
 				return { generator, device };

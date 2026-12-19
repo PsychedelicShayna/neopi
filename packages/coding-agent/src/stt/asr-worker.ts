@@ -12,6 +12,8 @@ import {
 	errorText,
 	loadTransformersRuntime,
 	MemoizedRuntime,
+	type OnnxSessionOptions,
+	onnxSessionOptions,
 	replayCachedReady,
 	sendLog,
 	sendProgress,
@@ -87,6 +89,7 @@ interface TransformersRuntime {
 		options: {
 			device: TinyModelDevice;
 			dtype: TinyModelDtype;
+			session_options?: OnnxSessionOptions;
 			progress_callback: (info: ProgressInfo) => void;
 		},
 	) => Promise<AutomaticSpeechRecognitionPipeline>;
@@ -130,6 +133,7 @@ async function loadPipelineOnDevice(
 	return transformers.pipeline(ASR_TASK, spec.repo, {
 		device,
 		dtype: sttModelDtypeOverride ?? spec.dtype,
+		session_options: onnxSessionOptions(),
 		progress_callback: info => sendProgress(transport, requestId, modelKey, info),
 	});
 }

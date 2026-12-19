@@ -33,6 +33,10 @@ const MAX_PREVIEW_CHARS = 100;
 // A sentence or word cut shorter than this discards too much; cut at the budget instead.
 const MIN_PREVIEW_CUT = 40;
 const MAX_COMPRESSED_CHARS = 160;
+const LOCAL_INFERENCE_API = "local-inference";
+// 128 tokens gives >3x headroom for a 160-char single-line routing hint while
+// preventing 1024-token CPU runaways when a local ONNX model fails to stop early.
+const LOCAL_INFERENCE_MAX_TOKENS = 128;
 // Revision of validCompression's rules, part of every unusable-answer marker: bump it whenever the
 // rules accept more, so answers an older, stricter revision rejected are asked for again.
 const VALIDATION_REVISION = 2;
@@ -40,6 +44,12 @@ const VALIDATION_REVISION = 2;
 const STORE_CLOSE_GRACE_MS = 4_000;
 const inFlight = new Map<string, Promise<void>>();
 const compressionSlots = new Semaphore(4);
+// Local ONNX workers execute requests serially without cancellation; queuing 4
+// requests at once lets requests 2..4 hit their 30s timeout while waiting in the
+// worker queue, abandoning zombie generations that keep CPU pegged and retry next startup.
+const localInferenceSlot = new Semaphore(1);
+const compressorSelectors = new WeakMap<SkillDescriptionCompressor, () => Model<Api> | undefined>();
+const preselectedModels = new WeakMap<SkillDescriptionCompressor, Model<Api>>();
 
 /** Background compression through a fast model; the model key scopes cached unusable answers. */
 export interface SkillDescriptionCompressor {
@@ -99,14 +109,17 @@ export function createSkillDescriptionCompressor(
 			resolveRoleSelection(["tiny"], settings, available)?.model
 		);
 	};
-	return {
+	const compressor: SkillDescriptionCompressor = {
 		modelKey() {
 			const model = select();
 			return model ? `${model.provider}/${model.id}` : undefined;
 		},
 		async compress(_name, _description, request) {
-			const model = select();
+			const preselected = preselectedModels.get(compressor);
+			if (preselected !== undefined) preselectedModels.delete(compressor);
+			const model = preselected ?? select();
 			if (!model) throw new Error("No smol or tiny model available");
+			const isLocalInference = model.api === LOCAL_INFERENCE_API;
 			const apiKey = await registry.getApiKey(model, options.sessionId);
 			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
 			const gate = options.getCostGate?.();
@@ -132,7 +145,7 @@ export function createSkillDescriptionCompressor(
 					{
 						apiKey: registry.resolver(model, options.sessionId),
 						sessionId: options.sessionId,
-						maxTokens: 1024,
+						maxTokens: isLocalInference ? LOCAL_INFERENCE_MAX_TOKENS : 1024,
 						disableReasoning: true,
 						temperature: 0,
 						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
@@ -162,11 +175,13 @@ export function createSkillDescriptionCompressor(
 				.join("");
 		},
 	};
+	compressorSelectors.set(compressor, select);
+	return compressor;
 }
 
-function keyFor(skill: Pick<Skill, "name" | "description">): string {
+function keyFor(skill: Pick<Skill, "name" | "description">, promptText: string): string {
 	return new Bun.CryptoHasher("sha256")
-		.update(resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text)
+		.update(promptText)
 		.update("\0")
 		.update(skill.name)
 		.update("\0")
@@ -174,9 +189,7 @@ function keyFor(skill: Pick<Skill, "name" | "description">): string {
 		.digest("hex");
 }
 
-/** A deterministic, bounded routing hint while model compression is pending. */
-export function previewSkillDescription(description: string): string {
-	const text = description.replace(/\s+/g, " ").trim();
+function previewNormalizedSkillDescription(text: string): string {
 	if (text.length <= MAX_PREVIEW_CHARS) return text;
 	const boundary = text.slice(0, MAX_PREVIEW_CHARS - 1);
 	const sentence = boundary.match(/^.*?[.!?](?=\s|$)/)?.[0];
@@ -185,6 +198,11 @@ export function previewSkillDescription(description: string): string {
 	const space = boundary.lastIndexOf(" ");
 	const cut = space >= MIN_PREVIEW_CUT ? boundary.slice(0, space).trimEnd() : boundary;
 	return `${cut}…`;
+}
+
+/** A deterministic, bounded routing hint while model compression is pending. */
+export function previewSkillDescription(description: string): string {
+	return previewNormalizedSkillDescription(description.replace(/\s+/g, " ").trim());
 }
 
 /**
@@ -532,9 +550,11 @@ export class SkillDescriptionCatalog {
 
 	/** Read the session's frozen prompt hints without starting new model work. */
 	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
+		if (skills.length === 0) return [];
+		const promptText = resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text;
 		return skills.map(skill => ({
 			...skill,
-			description: this.#hints.peek(keyFor(skill), previewSkillDescription(skill.description)),
+			description: this.#hints.peek(keyFor(skill, promptText), previewSkillDescription(skill.description)),
 		}));
 	}
 
@@ -545,27 +565,32 @@ export class SkillDescriptionCatalog {
 		// short input qualifies — `previewSkillDescription` truncates longer
 		// text to fit, which must still schedule compression. `keyFor` runs
 		// only for long descriptions that may schedule compression.
-		const requests = skills.map((skill): RoutingHintRequest | undefined =>
-			skill.description.replace(/\s+/g, " ").trim().length <= MAX_PREVIEW_CHARS
-				? undefined
-				: {
-						key: keyFor(skill),
+		let promptText: string | undefined;
+		const previews: string[] = [];
+		const requests = skills.map((skill): RoutingHintRequest | undefined => {
+			const normalized = skill.description.replace(/\s+/g, " ").trim();
+			const preview = previewNormalizedSkillDescription(normalized);
+			previews.push(preview);
+			if (normalized.length <= MAX_PREVIEW_CHARS) return undefined;
+			promptText ??= resolvePromptAsset("skills/compress-description.md", compressDescriptionPrompt).text;
+			return {
+				key: keyFor(skill, promptText),
+				name: skill.name,
+				description: skill.description,
+				placeholder: preview,
+				activity: "Optimizing skills",
+				render: () =>
+					renderPromptAsset("skills/compress-description.md", compressDescriptionPrompt, {
 						name: skill.name,
 						description: skill.description,
-						placeholder: previewSkillDescription(skill.description),
-						activity: "Optimizing skills",
-						render: () =>
-							renderPromptAsset("skills/compress-description.md", compressDescriptionPrompt, {
-								name: skill.name,
-								description: skill.description,
-							}),
-					},
-		);
+					}),
+			};
+		});
 		const hints = this.#hints.hints(requests.filter(request => request !== undefined));
 		let next = 0;
 		return skills.map((skill, index) => ({
 			...skill,
-			description: requests[index] ? hints[next++] : previewSkillDescription(skill.description),
+			description: requests[index] ? hints[next++] : previews[index],
 		}));
 	}
 
@@ -602,20 +627,42 @@ async function compressHint(
 		if (request.activity !== undefined) settle = trackStep(request.activity);
 		await compressionSlots.acquire();
 		let unlock: (() => void) | undefined;
+		let heldLocalSlot = false;
+		const acquireLocalSlot = async (): Promise<void> => {
+			if (heldLocalSlot) return;
+			await localInferenceSlot.acquire();
+			heldLocalSlot = true;
+		};
 		try {
+			if (candidate.startsWith(`${LOCAL_INFERENCE_API}/`)) await acquireLocalSlot();
 			if (store.isClosing) return;
 			unlock = await lock?.();
 			if (store.isClosing || store.get(key) !== undefined) return;
 			// Unusable answers are remembered per model: that model is not asked again, a newly selected one is.
 			// Re-resolved because the role can change while this job waits behind running requests.
-			const model = compressor.modelKey();
+			// Reuse the selected Model object synchronously into `compress()` to avoid a second full catalog scan.
+			const selector = compressorSelectors.get(compressor);
+			let selectedModel = selector ? selector() : undefined;
+			if (selectedModel?.api === LOCAL_INFERENCE_API && !heldLocalSlot) {
+				await acquireLocalSlot();
+				if (store.isClosing || store.get(key) !== undefined) return;
+				selectedModel = selector?.();
+			}
+			const model = selector
+				? selectedModel
+					? `${selectedModel.provider}/${selectedModel.id}`
+					: undefined
+				: compressor.modelKey();
 			const unusable = model === undefined ? undefined : unusableKey(key, model);
 			if (unusable !== undefined && store.get(unusable) !== undefined) return;
 			let result: string | null = null;
 			try {
+				if (selectedModel) preselectedModels.set(compressor, selectedModel);
 				result = validCompression(await compressor.compress(name, request.description, request.render()));
 			} catch (error) {
 				if (!(error instanceof SkillDescriptionLengthError)) throw error;
+			} finally {
+				preselectedModels.delete(compressor);
 			}
 			if (store.isClosed) return;
 			if (result !== null) {
@@ -629,6 +676,7 @@ async function compressHint(
 			}
 		} finally {
 			unlock?.();
+			if (heldLocalSlot) localInferenceSlot.release();
 			compressionSlots.release();
 		}
 	} catch (error) {

@@ -1,5 +1,6 @@
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
@@ -27,6 +28,40 @@ import type { ProgressInfo } from "./transformers-types";
 export const TRANSFORMERS_PACKAGE = "@huggingface/transformers";
 /** Exact Transformers.js version installed on first use by the speech and tiny workers. */
 export const TRANSFORMERS_VERSION = "4.3.0";
+/** Upper bound on ONNX Runtime CPU intra-op threads per worker (mirrors fastembed-runtime). */
+export const ONNX_INTRA_OP_THREAD_CAP = 4;
+
+/** CPU thread-pool and spin-control options forwarded to `onnxruntime-node` sessions. */
+export interface OnnxSessionOptions {
+	intraOpNumThreads: number;
+	interOpNumThreads: number;
+	extra: {
+		session: {
+			intra_op: { allow_spinning: string };
+			inter_op: { allow_spinning: string };
+		};
+	};
+}
+
+/**
+ * Bound ONNX Runtime's CPU thread pool and disable busy-spin waits between operators.
+ * Without explicit thread limits, `onnxruntime-node` allocates one spinning intra-op
+ * thread per physical core, pegging the entire host at 100% CPU during background local
+ * inference (e.g., startup skill and MCP hint optimization).
+ */
+export function onnxSessionOptions(parallelism = os.availableParallelism()): OnnxSessionOptions {
+	const safeParallelism = Number.isFinite(parallelism) && parallelism > 0 ? Math.floor(parallelism) : 1;
+	return {
+		intraOpNumThreads: Math.max(1, Math.min(ONNX_INTRA_OP_THREAD_CAP, safeParallelism)),
+		interOpNumThreads: 1,
+		extra: {
+			session: {
+				intra_op: { allow_spinning: "0" },
+				inter_op: { allow_spinning: "0" },
+			},
+		},
+	};
+}
 const ONNX_RUNTIME_NODE_PACKAGE = "onnxruntime-node";
 const ONNX_RUNTIME_CUDA_INSTALL = "cuda12";
 const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
