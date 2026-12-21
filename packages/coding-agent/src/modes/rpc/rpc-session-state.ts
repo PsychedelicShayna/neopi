@@ -3,7 +3,7 @@
  * control socket's `hello` / `get_status` / `state` snapshots.
  */
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { shortHostname } from "@oh-my-pi/pi-tui/status-line/short-hostname";
+import { shortHostname } from "../view-model/status-line/short-hostname";
 import { cfgSttEnabled } from "../../stt/settings";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";

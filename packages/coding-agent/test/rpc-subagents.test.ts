@@ -19,7 +19,7 @@ import {
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import { type AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import {
 	type SubagentEventPayload,
 	type SubagentLifecyclePayload,

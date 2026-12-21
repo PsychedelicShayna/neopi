@@ -7,8 +7,8 @@ import type { AuthAccountPolicies } from "@oh-my-pi/pi-ai/auth-storage";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { cfgDefaultThinkingLevel } from "../session/settings";
-import type { HubModelFolder } from "@oh-my-pi/pi-tui/overlays/model-hub";
-import { validateModelFolderRules } from "@oh-my-pi/pi-tui/overlays/model-folder-rules";
+import type { HubModelFolder } from "../modes/view-model/overlays/model-hub";
+import { validateModelFolderRules } from "../modes/view-model/overlays/model-folder-rules";
 
 /** Display metadata for one model tag. */
 export interface ModelTagDef {

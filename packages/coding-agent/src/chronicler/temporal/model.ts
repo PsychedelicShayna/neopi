@@ -9,7 +9,7 @@ import {
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../../thinking/levels";
 import type { ModelRegistry } from "../../config/model-registry";
 import {
 	formatModelString,

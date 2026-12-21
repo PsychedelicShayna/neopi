@@ -35,14 +35,17 @@ import {
 	quarantineAdvisorUnsafeOutput,
 	resolveAdvisorDeliveryChannel,
 } from "../../src/advisor";
-import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
-import { setChatTranscriptDisplayPreferences } from "@oh-my-pi/pi-tui/chat/display-preferences";
-import { getThemeByName } from "@oh-my-pi/pi-tui/theme";
 import { obfuscateMessages } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { getOpenAiRemoteCompactionPayload } from "../../src/session/session-context";
 import { formatSessionHistoryMarkdown } from "../../src/session/session-history-format";
 import { YieldQueue } from "../../src/session/yield-queue";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import type { AdvisorMessageDetails } from "../../src/session/transcript/messages";
+import { AdvisorMessage } from "../../src/ui/transcript/messages/advisor-message";
+import "../../src/ui/styles/messages/advisor";
 
 /** Poll until the drain loop reaches the asserted state — waitForCatchup
  *  releases IMMEDIATELY on advisor failure (the primary must never park on a
@@ -7049,18 +7052,27 @@ describe("advisor", () => {
 		});
 	});
 
-	describe("createAdvisorMessageCard", () => {
+	describe("AdvisorMessage", () => {
+		const uiTheme = loadThemeSync("dark");
+		const env = staticEnvironment(uiTheme);
+		function paint(details: AdvisorMessageDetails, expanded: boolean, width: number, collapsedLines = 0): string[] {
+			return createRoot(dispose => {
+				try {
+					const node = AdvisorMessage({ details, expanded, collapsedLines });
+					if (!isUiNode(node)) throw new Error("Expected an advisor card");
+					return paintNode(env, node, width).rows;
+				} finally {
+					dispose();
+				}
+			});
+		}
 		const strip = (lines: readonly string[]): string => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
 
-		it("renders the advisor header, severity badge, and note text", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const card = createAdvisorMessageCard(
+		it("renders the advisor header, severity badge, and note text", () => {
+			const text = strip(paint(
 				{ notes: [{ note: "deleting the wrong file", severity: "blocker" }, { note: "watch the empty case" }] },
-				() => true,
-				uiTheme,
-			);
-			const text = strip(card.render(80));
+				true, 80,
+			));
 			expect(text).toContain("Advisor");
 			expect(text).toContain("2 notes");
 			expect(text).toContain("blocker");
@@ -7068,20 +7080,18 @@ describe("advisor", () => {
 			expect(text).toContain("watch the empty case");
 		});
 
-		it("outlines the bubble in the colour of its worst note: nit grey, concern yellow, blocker red", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
+		it("outlines the bubble in the colour of its worst note: nit grey, concern yellow, blocker red", () => {
 			const outline = (notes: { note: string; severity?: "nit" | "concern" | "blocker" }[]) => {
-				const rows = createAdvisorMessageCard({ notes }, () => true, uiTheme).render(60);
+				const rows = paint({ notes }, true, 60);
 				return { top: rows[0]!, bottom: rows[rows.length - 1]!, rows };
 			};
-			const box = uiTheme.boxRound;
+			const box = uiTheme.symbols.box;
 			const rule = box.horizontal.repeat(58);
 			const cases = [
-				{ notes: [{ note: "style", severity: "nit" as const }], color: "muted" as const },
-				{ notes: [{ note: "unrated" }], color: "muted" as const },
-				{ notes: [{ note: "check this", severity: "concern" as const }], color: "warning" as const },
-				{ notes: [{ note: "stop", severity: "blocker" as const }], color: "error" as const },
+				{ notes: [{ note: "style", severity: "nit" as const }], icon: "status.info", color: "muted" as const },
+				{ notes: [{ note: "unrated" }], icon: "status.info", color: "muted" as const },
+				{ notes: [{ note: "check this", severity: "concern" as const }], icon: "status.warning", color: "warning" as const },
+				{ notes: [{ note: "stop", severity: "blocker" as const }], icon: "status.error", color: "error" as const },
 				// A mixed card wears its worst note.
 				{
 					notes: [
@@ -7089,93 +7099,69 @@ describe("advisor", () => {
 						{ note: "stop", severity: "blocker" as const },
 						{ note: "check this", severity: "concern" as const },
 					],
-					color: "error" as const,
+					icon: "status.error", color: "error" as const,
 				},
 			];
-			for (const { notes, color } of cases) {
+			for (const { notes, color, icon } of cases) {
 				const { top, bottom, rows } = outline(notes);
 				expect(top).toBe(uiTheme.fg(color, `${box.topLeft}${rule}${box.topRight}`));
 				expect(bottom).toBe(uiTheme.fg(color, `${box.bottomLeft}${rule}${box.bottomRight}`));
 				for (const row of rows) expect(Bun.stringWidth(Bun.stripANSI(row))).toBe(60);
-				expect(rows[1]).toContain(
-					uiTheme.fg(color, uiTheme.bold(`${Bun.stripANSI(rows[1]!).split(" ")[1]} Advisor`)),
-				);
+				expect(rows[1]).toContain(uiTheme.fg(color, uiTheme.style("strong", `${uiTheme.symbols.symbol(icon)} Advisor`)));
 			}
 			// The three severities are three different colours.
 			expect(new Set(["muted", "warning", "error"].map(c => uiTheme.fg(c as "muted", "x"))).size).toBe(3);
 		});
 
-		it("prefixes the note with a named-advisor label, but not for the default advisor", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
-			const card = createAdvisorMessageCard(
+		it("prefixes the note with a named-advisor label, but not for the default advisor", () => {
+			const text = strip(paint(
 				{
 					notes: [
 						{ note: "module boundary leak", severity: "concern", advisor: "Architecture" },
 						{ note: "default-advisor note", advisor: "default" },
 					],
 				},
-				() => true,
-				uiTheme,
-			);
-			const text = strip(card.render(80));
+				true, 80,
+			));
 			expect(text).toContain("[Architecture]");
 			expect(text).toContain("module boundary leak");
 			// The implicit "default" advisor stays unlabeled.
 			expect(text).not.toContain("[default]");
 		});
 
-		it("collapses to the first notes with an overflow hint", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
+		it("collapses to the first notes with an overflow hint", () => {
 			const notes = Array.from({ length: 5 }, (_, i) => ({ note: `note ${i}` }));
-			const card = createAdvisorMessageCard({ notes }, () => false, uiTheme);
-			const text = strip(card.render(80));
+			const text = strip(paint({ notes }, false, 80));
 			expect(text).toContain("note 0");
 			expect(text).toContain("+2 more");
 			expect(text).not.toContain("note 4");
 		});
 
-		it("wraps long notes across multiple lines based on render width instead of truncating them", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
+		it("wraps long notes across multiple lines based on render width instead of truncating them", () => {
 			const note =
 				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
-			const card = createAdvisorMessageCard({ notes: [{ note, severity: "concern" }] }, () => true, uiTheme);
-			const text = strip(card.render(30));
+			const text = strip(paint({ notes: [{ note, severity: "concern" }] }, true, 30));
 			expect(text).toContain("truncated.");
 		});
 
-		it("wraps long notes even when the message card is collapsed", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
+		it("wraps long notes even when the message card is collapsed", () => {
 			const note =
 				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
-			const card = createAdvisorMessageCard({ notes: [{ note, severity: "concern" }] }, () => false, uiTheme);
-			const text = strip(card.render(30));
+			const text = strip(paint({ notes: [{ note, severity: "concern" }] }, false, 30));
 			expect(text).toContain("truncated.");
 		});
 
-		it("caps collapsed note rows at advisorCollapsedLines and shows every row when expanded", async () => {
-			const uiTheme = await getThemeByName("dark");
-			if (!uiTheme) throw new Error("theme unavailable");
+		it("caps collapsed note rows at advisorCollapsedLines and shows every row when expanded", () => {
 			const note =
 				"This is a very long advisor note that will definitely exceed the restricted width constraint of thirty characters and should therefore wrap across multiple lines rather than getting truncated.";
 			const details = { notes: [{ note, severity: "concern" as const }] };
-			try {
-				setChatTranscriptDisplayPreferences({ advisorCollapsedLines: 1 });
-				const rows = createAdvisorMessageCard(details, () => false, uiTheme).render(30);
-				// The bubble's top and bottom outline, the header, and one note row.
-				expect(rows.length).toBe(4);
-				expect(strip(rows)).not.toContain("truncated.");
-				const expanded = createAdvisorMessageCard(details, () => true, uiTheme);
-				expect(strip(expanded.render(30))).toContain("truncated.");
-			} finally {
-				setChatTranscriptDisplayPreferences({ advisorCollapsedLines: 0 });
-			}
+			const rows = paint(details, false, 30, 1);
+			// The bubble's top and bottom outline, the header, and one note row.
+			expect(rows.length).toBe(4);
+			expect(strip(rows)).not.toContain("truncated.");
+			expect(strip(paint(details, true, 30, 1))).toContain("truncated.");
 		});
 	});
-
 	// Regression: the advisor must not withhold interrupting advice from a turn
 	// that is actively streaming again after a user interrupt. The latch only
 	// guards auto-resume of a stopped/idle run; parking a note mid-stream stranded

@@ -1,21 +1,14 @@
-import {
-	type Component,
-	isKeyRelease,
-	type KeybindingsManager,
-	matchesKey,
-	type OverlayHandle,
-	isRightPress,
-	type SgrMouseEvent,
-	type TUI,
-} from "@oh-my-pi/pi-tui";
-import { SidePanel, SidePanelFullscreenComponent, type SidePanelSection } from "@oh-my-pi/pi-tui/chrome";
-import { isLayoutComponent, type LayoutRect, layoutSize } from "@oh-my-pi/pi-tui/components/layout/geometry";
-import { MenuHelp } from "@oh-my-pi/pi-tui/components/menu-hints";
-import { applyMenuMotion, MenuKeyReader } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import type { Composer, SidePanelDock } from "@oh-my-pi/pi-tui/prompt/composer";
-import { compositeLineAt } from "@oh-my-pi/pi-tui/render/composite";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { createRoot, effect, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { measureSideDock, type SideDock } from "@oh-my-pi/pi-tui/side-dock";
+import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { KeybindingsManager } from "../../config/keybindings/keybindings";
+import { MenuKeyReader } from "../../ui/keys/menu-navigation";
+import { menuHelpLines } from "../../ui/keys/menu-hints";
+import { mountNode, type OverlayHandle, type Shell, type ViewEntry } from "../../ui/shell";
+import { panelView } from "../side-panel/panel";
+import type { PanelContent, PanelSelectionTarget } from "../side-panel/section";
 import { logger } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Settings } from "../../config/settings";
@@ -75,7 +68,15 @@ interface SidePanelViewPopup {
  * A view's section plus its keyboard surface. Views without a selection let
  * Up/Down scroll the panel instead.
  */
-export interface SidePanelViewSection extends SidePanelSection {
+export interface SidePanelViewSection {
+	readonly id: SidePanelView;
+	readonly title: string;
+	readonly content: PanelContent | ((width: number) => readonly string[]);
+	readonly footer?: PanelContent;
+	collapsed?: boolean;
+	selectionTarget?(): PanelSelectionTarget | undefined;
+	followTarget?(): { row: number; edge: "start" | "end"; revision: string } | undefined;
+	itemIdAtRow?(row: number): string | undefined;
 	/** A click on panel space no row claims. */
 	clickEmpty?(): void;
 	/** Move the keyboard selection; false when the view has nothing to select. */
@@ -88,7 +89,7 @@ export interface SidePanelViewSection extends SidePanelSection {
 	/** The view's own keys; listed in the key line while the panel has focus. */
 	actions?(): readonly SidePanelViewAction[];
 	/** A view-owned mode (such as filter editing) that reads keys before panel navigation; true when consumed. */
-	handleModeInput?(data: string, keys: MenuKeyReader, popupFits: boolean): boolean;
+	handleModeInput?(data: KeyEvent, keys: MenuKeyReader, popupFits: boolean): boolean;
 	/** Leave any view-owned mode. */
 	resetMode?(): void;
 	/** The view's floating popup; undefined while closed. */
@@ -97,12 +98,13 @@ export interface SidePanelViewSection extends SidePanelSection {
 
 /** What the controller needs from its interactive host. */
 export interface SidePanelHost {
-	readonly ui: TUI;
-	readonly composer: Composer;
+	readonly shell: Shell;
 	readonly settings: Settings;
 	readonly keybindings: KeybindingsManager;
 }
 
+type SidePanelDock = Omit<SideDock, "node">;
+const layoutSize = (value: number) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
 /** Content width reserved for the chat column while docked. */
 const CHAT_MIN_WIDTH = 60;
 /** Columns the composer's ` │ ` divider occupies. */
@@ -111,151 +113,154 @@ const RATIO_BOUNDS = { min: 0.1, max: 0.6 } as const;
 /** Narrowest width a divider drag leaves the panel. */
 const DRAG_MIN_WIDTH = 20;
 
-/**
- * Owns the side panel: resolves the `sidebar.*` settings into dock options for
- * the composer (which alone measures and docks), mounts the section of the
- * active `sidebar.view`, opens the fullscreen form on narrow terminals, and
- * routes inline mouse reports that land outside the chat column. Keyboard
- * focus moves between the transcript and either form without changing the
- * active transcript.
- */
 export class SidePanelController {
 	readonly #host: SidePanelHost;
-	readonly #panel: SidePanel;
+	readonly #panel: ViewEntry;
 	readonly #views = new Map<SidePanelView, SidePanelViewSection>();
-	#mounted: SidePanelViewSection | undefined;
-	#fullscreen: OverlayHandle | undefined;
-	#fullscreenComponent: SidePanelFullscreenComponent | undefined;
-	#previousFocus: Component | null = null;
 	readonly #keys: MenuKeyReader;
 	readonly #percentChord = new PercentChord();
-	readonly #help: MenuHelp;
-	#popupFits = false;
-	#popupHit: { popup: SidePanelViewPopup; rect: LayoutRect; firstRow: number } | undefined;
-	/** A divider drag in progress: the live panel width, and whether the pointer has moved it. */
+	readonly #revision = signal(0);
+	readonly #unsubscribe: () => void;
+	#mounted: SidePanelViewSection | undefined;
+	#fullscreen: OverlayHandle | undefined;
+	#previousFocus: UiNode | null = null;
 	#drag: { width: number; moved: boolean } | undefined;
+	#help = false;
+	#helpTop = 0;
+	#helpMax = 0;
+	#helpHeight = 0;
+	#popupWidth = 0;
+	#top = 0;
+	#height = 0;
+	#max = 0;
+	#lastReveal: string | undefined;
+	#followOffset: number | undefined;
+	#followRevision: string | undefined;
+	#bodyLength = 0;
+	#contentWidth = 0;
+	#popupStart = 0;
+	#popupRows = 0;
+	#footerTop = 0;
+	#controlsTop = 0;
+	#visibleItems = 0;
 
 	constructor(host: SidePanelHost) {
 		this.#host = host;
 		this.#keys = new MenuKeyReader(host.keybindings);
-		this.#help = new MenuHelp(undefined, () => t("overlays.side_panel.help"), this.#keys);
-		this.#panel = new SidePanel({
-			onChange: () => host.ui.requestRender(),
-			onSecondaryClick: () => this.cycleView(1),
-			onEmptyClick: () => this.#mounted?.clickEmpty?.(),
-			onInput: data => this.#handlePanelInput(data),
-			hints: () => this.#hints(),
-			overlay: (lines, width) => this.#paintOverlay(lines, width),
-			overlayMouse: (event, line, col) => this.#routeOverlayMouse(event, line, col),
+		this.#panel = mountNode(() => panelView(this, false), "Side panel");
+		this.#unsubscribe = createRoot(dispose => {
+			const off = host.shell.interceptInput(event => event.type === "mouse" && this.routeInlineMouse(event.mouse));
+			effect(() => {
+				const docked = this.docked;
+				if (!docked && host.shell.focused() === this.#panel.node) untrack(() => this.#releaseDockFocus());
+			});
+			return () => { off(); dispose(); };
 		});
 	}
 
-	/** Apply settings; called at init and from InteractiveMode's settings-change dispatch. */
-	applySettings(): void {
-		this.#mountActiveView();
-		const enabled = cfgSidebarEnabled.get(this.#host.settings);
-		if (!enabled) {
-			this.#releaseDockFocus();
-			if (!this.fullscreenOpen) this.#panel.pointerLeave();
-			this.#host.composer.setSidePanel(undefined);
-			return;
-		}
-		this.#host.composer.setSidePanel(this.#panel, this.#resolveDock());
-	}
-
-	/** The view `sidebar.view` selects, shown whenever the panel is. */
-	get view(): SidePanelView {
-		return cfgSidebarView.get(this.#host.settings);
-	}
-
-	/**
-	 * The view the last composed frame docked beside the chat, or undefined
-	 * when nothing is docked. The transcript hides its own copy of exactly this
-	 * view (the todo HUD, the pinned subagents list) for that frame.
-	 */
-	get dockedView(): SidePanelView | undefined {
-		return this.docked ? this.view : undefined;
-	}
-
-	/** Whether the last composed frame docked the panel. */
+	get view(): SidePanelView { return cfgSidebarView.get(this.#host.settings); }
+	get dockedView(): SidePanelView | undefined { this.#revision(); return this.docked ? this.view : undefined; }
 	get docked(): boolean {
-		return this.#host.composer.sidePanelDocked;
+		const { shell } = this.#host;
+		const dock = shell.sideDock();
+		return !!dock && !shell.native() && !!measureSideDock(dock, shell.size().columns);
 	}
-
-	get visible(): boolean {
-		return this.fullscreenOpen || this.docked;
-	}
-
-	/** Whether the panel holds keyboard focus (docked) or is the active fullscreen overlay. */
-	get active(): boolean {
-		return this.fullscreenActive || this.#host.ui.getFocused() === this.#panel;
-	}
+	get visible(): boolean { return this.fullscreenOpen || this.docked; }
+	get active(): boolean { return this.fullscreenActive || this.#host.shell.focused() === this.#panel.node; }
+	get fullscreenOpen(): boolean { return !!this.#fullscreen; }
+	get fullscreenActive(): boolean { return !!this.#fullscreen && this.#host.shell.overlays.top() === this.#fullscreen; }
 
 	#shouldDock(): boolean {
-		return this.#host.ui.terminal.columns >= this.#resolveDock().splitAt;
+		const { shell } = this.#host;
+		return !shell.native() && !!measureSideDock(this.#resolveDock(), shell.size().columns);
 	}
 
-	/**
-	 * `app.sidebar.toggle` (Alt+T): open the panel with focus; with the panel
-	 * open, move focus between it and the transcript. The narrow fullscreen
-	 * form covers the transcript, so there returning focus closes it.
-	 */
+	applySettings(): void {
+		this.#mountActiveView();
+		const { shell, settings } = this.#host;
+		shell.sideDock.set(cfgSidebarEnabled.get(settings) && !this.fullscreenOpen ? { ...this.#resolveDock(), node: this.#panel.node } : undefined);
+		this.invalidate();
+	}
+
+	invalidate(): void { this.#revision.set(this.#revision.peek() + 1); }
+
+	registerView(view: SidePanelView, section: SidePanelViewSection): void {
+		const previous = this.#views.get(view);
+		if (previous && previous !== section && typeof previous.content !== "function") previous.content.dispose?.();
+		this.#views.set(view, section);
+		this.#mountActiveView();
+	}
+
+	#mountActiveView(): void {
+		const next = this.#views.get(this.view);
+		if (next === this.#mounted) return;
+		this.#resetNavigation();
+		this.#mounted = next;
+		this.#top = 0;
+		this.invalidate();
+	}
+
+	#resetNavigation(): void {
+		this.#keys.reset();
+		this.#percentChord.clear();
+		this.#help = false;
+		this.#lastReveal = undefined;
+		this.#followRevision = undefined;
+		this.#followOffset = undefined;
+		this.#mounted?.resetMode?.();
+		this.#mounted?.clearSelection?.();
+		const content = this.#mounted?.content;
+		if (typeof content !== "function") content?.pointerLeave?.();
+	}
+
 	toggleFocus(): void {
-		if (this.fullscreenActive) {
-			this.closeFullscreen();
-			return;
-		}
-		if (this.#host.ui.getFocused() === this.#panel) {
-			this.focusTranscript();
-			return;
-		}
-		this.#openAndFocus();
-	}
-
-	/** Return keyboard focus to the transcript, leaving a docked panel open. */
-	focusTranscript(): void {
-		if (this.fullscreenActive) {
-			this.closeFullscreen();
-			return;
-		}
-		if (this.#host.ui.getFocused() !== this.#panel) return;
-		this.#releaseDockFocus();
-		this.#host.ui.requestRender();
-	}
-
-	#openAndFocus(): void {
-		const { ui, settings } = this.#host;
-		if (this.fullscreenOpen) {
-			ui.requestRender();
-			return;
-		}
-		if (!this.#shouldDock()) {
-			this.#releaseDockFocus();
-			this.#openFullscreen();
-			return;
-		}
-		if (!cfgSidebarEnabled.get(settings)) {
-			cfgSidebarEnabled.set(settings, true);
+		if (this.active) return this.focusTranscript();
+		if (this.fullscreenOpen) return;
+		if (!this.#shouldDock()) return this.#openFullscreen();
+		if (!this.docked) {
+			cfgSidebarEnabled.set(this.#host.settings, true);
 			this.applySettings();
 		}
 		this.#focusDock();
 	}
 
 	#focusDock(): void {
-		const { ui } = this.#host;
-		if (ui.getFocused() !== this.#panel) {
-			this.#previousFocus = ui.getFocused();
-			ui.setFocus(this.#panel);
-		}
-		ui.requestRender();
+		const { shell } = this.#host;
+		if (shell.focused() === this.#panel.node) return;
+		this.#previousFocus = shell.focused();
+		shell.focus(this.#panel.node);
+		this.invalidate();
 	}
 
 	#releaseDockFocus(): void {
-		const { ui } = this.#host;
-		if (ui.getFocused() === this.#panel) ui.setFocus(this.#previousFocus);
+		const { shell } = this.#host;
+		if (shell.focused() !== this.#panel.node) return;
+		shell.focus(this.#previousFocus?.disposed ? null : this.#previousFocus);
 		this.#previousFocus = null;
 		this.#resetNavigation();
+		this.invalidate();
 	}
+
+	focusTranscript(): void {
+		if (this.fullscreenActive) this.closeFullscreen();
+		else this.#releaseDockFocus();
+	}
+
+	#openFullscreen(): void {
+		if (this.fullscreenOpen) return;
+		this.#releaseDockFocus();
+		this.#fullscreen = this.#host.shell.overlays.show(() => panelView(this, true), {
+			mouse: "any",
+			onClose: () => {
+				this.#fullscreen = undefined;
+				this.#resetNavigation();
+				this.applySettings();
+			},
+		});
+		this.applySettings();
+	}
+
+	closeFullscreen(): void { this.#fullscreen?.close(); }
 
 	/** `q`: close the panel (dock or fullscreen form) and return focus to the transcript. */
 	close(): void {
@@ -269,164 +274,13 @@ export class SidePanelController {
 		this.applySettings();
 	}
 
-	#resetNavigation(): void {
-		this.#keys.reset();
-		if (this.#help.open) this.#help.handleInput("\x1b");
-		this.#percentChord.clear();
-		this.#mounted?.resetMode?.();
-		this.#popupHit = undefined;
-		this.#mounted?.clearSelection?.();
-	}
-
-	#handlePanelInput(data: string): void {
-		if (data.startsWith("\x1b[<") || isKeyRelease(data)) return;
-		const view = this.#mounted;
-		if (this.#help.handleInput(data)) {
-			this.#host.ui.requestRender();
-			return;
-		}
-		if (view?.handleModeInput?.(data, this.#keys, this.#popupFits)) return;
-		const first = this.#percentChord.take();
-		const digit = DIGIT_KEYS.findIndex(key => matchesKey(data, key));
-		if (digit >= 0) {
-			this.#keys.reset();
-			if (first === undefined) this.#percentChord.start(digit);
-			else {
-				view?.clearSelection?.();
-				this.#panel.scrollToPercent(first * 10 + digit);
-			}
-			return;
-		}
-		if (data === "q") {
-			this.#keys.reset();
-			this.close();
-			return;
-		}
-		const action = view?.actions?.().find(candidate => candidate.key === data);
-		if (action) {
-			this.#keys.reset();
-			action.run();
-			return;
-		}
-		const nav = this.#keys.read(data);
-		if (nav === undefined || nav === "pending") return;
-		switch (nav.kind) {
-			case "cancel":
-				this.focusTranscript();
-				break;
-			case "move":
-				if (!view?.moveSelection?.(nav.delta)) this.scrollBy(nav.delta);
-				break;
-			case "boundary":
-				if (!view?.selectEdge?.(nav.edge)) this.#panel.scrollToPercent(nav.edge === "first" ? 0 : 100);
-				break;
-			case "scroll":
-				this.scrollBy(nav.delta);
-				break;
-			case "page":
-			case "halfPage": {
-				if (view?.itemIdAtRow && view.moveSelection) {
-					applyMenuMotion(
-						nav,
-						{
-							move: delta => view.moveSelection?.(delta) ?? false,
-							moveToBoundary: edge => view.selectEdge?.(edge) ?? false,
-						},
-						{
-							visibleItems: this.#panel.visibleItems(view),
-							scroll: delta => this.scrollBy(delta),
-							reveal: () => this.#panel.revealSelection(),
-						},
-					);
-				} else {
-					const height = this.#panel.viewportHeight;
-					this.scrollBy(nav.delta * (nav.kind === "page" ? height : Math.max(1, Math.floor(height / 2))));
-				}
-				break;
-			}
-			case "horizontal":
-				if (nav.delta < 0) this.focusTranscript();
-				else view?.expand?.();
-				break;
-			case "confirm":
-				view?.expand?.();
-				break;
-			case "context":
-				this.cycleView(nav.delta);
-				break;
-		}
-	}
-
-	/** The panel's own keys only; navigation is the harness-wide menu keymap, behind `?`. */
-	#hints(): readonly string[] {
-		if (!this.active) return [];
-		const actions = this.#mounted?.actions?.() ?? [];
-		const parts = actions.map(action => `${theme.fg("accent", action.key)} ${theme.fg("dim", action.label)}`);
-		parts.push(`${theme.fg("accent", "?")} ${theme.fg("dim", t("overlays.side_panel.action.help"))}`);
-		return [parts.join(theme.fg("dim", " · "))];
-	}
-
-	/** The help card or the mounted view's popup, painted over the finished panel rows. */
-	#paintOverlay(lines: readonly string[], width: number): readonly string[] {
-		this.#popupHit = undefined;
-		this.#popupFits = width >= 8 && lines.length >= 3;
-		if (this.#help.open) return this.#help.render(lines, width);
-		const popup = this.#mounted?.popup;
-		if (!popup || !this.#popupFits) return lines;
-		const { title: label, rows, firstRow } = popup.renderPopup(lines.length - 2);
-		const inner = Math.min(width - 4, Math.max(visibleWidth(label) + 2, ...rows.map(row => visibleWidth(row))));
-		const boxWidth = inner + 4;
-		const border = (text: string) => theme.fg("border", text);
-		const title = truncateToWidth(` ${label} `, boxWidth - 2);
-		const box = [
-			border(`┌${title}${"─".repeat(Math.max(0, boxWidth - 2 - visibleWidth(title)))}┐`),
-			...rows.map(row => {
-				const fitted = truncateToWidth(row, inner);
-				return `${border("│")} ${fitted}${" ".repeat(Math.max(0, inner - visibleWidth(fitted)))} ${border("│")}`;
-			}),
-			border(`└${"─".repeat(boxWidth - 2)}┘`),
-		];
-		const result = [...lines];
-		const top = Math.max(0, result.length - box.length - 2);
-		const left = Math.max(0, Math.floor((width - boxWidth) / 2));
-		this.#popupHit = {
-			popup,
-			rect: { row: top + 1, col: left + 1, height: rows.length, width: boxWidth - 2 },
-			firstRow,
-		};
-		for (let i = 0; i < box.length; i++) {
-			result[top + i] = compositeLineAt(result[top + i]!, box[i]!, left, boxWidth, width);
-		}
-		return result;
-	}
-
-	#routeOverlayMouse(event: SgrMouseEvent, line: number, col: number): boolean {
-		if (this.#help.open) return true;
-		const popup = this.#mounted?.popup;
-		if (!popup) return false;
-		const hit = this.#popupHit;
-		if (event.leftClick && hit?.popup === popup) {
-			const { rect } = hit;
-			if (line >= rect.row && line < rect.row + rect.height && withinColumns(rect, col)) {
-				popup.activatePopupRow(hit.firstRow + line - rect.row);
-			}
-		}
-		return true;
-	}
-
-	/**
-	 * Plain show/hide of the current view without moving focus (the
-	 * keybinding-free action entry point): close the fullscreen form if it is
-	 * open, else flip `sidebar.enabled` on a wide terminal, else open the
-	 * fullscreen form. The narrow path never touches the setting.
-	 */
 	toggle(): void {
 		if (this.fullscreenOpen) {
 			this.closeFullscreen();
 			return;
 		}
-		const { ui, settings } = this.#host;
-		if (ui.terminal.columns >= this.#resolveDock().splitAt) {
+		const { settings } = this.#host;
+		if (this.#shouldDock()) {
 			cfgSidebarEnabled.set(settings, !cfgSidebarEnabled.get(settings));
 			this.applySettings();
 			return;
@@ -460,169 +314,220 @@ export class SidePanelController {
 		this.#mountActiveView();
 	}
 
-	/** Keep exactly the active view's section registered with the panel. */
-	#mountActiveView(): void {
-		const section = this.#views.get(this.view);
-		if (section === this.#mounted) return;
-		if (this.#mounted) {
-			this.#panel.pointerLeave();
-			this.#panel.unregister(this.#mounted.id);
-		}
-		this.#mounted = section;
-		this.#panel.scrollTo(0);
-		if (section) this.#panel.register(section);
-	}
-
-	#openFullscreen(): void {
-		const { ui } = this.#host;
-		const component = new SidePanelFullscreenComponent({
-			panel: this.#panel,
-			rows: () => ui.terminal.rows,
-		});
-		this.#fullscreenComponent = component;
-		this.#fullscreen = ui.showOverlay(component, {
-			anchor: "top-left",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
-			fullscreen: true,
-			mouseTracking: true,
-		});
-	}
-
-	/** Idempotent: hide exactly the controller's fullscreen overlay (if any) and clear its handle. */
-	closeFullscreen(): void {
-		const handle = this.#fullscreen;
-		this.#fullscreen = undefined;
-		this.#fullscreenComponent = undefined;
-		this.#panel.pointerLeave();
-		this.#resetNavigation();
-		handle?.hide();
-	}
-
-	get fullscreenOpen(): boolean {
-		return this.#fullscreen !== undefined;
-	}
-
-	/**
-	 * Whether the fullscreen form is open and is the active overlay (holds
-	 * focus). A dialog stacked above it keeps its own keys, the toggle included.
-	 */
-	get fullscreenActive(): boolean {
-		return this.#fullscreenComponent !== undefined && this.#host.ui.getFocused() === this.#fullscreenComponent;
-	}
 
 	scrollBy(delta: number): void {
-		this.#panel.scrollBy(delta);
+		this.#top = Math.max(0, Math.min(this.#max, this.#top + delta));
+		this.invalidate();
 	}
 
-	/** Register the section `view` shows (replacing an earlier one); mounted at once when `view` is active. */
-	registerView(view: SidePanelView, section: SidePanelViewSection): void {
-		const previous = this.#views.get(view);
-		this.#views.set(view, section);
-		if (previous !== undefined && previous === this.#mounted) {
-			this.#panel.unregister(previous.id);
-			this.#mounted = undefined;
+	handleKey(data: KeyEvent): boolean {
+		if (data.kind === "release") return true;
+		if (this.#host.keybindings.matches(data, "app.sidebar.toggle")) {
+			if (data.kind === "press") this.focusTranscript();
+			return true;
 		}
-		this.#mountActiveView();
+		const view = this.#mounted;
+		if (this.#help || data.text === "?" || data.id === "?") {
+			const nav = this.#keys.read(data);
+			if (data.text === "?" || data.id === "?" || (nav && nav !== "pending" && (nav.kind === "cancel" || nav.kind === "confirm"))) {
+				this.#help = !this.#help;
+				this.#helpTop = 0;
+			} else if (nav && nav !== "pending") {
+				if (nav.kind === "boundary") this.#helpTop = nav.edge === "first" ? 0 : this.#helpMax;
+				if (nav.kind === "move" || nav.kind === "scroll") this.#helpTop += nav.delta;
+				if (nav.kind === "page" || nav.kind === "halfPage") this.#helpTop += nav.delta * Math.max(1, Math.floor(this.#helpHeight / (nav.kind === "page" ? 1 : 2)));
+			}
+			this.invalidate();
+			return true;
+		}
+		if (view?.handleModeInput?.(data, this.#keys, this.#popupRows > 0)) return true;
+		const first = this.#percentChord.take();
+		const digit = DIGIT_KEYS.findIndex(key => data.id === key);
+		if (digit >= 0) {
+			this.#keys.reset();
+			if (first === undefined) this.#percentChord.start(digit);
+			else {
+				view?.clearSelection?.();
+				this.#top = Math.round(this.#max * (first * 10 + digit) / 100);
+				this.invalidate();
+			}
+			return true;
+		}
+		if (data.id === "q") { this.close(); return true; }
+		const action = view?.actions?.().find(candidate => candidate.key === data.id);
+		if (action) { this.#keys.reset(); action.run(); return true; }
+		const nav = this.#keys.read(data);
+		if (!nav || nav === "pending") return true;
+		switch (nav.kind) {
+			case "cancel": this.focusTranscript(); break;
+			case "move": if (!view?.moveSelection?.(nav.delta)) this.scrollBy(nav.delta); break;
+			case "boundary": if (!view?.selectEdge?.(nav.edge)) this.scrollBy(nav.edge === "first" ? -this.#max : this.#max); break;
+			case "scroll": this.scrollBy(nav.delta); break;
+			case "page":
+			case "halfPage": {
+				const divisor = nav.kind === "page" ? 1 : 2;
+				const items = Math.max(1, Math.floor(this.#visibleItems / divisor));
+				if (!view?.moveSelection?.(nav.delta * items)) this.scrollBy(nav.delta * Math.max(1, Math.floor(this.#height / divisor)));
+				break;
+			}
+			case "horizontal": if (nav.delta < 0) this.focusTranscript(); else view?.expand?.(); break;
+			case "confirm": view?.expand?.(); break;
+			case "context": this.cycleView(nav.delta); break;
+		}
+		return true;
 	}
 
-	/**
-	 * Inline mouse (`tui.mouse`): true when the report landed on the panel,
-	 * divider, or pad and was consumed; false for the chat column or when no
-	 * docked frame is on screen, so row routing continues.
-	 */
-	routeInlineMouse(event: SgrMouseEvent): boolean {
-		const { ui, composer } = this.#host;
-		if (this.#drag !== undefined && this.#continueDrag(event)) return true;
-		const viewport = ui.getMutableViewport();
-		const geometry = composer.sidePanelGeometry();
-		// An empty published viewport (resize, alt screen, deferred paint) means
-		// the painted rows predate the geometry: route nothing.
-		if (geometry === undefined || viewport.length === 0) return false;
-		const local = event.row - viewport.top;
-		if (local < 0 || local >= viewport.length) return false;
-		if (event.col >= geometry.dividerCol && event.col < geometry.dividerCol + DIVIDER_WIDTH) {
-			if (event.leftClick) this.#drag = { width: geometry.panelRect.width, moved: false };
-			else if (isRightPress(event) && cfgSidebarWidthColumns.get(this.#host.settings) !== 0) {
-				// Right-click on the divider returns to the ratio-based width.
-				cfgSidebarWidthColumns.set(this.#host.settings, 0);
-				this.applySettings();
+	render(width: number): readonly string[] {
+		this.#revision();
+		const height = this.#host.shell.size().rows;
+		const section = this.#mounted;
+		if (!section || height < 1) return [];
+		const theme = currentTheme();
+		const fit = (row: string) => truncate(row, width, "");
+		const title = (label: string) => fit(theme.style("accent strong", label));
+		if ((this.#help || section.popup) && height >= 3 && width >= 8) {
+			const inner = width - 4;
+			const budget = height - 2;
+			const popup = this.#help ? undefined : section.popup?.renderPopup(budget);
+			this.#popupStart = popup?.firstRow ?? 0;
+			this.#popupRows = popup?.rows.length ?? 0;
+			this.#popupWidth = width;
+			const lines = popup?.rows ?? menuHelpLines(undefined, t("overlays.side_panel.help")).flatMap(line => line ? wrap(line, inner) : [""]);
+			this.#helpHeight = budget;
+			this.#helpMax = Math.max(0, lines.length - budget);
+			this.#helpTop = Math.max(0, Math.min(this.#helpMax, this.#helpTop));
+			const label = truncate(" " + (popup?.title ?? t("overlays.side_panel.action.help")) + " ", width - 2);
+			const border = (text: string) => theme.fg("border", text);
+			return [border("┌" + label + "─".repeat(Math.max(0, width - 2 - visibleWidth(label))) + "┐"),
+				...lines.slice(this.#helpTop, this.#helpTop + budget).map(line => border("│ ") + truncate(line, inner, "…", true) + border(" │")),
+				border("└" + "─".repeat(width - 2) + "┘")];
+		}
+		this.#popupRows = 0;
+		this.#contentWidth = width = Math.max(0, width - 1);
+		const footer = section.collapsed ? [] : [...(section.footer?.render(width) ?? [])];
+		this.#controlsTop = height - footer.length;
+		if (this.active) {
+			const hints = section.actions?.().map(action => action.key + " " + action.label) ?? [];
+			hints.push("? " + t("overlays.side_panel.action.help"));
+			footer.unshift(theme.fg("dim", hints.join(" · ")));
+		}
+		this.#footerTop = Math.max(0, height - footer.length);
+		this.#height = this.#footerTop;
+		const content = section.content;
+		const body = section.collapsed ? [] : typeof content === "function" ? content(width) : content.render(width);
+		this.#bodyLength = body.length;
+		const populated = section.collapsed || body.length > 0;
+		const length = 1 + body.length + (populated && !section.footer ? 1 : 0);
+		this.#max = Math.max(0, length - this.#height);
+		const selection = section.collapsed ? undefined : section.selectionTarget?.();
+		const follow = section.collapsed ? undefined : section.followTarget?.();
+		if (selection) {
+			if (selection.revision !== this.#lastReveal) {
+				const start = selection.start + 1;
+				this.#top = Math.min(start, Math.max(this.#top, selection.end + 1 - this.#height));
 			}
+			this.#followOffset = undefined;
+		} else if (follow) {
+			const desired = follow.row + 1 - (follow.edge === "start" ? 0 : this.#height - 1);
+			const offset = Math.min(this.#max, Math.max(0, desired));
+			if (this.#followRevision !== follow.revision || this.#top === this.#followOffset) this.#top = offset;
+			this.#followOffset = offset;
+		} else this.#followOffset = undefined;
+		this.#lastReveal = selection?.revision;
+		this.#followRevision = follow?.revision;
+		this.#top = Math.max(0, Math.min(this.#max, this.#top));
+		const header = populated ? title(section.title) : theme.fg("dim", "nothing to show");
+		const rows: string[] = [];
+		const ids = new Set<string>();
+		const thumb = this.#max ? Math.max(1, Math.round(this.#height ** 2 / length)) : 0;
+		const start = this.#max ? Math.round(this.#top / this.#max * (this.#height - thumb)) : 0;
+		for (let i = 0; i < this.#height; i++) {
+			const index = this.#top + i - 1;
+			const id = index >= 0 && index < body.length ? section.itemIdAtRow?.(index) : undefined;
+			if (id !== undefined) ids.add(id);
+			const line = index < 0 ? header : body[index] ?? "";
+			const gutter = i >= start && i < start + thumb ? theme.fg("border", "┃") : " ";
+			rows.push(truncate(line, width, "", true) + gutter);
 		}
-		if (withinColumns(geometry.chatRect, event.col)) {
-			if (event.leftClick && ui.getFocused() === this.#panel) {
-				this.#releaseDockFocus();
-				ui.requestRender();
+		this.#visibleItems = ids.size;
+		return [...rows, ...footer.slice(Math.max(0, footer.length - height)).map(fit)];
+	}
+
+	routeInlineMouse(event: MouseEvent): boolean {
+		const { shell, settings } = this.#host;
+		const view = this.#mounted;
+		if (shell.overlays.open() && !this.fullscreenActive) return false;
+		const { columns, rows } = shell.size();
+		const dock = shell.sideDock();
+		const geometry = this.docked && dock ? measureSideDock(dock, columns) : undefined;
+		if (!geometry && !this.fullscreenActive) { this.#drag = undefined; return false; }
+		const driver = shell.host?.driver;
+		const row = !this.fullscreenActive && driver?.viewportRow ? driver.viewportRow(event.row) : event.row;
+		if (row === null || row < 0 || row >= rows) return false;
+		const leftClick = event.action === "press" && event.button === "left";
+		const rightClick = event.action === "press" && event.button === "right";
+		const motion = event.action === "move" || event.action === "drag";
+		const content = typeof view?.content === "function" ? undefined : view?.content;
+		let col = event.col;
+		if (geometry && dock) {
+			if (this.#drag) {
+				if (event.action === "drag" && event.button === "left") {
+					const wanted = dock.side === "right" ? columns - col - 2 : col - 1;
+					const width = Math.max(DRAG_MIN_WIDTH, Math.min(columns - CHAT_MIN_WIDTH - DIVIDER_WIDTH, wanted));
+					if (width !== this.#drag.width) { this.#drag = { moved: true, width }; this.applySettings(); }
+					return true;
+				}
+				const drag = this.#drag;
+				this.#drag = undefined;
+				if (drag.moved) { cfgSidebarWidthColumns.set(settings, drag.width); this.applySettings(); }
+				if (event.action === "release") return true;
 			}
-			this.#panel.pointerLeave();
-			return false;
+			if (col >= geometry.divider && col < geometry.divider + DIVIDER_WIDTH) {
+				if (leftClick) this.#drag = { width: geometry.panelWidth, moved: false };
+				if (rightClick) { cfgSidebarWidthColumns.set(settings, 0); this.applySettings(); }
+				content?.pointerLeave?.();
+				return true;
+			}
+			col -= geometry.panelLeft;
+			if (col < 0 || col >= geometry.panelWidth) {
+				content?.pointerLeave?.();
+				if (leftClick) this.#releaseDockFocus();
+				return false;
+			}
+			if (leftClick) this.#focusDock();
 		}
-		// Leaving the chat column drops the hovered card's band. The consumed
-		// event reaches no other repaint, so repaint here — only when a band
-		// was actually showing, never for plain motion over the panel.
-		if (composer.hoveredClickId !== undefined) {
-			composer.setHoveredClickId(undefined);
-			ui.requestRender();
+		if (!view || this.#help) return true;
+		if (view.popup) {
+			if (leftClick && col > 0 && col < this.#popupWidth - 1 && row > 0 && row <= this.#popupRows) view.popup.activatePopupRow(this.#popupStart + row - 1);
+			return true;
 		}
-		if (withinColumns(geometry.panelRect, event.col)) {
-			// A left click anywhere in the panel also gives it keyboard focus.
-			if (event.leftClick && ui.getFocused() !== this.#panel && !ui.hasOverlay()) this.#focusDock();
-			this.#panel.routeMouse(event, local - geometry.panelRect.row, event.col - geometry.panelRect.col);
+		if (rightClick) this.cycleView(1);
+		else if (event.button === "wheel-up" || event.button === "wheel-down") this.scrollBy(event.button === "wheel-up" ? -3 : 3);
+		else if (col >= this.#contentWidth) content?.pointerLeave?.();
+		else if (row >= this.#footerTop) {
+			content?.pointerLeave?.();
+			if (row >= this.#controlsTop) view.footer?.routeMouse?.({ leftClick, motion }, row - this.#controlsTop, col);
+			else if (leftClick) view.clickEmpty?.();
 		} else {
-			// Divider or pad: no row is under the pointer.
-			this.#panel.pointerLeave();
+			const index = this.#top + row - 1;
+			if (index === -1 && (this.#bodyLength || view.collapsed)) {
+				content?.pointerLeave?.();
+				if (leftClick) { view.collapsed = !view.collapsed; this.invalidate(); }
+			} else if (index < 0 || index >= this.#bodyLength) {
+				content?.pointerLeave?.();
+				if (leftClick) view.clickEmpty?.();
+			} else content?.routeMouse?.({ leftClick, motion }, index, col);
 		}
 		return true;
 	}
 
-	/**
-	 * A left press on the divider started a drag: follow the pointer with a live
-	 * width and keep it as `sidebar.width.columns` on release. Motion and the
-	 * release are consumed wherever the pointer is. Any other report means the
-	 * release was lost (it happened outside the terminal): the drag ends and the
-	 * report routes normally (false).
-	 */
-	#continueDrag(event: SgrMouseEvent): boolean {
-		const drag = this.#drag!;
-		const geometry = this.#host.composer.sidePanelGeometry();
-		if (!event.motion || event.release || (event.button & 3) !== 0 || geometry === undefined) {
-			this.#drag = undefined;
-			if (drag.moved && geometry !== undefined) cfgSidebarWidthColumns.set(this.#host.settings, drag.width);
-			if (drag.moved) this.applySettings();
-			return event.release;
-		}
-		const columns = this.#host.ui.terminal.columns;
-		// The divider is ` │ `: its bar follows the pointer.
-		const wanted = geometry.side === "right" ? columns - event.col - 2 : event.col - 1;
-		const width = Math.max(DRAG_MIN_WIDTH, Math.min(columns - CHAT_MIN_WIDTH - DIVIDER_WIDTH, wanted));
-		if (width !== drag.width) {
-			drag.width = width;
-			drag.moved = true;
-			this.applySettings();
-		}
-		return true;
-	}
-
-	/** Theme/glyph change: invalidate the panel and its sections. */
-	invalidate(): void {
-		this.#panel.invalidate();
-	}
-
-	/**
-	 * Teardown, after the TUI's stop flush has retired the tail at the docked
-	 * width: undock without a history refresh (a quit must never clear
-	 * scrollback) and without requesting a render.
-	 */
 	dispose(): void {
+		this.#unsubscribe();
 		this.closeFullscreen();
 		this.#releaseDockFocus();
+		this.#host.shell.sideDock.set(undefined);
+		for (const view of this.#views.values()) if (typeof view.content !== "function") view.content.dispose?.();
 		this.#panel.dispose();
-		// Sections of hidden views are not registered with the panel; release them too.
-		for (const section of this.#views.values()) {
-			if (section !== this.#mounted && isLayoutComponent(section.content)) section.content.dispose?.();
-		}
-		this.#host.composer.setSidePanel(undefined, undefined, { refreshHistory: false });
 	}
 
 	/** Dock options from settings, with out-of-range values warned once and replaced by defaults. */
@@ -683,8 +588,4 @@ export class SidePanelController {
 		warned.set(id, value);
 		logger.warn("Settings: ignoring out-of-range value, using the default", { setting: id, value, reason });
 	}
-}
-
-function withinColumns(rect: LayoutRect, col: number): boolean {
-	return col >= rect.col && col < rect.col + rect.width;
 }

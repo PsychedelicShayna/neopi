@@ -7,7 +7,7 @@ import {
 	type UsageReport,
 	usagePaidSpendAllowed,
 } from "@oh-my-pi/pi-ai";
-import type { ModelAvailability, ModelAvailabilitySnapshot } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ModelAvailability, ModelAvailabilitySnapshot } from "../modes/view-model/overlays/model-browser";
 import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentSession } from "../session/agent-session";
 import { formatModelStringWithRouting } from "./model-resolver";

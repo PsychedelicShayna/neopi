@@ -5,22 +5,18 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgSidebarEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import {
-	renderTodoTree,
-	TODO_LINE_BUDGET,
-	TodoSection,
-	type TodoTree,
-	wrapTodoTree,
-} from "@oh-my-pi/pi-coding-agent/modes/side-panel/todo-section";
+import { TodoSection } from "../src/modes/side-panel/todo-section";
+import { todoWindow } from "../src/ui/dock/todo";
+import { todoHudRows } from "../src/ui/styles/dock/todo";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { COMPOSER_DEFAULTS, Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import { initTheme } from "../src/ui/theme/service";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TodoPhase } from "../src/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgTasksTodoClearDelay } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 const plain = (lines: readonly string[]): string => Bun.stripANSI(lines.join("\n"));
 
@@ -35,36 +31,29 @@ const PLAN: TodoPhase[] = [
 	},
 ];
 
-describe("renderTodoTree", () => {
+describe("Todo side-panel document", () => {
 	beforeAll(async () => {
 		await initTheme();
 	});
 
-	const lines = (tree: TodoTree | undefined): string[] => {
-		if (!tree) throw new Error("Expected a todo tree");
-		return wrapTodoTree(tree, 200);
+	const lines = (expanded: boolean): string[] => {
+		const view = todoWindow(PLAN, expanded, ["wire the lexer"]);
+		if (!view) throw new Error("Expected a todo window");
+		return todoHudRows(currentTheme(), view, 200, false);
 	};
 
 	it("lights the task a subagent is working on and applies the collapsed caps", () => {
-		const collapsed = lines(
-			renderTodoTree({
-				phases: PLAN,
-				expanded: false,
-				activeDescs: ["wire the lexer"],
-				budget: TODO_LINE_BUDGET,
-			}),
-		);
+		const theme = currentTheme();
+		const collapsed = lines(false);
 		const matched = collapsed.find(line => line.includes("wire the lexer"));
-		expect(matched).toContain(theme.fg("accent", `${theme.checkbox.unchecked} wire the lexer`));
+		expect(matched).toContain(theme.fg("accent", `${theme.symbols.symbol("checkbox.unchecked")} wire the lexer`));
 		// The collapsed window caps open tasks with a summary row.
 		expect(plain(collapsed)).not.toContain("task 6");
 		expect(plain(collapsed)).toContain("3 more");
 
-		const expanded = lines(
-			renderTodoTree({ phases: PLAN, expanded: true, activeDescs: [], budget: TODO_LINE_BUDGET }),
-		);
+		const expanded = lines(true);
 		for (const task of PLAN[0]!.tasks) expect(plain(expanded)).toContain(task.content);
-		expect(renderTodoTree({ phases: [], expanded: true, activeDescs: [], budget: TODO_LINE_BUDGET })).toBeUndefined();
+		expect(todoWindow([], true, [])).toBeUndefined();
 	});
 
 	it("section wraps a long task beneath its own checkbox, not the panel edge", () => {
@@ -83,10 +72,10 @@ describe("renderTodoTree", () => {
 		});
 		const rows = section.content(36).map(row => Bun.stripANSI(row));
 		const first = rows.findIndex(row => row.includes("open the"));
-		const column = rows[first]!.indexOf(theme.checkbox.unchecked);
+		const column = rows[first]!.indexOf(currentTheme().symbols.symbol("checkbox.unchecked"));
 		const continuation = rows[first + 1]!;
 		// Only the stage spine sits left of the continuation, which starts under the checkbox.
-		expect(continuation.slice(0, column).trim()).toBe(theme.tree.vertical);
+		expect(continuation.slice(0, column).trim()).toBe(currentTheme().symbols.symbol("tree.vertical"));
 		expect(continuation[column]).not.toBe(" ");
 		expect(rows.join(" ")).toContain("(blocked)");
 	});
@@ -105,8 +94,7 @@ describe("InteractiveMode todo HUD and side panel", () => {
 	let authStorage: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let composer: Composer;
-	let term: VirtualTerminal;
+	let term: ModeTerminal;
 
 	beforeAll(async () => {
 		await initTheme();
@@ -123,23 +111,24 @@ describe("InteractiveMode todo HUD and side panel", () => {
 			settings: Settings.isolated({ "sidebar.enabled": true }),
 			modelRegistry,
 		});
-		term = new VirtualTerminal(120, 30);
-		composer = new Composer({ terminal: term, preferences: { ...COMPOSER_DEFAULTS, quiet: true } });
-		composer.start();
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, composer);
-		composer.setRuntimeChildren([mode.chatContainer, mode.todoContainer]);
+		term = createModeTerminal({ columns: 120, rows: 30, settings: session.settings });
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
+		await mode.init();
 	});
 
 	afterAll(async () => {
-		composer?.stop();
 		mode?.stop();
+		term?.dispose();
 		await session?.dispose();
 		authStorage?.close();
 		tempDir?.removeSync();
 		resetSettingsForTest();
 	});
 
-	const frame = (rows = 30): string => plain(composer.renderFrame({ columns: 120, rows }).viewport);
+	const frame = async (): Promise<string> => {
+		await term.settle();
+		return term.text();
+	};
 	const dock = (enabled: boolean): void => {
 		cfgSidebarEnabled.override(session.settings, enabled);
 		mode.sidePanel.applySettings();
@@ -150,26 +139,26 @@ describe("InteractiveMode todo HUD and side panel", () => {
 		term.resize(120, 30);
 	});
 
-	it("hides the HUD only while the Todo view is docked and restores current phases on undock", () => {
+	it("hides the HUD only while the Todo view is docked and restores current phases on undock", async () => {
 		dock(true);
 		mode.sidePanel.showView("agents");
 		mode.setTodos([{ name: "First", tasks: [{ content: "alpha task", status: "pending" }] }]);
-		expect(frame()).toContain("alpha task");
-		expect(plain(mode.todoContainer.render(80))).toContain("alpha task");
+		expect(await frame()).toContain("alpha task");
+		expect(mode.hud.todo.window()?.stages[0]?.phase.tasks[0]?.content).toBe("alpha task");
 		mode.sidePanel.showView("todo");
-		expect(frame()).toContain("alpha task");
-		expect(composer.sidePanelDocked).toBe(true);
-		expect(mode.todoContainer.render(80)).toEqual([]);
+		expect(await frame()).toContain("alpha task");
+		expect(mode.sidePanel.docked).toBe(true);
+		expect(mode.hud.todo.window()).toBeUndefined();
 
 		// Updated while docked, then the dock goes away: the HUD is already current.
 		mode.setTodos([{ name: "Second", tasks: [{ content: "beta task", status: "pending" }] }]);
 		cfgSidebarEnabled.override(session.settings, false);
 		mode.sidePanel.applySettings();
-		const undocked = frame();
-		expect(composer.sidePanelDocked).toBe(false);
+		const undocked = await frame();
+		expect(mode.sidePanel.docked).toBe(false);
 		expect(undocked).toContain("beta task");
 		expect(undocked).not.toContain("alpha task");
-		expect(plain(mode.todoContainer.render(80))).toContain("beta task");
+		expect(mode.hud.todo.window()?.stages[0]?.phase.tasks[0]?.content).toBe("beta task");
 	});
 
 	it("reveals both the HUD and the section after the auto-dismiss hides them", async () => {
@@ -186,34 +175,36 @@ describe("InteractiveMode todo HUD and side panel", () => {
 		await session.settleInFlightMessagePersistence();
 		await session.sessionManager.flush();
 		vi.advanceTimersByTime(0);
-		const dismissed = frame();
-		expect(composer.sidePanelDocked).toBe(true);
+		vi.useRealTimers();
+		mode.sidePanel.invalidate();
+		const dismissed = await frame();
+		expect(mode.sidePanel.docked).toBe(true);
 		expect(dismissed).not.toContain("closed task");
 		expect(dismissed).toContain("nothing to show");
 
 		mode.setTodoExpanded(true);
-		expect(frame()).toContain("closed task");
+		expect(await frame()).toContain("closed task");
 		dock(false);
-		const undocked = frame();
-		expect(composer.sidePanelDocked).toBe(false);
+		const undocked = await frame();
+		expect(mode.sidePanel.docked).toBe(false);
 		expect(undocked).toContain("closed task");
 		mode.setTodoExpanded(false);
 		mode.setTodos([]);
 	});
 
-	it("keeps the compact one-line summary on a short docked terminal", () => {
+	it("keeps the compact one-line summary on a short docked terminal", async () => {
 		dock(true);
 		mode.sidePanel.showView("todo");
 		mode.setTodos([{ name: "Short", tasks: [{ content: "compact task", status: "in_progress" }] }]);
 		term.resize(120, 16);
-		const docked = frame(16);
-		expect(composer.sidePanelDocked).toBe(true);
-		expect(mode.isCompactTodoMode()).toBe(true);
+		const docked = await frame();
+		expect(mode.sidePanel.docked).toBe(true);
+		expect(mode.hud.todo.compact()).toBe(true);
 		// The HUD yields (compact rule first), the section still renders in the panel,
 		// and the status row still merges the one-line TODO summary.
-		expect(mode.todoContainer.render(80)).toEqual([]);
 		expect(docked).toContain("compact task");
-		const status = plain(mode.statusContainer.render(80));
+		const status = term.screen().find(line => line.includes("TODO 0/1"));
+		expect(docked.match(/compact task/g)).toHaveLength(2);
 		expect(status).toContain("TODO 0/1");
 		expect(status).toContain("compact task");
 		mode.setTodos([]);

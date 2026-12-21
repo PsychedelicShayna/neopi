@@ -1,5 +1,5 @@
 /** Live voice definitions and selection are independent settings, each scoped to the caller. */
-import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { Settings, SettingsScope } from "../config/settings";

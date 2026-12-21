@@ -2,7 +2,7 @@ import type {
 	AgentDefinitionDraft,
 	AgentDefinitionFinding,
 	AgentDefinitionInspection,
-} from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+} from "../modes/view-model/overlays/agent-definition-fields";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import { isJTDSchema } from "../tools/jtd-to-json-schema";
 import { buildOutputValidator } from "../tools/output-schema-validator";

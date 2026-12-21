@@ -168,6 +168,31 @@ try {
 		expect(stderr).toBe("");
 	});
 
+	it("lets the prepaint Agent Menu shut down while an extension factory is still pending", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { beginStartupComposer, takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
+import { createModeTerminal } from "./packages/coding-agent/test/helpers/mode-terminal";
+import { register } from "@oh-my-pi/pi-utils/postmortem";
+register("prepaint-probe", reason => { process.stdout.write("cleanup:" + reason + "\\n"); }, { exitOnly: true });
+const term = createModeTerminal();
+beginStartupComposer({ driver: term.memory.options, cache: false });
+const lease = takeStartupComposerLease();
+await lease.ready;
+await withHostGuard(async () => {
+	term.press("ctrl+d");
+	await term.waitFor(rows => rows.some(row => row.includes("Shutdown Agent")));
+	process.stdout.write("shutdown selected\\n");
+	term.press("enter");
+	await Bun.sleep(10_000);
+	throw new Error("operator quit did not exit");
+});
+`);
+		expect(stdout).toBe("shutdown selected\ncleanup:manual\n");
+		expect(exitCode).toBe(0);
+		expect(stderr).not.toContain("ExtensionExitError");
+	});
+
 	it("exits cleanly on Ctrl+D while deferred extension loading guards process.exit", async () => {
 		const { exitCode, stdout, stderr } = await runProbe(`
 import * as path from "node:path";
@@ -179,8 +204,9 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { createModeTerminal } from "./packages/coding-agent/test/helpers/mode-terminal";
 
 const dir = TempDir.createSync("@omp-deferred-quit-");
 await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -195,9 +221,9 @@ const session = new AgentSession({
 	settings: Settings.isolated(),
 	modelRegistry: registry,
 });
-const mode = new InteractiveMode(session, "test");
-mode.ui.requestRender = () => {};
-mode.ui.terminal.drainInput = async () => {};
+const term = createModeTerminal();
+await term.start();
+const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 postmortem.register("probe-cleanup", () => {
 	auth.close();
 	dir.removeSync();
@@ -205,6 +231,7 @@ postmortem.register("probe-cleanup", () => {
 });
 void withHostGuard(async () => {
 	mode.handleCtrlD();
+	term.press("enter");
 	// A real child needs a live event-loop handle until shutdown reaches guarded quit.
 	await Bun.sleep(10_000);
 });

@@ -11,7 +11,7 @@
 import { constants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { MixtureConfigScope } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixtureConfigScope } from "../modes/view-model/overlays/mixture-types";
 import { configCandidatePaths } from "../advisor/watchdog";
 import { MIXTURES_FILE_NAME } from "./config";
 

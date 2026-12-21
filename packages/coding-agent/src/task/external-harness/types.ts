@@ -1,5 +1,5 @@
 import type { AgentDefinition, ParentSessionMetadata } from "../types";
-import type { AgentProgress, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress, SingleResult } from "../task-details";
 
 /** Filesystem boundary prepared by NeoPi for an external harness invocation. */
 export interface ExternalHarnessIsolationContext {

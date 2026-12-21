@@ -2,11 +2,11 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	buildSessionModelScope,
-	ModelBrowser,
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
-} from "@oh-my-pi/pi-tui/overlays/model-browser";
+} from "../view-model/overlays/model-browser";
+import { ModelBrowserState } from "../../ui/overlays/pickers/model-browser-state";
 import type { AgentSession } from "../../session/agent-session";
 import { resolveEffectiveContextWindow } from "../../session/model-compaction-threshold";
 import { createModelBrowserSource } from "../model-browser-source";
@@ -52,7 +52,7 @@ export function queryModelSelector(
 	query: string,
 ): RpcModelSelectorResult {
 	const scope = buildSessionModelScope(source, registry, scopedModels);
-	const browser = new ModelBrowser(source);
+	const browser = new ModelBrowserState(source);
 	browser.setRoles(scope.roles);
 	browser.setMruOrder(scope.mruOrder);
 	browser.setPerfStats(source.modelPerf);
@@ -63,7 +63,7 @@ export function queryModelSelector(
 	};
 	const facts = (item: ModelBrowserItem): RpcModelSelectorFacts => {
 		const { model } = item;
-		const measured = browser.measuredPerformance(item);
+		const measured = browser.measured(item);
 		const measuredSpeed = finite(measured?.perf.tps);
 		const catalogSpeed = finite(model.tps, true);
 		return {
@@ -118,8 +118,8 @@ export async function getRpcModelSelector(session: AgentSession, query: string):
 		undefined,
 		undefined,
 		sessionModelAvailability(session),
+		model => resolveEffectiveContextWindow(session, model),
 	);
-	source.effectiveContextWindowFor = model => resolveEffectiveContextWindow(session, model);
 	return queryModelSelector(
 		source,
 		session.modelRegistry,

@@ -4,7 +4,7 @@ import { entryProvenance } from "../config/entry-provenance";
 import type { Settings } from "../config/settings";
 import { type ControlActor, runAsControlCommand } from "../control/actor";
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
@@ -298,7 +298,7 @@ export async function executeBuiltinSlashCommand(
 		runtime.ctx.showStatus(t("commands.registry.hostOnly", { command: command.name }));
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.editor, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
 		} else {
 			clearSubmittedText(runtime);
 		}
@@ -307,7 +307,7 @@ export async function executeBuiltinSlashCommand(
 	if (focusedTarget) {
 		const restoreInput = () => {
 			if (runtime.draftDetached && runtime.ctx.viewSession === focusedTarget) {
-				restoreDetachedDraft(runtime.ctx.editor, text, runtime.input?.images, runtime.input?.imageLinks);
+				restoreDetachedDraft(runtime.ctx.composer, text, runtime.input?.images, runtime.input?.imageLinks);
 			}
 		};
 		const execution = await dispatchFocusedAgentCommand(focusedTarget, text, commandActor, runtime.input?.images);

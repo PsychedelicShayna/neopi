@@ -1,12 +1,13 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { YAML } from "bun";
-import type { TUI } from "@oh-my-pi/pi-tui";
-import type { AdvisorConfigDeps } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { AdvisorScopeOverlayComponent } from "@oh-my-pi/pi-tui/overlays/advisor-scopes";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { nativeShell } from "../helpers/native-shell";
+import { fullscreenMenuView } from "../../src/modes/controllers/selector-views";
+import { AuthorOverrideMemory } from "../../src/modes/view-model/overlays/author-generation";
+import { AdvisorScopes } from "../../src/ui/overlays/advisor-config/scopes";
+import type { AdvisorConfigDeps } from "../../src/ui/overlays/advisor-config/model";
 import { createAdvisorActivationSetSource } from "../../src/advisor/activation-config";
 import { discoverAdvisorConfigs, loadWatchdogConfigFile, saveWatchdogConfigFile } from "../../src/advisor/config";
 import { cfgAdvisorActivation, cfgAdvisorActivationSet } from "../../src/advisor/settings";
@@ -20,22 +21,8 @@ const deps: AdvisorConfigDeps = {
 	defaultToolNames: new Set(),
 	scopedModels: [],
 	availableToolNames: [],
-	browserSource: {
-		revision: 0,
-		defaultThinkingLevel: "high",
-		modelProviderOrder: [],
-		knownRoleIds: [],
-		mruOrder: [],
-		modelPerf: new Map(),
-		getModelRole: () => undefined,
-		getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
-		defaultRoleChain: () => [],
-		resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
-	},
+	mruOrder: [],
 };
-beforeAll(async () => {
-	setThemeInstance((await getThemeByName("dark"))!);
-});
 describe("advisor role activation editor", () => {
 	let state: SettingsTestState;
 	let root: string;
@@ -79,41 +66,47 @@ describe("advisor role activation editor", () => {
 			discovered.files.map(async file => ({ ...file, doc: await loadWatchdogConfigFile(file.path) })),
 		);
 		let applies = 0;
-		let renderSignal = Promise.withResolvers<void>();
-		const overlay = new AdvisorScopeOverlayComponent({} as TUI, deps, files, {
-			activationSets: source,
-			loadFile: loadWatchdogConfigFile,
-			saveFile: saveWatchdogConfigFile,
-			apply: async () => {
-				applies++;
-			},
-			close: () => {},
-			notify: () => {},
-			requestRender: () => {
-				const previous = renderSignal;
-				renderSignal = Promise.withResolvers<void>();
-				previous.resolve();
-			},
-		});
-		const waitForIdle = async () => {
-			while (overlay.blocksMenuHistory) await renderSignal.promise;
+		const ui = await nativeShell();
+		const errors: string[] = [];
+		ui.shell.overlays.show(() => fullscreenMenuView("advisor-config", AdvisorScopes({ deps, files, focus() {}, callbacks: {
+			activationSets: source, loadFile: loadWatchdogConfigFile, saveFile: saveWatchdogConfigFile,
+			apply: async () => { applies++; }, close: () => ui.shell.overlays.closeAll(), notify() {}, assertTarget() {},
+			warn: message => { if (!message.includes("WATCHDOG")) errors.push(message); },
+			author: { models: () => [], preview: () => undefined, memory: new AuthorOverrideMemory() },
+			generateAdvisor: async () => { throw new Error("Unexpected generation"); },
+		} })));
+		const sf = ui.sf;
+		const waitFor = async (ready: () => boolean) => {
+			const deadline = Date.now() + 2500;
+			while (!ready()) {
+				if (errors.length || Date.now() >= deadline) throw new Error(errors.join("; ") || JSON.stringify(ui.page()));
+				await Bun.sleep(5);
+			}
+		};
+		const active = () => {
+			const surface = ui.surface();
+			const nodes = [...(surface?.main ?? []), ...(surface?.layer ?? []), ...(surface?.dock ?? [])];
+			for (const node of nodes) {
+				if (node.k === "prefs" || node.k === "picker") return node;
+				nodes.push(...ui.children(node));
+			}
 		};
 		const activate = async (item: string) => {
-			overlay.handleNativeEvent({ type: "activate", key: "", item });
-			await waitForIdle();
+			ui.send({ ev: "activate", sf, id: ui.node("picker").id, item });
+			await waitFor(() => active()?.k === "prefs" || active()?.k === "picker" && ui.node("picker").p.subtitle !== "Working…");
 		};
 		const action = async (act: string, value?: string) => {
-			overlay.handleNativeEvent({ type: "action", key: "", act, value, mods: [] });
-			if (value === "activationSet") {
-				while (!overlay.navigationSnapshot().activationEditor) await renderSignal.promise;
-			}
-			await waitForIdle();
+			const node = active()!;
+			ui.send({ ev: "action", sf, id: node.id, act, value });
+			if (value === "activationSet" || node.k === "picker" && act === "save")
+				await waitFor(() => active()?.k === "picker" && ui.node("picker").p.subtitle !== "Working…");
+			if (node.k === "prefs" && act === "save") await waitFor(() => applies === 1);
 		};
-		return { overlay, source, files, activate, action, applies: () => applies };
+		return { ui, source, files, activate, action, applies: () => applies, [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 	}
 
 	it("exposes orphan roles and removes missing/out-of-scope IDs without touching other layers or file gates", async () => {
-		const f = await fixture();
+		await using f = await fixture();
 		expect(f.source.getRoles().map(role => role.id)).toContain("orphan");
 		expect(f.source.getRoles().map(role => role.id)).toContain("project-only");
 		const projectBefore = await Bun.file(settings.getConfigFile("project")).text();
@@ -137,10 +130,10 @@ describe("advisor role activation editor", () => {
 		settings.setRoleSetting("orphan", cfgAdvisorActivationSet, []);
 		settings.setActiveRole("orphan");
 		await settings.flush();
-		const f = await fixture();
+		await using f = await fixture();
 		await f.activate(path.join(agentDir, "WATCHDOG.yml"));
 		await f.action("page", "advisor:1");
-		f.overlay.handleNativeEvent({ type: "change", key: "", item: "name", value: "Draft rename" });
+		f.ui.send({ ev: "change", sf: f.ui.sf, id: f.ui.node("prefs").id, item: "name", value: "Draft rename" });
 		await f.action("edit", "activationSet");
 		const legacy = (await f.source.load("orphan", "user")).entries.find(entry => entry.advisor.name === "Legacy")!;
 		await f.activate(`entry:${legacy.key}`);
@@ -159,11 +152,9 @@ describe("advisor role activation editor", () => {
 		});
 		expect(f.applies()).toBe(0);
 		await f.action("close");
-		expect(f.overlay.navigationSnapshot().content).toMatchObject({
-			dirty: true,
-			pendingApply: true,
-			doc: { advisors: [{ id: "u" }, { id, name: "Draft rename", instructions: "keep" }] },
-		});
+		expect(f.ui.node("prefs").p.title).toContain("unsaved");
+		expect(f.ui.node("prefs").p.pages).toContainEqual(expect.objectContaining({ label: "Draft rename" }));
+		expect((await loadWatchdogConfigFile(legacy.path)).advisors[1]).toMatchObject({ id, name: "Legacy", instructions: "keep" });
 		await f.action("save");
 		expect((await loadWatchdogConfigFile(legacy.path)).advisors[1]).toMatchObject({ id, name: "Draft rename" });
 		expect(f.applies()).toBe(1);

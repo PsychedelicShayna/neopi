@@ -1,22 +1,20 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { createModelBrowserSource } from "../src/modes/model-browser-source";
-import { beforeAll, describe, expect, type Mock, test, vi, beforeEach, afterEach } from "bun:test";
-import { plainText } from "@oh-my-pi/pi-tui/native/spans";
+import { afterEach, beforeEach, describe, expect, type Mock, test, vi } from "bun:test";
+import { stripVTControlCharacters } from "node:util";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	ModelPickerComponent,
-	type ModelPickerOptions,
-	type ModelPickerRegistry,
-} from "@oh-my-pi/pi-tui/overlays/model-picker";
-import { resolveSegmentPalette } from "@oh-my-pi/pi-tui/chrome/segment-track";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
+import type { ModelPickerOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { TUI } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createModelBrowserSource } from "../src/modes/model-browser-source";
+import { ModelPicker } from "../src/ui/overlays/pickers/model-picker";
+import { segmentPalette } from "../src/ui/styles/pickers/model-browser";
+import { type LayerTerminal, mountLayer, paintedIn } from "./helpers/layer-terminal";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
 
 function normalize(lines: readonly string[]): string {
-	return plainText(lines.join("\n")).replace(/\s+/g, " ").trim();
+	return stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ").trim();
 }
 
 function makeModel(provider: string, id: string, contextWindow = 128_000, kind?: Model["kind"]): Model {
@@ -35,67 +33,75 @@ function makeModel(provider: string, id: string, contextWindow = 128_000, kind?:
 	});
 }
 
-let testTheme = await getThemeByName("dark");
-
-function installTestTheme(): void {
-	if (!testTheme) {
-		throw new Error("Failed to load dark theme for ModelPicker tests");
-	}
-	setThemeInstance(testTheme);
+interface RegistryOverrides {
+	subscribeCatalogChanges?: (listener: () => void) => () => void;
+	refreshIfStale?: () => Promise<boolean>;
 }
 
 interface PickerHarness {
-	picker: ModelPickerComponent;
+	picker: LayerTerminal;
 	onPick: Mock<(model: Model, selector: string, meta: { overContext: boolean }) => void>;
 	onPickRole: Mock<(entry: ResolvedRoleModel) => void>;
 	onCancel: Mock<() => void>;
-	/** Resolves on the first render request: the catalog catch-up's `finally`. */
-	refreshSettled: Promise<void>;
 }
+
+const openPickers: LayerTerminal[] = [];
 
 function createPicker(options: {
 	models: Model[] | (() => Model[]);
 	scoped?: boolean;
 	settings?: Settings;
-	registry?: Partial<ModelPickerRegistry>;
+	registry?: RegistryOverrides;
 	picker?: ModelPickerOptions;
 	onCatalogRefreshed?: () => Promise<ReadonlyArray<{ model: Model }>>;
 }): PickerHarness {
-	installTestTheme();
 	const modelsFn = typeof options.models === "function" ? options.models : () => options.models as Model[];
 	const settings = options.settings ?? Settings.isolated({});
-	const registry: ModelPickerRegistry = {
+	const registry = {
 		...options.registry,
 		getError: () => undefined,
 		getAvailable: modelsFn,
 		getAll: modelsFn,
-	};
-	const refreshSettled = Promise.withResolvers<void>();
-	const ui = { requestRender: vi.fn(() => refreshSettled.resolve()), terminal: { rows: 40 } } as unknown as TUI;
+	} as unknown as ModelRegistry;
 	const onPick = vi.fn();
 	const onPickRole = vi.fn();
 	const onCancel = vi.fn();
-	const picker = new ModelPickerComponent(
-		ui,
-		createModelBrowserSource(settings),
-		registry,
-		options.scoped ? modelsFn().map(model => ({ model })) : [],
-		{ onPick, onPickRole, onCancel, onCatalogRefreshed: options.onCatalogRefreshed },
-		options.picker ?? {},
+	const picker = mountLayer(
+		() =>
+			ModelPicker({
+				source: createModelBrowserSource(settings),
+				registry,
+				scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
+				callbacks: {
+					onPick,
+					onPickRole,
+					onCancel,
+					onCatalogRefreshed: options.onCatalogRefreshed,
+				},
+				options: options.picker ?? {},
+				terminalRows: () => 40,
+			}),
+		{ columns: 220, rows: 40 },
 	);
-	return { picker, onPick, onPickRole, onCancel, refreshSettled: refreshSettled.promise };
+	openPickers.push(picker);
+	return { picker, onPick, onPickRole, onCancel };
 }
+
+/** Drain the catalog catch-up's continuation chain. */
+async function settle(): Promise<void> {
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
 
 const ESC = "\x1b";
 
 describe("ModelPicker", () => {
-	beforeAll(async () => {
-		testTheme = await getThemeByName("dark");
-		if (!testTheme) {
-			throw new Error("Failed to load dark theme for ModelPicker tests");
-		}
+	let previousVim: boolean;
+	beforeEach(() => { previousVim = getMenuSearchVimMode(); setMenuSearchVimMode(true); });
+	afterEach(() => {
+		setMenuSearchVimMode(previousVim);
+		for (const picker of openPickers.splice(0)) picker.dispose();
 	});
-
 	test("shows kind-role metadata only on accepted model kinds", () => {
 		const chat = makeModel("test", "chat-model");
 		const image = makeModel("test", "image-model", 128_000, "image");
@@ -105,7 +111,7 @@ describe("ModelPicker", () => {
 		picker.handleInput("/");
 		picker.handleInput("image");
 
-		expect(normalize(picker.render(220))).toContain("● image");
+		expect(normalize(picker.render())).toContain("● image");
 	});
 
 	test("flags over-context models but keeps them selectable, reporting overContext on pick", () => {
@@ -117,11 +123,11 @@ describe("ModelPicker", () => {
 			picker: { currentContextTokens: 6000 },
 		});
 
-		expect(normalize(picker.render(220))).toContain("Session-only switch");
+		expect(normalize(picker.render())).toContain("Session-only switch");
 
 		picker.handleInput("/");
 		picker.handleInput("small");
-		const rendered = normalize(picker.render(220));
+		const rendered = normalize(picker.render());
 		expect(rendered).toContain("context>4.1k");
 		expect(rendered).toContain("compacts with current model");
 
@@ -161,7 +167,6 @@ describe("ModelPicker", () => {
 		expect(onPick).toHaveBeenCalledTimes(1);
 		expect(onPick.mock.calls[0]?.[0]).toBe(cached);
 		expect(refreshIfStale).not.toHaveBeenCalled();
-		picker.dispose();
 	});
 
 	test("keeps the highlighted model when a background refresh reorders the list", () => {
@@ -185,9 +190,10 @@ describe("ModelPicker", () => {
 		picker.handleInput("j"); // highlight cc-model using Vim navigation
 		available = [modelAa, modelBb, modelCc];
 		notify?.();
-		expect(normalize(picker.render(220))).toContain("aa-model");
+		expect(normalize(picker.render())).toContain("aa-model");
 		picker.handleInput("\n");
 		expect(onPick.mock.calls[0]?.[0]?.id).toBe("cc-model");
+		openPickers.splice(openPickers.indexOf(picker), 1);
 		picker.dispose();
 		expect(notify).toBeUndefined();
 	});
@@ -196,7 +202,7 @@ describe("ModelPicker", () => {
 		const old = makeModel("devin", "old-model");
 		const added = makeModel("devin", "new-model");
 		let notify: (() => void) | undefined;
-		const { picker, onPick, refreshSettled } = createPicker({
+		const { picker, onPick } = createPicker({
 			models: [old],
 			scoped: true,
 			registry: {
@@ -211,14 +217,13 @@ describe("ModelPicker", () => {
 		});
 
 		notify?.();
-		await refreshSettled;
+		await settle();
 		picker.handleInput("/");
 		picker.handleInput("new-model");
 		picker.handleInput("\n"); // Confirm the filter without activating a row.
 		expect(onPick).not.toHaveBeenCalled();
 		picker.handleInput("\n");
 		expect(onPick.mock.calls[0]?.[0]).toBe(added);
-		picker.dispose();
 	});
 
 	test("highlights and preselects the session's current model", () => {
@@ -230,7 +235,7 @@ describe("ModelPicker", () => {
 		});
 
 		// The detail block tags the selected (= current) model.
-		expect(normalize(picker.render(220))).toContain("current");
+		expect(normalize(picker.render())).toContain("current");
 
 		// Enter without navigation picks the preselected current model.
 		picker.handleInput("\n");
@@ -290,13 +295,13 @@ describe("ModelPicker", () => {
 		picker.handleInput("@");
 		picker.handleInput("\n"); // leave search editing without activating a quick role
 		expect(onPickRole).not.toHaveBeenCalled();
-		const rendered = picker.render(220);
+		const rendered = picker.render();
 		const frame = rendered.join("\n");
 		expect(normalize(rendered)).toContain("@smol");
 		expect(normalize(rendered)).toContain("@slow");
-		const palette = resolveSegmentPalette(2);
-		expect(frame).toContain(`${theme.getFgAnsi(palette[0])}@smol`);
-		expect(frame).toContain(`${theme.getFgAnsi(palette[1])}@slow`);
+		const palette = segmentPalette(currentTheme(), 2);
+		expect(paintedIn(frame, currentTheme().fgSgr(palette[0]!), "@smol")).toBe(true);
+		expect(paintedIn(frame, currentTheme().fgSgr(palette[1]!), "@slow")).toBe(true);
 
 		picker.handleInput("\n");
 		expect(onPickRole).toHaveBeenCalledWith(quickRoles[1]);
@@ -309,11 +314,12 @@ describe("ModelPicker", () => {
 		picker.handleInput("/");
 		picker.handleInput("hjkl");
 		picker.handleInput(ESC);
-		expect(picker.navigationSnapshot().browser).toMatchObject({ value: "hjkl", filterFocused: true });
+		expect(normalize(picker.render())).toContain("hjkl");
+		expect(normalize(picker.render())).toContain("confirm filter");
 		picker.handleInput(ESC); // Normal-mode Escape restores the unfiltered list
 		expect(onCancel).not.toHaveBeenCalled();
-		expect(picker.navigationSnapshot().browser).toMatchObject({ value: "", filterFocused: false });
-		expect(normalize(picker.render(220))).toContain("test-model");
+		expect(normalize(picker.render())).not.toContain("confirm filter");
+		expect(normalize(picker.render())).toContain("test-model");
 
 		picker.handleInput(ESC);
 		expect(onCancel).toHaveBeenCalledTimes(1);
@@ -330,7 +336,7 @@ describe("ModelPicker", () => {
 			});
 			picker.handleInput("/");
 			for (const ch of query) picker.handleInput(ch);
-			const rendered = normalize(picker.render(220));
+			const rendered = normalize(picker.render());
 			expect(rendered).toContain("test/live");
 			expect(rendered).toContain("test/voice");
 			expect(rendered).not.toContain("lively"); // valid drafts preview matching rows live
@@ -339,8 +345,8 @@ describe("ModelPicker", () => {
 			expect(onPick).not.toHaveBeenCalled();
 			picker.handleInput("\n");
 			expect(onPick).not.toHaveBeenCalled();
-			expect(normalize(picker.render(220))).not.toContain("lively");
-			expect(normalize(picker.render(220))).not.toContain("voicemail");
+			expect(normalize(picker.render())).not.toContain("lively");
+			expect(normalize(picker.render())).not.toContain("voicemail");
 			picker.handleInput("\n");
 			expect(onPick.mock.calls[0]?.[0]).toBe(live);
 		},
@@ -350,20 +356,11 @@ describe("ModelPicker", () => {
 		const { picker, onPick } = createPicker({ models: [makeModel("test", "live")], scoped: true });
 		picker.handleInput("/");
 		for (const ch of query) picker.handleInput(ch);
-		const rendered = normalize(picker.render(220));
+		const rendered = normalize(picker.render());
 		expect(rendered).toMatch(/invalid.*(?:regex|pattern)|(?:regex|pattern).*error/i);
 		expect(rendered).not.toContain("test/live");
 		picker.handleInput("\n");
 		picker.handleInput("\n");
 		expect(onPick).not.toHaveBeenCalled();
 	});
-});
-
-let previousVimMode: boolean;
-beforeEach(() => {
-	previousVimMode = getMenuSearchVimMode();
-	setMenuSearchVimMode(true);
-});
-afterEach(() => {
-	setMenuSearchVimMode(previousVimMode);
 });

@@ -1,37 +1,10 @@
-import { beforeAll, expect, it } from "bun:test";
-import { IrcClientModel, ircRoomId } from "@oh-my-pi/pi-coding-agent/irc/client-model";
-import { IrcClientComponent, type IrcClientRoom } from "@oh-my-pi/pi-coding-agent/modes/components/irc-client";
-import { stableKey } from "@oh-my-pi/pi-tui/native/describe";
-import type { DescribeContext, NativeChild, NativeNode } from "@oh-my-pi/pi-tui/native/node";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-
-const cx: DescribeContext = {
-	cols: 160,
-	reduceMotion: false,
-	dark: true,
-	supports: () => true,
-	feature: () => true,
-};
-
-beforeAll(async () => {
-	await initTheme();
-});
-
-function isNode(child: NativeChild): child is NativeNode {
-	return "k" in child && typeof child.k === "string";
-}
-
-function find(root: NativeNode, match: (node: NativeNode) => boolean): NativeNode | undefined {
-	const stack: NativeNode[] = [root];
-	while (stack.length > 0) {
-		const current = stack.pop()!;
-		if (match(current)) return current;
-		for (const child of current.c ?? []) if (isNode(child)) stack.push(child);
-	}
-	return undefined;
-}
-
-it("ignores a click then activate on a member of a sidebar-previewed room", () => {
+import { expect, it } from "bun:test";
+import { IrcClientModel, ircRoomId } from "../src/irc/client-model";
+import { IrcClientComponent, type IrcClientRoom } from "../src/modes/components/irc-client";
+import { stableKey } from "../src/ui/overlays/pickers/format";
+import { nativeShell } from "./helpers/native-shell";
+it("ignores a click then activate on a member of a sidebar-previewed room", async () => {
+	await using ui = await nativeShell();
 	const shared = { id: "shared", name: "Shared", modelSlug: "muse/test", status: "idle" } as const;
 	const room = (name: string): IrcClientRoom => ({
 		name,
@@ -52,32 +25,25 @@ it("ignores a click then activate on a member of a sidebar-previewed room", () =
 			agents: () => [shared],
 			act: () => undefined,
 		},
-		requestRender: () => {},
+		native: () => true,
+		columns: () => 160,
+		focused: () => true,
 		onClose: () => {},
 		maxRows: () => 40,
 	});
 	try {
 		client.open();
-		client.describe(cx);
-		// Preview #beta from the sidebar without activating it.
-		client.handleNativeEvent({ type: "select", key: "sidebar", item: `s${stableKey("room:beta")}` });
-		const previewed = client.describe(cx);
-		if (!previewed) throw new Error("expected a described client");
-		const members = find(previewed, node => node.k === "list" && node.key === "members");
-		if (members?.k !== "list") throw new Error("expected a members list");
-		expect(members.p?.actions).toBeUndefined();
-
-		// A double-click arrives as select then activate; neither may act in preview.
-		const item = `p${stableKey(shared.id)}`;
-		client.handleNativeEvent({ type: "select", key: "members", item });
-		client.handleNativeEvent({ type: "activate", key: "members", item });
-
-		const after = client.describe(cx);
-		if (!after) throw new Error("expected a described client");
-		// No member menu opened for either room, and the preview members are still shown.
-		expect(find(after, node => node.k === "card" && node.p?.role === "omp.irc.popup")).toBeUndefined();
+		ui.shell.overlays.show(() => client.view());
+		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "sidebar").id, item: "s" + stableKey("room:beta") });
+		const members = ui.node("list", "members");
+		expect(members.p.actions).toBeUndefined();
+		const item = "p" + stableKey(shared.id);
+		for (const ev of ["select", "activate"] as const) ui.send({ ev, sf: ui.sf, id: members.id, item });
+		expect(ui.node("list", "members").p.actions).toBeUndefined();
+		expect(JSON.stringify(ui.tree("layer"))).not.toContain("omp.irc.popup");
 		expect(model.selected).toBe(ircRoomId("alpha"));
 	} finally {
 		client.dispose();
+		model.dispose();
 	}
 });

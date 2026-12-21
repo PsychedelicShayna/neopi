@@ -1,0 +1,180 @@
+/** @jsxImportSource @oh-my-pi/pi-tui */
+/**
+ * The shape most setup scenes share: a short intro over a numbered list of
+ * choices. Up/Down move the highlight (wrapping), a digit jumps to its row,
+ * Enter commits the highlighted choice, Escape skips the step. Moving the
+ * highlight may preview the choice live.
+ */
+import { batch, computed, For, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { formatKey } from "../../keys/format";
+import type { SceneContext } from "../types";
+import { listKeyId } from "../../../config/keybindings/matchers";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { fuzzyFilter } from "../../../utils/fuzzy";
+import { MenuSearchField } from "../../keys/menu-search-field";
+import { type EntryProvenance, provenanceColor, provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
+
+/** Keep the draft separate from the confirmed filter. Digits belong to the draft until Enter. */
+export class ChoiceFilter {
+	readonly #field = new MenuSearchField();
+	readonly query = signal("");
+	readonly status = signal("");
+
+	handle(key: KeyEvent): boolean {
+		if (key.kind === "release") return false;
+		if (!this.#field.handle(key)) {
+			if (!getKeybindings().matches(key, "tui.select.search")) return false;
+			this.#field.focus();
+		}
+		this.query.set(this.#field.query);
+		this.status.set(this.#field.focused ? `Search: ${this.#field.value}` : this.#field.query);
+		return true;
+	}
+}
+
+
+/** One choice of a list scene. */
+export interface Choice<T extends string> {
+	readonly value: T;
+	readonly label: string;
+	readonly detail: string;
+	readonly provenance?: EntryProvenance;
+}
+
+/** A key as the active glyph preset draws it (`enter` → `⏎`, or `Enter` in ASCII mode). */
+export function keyLabel(key: string): string {
+	return formatKey(key, { preset: currentTheme().symbols.preset, platform: process.platform });
+}
+
+/** The list pointer of the glyphs in use now (a list keeps the one it was built with). */
+export function listPointer(): string {
+	return untrack(currentTheme).symbols.symbol("nav.cursor");
+}
+
+/** Highlight, quick picks and commit/skip of a list scene. */
+export class ChoiceModel<T extends string> {
+	readonly choices: readonly Choice<T>[];
+	readonly filter = new ChoiceFilter();
+	readonly visible = computed(() => {
+		const query = this.filter.query();
+		return query ? fuzzyFilter(this.choices, query, choice => `${choice.label} ${choice.detail}`) : this.choices;
+	});
+	readonly selected;
+	/** Set once the scene committed or skipped: later keys do nothing. */
+	#finished = false;
+	readonly #context: SceneContext;
+	readonly #preview?: (value: T) => void;
+	readonly #commit: (value: T) => void | Promise<void>;
+	readonly #skip?: () => void;
+
+	constructor(options: {
+		context: SceneContext;
+		choices: readonly Choice<T>[];
+		initial: T;
+		preview?: (value: T) => void;
+		commit: (value: T) => void | Promise<void>;
+		skip?: () => void;
+	}) {
+		this.choices = options.choices;
+		this.selected = signal<T>(options.initial);
+		this.#context = options.context;
+		this.#preview = options.preview;
+		this.#commit = options.commit;
+		this.#skip = options.skip;
+	}
+
+	get finished(): boolean {
+		return this.#finished;
+	}
+
+	highlight(value: T): void {
+		if (this.#finished || untrack(this.selected) === value) return;
+		this.selected.set(value);
+		this.#preview?.(value);
+	}
+
+	/** Move the highlight; arrow keys wrap around, the wheel stops at the ends. */
+	move(delta: number, wrap = true): void {
+		const choices = this.visible();
+		const count = choices.length;
+		if (!count) return;
+		const at = choices.findIndex(choice => choice.value === untrack(this.selected));
+		const next = wrap ? (at + delta + count) % count : Math.max(0, Math.min(count - 1, at + delta));
+		this.highlight(choices[next]!.value);
+	}
+
+	async commit(): Promise<void> {
+		if (this.#finished || !this.visible().some(choice => choice.value === this.selected())) return;
+		this.#finished = true;
+		await this.#commit(untrack(this.selected));
+		this.#context.finish("done");
+	}
+
+	skip(): void {
+		if (this.#finished) return;
+		this.#finished = true;
+		batch(() => this.#skip?.());
+		this.#context.finish("skipped");
+	}
+
+	key(key: KeyEvent): boolean {
+		// Ctrl+C is the wizard's exit, never a scene's skip.
+		if (key.id === "ctrl+c") return false;
+		if (this.filter.handle(key)) {
+			const choices = this.visible();
+			if (choices[0] && !choices.some(choice => choice.value === this.selected())) this.highlight(choices[0].value);
+			return true;
+		}
+		switch (listKeyId(key)) {
+			case "up":
+				this.move(-1);
+				return true;
+			case "down":
+				this.move(1);
+				return true;
+			case "enter":
+				void this.commit();
+				return true;
+			case "escape":
+				this.skip();
+				return true;
+		}
+		const digit = /^[1-9]$/.test(key.id) ? Number(key.id) : 0;
+		const choice = this.choices[digit - 1];
+		if (!choice || !this.visible().includes(choice)) return false;
+		this.highlight(choice.value);
+		return true;
+	}
+}
+
+/** The choices as an `omp.select` list. */
+export function ChoiceList<T extends string>(props: { readonly model: ChoiceModel<T> }): JSXNode {
+	const model = props.model;
+	return (
+		<col role="omp.select" term={{ pointer: listPointer() }}>
+			<list
+				key="list"
+				filter={() => model.filter.query() || undefined}
+				empty="No items"
+				max={{ lines: model.choices.length }}
+				selected={model.selected}
+				onSelect={item => model.highlight(item as T)}
+				onActivate={item => {
+					model.highlight(item as T);
+					void model.commit();
+				}}
+			>
+				<For each={model.visible}>
+					{choice => (
+						<item key={choice.value} label={[
+							{ t: choice.label },
+							...(choice.provenance ? [{ t: ` ${provenanceGlyph(choice.provenance)}`, s: provenanceColor(choice.provenance) }] : []),
+						]} detail={[{ s: "muted", t: choice.detail }]} />
+					)}
+				</For>
+			</list>
+			{() => model.filter.status() ? <text key="status" text={model.filter.status()} /> : null}
+		</col>
+	);
+}

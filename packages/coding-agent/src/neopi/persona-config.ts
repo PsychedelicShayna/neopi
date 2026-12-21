@@ -4,7 +4,7 @@
  * voice personas for `/live configure`.
  */
 import type { PersonaConfigDoc, PersonaConfigEntry } from "@oh-my-pi/pi-tui/overlays/persona-config";
-import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { cfgPersonality } from "../session/settings";
 import type { Settings, SettingsScope } from "../config/settings";

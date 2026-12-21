@@ -1,6 +1,6 @@
 import { normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { getPromptAsset } from "../prompts/catalog";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "./builtin-names";
 import { editDistance } from "../utils/edit-distance";

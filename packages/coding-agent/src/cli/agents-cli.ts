@@ -9,9 +9,9 @@ import { getAgentDir, getProjectDir, isEnoent, saveFrontmatterFile } from "@oh-m
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { YAML } from "bun";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { loadBundledAgents } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export type AgentsAction = "unpack";
 
@@ -128,14 +128,14 @@ export async function runAgentsCommand(cmd: AgentsCommandArgs): Promise<void> {
 			writeStdout(chalk.dim(t("cli.commands.agents.targetDirectory", { path: result.targetDir })));
 			writeStdout(
 				chalk.green(
-					t("cli.commands.agents.written", { success: theme.status.success, count: result.written.length }),
+					t("cli.commands.agents.written", { success: currentTheme().symbols.symbol("status.success"), count: result.written.length }),
 				),
 			);
 			if (result.skipped.length > 0) {
 				writeStdout(
 					chalk.yellow(
 						t("cli.commands.agents.skippedExisting", {
-							warning: theme.status.warning,
+							warning: currentTheme().symbols.symbol("status.warning"),
 							count: result.skipped.length,
 						}),
 					),

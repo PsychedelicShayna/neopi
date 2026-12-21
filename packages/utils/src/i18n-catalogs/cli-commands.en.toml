@@ -878,6 +878,8 @@
 "cli.commands.autoresearch.dashboard.vs_baseline_run" = " vs baseline · run #{run}"
 "cli.commands.debug.logs.back_to_list" = "Esc back to list"
 "cli.commands.debug.logs.controls" = "Esc close · Ctrl-c copy · Space toggle · Shift-↑/↓ select · Ctrl-a all · o older · Ctrl-p pid · / search · ? help"
+"cli.commands.debug.logs.direct_controls" = "Esc clear/close · Ctrl-c copy · Shift-↑/↓ select · Ctrl-a all · Ctrl-o older · Ctrl-p pid"
+"cli.commands.debug.logs.direct_status" = "Type to filter · Esc clears the filter before closing"
 "cli.commands.debug.logs.copied_many" = "Copied {count} log entries"
 "cli.commands.debug.logs.copied_one" = "Copied {count} log entry"
 "cli.commands.debug.logs.copy" = "Copy"

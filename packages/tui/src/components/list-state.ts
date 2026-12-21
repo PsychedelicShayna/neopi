@@ -1,6 +1,11 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { plainLine } from "../native/spans";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { stripEscapes } from "../text/ansi";
+
+function plainLine(text: string): string {
+	return sanitizeText(stripEscapes(text)).replace(/\s+/g, " ").trim();
+}
 
 /** When the source is not ready, the row count cannot explain the absence of choices. */
 export type ListSourceState = { kind: "loading"; message?: string } | { kind: "error" | "unavailable"; reason: string };

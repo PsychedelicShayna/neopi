@@ -1,5 +1,5 @@
 import type { SlashCommand } from "@oh-my-pi/pi-tui";
-import { sanitizeDisplayText } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
+import { sanitizeDisplayText } from "./inventory/display-text";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { FileSlashCommand } from "./slash-commands";
 

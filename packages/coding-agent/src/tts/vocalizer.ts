@@ -43,7 +43,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { resolveSpeechCandidates } from "../tools/tts";
 import { decodePcm16Wav } from "../stt/wav";
 import { splitSpeechText } from "./segmenter";
-import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleChain } from "../config/model-resolver";

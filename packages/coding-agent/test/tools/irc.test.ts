@@ -10,23 +10,25 @@ import {
 	setIrcHistoryMaxEntries,
 	setIrcRelayToMainTranscript,
 } from "@oh-my-pi/pi-coding-agent/irc/policy";
+import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { IrcTool } from "@oh-my-pi/pi-coding-agent/tools/irc";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { ChatTranscriptBuilder } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { describeTree, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { ToolBlock, ToolCall } from "../../src/ui/transcript/tool-block";
+import { printRows } from "../../src/ui/print-rows";
+import { initTheme } from "../../src/ui/theme/service";
+import "../../src/ui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { createInteractiveModeContext, renderTranscript } from "../helpers/interactive-mode-context";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
@@ -143,9 +145,8 @@ describe("IRC", () => {
 				message: `${opening}\n\n${"Some detail. ".repeat(50)}\n\n${ending}`,
 			};
 			const toolCallId = "outgoing-irc";
-			const ui = new TUI(new VirtualTerminal());
-			const live = new ToolExecutionComponent("irc", args, {}, undefined, ui, "/tmp", toolCallId);
-			const rebuilt = new ChatTranscriptBuilder({ ui, cwd: "/tmp", requestRender: () => {} });
+			const live = new ToolCall({ name: "irc", args, id: toolCallId });
+			const { node, dispose } = createRoot(dispose => ({ node: ToolBlock({ call: live }), dispose }));
 			const expectWholeOnce = (rows: readonly string[]) => {
 				const text = Bun.stripANSI(rows.join("\n"));
 				expect(text.split(opening)).toHaveLength(2);
@@ -158,9 +159,10 @@ describe("IRC", () => {
 				const result = await tool.execute(toolCallId, args);
 				expect(peer.delivered.map(message => message.body)).toEqual([args.message]);
 				expect(main.relayed).toEqual([]);
-				live.updateResult(result, false, toolCallId);
-				expectWholeOnce(live.render(120));
-				const native = JSON.stringify(live.describe());
+				live.updateResult(result, false);
+				expectWholeOnce(printRows(() => node, 120));
+				if (!isUiNode(node)) throw new Error("Expected an IRC tool node");
+				const native = JSON.stringify(describeTree(node, corpusEnvironment("dark"), 120));
 				expect(native).toContain("omp.irc.outgoing");
 				expect(native.split(opening)).toHaveLength(2);
 				expect(native.split(ending)).toHaveLength(2);
@@ -183,11 +185,15 @@ describe("IRC", () => {
 				const sessionFile = sessionManager.getSessionFile();
 				if (!sessionFile) throw new Error("Expected a stored IRC session");
 				const reloaded = await SessionManager.openReadOnly(sessionFile);
-				rebuilt.rebuild(reloaded.getBranch().filter(isTranscriptEntry));
-				expectWholeOnce(rebuilt.container.render(120));
+				try {
+					const ctx = createInteractiveModeContext({ sessionManager: reloaded, settings: Settings.isolated() });
+					new UiHelpers(ctx).renderSessionContext(reloaded.buildSessionContext());
+					expectWholeOnce(renderTranscript(ctx, 120));
+				} finally {
+					await reloaded.close();
+				}
 			} finally {
-				live.dispose();
-				rebuilt.dispose();
+				dispose();
 				await sessionManager.close();
 			}
 		});

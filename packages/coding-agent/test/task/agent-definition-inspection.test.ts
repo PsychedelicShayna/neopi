@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentDefinitionDraft } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+import type { AgentDefinitionDraft } from "../../src/modes/view-model/overlays/agent-definition-fields";
 import {
 	type AgentInspectionContext,
 	inspectAgentDefinition,

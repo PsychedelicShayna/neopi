@@ -3,8 +3,7 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import * as path from "node:path";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import { replaceTabs } from "@oh-my-pi/pi-tui";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
+import { replaceTabs } from "../utils/text-width";
 import { isRecord, PRODUCT_NAME, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatModelString } from "../config/model-resolver";
 import { resolveSessionModelSelector } from "../config/session-model-selector";
@@ -17,8 +16,8 @@ import {
 	getModelPresetNames,
 	isCleanModelPresetSwitch,
 	isValidModelPresetName,
-	modelPresetSavedMessage,
 	type ModelPresetSession,
+	modelPresetSavedMessage,
 	saveModelPreset,
 } from "../config/model-presets";
 import { focusedSessionModes } from "../modes/focused-session-modes";
@@ -34,7 +33,7 @@ import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "t
 import type { AgentSession } from "../session/agent-session";
 import { FAST_USAGE, formatFastModeStatus, runFastCommand } from "../session/fast-command";
 import { describePrewalkCrew, getPrewalkPatterns, resolvePrewalkCrewSelection } from "../session/prewalk-crew";
-import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
+import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { argumentValues, buildArgumentCompletions, completeCurrentArgument } from "./builtin-completions";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
@@ -51,11 +50,11 @@ import type {
 } from "./types";
 
 import {
-	cfgComputerTakeover,
 	cfgComputerDisplay,
 	cfgComputerEnabled,
 	cfgComputerMaxHeight,
 	cfgComputerMaxWidth,
+	cfgComputerTakeover,
 	cfgRatchetEnabled,
 } from "../tools/settings";
 import { cfgSkillful } from "../session/settings";
@@ -63,6 +62,7 @@ import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { formatKeyHint } from "../ui/keys/hints";
 import {
 	CHAT_INCLUDES,
 	CHAT_MODES,
@@ -306,8 +306,7 @@ function modelPresetNames(deletable: boolean): ArgumentValueProvider {
 }
 
 export function refreshStatusLine(ctx: InteractiveModeContext): void {
-	ctx.statusLine.invalidate();
-	ctx.ui.requestRender();
+	ctx.statusLine.refresh();
 }
 
 const SLOW_UNSUPPORTED = t("commands.modes.slowUnavailable");
@@ -1504,12 +1503,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const outcome = await runPresetsCommand(args, ctx.settings, ctx.session);
 			if (outcome.switched) {
-				ctx.statusLine.invalidate();
+				ctx.statusLine.refresh();
 				ctx.updateEditorBorderColor();
 			}
 			if (outcome.failed || outcome.usage) ctx.showWarning(outcome.message);
 			else ctx.showStatus(outcome.message);
-			ctx.ui.requestRender();
 		},
 	},
 	{

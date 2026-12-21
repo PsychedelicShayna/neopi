@@ -1,6 +1,6 @@
-import type { PanelSelectionTarget } from "@oh-my-pi/pi-tui/chrome";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { PanelSelectionTarget } from "./section";
 
 /**
  * Keyboard selection over a side-panel view's entries, by stable id. The
@@ -76,5 +76,5 @@ export class RowSelection {
 
 /** Paint an already-fitted row with the selection band across the full width. */
 export function selectedRow(fitted: string, width: number): string {
-	return theme.bgFill("selectedBg", fitted + " ".repeat(Math.max(0, width - visibleWidth(fitted))));
+	return currentTheme().bg("selectedBg", fitted + " ".repeat(Math.max(0, width - visibleWidth(fitted))));
 }

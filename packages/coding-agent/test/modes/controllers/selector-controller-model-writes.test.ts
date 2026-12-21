@@ -21,14 +21,16 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { Component } from "@oh-my-pi/pi-tui";
-import * as modelHubModule from "@oh-my-pi/pi-tui/overlays/model-hub";
-import * as modelPickerModule from "@oh-my-pi/pi-tui/overlays/model-picker";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import * as modelHubModule from "../../../src/ui/overlays/pickers/model-hub";
+import type { ModelHubState } from "../../../src/ui/overlays/pickers/model-hub-state";
+import * as modelPickerModule from "../../../src/ui/overlays/pickers/model-picker";
+import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
+import { initTheme } from "../../../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
 
 const model = (id: string) => getBundledModel("anthropic", id) as Model;
@@ -65,7 +67,7 @@ describe("SelectorController model selector writes", () => {
 		initial: Model,
 		scope?: Pick<AgentSessionConfig, "scopedModels" | "scopedModelsFromSettings">,
 	) {
-		let overlay: Component | undefined;
+		initTheme();
 		const live = new AgentSession({
 			agent: new Agent({ initialState: { model: initial, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
@@ -76,29 +78,17 @@ describe("SelectorController model selector writes", () => {
 		});
 		session = live;
 		const showError = vi.fn();
-		const controller = new SelectorController(
-			createInteractiveModeContext({
-				session: live,
-				settings,
-				ui: {
-					showOverlay: component => {
-						overlay = component;
-						return { hide: () => {}, setHidden: () => {}, isHidden: () => false };
-					},
-				},
-				keybindings: { getKeys: () => [], getDisplayString: () => "" },
-				showError,
-			}),
-		);
-		return { controller, showError, getOverlay: () => overlay };
+		const ctx = createInteractiveModeContext({ session: live, settings, showError });
+		const controller = new SelectorController(ctx);
+		return { controller, showError, ctx };
 	}
 
-	function openModelHub(controller: SelectorController, scope?: SettingsScope): modelHubModule.ModelHubCallbacks {
-		let callbacks: modelHubModule.ModelHubCallbacks | undefined;
-		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...args: unknown[]) {
-			callbacks = args[4] as modelHubModule.ModelHubCallbacks;
-			return { refreshAfterExternalMutation: () => {}, dispose: () => {} };
-		} as never);
+	function openModelHub(controller: SelectorController, scope?: SettingsScope): modelHubModule.ModelHubProps["callbacks"] {
+		let callbacks: modelHubModule.ModelHubProps["callbacks"] | undefined;
+		vi.spyOn(modelHubModule, "ModelHub").mockImplementation(props => {
+			callbacks = props.callbacks;
+			return jsx("picker", {});
+		});
 		controller.showModelSelector({ scope });
 		if (!callbacks) throw new Error("model hub was not opened");
 		return callbacks;
@@ -147,7 +137,6 @@ describe("SelectorController model selector writes", () => {
 	});
 
 	it("cycles /roles through all scopes and writes to the selected layer", async () => {
-		await initTheme(false);
 		const settings = await Settings.init({ inMemory: true });
 		for (const [scope, budget] of [
 			["global", 96000],
@@ -159,32 +148,37 @@ describe("SelectorController model selector writes", () => {
 		settings.setRoleModelAndEffort("smol", "anthropic/claude-opus-4-5", undefined, "global");
 		settings.setRoleModelAndEffort("smol", "anthropic/claude-sonnet-4-5", undefined, "project");
 		settings.setRoleModelAndEffort("smol", "anthropic/claude-opus-4-5", undefined, "session");
-		const { controller, showError, getOverlay } = start(settings, model("claude-opus-4-5"));
+		const { controller, showError, ctx } = start(settings, model("claude-opus-4-5"));
+		const term = attachTerminal(ctx, { columns: 220, rows: 50 });
 		controller.showModelSelector({ scope: "global" });
-		const hub = getOverlay();
-		if (!(hub instanceof modelHubModule.ModelHubComponent)) throw new Error("model hub was not opened");
+		expect(ctx.shell.overlays.open()).toBe(true);
 		try {
-			const render = () => Bun.stripANSI(hub.render(220).join("\n"));
-			for (const key of ["\x1b[A", "\r"]) hub.handleInput(key);
+			const render = () => { term.render(); return term.screen().join("\n"); };
+			term.press("up");
+			term.press("enter");
 			expect(render()).toContain("Ctrl+S cycle scope");
 			expect(render()).toContain("budget 96,000");
 
-			hub.handleInput("\x13");
+			term.press("ctrl+s");
 			expect(render()).toContain("budget 120,000");
 			expect(render()).toMatch(/Smol[^\n]*anthropic\/claude-sonnet-4-5/i);
-			hub.handleInput("b");
-			hub.handleInput("\x13");
+			term.press("b");
+			term.press("ctrl+s");
 			expect(render()).toContain("Models · project");
-			for (const key of ["\x01", "\x0b", ..."64000", "\r"]) hub.handleInput(key);
+			term.press("ctrl+a");
+			term.press("ctrl+k");
+			term.type("64000");
+			term.press("enter");
 			expect(render()).toContain("budget 64,000");
-			for (const key of ["\x1b[B", "x"]) hub.handleInput(key);
+			term.press("down");
+			term.press("x");
 			expect(settings.getGlobalModelRole("smol")).toBe("anthropic/claude-opus-4-5");
 			expect(settings.getProjectModelRole("smol")).toBeUndefined();
 			expect(settings.getSessionModelRole("smol")).toBe("anthropic/claude-opus-4-5");
 
-			hub.handleInput("\x13");
+			term.press("ctrl+s");
 			expect(render()).toContain("budget 144,000");
-			hub.handleNativeEvent({ type: "action", key: "", act: "cycleScope", mods: [] });
+			bubbleEvent([ctx.shell.focused()!], { type: "action", key: "", act: "cycleScope", mods: [] });
 			expect(render()).toContain("budget 96,000");
 			expect(settings.readScopeValue(cfgRoleSettings, "global")).toEqual({
 				default: { "compaction.thresholdTokens": 96000 },
@@ -197,7 +191,7 @@ describe("SelectorController model selector writes", () => {
 			});
 			expect(showError).not.toHaveBeenCalled();
 		} finally {
-			hub.dispose();
+			term.dispose();
 		}
 	});
 
@@ -210,13 +204,13 @@ describe("SelectorController model selector writes", () => {
 		await Bun.write(configPath, original);
 		const settings = await Settings.init({ agentDir, cwd: tempDir.path() });
 		const { controller, showError } = start(settings, model("claude-opus-4-5"));
-		let callbacks: modelHubModule.ModelHubCallbacks | undefined;
-		let options: modelHubModule.ModelHubOptions | undefined;
-		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...args: unknown[]) {
-			callbacks = args[4] as modelHubModule.ModelHubCallbacks;
-			options = args[5] as modelHubModule.ModelHubOptions;
-			return { refreshAfterExternalMutation: () => {}, dispose: () => {} };
-		} as never);
+		let callbacks: modelHubModule.ModelHubProps["callbacks"] | undefined;
+		let options: modelHubModule.ModelHubProps["options"];
+		vi.spyOn(modelHubModule, "ModelHub").mockImplementation(props => {
+			callbacks = props.callbacks;
+			options = props.options;
+			return jsx("picker", {});
+		});
 		controller.showModelSelector({ temporaryOnly: true });
 		expect(options?.sessionOnly).toBe(true);
 		expect(options?.pinnedProviders).toEqual([]);
@@ -266,20 +260,16 @@ describe("SelectorController model selector writes", () => {
 	});
 
 	/** Opens the alt+p picker: the fork's session `/model` opens it only with `models.sessionPicker: small` (default: the hub). */
+	type PickerProps = modelPickerModule.ModelPickerProps;
 	function openModelPicker(controller: SelectorController): {
-		callbacks: modelPickerModule.ModelPickerCallbacks;
-		options: modelPickerModule.ModelPickerOptions;
+		callbacks: PickerProps["callbacks"];
+		options: NonNullable<PickerProps["options"]>;
 	} {
-		let opened:
-			| { callbacks: modelPickerModule.ModelPickerCallbacks; options: modelPickerModule.ModelPickerOptions }
-			| undefined;
-		vi.spyOn(modelPickerModule, "ModelPickerComponent").mockImplementation(function (...args: unknown[]) {
-			opened = {
-				callbacks: args[4] as modelPickerModule.ModelPickerCallbacks,
-				options: args[5] as modelPickerModule.ModelPickerOptions,
-			};
-			return { dispose: () => {} };
-		} as never);
+		let opened: { callbacks: PickerProps["callbacks"]; options: NonNullable<PickerProps["options"]> } | undefined;
+		vi.spyOn(modelPickerModule, "ModelPicker").mockImplementation(props => {
+			opened = { callbacks: props.callbacks, options: props.options ?? {} };
+			return jsx("picker", {});
+		});
 		controller.showModelSelector({ temporaryOnly: true });
 		if (!opened) throw new Error("model picker was not opened");
 		return opened;
@@ -360,7 +350,7 @@ describe("SelectorController model selector writes", () => {
 
 	it("applies a session-only pick once when Enter repeats before the first apply settles", async () => {
 		const opus = model("claude-opus-4-5");
-		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
+		const { controller, showError } = start(Settings.isolated({ "models.sessionPicker": "small" }), model("claude-sonnet-4-5"));
 		const { callbacks } = openModelPicker(controller);
 
 		// Two Enters land while the first apply is still awaiting the model switch; the picker stays on screen.
@@ -378,7 +368,7 @@ describe("SelectorController model selector writes", () => {
 	it("applies a pick of a different model made while the first apply is in flight", async () => {
 		const opus = model("claude-opus-4-5");
 		const sonnet = model("claude-sonnet-4-5");
-		const { controller, showError } = start(Settings.isolated(), model("claude-sonnet-4-5"));
+		const { controller, showError } = start(Settings.isolated({ "models.sessionPicker": "small" }), model("claude-sonnet-4-5"));
 		const { callbacks } = openModelPicker(controller);
 
 		// A deliberate pick of another model lands while the first apply is still awaiting
@@ -402,7 +392,7 @@ describe("SelectorController model selector writes", () => {
 	});
 
 	it("applies a quick-role pick once when Enter repeats before the first apply settles", async () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-opus-4-5" }, cycleOrder: ["smol"] });
+		const settings = Settings.isolated({ "models.sessionPicker": "small", modelRoles: { smol: "anthropic/claude-opus-4-5" }, cycleOrder: ["smol"] });
 		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
 		const { callbacks, options } = openModelPicker(controller);
 		const smol = options.quickRoles?.find(entry => entry.role === "smol");
@@ -692,18 +682,17 @@ describe("SelectorController model selector writes", () => {
 		const terra = registry.find("openai", "gpt-5.6-terra");
 		if (!terra) throw new Error("Expected bundled gpt-5.6-terra");
 		const refreshed = Promise.withResolvers<number | null | undefined>();
-		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...args: unknown[]) {
-			const callbacks = args[4] as modelHubModule.ModelHubCallbacks;
-			queueMicrotask(() => {
-				expect(callbacks.onCompactionPointChange?.(terra, "400k", true)).toBeUndefined();
-			});
-			return {
+		vi.spyOn(modelHubModule, "ModelHub").mockImplementation(props => {
+			props.onState?.({
 				// The window the hub would re-read when it refreshes.
 				refreshAfterExternalMutation: () =>
 					refreshed.resolve(registry.find("openai", "gpt-5.6-terra")?.contextWindow),
-				dispose: () => {},
-			};
-		} as never);
+			} as unknown as ModelHubState);
+			queueMicrotask(() => {
+				expect(props.callbacks.onCompactionPointChange?.(terra, "400k", true)).toBeUndefined();
+			});
+			return jsx("picker", {});
+		});
 		controller.showModelSelector();
 
 		expect(await refreshed.promise).toBe(1_050_000);

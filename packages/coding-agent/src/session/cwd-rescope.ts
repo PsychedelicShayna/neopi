@@ -31,4 +31,6 @@ export async function rescopeSessionToCwd(
 	session.setTitleSystemPrompt(await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt"));
 	await session.refreshProjectScope();
 	await session.refreshSkillsAndCommands();
+	// Keep source runs until the outer move or resume succeeds, including during rollback.
+	await session.rebindMixturesForCwd(cwd, true);
 }

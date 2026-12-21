@@ -244,6 +244,57 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- HTML forms in Kitty remove their pictures on close and resize without removing matching images already in scrollback.
+- `/hotkeys` shows colored shortcut provenance in the terminal and updates native navigation hints when Vim mode changes.
+
+- Hook selectors now search wrapped lists, keep numbered shortcuts out of filtered results, clear native search before closing, and restart the visible timer on navigation.
+
+- Hook inputs restart their idle timeout while editing, keep wrapped keys together on paste, and show validation errors without echoing secrets. Masked fields now edit at the displayed character position.
+
+- Resizing back to the starting width refreshes transcript history. A height shrink in rebuild mode removes displaced live rows without clearing shell history when the viewport still fits.
+
+- Clicking a filtered or resized extension list now targets the displayed extension. Older native terminals also show group headings and row hints.
+
+- The extension inspector no longer cuts argument names and types to fixed column lengths when there is room to show them.
+
+- The extension dashboard keeps its controls on terminals without picker support, refreshes live tool details, and releases menu history after MCP changes finish without waiting for inventory discovery.
+
+- Eval previews now follow terminal height while code streams and when results arrive. Expanding shows the full source and output.
+
+- Pasting a message ending in `@name` no longer opens file suggestions, even while startup finishes. Tab still requests suggestions. Undo removes an intervening space separately, and starting dictation on a recalled prompt keeps the preview when you press Down.
+
+- Word completion no longer accepts a suggestion hidden by an argument hint or prediction list. Closing punctuation replaces the space added by Tab. Editing an accepted prediction, including by voice, restores matching suggestions.
+
+- Autocomplete now keeps only the latest waiting lookup while a provider is busy. Tab can still list files. Enter honors a dismissed translated tag, including after restoring a submitted draft, and does not silently switch inline skills during a refresh.
+
+- Approval clicks and keys now wait 500 ms after the prompt opens. Holding Enter cannot grant permission. Deny and Details work immediately, and the first command segment needing approval stays visible.
+- In Tern, Ask stays inline above the draft. Hide returns typing to the composer, Show restores the pending question, and reviewing answers requires a fresh confirmation. Timed forms retain the note being edited.
+- Plan review now matches Enter to the visible main action in Tern, keeps the horizontal option bar on older peers, and preserves keyboard access to annotated sections in a plain terminal.
+
+- Held push-to-talk keys no longer trim an inline replacement or a draft edited between repeats.
+- Attachment numbers are matched in full, so removing chip #1 does not leave it attached through #10.
+
+- Completing `->` or `=>` by typing or deleting opens the queue body under a dim header in classic terminals. Tern keeps the prefix inline.
+
+- Composer Shape choices show their provenance marks in classic and native Settings without changing saved shape IDs.
+
+- Tern now shows the configured interrupt key, warns when sending would skip a question, and keeps worker navigation and thinking controls available on older terminals. Late Send and microphone clicks no longer discard a draft or restart transcription.
+
+- Collapsed Bash commands now follow terminal height through streaming, completion and height-only resizes.
+- Replayed Bash output keeps SIXEL pictures in order with surrounding text, including text after legacy BEL-terminated pictures. Docking shows an inline label for each picture.
+- Ctrl+Space now cancels control-client dictation before recording for xAI, notifies both the pane and client, and keeps the client’s last preview. Another client cannot start live voice during the capture.
+- Choosing **Shutdown Agent** during startup now closes the terminal cleanly even while an extension is still loading.
+- `/move` and cross-project resume now load the destination’s mixtures. A failed switch keeps the source project’s runs and definitions.
+- A read-only IRC quick reply no longer interprets typed text as room-management shortcuts. The viewer keeps separate drafts across conversations and restores them after failed sends.
+- `/spawn` restores its draft on menu history navigation, rechecks the available agent types and tools, and keeps a worker’s reply visible in the launching session. Invalid picker filters explain the error rather than offering stale rows.
+- Enter preserves a bare command such as `/fork` instead of silently choosing its first optional argument. Changing languages refreshes command names and search tags in the current composer.
+- Composer attachments show image and video thumbnails with pixel dimensions, fall back to a glyph during conversion, and keep cards within the available terminal width.
+- Ask keeps the question visible while paging a long answer preview, shows the active navigation keys, and warns about unanswered questions before submission. Display cleanup leaves the original answers and question text intact.
+- On older Tern terminals, Git shows before/after image details without media support, and Cleanse shows repair progress and worker names without meters or agent rows.
+- Annotation drafts undo a whole typed word, and character jumps take their target before a printable submit shortcut.
+- `/agents` refuses to overwrite or delete a definition changed outside the editor, including changes to a TOML sidecar while a draft is in menu history.
+- Control clients now share the pane’s permission dialog instead of opening a second selector. Only user-level `control.approvals` can authorize a one-shot answer; remembered grants and provider safety checks stay with the pane.
+- Closing a pane no longer lets the IRC operator’s departure schedule a delayed HUD refresh against the next session.
 - The IRC client in Tern no longer lags in conversations with hundreds of long messages: it lays out at most 100 messages at a time, with rows to show earlier or newer ones ([#1057](https://github.com/PsychedelicShayna/neopi/issues/1057)).
 - Cancelling a root's work no longer reports it settled while a subagent it interrupted during startup is still listed as running, including subagents placed on worker threads ([#1076](https://github.com/PsychedelicShayna/neopi/issues/1076)).
 - A deleted session stays deleted when a failed switch away from it rolls back, instead of being recreated by later writes ([#1067](https://github.com/PsychedelicShayna/neopi/issues/1067)).
@@ -469,8 +520,19 @@
 - Removed the fork Ruby/Julia eval extension to avoid its startup and maintenance overhead; Python and JavaScript eval remain available.
 - Removed `advisor.immuneTurns`; each advisor severity now retains its delivery timing without a cooldown downgrade.
 
+### Breaking Changes
+
+- Extensions, hooks and custom tools draw with `@oh-my-pi/pi-tui` instead of `@oh-my-pi/pi-tui`. Tool `renderCall`/`renderResult`, message and thinking renderers, `ctx.ui.custom`, `ctx.ui.setWidget`, `setHeader` and `setFooter` return pi-tui nodes (JSX), or a `{ render(width): string[] }` rows object, which keeps old row renderers working once they drop their pi-tui imports. UI factories receive a `ui` host (`requestRender`, `size`, `suspend`) instead of the `TUI`, and renderers receive pi-tui's theme plus `bold`/`italic`/`underline`/`strikethrough`/`inverse`. See [Migrating from pi-tui](../../docs/extensions.md#migrating-from-pi-tui).
+- An extension importing `@oh-my-pi/pi-tui` (or `@mariozechner/pi-tui`, `@earendil-works/pi-tui`) no longer loads; the load error names the import and the migration guide. `@oh-my-pi/pi-tui` now resolves to the host's copy, also in compiled binaries.
+- `ctx.ui.setEditorComponent`/`getEditorComponent` are removed: use the `ctx.ui.composer` hooks (`addKeyHandler`, `addDecorator`, `setSubmitTransform`, `setShape`).
+- `registerComposerShape` takes a `ComposerShape` (`id`, `label`, `row`, `sideWidth`, optional `top`/`bottom` and layout facts) instead of `{ label, style: ComposerStyle }`.
+- Tool `describeCall`/`describeResult` are removed; return nodes from `renderCall`/`renderResult`, which Tern draws natively.
+- `ctx.ui.custom` options drop the pi-tui `overlayOptions` (anchors, sizes, margins); `fullscreen` is now an option of its own; `onHandle` receives `{ closed, close() }`.
+- The package root no longer re-exports pi-tui components and helpers (`Text`, `Container`, `Markdown`, `Spacer`, the `modes/components` classes, `formTheme`, `styledSpans`, `compactText`, `rowsText`, `getSettingsListTheme`, …); it exports `ansiSpans` and the theme service instead.
+
 ### Added
 
+- The subagents HUD mutes the status mark, and tray cards mark, subagents that are only waiting on their own agents or jobs (`wait`, `vibe_wait`), so they stand apart from subagents doing work
 - The bash tool now runs `cmd <<'EOF' && \` as meant: the stray `\` that pushed the heredoc body below the next line (running that line as a command) is dropped, with a notice, when the result parses
 - Tray cards now mark subagents that are only waiting on their own agents or jobs (`wait`, `vibe_wait`), so Tern shows them apart from subagents doing work
 - The shell's `tail -r` builtin now takes `-c`, `-b`, and `+N` counts like BSD `tail`, and `tail -b N` selects 512-byte blocks; `-r` with `-f` is BSD's usage error instead of a "pipe through tac" refusal
@@ -499,10 +561,24 @@
 
 ### Changed
 
+- The interactive UI is rebuilt on `@oh-my-pi/pi-tui`: Tern draws the same view tree natively that other terminals get as rows, so both render one layout. Screens look as before.
+- Quitting writes the blocks still on screen (running tools, the last reply) into terminal history instead of clearing them.
+- The model picker spans the full terminal width.
+- Pasting text and pressing Enter in the same keystroke burst submits the pasted text.
 - The bash tool's visualization keeps a one-line awk, jq, regex or other embedded program highlighted where it appears in the command; only multi-line programs move below it behind a `⟦awk ↓⟧`-style chip.
 
 ### Fixed
 
+- Cmd+A selects the full draft even when Tern forwards the keystroke; typing or pasting replaces the selection. Click the model name or chevron in Tern, or press Alt+P, to open the searchable `/switch` sheet without losing the draft.
+- Native composer status controls become clickable when the live session can handle them. The effort ring changes effort independently of the model name.
+- Tern pointer events now reach the selected `/move` directory and agent, session rename field, and tool-form checkboxes and option notes. Empty-result pickers respond to **Clear search**.
+- Expanding a settled skill, compact message or Markdown read in Tern now reveals that card’s contents. Copy on a failed reply uses its displayed error; Copy on an answer preserves visible narration and paragraphs without private thinking.
+- Autocomplete opens at the caret for emoji, skills, files, model mentions, commands, references and internal URLs, including when the prefix was typed during startup. Pick with the configured keys or click a suggestion in Tern.
+- A submission failure is shown in the interactive session instead of exiting to the shell. If the composer is still empty, the failed draft is restored for retry.
+- Pasting a correction at a tool approval now edits the draft. Enter sends it; Escape and Deny reject the tool call without sending unfinished text.
+- Tern sends no longer take attachments from an unsent draft. Empty Enter delivers queued input during a turn, and bracketed paste goes to a foreground shell command instead of the composer.
+- Restored keyboard focus after resizing the Git view, paste in Git text fields, Undo in non-Vim text prompts, and native actions in settings, advisor, context and copy views.
+- Fixed Ctrl+V doing nothing in an `ask` form's text inputs, textareas, Other answers and option notes; an Enter pressed while the clipboard is read waits for its text. Clipboard images still require an open option note ([#20217](https://github.com/can1357/oh-my-pi/pull/20217) by [@SuperUserA](https://github.com/SuperUserA))
 - Python eval cells that open with `//` or `/* */` comment lines (as some models write them) now run instead of failing with a syntax error; tracebacks keep the original line numbers.
 - `/compact` and plan approval now fall back to a soft summary when `compaction.methodOrder` leaves out `soft`, instead of failing with "No configured compaction method can run manually."
 - Prompts starting with two or more question marks now send normally instead of opening `/btw` ([#20337](https://github.com/can1357/oh-my-pi/issues/20337)).
@@ -540,6 +616,7 @@
 
 - Removed `fileToUri`, `uriToFile` and `EquivalentUriMap` from `@oh-my-pi/pi-coding-agent/lsp/utils`; they are exported from `@oh-my-pi/pi-coding-agent/lsp/uri` ([#20224](https://github.com/can1357/oh-my-pi/pull/20224) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Hindsight now retains only the turns added by a `/tan` fork, not the parent transcript it inherited for context ([#20259](https://github.com/can1357/oh-my-pi/issues/20259)).
+- Remapped `tui.select.*`, `tui.editor.*`, `tui.input.*`, `app.interrupt`, `app.session.*`, `app.tree.previousBranch`/`nextBranch`, `app.ask.*`, `app.approval.approve`, `app.message.followUp` and `app.editor.external` keys work again in every picker, list, menu, settings page, dialog and text field of the rebuilt UI (they answered only to the default keys), and the tree selector's branch navigation is back; key hints and button tooltips show the keys you bound.
 ### Fixed
 
 - Selective commits now leave HEAD and staging unchanged if the shared index stays locked. Retry once the lock is released ([#20252](https://github.com/can1357/oh-my-pi/issues/20252)).

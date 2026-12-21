@@ -1,12 +1,11 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { CURSOR_MARKER } from "@oh-my-pi/pi-tui";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { afterAll, describe, expect, it } from "bun:test";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { mountTreeSelector, renderTreeSelector } from "../../helpers/tree-selector";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { findKind } from "../../helpers/overlay-terminal";
 
-beforeAll(async () => {
-	await initTheme(false, undefined, undefined, "dark", "light");
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 function freshSessionTree(): SessionTreeNode[] {
 	// Mirror what `sdk.ts` writes on session start: a `model_change` plus a
@@ -46,22 +45,9 @@ function userMessageTree(): SessionTreeNode[] {
 	return [{ entry, children: [] }];
 }
 
-function renderSelector(selector: TreeSelectorComponent): string {
-	const lines = (selector as unknown as { render: (w: number) => string[] }).render(120);
-	// A focused search field carries the hardware-cursor marker, which stripANSI does not parse.
-	return Bun.stripANSI(lines.join("\n").replaceAll(CURSOR_MARKER, ""));
-}
-
 describe("issue #1909: tree-selector empty-state messaging", () => {
 	it("explains that the filter — not missing data — is hiding entries on a fresh session", () => {
-		const selector = new TreeSelectorComponent(
-			freshSessionTree(),
-			"e2",
-			60,
-			() => {},
-			() => {},
-		);
-		const text = renderSelector(selector);
+		const text = renderTreeSelector({ roots: freshSessionTree(), currentLeafId: "e2" }, { rows: 60 });
 
 		// Filter-hiding hint and recovery key must both be present so the user knows
 		// the panel isn't broken and can widen the view without leaving the screen.
@@ -73,17 +59,11 @@ describe("issue #1909: tree-selector empty-state messaging", () => {
 	});
 
 	it("explains a zero-result search as a search problem, not a filter problem", () => {
-		const selector = new TreeSelectorComponent(
-			userMessageTree(),
-			"e1",
-			60,
-			() => {},
-			() => {},
-		);
+		const term = mountTreeSelector({ roots: userMessageTree(), currentLeafId: "e1" }, { rows: 60 });
 		// Type a character that won't match anything in the tree.
-		selector.handleInput("/");
-		selector.handleInput("z");
-		const text = renderSelector(selector);
+		term.type("/z");
+		const text = term.screen().join("\n");
+		term.dispose();
 
 		expect(text).toContain('No entries match search "z"');
 		// Must NOT misattribute the empty result to the filter mode.
@@ -91,14 +71,7 @@ describe("issue #1909: tree-selector empty-state messaging", () => {
 	});
 
 	it("offers how to create the first entry when the tree is genuinely empty", () => {
-		const selector = new TreeSelectorComponent(
-			[],
-			null,
-			60,
-			() => {},
-			() => {},
-		);
-		const text = renderSelector(selector);
+		const text = renderTreeSelector({ roots: [], currentLeafId: null }, { rows: 60 });
 
 		expect(text).toContain("No entries yet. Send a message to add one.");
 		expect(text).toContain("(0/0)");
@@ -108,25 +81,18 @@ describe("issue #1909: tree-selector empty-state messaging", () => {
 
 	it("renders the invalid pattern once and blocks picker and list actions on retained results", () => {
 		const selected: string[] = [];
-		const selector = new TreeSelectorComponent(
-			userMessageTree(),
-			"e1",
-			60,
-			id => selected.push(id),
-			() => {},
-		);
-		const cx = { cols: 120, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
-		selector.handleInput("/");
-		selector.handleInput("re:[");
-		expect(renderSelector(selector).match(/Invalid regex:/g)).toHaveLength(1);
-		expect(selector.describe(cx).c?.[0]).toMatchObject({
-			p: { state: "error", order: [], selected: null },
-		});
-		selector.handleNativeEvent({ type: "activate", key: "list", item: "e1" });
-		selector.handleNativeEvent({ type: "action", key: "^picker", act: "switch", mods: [] });
-		expect(selected).toEqual([]);
-		selector.handleNativeEvent({ type: "action", key: "^picker", act: "clear", mods: [] });
-		selector.handleNativeEvent({ type: "activate", key: "^picker", item: "e1" });
-		expect(selected).toEqual(["e1"]);
+		const term = mountTreeSelector({ roots: userMessageTree(), currentLeafId: "e1", onSelect: id => selected.push(id) });
+		try {
+			term.type("/re:[");
+			expect(term.screen().join("\n").match(/Invalid regex:/g)).toHaveLength(1);
+			const node = findKind(term.surface.layer()[0]!, "picker")!;
+			expect(node.props()).toMatchObject({ state: "error", order: [], selected: null });
+			node.handlers.onActivate!("e1", { type: "activate", key: "list", item: "e1" });
+			node.handlers.onAction!("switch", { type: "action", key: "picker", act: "switch", mods: [] });
+			expect(selected).toEqual([]);
+			node.handlers.onAction!("clear", { type: "action", key: "picker", act: "clear", mods: [] });
+			node.handlers.onActivate!("e1", { type: "activate", key: "picker", item: "e1" });
+			expect(selected).toEqual(["e1"]);
+		} finally { term.dispose(); }
 	});
 });

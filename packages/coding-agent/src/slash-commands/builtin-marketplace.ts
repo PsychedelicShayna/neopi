@@ -1,18 +1,25 @@
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { reset as resetCapabilities } from "../capability";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../discovery/helpers.js";
-import { PluginManager } from "../extensibility/plugins";
-import { setInstalledPluginEnabled } from "../extensibility/plugins/toggle";
-import { MCPCommandController } from "../modes/controllers/mcp-command-controller";
 import type { InteractiveModeContext } from "../modes/types";
-import { refreshAgentDiscovery } from "../task";
 import { argumentValues, completeCurrentArgument } from "./builtin-completions";
 import { clearSubmittedText } from "./helpers/draft";
-import { createMarketplaceManager } from "./helpers/marketplace-manager";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace-install-parser";
 import type { ArgumentValueProvider, SlashCommandSpec, SubcommandDef } from "./types";
+
+// Lazy loaders: keep marketplace/plugin/MCP-controller modules off interactive-mode startup
+// until the user actually invokes `/marketplace`, `/plugins`, or `/reload-plugins`.
+async function loadMarketplaceHelper() {
+	return await import("./helpers/marketplace-manager");
+}
+async function loadPluginManager() {
+	return (await import("../extensibility/plugins")).PluginManager;
+}
+async function loadPluginToggle() {
+	return (await import("../extensibility/plugins/toggle")).setInstalledPluginEnabled;
+}
 
 /**
  * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
@@ -24,17 +31,20 @@ import type { ArgumentValueProvider, SlashCommandSpec, SubcommandDef } from "./t
 export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise<void> {
 	const projectPath = await resolveActiveProjectRegistryPath(ctx.sessionManager.getCwd());
 	clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+	const { refreshAgentDiscovery } = await import("../task");
 	await refreshAgentDiscovery(ctx.sessionManager.getCwd(), ctx.session.effectiveExtensionRoots);
 	await ctx.refreshSkillState();
 	await ctx.refreshSlashCommandState();
 	resetCapabilities();
 	if (ctx.mcpManager) {
+		const { MCPCommandController } = await import("../modes/controllers/mcp-command-controller");
 		await new MCPCommandController(ctx).reloadServers();
 	}
 }
 
 const completeMarketplaceName: ArgumentValueProvider = async (prefix, runtime) => {
 	if (!runtime) return null;
+	const { createMarketplaceManager } = await loadMarketplaceHelper();
 	const manager = await createMarketplaceManager(runtime.ctx.sessionManager.getCwd()).catch(() => null);
 	if (!manager) return null;
 	const lower = prefix.toLowerCase();
@@ -77,6 +87,7 @@ function completePluginArguments(mode: PluginCompletionMode): NonNullable<Subcom
 			if (hasPlugin || prefix.startsWith("-") || !context) return items;
 
 			const cwd = context.ctx.sessionManager.getCwd();
+			const { createMarketplaceManager } = await loadMarketplaceHelper();
 			const manager = await createMarketplaceManager(cwd).catch(() => null);
 			if (!manager) return items;
 			const lower = prefix.toLowerCase();
@@ -119,6 +130,7 @@ function completePluginArguments(mode: PluginCompletionMode): NonNullable<Subcom
 						add(plugin.id, plugin.scope);
 					}
 					if (mode === "toggle" && scope !== "project") {
+						const PluginManager = await loadPluginManager();
 						for (const plugin of await new PluginManager(cwd).list().catch(() => [])) add(plugin.name, "npm");
 					}
 					break;
@@ -227,6 +239,7 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 			const { verb, rest } = parseSubcommand(command.args);
 			if (!verb) {
 				try {
+					const { createMarketplaceManager } = await loadMarketplaceHelper();
 					const manager = await createMarketplaceManager(runtime.cwd);
 					const marketplaces = await manager.listMarketplaces();
 					if (marketplaces.length === 0) {
@@ -265,6 +278,7 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				return usage(t("commands.marketplace.pickersTuiOnly"), runtime);
 			}
 			try {
+				const { createMarketplaceManager } = await loadMarketplaceHelper();
 				const manager = await createMarketplaceManager(runtime.cwd);
 				switch (verb) {
 					case "add": {
@@ -403,6 +417,7 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				return;
 			}
 
+			const { createMarketplaceManager } = await loadMarketplaceHelper();
 			try {
 				const mgr = await createMarketplaceManager(runtime.ctx.sessionManager.getCwd());
 				switch (sub) {
@@ -604,6 +619,11 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				if (verb === "enable" || verb === "disable") {
 					const parsed = parsePluginScopeArgs(rest, t("commands.marketplace.pluginsUsage", { subcommand: verb }));
 					if ("error" in parsed) return usage(parsed.error, runtime);
+					const [{ createMarketplaceManager }, PluginManager, setInstalledPluginEnabled] = await Promise.all([
+						loadMarketplaceHelper(),
+						loadPluginManager(),
+						loadPluginToggle(),
+					]);
 					const marketplace = await createMarketplaceManager(runtime.cwd);
 					const marketplaceIds = new Set((await marketplace.listInstalledPlugins()).map(plugin => plugin.id));
 					await setInstalledPluginEnabled(parsed.pluginId, {
@@ -621,6 +641,10 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				}
 				// Default: list
 				const lines: string[] = [];
+				const [{ createMarketplaceManager }, PluginManager] = await Promise.all([
+					loadMarketplaceHelper(),
+					loadPluginManager(),
+				]);
 				const npmManager = new PluginManager();
 				const npmPlugins = await npmManager.list();
 				if (npmPlugins.length > 0) {

@@ -5,11 +5,12 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 // Regression coverage for #12238: when the session store keeps failing, the
 // close-time write fails and dispose() rejects. shutdown() used to swallow the
@@ -27,6 +28,7 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 	const BLOCKER = "not a directory\n";
 	let authStorage: AuthStorage;
 	let mode: InteractiveMode;
+	let term: ModeTerminal;
 	let session: AgentSession;
 	let sessionManager: SessionManager;
 	let tempDir: TempDir;
@@ -58,9 +60,17 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 			settings: Settings.isolated(),
 			modelRegistry,
 		});
-		mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = vi.fn();
-		mode.ui.terminal.drainInput = async () => {};
+		term = createModeTerminal();
+		await term.start();
+		mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			term.frame,
+		);
 
 		// A real conversation crosses the lazy gate and materializes the session
 		// file on disk.
@@ -107,6 +117,10 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 	});
 
 	afterEach(async () => {
+		// The failed close skips the mode's teardown (the process quits); release it here.
+		mode.stop();
+		await mode.shell.stop();
+		term.dispose();
 		vi.restoreAllMocks();
 		authStorage.close();
 		tempDir.removeSync();
@@ -160,10 +174,10 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		const shutdown = mode.shutdown();
 		expect(mode.isShuttingDown).toBe(true);
 		mode.handleCtrlD();
-		expect(mode.ui.hasOverlay()).toBe(true);
+		expect(mode.shell.overlays.open()).toBe(true);
 		expect(exitSpy).not.toHaveBeenCalled();
-		mode.ui.getFocused()?.handleInput?.("q");
-		expect(mode.ui.hasOverlay()).toBe(false);
+		term.press("q");
+		expect(mode.shell.overlays.open()).toBe(false);
 
 		confirmation.resolve(true);
 		await disposeEntered.promise;
@@ -171,7 +185,7 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		mode.handleCtrlC();
 		expect(exitSpy).not.toHaveBeenCalled();
 		mode.handleCtrlD();
-		expect(mode.ui.hasOverlay()).toBe(false);
+		expect(mode.shell.overlays.open()).toBe(false);
 		expect(exitSpy).toHaveBeenCalledWith(130);
 
 		disposing.reject(new Error("release suspended dispose"));
@@ -185,10 +199,9 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		mode.handleCtrlC();
 		expect(quitSpy).not.toHaveBeenCalled();
 		mode.handleCtrlD();
-		const menu = mode.ui.getFocused();
-		menu?.handleInput?.("\x1b[B");
-		menu?.handleInput?.("\x1b[B");
-		menu?.handleInput?.("\r");
+		term.press("down");
+		term.press("down");
+		term.press("enter");
 		await quitCalled.promise;
 
 		expect(quitSpy).toHaveBeenCalledTimes(1);
@@ -204,10 +217,9 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		mode.handleCtrlC();
 		expect(quitSpy).not.toHaveBeenCalled();
 		mode.handleCtrlD();
-		const menu = mode.ui.getFocused();
-		menu?.handleInput?.("\x1b[B");
-		menu?.handleInput?.("\x1b[B");
-		menu?.handleInput?.("\r");
+		term.press("down");
+		term.press("down");
+		term.press("enter");
 		await quitCalled.promise;
 
 		expect(quitSpy).toHaveBeenCalledTimes(1);

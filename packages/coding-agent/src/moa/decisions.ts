@@ -6,7 +6,7 @@ import {
 	type MixtureEdge,
 	type RouteCondition,
 	type TerminateCondition,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
 import { truncateToTokens } from "./budget";
 
 /** A terminate condition's `threshold` when the definition sets none. */

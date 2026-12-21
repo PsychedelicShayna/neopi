@@ -17,7 +17,7 @@ import {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
-} from "@oh-my-pi/pi-tui/chat/messages";
+} from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
@@ -52,7 +52,7 @@ export {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
-} from "@oh-my-pi/pi-tui/chat/messages";
+} from "./transcript/messages";
 import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	invalidateMessageCache,
@@ -75,9 +75,9 @@ export {
 	createCustomMessage,
 } from "@oh-my-pi/pi-agent-core/compaction/messages";
 
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
-import { MIXTURE_TRACE_MESSAGE_TYPE } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import { formatOutputNotice } from "../tools/output-meta-format";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+import { MIXTURE_TRACE_MESSAGE_TYPE } from "../modes/view-model/overlays/mixture-types";
 
 /**
  * Logs provider-error turns so their actual cause is available outside the

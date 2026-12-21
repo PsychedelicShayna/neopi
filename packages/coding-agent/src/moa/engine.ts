@@ -35,8 +35,8 @@ import type {
 	MixtureDecision,
 	MixtureTraceDetails,
 	MixtureTraceHeader,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { mixtureEdgeId } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
+import { mixtureEdgeId } from "../modes/view-model/overlays/mixture-types";
 import {
 	FRAME_TOKEN_ESTIMATE,
 	compact,

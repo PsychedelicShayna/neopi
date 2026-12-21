@@ -9,7 +9,7 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { HtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
+import type { HtmlForm } from "../tools/html-form/parse";
 import { logger } from "@oh-my-pi/pi-utils";
 import { BUILD_INFO } from "../build-info";
 import followUpWarning from "../prompts/control-follow-up-warning.md" with { type: "text" };
@@ -191,7 +191,6 @@ export class ControlHost {
 	readonly #settledHandles = new Set<string>();
 	readonly #followUpWarnedCallers = new Set<string>();
 	readonly #followUpWarnedConnections = new WeakSet<ControlConnection>();
-	#approvalUiOpen = false;
 	#planMode: RpcPlanModeController | undefined;
 	#settleWatcher: RpcSessionSettleWatcher | undefined;
 	#unsubscribeJournalIdentity: (() => void) | undefined;
@@ -335,9 +334,17 @@ export class ControlHost {
 		});
 		connectionHost.token = this.publication.token;
 		const dispose = session.dispose.bind(session);
-		session.dispose = async () => {
-			await this.close("owner_closed");
-			return dispose();
+		let disposing: Promise<void> | undefined;
+		session.dispose = options => {
+			disposing ??= (async () => {
+				session.beginDispose();
+				try {
+					await this.close("owner_closed");
+				} finally {
+					await dispose(options);
+				}
+			})();
+			return disposing;
 		};
 		this.#unsubscribeJournalIdentity = session.sessionManager.subscribeJournal(event => {
 			if (event.type === "journal_state") this.#noteSessionIdentity();
@@ -1229,14 +1236,9 @@ export class ControlHost {
 		);
 	}
 
-	/** True while the pane's approval selector is open and control may not press it. */
-	setApprovalUiOpen(open: boolean): void {
-		this.#approvalUiOpen = open;
-	}
-
+	/** Check the current owner on every event, including the next key in a multi-key injection. */
 	blocksInjectedInput(): boolean {
-		if (cfgControlApprovals.get(this.#options.session.settings) === true) return false;
-		if (this.#approvalUiOpen) return true;
+		// Even an authorized client answers by id, never by a key that could remember a grant.
 		return (this.presenter?.dialogs() ?? []).some(dialog => dialog.family === "approval");
 	}
 
@@ -1325,12 +1327,16 @@ export class ControlHost {
 		};
 	}
 
+	/** Retire the connection's microphone subscription before reserved terminal recording. */
+	cancelDictation(reason?: string): void {
+		const current = this.#dictation;
+		this.#dictation = undefined;
+		current?.bridge.dispose(reason);
+	}
+
 	/** End a connection's capture without a stop: the microphone closes with the connection that asked for it. */
 	#endDictationOf(connection: ControlConnection): void {
-		const current = this.#dictation;
-		if (current?.owner !== connection) return;
-		this.#dictation = undefined;
-		current.bridge.dispose();
+		if (this.#dictation?.owner === connection) this.cancelDictation();
 	}
 
 	#closeBridges(connection: ControlConnection): void {

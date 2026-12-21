@@ -111,6 +111,10 @@ describe("TerminalGraphicsDecoder Kitty", () => {
 });
 
 describe("TerminalGraphicsDecoder SIXEL", () => {
+	it("does not expose the rest of a subprocess DCS on BEL", async () => {
+		const result = await decodeByCodeUnit("before\x1bPq~\x07payload\x1b\\after");
+		expect(result.text).toBe("beforeafter");
+	});
 	it("decodes color definitions and repeats into a valid PNG across arbitrary chunk splits", async () => {
 		const sixel = `${ESC}P1;1q"1;1;3;6#1;2;100;0;0#1!3~${ESC}\\`;
 		const result = await decodeByCodeUnit(`before${sixel}after`);

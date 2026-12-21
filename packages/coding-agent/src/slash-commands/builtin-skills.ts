@@ -1,4 +1,4 @@
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { SkillSearchHit } from "@oh-my-pi/pi-wire/skillshare";
 import type { InteractiveModeContext } from "../modes/types";

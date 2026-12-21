@@ -6,7 +6,7 @@ import {
 	agentUsageFromMessages,
 	emptyAgentUsage,
 	type AgentUsage,
-} from "@oh-my-pi/pi-tui/tools/agent-usage";
+} from "../tools/agent-usage";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";

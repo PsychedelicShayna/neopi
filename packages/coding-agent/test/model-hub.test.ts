@@ -1,6 +1,4 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { createModelBrowserSource } from "../src/modes/model-browser-source";
-import { afterEach, beforeAll, describe, expect, type Mock, test, vi, beforeEach } from "bun:test";
+import { afterEach, describe, expect, type Mock, test, vi, beforeEach } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,18 +12,24 @@ import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
+	type HubEffortSelection,
 	type ModelHubCallbacks,
-	ModelHubComponent,
 	type ModelHubOptions,
 	type ModelHubRegistry,
 	type ModelHubSource,
-} from "@oh-my-pi/pi-tui/overlays/model-hub";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
-import { CURSOR_MARKER, getKeybindings, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { thinkingLevelGlyph } from "@oh-my-pi/pi-tui/render/render-utils";
-
+} from "../src/modes/view-model/overlays/model-hub";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { nativeShell } from "./helpers/native-shell";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createModelBrowserSource } from "../src/modes/model-browser-source";
+import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
+import type { ModelHubState } from "../src/ui/overlays/pickers/model-hub-state";
+import { thinkingGlyph } from "../src/ui/overlays/pickers/model-browser-state";
+import { KeybindingsManager, getKeybindings, setKeybindings } from "../src/config/keybindings/keybindings";
+import { firstOfKind, type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 import { getKnownRoleIds, getRoleInfo, setRoleDescription } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import {
 	cfgCatalogProviderStalenessMinutes,
@@ -38,22 +42,18 @@ import { cfgEffortRules, cfgFallbackEffortSelections } from "@oh-my-pi/pi-coding
 import { cfgContextRules } from "../src/config/context-policy";
 import { parseCompactionPointInput } from "../src/config/compaction-threshold";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { HubEffortSelection } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgCompactionThresholdTokens } from "../src/session/context-settings";
 import { cfgRoleSettings } from "../src/config/role-settings";
 import { createSettingsHost } from "../src/config/settings-ui";
 
 function normalize(lines: readonly string[]): string {
-	return stripVTControlCharacters(lines.join("\n").replaceAll(CURSOR_MARKER, "")).replace(/\s+/g, " ").trim();
+	return stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ").trim();
 }
 
-/** First footer row: the active strip, or the first action-hint row when browsing. */
+/** The footer row (hint line or an active chip strip) of a rendered frame. */
 function footerLine(lines: readonly string[]): string {
-	const plain = lines.map(line => stripVTControlCharacters(line.replaceAll(CURSOR_MARKER, "")));
-	const divider = plain.findLastIndex(line => line.startsWith("├") && line.endsWith("┤"));
-	if (divider < 0) throw new Error("Expected a rendered ModelHub footer divider");
-	return plain[divider + 1] ?? "";
+	return stripVTControlCharacters(lines[lines.length - 2] ?? "");
 }
 
 function makeModel(
@@ -76,15 +76,6 @@ function makeModel(
 		contextWindow,
 		maxTokens: 1024,
 	});
-}
-
-let testTheme = await getThemeByName("dark");
-
-function installTestTheme(): void {
-	if (!testTheme) {
-		throw new Error("Failed to load dark theme for ModelHub tests");
-	}
-	setThemeInstance(testTheme);
 }
 
 interface RegistryOverrides {
@@ -123,12 +114,20 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 				)),
 		getDiscoverableProviders: overrides.getDiscoverableProviders ?? (() => []),
 		getProviderDiscoveryState: overrides.getProviderDiscoveryState ?? (() => undefined),
-		authStorage: { keys: { source: () => undefined } },
+		authStorage: { keys: { source: () => undefined }, credentials: { generation: 0 } },
 	} as unknown as ModelRegistry;
 }
 
+type MountedHub = LayerTerminal & { readonly state: ModelHubState };
+
+function picker(hub: MountedHub): TspPickerProps {
+	const node = firstOfKind(hub.term.surface.layer()[0]!, "picker");
+	if (!node) throw new Error("Expected a mounted Model Hub picker");
+	return node.props() as TspPickerProps;
+}
+
 interface HubHarness {
-	hub: ModelHubComponent;
+	hub: MountedHub;
 	onAssign: ReturnType<typeof vi.fn>;
 	onUnassign: ReturnType<typeof vi.fn>;
 	onLoginRequest: ReturnType<typeof vi.fn>;
@@ -143,7 +142,7 @@ interface HubHarness {
 	>;
 }
 
-const openHubs: ModelHubComponent[] = [];
+const openHubs: MountedHub[] = [];
 
 function createHub(options: {
 	models: Model[] | (() => Model[]);
@@ -156,11 +155,10 @@ function createHub(options: {
 	terminalRows?: number;
 	modelAvailability?: () => ModelHubSource["modelAvailability"];
 }): HubHarness {
-	installTestTheme();
 	const modelsFn = typeof options.models === "function" ? options.models : () => options.models as Model[];
 	const settings = options.settings ?? Settings.isolated({});
 	const registry = makeRegistry(modelsFn, options.registry);
-	const ui = { requestRender: vi.fn(), terminal: { rows: options.terminalRows ?? 40 } } as unknown as TUI;
+	const rows = options.terminalRows ?? 40;
 	const onAssign = vi.fn();
 	const onUnassign = vi.fn();
 	const onLoginRequest = vi.fn();
@@ -191,80 +189,84 @@ function createHub(options: {
 			cfgFallbackEffortSelections.override(settings, stored);
 		},
 	);
-	const hub = new ModelHubComponent(
-		ui,
-		createModelBrowserSource(settings, undefined, options.scope, undefined, options.modelAvailability),
-		registry,
-		options.scoped ? modelsFn().map(model => ({ model })) : [],
-		{
-			onAssign: (model, role, level, selector, scope, selection) => {
-				const result = options.callbacks?.onAssign
-					? options.callbacks.onAssign(model, role, level, selector, scope, selection)
-					: onAssign(model, role, level, selector, scope, selection);
-				const save = () => {
-					if (!selection) return;
-					if (scope === "project") settings.setProjectRoleEffortSelection(role, selection);
-					else settings.setRoleEffortSelection(role, selection);
-				};
-				if (result instanceof Promise)
-					return result.then(applied => {
-						if (applied !== false) save();
-						return applied;
-					});
-				if (result !== false) save();
-				return result;
-			},
-			onUnassign: options.callbacks?.onUnassign ?? onUnassign,
-			onLoginRequest: options.callbacks?.onLoginRequest ?? onLoginRequest,
-			onEditFacts: options.callbacks?.onEditFacts,
-			onDefineMixture: options.callbacks?.onDefineMixture,
-			onCycleOrderChange: options.callbacks?.onCycleOrderChange,
-			onSavePreset: options.callbacks?.onSavePreset,
-			onSwitchPreset: options.callbacks?.onSwitchPreset,
-			onOpenConfigFile: options.callbacks?.onOpenConfigFile,
-			onCompactionPointChange: options.callbacks?.onCompactionPointChange,
-			onFallbackChainChange: options.callbacks?.onFallbackChainChange ?? onFallbackChainChange,
-			onFallbackChainKeyChange:
-				options.callbacks?.onFallbackChainKeyChange ??
-				((previousKey, key) => {
-					const chains = { ...cfgRetryFallbackChains.get(settings) };
-					const efforts = { ...cfgFallbackEffortSelections.get(settings) };
-					chains[key] = chains[previousKey];
-					delete chains[previousKey];
-					if (efforts[previousKey]) efforts[key] = efforts[previousKey];
-					delete efforts[previousKey];
-					cfgRetryFallbackChains.override(settings, chains);
-					cfgFallbackEffortSelections.override(settings, efforts);
-					return true;
-				}),
-			onRoleDescriptionChange:
-				options.callbacks?.onRoleDescriptionChange ??
-				((role, description) => setRoleDescription(role, description, settings)),
-			onRoleTokenBudgetChange:
-				options.callbacks?.onRoleTokenBudgetChange ??
-				((role, value) => settings.setRoleSetting(role, cfgCompactionThresholdTokens, value)),
-			onEffortRulesChange:
-				options.callbacks?.onEffortRulesChange ?? (rules => cfgEffortRules.override(settings, rules)),
-			onContextRulesChange:
-				options.callbacks?.onContextRulesChange ??
-				(rules => {
-					try {
-						cfgContextRules.override(
-							settings,
-							rules.map(rule => ({
-								selector: rule.selector,
-								limit: typeof rule.limit === "number" ? rule.limit : parseCompactionPointInput(rule.limit)!,
-							})),
-						);
-						return true;
-					} catch {
-						return false;
-					}
-				}),
-			onCancel: options.callbacks?.onCancel ?? onCancel,
+	const callbacks: ModelHubCallbacks = {
+		onAssign: (model, role, level, selector, scope, selection) => {
+			const result = options.callbacks?.onAssign
+				? options.callbacks.onAssign(model, role, level, selector, scope, selection)
+				: onAssign(model, role, level, selector, scope, selection);
+			const save = () => {
+				if (!selection) return;
+				if (scope === "project") settings.setProjectRoleEffortSelection(role, selection);
+				else settings.setRoleEffortSelection(role, selection);
+			};
+			if (result instanceof Promise)
+				return result.then(applied => {
+					if (applied !== false) save();
+					return applied;
+				});
+			if (result !== false) save();
+			return result;
 		},
-		options.hub,
-	);
+		onUnassign: options.callbacks?.onUnassign ?? onUnassign,
+		onLoginRequest: options.callbacks?.onLoginRequest ?? onLoginRequest,
+		onEditFacts: options.callbacks?.onEditFacts,
+		onDefineMixture: options.callbacks?.onDefineMixture,
+		onCycleOrderChange: options.callbacks?.onCycleOrderChange,
+		onSavePreset: options.callbacks?.onSavePreset,
+		onSwitchPreset: options.callbacks?.onSwitchPreset,
+		onOpenConfigFile: options.callbacks?.onOpenConfigFile,
+		onCompactionPointChange: options.callbacks?.onCompactionPointChange,
+		onFallbackChainChange: options.callbacks?.onFallbackChainChange ?? onFallbackChainChange,
+		onFallbackChainKeyChange:
+			options.callbacks?.onFallbackChainKeyChange ??
+			((previousKey, key) => {
+				const chains = { ...cfgRetryFallbackChains.get(settings) };
+				const efforts = { ...cfgFallbackEffortSelections.get(settings) };
+				chains[key] = chains[previousKey];
+				delete chains[previousKey];
+				if (efforts[previousKey]) efforts[key] = efforts[previousKey];
+				delete efforts[previousKey];
+				cfgRetryFallbackChains.override(settings, chains);
+				cfgFallbackEffortSelections.override(settings, efforts);
+				return true;
+			}),
+		onRoleDescriptionChange:
+			options.callbacks?.onRoleDescriptionChange ??
+			((role, description) => setRoleDescription(role, description, settings)),
+		onRoleTokenBudgetChange:
+			options.callbacks?.onRoleTokenBudgetChange ??
+			((role, value) => settings.setRoleSetting(role, cfgCompactionThresholdTokens, value)),
+		onEffortRulesChange:
+			options.callbacks?.onEffortRulesChange ?? (rules => cfgEffortRules.override(settings, rules)),
+		onContextRulesChange:
+			options.callbacks?.onContextRulesChange ??
+			(rules => {
+				try {
+					cfgContextRules.override(
+						settings,
+						rules.map(rule => ({
+							selector: rule.selector,
+							limit: typeof rule.limit === "number" ? rule.limit : parseCompactionPointInput(rule.limit)!,
+						})),
+					);
+					return true;
+				} catch {
+					return false;
+				}
+			}),
+		onCancel: options.callbacks?.onCancel ?? onCancel,
+	};
+	let state!: ModelHubState;
+	const layer = mountLayer(() => ModelHub({
+		source: createModelBrowserSource(settings, undefined, options.scope, undefined, options.modelAvailability),
+		registry,
+		scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
+		callbacks,
+		options: { vim: true, ...options.hub },
+		terminalRows: () => rows,
+		onState: value => { state = value; },
+	}), { columns: 120, rows });
+	const hub = Object.assign(layer, { state });
 	openHubs.push(hub);
 	return { hub, onAssign, onUnassign, onLoginRequest, onCancel, onFallbackChainChange };
 }
@@ -279,12 +281,48 @@ const CTRL_LEFT = "\x1b[1;5D";
 const CTRL_RIGHT = "\x1b[1;5C";
 const ESC = "\x1b";
 
+afterEach(() => {
+	for (const hub of openHubs.splice(0)) {
+		hub.dispose();
+	}
+});
+
 describe("ModelHub", () => {
-	beforeAll(async () => {
-		testTheme = await getThemeByName("dark");
-		if (!testTheme) {
-			throw new Error("Failed to load dark theme for ModelHub tests");
-		}
+	test("a native /model role action changes the quick-switch cycle in isolated settings", async () => {
+		await using ui = await nativeShell();
+		const settings = Settings.isolated();
+		const model = makeModel("ollama", "local");
+		const ctx = {
+			shell: ui.shell,
+			keybindings: KeybindingsManager.inMemory(),
+			session: {
+				sessionId: "cycle-test",
+				model,
+				modelRegistry: makeRegistry(() => [model]),
+				scopedModels: [{ model }],
+				effectiveServiceTier: () => undefined,
+				refreshScopedModels: async () => {},
+			},
+			settings,
+			showStatus: () => {},
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+		} as unknown as InteractiveModeContext;
+		new SelectorController(ctx).showModelSelector();
+		const picker = ui.node("picker");
+		const shown = (): TspPickerProps => ui.node("picker").p;
+		const roles = shown().scopes!.find(scope => scope.id === "roles")!;
+		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: roles.id });
+		const slow = shown().items!.find(item => item.id === "role:slow")!;
+		ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: slow.id });
+		expect(shown().selected).toBe(slow.id);
+		const leave = shown().actions!.find(action => action.label === "Leave cycle")!;
+		const before = [...cfgCycleOrder.get(settings)];
+		expect(before).toContain("slow");
+		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: leave.id });
+		expect(cfgCycleOrder.get(settings)).toEqual(before.filter(role => role !== "slow"));
+		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
 	});
 
 	test("model folders cross the fullscreen and Roles pickers and survive settings reload", async () => {
@@ -307,7 +345,7 @@ describe("ModelHub", () => {
 			for (const key of [create, ..."Code review", "\n", "\n", add, "\n"]) session.handleInput(key);
 			session.handleInput(LEFT);
 			session.handleInput(UP); // alpha → Code review
-			expect(session.navigationSnapshot().entry).toBe("folder:Code review");
+			expect(session.state.activeEntryId).toBe("folder:Code review");
 			expect(normalize(session.render(220))).toContain("alpha/review-model");
 			expect(normalize(session.render(220))).not.toContain("other-model");
 			await settings.flush();
@@ -315,9 +353,9 @@ describe("ModelHub", () => {
 			const reloaded = await Settings.loadIsolated(options);
 			const { hub: roles, onAssign } = createHub({ models, settings: reloaded, scoped: true, scope: "session" });
 			for (const key of [UP, "\n", "\n", "\n", LEFT]) roles.handleInput(key);
-			for (let i = 0; i < 8 && roles.navigationSnapshot().entry !== "folder:Code review"; i++)
+			for (let i = 0; i < 8 && roles.state.activeEntryId !== "folder:Code review"; i++)
 				roles.handleInput(DOWN);
-			expect(roles.navigationSnapshot().entry).toBe("folder:Code review");
+			expect(roles.state.activeEntryId).toBe("folder:Code review");
 			expect(normalize(roles.render(220))).toContain("alpha/review-model");
 			roles.handleInput("\n"); // Sidebar → list.
 			roles.handleInput("\n"); // Assign saved member to the role.
@@ -331,7 +369,7 @@ describe("ModelHub", () => {
 				hub: { sessionOnly: true, initialProviderId: "alpha" },
 			});
 			for (const key of [UP, rename, "\x01", "\x0b", ..."Review", "\n"]) edit.handleInput(key);
-			expect(edit.navigationSnapshot().entry).toBe("folder:Review");
+			expect(edit.state.activeEntryId).toBe("folder:Review");
 			expect(normalize(edit.render(220))).toContain("alpha/review-model");
 			for (const key of ["\n", "\x7f"]) edit.handleInput(key);
 			expect(normalize(edit.render(220))).toContain("This folder is empty");
@@ -343,7 +381,7 @@ describe("ModelHub", () => {
 
 			for (const key of [del, ..."Wrong", "\n"]) edit.handleInput(key);
 			expect(normalize(edit.render(220))).toContain("Type the exact folder name to confirm");
-			expect(edit.navigationSnapshot().entry).toBe("folder:Review");
+			expect(edit.state.activeEntryId).toBe("folder:Review");
 			for (const key of ["\x01", "\x0b", ..."Review", "\n"]) edit.handleInput(key);
 			expect(normalize(edit.render(220))).not.toContain("Review");
 			await reloaded.flush();
@@ -381,7 +419,7 @@ describe("ModelHub", () => {
 			makeModel("beta", "eligible-other"),
 		];
 		const { hub } = createHub({ models, settings, hub: { sessionOnly: true } });
-		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		hub.state.clickSidebarEntry("folder:Smart");
 		const open = "\x1b[105;7u"; // Ctrl+Alt+I
 		hub.handleInput(open);
 		expect(normalize(hub.render(220))).toContain("Folder rules");
@@ -430,7 +468,7 @@ describe("ModelHub", () => {
 		const settings = Settings.isolated();
 		settings.writeScopeValue(cfgModelFolders, [{ name: "Smart", models: [] }], "global");
 		const { hub } = createHub({ models: [makeModel("alpha", "model")], settings, hub: { sessionOnly: true } });
-		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		hub.state.clickSidebarEntry("folder:Smart");
 		for (const key of ["\x1b[105;7u", "\n", "\n", DOWN, DOWN, "\n", "[", "\n"]) hub.handleInput(key);
 		expect(normalize(hub.render(220))).toContain("Invalid regular expression");
 		hub.handleInput("\x03");
@@ -442,7 +480,7 @@ describe("ModelHub", () => {
 		const settings = Settings.isolated();
 		settings.writeScopeValue(cfgModelFolders, [{ name: "Smart", models: [] }], "global");
 		const { hub } = createHub({ models: [makeModel("alpha", "model")], settings, hub: { sessionOnly: true } });
-		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		hub.state.clickSidebarEntry("folder:Smart");
 		const type = (...keys: string[]) => {
 			for (const key of keys) hub.handleInput(key);
 		};
@@ -542,7 +580,7 @@ describe("ModelHub", () => {
 			settings.setRoleSetting("smol", cfgCompactionThresholdTokens, 32_000);
 			const onCompactionPointChange = vi.fn(() => undefined);
 			const { hub } = createHub({ models, settings, callbacks: { onCompactionPointChange } });
-			hub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+			hub.state.handleEvent({ type: "action", act: "scope", value: "roles" });
 			hub.handleInput("m");
 			expect(footerLine(hub.render(220))).toContain("default token budget:");
 			for (const key of ["\x01", "\x0b", ..."64000", "\n"]) hub.handleInput(key);
@@ -553,7 +591,7 @@ describe("ModelHub", () => {
 			expect(reopened.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(64_000);
 			expect(reopened.getRoleSetting("smol", cfgCompactionThresholdTokens)).toBe(32_000);
 			const { hub: reopenedHub } = createHub({ models, settings: reopened });
-			reopenedHub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+			reopenedHub.state.handleEvent({ type: "action", act: "scope", value: "roles" });
 			const rows = reopenedHub.render(220).map(line => normalize([line]));
 			expect(rows.find(line => line.includes("test/shared") && line.includes("budget 64,000"))).toBeDefined();
 			expect(rows.find(line => line.includes("test/shared") && line.includes("budget 32,000"))).toBeDefined();
@@ -566,7 +604,7 @@ describe("ModelHub", () => {
 		const settings = Settings.isolated({ roleSettings: { default: { "compaction.thresholdTokens": 32000 } } });
 		const { hub } = createHub({ models: [makeModel("test", "model")], settings, scoped: true });
 		for (const key of [UP, "\n", "b", "\x01", "\x0b", ..."-3", "\n"]) hub.handleInput(key);
-		expect(hub.navigationSnapshot().strip?.kind).toBe("name");
+		expect(hub.state.strip?.kind).toBe("name");
 		expect(settings.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(32000);
 		hub.handleInput("\x1b");
 		expect(settings.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(32000);
@@ -607,11 +645,6 @@ describe("ModelHub", () => {
 		expect(lines.every(line => Bun.stringWidth(line) <= 120)).toBe(true);
 	});
 
-	afterEach(() => {
-		for (const hub of openHubs.splice(0)) {
-			hub.dispose();
-		}
-	});
 
 	test("session-only picking hides context and override editing along with effort rules and model facts", () => {
 		const open = vi.fn(async () => {});
@@ -622,15 +655,8 @@ describe("ModelHub", () => {
 			hub: { sessionOnly: true },
 			callbacks: { onOpenConfigFile: open, onEditFacts: facts },
 		});
-		const native = hub.describe({
-			cols: 220,
-			reduceMotion: false,
-			dark: true,
-			supports: () => true,
-			feature: () => true,
-		});
-		if (native.k !== "picker" || !native.p) throw new Error("Expected session model picker");
-		const scopes = native.p.scopes?.map(scope => scope.id);
+		const native = picker(hub);
+		const scopes = native.scopes?.map(scope => scope.id);
 		expect(scopes).toContain("recent");
 		expect(scopes).toContain("all");
 		for (const scope of ["roles", "effort", "context", "overrides"]) expect(scopes).not.toContain(scope);
@@ -653,31 +679,29 @@ describe("ModelHub", () => {
 			hub: { initialProviderId: "test" },
 			modelAvailability: () => availability,
 		});
-		const cx = { cols: 220, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
-		const before = hub.describe(cx);
-		if (before.k !== "picker" || !before.p) throw new Error("Expected provider picker");
+		const before = picker(hub);
 		const id = "test/blocked-model";
-		const facts = before.p.items?.find(row => row.id === id)?.facts;
+		const facts = before.items?.find(row => row.id === id)?.facts;
 		expect(facts).toBeDefined();
 		availability = {
 			availabilityFor: row =>
 				row.id === model.id ? { source: "catalog", reason: "Unavailable at provider" } : undefined,
 		};
-		const after = hub.describe(cx);
-		if (after.k !== "picker" || !after.p) throw new Error("Expected provider picker");
-		const row = (after.p.itemsAdd ?? after.p.items)?.find(item => item.id === id);
+		hub.state.refreshAfterExternalMutation();
+		const after = picker(hub);
+		const row = (after.itemsAdd ?? after.items)?.find(item => item.id === id);
 		expect(row?.facts).toEqual(facts);
 		expect(row?.detail).toEqual([{ t: "Unavailable at provider", s: "error" }]);
 		expect(row?.disabled).toBeUndefined();
-		expect(after.p.order?.slice(-2)).toEqual([
+		expect(after.order?.slice(-2)).toEqual([
 			{ group: "unavailable", label: "Unavailable or recently failed", count: 1 },
 			id,
 		]);
 		availability = undefined;
-		const restored = hub.describe(cx);
-		if (restored.k !== "picker" || !restored.p) throw new Error("Expected provider picker");
-		expect(restored.p.order).toEqual(before.p.order);
-		expect((restored.p.itemsAdd ?? restored.p.items)?.find(item => item.id === id)?.detail).toBeUndefined();
+		hub.state.refreshAfterExternalMutation();
+		const restored = picker(hub);
+		expect(restored.order).toEqual(before.order);
+		expect((restored.itemsAdd ?? restored.items)?.find(item => item.id === id)?.detail).toBeUndefined();
 	});
 
 	test.each(["roles", "effort", "context", "all"])(
@@ -690,7 +714,7 @@ describe("ModelHub", () => {
 				scoped: true,
 				callbacks: { onOpenConfigFile: open, onEditFacts: facts },
 			});
-			hub.handleNativeEvent({ type: "select", key: "scopes", item: entry });
+			hub.state.handleEvent({ type: "action", act: "scope", value: entry });
 			hub.handleInput("/");
 			hub.handleInput(".");
 			hub.handleInput("\n");
@@ -707,7 +731,7 @@ describe("ModelHub", () => {
 		},
 	);
 
-	test("opens schema-driven model overrides beside the rule sections and returns to normal navigation", () => {
+	test("opens schema-driven model overrides beside the rule sections and returns to normal navigation", async () => {
 		const open = vi.fn(async () => {});
 		const { hub } = createHub({
 			models: [],
@@ -731,6 +755,7 @@ describe("ModelHub", () => {
 		expect(normalize(hub.render(160))).toContain("Ctrl+G config file");
 		hub.handleInput("\x07");
 		expect(open).toHaveBeenCalledWith("overrides", "global");
+		await open.mock.results[0]!.value; // Input stays locked while the external editor owns the file.
 		hub.handleInput("\r");
 		hub.handleInput("\r");
 		expect(normalize(hub.render(160))).toContain("future");
@@ -805,16 +830,17 @@ describe("ModelHub", () => {
 		hub.handleInput("j"); // second model
 		hub.handleInput("k"); // first model
 		hub.handleInput("i");
-		expect(hub.navigationSnapshot().filterFocused).toBe(false);
+		expect(hub.state.filterFocused).toBe(false);
 		hub.handleInput("/");
 		for (const key of "hjkl") hub.handleInput(key);
 		expect(normalize(hub.render(220))).toContain("hjkl-model");
-		expect(hub.navigationSnapshot().filterFocused).toBe(true);
+		expect(hub.state.filterFocused).toBe(true);
 		hub.handleInput(ESC);
-		expect(hub.navigationSnapshot()).toMatchObject({ filterFocused: true, browser: { value: "hjkl" } });
+		expect(hub.state.filterFocused).toBe(true);
+		expect(hub.state.browser.query).toBe("hjkl");
 		hub.handleInput(ESC); // leave Normal search and restore the unfiltered list
 		expect(onCancel).not.toHaveBeenCalled();
-		expect(hub.navigationSnapshot().filterFocused).toBe(false);
+		expect(hub.state.filterFocused).toBe(false);
 		hub.handleInput("j");
 		hub.handleInput("h"); // back to sidebar, without typing h
 		expect(normalize(hub.render(220))).toContain("hjkl-model");
@@ -836,7 +862,7 @@ describe("ModelHub", () => {
 			const { hub } = createHub({ models: [makeModel("github-copilot-enterprise", "phone-model")] });
 			const lines = hub.render(36).map(line => stripVTControlCharacters(line));
 
-			expect(lines[0]).toStartWith(`╭─ Models ${theme.symbol("provenance.moon")} ─────────┬`);
+			expect(lines[0]).toStartWith(`╭─ Models ${currentTheme().symbols.symbol("provenance.moon")} ─────────┬`);
 			// Body row (not the sidebar's "● github-…" entry) keeps the provider-qualified name.
 			expect(lines.some(line => /│ {2,}github-/.test(line))).toBe(true);
 		});
@@ -933,7 +959,6 @@ describe("ModelHub", () => {
 				},
 			});
 			const { hub } = createHub({ models: [model], scoped: true, settings });
-			installTestTheme();
 
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("● default");
@@ -948,7 +973,6 @@ describe("ModelHub", () => {
 			const haiku = makeModel("test", "claude-haiku-4.5");
 			const codex = makeModel("test", "gpt-5.1-codex");
 			const { hub } = createHub({ models: [codex, haiku], scoped: true, settings });
-			installTestTheme();
 
 			const rendered = normalize(hub.render(220));
 			// Auto-selection tags smol → haiku and slow → codex, but only the
@@ -970,7 +994,6 @@ describe("ModelHub", () => {
 				},
 			});
 			const { hub } = createHub({ models: [model], scoped: true, settings });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (since Recent is removed)
 			const lines = hub.render(220).map(line => stripVTControlCharacters(line));
@@ -1010,21 +1033,14 @@ describe("ModelHub", () => {
 			expect(smolRow).not.toContain("budget");
 			expect(defaultRow).not.toContain(`compact ${label}`);
 			expect(smolRow).not.toContain(`compact ${label}`);
-			const native = hub.describe({
-				cols: 220,
-				reduceMotion: false,
-				dark: true,
-				supports: () => true,
-				feature: () => true,
-			});
-			if (native.k !== "picker" || !native.p) throw new Error("Expected model hub picker");
-			expect(native.p.items?.find(item => item.id === "role:default")?.facts).toMatchObject({ budget: "80000" });
-			expect(native.p.items?.find(item => item.id === "role:smol")?.facts?.budget).toBeUndefined();
-			expect(native.p.items?.find(item => item.id === "role:default")?.facts?.compaction).toBeUndefined();
+			const native = picker(hub);
+			expect(native.items?.find(item => item.id === "role:default")?.facts).toMatchObject({ budget: "80000" });
+			expect(native.items?.find(item => item.id === "role:smol")?.facts?.budget).toBeUndefined();
+			expect(native.items?.find(item => item.id === "role:default")?.facts?.compaction).toBeUndefined();
 			for (const width of [36, 60, 90]) {
 				expect(hub.render(width).every(line => Bun.stringWidth(line) <= width)).toBe(true);
 			}
-			hub.handleNativeEvent({ type: "select", key: "scopes", item: "all" });
+			hub.state.handleEvent({ type: "action", act: "scope", value: "all" });
 			hub.handleInput("\n");
 			hub.handleInput("m");
 			expect(footerLine(hub.render(220))).toContain(`${model.id} limit:`);
@@ -1063,7 +1079,7 @@ describe("ModelHub", () => {
 				settings.setRoleEffortSelection("default", selection);
 				settings.setRoleEffortSelection("smol", selection);
 				const { hub } = createHub({ models: [model], scoped: true, settings });
-				const glyph = thinkingLevelGlyph(mode === "auto" ? AUTO_THINKING : ThinkingLevel.High, theme);
+				const glyph = thinkingGlyph(mode === "auto" ? AUTO_THINKING : ThinkingLevel.High);
 				const label = mode === "auto" ? "Auto [low, high]" : "high";
 				const effort = glyph ? `${glyph} ${label}` : label;
 
@@ -1074,15 +1090,15 @@ describe("ModelHub", () => {
 						const lines = hub.render(width);
 						const selected = lines.find(line => stripVTControlCharacters(line).includes("DEFAULT"));
 						const other = lines.find(line => stripVTControlCharacters(line).includes("SMOL"));
-						expect(selected).toContain(theme.fg("accent", effort));
-						expect(other).toContain(theme.fg("dim", effort));
+						expect(selected).toContain(currentTheme().fg("accent", effort));
+						expect(other).toContain(currentTheme().fg("dim", effort));
 					}
 					for (const width of [36, 60, 90]) {
 						const lines = hub.render(width);
 						expect(lines.every(line => Bun.stringWidth(line) <= width)).toBe(true);
 						const selected = lines.find(line => stripVTControlCharacters(line).includes("DEFAULT"));
 						if (selected && stripVTControlCharacters(selected).includes(label)) {
-							expect(selected).toContain(theme.fg("accent", effort));
+							expect(selected).toContain(currentTheme().fg("accent", effort));
 						}
 					}
 				}
@@ -1090,10 +1106,10 @@ describe("ModelHub", () => {
 				hub.handleInput(DOWN); // DEFAULT → SMOL.
 				const moved = hub.render(120);
 				expect(moved.find(line => stripVTControlCharacters(line).includes("SMOL"))).toContain(
-					theme.fg("accent", effort),
+					currentTheme().fg("accent", effort),
 				);
 				expect(moved.find(line => stripVTControlCharacters(line).includes("DEFAULT"))).toContain(
-					theme.fg("dim", effort),
+					currentTheme().fg("dim", effort),
 				);
 			},
 		);
@@ -1133,7 +1149,6 @@ describe("ModelHub", () => {
 					onUnassign: role => settings.setModelRole(role, undefined),
 				},
 			});
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (top of the sidebar)
 			hub.handleInput("\n"); // dive into the role rows
@@ -1175,7 +1190,6 @@ describe("ModelHub", () => {
 		test("hopping onto Roles keeps provider navigation instead of capturing the arrows", () => {
 			const model = makeModel("prov-a", "model-a");
 			const { hub } = createHub({ models: [model] });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (since Recent is removed)
 			// The roles view shows as a preview, but arrows keep hopping.
@@ -1186,7 +1200,6 @@ describe("ModelHub", () => {
 		test("searching retains Roles and effort scopes while provider hops remain reachable", () => {
 			const model = makeModel("prov-a", "target-model");
 			const { hub } = createHub({ models: [model] });
-			installTestTheme();
 
 			hub.handleInput("/");
 			for (const ch of "target") hub.handleInput(ch);
@@ -1212,7 +1225,6 @@ describe("ModelHub", () => {
 					}),
 				],
 			});
-			installTestTheme();
 
 			hub.handleInput("/");
 			for (const ch of "free") hub.handleInput(ch);
@@ -1245,7 +1257,6 @@ describe("ModelHub", () => {
 						},
 					},
 				});
-				installTestTheme();
 
 				// Highlight the keyless provider, then enter to schedule its refresh.
 				hub.handleInput(DOWN); // All models → Effort rules
@@ -1280,14 +1291,14 @@ describe("ModelHub", () => {
 			const modelA = makeModel("test", "model-a");
 			const modelB = makeModel("test", "model-b");
 			const { hub, onAssign } = createHub({ models: [modelA, modelB], scoped: true });
-			installTestTheme();
 
 			// Type to search
 			hub.handleInput("/");
 			for (const ch of "model") hub.handleInput(ch);
 
 			// Focus is now on the model list
-			expect(hub.navigationSnapshot()).toMatchObject({ filterFocused: true, focus: "list" });
+			expect(hub.state.filterFocused).toBe(true);
+			expect(hub.state.focus).toBe("list");
 			hub.handleInput("\n"); // confirm search before navigating its results
 			// Down arrow navigates within the model list (from model-a to model-b)
 			hub.handleInput(DOWN);
@@ -1301,24 +1312,21 @@ describe("ModelHub", () => {
 		test("slash on Roles searches roles in place and focuses their rows", () => {
 			const model = makeModel("prov-a", "target-model");
 			const { hub } = createHub({ models: [model] });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (scope focus)
 
 			// Roles owns its own search rather than switching to the model catalog.
 			hub.handleInput("/");
 			hub.handleInput("t");
-			expect(hub.navigationSnapshot()).toMatchObject({
-				entry: "roles",
-				rolesQuery: "t",
-				rolesValue: "t",
-				focus: "list",
-			});
-			expect(hub.navigationSnapshot().filterFocused).toBe(true);
+			expect(hub.state.activeEntryId).toBe("roles");
+			expect(hub.state.rolesQuery).toBe("t");
+			expect(picker(hub).query).toBe("t");
+			expect(hub.state.focus).toBe("list");
+			expect(hub.state.filterFocused).toBe(true);
 			hub.handleInput(ESC);
-			expect(hub.navigationSnapshot().filterFocused).toBe(true); // Insert → Normal
+			expect(hub.state.filterFocused).toBe(true); // Insert → Normal
 			hub.handleInput(ESC);
-			expect(hub.navigationSnapshot().filterFocused).toBe(false);
+			expect(hub.state.filterFocused).toBe(false);
 		});
 
 		test("locked provider requires returning to All models before searching available models", () => {
@@ -1327,7 +1335,6 @@ describe("ModelHub", () => {
 				models: [model],
 				registry: { getAvailable: () => [] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -1344,11 +1351,12 @@ describe("ModelHub", () => {
 			hub.handleInput("/");
 			hub.handleInput("t");
 			expect(normalize(hub.render(220))).toContain("All available models");
-			expect(hub.navigationSnapshot().filterFocused).toBe(true);
+			expect(hub.state.filterFocused).toBe(true);
 			hub.handleInput(ESC);
-			expect(hub.navigationSnapshot().filterFocused).toBe(true); // Insert → Normal
+			expect(hub.state.filterFocused).toBe(true); // Insert → Normal
 			hub.handleInput(ESC);
-			expect(hub.navigationSnapshot()).toMatchObject({ filterFocused: false, focus: "list" });
+			expect(hub.state.filterFocused).toBe(false);
+			expect(hub.state.focus).toBe("list");
 		});
 	});
 
@@ -1368,7 +1376,6 @@ describe("ModelHub", () => {
 					},
 				},
 			});
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (since Recent is removed)
 			hub.handleInput("\n"); // dive into rows; cursor on DEFAULT
@@ -1409,13 +1416,12 @@ describe("ModelHub", () => {
 				.map(line => stripVTControlCharacters(line))
 				.find(line => line.includes("DEFAULT"));
 
-			expect(defaultRow).toContain(`${theme.icon.loop} 1`);
+			expect(defaultRow).toContain(`${currentTheme().symbols.symbol("icon.loop")} 1`);
 		});
 
 		test("the + New role row names a custom role and jumps into assigning it", () => {
 			const model = makeModel("test", "reviewer-model");
 			const { hub, onAssign } = createHub({ models: [model], scoped: true });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (since Recent is removed)
 			hub.handleInput("\n"); // dive into rows
@@ -1440,7 +1446,6 @@ describe("ModelHub", () => {
 			const model = makeModel("test", "preset-model");
 			const onSavePreset = vi.fn();
 			const { hub } = createHub({ models: [model], scoped: true, callbacks: { onSavePreset } });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles (since Recent is removed)
 			hub.handleInput("\n"); // dive into rows
@@ -1488,10 +1493,10 @@ describe("ModelHub", () => {
 				for (const key of [UP, "\n", "s"]) hub.handleInput(key);
 				for (const char of "jsk-work") hub.handleInput(char);
 				hub.handleInput("\x1b[115u");
-				const typed = hub.navigationSnapshot().strip;
+				const typed = hub.state.strip;
 				if (typed?.kind !== "name") throw new Error("Expected a focused preset-name strip");
-				expect(typed.input.getValue()).toBe("jsk-works");
-				expect(typed.input.focused).toBe(true);
+				expect(typed.field.text).toBe("jsk-works");
+				expect(typed.focused !== false).toBe(true);
 				expect(onSavePreset).not.toHaveBeenCalled();
 				hub.handleInput("\r");
 				expect(onSavePreset).toHaveBeenCalledTimes(1);
@@ -1500,13 +1505,13 @@ describe("ModelHub", () => {
 				hub.handleInput("s");
 				for (const char of "jsk-draft") hub.handleInput(char);
 				hub.handleInput(ESC);
-				const defocused = hub.navigationSnapshot().strip;
+				const defocused = hub.state.strip;
 				if (defocused?.kind !== "name") throw new Error("Expected Escape to retain the name strip");
-				expect(defocused.input.getValue()).toBe("jsk-draft");
-				expect(defocused.input.focused).toBe(false);
+				expect(defocused.field.text).toBe("jsk-draft");
+				expect(defocused.focused !== false).toBe(false);
 				expect(onCancel).not.toHaveBeenCalled();
 				hub.handleInput(ESC);
-				expect(hub.navigationSnapshot().strip).toBeNull();
+				expect(hub.state.strip).toBeNull();
 				expect(onCancel).not.toHaveBeenCalled();
 				expect(onSavePreset).toHaveBeenCalledTimes(1);
 			} finally {
@@ -1630,7 +1635,6 @@ describe("ModelHub", () => {
 			// assignment completes instead of parking on a dead strip (#13111).
 			const model = makeModel("local", "parakeet-tdt-0.6b-v3", 128_000, undefined, "stt");
 			const { hub, onAssign } = createHub({ models: [model], scoped: true });
-			installTestTheme();
 
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n");
@@ -1648,7 +1652,6 @@ describe("ModelHub", () => {
 			const model = makeModel("local", "parakeet-tdt-0.6b-v3", 128_000, undefined, "stt");
 			const settings = Settings.isolated({ modelRoles: { dictation: "local/parakeet-tdt-0.6b-v3" } });
 			const { hub } = createHub({ models: [model], scoped: true, settings });
-			installTestTheme();
 
 			hub.handleInput(UP); // All models → Roles.
 			hub.handleInput("\n"); // Dive into the role rows.
@@ -1671,7 +1674,6 @@ describe("ModelHub", () => {
 			const model = getBundledModel("xai", "grok-code-fast-1");
 			if (!model) throw new Error("Expected bundled model xai/grok-code-fast-1");
 			const { hub } = createHub({ models: [model], scoped: true });
-			installTestTheme();
 
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n");
@@ -1971,7 +1973,6 @@ describe("ModelHub", () => {
 			const model = getBundledModel("openai", "gpt-5.6");
 			if (!model) throw new Error("Expected bundled model openai/gpt-5.6");
 			const { hub } = createHub({ models: [model], scoped: true });
-			installTestTheme();
 
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n");
@@ -1994,7 +1995,6 @@ describe("ModelHub", () => {
 					},
 				},
 			});
-			installTestTheme();
 
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n"); // role strip
@@ -2066,7 +2066,6 @@ describe("ModelHub", () => {
 		test("overflowing role strip scrolls left so the selected chip stays visible", () => {
 			const model = makeModel("test", "narrow-strip-model");
 			const { hub } = createHub({ models: [model], scoped: true });
-			installTestTheme();
 
 			hub.handleInput("\n"); // Sidebar → model list.
 			hub.handleInput("\n"); // open the role strip
@@ -2089,7 +2088,7 @@ describe("ModelHub", () => {
 
 	describe("fallback chains in the roles view", () => {
 		/** Hop to the Roles sidebar entry and dive into its rows. */
-		function enterRolesView(hub: ModelHubComponent): void {
+		function enterRolesView(hub: MountedHub): void {
 			hub.handleInput(UP); // All models → Roles
 			hub.handleInput("\n"); // dive into the rows
 		}
@@ -2118,7 +2117,7 @@ describe("ModelHub", () => {
 				for (const input of ["\n", DOWN, "\n"]) hub.handleInput(input);
 				for (const char of key) hub.handleInput(char);
 				hub.handleInput("\n"); // key -> fallback selector choice, no primary-model picker
-				expect(hub.navigationSnapshot().strip?.kind).toBe("selectorChoice");
+				expect(hub.state.strip?.kind).toBe("selectorChoice");
 				expect(cfgRetryFallbackChains.get(settings)).toEqual({});
 				for (const input of ["\n", "\n", "\n"]) hub.handleInput(input); // model, effort, save
 				expect(cfgRetryFallbackChains.get(settings)[key]).toEqual(["test/model-a"]);
@@ -2137,7 +2136,7 @@ describe("ModelHub", () => {
 				for (const input of ["\n", DOWN, "\n"]) hub.handleInput(input);
 				for (const char of key) hub.handleInput(char);
 				hub.handleInput("\n");
-				expect(hub.navigationSnapshot().strip?.kind).toBe("pattern");
+				expect(hub.state.strip).toMatchObject({ kind: "name", purpose: "pattern" });
 				expect(cfgRetryFallbackChains.get(settings)).toEqual({});
 			},
 		);
@@ -2145,12 +2144,12 @@ describe("ModelHub", () => {
 		test("cancels a newly authored regex chain without writing an empty chain", () => {
 			const settings = Settings.isolated({});
 			const { hub } = createHub({ models: [], settings });
-			hub.handleNativeEvent({ type: "action", key: "", act: "scope", value: "roles", mods: [] });
+			hub.state.handleEvent({ type: "action", act: "scope", value: "roles" });
 			hub.handleInput("G");
 			for (const input of ["\n", DOWN, "\n"]) hub.handleInput(input);
 			for (const char of "re:not-in-catalog") hub.handleInput(char);
 			hub.handleInput("\n");
-			expect(hub.navigationSnapshot().strip?.kind).toBe("selectorChoice");
+			expect(hub.state.strip?.kind).toBe("selectorChoice");
 			hub.handleInput(ESC);
 			expect(cfgRetryFallbackChains.get(settings)).toEqual({});
 		});
@@ -2165,11 +2164,11 @@ describe("ModelHub", () => {
 			});
 			const { hub } = createHub({ models: [makeModel("test", "model-a")], scoped: true, settings });
 			enterRolesView(hub);
-			hub.handleNativeEvent({ type: "select", key: "", item: `chain:${original}` });
+			hub.state.handleEvent({ type: "select", item: `chain:${original}` });
 			hub.handleInput("\n");
-			const strip = hub.navigationSnapshot().strip;
-			if (strip?.kind !== "pattern") throw new Error("Expected chain key editor");
-			expect(strip.input.getValue()).toBe(original);
+			const strip = hub.state.strip;
+			if (strip?.kind !== "name" || strip.purpose !== "pattern") throw new Error("Expected chain key editor");
+			expect(strip.field.text).toBe(original);
 			hub.handleInput("\x15"); // clear before typing the replacement
 			for (const char of renamed) hub.handleInput(char);
 			hub.handleInput("\n");
@@ -2178,7 +2177,7 @@ describe("ModelHub", () => {
 				[renamed]: { [fallback]: { mode: "auto", allowed: [Effort.High] } },
 			});
 			hub.handleInput("f"); // renamed header remains selected and can add entries
-			expect(hub.navigationSnapshot().strip?.kind).toBe("selectorChoice");
+			expect(hub.state.strip?.kind).toBe("selectorChoice");
 		});
 
 		test("cancelled key edits and duplicate keys leave existing chains intact", () => {
@@ -2187,7 +2186,7 @@ describe("ModelHub", () => {
 			});
 			const { hub } = createHub({ models: [makeModel("test", "model-a")], scoped: true, settings });
 			enterRolesView(hub);
-			hub.handleNativeEvent({ type: "select", key: "", item: "chain:re:model-a" });
+			hub.state.handleEvent({ type: "select", item: "chain:re:model-a" });
 			hub.handleInput("\n");
 			hub.handleInput("\x15");
 			for (const char of "test/*") hub.handleInput(char);
@@ -2300,16 +2299,16 @@ describe("ModelHub", () => {
 				for (const char of "test/j") hub.handleInput(char);
 				hub.handleInput("\x1b[115u");
 				for (const char of "k*") hub.handleInput(char);
-				const typed = hub.navigationSnapshot().strip;
-				if (typed?.kind !== "pattern") throw new Error("Expected a focused selector-pattern strip");
-				expect(typed.input.getValue()).toBe("test/jsk*");
-				expect(typed.input.focused).toBe(true);
+				const typed = hub.state.strip;
+				if (typed?.kind !== "name" || typed.purpose !== "pattern") throw new Error("Expected a focused selector-pattern strip");
+				expect(typed.field.text).toBe("test/jsk*");
+				expect(typed.focused !== false).toBe(true);
 				expect(onFallbackChainChange).not.toHaveBeenCalled();
 				hub.handleInput(ESC);
-				const defocused = hub.navigationSnapshot().strip;
-				if (defocused?.kind !== "pattern") throw new Error("Expected Escape to retain the pattern strip");
-				expect(defocused.input.getValue()).toBe("test/jsk*");
-				expect(defocused.input.focused).toBe(false);
+				const defocused = hub.state.strip;
+				if (defocused?.kind !== "name" || defocused.purpose !== "pattern") throw new Error("Expected Escape to retain the pattern strip");
+				expect(defocused.field.text).toBe("test/jsk*");
+				expect(defocused.focused !== false).toBe(false);
 				hub.handleInput("/");
 				hub.handleInput("\r"); // physical Enter opens effort despite the printable submit remap
 				expect(onFallbackChainChange).not.toHaveBeenCalled();
@@ -2324,7 +2323,7 @@ describe("ModelHub", () => {
 				for (const char of "test/jsk*") hub.handleInput(char);
 				hub.handleInput(ESC);
 				hub.handleInput(ESC);
-				expect(hub.navigationSnapshot().strip?.kind).toBe("selectorChoice");
+				expect(hub.state.strip?.kind).toBe("selectorChoice");
 				expect(onFallbackChainChange).toHaveBeenCalledTimes(1);
 				expect(onCancel).not.toHaveBeenCalled();
 			} finally {
@@ -2962,6 +2961,61 @@ describe("ModelHub", () => {
 				level: ThinkingLevel.Off,
 			});
 		});
+
+		test("t on a locked fallback entry resolves the ladder from the catalog", () => {
+			const available = makeModel("test", "model-a");
+			const locked = makeModel("locked", "model-x");
+			const selector = `${locked.provider}/${locked.id}`;
+			const settings = Settings.isolated({
+				"retry.fallbackChains": { default: [selector] },
+			});
+			const { hub, onFallbackChainChange } = createHub({
+				models: [available],
+				scoped: true,
+				settings,
+				registry: {
+					getAvailable: () => [available],
+					getAll: () => [available, locked],
+				},
+			});
+
+			enterRolesView(hub);
+			hub.handleInput(DOWN); // default → its fallback entry
+			expect(footerLine(hub.render(220))).toContain("t thinking");
+
+			hub.handleInput("t");
+			hub.handleInput("\x1b[C"); // inherit → off
+			hub.handleInput("\n");
+			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [selector], {
+				selector, selection: { mode: "fixed", level: ThinkingLevel.Off },
+			});
+		});
+
+		test("t on a case-variant entry resolves through the registry and saves canonically", () => {
+			const model = getBundledModel("openai", "gpt-5.5");
+			if (!model) throw new Error("Expected bundled model openai/gpt-5.5");
+			const selector = `${model.provider}/${model.id}`;
+			const settings = Settings.isolated({
+				"retry.fallbackChains": { default: ["OpenAI/GPT-5.5"] },
+			});
+			const { hub, onFallbackChainChange } = createHub({
+				models: [model],
+				scoped: true,
+				settings,
+			});
+
+			enterRolesView(hub);
+			hub.handleInput(DOWN); // default → its fallback entry
+			expect(normalize(hub.render(220))).toContain("↳ OpenAI/GPT-5.5");
+			expect(footerLine(hub.render(220))).toContain("t thinking");
+
+			hub.handleInput("t");
+			hub.handleInput("\x1b[C"); // inherit → off
+			hub.handleInput("\n");
+			expect(onFallbackChainChange).toHaveBeenLastCalledWith("default", [selector], {
+				selector, selection: { mode: "fixed", level: ThinkingLevel.Off },
+			});
+		});
 	});
 
 	describe("mouse wheel", () => {
@@ -3068,11 +3122,11 @@ describe("ModelHub", () => {
 				expect(rendered).not.toContain("lively");
 				expect(rendered).not.toContain("voicemail");
 				for (const key of [DOWN, UP, "\x1b[5~", "\x1b[6~", "\t"]) hub.handleInput(key);
-				expect(hub.navigationSnapshot().filterFocused).toBe(true);
-				expect(hub.navigationSnapshot().strip).toBeNull();
+				expect(hub.state.filterFocused).toBe(true);
+				expect(hub.state.strip).toBeNull();
 				hub.handleInput("\n");
-				expect(hub.navigationSnapshot().filterFocused).toBe(false);
-				expect(hub.navigationSnapshot().strip).toBeNull();
+				expect(hub.state.filterFocused).toBe(false);
+				expect(hub.state.strip).toBeNull();
 				expect(normalize(hub.render(220))).not.toContain("lively");
 				expect(normalize(hub.render(220))).not.toContain("voicemail");
 				expect(onAssign).not.toHaveBeenCalled();
@@ -3092,15 +3146,14 @@ describe("ModelHub", () => {
 			expect(rendered).not.toContain("test/live");
 			hub.handleInput("\n");
 			expect(onAssign).not.toHaveBeenCalled();
-			expect(hub.navigationSnapshot().strip).toBeNull();
-			expect(hub.navigationSnapshot().filterFocused).toBe(true);
+			expect(hub.state.strip).toBeNull();
+			expect(hub.state.filterFocused).toBe(true);
 		});
 
 		test("search inside a provider scope keeps that provider's model (#4522)", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3124,7 +3177,6 @@ describe("ModelHub", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
-			installTestTheme();
 
 			hub.handleInput("/");
 			for (const ch of "glm") hub.handleInput(ch);
@@ -3137,7 +3189,6 @@ describe("ModelHub", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3160,7 +3211,6 @@ describe("ModelHub", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customOther = makeModel("custom-provider", "different-model");
 			const { hub } = createHub({ models: [openrouterGlm, customOther] });
-			installTestTheme();
 
 			hub.handleInput("/");
 			for (const ch of "z-ai") hub.handleInput(ch);
@@ -3177,7 +3227,6 @@ describe("ModelHub", () => {
 			const noMatch = makeModel("aaa-provider", "different-model");
 			const withMatch = makeModel("zzz-provider", "target-model");
 			const { hub } = createHub({ models: [noMatch, withMatch] });
-			installTestTheme();
 
 			// Sidebar cell = the first `│`-delimited column of each split row;
 			// body rows may also mention provider names, so scope the check.
@@ -3201,16 +3250,16 @@ describe("ModelHub", () => {
 		test("Vim Escape leaves Insert, restores the query, then closes the hub", () => {
 			const model = makeModel("test", "escape-model");
 			const { hub, onCancel } = createHub({ models: [model] });
-			installTestTheme();
 
 			hub.handleInput("/");
 			for (const ch of "esc") hub.handleInput(ch);
 			hub.handleInput("\x1b");
-			expect(hub.navigationSnapshot()).toMatchObject({ filterFocused: true, browser: { value: "esc" } });
+			expect(hub.state.filterFocused).toBe(true);
+		expect(hub.state.browser.query).toBe("esc");
 			hub.handleInput("\x1b");
 			expect(onCancel).not.toHaveBeenCalled();
-			expect(hub.navigationSnapshot().filterFocused).toBe(false);
-			expect(hub.navigationSnapshot().browser.query).toBe("");
+			expect(hub.state.filterFocused).toBe(false);
+			expect(hub.state.browser.query).toBe("");
 			hub.handleInput("\x1b");
 			expect(onCancel).toHaveBeenCalledTimes(1);
 		});
@@ -3219,7 +3268,6 @@ describe("ModelHub", () => {
 			const modelA = makeModel("prov-a", "model-a");
 			const modelB = makeModel("prov-b", "model-b");
 			const { hub } = createHub({ models: [modelA, modelB] });
-			installTestTheme();
 
 			// Right enters list mode: Down now moves the model selection, the
 			// scope stays on All models.
@@ -3300,7 +3348,6 @@ describe("ModelHub", () => {
 					getProviderDiscoveryState: () => ({ optional: false, status: "ok", fetchedAt }),
 				},
 			});
-			installTestTheme();
 
 			await flushRefresh();
 			expect(refresh).not.toHaveBeenCalled();
@@ -3334,14 +3381,13 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online", { refreshCommandCredentials: true });
 		});
 
-		test("Alt+R upgrades an explicit entry queued before the catalog fetch begins", async () => {
+		test.each([["Alt+R", "\x1br"], ["F5", "\x1b[15~"]])("%s upgrades an explicit entry queued before the catalog fetch begins", async (_label, shortcut) => {
 			const model = makeModel("prov-a", "model-a");
 			const refreshProvider = vi.fn(async () => {});
 			const { hub } = createHub({
 				models: [model],
 				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3349,7 +3395,7 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
 			hub.handleInput("\r");
-			hub.handleInput("\x1br");
+			hub.handleInput(shortcut);
 			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online", { refreshCommandCredentials: true });
@@ -3357,7 +3403,7 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 		});
 
-		test("Alt+R while a catalog refresh is in flight queues a credential re-mint", async () => {
+		test.each([["Alt+R", "\x1br"], ["F5", "\x1b[15~"]])("%s while a catalog refresh is in flight queues a credential re-mint", async (_label, shortcut) => {
 			const model = makeModel("prov-a", "model-a");
 			const gate = Promise.withResolvers<void>();
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(() => gate.promise);
@@ -3365,7 +3411,6 @@ describe("ModelHub", () => {
 				models: [model],
 				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3377,7 +3422,7 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider.mock.calls[0]?.[2]).toBeUndefined();
 
-			hub.handleInput("\x1br");
+			hub.handleInput(shortcut);
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 
 			gate.resolve();
@@ -3386,7 +3431,7 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenLastCalledWith("prov-a", "online", { refreshCommandCredentials: true });
 		});
 
-		test("Alt+R still re-mints credentials after navigating away mid-fetch", async () => {
+		test.each([["Alt+R", "\x1br"], ["F5", "\x1b[15~"]])("%s still re-mints credentials after navigating away mid-fetch", async (_label, shortcut) => {
 			const modelA = makeModel("prov-a", "model-a");
 			const modelB = makeModel("prov-b", "model-b");
 			const gate = Promise.withResolvers<void>();
@@ -3395,7 +3440,6 @@ describe("ModelHub", () => {
 				models: [modelA, modelB],
 				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3407,7 +3451,7 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider.mock.calls[0]?.[2]).toBeUndefined();
 
-			hub.handleInput("\x1br"); // queue credential refresh behind the in-flight catalog fetch
+			hub.handleInput(shortcut); // queue credential refresh behind the in-flight catalog fetch
 			hub.handleInput(LEFT);
 			hub.handleInput(UP); // leaving the provider must not drop the explicit refresh
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
@@ -3425,7 +3469,6 @@ describe("ModelHub", () => {
 				models: [model],
 				registry: { refreshProvider: () => gate.promise, getDiscoverableProviders: () => ["prov-b"] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3457,12 +3500,14 @@ describe("ModelHub", () => {
 			await flushRefresh();
 			hub.handleInput("\r");
 			hub.handleInput(DOWN);
-			expect(hub.navigationSnapshot()).toMatchObject({ focus: "list", browser: { selected: "prov-b/model-b" } });
+			expect(hub.state.focus).toBe("list");
+			expect(hub.state.browser.selected()?.selector).toBe("prov-b/model-b");
 			gate.resolve();
 			await flushRefresh();
-			expect(hub.navigationSnapshot()).toMatchObject({ focus: "list", browser: { selected: "prov-b/model-b" } });
+			expect(hub.state.focus).toBe("list");
+			expect(hub.state.browser.selected()?.selector).toBe("prov-b/model-b");
 			hub.handleInput(DOWN);
-			expect(hub.navigationSnapshot().browser.selected).toBe("prov-b/model-c");
+			expect(hub.state.browser.selected()?.selector).toBe("prov-b/model-c");
 		});
 
 		test("refresh all can populate an initially locked-only catalog", async () => {
@@ -3477,14 +3522,12 @@ describe("ModelHub", () => {
 					},
 				},
 			});
-			expect(hub.navigationSnapshot().browser.selected).toBeUndefined();
+			expect(hub.state.browser.selected()?.selector).toBeUndefined();
 			hub.handleInput("\x12");
 			await flushRefresh();
 			hub.handleInput("\r");
-			expect(hub.navigationSnapshot()).toMatchObject({
-				focus: "list",
-				browser: { selected: "local/discovered-model" },
-			});
+			expect(hub.state.focus).toBe("list");
+			expect(hub.state.browser.selected()?.selector).toBe("local/discovered-model");
 		});
 	});
 
@@ -3502,15 +3545,8 @@ describe("ModelHub", () => {
 				registry: { getAvailable: () => [local] },
 				hub: { sessionOnly: true },
 			});
-			const native = hub.describe({
-				cols: 220,
-				reduceMotion: false,
-				dark: true,
-				supports: () => true,
-				feature: () => true,
-			});
-			if (native.k !== "picker" || !native.p) throw new Error("Expected session model picker");
-			const providers = native.p.scopes?.filter(scope => scope.id.startsWith("provider:")) ?? [];
+			const native = picker(hub);
+			const providers = native.scopes?.filter(scope => scope.id.startsWith("provider:")) ?? [];
 			const group = providers.find(scope => scope.id === "provider:local")?.group;
 			expect(providers.filter(scope => scope.group === group).map(scope => scope.id)).toEqual([
 				"provider:assemblyai",
@@ -3522,9 +3558,9 @@ describe("ModelHub", () => {
 				const value = `provider:${id}`;
 				expect(providers.find(scope => scope.id === value)?.disabled).toBeTruthy();
 				const click = { type: "action" as const, key: "", act: "scope", value, mods: [] };
-				hub.handleNativeEvent(click);
+				hub.state.handleEvent(click);
 				expect(onLoginRequest).not.toHaveBeenCalled();
-				hub.handleNativeEvent(click);
+				hub.state.handleEvent(click);
 				expect(onLoginRequest).toHaveBeenCalledWith(id);
 				onLoginRequest.mockClear();
 			}
@@ -3537,7 +3573,6 @@ describe("ModelHub", () => {
 				models: [anthropicModel],
 				registry: { getAvailable: () => [] },
 			});
-			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
@@ -3638,12 +3673,12 @@ describe("ModelHub", () => {
 				if (requiresEffort) {
 					expect(footer).not.toContain(" off");
 				} else {
-					expect(footer).toContain(`${theme.status.disabled} off`);
+					expect(footer).toContain(`${currentTheme().symbols.symbol("status.disabled")} off`);
 					hub.handleInput(" ");
 					hub.handleInput("\n");
 					expect(cfgEffortRules.get(settings)[0]?.allowed).toEqual(["off", Effort.Low, Effort.High]);
 					hub.handleInput("\n");
-					expect(footerLine(hub.render(220))).toContain(`${theme.status.enabled} off`);
+					expect(footerLine(hub.render(220))).toContain(`${currentTheme().symbols.symbol("status.enabled")} off`);
 					hub.handleInput(" ");
 					hub.handleInput("\n");
 					expect(cfgEffortRules.get(settings)[0]?.allowed).toEqual([Effort.Low, Effort.High]);
@@ -3714,8 +3749,8 @@ describe("ModelHub", () => {
 			const first = getSupportedEfforts(model)[0];
 			const third = getSupportedEfforts(model)[2];
 			const restored = footerLine(reopened.hub.render(220));
-			expect(restored).toContain(`${theme.status.disabled} ${first}`);
-			expect(restored).toContain(`${theme.status.enabled} ${third}`);
+			expect(restored).toContain(`${currentTheme().symbols.symbol("status.disabled")} ${first}`);
+			expect(restored).toContain(`${currentTheme().symbols.symbol("status.enabled")} ${third}`);
 		});
 
 		test("role rows offer exact picking and pattern entry before effort confirmation", () => {
@@ -3930,18 +3965,18 @@ test("Ctrl-G routes roles, effort, context and catalog files and refreshes after
 			},
 		},
 	});
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+	hub.state.handleEvent({ type: "action", act: "scope", value: "roles" });
 	hub.handleInput("\x07");
 	await updated.promise;
 	await Bun.sleep(0);
 	expect(normalize(hub.render(140))).toContain("new-role");
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "effort" });
+	hub.state.handleEvent({ type: "action", act: "scope", value: "effort" });
 	hub.handleInput("\x07");
 	await Bun.sleep(0);
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "context" });
+	hub.state.handleEvent({ type: "action", act: "scope", value: "context" });
 	hub.handleInput("\x07");
 	await Bun.sleep(0);
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "all" });
+	hub.state.handleEvent({ type: "action", act: "scope", value: "all" });
 	hub.handleInput("\x07");
 	await Bun.sleep(0);
 	expect(calls).toEqual(["roles:global", "effort:global", "context:global", "overrides:global"]);
@@ -3950,7 +3985,7 @@ test("Ctrl-G routes roles, effort, context and catalog files and refreshes after
 test("an existing menu Ctrl-G binding wins over opening the model config", () => {
 	const previous = getKeybindings();
 	const open = vi.fn(async () => {});
-	setKeybindings(new KeybindingsManager({ "tui.select.cancel": ["ctrl+g"] }));
+	setKeybindings(KeybindingsManager.inMemory({ "tui.select.cancel": ["ctrl+g"] }));
 	try {
 		const { hub, onCancel } = createHub({ models: [], callbacks: { onOpenConfigFile: open } });
 		hub.handleInput("\x07");
@@ -3979,7 +4014,7 @@ test("Ctrl-G opens global settings for the model row's per-model compaction edit
 			onCompactionPointChange,
 		},
 	});
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "all" });
+	hub.state.handleEvent({ type: "action", act: "scope", value: "all" });
 	hub.handleInput("\n");
 	hub.handleInput("m");
 	expect(footerLine(hub.render(140))).toContain("one limit:");
@@ -3996,11 +4031,3 @@ test("Ctrl-G opens global settings for the model row's per-model compaction edit
 	expect(settings.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(80_000);
 });
 
-let previousVimMode: boolean;
-beforeEach(() => {
-	previousVimMode = getMenuSearchVimMode();
-	setMenuSearchVimMode(true);
-});
-afterEach(() => {
-	setMenuSearchVimMode(previousVimMode);
-});

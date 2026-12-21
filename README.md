@@ -430,6 +430,8 @@ continues to update plugins independently. Manual platform downloads remain at
 
 ## Working on NeoPi
 
+The [TUI library](packages/tui) renders one reactive component tree as terminal rows or native TSP elements.
+
 - Read [AGENTS.md](AGENTS.md) before changing code or installing a build.
 - Read [docs/neopi-fork.md](docs/neopi-fork.md) before changing fork-specific behavior.
 - Track work in [GitHub Issues](https://github.com/PsychedelicShayna/neopi/issues).

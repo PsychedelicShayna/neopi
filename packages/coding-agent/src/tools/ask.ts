@@ -1,6 +1,6 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { PRODUCT_NAME } from "@oh-my-pi/pi-utils/dirs";
-import type { AskItemNote, AskToolDetails, QuestionResult } from "@oh-my-pi/pi-tui/tools/ask";
+import type { AskItemNote, AskToolDetails, QuestionResult } from "./details/ask";
 /**
  * Ask Tool - Interactive user prompting during execution
  *
@@ -21,13 +21,13 @@ import type { AskItemNote, AskToolDetails, QuestionResult } from "@oh-my-pi/pi-t
 import { type as arkType } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, type TextContent, type ToolExample, validateToolArguments } from "@oh-my-pi/pi-ai";
-import { replaceTabs, TERMINAL, truncateToWidth } from "@oh-my-pi/pi-tui";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 
 import type { ExtensionUISelectItem } from "../extensibility/extensions";
-import { formatKeyHint, formatKeyHints } from "@oh-my-pi/pi-tui/app-keybindings";
-import { editorKey, editorKeys } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+import { actionKey, formatKeyHint, formatKeyHints } from "../ui/keys/hints";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
@@ -38,10 +38,9 @@ import {
 	disambiguateDisplayLabels,
 	sanitizeCarriageReturns,
 	TRUNCATE_LENGTHS,
-} from "@oh-my-pi/pi-tui/render/render-utils";
-import { shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { ToolAbortError } from "./tool-errors";
+} from "../utils/render-utils";
+import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
+import { ToolAbortError, ToolError } from "./tool-errors";
 
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { cfgAskNotify, askTimeoutMs } from "../modes/settings";
@@ -150,7 +149,7 @@ const RECOMMENDED_SUFFIX = " (Recommended)";
 const TIMEOUT_DETECTION_TOLERANCE_MS = 1_000;
 
 function getDoneOptionLabel(): string {
-	return `${theme.status.success} Done selecting`;
+	return `${currentTheme().symbols.symbol("status.success")} Done selecting`;
 }
 
 /** Add "(Recommended)" suffix to the option at the given index if not already present */
@@ -259,7 +258,7 @@ async function askSingleQuestion(
 		};
 		let navigationAction: "back" | "forward" | undefined;
 		const questionHint = navigation ? `${formatKeyHints(["left", "right"])} question  ` : "";
-		const helpText = `${editorKeys("tui.select.up", "tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${questionHint}${editorKey("tui.select.cancel")} cancel`;
+		const helpText = `${actionKey("tui.select.up")}/${actionKey("tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${questionHint}${actionKey("tui.select.cancel")} cancel`;
 		const timeoutMs = typeof timeout === "number" && timeout > 0 ? timeout : undefined;
 		const timeoutController = timeoutMs === undefined ? undefined : new AbortController();
 		const dialogSignal =
@@ -610,7 +609,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		if (!this.session.hasUI) return;
 		const method = cfgAskNotify.get(this.session.settings);
 		if (method === "off") return;
-		TERMINAL.sendNotification({
+		notifyTerminal({
 			title: PRODUCT_NAME,
 			body: t("tools.notification.waiting_for_input"),
 			type: "ask",

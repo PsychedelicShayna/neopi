@@ -1,22 +1,19 @@
 import { entryProvenance } from "./entry-provenance";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import {
 	SETTING_TABS,
 	type SettingsDisplayEntry,
 	type SettingsHost,
 	type SettingsValueDetail,
-} from "@oh-my-pi/pi-tui/overlays/settings-defs";
+} from "./settings-defs";
 import { isSettingsInitialized, Settings, settings, type SettingsScope } from "./settings";
 import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";
-
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
-	cfgRetryUsageAwareFallback,
 	cfgDefaultThinkingLevel,
+	cfgRetryUsageAwareFallback,
 	normalizeProviderMaxInFlightRequests,
 	validateProviderMaxInFlightRequests,
 } from "../session/settings";
@@ -29,6 +26,8 @@ import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEffortPolicyMode } from "./effort-policy";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
 /** A condition follows its panel's settings owner; an uninitialized default proxy stays hidden. */
 function whenSettings(test: (settings: Settings) => boolean): (scope: Settings) => boolean {
@@ -37,8 +36,8 @@ function whenSettings(test: (settings: Settings) => boolean): (scope: Settings) 
 
 const CONDITIONS: Record<string, (scope: Settings) => boolean> = {
 	macOS: () => process.platform === "darwin",
-	hasImageProtocol: () => !!TERMINAL.imageProtocol,
-	nativeRendering: () => isNativeRendering(),
+	hasImageProtocol: () => terminalCapabilities().images !== null,
+	nativeRendering: () => nativeRendering(),
 	advisorEnabled: whenSettings(s => cfgAdvisorEnabled.get(s) === true),
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
 	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),

@@ -1,5 +1,5 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { completeSpawnTypes, createAgentLauncher, parseSpawnArguments } from "../neopi/agent-launcher";
 import { clearSubmittedText } from "./helpers/draft";
 import { commandConsumed, errorMessage } from "./helpers/parse";

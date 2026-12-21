@@ -1,5 +1,5 @@
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import type { AuthorTarget } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import type { AdvisorConfig } from "./advisor-config-types";
+import type { AuthorTarget } from "../modes/view-model/overlays/author-generation";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";

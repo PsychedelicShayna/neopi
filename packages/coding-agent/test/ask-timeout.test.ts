@@ -1,14 +1,14 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { afterEach, beforeAll, describe, expect, it, vi, beforeEach } from "bun:test";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { TUI } from "@oh-my-pi/pi-tui";
-import { HookSelectorComponent } from "@oh-my-pi/pi-tui/overlays/hook-selector";
+import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { Settings } from "../src/config/settings";
 import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../src/extensibility/extensions";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+
 import type { ToolSession } from "../src/tools";
 import { AskTool, type AskToolInput } from "../src/tools/ask";
-import { type AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
+import { HookSelector } from "../src/ui/overlays/pickers/hook-selector";
+import { mountLayer } from "./helpers/layer-terminal";
 
 type AskExecutionResult = AgentToolResult<AskToolDetails>;
 type AskSelect = (
@@ -34,7 +34,11 @@ async function drainMicrotasks(): Promise<void> {
 function createAskTool(): AskTool {
 	return new AskTool({
 		hasUI: true,
-		settings: Settings.isolated({ "ask.timeout": 0.01, "ask.notify": "off", "speech.enabled": false }),
+		settings: Settings.isolated({
+			"ask.timeout": 0.01,
+			"ask.notify": "off",
+			"speech.enabled": false,
+		}),
 		getPlanModeState: () => ({ enabled: false }),
 	} as unknown as ToolSession);
 }
@@ -65,12 +69,6 @@ function runAsk(questions: AskToolInput["questions"], context: AgentToolContext)
 }
 
 describe("AskTool timeout", () => {
-	beforeAll(async () => {
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		setThemeInstance(loaded);
-	});
-
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
@@ -94,14 +92,17 @@ describe("AskTool timeout", () => {
 
 	it("honors selector timeout resets before using the fallback timeout", async () => {
 		vi.useFakeTimers();
-		let selector: HookSelectorComponent | undefined;
+		let selector: ReturnType<typeof mountLayer> | undefined;
 		const select = vi.fn<AskSelect>(
 			(title, options, dialogOptions) =>
 				new Promise(resolve => {
-					selector = new HookSelectorComponent(title, options, resolve, () => resolve(undefined), {
-						...dialogOptions,
-						tui: { requestRender: vi.fn() } as unknown as TUI,
-					});
+					selector = mountLayer(() => HookSelector({
+						title, options, onSelect: resolve, onCancel: () => resolve(undefined),
+						timeout: dialogOptions?.timeout,
+						onTimeout: dialogOptions?.onTimeout,
+						onTimeoutStart: dialogOptions?.onTimeoutStart,
+						onTimeoutReset: dialogOptions?.onTimeoutReset,
+					}));
 				}),
 		);
 		const { context, abort } = selectContext(select);
@@ -195,6 +196,29 @@ describe("AskTool timeout", () => {
 			{ id: "auth", selectedOptions: ["JWT"], timedOut: true },
 		]);
 		expect(abort).not.toHaveBeenCalled();
+	});
+
+	it("notifies callers when the selector countdown starts and resets", () => {
+		vi.useFakeTimers();
+		const onTimeoutStart = vi.fn();
+		const onTimeoutReset = vi.fn();
+		const selector = mountLayer(() =>
+			HookSelector({
+				title: "Pick one",
+				options: ["SQLite", "Postgres"],
+				onSelect: vi.fn(),
+				onCancel: vi.fn(),
+				timeout: 10,
+				onTimeoutStart,
+				onTimeoutReset,
+			}),
+		);
+
+		selector.handleInput("j");
+
+		expect(onTimeoutStart).toHaveBeenCalledTimes(1);
+		expect(onTimeoutReset).toHaveBeenCalledTimes(1);
+		selector.dispose();
 	});
 });
 

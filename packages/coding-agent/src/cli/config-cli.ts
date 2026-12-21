@@ -11,7 +11,6 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { orderedSettings } from "../config/all-settings";
 import { type AnySetting, lookup } from "../config/registry";
 import { Settings, settings } from "../config/settings";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { initXdg } from "./commands/init-xdg";
 import { dumpSettingsToml } from "../config/settings-toml";
 import {
@@ -21,6 +20,7 @@ import {
 } from "../config/settings-to-toml";
 import { releaseRollbackHold } from "./neopi-updater";
 import { defaultUpdateChannel } from "./update-config";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 // =============================================================================
 // Types
@@ -415,10 +415,10 @@ async function handleSet(key: string | undefined, value: string | undefined, fla
 	}
 	console.log(
 		chalk.green(
-			`${theme.status.success} ${t("cli.commands.config.set", { path: def.path, value: formatValue(saved) })}`,
+			`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.config.set", { path: def.path, value: formatValue(saved) })}`,
 		),
 	);
-	if (shadow) console.log(chalk.yellow(`${theme.status.warning} ${shadow.message}`));
+	if (shadow) console.log(chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${shadow.message}`));
 }
 
 /** Value `setting` holds in the global config layer — what `config set` wrote. */
@@ -512,7 +512,7 @@ async function handleReset(key: string | undefined, flags: { json?: boolean }): 
 	} else {
 		console.log(
 			chalk.green(
-				`${theme.status.success} ${t("cli.commands.config.reset", { path: def.path, value: redacted ? REDACTED : formatValue(value) })}`,
+				`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.config.reset", { path: def.path, value: redacted ? REDACTED : formatValue(value) })}`,
 			),
 		);
 	}

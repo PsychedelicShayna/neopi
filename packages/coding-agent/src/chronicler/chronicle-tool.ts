@@ -4,7 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import bundledChronicleDescription from "../prompts/chronicler/chronicle-tool.md" with { type: "text" };
 import bundledFinishDescription from "../prompts/chronicler/finish-tool.md" with { type: "text" };
 import bundledReadDescription from "../prompts/chronicler/read-tool.md" with { type: "text" };
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import type { ScopeLike } from "../config/registry";
 import { type ChronicleEntry, renderChronicleDelta } from "./render";
 import { chroniclerNoteDefinition } from "./note-tool";

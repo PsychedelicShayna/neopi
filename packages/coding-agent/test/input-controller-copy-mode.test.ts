@@ -45,7 +45,6 @@ function makeHarness(bindings: KeybindingsManager = KeybindingsManager.inMemory(
 		handlesBtwBranchKey: () => false,
 		canCopyBtw: () => false,
 		canFollowUpBtw: () => false,
-		linkHintsActive: false,
 		editor,
 		keybindings: bindings,
 		settings,

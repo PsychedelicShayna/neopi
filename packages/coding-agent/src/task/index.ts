@@ -1,6 +1,3 @@
-import { subprocessToolRegistry } from "./subprocess-tool-registry";
-import { isTaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
 /**
  * Task tool - Delegate tasks to specialized agents.
  *
@@ -16,6 +13,8 @@ import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
  *   - Progress tracking via JSON events
  *   - Session artifacts for debugging
  */
+import { subprocessToolRegistry } from "./subprocess-tool-registry";
+import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
 import type {
 	AgentTool,
@@ -29,18 +28,17 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
+import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
 import { cfgEffortPolicyMode } from "../config/effort-policy";
 import { cfgRoutingPolicies, fillRoutingPolicy, parseRoutingPolicySelector } from "../config/routing-policies";
 import { resolveConfiguredModelPatterns } from "../config/model-resolver";
-import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
+import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
@@ -49,10 +47,9 @@ import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
-import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
@@ -60,8 +57,7 @@ import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
-import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
-import { repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
+import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
@@ -71,12 +67,11 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { SpawnRun, type SpawnPermit } from "./spawn-run";
+import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
-
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
 	cfgTaskBatch,
@@ -92,6 +87,8 @@ import {
 	cfgTaskStructured,
 	perCallModelEnabled,
 } from "./settings";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
 
 function createUsageTotals(): Usage {
 	return {
@@ -156,7 +153,7 @@ export type {
 	SubagentLifecyclePayload,
 	SubagentProgressPayload,
 } from "./types";
-export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "./task-details";
 export * from "./result-summary";
 export {
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -926,11 +923,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	// calls still normalize through arktype; `execute()` resolves `agent`
 	// defaults independently, so the success path is unchanged.
 	readonly lenientArgValidation = true;
-	readonly renderResult = renderResult;
-	// Suppress the streaming call preview once a (partial or final) result exists
-	// so the task renders as ONE block that transitions in place — not a pending
-	// call frame stacked above the result frame. Mirrors `taskToolRenderer`.
-	readonly mergeCallAndResult = true;
+
 	readonly #blockedAgent: string | undefined;
 	/**
 	 * One semaphore per TaskTool instance (i.e. per session): bounds concurrent
@@ -1067,23 +1060,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		});
 	}
 
-	renderCall(args: unknown, options: Parameters<typeof renderTaskCall>[1], theme: Theme) {
-		const params = { ...repairTaskParams(args as TaskParams) };
-		params.routingPreview = [];
-		for (const item of params.tasks ?? [params]) {
+	/** Resolved call labels only. The renderer never receives session settings. */
+	routingPreview(args: unknown): string[] | undefined {
+		if (!isRecord(args)) return undefined;
+		const params = repairTaskParams(args as TaskParams);
+		const preview: string[] = [];
+		for (const item of Array.isArray(params.tasks) ? params.tasks : [params]) {
+			if (typeof item?.agent !== "string") continue;
 			try {
 				const reference = item.agent ? parseRoutingPolicySelector(item.agent) : undefined;
 				if (!reference) continue;
 				const fields = fillRoutingPolicy(this.session.settings, reference);
 				const model = resolveConfiguredModelPatterns(fields.model, this.session.settings).join(", ");
-				params.routingPreview.push(`${item.agent} · model: ${model} · effort: ${item.effort ?? fields.effort}`);
+				preview.push(`${item.agent} · model: ${model} · effort: ${item.effort ?? fields.effort}`);
 			} catch (error) {
-				params.routingPreview.push(error instanceof Error ? error.message : String(error));
+				preview.push(error instanceof Error ? error.message : String(error));
 			}
 		}
-		return renderTaskCall(params, options, theme);
+		return preview.length ? preview : undefined;
 	}
-
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
 		if (!cfgAsyncEnabled.get(this.session.settings)) return "";
@@ -2277,6 +2272,5 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 }
 
 subprocessToolRegistry.register<TaskToolDetails>("task", {
-	...taskSubprocessRenderer,
 	extractData: event => (isTaskToolDetails(event.result?.details) ? event.result.details : undefined),
 });

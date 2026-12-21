@@ -1,13 +1,16 @@
 /** Focused commands must target the right session; dismissing a warning must do nothing. */
-import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { setSubagentFast } from "@oh-my-pi/pi-coding-agent/registry/subagent-controls";
-import { HookSelectorComponent, type HookSelectorOptionInput } from "@oh-my-pi/pi-tui/overlays/hook-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { HookSelector, type HookSelectorOptionInput } from "../src/ui/overlays/pickers/hook-selector";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Composer } from "../src/ui/composer/composer";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 
 function createSessionControls() {
@@ -46,33 +49,8 @@ function createSessionControls() {
 }
 
 function createFocusedContext() {
-	let editorText = "";
-	const editor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		getText() {
-			return editorText;
-		},
-		getExpandedText() {
-			return editorText;
-		},
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips() {
-			return [];
-		},
-		addToHistory: vi.fn(),
-		imageLinks: undefined as (string | undefined)[] | undefined,
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-		clearDraft: vi.fn(() => {
-			editorText = "";
-		}),
-		clearSubmittedDraft: vi.fn(),
-		restoreSubmittedDraft: vi.fn(() => false),
-	};
+	const editor = new Composer();
+	vi.spyOn(editor, "addToHistory");
 	const prompt = vi.fn(async () => {});
 	const mainControls = createSessionControls();
 	const childControls = createSessionControls();
@@ -86,8 +64,7 @@ function createFocusedContext() {
 		abort: vi.fn(async () => {}),
 	});
 	const ctx = {
-		editor,
-		ui: { requestRender: vi.fn() },
+		composer: editor,
 		showHookSelector: vi.fn<(title: string, options: HookSelectorOptionInput[]) => Promise<string | undefined>>(),
 		showModelSelector: vi.fn(),
 		session: Object.assign(mainControls, {
@@ -104,7 +81,7 @@ function createFocusedContext() {
 			return this.focusedAgentId ? childSession : this.session;
 		},
 		focusedAgentId: "Worker" as string | undefined,
-		statusLine: { invalidate: vi.fn() },
+		statusLine: { refresh: vi.fn() },
 		updateEditorBorderColor: vi.fn(),
 		settings: { set: vi.fn() },
 		sessionManager: { getSessionName: () => "Main receipt" },
@@ -141,7 +118,8 @@ async function submit(text: string) {
 	const controller = new InputController(focused.ctx);
 	controller.setupEditorSubmitHandler();
 	focused.editor.setText(text);
-	await focused.ctx.editor.onSubmit?.(text);
+	focused.editor.submit();
+	await controller.waitForSubmissionDispatches();
 	return focused;
 }
 
@@ -150,23 +128,22 @@ function submitWithWarning(
 	showHookSelector: { mockImplementation: (fn: InteractiveModeContext["showHookSelector"]) => unknown },
 	text: string,
 ) {
-	let selector: HookSelectorComponent | undefined;
+	let selector: LayerTerminal | undefined;
 	showHookSelector.mockImplementation((title, options) => {
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
-		selector = new HookSelectorComponent(title, options, resolve, () => resolve(undefined));
-		return promise;
+		selector = mountLayer(() => HookSelector({ title, options, onSelect: resolve, onCancel: () => resolve(undefined) }));
+		return promise.finally(() => selector?.dispose());
 	});
-	new InputController(ctx).setupEditorSubmitHandler();
-	// The real editor detaches submitted text before the handler runs.
-	const done = ctx.editor.onSubmit?.(text);
+	const controller = new InputController(ctx);
+	controller.setupEditorSubmitHandler();
+	ctx.composer.setText(text);
+	ctx.composer.submit();
+	const done = controller.waitForSubmissionDispatches();
 	if (!selector) throw new Error(`Expected a confirmation for ${text}`);
 	return { done, selector };
 }
 
 describe("focused subagent view slash commands", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -186,7 +163,8 @@ describe("focused subagent view slash commands", () => {
 			const { prompt, resume, editor, raw } = await submit(shortcut);
 			expect(resume).toHaveBeenCalledTimes(1);
 			expect(prompt).not.toHaveBeenCalled();
-			expect(editor.clearDraft).toHaveBeenCalledWith(shortcut);
+			expect(editor.addToHistory).toHaveBeenCalledWith(shortcut);
+			expect(editor.text()).toBe("");
 			expect(raw.withLocalSubmission).not.toHaveBeenCalled();
 		}
 	});
@@ -221,6 +199,38 @@ describe("focused subagent view slash commands", () => {
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
+	it("cycles the focused agent's thinking level and role model, not the main session's", async () => {
+		const focused = createFocusedContext();
+		const focusedCycleThinking = vi.fn(() => "high");
+		const focusedCycleRoles = vi.fn(async () => ({ role: "slow" }));
+		const mainCycleThinking = vi.fn(() => "low");
+		const mainCycleRoles = vi.fn(async () => ({ role: "default" }));
+		Object.assign(focused.raw.viewSession, {
+			cycleThinkingLevel: focusedCycleThinking,
+			cycleRoleModels: focusedCycleRoles,
+		});
+		Object.assign(focused.raw.session, { cycleThinkingLevel: mainCycleThinking, cycleRoleModels: mainCycleRoles });
+		Object.assign(focused.raw, {
+			statusLine: { refresh: vi.fn() },
+			updateEditorBorderColor: vi.fn(),
+			showModelCycleTrack: vi.fn(),
+		});
+		const controller = new InputController(focused.ctx);
+		const settingsState = beginSettingsTest();
+		try {
+			await Settings.init({ inMemory: true });
+			await controller.cycleThinkingLevel();
+			await controller.cycleRoleModel("forward");
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+
+		expect(focusedCycleThinking).toHaveBeenCalledTimes(1);
+		expect(focusedCycleRoles).toHaveBeenCalledTimes(1);
+		expect(mainCycleThinking).not.toHaveBeenCalled();
+		expect(mainCycleRoles).not.toHaveBeenCalled();
+	});
+
 	it("cycles only the focused child's effort and refreshes the focused display", async () => {
 		const { ctx, raw, childControls, mainControls, siblingControls } = createFocusedContext();
 
@@ -232,7 +242,7 @@ describe("focused subagent view slash commands", () => {
 		expect(mainControls.thinkingLevel).toBe(ThinkingLevel.Low);
 		expect(siblingControls.thinkingLevel).toBe(ThinkingLevel.Low);
 		expect(mainControls.cycleThinkingLevel).not.toHaveBeenCalled();
-		expect(raw.statusLine.invalidate).toHaveBeenCalledTimes(1);
+		expect(raw.statusLine.refresh).toHaveBeenCalledTimes(1);
 		expect(raw.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 		expect(raw.settings.set).not.toHaveBeenCalled();
 	});
@@ -245,7 +255,7 @@ describe("focused subagent view slash commands", () => {
 
 		expect(mainControls.cycleThinkingLevel).toHaveBeenCalledTimes(1);
 		expect(childControls.cycleThinkingLevel).not.toHaveBeenCalled();
-		expect(raw.statusLine.invalidate).toHaveBeenCalledTimes(1);
+		expect(raw.statusLine.refresh).toHaveBeenCalledTimes(1);
 		expect(raw.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 	});
 
@@ -257,7 +267,7 @@ describe("focused subagent view slash commands", () => {
 
 		expect(raw.showStatus).toHaveBeenCalledWith("Current model does not support thinking");
 		expect(mainControls.cycleThinkingLevel).not.toHaveBeenCalled();
-		expect(raw.statusLine.invalidate).not.toHaveBeenCalled();
+		expect(raw.statusLine.refresh).not.toHaveBeenCalled();
 	});
 
 	it("routes every /fast form to the child without changing parent, sibling, or settings", async () => {
@@ -271,10 +281,12 @@ describe("focused subagent view slash commands", () => {
 			["/fast status", false, false, "Fast mode is off."],
 		] as const) {
 			const { ctx, raw, editor, childControls, mainControls, siblingControls, prompt } = createFocusedContext();
-			new InputController(ctx).setupEditorSubmitHandler();
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
 			editor.setText(command);
 
-			await ctx.editor.onSubmit?.(command);
+			editor.submit();
+			await controller.waitForSubmissionDispatches();
 
 			expect(childControls.isFastModeEnabled()).toBe(enabled);
 			expect(childControls.isUltrafastModeEnabled()).toBe(ultra);
@@ -286,8 +298,8 @@ describe("focused subagent view slash commands", () => {
 			expect(mainControls.setUltrafastMode).not.toHaveBeenCalled();
 			expect(raw.settings.set).not.toHaveBeenCalled();
 			expect(raw.showStatus).toHaveBeenCalledWith(message);
-			expect(editor.clearDraft).toHaveBeenCalled();
-			expect(raw.statusLine.invalidate).toHaveBeenCalledTimes(1);
+			expect(editor.text()).toBe("");
+			expect(raw.statusLine.refresh).toHaveBeenCalledTimes(1);
 			expect(raw.updateEditorBorderColor).toHaveBeenCalledTimes(1);
 			expect(prompt).not.toHaveBeenCalled();
 		}
@@ -296,10 +308,12 @@ describe("focused subagent view slash commands", () => {
 	it("reads shared-control changes in focused status without claiming priority is active", async () => {
 		const { ctx, raw, editor, childControls, mainControls, siblingControls } = createFocusedContext();
 		expect(await setSubagentFast(ctx.viewSession, true)).toBe(true);
-		new InputController(ctx).setupEditorSubmitHandler();
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
 		editor.setText("/fast status");
 
-		await ctx.editor.onSubmit?.("/fast status");
+		editor.submit();
+		await controller.waitForSubmissionDispatches();
 
 		expect(raw.showStatus).toHaveBeenCalledWith("Fast mode is on.");
 		expect(childControls.isFastModeActive()).toBe(false);
@@ -311,12 +325,6 @@ describe("focused subagent view slash commands", () => {
 	it("preserves new text or image-only input arriving while focused /fast awaits its worker", async () => {
 		for (const replaceText of [true, false]) {
 			const { ctx, raw, editor } = createFocusedContext();
-			editor.clearDraft.mockImplementation(() => {
-				editor.setText("");
-				editor.pendingImages = [];
-				editor.pendingImageLinks = [];
-				editor.imageLinks = undefined;
-			});
 			const started = Promise.withResolvers<void>();
 			const finished = Promise.withResolvers<string>();
 			Object.assign(raw.viewSession, {
@@ -326,23 +334,23 @@ describe("focused subagent view slash commands", () => {
 					return finished.promise;
 				},
 			});
-			new InputController(ctx).setupEditorSubmitHandler();
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
 			editor.setText("/fast on");
-			const submitting = ctx.editor.onSubmit?.("/fast on");
+			editor.submit();
+			const submitting = controller.waitForSubmissionDispatches();
 			await started.promise;
 
 			if (replaceText) editor.setText("next question");
 			const image: ImageContent = { type: "image", data: "later-image", mimeType: "image/png" };
 			editor.pendingImages.push(image);
 			editor.pendingImageLinks.push("later.png");
-			editor.imageLinks = editor.pendingImageLinks;
 			finished.resolve("Fast mode is on.");
 			await submitting;
 
-			expect(editor.getText()).toBe(replaceText ? "next question" : "");
+			expect(editor.text()).toBe(replaceText ? "next question" : "");
 			expect(editor.pendingImages).toEqual([image]);
 			expect(editor.pendingImageLinks).toEqual(["later.png"]);
-			expect(editor.imageLinks).toEqual(["later.png"]);
 		}
 	});
 
@@ -355,14 +363,16 @@ describe("focused subagent view slash commands", () => {
 			const { ctx, raw, editor, mainControls, prompt } = createFocusedContext();
 			raw.viewSession.setFastMode = vi.fn(() => false);
 			raw.viewSession.setUltrafastMode = vi.fn(() => false);
-			new InputController(ctx).setupEditorSubmitHandler();
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
 			editor.setText(command);
 
-			await ctx.editor.onSubmit?.(command);
+			editor.submit();
+			await controller.waitForSubmissionDispatches();
 
 			expect(raw.showError).toHaveBeenCalledWith(expect.stringContaining(failure));
-			expect(editor.getText()).toBe(command);
-			expect(editor.clearDraft).not.toHaveBeenCalled();
+			expect(editor.text()).toBe(command);
+			expect(editor.addToHistory).not.toHaveBeenCalled();
 			expect(mainControls.setFastMode).not.toHaveBeenCalled();
 			expect(mainControls.setUltrafastMode).not.toHaveBeenCalled();
 			expect(prompt).not.toHaveBeenCalled();
@@ -372,10 +382,12 @@ describe("focused subagent view slash commands", () => {
 	it("keeps /fast on the main builtin route when no child is focused", async () => {
 		const { ctx, raw, editor, childControls, mainControls } = createFocusedContext();
 		raw.focusedAgentId = undefined;
-		new InputController(ctx).setupEditorSubmitHandler();
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
 		editor.setText("/fast on");
 
-		await ctx.editor.onSubmit?.("/fast on");
+		editor.submit();
+		await controller.waitForSubmissionDispatches();
 
 		expect(mainControls.setFastMode).toHaveBeenCalledWith(true);
 		expect(childControls.setFastMode).not.toHaveBeenCalled();
@@ -395,7 +407,8 @@ describe("focused subagent view slash commands", () => {
 		const controller = new InputController(focused.ctx);
 		controller.setupEditorSubmitHandler();
 		focused.editor.setText("/copy code");
-		await focused.ctx.editor.onSubmit?.("/copy code");
+		focused.editor.submit();
+		await controller.waitForSubmissionDispatches();
 
 		expect(copySpy).toHaveBeenCalledWith("const worker = 1;");
 		expect(focused.prompt).not.toHaveBeenCalled();
@@ -418,13 +431,14 @@ describe("focused subagent view slash commands", () => {
 		const controller = new InputController(focused.ctx);
 		controller.setupEditorSubmitHandler();
 		focused.editor.setText("/sitrep the migration");
-		await focused.ctx.editor.onSubmit?.("/sitrep the migration");
+		focused.editor.submit();
+		await controller.waitForSubmissionDispatches();
 		expect(focused.raw.handleBtwCommand).toHaveBeenCalledWith(
 			"Report. Focus: the migration",
 			undefined,
 			"/sitrep the migration",
 		);
-		expect(focused.editor.clearDraft).toHaveBeenCalledTimes(1);
+		expect(focused.editor.text()).toBe("");
 		expect(focused.prompt).not.toHaveBeenCalled();
 	});
 
@@ -444,7 +458,7 @@ describe("focused subagent view slash commands", () => {
 		expect(focused.raw.handleBtwCommand).not.toHaveBeenCalled();
 		expect(focused.raw.session.prompt).not.toHaveBeenCalled();
 		expect(focused.prompt).not.toHaveBeenCalled();
-		expect(focused.editor.getText()).toBe("/clear");
+		expect(focused.editor.text()).toBe("/clear");
 	});
 
 	it("sets the focused agent's thinking level with /effort, leaving the main session alone", async () => {
@@ -460,7 +474,8 @@ describe("focused subagent view slash commands", () => {
 		const controller = new InputController(focused.ctx);
 		controller.setupEditorSubmitHandler();
 		focused.editor.setText("/effort high");
-		await focused.ctx.editor.onSubmit?.("/effort high");
+		focused.editor.submit();
+		await controller.waitForSubmissionDispatches();
 
 		expect(setFocusedThinking).toHaveBeenCalledWith("high");
 		expect(setMainThinking).not.toHaveBeenCalled();
@@ -485,7 +500,9 @@ describe("focused subagent view slash commands", () => {
 		focused.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
 		Object.assign(focused.raw.viewSession, { isStreaming: true });
 		controller.setupEditorSubmitHandler();
-		await focused.ctx.editor.onSubmit?.("/queue wait for my next instruction");
+		focused.editor.setText("/queue wait for my next instruction");
+		focused.editor.submit();
+		await controller.waitForSubmissionDispatches();
 		expect(focused.prompt).toHaveBeenCalledWith(
 			"wait for my next instruction",
 			expect.objectContaining({ streamingBehavior: "followUp" }),
@@ -511,8 +528,11 @@ describe("focused subagent view slash commands", () => {
 		const mainSelect = vi.fn();
 		Object.assign(focused.raw.viewSession, { selectSubagentModel: childSelect });
 		Object.assign(focused.raw.session, { selectSubagentModel: mainSelect });
-		new InputController(focused.ctx).setupEditorSubmitHandler();
-		await focused.ctx.editor.onSubmit?.("/model openai/gpt-5");
+		const controller = new InputController(focused.ctx);
+		controller.setupEditorSubmitHandler();
+		focused.editor.setText("/model openai/gpt-5");
+		focused.editor.submit();
+		await controller.waitForSubmissionDispatches();
 		expect(childSelect).toHaveBeenCalledTimes(1);
 		expect(childSelect).toHaveBeenCalledWith({ selector: "openai/gpt-5" });
 		expect(mainSelect).not.toHaveBeenCalled();
@@ -524,7 +544,7 @@ describe("focused subagent view slash commands", () => {
 	it("keeps non-slash shell execution gated to the main session, draft intact", async () => {
 		const text = "!echo unsafe";
 		const { raw, editor, prompt } = await submit(text);
-		expect(editor.getText()).toBe(text);
+		expect(editor.text()).toBe(text);
 		expect(raw.showStatus).toHaveBeenCalledWith(expect.stringContaining("main session"));
 		expect(prompt).not.toHaveBeenCalled();
 	});
@@ -546,8 +566,8 @@ describe("focused subagent view slash commands", () => {
 			const { done, selector } = submitWithWarning(focused.ctx, focused.raw.showHookSelector, text);
 			selector.handleInput("\r");
 			await done;
-			expect(focused.editor.getText()).toBe(text);
-			expect(focused.editor.clearDraft).not.toHaveBeenCalled();
+			expect(focused.editor.text()).toBe(text);
+			expect(focused.editor.addToHistory).not.toHaveBeenCalled();
 			expect(focused.raw.showResetUsageSelector).not.toHaveBeenCalled();
 			expect(focused.raw.handleUsageCommand).not.toHaveBeenCalled();
 			expect(focused.raw.handleJobsCommand).not.toHaveBeenCalled();
@@ -574,7 +594,7 @@ describe("focused subagent view slash commands", () => {
 			expect.any(Array),
 		);
 		expect(restart).not.toHaveBeenCalled();
-		expect(focused.editor.getText()).toBe("/restart");
+		expect(focused.editor.text()).toBe("/restart");
 	});
 
 	it("routes focused diagnostics to the worker workspace, not the main project", async () => {
@@ -612,7 +632,7 @@ describe("focused subagent view slash commands", () => {
 		await done;
 		expect(runFocusedAgentCommand).toHaveBeenCalledWith(text, undefined, [image]);
 		expect(focused.raw.session.prompt).not.toHaveBeenCalled();
-		expect(focused.editor.getText()).toBe("my next draft");
+		expect(focused.editor.text()).toBe("my next draft");
 	});
 
 	it("only stops the focused agent's job after explicitly confirming", async () => {
@@ -630,7 +650,7 @@ describe("focused subagent view slash commands", () => {
 		expect(childCancel).toHaveBeenCalledTimes(1);
 		expect(childCancel).toHaveBeenCalledWith("job-1");
 		expect(mainCancel).not.toHaveBeenCalled();
-		expect(focused.editor.getText()).toBe("");
+		expect(focused.editor.text()).toBe("");
 	});
 
 	it("exports the viewed (focused) session rather than the main session", async () => {

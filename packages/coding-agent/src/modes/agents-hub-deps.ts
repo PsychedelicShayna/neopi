@@ -2,16 +2,16 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Model, ServiceTier } from "@oh-my-pi/pi-ai";
-import { scopeCopyName } from "@oh-my-pi/pi-tui/components/copy-to-scope";
-import type { AgentDefinitionDestinations, AgentsHubDeps } from "@oh-my-pi/pi-tui/overlays/agents-hub";
-import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import { scopeCopyName } from "../config/settings-defs";
+import type { AgentDefinitionDestinations, AgentsHubDeps } from "../ui/overlays/pickers/agents-hub";
+import type { AuthorGenerationDeps } from "./view-model/overlays/author-generation";
 import type {
 	AgentDefinitionDraft,
 	AgentDefinitionScope,
 	NamedAgentAdvisor,
-} from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
-import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+} from "./view-model/overlays/agent-definition-fields";
+import { agentDefinitionFieldSchema } from "./view-model/overlays/agent-definition-fields";
+import { shortenPath } from "../utils/render-utils";
 import {
 	frontmatterSidecarPath,
 	getAgentDir,
@@ -89,6 +89,41 @@ async function exists(target: string): Promise<boolean> {
 		if (isEnoent(error)) return false;
 		throw error;
 	}
+}
+
+// A history remount creates new dependencies, but a retained draft still owns its opening revision.
+const loadedDocuments = new WeakMap<
+	AgentDefinitionDraft,
+	{ definition: AgentDefinitionDraft; text: string; sidecar?: string }
+>();
+async function readDocument(source: string) {
+	const sidecar = frontmatterSidecarPath(source);
+	const [text, metadata] = await Promise.all([
+		Bun.file(source).text(),
+		sidecar
+			? Bun.file(sidecar)
+					.text()
+					.catch(error => {
+						if (!isEnoent(error)) throw error;
+						return undefined;
+					})
+			: undefined,
+	]);
+	return { text, sidecar: metadata, definition: parseAgentDefinitionDocument(text, source) };
+}
+async function unchangedDocument(agent: AgentDefinitionDraft, source: string) {
+	const loaded = loadedDocuments.get(agent);
+	const current = await readDocument(source);
+	if (
+		!loaded ||
+		loaded.text !== current.text ||
+		loaded.sidecar !== current.sidecar ||
+		!isDeepStrictEqual(loaded.definition, current.definition)
+	)
+		throw new Error(
+			`Agent changed since it was loaded: ${shortenPath(source)}. Current: ${current.definition.name} — ${current.definition.description}. Reopen /agents.`,
+		);
+	return current;
 }
 
 export function createAgentsHubDeps(
@@ -229,7 +264,6 @@ export function createAgentsHubDeps(
 	};
 	// Inspection runs on every keystroke; it reads the last discovery and advisor catalog instead of rescanning.
 	let knownAgents: readonly (AgentDefinitionDraft & { source: string })[] = [];
-	const loadedDocuments = new WeakMap<AgentDefinitionDraft, AgentDefinitionDraft>();
 	let advisorCache: readonly NamedAgentAdvisor[] | undefined;
 	const listAdvisors = async () => {
 		const advisors = await listNamedAdvisors(cwd, getAgentDir(), editorContext?.sessionDir());
@@ -305,10 +339,9 @@ export function createAgentsHubDeps(
 			const loaded = await Promise.all(
 				agents.map(async agent => {
 					const override = overrides[agent.name];
-					const definition =
-						agent.source !== "bundled" && agent.filePath
-							? parseAgentDefinitionDocument(await Bun.file(agent.filePath).text(), agent.filePath)
-							: agent;
+					const document =
+						agent.source !== "bundled" && agent.filePath ? await readDocument(agent.filePath) : undefined;
+					const definition = document?.definition ?? agent;
 					const winner = effective.get(agent.name);
 					const scope = agent.source === "bundled" ? undefined : ownedScope(agent.filePath);
 					const winnerScope = winner && winner.source !== "bundled" ? ownedScope(winner.filePath) : undefined;
@@ -327,7 +360,7 @@ export function createAgentsHubDeps(
 						prewalkOverride: prewalkOverrides[agent.name]?.trim() || undefined,
 						advisorOverride: advisorOverrides[agent.name]?.trim() || undefined,
 					};
-					if (agent.source !== "bundled") loadedDocuments.set(row, definition);
+					if (document) loadedDocuments.set(row, document);
 					return row;
 				}),
 			);
@@ -433,6 +466,7 @@ export function createAgentsHubDeps(
 			await writableScope(agent.filePath, await discover(), destinations, agent.name);
 			// The sidecar goes with its Markdown; an orphan would resurrect old fields on recreate.
 			const sidecar = frontmatterSidecarPath(agent.filePath);
+			await unchangedDocument(agent, agent.filePath);
 			editorContext?.assertTarget?.();
 			await fs.rm(agent.filePath);
 			if (sidecar) await fs.rm(sidecar, { force: true });
@@ -448,7 +482,7 @@ export function createAgentsHubDeps(
 			const copying = operation === "copy";
 			if (copying && (!original || original.scope === scope)) throw new Error("Choose another scope to copy into.");
 			if (operation === "enable" || operation === "disable") {
-				const loaded = original && loadedDocuments.get(original);
+				const loaded = original && loadedDocuments.get(original)?.definition;
 				if (!loaded || original?.scope !== scope) throw new Error("Reopen /agents before changing activation.");
 				if (operation === "enable" && cfgTaskDisabledAgents.get(settings).includes(loaded.name))
 					throw new Error(
@@ -517,17 +551,11 @@ export function createAgentsHubDeps(
 				// shared by other scopes, and a raw draft cannot accidentally reactivate a parked copy.
 				const scopeEnabled = operation ? operation === "enable" : original?.scopeEnabled;
 				if (scopeEnabled !== undefined) definition = Object.assign({}, definition, { scopeEnabled });
-				if (
-					original?.filePath &&
-					original.source !== "bundled" &&
-					(operation || original.scopeEnabled !== undefined)
-				) {
+				if (original?.filePath && original.source !== "bundled" && operation) {
 					const source = original.filePath;
-					const listed = (discovery.candidates ?? discovery.agents).some(agent => agent.filePath === source);
-					const text = listed ? await Bun.file(source).text() : undefined;
-					const current = text !== undefined ? parseAgentDefinitionDocument(text, source) : undefined;
-					if (text === undefined || !current || !isDeepStrictEqual(loadedDocuments.get(original), current))
-						throw new Error(`Agent changed since it was loaded: ${shortenPath(source)}. Reopen /agents.`);
+					if (!(discovery.candidates ?? discovery.agents).some(agent => agent.filePath === source))
+						throw new Error("Agent changed since it was loaded. Reopen /agents.");
+					const { text, definition: current } = await unchangedDocument(original, source);
 					if (operation === "enable" || operation === "disable") {
 						// Space edits only activation. Keep comments, keys, body bytes and sidecar ownership intact.
 						const { frontmatter, body, sidecarPath } = parseFrontmatterFile(source, text, { rawKeys: true });
@@ -587,6 +615,7 @@ export function createAgentsHubDeps(
 					);
 				editorContext?.assertTarget?.();
 				await fs.mkdir(targetDir, { recursive: true });
+				if (existing && original) await unchangedDocument(original, existing);
 				editorContext?.assertTarget?.();
 				if (copying) {
 					// Never truncate another writer's newly created copy, even after the checks above.

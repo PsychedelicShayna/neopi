@@ -9,7 +9,7 @@ import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
 	getConfigRootDir,
 	getMCPConfigPath,
@@ -23,6 +23,8 @@ import {
 	createMcpManagerStub,
 	type McpManagerOverrides,
 } from "./helpers/interactive-mode-context";
+import type { InputInterceptor } from "../src/ui/shell";
+import { initTheme } from "../src/ui/theme/service";
 
 const RAW_SERVER_URL = `https://\${MCP_HOST}/mcp`;
 const EXPANDED_SERVER_URL = "https://mcp.example.com/mcp";
@@ -47,31 +49,37 @@ function restoreEnvValue(name: string, value: string | undefined): void {
 	Bun.env[name] = value;
 	process.env[name] = value;
 }
-/**
- * Resolve when the controller installs its `editor.onCancel` hook.
- *
- * The hook is installed part-way through an async flow, so a test that needs
- * it has to wait. Polling to a wall-clock deadline would make that wait a
- * timing budget rather than a synchronisation point: on a loaded runner the
- * deadline can expire before correct code has installed the hook, and the
- * assertion then fails on a value that was merely late. Intercepting the
- * assignment bounds the wait by the event it is actually waiting for, leaving
- * `bun test --timeout` as the only backstop for a genuine hang.
- */
-function whenCancelInstalled(editor: { onCancel?: (() => void) | undefined }): Promise<void> {
+/** The interrupt-key claims `/mcp` OAuth flows take through `ctx.interceptInput`. */
+interface InterruptProbe {
+	/** Resolves once a flow claims the key. */
+	readonly installed: Promise<void>;
+	/** Press Ctrl+C in the composer: the claims see it newest first; whether one took it. */
+	press(): boolean;
+	/** Claims still held. */
+	active(): number;
+}
+
+function probeInterrupt(ctx: InteractiveModeContext): InterruptProbe {
 	const installed = Promise.withResolvers<void>();
-	let current = editor.onCancel;
-	if (typeof current === "function") installed.resolve();
-	Object.defineProperty(editor, "onCancel", {
-		configurable: true,
-		enumerable: true,
-		get: () => current,
-		set: (value: (() => void) | undefined) => {
-			current = value;
-			if (typeof value === "function") installed.resolve();
-		},
+	const live: InputInterceptor[] = [];
+	vi.spyOn(ctx, "interceptInput").mockImplementation(handler => {
+		live.push(handler);
+		installed.resolve();
+		const remove = ctx.shell.interceptInput(handler);
+		return () => {
+			const at = live.indexOf(handler);
+			if (at !== -1) live.splice(at, 1);
+			remove();
+		};
 	});
-	return installed.promise;
+	return {
+		installed: installed.promise,
+		press: () =>
+			live
+				.toReversed()
+				.some(handler => handler({ type: "key", key: { id: "ctrl+c", kind: "press", raw: "\x03" } }) === true),
+		active: () => live.length,
+	};
 }
 
 function createController(authStorage: AuthStorage, mcpManagerOverrides: McpManagerOverrides = {}) {
@@ -82,9 +90,10 @@ function createController(authStorage: AuthStorage, mcpManagerOverrides: McpMana
 		mcpManager,
 	});
 	const controller = new MCPCommandController(ctx);
-	const { showError, showStatus, present, editor, oauthManualInput } = ctx;
+	const { showError, showStatus, present, oauthManualInput } = ctx;
+	const interrupt = probeInterrupt(ctx);
 
-	return { controller, ctx, showError, showStatus, present, editor, oauthManualInput, prepareConfig, mcpManager };
+	return { controller, ctx, showError, showStatus, present, interrupt, oauthManualInput, prepareConfig, mcpManager };
 }
 
 describe("/mcp auth commands", () => {
@@ -956,15 +965,12 @@ describe("/mcp auth commands", () => {
 			return pending.promise;
 		});
 
-		const { controller, showError, showStatus, editor } = createController(authStorage);
+		const { controller, showError, showStatus, interrupt } = createController(authStorage);
 
-		const cancelInstalled = whenCancelInstalled(editor);
+		// Gate on #handleOAuthFlow claiming the interrupt key.
 		const reauthPromise = controller.handle("/mcp reauth envserver");
-		await cancelInstalled;
-		expect(typeof editor.onCancel).toBe("function");
-
-		const installedCancel = editor.onCancel;
-		editor.onCancel?.();
+		await interrupt.installed;
+		expect(interrupt.press()).toBe(true);
 
 		// Cancellation must resolve the reauth promise (well under the 5-minute
 		// production timeout). Awaited directly rather than raced against a 2s
@@ -975,9 +981,10 @@ describe("/mcp auth commands", () => {
 
 		expect(showError).not.toHaveBeenCalled();
 		expect(showStatus).toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
-		// onCancel must be restored to its previous value so subsequent user
-		// input does not keep aborting the (now-finished) flow.
-		expect(editor.onCancel).not.toBe(installedCancel);
+		// The claim is released so subsequent Ctrl+C presses do not keep aborting
+		// the (now-finished) flow.
+		expect(interrupt.active()).toBe(0);
+		expect(interrupt.press()).toBe(false);
 	});
 
 	test("reauth supersedes an unfinished MCP OAuth flow", async () => {
@@ -1008,8 +1015,7 @@ describe("/mcp auth commands", () => {
 			return pending.promise;
 		});
 
-		const { controller, ctx, showError, showStatus, editor, oauthManualInput } = createController(authStorage);
-		const defaultOnCancel = editor.onCancel;
+		const { controller, ctx, showError, showStatus, interrupt, oauthManualInput } = createController(authStorage);
 		// Event-gate the claim instead of polling to a wall-clock deadline: on a
 		// loaded runner the old 1s budget could expire before the flow claimed the
 		// manual-input slot, and the assertion below then read `undefined` from a
@@ -1028,7 +1034,7 @@ describe("/mcp auth commands", () => {
 
 		const replacementReauth = new MCPCommandController(ctx).handle("/mcp reauth envserver");
 		await replacementReauth;
-		if (oauthManualInput.hasPending()) editor.onCancel?.();
+		if (oauthManualInput.hasPending()) interrupt.press();
 		await firstReauth;
 
 		expect(loginAttempt).toBe(2);
@@ -1038,10 +1044,9 @@ describe("/mcp auth commands", () => {
 			access: "replacement-access",
 		});
 
-		// The replacement flow restored the session's default Esc handler, not
-		// the superseded flow's dead one: after both flows unwind the editor
-		// keeps interrupt/cancel-compaction semantics for the session.
-		expect(editor.onCancel).toBe(defaultOnCancel);
+		// Both flows released their claims: after they unwind, Ctrl+C keeps its
+		// interrupt/cancel-compaction semantics for the session.
+		expect(interrupt.active()).toBe(0);
 	});
 
 	test("Ctrl+C cancels even when OAuth login has not registered its signal listener yet", async () => {
@@ -1049,19 +1054,17 @@ describe("/mcp auth commands", () => {
 		await authStorage.credentials.reload();
 		vi.spyOn(mcpClient, "connectToServer").mockRejectedValue(AUTH_ERROR);
 
-		// Simulates the review race: Esc aborts oauthTimeout before
+		// Simulates the review race: Ctrl+C aborts oauthTimeout before
 		// OAuthCallbackFlow.#waitForCallback has registered its abort listener
 		// (e.g. during dynamic client registration or metadata discovery).
 		// The login promise itself never observes ctrl.signal; #handleOAuthFlow
 		// must race it against oauthTimeout.signal.
 		vi.spyOn(oauthFlow.MCPOAuthFlow.prototype, "login").mockReturnValue(Promise.withResolvers<never>().promise);
-		const { controller, showError, showStatus, editor } = createController(authStorage);
+		const { controller, showError, showStatus, interrupt } = createController(authStorage);
 
-		const cancelInstalled = whenCancelInstalled(editor);
 		const reauthPromise = controller.handle("/mcp reauth envserver");
-		await cancelInstalled;
-		expect(typeof editor.onCancel).toBe("function");
-		editor.onCancel?.();
+		await interrupt.installed;
+		expect(interrupt.press()).toBe(true);
 
 		await reauthPromise;
 
@@ -1074,7 +1077,7 @@ describe("/mcp auth commands", () => {
 		await authStorage.credentials.reload();
 		vi.spyOn(mcpClient, "connectToServer").mockRejectedValue(AUTH_ERROR);
 
-		// Deadline path bypasses both the editor's Esc hook and any external
+		// Deadline path bypasses both the Ctrl+C claim and any external
 		// signal: withTimeout aborts the controller with reason "MCP OAuth flow
 		// timed out" and the login promise rejects with a "timed out" message.
 		// Mirror that here. Keeping the surface distinct from the user-cancel
@@ -1088,7 +1091,7 @@ describe("/mcp auth commands", () => {
 
 		// Deadline must read as "failed", not "cancelled" — they have different
 		// surfaces (error banner vs status line) and the user expects a clear
-		// timeout message rather than thinking they pressed Esc.
+		// timeout message rather than thinking they pressed Ctrl+C.
 		expect(showStatus).not.toHaveBeenCalledWith(expect.stringMatching(/cancel/i));
 		expect(showError).toHaveBeenCalledWith(expect.stringMatching(/timed out/i));
 	});

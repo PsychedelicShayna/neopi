@@ -27,7 +27,8 @@ import { formatModelString, resolveModelOverride } from "../config/model-resolve
 import { getKnownRoleIds } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { parseSelectorSuffix } from "../config/model-selector-suffix";
-import { type ConfiguredThinkingLevel, concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { editDistance } from "../utils/edit-distance";
 
 /** The registry surfaces selector validation needs; tests can stub them. */

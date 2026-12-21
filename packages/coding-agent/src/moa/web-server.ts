@@ -1,8 +1,9 @@
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { MixtureConfigScope, MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ensureThemeSync, theme } from "@oh-my-pi/pi-tui/theme";
+import type { MixtureConfigScope, MixturesConfigDoc } from "../modes/view-model/overlays/mixture-types";
+import { shortenPath } from "../utils/render-utils";
+import { ensureTheme } from "../ui/theme/service";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { provenanceColor, provenanceGlyph, uiProvenance } from "@oh-my-pi/pi-tui/theme/provenance";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
 import {
@@ -92,13 +93,13 @@ function studioPage(locale: Locale): Response {
 	const provenance = uiProvenance("features", "moa-web-editor");
 	const marker = provenance ? provenanceGlyph(provenance, "unicode") : "";
 	const markerColor = provenanceColor(provenance);
-	if (markerColor) ensureThemeSync();
+	if (markerColor) ensureTheme();
 	// Leave the English browser table as the per-key fallback. Escape the inert data block's HTML delimiter.
 	const substitutions: Record<string, string> = {
 		locale,
 		pageTitle: Bun.escapeHTML(serverText(locale, "pageTitle")),
 		provenanceMarker: Bun.escapeHTML(marker),
-		provenanceColor: markerColor ? Bun.escapeHTML(theme.getColorHex(markerColor)) : "",
+		provenanceColor: markerColor ? Bun.escapeHTML(currentTheme().hex(markerColor)) : "",
 		editorMessages: JSON.stringify(messages).replaceAll("<", "\\u003c"),
 	};
 	return new Response(

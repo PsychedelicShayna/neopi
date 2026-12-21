@@ -1,5 +1,5 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import type { CoordinationDetails } from "../tools/details/wait";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { IrcBus, ircRelayRoot } from "./bus";

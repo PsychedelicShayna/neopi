@@ -13,21 +13,15 @@ import {
 	type UsageReport,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
-import {
-	type Component,
-	Loader,
-	Markdown,
-	padding,
-	parseSgrMouse,
-	Spacer,
-	Text,
-	visibleWidth,
-	wrapTextWithAnsi,
-} from "@oh-my-pi/pi-tui";
+import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { classifyMultiplexer, type MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, logger, PRODUCT_NAME, Snowflake, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import { getActiveProfile, getConfigDirName } from "@oh-my-pi/pi-utils/dirs";
 import { getLocale } from "@oh-my-pi/pi-utils/i18n";
-import { classifyTerminalMultiplexer } from "@oh-my-pi/pi-tui/terminal-multiplexer";
 import { shouldEnableAppendOnlyContext } from "../../config/append-only-context-mode";
 import { type BashResult, isPersistentShellCdCommand } from "../../exec/bash-executor";
 import { type LoadedCustomShare, loadCustomShare } from "../../export/custom-share";
@@ -45,30 +39,18 @@ import {
 	summarizeMentalModel,
 } from "../../hindsight";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
-import { BashExecutionComponent, bashPtyViewport } from "@oh-my-pi/pi-tui/chat/bash-execution";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { jobDisplayLabel } from "@oh-my-pi/pi-tui/tools/job-label";
-import { BorderedLoader } from "@oh-my-pi/pi-tui/overlays/bordered-loader";
-import { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
-import { promptCacheDetails } from "@oh-my-pi/pi-tui/status-line/prompt-cache";
-import { messageBlock, PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
-import { MoveOverlay, type MoveOverlayResult } from "@oh-my-pi/pi-tui/overlays/move-overlay";
+import { jobDisplayLabel } from "../../async/job-label";
+import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
+import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
-import { getMarkdownTheme, getSymbolTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
-import { ContextViewer } from "@oh-my-pi/pi-tui/overlays/context-viewer";
-import type { OverlayHandle } from "@oh-my-pi/pi-tui";
-import { ReportPanel } from "@oh-my-pi/pi-tui/overlays/report-panel";
-import type { TspText } from "@oh-my-pi/pi-wire";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
-import { buildHotkeysMarkdown, HotkeysSheetComponent } from "@oh-my-pi/pi-tui/hotkeys-markdown";
-import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import { buildToolsMarkdown } from "@oh-my-pi/pi-tui/prompt/tools-markdown";
+import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
-import { buildJobTree, jobTreeGuide, jobTreeIndent } from "@oh-my-pi/pi-tui/overlays/job-tree";
+import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { type CompactMode, findCompactMode } from "../../session/compact-modes";
 import {
@@ -93,13 +75,14 @@ import {
 	formatCodexUsageReportLabel,
 	limitMatchesActiveAccount,
 } from "../../slash-commands/helpers/active-oauth-account";
-import { formatProviderName } from "@oh-my-pi/pi-tui/chrome/format";
-import { formatCompactQuota } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { formatProviderName } from "../view-model/chrome/format";
+import { formatCompactQuota } from "../../advisor/advisor-config-types";
 import { resolveTernPane } from "../../tools/browser/tern/kind";
 import { TernError, type TernErrorKind, TernSocketClient } from "../../tools/browser/tern/wire";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
-import { replaceTabs, shortenEmbeddedPaths, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth, wrapTextWithAnsi } from "../../utils/text-width";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -110,19 +93,12 @@ import {
 import { copyToClipboard } from "../../utils/clipboard";
 import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
 import { openPath } from "../../utils/open";
+import { isSixelPassthroughEnabled } from "../../utils/sixel-passthrough";
 import { resumeCommand } from "../../utils/resume-command";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
-import {
-	collapseSharedUsageReports,
-	formatLimitTitle,
-	summarizeUsageResetCredits,
-} from "@oh-my-pi/pi-tui/overlays/usage-display";
-import {
-	formatQuotaCounts,
-	formatRemainingOnlyTotal,
-	isUsedOnlyAbsoluteAmount,
-} from "@oh-my-pi/pi-tui/prompt/usage-amounts";
-import type { UnavailableUsageAccount } from "@oh-my-pi/pi-tui/overlays/usage-dashboard";
+import { collapseSharedUsageReports, formatLimitTitle, summarizeUsageResetCredits } from "../../session/usage-display";
+import { formatQuotaCounts, formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
@@ -138,6 +114,30 @@ import {
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
+import { appInterruptKeys } from "../../config/keybindings/matchers";
+import { buildHotkeysMarkdown } from "../../ui/keys/hotkeys";
+import { actionKey } from "../../ui/keys/hints";
+import { ContextViewerModel, contextHead } from "../../ui/overlays/panels/context-viewer";
+import type { OverlayHandle } from "../../ui/shell/overlays";
+import type { MoveNavigation } from "../../ui/overlays/panels/move-overlay";
+import { singleNode } from "../../ui/extensions/render-output";
+import { extensionOverlay } from "./extension-ui-blocks";
+import { ExecRun } from "../../ui/transcript/exec-run";
+import {
+	contextViewerView,
+	hotkeysSheetView,
+	loaderView,
+	markdownView,
+	moveOverlayView,
+	reportPanelView,
+	type ReportSheetOptions,
+	reportSheetView,
+	reportTextView,
+	successLineView,
+} from "./command-views";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -153,7 +153,7 @@ function formatCreditValue(value: number): string {
 }
 
 interface ForkTerminalDependencies {
-	classifyTerminalMultiplexer: typeof classifyTerminalMultiplexer;
+	classifyMultiplexer: (env: NodeJS.ProcessEnv) => MultiplexerId | null;
 	environment: () => NodeJS.ProcessEnv;
 	launchTerminal: (request: TerminalLaunchRequest) => Promise<TerminalLaunchResult>;
 	resolveCliEntryCmd: typeof resolveCliEntryCmd;
@@ -187,8 +187,8 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 }
 
 export class CommandController {
-	/** The open native report sheet and the component it shows. */
-	#reportSheet: { handle: OverlayHandle; component: Component } | undefined;
+	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
+	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
@@ -198,7 +198,7 @@ export class CommandController {
 		forkTerminalDependencies: Partial<ForkTerminalDependencies> = {},
 	) {
 		this.#forkTerminalDependencies = {
-			classifyTerminalMultiplexer,
+			classifyMultiplexer,
 			environment: () => process.env,
 			launchTerminal,
 			resolveCliEntryCmd,
@@ -224,36 +224,52 @@ export class CommandController {
 	}
 
 	#clearReport(): boolean {
-		const docked = this.ctx.reportContainer;
-		if (docked.children.length === 0) return false;
-		docked.dispose();
-		docked.clear();
-		this.ctx.ui.requestRender();
+		const report = this.#report;
+		if (!report || report.sheet) return false;
+		this.#report = undefined;
+		this.ctx.shell.dock.slot("report").clear();
+		report.dispose();
 		return true;
 	}
 
 	#closeReportSheet(): void {
-		const sheet = this.#reportSheet;
-		if (!sheet) return;
-		this.#reportSheet = undefined;
-		sheet.handle.hide();
-		// Like the docked report, a closed sheet is never shown again.
-		sheet.component.dispose?.();
-		this.ctx.ui.setFocus(this.ctx.editorContainer.children[0] ?? this.ctx.editor);
-		this.ctx.ui.requestRender();
+		const report = this.#report;
+		if (!report?.sheet) return;
+		this.#report = undefined;
+		// Closing gives focus back to whatever held it; like the docked report, a closed sheet is never shown again.
+		report.sheet.close();
+		report.dispose();
 	}
 
-	/** Open `component` as a focused full-screen page; callers close any previous sheet first. */
-	#showFullscreenSheet(component: Component): void {
-		const handle = this.ctx.ui.showOverlay(component, {
-			anchor: "bottom-center",
-			width: "100%",
-			maxHeight: "100%",
-			margin: 0,
-			fullscreen: true,
+	/**
+	 * Open `content` (built in the root `dispose` ends) as a focused sheet: a
+	 * full-screen page on the terminal's alternate screen, or natively a
+	 * centered sheet with its role and title. Keys go to `focus`, else to
+	 * `onKey` on the sheet itself (for content that rebuilds its root). Callers
+	 * close any previous report first.
+	 */
+	#showSheet(content: JSXNode, dispose: () => void, options: ReportSheetOptions & {
+		focus?: UiNode;
+		history?: { kind: "report-panel" | "hotkeys"; reopen: () => void };
+	}): void {
+		const { focus, history, ...frame } = options;
+		const menu = history && this.ctx.openMenu(history.kind, history.reopen);
+		if (history && !menu) {
+			dispose();
+			return;
+		}
+		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
+			focus: root => focus ?? root,
+			// Closed from outside the report (the overlay stack was cleared): forget it.
+			onClose: () => {
+				menu?.close();
+				if (this.#report?.sheet !== sheet) return;
+				this.#report = undefined;
+				dispose();
+			},
 		});
-		this.#reportSheet = { handle, component };
-		this.ctx.ui.setFocus(component);
+		this.#report = { dispose, sheet };
+		menu?.attach(sheet);
 	}
 
 	/**
@@ -266,50 +282,53 @@ export class CommandController {
 	 * `/usage`, its body scrolled by the terminal once it is long, closed by
 	 * Esc or Close.
 	 */
-	showCommandReport(options: { title: string; head?: TspText; body: Component }): void {
+	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void {
+		this.#openReport(options, { offset: 0 });
+	}
+
+	#openReport(options: { title: string; head?: TspText; body: () => JSXNode }, viewport: { offset: number }): void {
 		this.#clearReport();
 		this.#closeReportSheet();
-		const terminal = this.ctx.ui.terminal;
-		const inline = this.ctx.commandReportRows() ?? terminal.rows;
-		let fullScreen = false;
-		const report = new ReportPanel({
-			...options,
-			closeKey: appKey(this.ctx.keybindings, "app.navigation.dismiss"),
-			onClose: () => this.#closeReportSheet(),
-			maxRows: () => (fullScreen ? terminal.rows : this.ctx.commandReportRows()),
-		});
-		const native = isNativeRendering();
-		if (native || report.heightAt(terminal.columns) > inline) {
-			fullScreen = !native;
-			report.holdFocus();
-			const menu = this.ctx.openMenu("report-panel", () => this.showCommandReport(options));
-			if (!menu) return;
-			menu.mount(report, () => {
-				const handle = this.ctx.ui.showOverlay(
-					report,
-					native
-						? { anchor: "center", width: "90%", maxHeight: "90%" }
-						: { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: 0, fullscreen: true },
-				);
-				const hide = handle.hide.bind(handle);
-				handle.hide = () => {
-					menu.close();
-					if (this.#reportSheet?.handle === handle) this.#reportSheet = undefined;
-					hide();
-				};
-				this.#reportSheet = { handle, component: report };
-				this.ctx.ui.setFocus(report);
-				return handle;
-			});
-		} else {
-			this.ctx.reportContainer.addChild(report);
+		const native = this.ctx.shell.native();
+		const size = this.ctx.shell.size;
+		/** `measure` sizes the report at its natural height before it is placed. */
+		const placement = signal<"measure" | "inline" | "page" | "sheet">("measure");
+		const { node, dispose } = createRoot(dispose => ({
+			dispose,
+			node: reportPanelView({
+				viewport,
+				title: options.title,
+				body: options.body(),
+				closeKey: actionKey("app.navigation.dismiss", this.ctx.keybindings),
+				focused: () => placement() === "page" || placement() === "sheet",
+				maxRows: () => {
+					const at = placement();
+					return at === "page" ? size().rows : at === "inline" ? this.ctx.commandReportRows() : undefined;
+				},
+				onClose: () => this.#closeReportSheet(),
+			}) as UiNode,
+		}));
+		if (native) {
+			placement.set("sheet");
+			this.#showSheet(node, dispose, { history: { kind: "report-panel", reopen: () => this.#openReport(options, viewport) }, page: false, head: options.head ?? options.title, focus: node });
+			return;
 		}
-		this.ctx.ui.requestRender();
+		const { columns, rows } = untrack(size);
+		const inline = this.ctx.commandReportRows() ?? rows;
+		const height = renderBlock(node, columns, { env: staticEnvironment(currentTheme()) }).rows.length;
+		if (height > inline) {
+			placement.set("page");
+			this.#showSheet(node, dispose, { page: true, focus: node, history: { kind: "report-panel", reopen: () => this.#openReport(options, viewport) } });
+			return;
+		}
+		placement.set("inline");
+		this.ctx.shell.dock.slot("report").set(() => node);
+		this.#report = { dispose };
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
 	#showMarkdownPanel(title: string, markdown: string): void {
-		this.showCommandReport({ title, body: new Markdown(markdown.trim(), 0, 0, getMarkdownTheme()) });
+		this.showCommandReport({ title, body: () => markdownView(markdown.trim()) });
 	}
 
 	async #restoreAfterMoveFailure(
@@ -503,8 +522,15 @@ export class CommandController {
 
 	async handleDebugTranscriptCommand(): Promise<void> {
 		try {
-			const width = Math.max(1, this.ctx.ui.terminal.columns);
-			const renderedLines = this.ctx.chatContainer.render(width).map(line => replaceTabs(Bun.stripANSI(line)));
+			const width = Math.max(1, this.ctx.shell.size().columns);
+			const env = staticEnvironment(currentTheme());
+			const renderedLines: string[] = [];
+			for (const block of this.ctx.shell.transcript.blocks()) {
+				// The terminal draws a blank row between blocks unless both pack as compact rows.
+				if (renderedLines.length > 0 && !block.compact()) renderedLines.push("");
+				for (const row of renderBlock(block.node, width, { env }).rows)
+					renderedLines.push(replaceTabs(Bun.stripANSI(row)));
+			}
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
 				this.ctx.showError(t("commands.collaboration.noMessagesToDump"));
@@ -531,22 +557,15 @@ export class CommandController {
 			return;
 		}
 
-		const loader = new BorderedLoader(this.ctx.ui, theme, t("commands.controller.sharing"));
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(loader);
-		this.ctx.ui.setFocus(loader);
-		this.ctx.ui.requestRender();
-
-		const restoreEditor = () => {
-			loader.dispose();
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-		};
-		loader.onAbort = () => {
-			restoreEditor();
-			this.ctx.showStatus(t("commands.controller.shareCancelled"));
-		};
+		const loader = new AbortController();
+		const dialog = this.ctx.showEditorAreaDialog(() =>
+			loaderView(t("commands.controller.sharing"), () => {
+				loader.abort();
+				restoreEditor();
+				this.ctx.showStatus(t("commands.controller.shareCancelled"));
+			}),
+		);
+		const restoreEditor = () => dialog.close();
 
 		// Custom share scripts keep their legacy contract: they receive a path
 		// to a standalone HTML export. No fallback to the default flow on error.
@@ -623,9 +642,9 @@ export class CommandController {
 		const normalizedPremiumRequests = Math.round((premiumRequests + Number.EPSILON) * 100) / 100;
 
 		let info = "";
-		info += `${theme.fg("dim", t("commands.controller.file"))} ${stats.sessionFile ?? t("commands.controller.inMemory")}\n`;
-		info += `${theme.fg("dim", "ID:")} ${stats.sessionId}\n`;
-		info += `${theme.fg("dim", "Local:")} ${this.ctx.session.localRoot}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.file"))} ${stats.sessionFile ?? t("commands.controller.inMemory")}\n`;
+		info += `${currentTheme().fg("dim", "ID:")} ${stats.sessionId}\n`;
+		info += `${currentTheme().fg("dim", "Local:")} ${this.ctx.session.localRoot}\n`;
 		const builds = runtimeIdentityHistory(this.ctx.session.sessionManager.getEntries());
 		const running = currentRuntimeIdentity();
 		// A source checkout's diff hash changes with each edit, so a long-lived session can collect
@@ -636,7 +655,7 @@ export class CommandController {
 			if (hidden > 0 && index > 0 && index <= hidden) {
 				if (index === 1)
 					info += t("commands.controller.moreBuilds", {
-						label: theme.fg("dim", t("commands.controller.buildRange", { end: hidden + 1 })),
+						label: currentTheme().fg("dim", t("commands.controller.buildRange", { end: hidden + 1 })),
 						count: hidden,
 					});
 				continue;
@@ -645,15 +664,15 @@ export class CommandController {
 				builds.length === 1
 					? t("commands.controller.build")
 					: t("commands.controller.numberedBuild", { number: index + 1 });
-			info += `${theme.fg("dim", key)} ${replaceTabs(sanitizeText(formatRuntimeIdentity(build)))}\n`;
+			info += `${currentTheme().fg("dim", key)} ${replaceTabs(sanitizeText(formatRuntimeIdentity(build)))}\n`;
 		}
 		if (!sameRuntimeIdentity(builds[builds.length - 1], running)) {
-			info += `${theme.fg("dim", t("commands.controller.running"))} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.running"))} ${replaceTabs(sanitizeText(formatRuntimeIdentity(running)))}\n`;
 		}
-		info += `\n${theme.bold(t("commands.controller.provider"))}\n`;
+		info += `\n${bold(t("commands.controller.provider"))}\n`;
 		const model = this.ctx.session.model;
 		if (!model) {
-			info += `${theme.fg("dim", t("commands.controller.noModelSelected"))}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.noModelSelected"))}\n`;
 		} else {
 			const authMode = resolveProviderAuthMode(this.ctx.session.modelRegistry.authStorage, model.provider);
 			const credentialSource = this.ctx.session.modelRegistry.authStorage.keys.describe(
@@ -668,22 +687,23 @@ export class CommandController {
 				preferWebsockets: this.ctx.session.preferWebsockets,
 				providerSessionState: this.ctx.session.providerSessionState,
 			});
-			info += renderProviderSection(providerDetails, theme);
+			info += renderProviderSection(providerDetails, currentTheme());
 			if (stats.routedModels !== undefined) {
 				const routed = Object.entries(stats.routedModels)
 					.sort(([aId, aCount], [bId, bCount]) => bCount - aCount || aId.localeCompare(bId))
 					.map(
-						([id, count]) => `${replaceTabs(sanitizeText(id))}${count > 1 ? theme.fg("dim", ` ×${count}`) : ""}`,
+						([id, count]) =>
+							`${replaceTabs(sanitizeText(id))}${count > 1 ? currentTheme().fg("dim", ` ×${count}`) : ""}`,
 					);
-				info += `${theme.fg("dim", t("commands.controller.served"))} ${routed.join(", ")}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.served"))} ${routed.join(", ")}\n`;
 			}
 		}
 		info += `\n`;
-		info += `${theme.bold(t("commands.controller.messages"))}\n`;
-		info += `${theme.fg("dim", t("commands.controller.user"))} ${stats.userMessages}\n`;
-		info += `${theme.fg("dim", t("commands.controller.assistant"))} ${stats.assistantMessages}\n`;
-		info += `${theme.fg("dim", t("commands.controller.toolCalls"))} ${stats.toolCalls}\n`;
-		info += `${theme.fg("dim", t("commands.controller.toolResults"))} ${stats.toolResults}\n`;
+		info += `${bold(t("commands.controller.messages"))}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.user"))} ${stats.userMessages}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.assistant"))} ${stats.assistantMessages}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.toolCalls"))} ${stats.toolCalls}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.toolResults"))} ${stats.toolResults}\n`;
 		if (stats.editRejections !== undefined) {
 			const kinds = Object.entries(stats.editRejections).sort(
 				([aKind, aCount], [bKind, bCount]) => bCount - aCount || aKind.localeCompare(bKind),
@@ -692,61 +712,61 @@ export class CommandController {
 			const breakdown = kinds
 				.map(([kind, count]) => `${replaceTabs(sanitizeText(kind.replaceAll("_", " ")))} ${count}`)
 				.join(", ");
-			info += `${theme.fg("dim", t("commands.controller.editRejections"))} ${total} ${theme.fg("dim", `(${breakdown})`)}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.editRejections"))} ${total} ${currentTheme().fg("dim", `(${breakdown})`)}\n`;
 		}
-		info += `${theme.fg("dim", t("commands.controller.total"))} ${stats.totalMessages}\n\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.total"))} ${stats.totalMessages}\n\n`;
 		// Append-only context
 		{
 			const setting = cfgProviderAppendOnlyContext.get(this.ctx.settings);
 			const model = this.ctx.session.model;
 			const mode = shouldEnableAppendOnlyContext(setting, model);
 			const activeLabel = mode
-				? theme.fg("success", t("commands.controller.active"))
-				: theme.fg("dim", t("commands.controller.inactive"));
+				? currentTheme().fg("success", t("commands.controller.active"))
+				: currentTheme().fg("dim", t("commands.controller.inactive"));
 			const settingLabel = setting === "auto" ? `${setting} (${model?.provider ?? "?"})` : setting;
 			info += t("commands.controller.appendOnlySetting", {
-				label: theme.fg("dim", t("commands.controller.appendOnly")),
+				label: currentTheme().fg("dim", t("commands.controller.appendOnly")),
 				value: activeLabel,
 				setting: settingLabel,
 			});
 		}
-		info += `${theme.bold(t("commands.controller.tokens"))}\n`;
-		info += `${theme.fg("dim", t("commands.controller.input"))} ${stats.tokens.input.toLocaleString()}\n`;
-		info += `${theme.fg("dim", t("commands.controller.output"))} ${stats.tokens.output.toLocaleString()}\n`;
+		info += `${bold(t("commands.controller.tokens"))}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.input"))} ${stats.tokens.input.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.output"))} ${stats.tokens.output.toLocaleString()}\n`;
 		if (stats.tokens.cacheRead > 0) {
-			info += `${theme.fg("dim", t("commands.controller.cacheRead"))} ${stats.tokens.cacheRead.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.cacheRead"))} ${stats.tokens.cacheRead.toLocaleString()}\n`;
 		}
 		if (stats.tokens.cacheWrite > 0) {
-			info += `${theme.fg("dim", t("commands.controller.cacheWrite"))} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.cacheWrite"))} ${stats.tokens.cacheWrite.toLocaleString()}\n`;
 		}
-		info += `${theme.fg("dim", t("commands.controller.total"))} ${stats.tokens.total.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.total"))} ${stats.tokens.total.toLocaleString()}\n`;
 
 		const cacheStatus = this.ctx.session.getPromptCacheStatus();
 		if (cacheStatus) {
-			info += `\n${theme.bold(t("commands.controller.promptCache"))}\n`;
+			info += `\n${bold(t("commands.controller.promptCache"))}\n`;
 			for (const row of promptCacheDetails(cacheStatus, Date.now())) {
-				const value = row.tone === "warning" ? theme.fg("warning", row.value) : row.value;
-				info += `${theme.fg("dim", `${row.label}:`)} ${value}\n`;
+				const value = row.tone === "warning" ? currentTheme().fg("warning", row.value) : row.value;
+				info += `${currentTheme().fg("dim", `${row.label}:`)} ${value}\n`;
 			}
 		}
 
 		if (stats.cost > 0 || normalizedPremiumRequests > 0 || stats.credits !== undefined) {
-			info += `\n${theme.bold(t("commands.controller.costHeading"))}\n`;
+			info += `\n${bold(t("commands.controller.costHeading"))}\n`;
 			if (stats.cost > 0) {
-				info += `${theme.fg("dim", t("commands.controller.total"))} ${stats.cost.toFixed(4)}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.total"))} ${stats.cost.toFixed(4)}\n`;
 			}
 			if (normalizedPremiumRequests > 0) {
-				info += `${theme.fg("dim", t("commands.controller.premiumRequests"))} ${normalizedPremiumRequests.toLocaleString()}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.premiumRequests"))} ${normalizedPremiumRequests.toLocaleString()}\n`;
 			}
 			if (stats.credits !== undefined) {
-				info += `${theme.fg("dim", t("commands.controller.credits"))} ${formatCreditValue(stats.credits.cost)}\n`;
-				info += `${theme.fg("dim", t("commands.controller.committedCredits"))} ${formatCreditValue(stats.credits.committedCost)}\n`;
-				info += `${theme.fg("dim", t("commands.controller.committedAcu"))} ${formatCreditValue(stats.credits.acuCost)}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.credits"))} ${formatCreditValue(stats.credits.cost)}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.committedCredits"))} ${formatCreditValue(stats.credits.committedCost)}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.committedAcu"))} ${formatCreditValue(stats.credits.acuCost)}\n`;
 			}
 		}
 
 		if (this.ctx.lspServers && this.ctx.lspServers.length > 0) {
-			info += `\n${theme.bold(t("commands.controller.lspServers"))}\n`;
+			info += `\n${bold(t("commands.controller.lspServers"))}\n`;
 			for (const server of this.ctx.lspServers) {
 				const statusColor =
 					server.status === "ready"
@@ -758,20 +778,20 @@ export class CommandController {
 								: "error";
 				const lspState = t(`commands.controller.lspState.${server.status}`);
 				const statusText = server.status === "error" && server.error ? `${lspState}: ${server.error}` : lspState;
-				info += `${theme.fg("dim", `${server.name}:`)} ${theme.fg(statusColor, statusText)} ${theme.fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
+				info += `${currentTheme().fg("dim", `${server.name}:`)} ${currentTheme().fg(statusColor, statusText)} ${currentTheme().fg("dim", `(${server.fileTypes.join(", ")})`)}\n`;
 			}
 		}
 
 		if (this.ctx.mcpManager) {
 			const mcpServers = this.ctx.mcpManager.getConnectedServers();
-			info += `\n${theme.bold(t("commands.controller.mcpServers"))}\n`;
+			info += `\n${bold(t("commands.controller.mcpServers"))}\n`;
 			if (mcpServers.length === 0) {
-				info += `${theme.fg("dim", t("commands.controller.noneConnected"))}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.noneConnected"))}\n`;
 			} else {
 				for (const name of mcpServers) {
 					const conn = this.ctx.mcpManager.getConnection(name);
 					const toolCount = conn?.tools?.length ?? 0;
-					info += `${theme.fg("dim", `${name}:`)} ${theme.fg("success", t("commands.controller.connected"))} ${theme.fg("dim", t("commands.controller.toolCount", { count: toolCount }))}\n`;
+					info += `${currentTheme().fg("dim", `${name}:`)} ${currentTheme().fg("success", t("commands.controller.connected"))} ${currentTheme().fg("dim", t("commands.controller.toolCount", { count: toolCount }))}\n`;
 				}
 			}
 		}
@@ -810,7 +830,7 @@ export class CommandController {
 		if (!stats.configured) {
 			this.showCommandReport({
 				title: t("commands.controller.advisorStatus"),
-				body: new Text(t("commands.controller.advisorDisabled"), 0, 0),
+				body: () => reportTextView(t("commands.controller.advisorDisabled")),
 			});
 			return;
 		}
@@ -843,9 +863,9 @@ export class CommandController {
 						: a.status === "quota_exhausted" || a.status === "error"
 							? "error"
 							: "dim";
-				info += `\n${theme.fg(color, glyph)} ${theme.bold(a.name)} ${theme.fg("dim", `[${label}]`)}\n`;
+				info += `\n${currentTheme().fg(color, glyph)} ${bold(a.name)} ${currentTheme().fg("dim", `[${label}]`)}\n`;
 				if (a.model) {
-					info += `${theme.fg("dim", t("commands.controller.model"))} ${a.model.provider}/${a.model.id}\n`;
+					info += `${currentTheme().fg("dim", t("commands.controller.model"))} ${a.model.provider}/${a.model.id}\n`;
 				}
 				if (a.model && usageReports) {
 					const identity = resolveActiveAdvisorAccount(a.model.provider, a.sessionId);
@@ -855,17 +875,17 @@ export class CommandController {
 						nowMs,
 						(report, limit) => !identity || limitMatchesActiveAccount(report, limit, identity),
 					);
-					if (quota) info += `${theme.fg("dim", quota)}\n`;
+					if (quota) info += `${currentTheme().fg("dim", quota)}\n`;
 				}
 				if (a.status === "running" || a.status === "quota_exhausted") {
 					const ctx =
 						a.contextWindow > 0
 							? `${a.contextTokens.toLocaleString()} / ${a.contextWindow.toLocaleString()} (${Math.round((a.contextTokens / a.contextWindow) * 100)}%)`
 							: `${a.contextTokens.toLocaleString()}`;
-					info += `${theme.fg("dim", t("commands.controller.contextLabel"))} ${ctx}\n`;
-					info += `${theme.fg("dim", t("commands.controller.messagesLabel"))} ${a.messages.total.toLocaleString()}\n`;
+					info += `${currentTheme().fg("dim", t("commands.controller.contextLabel"))} ${ctx}\n`;
+					info += `${currentTheme().fg("dim", t("commands.controller.messagesLabel"))} ${a.messages.total.toLocaleString()}\n`;
 					info += t("commands.controller.usageDirection", {
-						label: theme.fg("dim", t("commands.controller.spendLabel")),
+						label: currentTheme().fg("dim", t("commands.controller.spendLabel")),
 						input: a.tokens.input.toLocaleString(),
 						output: a.tokens.output.toLocaleString(),
 					});
@@ -874,13 +894,13 @@ export class CommandController {
 				}
 			}
 			if (stats.active) {
-				info += `\n${theme.bold(t("commands.controller.totals"))}\n`;
-				info += `${theme.fg("dim", t("commands.controller.tokensLabel"))} ${stats.tokens.total.toLocaleString()}\n`;
-				if (stats.cost > 0) info += `${theme.fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
+				info += `\n${bold(t("commands.controller.totals"))}\n`;
+				info += `${currentTheme().fg("dim", t("commands.controller.tokensLabel"))} ${stats.tokens.total.toLocaleString()}\n`;
+				if (stats.cost > 0) info += `${currentTheme().fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
 			}
 			this.showCommandReport({
 				title: t("commands.controller.advisorsStatus", { count: stats.advisors.length }),
-				body: new Text(info.trim(), 0, 0),
+				body: () => reportTextView(info.trim()),
 			});
 			return;
 		}
@@ -891,11 +911,11 @@ export class CommandController {
 			const a = stats.advisors[0];
 			const glyph = CommandController.#advisorStatusGlyph[a.status] ?? "?";
 			const label = CommandController.#advisorStatusLabel[a.status] ?? a.status;
-			info += `${theme.fg(a.status === "running" ? "success" : "error", glyph)} ${a.name} ${theme.fg("dim", `[${label}]`)}\n\n`;
+			info += `${currentTheme().fg(a.status === "running" ? "success" : "error", glyph)} ${a.name} ${currentTheme().fg("dim", `[${label}]`)}\n\n`;
 		}
 		if (model) {
-			info += `${theme.bold(t("commands.controller.provider"))}\n`;
-			info += `${theme.fg("dim", t("commands.controller.model"))} ${model.provider}/${model.id}\n`;
+			info += `${bold(t("commands.controller.provider"))}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.model"))} ${model.provider}/${model.id}\n`;
 		}
 		if (model && usageReports) {
 			const identity = resolveActiveAdvisorAccount(model.provider, stats.advisors[0]?.sessionId);
@@ -906,29 +926,29 @@ export class CommandController {
 				(report, limit) => !identity || limitMatchesActiveAccount(report, limit, identity),
 			);
 			if (quota) {
-				info += `\n${theme.bold(t("commands.controller.quota"))}\n`;
-				info += `${theme.fg("dim", quota)}\n`;
+				info += `\n${bold(t("commands.controller.quota"))}\n`;
+				info += `${currentTheme().fg("dim", quota)}\n`;
 			}
 		}
-		info += `\n${theme.bold(t("commands.controller.messages"))}\n`;
-		info += `${theme.fg("dim", t("commands.controller.user"))} ${stats.messages.user.toLocaleString()}\n`;
-		info += `${theme.fg("dim", t("commands.controller.assistant"))} ${stats.messages.assistant.toLocaleString()}\n`;
-		info += `${theme.fg("dim", t("commands.controller.total"))} ${stats.messages.total.toLocaleString()}\n`;
-		info += `\n${theme.bold(t("commands.controller.context"))}\n`;
+		info += `\n${bold(t("commands.controller.messages"))}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.user"))} ${stats.messages.user.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.assistant"))} ${stats.messages.assistant.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.total"))} ${stats.messages.total.toLocaleString()}\n`;
+		info += `\n${bold(t("commands.controller.context"))}\n`;
 		if (stats.contextWindow > 0) {
 			const percent = Math.round((stats.contextTokens / stats.contextWindow) * 100);
-			info += `${theme.fg("dim", t("commands.controller.tokensLabel"))} ${stats.contextTokens.toLocaleString()} / ${stats.contextWindow.toLocaleString()} (${percent}%)\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.tokensLabel"))} ${stats.contextTokens.toLocaleString()} / ${stats.contextWindow.toLocaleString()} (${percent}%)\n`;
 		} else {
-			info += `${theme.fg("dim", t("commands.controller.tokensLabel"))} ${stats.contextTokens.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.tokensLabel"))} ${stats.contextTokens.toLocaleString()}\n`;
 		}
-		info += `\n${theme.bold(t("commands.controller.spend"))}\n`;
-		info += `${theme.fg("dim", t("commands.controller.input"))} ${stats.tokens.input.toLocaleString()}\n`;
-		info += `${theme.fg("dim", t("commands.controller.output"))} ${stats.tokens.output.toLocaleString()}\n`;
+		info += `\n${bold(t("commands.controller.spend"))}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.input"))} ${stats.tokens.input.toLocaleString()}\n`;
+		info += `${currentTheme().fg("dim", t("commands.controller.output"))} ${stats.tokens.output.toLocaleString()}\n`;
 		if (stats.tokens.cacheRead > 0) {
-			info += `${theme.fg("dim", t("commands.controller.cacheRead"))} ${stats.tokens.cacheRead.toLocaleString()}\n`;
+			info += `${currentTheme().fg("dim", t("commands.controller.cacheRead"))} ${stats.tokens.cacheRead.toLocaleString()}\n`;
 		}
-		if (stats.cost > 0) info += `${theme.fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
-		this.showCommandReport({ title: t("commands.controller.advisorStatus"), body: new Text(info.trim(), 0, 0) });
+		if (stats.cost > 0) info += `${currentTheme().fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
+		this.showCommandReport({ title: t("commands.controller.advisorStatus"), body: () => reportTextView(info.trim()) });
 	}
 
 	/**
@@ -945,17 +965,17 @@ export class CommandController {
 			this.ctx.showWarning(t("commands.session.jobsUnavailable"));
 			return;
 		}
-		if (isNativeRendering() && !full) {
+		if (this.ctx.shell.native() && !full) {
 			this.ctx.showJobsSheet();
 			return;
 		}
 
 		const now = Date.now();
-		const columns = this.ctx.ui.terminal.columns ?? 100;
-		let info = `${theme.fg("dim", t("commands.controller.running"))} ${tree.running.length}\n`;
+		const columns = this.ctx.shell.size().columns;
+		let info = `${currentTheme().fg("dim", t("commands.controller.running"))} ${tree.running.length}\n`;
 		if (tree.running.length === 0 && tree.recent.length === 0) {
-			info += `\n${theme.fg("dim", t("commands.controller.noJobsYet"))}`;
-			this.showCommandReport({ title: t("commands.session.jobsTitle"), body: new Text(info, 0, 0) });
+			info += `\n${currentTheme().fg("dim", t("commands.controller.noJobsYet"))}`;
+			this.showCommandReport({ title: t("commands.session.jobsTitle"), body: () => reportTextView(info) });
 			return;
 		}
 
@@ -964,34 +984,34 @@ export class CommandController {
 		// indent inside the report box.
 		info += "\n";
 		for (const row of buildJobTree([...tree.running, ...tree.recent], tree.agents, tree.rootId)) {
-			const guide = theme.fg("dim", jobTreeGuide(row, theme));
+			const guide = currentTheme().fg("dim", jobTreeGuide(row, currentTheme().symbols));
 			if (row.kind === "agent") {
-				info += `${guide}${theme.bold(row.agent.id)}\n`;
+				info += `${guide}${bold(row.agent.id)}\n`;
 				continue;
 			}
 			const { job } = row;
 			// A spawned subagent's task job takes the agent's id as its id and label: name it once.
-			const agent = row.agent && row.agent.id !== job.id ? ` ${theme.bold(row.agent.id)}` : "";
+			const agent = row.agent && row.agent.id !== job.id ? ` ${bold(row.agent.id)}` : "";
 			info += `${guide}${renderJobLine(job, now)}${agent}\n`;
 			// What the job is for leads; full mode follows it with what the command does and the whole command.
 			const text = full ? (job.command ?? job.label) : jobDisplayLabel(job);
 			if (text === job.id) continue;
-			const indent = jobTreeIndent(row, theme);
-			const prefix = theme.fg("dim", indent);
+			const indent = jobTreeIndent(row, currentTheme().symbols);
+			const prefix = currentTheme().fg("dim", indent);
 			if (!full) {
 				const label = truncateJobLabel(text, Math.max(24, columns - 22 - visibleWidth(indent)));
-				info += `${prefix}${theme.fg("dim", label)}\n`;
+				info += `${prefix}${currentTheme().fg("dim", label)}\n`;
 				continue;
 			}
 			for (const line of wrapTextWithAnsi(
 				shortenEmbeddedPaths(replaceTabs(sanitizeText([job.intent, job.caption, text].filter(Boolean).join("\n")))),
 				Math.max(1, columns - 4 - visibleWidth(indent)),
 			)) {
-				info += `${prefix}${theme.fg("dim", line)}\n`;
+				info += `${prefix}${currentTheme().fg("dim", line)}\n`;
 			}
 		}
 
-		this.showCommandReport({ title: t("commands.session.jobsTitle"), body: new Text(info.trimEnd(), 0, 0) });
+		this.showCommandReport({ title: t("commands.session.jobsTitle"), body: () => reportTextView(info.trimEnd()) });
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
@@ -1043,40 +1063,39 @@ export class CommandController {
 			view.kind === "full"
 				? ""
 				: t("commands.controller.changelogFullHint", {
-						use: theme.fg("dim", t("commands.controller.use")),
-						command: theme.bold("/changelog full"),
-						purpose: theme.fg("dim", t("commands.controller.fullChangelogPurpose")),
+						use: currentTheme().fg("dim", t("commands.controller.use")),
+						command: bold("/changelog full"),
+						purpose: currentTheme().fg("dim", t("commands.controller.fullChangelogPurpose")),
 					});
 
 		this.#showMarkdownPanel(title, changelogMarkdown + hint);
 	}
 
 	handleHotkeysCommand(): void {
-		const bindings = { keybindings: this.ctx.keybindings };
-		if (isNativeRendering()) {
-			const menu = this.ctx.openMenu("hotkeys", () => this.handleHotkeysCommand());
-			if (!menu) return;
-			let handle: OverlayHandle | undefined;
-			// A native terminal gets a dismissable sheet with keycaps instead of a markdown table.
-			const sheet = new HotkeysSheetComponent(
-				bindings,
-				() => {
-					if (!menu.close()) return;
-					handle?.hide();
-					this.ctx.ui.setFocus(this.ctx.editorContainer.children[0] ?? this.ctx.editor);
-					this.ctx.ui.requestRender();
-				},
-				() => this.ctx.ui.terminal.rows,
-			);
-			menu.mount(sheet, () => {
-				handle = this.ctx.ui.showOverlay(sheet, { anchor: "center", width: "90%", maxHeight: "90%" });
-				this.ctx.ui.setFocus(sheet);
-				return handle;
+		if (!this.ctx.shell.native()) {
+			this.showCommandReport({
+				title: t("commands.controller.shortcuts"),
+				body: () => markdownView(buildHotkeysMarkdown(this.ctx.keybindings, true)),
 			});
-			this.ctx.ui.requestRender();
 			return;
 		}
-		this.#showMarkdownPanel(t("commands.controller.shortcuts"), buildHotkeysMarkdown(bindings, true));
+		// A native terminal gets a dismissable sheet with keycaps instead of a markdown table.
+		this.#clearReport();
+		this.#closeReportSheet();
+		const { node, dispose } = createRoot(dispose => ({
+			dispose,
+			node: hotkeysSheetView({
+				keybindings: this.ctx.keybindings,
+				onClose: () => this.#closeReportSheet(),
+			}) as UiNode,
+		}));
+		this.#showSheet(node, dispose, {
+			page: false,
+			role: "omp.overlay.hotkeys",
+			head: t("commands.controller.shortcuts"),
+			history: { kind: "hotkeys", reopen: () => this.handleHotkeysCommand() },
+			focus: node,
+		});
 	}
 
 	handleToolsCommand(): void {
@@ -1109,13 +1128,24 @@ export class CommandController {
 		const data = buildSessionContextView(session, breakdown);
 		this.#clearReport();
 		this.#closeReportSheet();
-		const viewer = new ContextViewer(data, {
-			onClose: () => this.#closeReportSheet(),
-			requestRender: () => this.ctx.ui.requestRender(),
-			getRows: () => this.ctx.ui.terminal.rows,
+		const size = this.ctx.shell.size;
+		const model = new ContextViewerModel(
+			data,
+			() => size().rows,
+			() => this.#closeReportSheet(),
+			{ columns: () => size().columns, hour12: this.ctx.shell.hour12 },
+		);
+		// The viewer rebuilds its root as it changes view: its keys are taken on the sheet.
+		const { view, dispose } = createRoot(dispose => ({ dispose, view: contextViewerView(model) }));
+		this.#showSheet(view, dispose, {
+			// A full-screen page in a terminal; natively a sheet titled by the open category.
+			page: !this.ctx.shell.native(),
+			head: () => {
+				model.rev();
+				return contextHead(model);
+			},
+			onKey: key => model.key(key.id),
 		});
-		this.#showFullscreenSheet(viewer);
-		this.ctx.ui.requestRender();
 	}
 
 	async handleMemoryCommand(text: string): Promise<void> {
@@ -1522,15 +1552,16 @@ export class CommandController {
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-		this.ctx.statusLine.invalidate();
+		this.ctx.statusLine.refresh();
 		this.ctx.statusLine.resetActiveTime();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.clearTransientSessionUi();
 		this.ctx.resetTranscript();
 
-		this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
+		this.ctx.present(() => successLineView(label));
 		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		// The old session's rows leave terminal scrollback too.
+		this.ctx.shell.host?.replayHistory();
 	}
 
 	async handleClearCommand(): Promise<void> {
@@ -1547,8 +1578,7 @@ export class CommandController {
 			result.closedProviderSessions === 1
 				? t("commands.lifecycle.providerState")
 				: t("commands.lifecycle.providerStates");
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
+		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(
 			t("commands.lifecycle.freshStarted", { count: result.closedProviderSessions, state: stateLabel }),
 		);
@@ -1571,19 +1601,12 @@ export class CommandController {
 		// the session id, title, and transcript file all survive).
 		this.ctx.clearTransientSessionUi();
 		this.ctx.resetTranscript();
-		this.ctx.statusLine.invalidate();
+		this.ctx.statusLine.refresh();
 		this.ctx.updateEditorBorderColor();
 		const noun =
 			result.droppedCount === 1 ? t("commands.controller.resetMessage") : t("commands.controller.resetMessages");
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				`${theme.fg("accent", t("commands.controller.contextReset", { success: theme.status.success, count: result.droppedCount, items: noun }))}`,
-				1,
-				1,
-			),
-		]);
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		this.ctx.present(() => successLineView(t("commands.controller.contextReset", { success: "", count: result.droppedCount, items: noun }).trimStart()));
+		this.ctx.shell.host?.replayHistory();
 	}
 
 	async handleDeleteCommand(): Promise<void> {
@@ -1607,11 +1630,7 @@ export class CommandController {
 		// An in-place fork moves this process onto the new file; a running turn
 		// would finish there and leave the original transcript cut mid-turn.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
-		if (this.ctx.loadingAnimation) {
-			this.ctx.loadingAnimation.stop();
-			this.ctx.loadingAnimation = undefined;
-		}
-		this.ctx.statusContainer.disposeChildren();
+		this.ctx.clearWorking();
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
@@ -1625,26 +1644,15 @@ export class CommandController {
 			return;
 		}
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
+		this.ctx.statusLine.refresh();
 
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				theme.fg(
-					"accent",
-					previousSessionId
-						? t("commands.controller.sessionForkedResume", {
-								success: theme.status.success,
-								resume: resumeCommand(previousSessionId),
-								id: previousSessionId,
-							})
-						: t("commands.controller.sessionForked", { success: theme.status.success }),
-				),
-				1,
-				1,
+		this.ctx.present(() =>
+			successLineView(
+				previousSessionId
+					? t("commands.controller.sessionForkedResume", { success: "", resume: resumeCommand(previousSessionId), id: previousSessionId }).trimStart()
+					: t("commands.controller.sessionForked", { success: "" }).trimStart(),
 			),
-		]);
+		);
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window", target?: AgentViewSession): Promise<void> {
@@ -1654,7 +1662,7 @@ export class CommandController {
 		const initialSessionFile = manager.getSessionFile();
 		const dependencies = this.#forkTerminalDependencies;
 		const environment = dependencies.environment();
-		const multiplexer = dependencies.classifyTerminalMultiplexer(environment);
+		const multiplexer = dependencies.classifyMultiplexer(environment);
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
@@ -1830,15 +1838,49 @@ export class CommandController {
 			client.close();
 		}
 		const note = this.ctx.session.isStreaming ? t("commands.controller.forkContinuesHere") : "";
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				theme.fg("accent", t("commands.controller.paneForked", { success: theme.status.success, note })),
-				1,
-				1,
-			),
-		]);
+		this.ctx.present(() => successLineView(t("commands.controller.paneForked", { success: "", note }).trimStart()));
 		return true;
+	}
+
+	/** A history visit remembers only the path UI, never an accepted move or a different cwd's draft. */
+	#pickMoveDirectory(): Promise<MoveOverlayResult | undefined> {
+		let snapshot: { cwd: string; state: MoveNavigation } | undefined;
+		const open = (): Promise<MoveOverlayResult | undefined> => {
+			const cwd = this.ctx.sessionManager.getCwd();
+			const menu = this.ctx.openMenu("move", () => {
+				if (this.ctx.session.isStreaming) { this.ctx.showWarning(t("commands.controller.moveWait")); return; }
+				void open().then(result => {
+					if (result) return this.handleMoveCommand(result.directory);
+				}).catch(error => this.ctx.showError(String(error)));
+			});
+			if (!menu) return Promise.resolve(undefined);
+			const request = Promise.withResolvers<MoveOverlayResult | undefined>();
+			let choice: MoveOverlayResult | undefined;
+			try {
+				const handle = this.ctx.shell.overlays.show(() => extensionOverlay(singleNode(moveOverlayView({
+					cwd, source: moveDirectorySource,
+					initial: snapshot?.cwd === cwd ? snapshot.state : undefined,
+					onLeave: state => { snapshot = { cwd, state }; },
+					onDone: result => {
+						if (handle.closed) return;
+						choice = result;
+						handle.close();
+					},
+				})), false, this.ctx.shell.native()), {
+					focus: root => root.children()[0] ?? root,
+					onClose: () => {
+						const current = menu.close();
+						request.resolve(current && this.ctx.sessionManager.getCwd() === cwd ? choice : undefined);
+					},
+				});
+				menu.attach(handle);
+			} catch (error) {
+				menu.close();
+				throw error;
+			}
+			return request.promise;
+		};
+		return open();
 	}
 
 	/**
@@ -1860,12 +1902,9 @@ export class CommandController {
 
 		// No argument in TUI mode: open the path autocomplete overlay.
 		if (!input) {
-			const result = await this.ctx.showHookCustom<MoveOverlayResult | undefined>(
-				(_tui, _theme, _keybindings, done) =>
-					new MoveOverlay(this.ctx.sessionManager.getCwd(), done, moveDirectorySource),
-				{ overlay: true },
-			);
+			const result = await this.#pickMoveDirectory();
 			if (!result) return; // cancelled
+			if (this.ctx.session.isStreaming) { this.ctx.showWarning(t("commands.controller.moveWait")); return; }
 			input = result.directory;
 		}
 
@@ -1920,14 +1959,7 @@ export class CommandController {
 			return this.#relocateSession(resolvedPath);
 		});
 		if (moved) {
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", t("commands.controller.moved", { success: theme.status.success, path: resolvedPath }))}`,
-					1,
-					1,
-				),
-			]);
+			this.ctx.present(() => successLineView(t("commands.controller.moved", { success: "", path: resolvedPath }).trimStart()));
 		}
 	}
 
@@ -1950,16 +1982,7 @@ export class CommandController {
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
-			this.ctx.statusContainer.disposeChildren();
-			const loader = new Loader(
-				this.ctx.ui,
-				spinner => theme.fg("accent", spinner),
-				text => theme.fg("muted", text),
-				t("commands.controller.creatingWorktree", { branch: branchName }),
-				getSymbolTheme().spinnerFrames,
-			);
-			this.ctx.statusContainer.addChild(loader);
-			this.ctx.ui.requestRender();
+			this.ctx.showWorking("maintenance", { label: t("commands.controller.creatingWorktree", { branch: branchName }), startedAt: Date.now() });
 			let worktree: SessionWorktree;
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, options);
@@ -1969,8 +1992,7 @@ export class CommandController {
 				);
 				return false;
 			} finally {
-				loader.stop();
-				this.ctx.statusContainer.disposeChildren();
+				this.ctx.clearWorking("maintenance");
 			}
 			if (worktree.cloneError) {
 				logger.warn("worktree clone fell back to plain checkout", {
@@ -1986,14 +2008,7 @@ export class CommandController {
 			if (cleanup.errorMessage !== undefined) {
 				this.ctx.showWarning(t("commands.controller.worktreeCleanupFailed", { error: cleanup.errorMessage }));
 			}
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", `${theme.status.success} ${formatSessionWorktreeSummary(worktree, cleanup.cleaned)}`)}`,
-					1,
-					1,
-				),
-			]);
+			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
 		return created;
@@ -2005,22 +2020,14 @@ export class CommandController {
 	 * a turn starting or ending during the hook clears the status rows, spinner included.
 	 */
 	async runWorktreeHook(worktree: SessionWorktree): Promise<void> {
-		const loader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			"Running post-checkout hook…",
-			getSymbolTheme().spinnerFrames,
-		);
-		this.ctx.statusContainer.addChild(loader);
-		this.ctx.ui.requestRender();
+		// The status row is a turn's while one runs: the hook shows there only when it is free.
+		const shown = this.ctx.working === undefined;
+		if (shown) this.ctx.showWorking("maintenance", { label: "Running post-checkout hook…", startedAt: Date.now() });
 		let warnings: string[];
 		try {
 			warnings = await runSessionWorktreeHook(worktree, this.ctx.session);
 		} finally {
-			loader.stop();
-			this.ctx.statusContainer.removeChild(loader);
-			this.ctx.ui.requestRender();
+			if (shown) this.ctx.clearWorking("maintenance");
 		}
 		for (const warning of warnings) this.ctx.showWarning(warning);
 	}
@@ -2066,7 +2073,6 @@ export class CommandController {
 
 		this.ctx.updateEditorBorderColor();
 		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender();
 		return true;
 	}
 
@@ -2123,74 +2129,49 @@ export class CommandController {
 		isDeferred: boolean,
 		shouldPersistCwd: boolean,
 	): Promise<boolean> {
-		const component = new BashExecutionComponent(command, this.ctx.ui, excludeFromContext);
-		this.ctx.bashComponent = component;
+		const run = new ExecRun({
+			kind: "bash",
+			source: command,
+			excluded: excludeFromContext,
+			recoverSixel: cfgTerminalShowImages.get(this.ctx.settings) && isSixelPassthroughEnabled(),
+			ptyViewport: this.#ptyViewport(),
+		});
+		run.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.bashRun = run;
 		// Provisional until the session records the run.
-		const block = new PresentedBlock(
-			component,
-			messageBlock({
-				role: "bashExecution",
-				command,
-				output: "",
-				exitCode: undefined,
-				cancelled: false,
-				truncated: false,
-				timestamp: Date.now(),
-				excludeFromContext,
-			}),
-		);
-		block.setExpanded(this.ctx.toolOutputExpanded);
+		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 		let detachInput: (() => void) | undefined;
 		let finished = false;
 
-		if (isDeferred) {
-			this.ctx.pendingShellContainer.addChild(block);
-			this.ctx.pendingBashComponents.push(block);
-		} else {
-			this.ctx.present(block);
-		}
-		this.ctx.ui.requestRender();
-
 		try {
-			const result = await this.ctx.session.executeBash(
-				command,
-				chunk => {
-					if (this.ctx.bashComponent) {
-						this.ctx.bashComponent.appendOutput(chunk);
-					}
-				},
-				{
-					excludeFromContext,
-					onRecorded: message => block.setBlock(messageBlock(message)),
-					useUserShell: true,
-					// User-shell zsh/fish `!` commands run on a headless PTY; raw
-					// bytes render through the component's vterm replay (color-safe).
-					pty: {
-						...bashPtyViewport(this.ctx.ui),
-						onChunk: chunk => this.ctx.bashComponent?.appendPtyChunk(chunk),
-						onStdin: write => {
-							if (finished) return;
-							// A TSP field without a mode handles printable keys itself and sends
-							// `edit` packets instead of raw input. Label it while the PTY owns
-							// the keyboard so Tern delivers those keys to the input listener.
-							detachInput = this.#forwardKeysToPty(component, write);
-							this.ctx.editor.nativeKeyPassthrough = true;
-							this.ctx.ui.requestRender();
-						},
+			const result = await this.ctx.session.executeBash(command, chunk => run.appendOutput(chunk), {
+				excludeFromContext,
+				onRecorded: message => presentation.record(message),
+				useUserShell: true,
+				// User-shell zsh/fish `!` commands run on a headless PTY; raw
+				// bytes render through the run's vterm replay (color-safe).
+				pty: {
+					...this.#ptyViewport(),
+					onChunk: chunk => void run.appendPtyChunk(chunk),
+					onStdin: write => {
+						if (finished) return;
+						// A TSP field without a mode handles printable keys itself and sends
+						// `edit` packets instead of raw input. Mark it while the PTY owns
+						// the keyboard so Tern delivers those keys to the interceptor.
+						detachInput = this.#forwardKeysToPty(run, write);
+						this.ctx.composer.setKeyPassthrough(true);
 					},
 				},
-			);
-			if (this.ctx.bashComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-				this.ctx.bashComponent.setComplete(result.exitCode, result.cancelled, {
-					output: result.output,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-					minimized: result.minimized,
-					images: result.images,
-					showImages: cfgTerminalShowImages.get(this.ctx.settings),
-				});
-			}
+			});
+			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			run.setComplete(result.exitCode, result.cancelled, {
+				output: result.output,
+				truncation: meta?.truncation,
+				artifactError: meta?.artifactError,
+				minimized: result.minimized,
+				images: result.images,
+				showImages: cfgTerminalShowImages.get(this.ctx.settings),
+			});
 			try {
 				if (shouldPersistCwd) return await this.#applyBashResultCwd(result);
 			} catch (error) {
@@ -2202,9 +2183,7 @@ export class CommandController {
 				);
 			}
 		} catch (error) {
-			if (this.ctx.bashComponent) {
-				this.ctx.bashComponent.setComplete(undefined, false);
-			}
+			run.setComplete(undefined, false);
 			this.ctx.showError(
 				t("commands.controller.bashFailed", {
 					error: error instanceof Error ? error.message : t("commands.controller.unknownError"),
@@ -2213,11 +2192,18 @@ export class CommandController {
 		} finally {
 			finished = true;
 			detachInput?.();
-			if (detachInput) this.ctx.editor.nativeKeyPassthrough = false;
-			this.ctx.bashComponent = undefined;
-			this.ctx.ui.requestRender();
+			if (detachInput) this.ctx.composer.setKeyPassthrough(false);
+			if (this.ctx.bashRun === run) this.ctx.bashRun = undefined;
+			// The recorded run is context now: the context meter counts it.
+			this.ctx.statusLine.refresh();
 		}
 		return false;
+	}
+
+	/** The PTY size of a `!` run: its frame's inner area on the current terminal. */
+	#ptyViewport(): { cols: number; rows: number } {
+		const { columns, rows } = untrack(this.ctx.shell.size);
+		return { cols: Math.max(20, columns - 2), rows: Math.max(5, rows - 4) };
 	}
 
 	/**
@@ -2226,23 +2212,19 @@ export class CommandController {
 	 * The interrupt key still cancels; focused dialogs and mouse reports keep
 	 * their input. Returns the detach function.
 	 */
-	#forwardKeysToPty(component: BashExecutionComponent, write: (data: string) => void): () => void {
-		return this.ctx.ui.addInputListener(
-			data => {
-				if (this.ctx.ui.getFocused() !== this.ctx.editor) return undefined;
-				if (
-					this.ctx.keybindings.matches(data, "app.interrupt") ||
-					this.ctx.keybindings.matches(data, "app.navigation.dismiss") ||
-					this.ctx.keybindings.matches(data, "app.agent.menu") ||
-					parseSgrMouse(data)
-				)
-					return undefined;
-				const bytes = component.encodePtyInput(data);
-				if (bytes) write(bytes);
-				return { consume: true };
-			},
-			{ prepend: true },
-		);
+	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
+		return this.ctx.interceptInput(event => {
+			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
+			if (event.type === "paste") {
+				write(`\x1b[200~${event.paste.text}\x1b[201~`);
+				return true;
+			}
+			if (event.type !== "key") return false;
+			if (this.ctx.keybindings.matches(event.key, "app.interrupt") || this.ctx.keybindings.matches(event.key, "app.navigation.dismiss") || this.ctx.keybindings.matches(event.key, "app.agent.menu")) return false;
+			const bytes = run.ptyInput(event.key);
+			if (bytes) write(bytes);
+			return true;
+		});
 	}
 
 	async #applyBashResultCwd(result: BashResult): Promise<boolean> {
@@ -2271,55 +2253,25 @@ export class CommandController {
 		alias = language,
 	): Promise<void> {
 		const isDeferred = this.ctx.session.isStreaming;
-		this.ctx.pythonComponent = new EvalExecutionComponent(code, this.ctx.ui, excludeFromContext, language);
+		const run = new ExecRun({ kind: "eval", source: code, excluded: excludeFromContext, language });
+		run.setExpanded(this.ctx.toolOutputExpanded);
+		this.ctx.pythonRun = run;
 		// Provisional until the session records the cell.
-		const block = new PresentedBlock(
-			this.ctx.pythonComponent,
-			messageBlock({
-				role: "evalExecution",
-				language,
-				code,
-				output: "",
-				exitCode: undefined,
-				cancelled: false,
-				timestamp: Date.now(),
-				excludeFromContext,
-			}),
-		);
-		block.setExpanded(this.ctx.toolOutputExpanded);
-
-		if (isDeferred) {
-			this.ctx.pendingShellContainer.addChild(block);
-			this.ctx.pendingPythonComponents.push(block);
-		} else {
-			this.ctx.present(block);
-		}
-		this.ctx.ui.requestRender();
+		const presentation = this.ctx.presentExecRun(run, { deferred: isDeferred });
 
 		try {
-			const result = await this.ctx.session.executeEval(
-				language,
-				code,
-				chunk => {
-					if (this.ctx.pythonComponent) {
-						this.ctx.pythonComponent.appendOutput(chunk);
-					}
-				},
-				{ excludeFromContext, reset, alias, onRecorded: message => block.setBlock(messageBlock(message)) },
-			);
-
-			if (this.ctx.pythonComponent) {
-				const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
-				this.ctx.pythonComponent.setComplete(result.exitCode, result.cancelled, {
-					output: result.output,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-				});
-			}
+			const result = await this.ctx.session.executeEval(language, code, chunk => run.appendOutput(chunk), {
+				excludeFromContext, reset, alias,
+				onRecorded: message => presentation.record(message),
+			});
+			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			run.setComplete(result.exitCode, result.cancelled, {
+				output: result.output,
+				truncation: meta?.truncation,
+				artifactError: meta?.artifactError,
+			});
 		} catch (error) {
-			if (this.ctx.pythonComponent) {
-				this.ctx.pythonComponent.setComplete(undefined, false);
-			}
+			run.setComplete(undefined, false);
 			this.ctx.showError(
 				t("commands.controller.evalFailed", {
 					error: error instanceof Error ? error.message : t("commands.controller.unknownError"),
@@ -2327,8 +2279,9 @@ export class CommandController {
 			);
 		}
 
-		this.ctx.pythonComponent = undefined;
-		this.ctx.ui.requestRender();
+		if (this.ctx.pythonRun === run) this.ctx.pythonRun = undefined;
+		// The recorded cell is context now: the context meter counts it.
+		this.ctx.statusLine.refresh();
 	}
 
 	handlePythonCommand(code: string, excludeFromContext = false): Promise<void> {
@@ -2475,8 +2428,8 @@ export class CommandController {
 			return;
 		}
 		this.ctx.rebuildChatFromMessages();
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
+		this.ctx.statusLine.refresh();
+		this.ctx.shell.host?.replayHistory();
 		this.ctx.showStatus(formatShakeSummary(result));
 	}
 
@@ -2504,59 +2457,40 @@ export class CommandController {
 		const inView = () =>
 			!background || (this.ctx.viewSession === session && this.ctx.sessionManager.getSessionId() === sessionId);
 
-		const cancelHint = t("commands.controller.cancelHint", { key: appKey(this.ctx.keybindings, "app.interrupt") });
 		const verb = isAuto ? t("commands.controller.autoCompacting") : t("commands.controller.compacting");
 		const label = background ? t("commands.controller.compactingInBackground", { label: verb }) : verb;
 		const startedAt = Date.now();
-		const loader = new Loader(
-			this.ctx.ui,
-			spinner => theme.fg("accent", spinner),
-			text => theme.fg("muted", text),
-			`${label}… ${cancelHint}`,
-			getSymbolTheme().spinnerFrames,
-		);
-		loader.setWorkingRow(
-			() => ({
+		if (background) {
+			// The composer stays free: the run takes the status row only while no turn holds it.
+			this.ctx.hud.status.background.run.set({
+				label,
+				startedAt,
+				interruptKey: appInterruptKeys(this.ctx.keybindings)[0],
+			});
+		} else {
+			this.ctx.showWorking("maintenance", {
 				label: `${label}…`,
 				startedAt,
 				variant: { kind: "compaction" },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
-			}),
-			() => this.ctx.interruptFromPointer(),
-		);
-		if (background) {
-			// The composer stays free: the run takes the status row only while no turn holds it.
-			this.ctx.backgroundCompaction.start({ loader, label: `${label} ${cancelHint}`, startedAt, inView });
-		} else {
-			if (this.ctx.loadingAnimation) {
-				this.ctx.loadingAnimation.stop();
-				this.ctx.loadingAnimation = undefined;
-			}
-			this.ctx.statusContainer.disposeChildren();
-			this.ctx.statusContainer.addChild(loader);
+			});
 		}
-		this.ctx.ui.requestRender();
 
 		let outcome: CompactionOutcome = "ok";
 		try {
 			try {
 				await session.compact(instructions, options);
 			} finally {
-				if (background) {
-					this.ctx.backgroundCompaction.stop();
-					this.ctx.ui.requestRender();
-				} else {
-					loader.stop();
-					this.ctx.statusContainer.removeChild(loader);
-				}
+				if (background) this.ctx.hud.status.background.run.set(undefined);
+				else this.ctx.clearWorking("maintenance");
 			}
 			if (inView()) {
-				this.ctx.rebuildChatFromMessages({ reuseSettledComponents: true });
-				this.ctx.statusLine.invalidate();
+				this.ctx.rebuildChatFromMessages();
+				this.ctx.statusLine.refresh();
 				if (background) this.ctx.showStatus(t("commands.controller.compactComplete"));
 				// Rebuilding resets the transcript's emission ledger. Clear terminal
 				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.ui.requestRender(true, { clearScrollback: true });
+				this.ctx.shell.host?.replayHistory();
 			}
 		} catch (error) {
 			if (error instanceof CompactionCancelledError) {
@@ -2582,14 +2516,14 @@ const COLUMN_WIDTH_MIN = 4;
 function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
 	const duration = formatDuration(Math.max(0, (job.endTime ?? now) - job.startTime));
 	const status = formatJobStatus(job.status);
-	return `${theme.fg("dim", job.id)} ${theme.fg("dim", `[${job.type}]`)} ${status} ${theme.fg("dim", `(${duration})`)}`;
+	return `${currentTheme().fg("dim", job.id)} ${currentTheme().fg("dim", `[${job.type}]`)} ${status} ${currentTheme().fg("dim", `(${duration})`)}`;
 }
 
 function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {
-	if (status === "running") return theme.fg("warning", t("commands.controller.jobRunning"));
-	if (status === "completed") return theme.fg("success", t("commands.controller.jobCompleted"));
-	if (status === "cancelled") return theme.fg("dim", t("commands.controller.jobCancelled"));
-	return theme.fg("error", t("commands.controller.jobFailed"));
+	if (status === "running") return currentTheme().fg("warning", t("commands.controller.jobRunning"));
+	if (status === "completed") return currentTheme().fg("success", t("commands.controller.jobCompleted"));
+	if (status === "cancelled") return currentTheme().fg("dim", t("commands.controller.jobCancelled"));
+	return currentTheme().fg("error", t("commands.controller.jobFailed"));
 }
 
 function truncateJobLabel(label: string, maxWidth: number): string {
@@ -2769,7 +2703,7 @@ function formatAccountHeaderRow(
 function padColumn(text: string, width: number): string {
 	const visible = visibleWidth(text);
 	if (visible >= width) return text;
-	return `${text}${padding(width - visible)}`;
+	return `${text}${" ".repeat(Math.max(0, width - visible))}`;
 }
 
 type AggregateDisplayStatus = NonNullable<UsageLimit["status"]> | "neutral";
@@ -2860,11 +2794,11 @@ function resolveResetRange(limits: UsageLimit[], nowMs: number): string | null {
 }
 
 function resolveStatusIcon(status: AggregateDisplayStatus, uiTheme: Theme): string {
-	if (status === "neutral") return uiTheme.fg("dim", uiTheme.status.info);
-	if (status === "exhausted") return uiTheme.fg("error", uiTheme.status.error);
-	if (status === "warning") return uiTheme.fg("warning", uiTheme.status.warning);
-	if (status === "ok") return uiTheme.fg("success", uiTheme.status.success);
-	return uiTheme.fg("dim", uiTheme.status.pending);
+	if (status === "neutral") return uiTheme.fg("dim", uiTheme.symbols.symbol("status.info"));
+	if (status === "exhausted") return uiTheme.fg("error", uiTheme.symbols.symbol("status.error"));
+	if (status === "warning") return uiTheme.fg("warning", uiTheme.symbols.symbol("status.warning"));
+	if (status === "ok") return uiTheme.fg("success", uiTheme.symbols.symbol("status.success"));
+	return uiTheme.fg("dim", uiTheme.symbols.symbol("status.pending"));
 }
 
 function resolveStatusColor(status: UsageLimit["status"]): "success" | "warning" | "error" | "dim" {
@@ -2929,7 +2863,7 @@ export function renderUsageReports(
 	const headerSuffix = latestFetchedAt
 		? t("commands.usage.age", { duration: formatDuration(nowMs - latestFetchedAt) })
 		: "";
-	lines.push(uiTheme.bold(uiTheme.fg("accent", t("commands.usage.headingFetched", { age: headerSuffix }))));
+	lines.push(bold(uiTheme.fg("accent", t("commands.usage.headingFetched", { age: headerSuffix }))));
 	const grouped = new Map<string, UsageReport[]>();
 	for (const report of displayReports) {
 		const list = grouped.get(report.provider) ?? [];
@@ -2983,7 +2917,7 @@ export function renderUsageReports(
 			}
 		}
 
-		lines.push(uiTheme.bold(uiTheme.fg("accent", providerName)));
+		lines.push(bold(uiTheme.fg("accent", providerName)));
 		const activeReport =
 			provider === "openai-codex" && activeAccount
 				? ((activeAccount.accountId
@@ -3151,7 +3085,7 @@ export function renderUsageReports(
 			const statusIcon = resolveStatusIcon(status, uiTheme);
 
 			const windowSuffix = formatWindowSuffix(group.label, group.windowLabel, uiTheme);
-			lines.push(`${statusIcon} ${uiTheme.bold(group.label)} ${windowSuffix}`.trim());
+			lines.push(`${statusIcon} ${bold(group.label)} ${windowSuffix}`.trim());
 			const accountLabels = formatAccountHeaderRow(
 				sortedLimits,
 				sortedReports,
@@ -3203,7 +3137,7 @@ export function renderUsageReports(
 				continue;
 			}
 			lines.push(
-				`${uiTheme.fg("success", uiTheme.status.success)} ${label}${daybreakSuffix}${tierSuffix} ${uiTheme.fg("dim", t("commands.controller.noLimits"))}`,
+				`${uiTheme.fg("success", uiTheme.symbols.symbol("status.success"))} ${label}${daybreakSuffix}${tierSuffix} ${uiTheme.fg("dim", t("commands.controller.noLimits"))}`,
 			);
 		}
 		// No per-provider footer; global header shows last check.

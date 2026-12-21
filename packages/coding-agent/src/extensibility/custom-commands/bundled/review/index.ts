@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
-import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import type { AutocompleteItem } from "../../../../autocomplete/autocomplete";
+import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { findScopedSettings } from "../../../../config/settings";

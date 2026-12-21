@@ -7,22 +7,22 @@ import * as path from "node:path";
 import { APP_NAME, getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
+import { formatKeyHint } from "../ui/keys/hints";
 import { Settings } from "../config/settings";
 import { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import { discoverAuthStorage } from "../sdk";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { downloadSttModel, isSttModelCached } from "../stt/downloader";
 import { isSttModelKey, STT_MODEL_OPTIONS } from "../stt/models";
 import { downloadTtsModel, isTtsLocalModelKey, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
-import { selectSetupModel } from "@oh-my-pi/pi-tui/apps/setup-model-picker";
-import { setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
+import { setMenuSearchVimMode } from "../ui/keys/menu-navigation";
+import { selectStandaloneItem } from "../ui/apps/standalone-picker";
 
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgTuiVimMode } from "../modes/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export type SetupComponent = "python" | "speech";
 
@@ -137,7 +137,7 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (!check.pythonPath) {
-		console.error(chalk.red(`${theme.status.error} ${t("cli.commands.setup.python_not_found")}`));
+		console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_not_found")}`));
 		console.error(chalk.dim(t("cli.commands.setup.python_install_hint")));
 		process.exit(1);
 	}
@@ -148,11 +148,11 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (check.available) {
-		console.log(chalk.green(`\n${theme.status.success} ${t("cli.commands.setup.python_ready")}`));
+		console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.python_ready")}`));
 		return;
 	}
 
-	console.error(chalk.red(`\n${theme.status.error} ${t("cli.commands.setup.python_interpreter_failed")}`));
+	console.error(chalk.red(`\n${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_interpreter_failed")}`));
 	process.exit(1);
 }
 
@@ -198,7 +198,10 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry, json
 			},
 			pick: async () => {
 				const current = resolveModelId("dictation");
-				const chosen = await selectSetupModel(t("cli.commands.setup.stt_model"), sttOptions, current);
+				const chosen = await selectStandaloneItem(t("cli.commands.setup.stt_model"), sttOptions, {
+					currentValue: current,
+					noun: t("cli.commands.setup.model_picker.models"),
+				});
 				if (chosen === null) return false;
 				if (isSttModelKey(chosen)) {
 					settings.setModelRole("dictation", `local/${chosen}`);
@@ -223,7 +226,10 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry, json
 			},
 			pick: async () => {
 				const current = resolveModelId("speech");
-				const chosen = await selectSetupModel(t("cli.commands.setup.tts_model"), ttsOptions, current);
+				const chosen = await selectStandaloneItem(t("cli.commands.setup.tts_model"), ttsOptions, {
+					currentValue: current,
+					noun: t("cli.commands.setup.model_picker.models"),
+				});
 				if (chosen === null) return false;
 				if (isTtsLocalModelKey(chosen)) {
 					settings.setModelRole("speech", `local/${chosen}`);
@@ -287,7 +293,7 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		}
 		const model = t(component.labelKey);
 		if (await component.isReady()) {
-			console.log(chalk.green(`${theme.status.success} ${t("cli.commands.setup.component_ready", { model })}`));
+			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.component_ready", { model })}`));
 			continue;
 		}
 		console.log(chalk.dim(t("cli.commands.setup.preparing_component", { model })));
@@ -300,12 +306,12 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		} catch (err) {
 			process.stdout.write("\n");
 			const msg = err instanceof Error ? err.message : t("cli.commands.setup.component_failed", { model });
-			console.error(chalk.red(`${theme.status.error} ${msg}`));
+			console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${msg}`));
 			process.exit(1);
 		}
 	}
 
-	console.log(chalk.green(`\n${theme.status.success} ${t("cli.commands.setup.speech_ready")}`));
+	console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.speech_ready")}`));
 	console.log(chalk.dim(t("cli.commands.setup.speech_hint", { key: formatKeyHint("space") })));
 }
 

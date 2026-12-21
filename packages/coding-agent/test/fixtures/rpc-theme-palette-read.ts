@@ -3,15 +3,15 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-	bindTheme,
+	onThemeChange,
 	getCurrentThemeName,
 	getResolvedThemeColors,
 	getThemeExportColors,
 	setTheme,
-	theme,
-} from "@oh-my-pi/pi-tui/theme";
+} from "../../src/ui/theme/service";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getCustomThemesDir, setAgentDir } from "@oh-my-pi/pi-utils";
-import darkTheme from "../../../tui/src/theme/dark.json" with { type: "json" };
+import darkTheme from "../../../tui/src/theme/data/dark.json" with { type: "json" };
 import { Settings } from "../../src/config/settings";
 import { getThemePalette, getThemesConfiguration, updateTheme } from "../../src/modes/rpc/rpc-themes-configuration";
 import { AgentStorage } from "../../src/session/agent-storage";
@@ -50,14 +50,14 @@ try {
 	}
 	assert.deepEqual(await setTheme("dark"), { success: true });
 	assert.equal(getCurrentThemeName(), "dark");
-	const activeTheme = theme;
+	const activeTheme = currentTheme();
 	const before = await getThemesConfiguration(settings);
 	const globalConfig = settings.getConfigFile("global");
 	const projectConfig = settings.getConfigFile("project");
 	const globalBytes = await fs.readFile(globalConfig);
 	const projectBytes = await fs.readFile(projectConfig);
 	let themeAssignments = 0;
-	unbindTheme = bindTheme(() => themeAssignments++);
+	unbindTheme = onThemeChange(() => themeAssignments++);
 	themeAssignments = 0;
 
 	for (const name of ["light", customName]) {
@@ -75,7 +75,7 @@ try {
 			assert.equal(palette.colors.infoBg, "#334455");
 		}
 		assert.equal(getCurrentThemeName(), "dark");
-		assert.equal(theme, activeTheme);
+		assert.equal(currentTheme(), activeTheme);
 		assert.equal(themeAssignments, 0);
 		assert.deepEqual(await getThemesConfiguration(settings), before);
 		assert.deepEqual(await fs.readFile(globalConfig), globalBytes);
@@ -84,7 +84,7 @@ try {
 	await assert.rejects(getThemePalette("../../config"), /Unknown native theme/);
 	await assert.rejects(getThemePalette("missing-native-theme"), /Unknown native theme/);
 	assert.equal(getCurrentThemeName(), "dark");
-	assert.equal(theme, activeTheme);
+	assert.equal(currentTheme(), activeTheme);
 	assert.equal(themeAssignments, 0);
 	assert.deepEqual(await getThemesConfiguration(settings), before);
 	assert.deepEqual(await fs.readFile(globalConfig), globalBytes);

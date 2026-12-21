@@ -167,22 +167,23 @@ describe("env:// session environment", () => {
 				await fs.chmod(script, 0o700);
 				const session = fixture({ ...Bun.env, VISUAL: "true", EDITOR: "true" } as Record<string, string>);
 				let draft = "unfinished draft";
-				const ui = {
-					getVisibleScreenRows: () => ["visible transcript"],
-					stop: vi.fn(),
-					start: vi.fn(),
-					requestRender: vi.fn(),
-				};
+				const handoffs: string[] = [];
+				const shell = { host: { driver: { visibleRows: () => ["visible transcript"] } } };
 				const showWarning = vi.fn();
 				const ctx = {
 					session: { environment: session.environment },
-					editor: {
-						getText: () => draft,
+					composer: {
+						expandedText: () => draft,
 						setText: (text: string) => {
 							draft = text;
 						},
 					},
-					ui,
+					shell,
+					async suspend(run: () => Promise<unknown>) {
+						handoffs.push("suspend");
+						try { return await run(); }
+						finally { handoffs.push("resume"); }
+					},
 					showWarning,
 				} as unknown as InteractiveModeContext;
 				const controller = new InputController(ctx);
@@ -194,8 +195,7 @@ describe("env:// session environment", () => {
 				await controller.openExternalEditor();
 				expect(draft).toBe("unfinished draft and edited");
 				expect(showWarning).not.toHaveBeenCalled();
-				expect(ui.stop).toHaveBeenCalledTimes(2);
-				expect(ui.start).toHaveBeenCalledTimes(2);
+				expect(handoffs).toEqual(["suspend", "resume", "suspend", "resume"]);
 			} finally {
 				await fs.rm(dir, { recursive: true, force: true });
 			}

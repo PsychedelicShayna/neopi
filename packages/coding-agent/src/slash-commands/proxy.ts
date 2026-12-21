@@ -1,4 +1,4 @@
-import { sanitizeDisplayLines } from "@oh-my-pi/pi-tui/render/render-utils";
+import { sanitizeDisplayLines } from "../utils/render-utils";
 import { APP_NAME, isRecord } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { lexShellCommand } from "../tools/shell-tokenize";

@@ -3,7 +3,7 @@ import { escapeXmlText, Snowflake } from "@oh-my-pi/pi-utils";
 import bundledGoalBudgetLimitPrompt from "../prompts/goals/goal-budget-limit.md" with { type: "text" };
 import bundledGoalContinuationPrompt from "../prompts/goals/goal-continuation.md" with { type: "text" };
 import bundledGoalModeActivePrompt from "../prompts/goals/goal-mode-active.md" with { type: "text" };
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal } from "../tools/details/goal";
 import type { GoalBudgetSteering, GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "./state";
 
 export interface GoalRuntimeHost {

@@ -5,7 +5,6 @@ import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isEnoent } from "@oh-my-pi/pi-utils";
 import { getCatalog, getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
-import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/theme";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
@@ -17,6 +16,7 @@ import vendorNotices from "./vendor/NOTICE" with { type: "text" };
 import markedJsPath from "./marked.generated.js" with { type: "file" };
 import viewerJsPath from "./viewer.generated.js" with { type: "file" };
 import { exportThemeStyles, webExportThemeVars } from "./web-palette";
+import { getResolvedThemeColors, getThemeExportColors } from "../../ui/theme/service";
 
 export { type ExportThemeNames, parseExportArgs } from "./args";
 

@@ -45,7 +45,7 @@ import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import { extractHttpStatusFromError, logger } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import {
 	ADVISOR_DEFAULT_TOOL_NAMES,
 	ADVISOR_SYNC_BACKLOG_MODES,
@@ -100,8 +100,8 @@ import { getFallbackEffortSelection } from "./retry-fallback-chains";
 import type { Settings } from "../config/settings";
 import { CursorExecHandlers, type CursorMcpResourceAdapter } from "../cursor";
 import { bridgeToolMap } from "../cursor-bridge-tools";
-import { estimateContextToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { type AgentUsage, agentUsageFromMessages, emptyAgentUsage } from "@oh-my-pi/pi-tui/tools/agent-usage";
+import { estimateContextToolSchemaTokens } from "./context-usage";
+import { type AgentUsage, agentUsageFromMessages, emptyAgentUsage } from "../tools/agent-usage";
 import type { PlanModeState } from "../plan-mode/state";
 import type { ChatMode } from "../chat/chat-mode";
 import { renderChatAdvisorPrompt } from "../chat/chat-system-prompt";
@@ -115,7 +115,7 @@ import {
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";

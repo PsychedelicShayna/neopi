@@ -1,10 +1,10 @@
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import {
 	createModelMentionSource,
 	type ModelMentionCandidateSource,
-} from "@oh-my-pi/pi-tui/prompt/model-mention-autocomplete";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
+} from "../autocomplete/model-mention";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
 import { cfgCycleOrder } from "../config/model-settings";
 import { resolveSessionModelSelector } from "../config/session-model-selector";

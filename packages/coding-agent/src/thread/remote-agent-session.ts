@@ -33,20 +33,12 @@
  * with an error naming the worker, and treats `dispose` as already done.
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type {
-	Effort,
-	ImageContent,
-	Model,
-	ServiceTier,
-	ServiceTierByFamily,
-	ThinkingEffort,
-	ToolResultMessage,
-	UsageReport,
-} from "@oh-my-pi/pi-ai";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { Effort, ImageContent, Model, ServiceTier, ServiceTierByFamily, ThinkingEffort, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import { AUTO_THINKING } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { IrcMessage } from "../irc/irc-types";
+import type { JobWidgetEntry } from "../tools/details/job-widget";
+import type { TodoPhase } from "../tools/details/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";

@@ -1,7 +1,6 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
-import type { ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
-import type { ModelAvailabilitySnapshot } from "@oh-my-pi/pi-tui/overlays/model-browser";
-import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import type { ModelAvailabilitySnapshot } from "./view-model/overlays/model-browser";
+import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { formatModelStringWithRouting, resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
@@ -37,6 +36,7 @@ import {
 	cfgTierGoogle,
 	cfgTierOpenai,
 } from "../session/settings";
+import type { ModelHubSource } from "./view-model/overlays/model-hub";
 
 /**
  * Supply live model-overlay preferences and runtime resolution from the host.
@@ -51,6 +51,7 @@ export function createModelBrowserSource(
 	initialEditingScope?: SettingsScope,
 	variantRegistry?: Pick<ModelRegistry, "find">,
 	modelAvailability?: () => ModelAvailabilitySnapshot | undefined,
+	effectiveContextWindowFor?: (model: Model) => number,
 ): ModelHubSource {
 	let editingScope = initialEditingScope;
 	const readVariants = (scope: SettingsScope): ModelVariantDefinition[] =>
@@ -199,7 +200,7 @@ export function createModelBrowserSource(
 					if (next.length !== scoped.length) await persistVariants(scope, next);
 				}
 			: undefined,
-		effectiveContextWindowFor: model => resolveEffectiveContextWindow(settings, model),
+		effectiveContextWindowFor: effectiveContextWindowFor ?? (model => resolveEffectiveContextWindow(settings, model)),
 		permittedEfforts: model => {
 			const rule =
 				cfgEffortPolicyMode.get(settings) === "replacement" ? matchEffortRule(settings, model) : undefined;

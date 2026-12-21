@@ -1,16 +1,16 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { SelectItem } from "@oh-my-pi/pi-tui";
-import { slugifyAdvisorName } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import type { ChecklistItem } from "@oh-my-pi/pi-tui/components/checklist";
+import { slugifyAdvisorName } from "../advisor/advisor-config-types";
+import { formatModelSelectorValue } from "../config/model-selector";
 import {
 	newSessionThinkingLevel,
 	resolveThinkingLevelForModel,
-	type ConfiguredThinkingLevel,
-} from "@oh-my-pi/pi-tui/thinking";
-import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
+} from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { truncateMiddle } from "../tools/streaming-output";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../advisor/advise-tool";
 import {
 	extractExplicitThinkingSelector,
@@ -57,7 +57,7 @@ export { parseSpawnArguments, parseSpawnContextCap } from "./spawn-spec";
 export interface SpawnPreset {
 	type: string;
 	description: string;
-	tools: SelectItem[];
+	tools: ChecklistItem[];
 	advisorSeat?: true;
 }
 
@@ -215,7 +215,7 @@ export async function createAgentLauncher(session: AgentSession): Promise<AgentL
 	).names;
 	const defaults = new Map<string, Omit<SpawnDraft, "name" | "assignment">>();
 	const presets: SpawnPreset[] = [];
-	const toolRows = (names: string[]): SelectItem[] => names.toSorted().map(value => ({ value, label: value }));
+	const toolRows = (names: string[]): ChecklistItem[] => names.toSorted().map(value => ({ value, label: value }));
 	const isAdvisor = (type: string) => type === "advisor" && !agents.has(type);
 	const name = generateTaskName();
 	for (const agent of agents.values()) {

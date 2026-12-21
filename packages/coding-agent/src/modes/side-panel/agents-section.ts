@@ -1,22 +1,16 @@
-import type { MouseRoutable, SgrMouseEvent } from "@oh-my-pi/pi-tui";
-import type { PanelSelectionTarget, SidePanelPointerAware } from "@oh-my-pi/pi-tui/chrome";
-import { type MenuKeyReader, MenuViewport } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import {
-	agentOperation,
-	liveAgentProgress,
-	modelChip,
-	type ShortModelSlugs,
-	shortModelSlugsFor,
-	statusGlyph,
-} from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
-import type { AgentRecordLike, AgentStatus } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { agentColored } from "@oh-my-pi/pi-tui/overlays/agent-identity";
-import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+import type { KeyEvent } from "@oh-my-pi/pi-tui";
+import type { MenuKeyReader } from "../../ui/keys/menu-navigation";
+import type { PanelPointer, PanelSelectionTarget } from "./section";
+import { agentOperation, liveAgentProgress } from "../view-model/overlays/agent-hub-renderer";
+import { hubModel, type ShortModelSlugs, shortModelSlugsFor, STATUS_COLOR, STATUS_SYMBOL } from "../../ui/overlays/pickers/agent-hub-model";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { AgentRecordLike, AgentStatus } from "../../registry/agent-hub-types";
+import { agentColored } from "../../ui/tools/agent-identity";
+import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
+import type { ObservableSession } from "../../task/session-observer-registry";
+import { truncateToWidth } from "../../utils/text-width";
 import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
-import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Settings } from "../../config/settings";
@@ -86,7 +80,6 @@ function elapsedClock(ms: number): string {
 
 /** Rows of the `f` popup: every filter control, then the sort direction. */
 const POPUP_ROWS = [...FILTER_CONTROLS, "order"] as const;
-const POPUP_ROW_HEIGHTS = POPUP_ROWS.map(() => 1);
 type AgentPopupRow = (typeof POPUP_ROWS)[number];
 
 /**
@@ -94,9 +87,9 @@ type AgentPopupRow = (typeof POPUP_ROWS)[number];
  * it shows what is filtered and a click toggles one control. `f` opens the
  * popup where the keyboard toggles filters, autoscroll and the sort direction.
  */
-class AgentControls implements MouseRoutable {
+class AgentControls {
 	readonly #host: AgentsSectionHost;
-	readonly #popupViewport = new MenuViewport();
+	#popupStart = 0;
 	/** Popup cursor while the `f` popup is open; undefined otherwise. */
 	#selected: number | undefined;
 	#hits: { line: number; start: number; end: number; id: AgentControlId }[] = [];
@@ -110,6 +103,7 @@ class AgentControls implements MouseRoutable {
 	}
 
 	render(width: number): readonly string[] {
+		const theme = currentTheme();
 		const rows: string[] = [];
 		this.#hits = [];
 		let line = "";
@@ -129,13 +123,13 @@ class AgentControls implements MouseRoutable {
 			}
 			this.#hits.push({ line: rows.length, start: used, end: used + size, id });
 			used += size;
-			line += on ? theme.bold(theme.fg("accent", text)) : theme.fg("muted", text);
+			line += on ? theme.style("strong", theme.fg("accent", text)) : theme.fg("muted", text);
 		}
 		rows.push(line);
 		return rows;
 	}
 
-	routeMouse(event: SgrMouseEvent, line: number, col: number): void {
+	routeMouse(event: PanelPointer, line: number, col: number): void {
 		if (!event.leftClick) return;
 		const hit = this.#hits.find(cell => cell.line === line && col >= cell.start && col < cell.end);
 		if (hit) this.#toggle(hit.id);
@@ -154,9 +148,11 @@ class AgentControls implements MouseRoutable {
 	}
 
 	renderPopup(rowBudget: number): { title: string; rows: string[]; firstRow: number } {
-		// Reveal on resize as well as on cursor motion.
-		this.#popupViewport.reveal();
-		const { startIndex, endIndex } = this.#popupViewport.layout(POPUP_ROW_HEIGHTS, this.#selected!, rowBudget);
+		const theme = currentTheme();
+		const count = Math.max(0, rowBudget);
+		const startIndex = this.#popupStart = Math.max(0, Math.min(this.#selected!, POPUP_ROWS.length - count,
+			Math.max(this.#popupStart, this.#selected! - count + 1)));
+		const endIndex = Math.min(POPUP_ROWS.length, startIndex + count);
 		const rows: string[] = [];
 		for (let index = startIndex; index < endIndex; index++) {
 			const id = POPUP_ROWS[index]!;
@@ -165,8 +161,8 @@ class AgentControls implements MouseRoutable {
 					? t(`overlays.side_panel.order.${cfgSidebarAgentOrder.get(this.#host.settings)}`)
 					: `${this.#isOn(id) ? "[x]" : "[ ]"} ${t(`overlays.side_panel.filter_long.${id}`)}`;
 			const selected = index === this.#selected;
-			const text = `${selected ? theme.nav.selected : " "} ${label}`;
-			rows.push(selected ? theme.bold(theme.fg("accent", text)) : text);
+			const text = `${selected ? theme.symbols.symbol("nav.selected") : " "} ${label}`;
+			rows.push(selected ? theme.style("strong", theme.fg("accent", text)) : text);
 		}
 		return {
 			title: t("overlays.side_panel.filters_title") + uiProvenanceSuffix("features", "side-panel-filters", true),
@@ -183,9 +179,9 @@ class AgentControls implements MouseRoutable {
 	}
 
 	/** While the popup is open it reads every key: arrows (hjkl with Vim navigation) move, Space or Enter toggles, Esc, `f` or `q` close. */
-	handlePopupInput(data: string, keys: MenuKeyReader, popupFits: boolean): boolean {
+	handlePopupInput(data: KeyEvent, keys: MenuKeyReader, popupFits: boolean): boolean {
 		if (this.#selected === undefined) return false;
-		if (data === "f" || data === "q") {
+		if (data.id === "f" || data.id === "q") {
 			keys.reset();
 			this.closePopup();
 			return true;
@@ -241,7 +237,7 @@ class AgentControls implements MouseRoutable {
 	}
 }
 
-class AgentsContent implements MouseRoutable, SidePanelPointerAware {
+class AgentsContent {
 	readonly #host: AgentsSectionHost;
 	readonly #unsubscribe: () => void;
 	readonly #changes = new Map<string, StatusChange>();
@@ -303,7 +299,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		if (agents.length === 0) {
 			this.#hovered = undefined;
 			this.selection.finish();
-			return [theme.fg("muted", truncateToWidth(t("overlays.side_panel.no_agents_match"), width))];
+			return [currentTheme().fg("muted", truncateToWidth(t("overlays.side_panel.no_agents_match"), width))];
 		}
 		const focused = this.#host.focusedAgentId();
 		const short = shortModelSlugsFor(agents.map(({ ref }) => ({ ref, observed: this.#host.observed(ref.id) })));
@@ -368,13 +364,14 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 				? currentProgress.durationMs + Math.max(0, now - observed.progressAt)
 				: now - change.at
 			: (progress?.durationMs ?? ref.history?.metrics?.durationMs ?? change.at - ref.createdAt);
-		const name = agentColored(theme, ref.id, sanitizeDisplaySingleLine(ref.id));
-		const slug = modelChip(ref, observed, short)?.text;
+		const name = agentColored(currentTheme(), ref.id, sanitizeDisplaySingleLine(ref.id));
+		const theme = currentTheme();
+		const slug = hubModel(ref, observed, short)?.text;
 		const gutter = focused ? theme.fg("accent", "▍") : " ";
 		const model = slug ? theme.fg("muted", ` ${slug}`) : "";
 		const advisor =
 			ref.kind === "advisor" ? theme.fg("warning", ` ${t("overlays.agent_hub.read_only_badge_native")}`) : "";
-		const header = `${gutter}${statusGlyph(ref.status)} ${focused ? theme.bold(name) : name}${model}${advisor}`;
+		const header = `${gutter}${currentTheme().fg(STATUS_COLOR[ref.status], currentTheme().symbols.symbol(STATUS_SYMBOL[ref.status]))} ${focused ? theme.style("strong", name) : name}${model}${advisor}`;
 		const assignment =
 			progress?.assignment ?? observed?.description ?? progress?.task ?? (!running ? ref.activity : undefined);
 		const operation = agentOperation(ref, currentProgress);
@@ -396,7 +393,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		for (let row = start; row < lines.length; row++) {
 			const fitted = truncateToWidth(lines[row]!, width);
 			lines[row] = hovered
-				? theme.bgFill("selectedBg", fitted + " ".repeat(Math.max(0, width - visibleWidth(fitted))))
+				? selectedRow(fitted, width)
 				: fitted;
 		}
 	}
@@ -405,7 +402,7 @@ class AgentsContent implements MouseRoutable, SidePanelPointerAware {
 		return this.#target;
 	}
 
-	routeMouse(event: SgrMouseEvent, line: number): void {
+	routeMouse(event: PanelPointer, line: number): void {
 		const id = this.#rowIds[line];
 		if (event.motion) {
 			this.#setHovered(id);
@@ -528,7 +525,7 @@ export class AgentsSection implements SidePanelViewSection {
 		];
 	}
 
-	handleModeInput(data: string, keys: MenuKeyReader, popupFits: boolean): boolean {
+	handleModeInput(data: KeyEvent, keys: MenuKeyReader, popupFits: boolean): boolean {
 		return this.footer.handlePopupInput(data, keys, popupFits);
 	}
 

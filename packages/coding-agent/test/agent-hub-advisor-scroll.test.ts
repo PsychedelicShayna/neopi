@@ -1,5 +1,4 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
 /**
  * Regression: the fullscreen transcript viewer must align the header, body, and
  * footer on a single shared gutter. The transcript components carry their own
@@ -13,23 +12,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import { AgentTranscriptViewer } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
+import type { AgentHubRemote } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import {
-	getKittyGraphics,
-	ImageBudget,
-	ImageProtocol,
-	setKittyGraphics,
-	setTerminalImageProtocol,
-	TERMINAL,
-	type TUI,
-} from "@oh-my-pi/pi-tui";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-
+import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
+import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
+import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import type { TestTerminalOptions } from "@oh-my-pi/pi-tui/testing/terminal";
 
 const TS = new Date().toISOString();
 
@@ -43,7 +36,13 @@ function buildJsonl(): string {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	const lines = [
-		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" }),
+		JSON.stringify({
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "adv",
+			timestamp: TS,
+			cwd: "/tmp",
+		}),
 	];
 	lines.push(
 		JSON.stringify({
@@ -51,7 +50,13 @@ function buildJsonl(): string {
 			id: "u0",
 			parentId: null,
 			timestamp: TS,
-			message: { role: "user", synthetic: true, attribution: "agent", content: "### PROMPTMARKER", timestamp: 0 },
+			message: {
+				role: "user",
+				synthetic: true,
+				attribution: "agent",
+				content: "### PROMPTMARKER",
+				timestamp: 0,
+			},
 		}),
 	);
 	for (let i = 0; i < 40; i++) {
@@ -137,11 +142,17 @@ function messageLine(id: string, content: string): string {
 		id,
 		parentId: null,
 		timestamp: TS,
-		message: { role: "user", synthetic: true, attribution: "agent", content: `### ${content}`, timestamp: 0 },
+		message: {
+			role: "user",
+			synthetic: true,
+			attribution: "agent",
+			content: `### ${content}`,
+			timestamp: 0,
+		},
 	});
 }
 
-function makeViewer(file: string, remote?: AgentHubRemote, ui?: TUI) {
+function makeViewer(file: string, remote?: AgentHubRemote, images?: TestTerminalOptions["images"]): LayerTerminal {
 	const agents = new AgentRegistry();
 	agents.register({
 		id: "Main/advisor",
@@ -152,19 +163,31 @@ function makeViewer(file: string, remote?: AgentHubRemote, ui?: TUI) {
 		sessionFile: remote ? undefined : file,
 		status: "parked",
 	});
-	return new AgentTranscriptViewer({
+	const model = new AgentTranscriptViewerModel({
 		transcript: agentTranscriptSource,
 		agentId: "Main/advisor",
 		registry: agents,
-		ui: ui ?? ({ requestRender: () => {}, requestComponentRender: () => {} } as never),
-		cwd: "/tmp",
 		remote,
+		terminalRows: () => 24,
 		expandKeys: ["ctrl+o"],
 		hubKeys: ["ctrl+s"],
-		requestRender: () => {},
 		onClose: () => {},
 		onHubClose: () => {},
 	});
+	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), {
+		columns: 80,
+		rows: 24,
+		focusKind: "editor",
+		images,
+		capabilities: images ? { images: "kitty", cell: { w: 10, h: 10 } } : undefined,
+	});
+	return {
+		...viewer,
+		dispose() {
+			viewer.dispose();
+			model.dispose();
+		},
+	};
 }
 
 /** Leading-space count of a stripped line (its content gutter). */
@@ -173,7 +196,7 @@ function gutter(line: string): number {
 	return stripped.length - stripped.trimStart().length;
 }
 
-function withViewer(fn: (viewer: AgentTranscriptViewer) => void): void {
+function withViewer(fn: (viewer: LayerTerminal) => void): void {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
 	const file = path.join(dir, "__advisor.jsonl");
 	fs.writeFileSync(file, buildJsonl());
@@ -192,7 +215,13 @@ function renderSyntheticAssistant(usage?: { input: number; output: number }): st
 	fs.writeFileSync(
 		file,
 		[
-			JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: dir }),
+			JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "adv",
+				timestamp: TS,
+				cwd: dir,
+			}),
 			JSON.stringify({
 				type: "message",
 				id: "a0",
@@ -235,7 +264,6 @@ async function settleRemoteRefresh(): Promise<void> {
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
 });
 
 afterAll(() => {
@@ -243,23 +271,14 @@ afterAll(() => {
 });
 
 describe("AgentTranscriptViewer", () => {
-	let rowsDesc: PropertyDescriptor | undefined;
-
 	beforeEach(() => {
 		vi.useFakeTimers();
-		rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, "rows");
-		Object.defineProperty(process.stdout, "rows", { configurable: true, get: () => 24, set: () => {} });
 	});
 
 	afterEach(() => {
 		// A leaked fs spy would make the next test's sync first load recurse and fail.
 		vi.restoreAllMocks();
 		vi.useRealTimers();
-		if (rowsDesc) {
-			Object.defineProperty(process.stdout, "rows", rowsDesc);
-		} else {
-			Object.defineProperty(process.stdout, "rows", { configurable: true, value: undefined, writable: true });
-		}
 	});
 
 	it("aligns the title and body content on the same gutter", () => {
@@ -295,13 +314,25 @@ describe("AgentTranscriptViewer", () => {
 		for (let i = 0; i < 500; i++) bodyLines.push(`- SYNTHBODYMARKER line ${i}`);
 		const body = bodyLines.join("\n");
 		const jsonl = [
-			JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" }),
+			JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "adv",
+				timestamp: TS,
+				cwd: "/tmp",
+			}),
 			JSON.stringify({
 				type: "message",
 				id: "u0",
 				parentId: null,
 				timestamp: TS,
-				message: { role: "user", synthetic: true, attribution: "agent", content: body, timestamp: 0 },
+				message: {
+					role: "user",
+					synthetic: true,
+					attribution: "agent",
+					content: body,
+					timestamp: 0,
+				},
 			}),
 			JSON.stringify({
 				type: "message",
@@ -320,7 +351,13 @@ describe("AgentTranscriptViewer", () => {
 						cacheRead: 0,
 						cacheWrite: 0,
 						totalTokens: 2,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						cost: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							total: 0,
+						},
 					},
 					stopReason: "stop",
 					timestamp: 0,
@@ -362,6 +399,7 @@ describe("AgentTranscriptViewer", () => {
 				.map(l => Bun.stripANSI(l))
 				.join("\n");
 			viewer.handleInput("g");
+			expect(viewer.text(80)).not.toContain("PROMPTMARKER");
 			viewer.handleInput("g");
 			const atTop = viewer
 				.render(80)
@@ -378,29 +416,20 @@ describe("AgentTranscriptViewer", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-image-"));
 		const file = path.join(dir, "__advisor.jsonl");
 		fs.writeFileSync(file, buildImageJsonl());
-		const previousProtocol = TERMINAL.imageProtocol;
-		const previousGraphics = getKittyGraphics();
-		setTerminalImageProtocol(ImageProtocol.Kitty);
-		setKittyGraphics({ unicodePlaceholders: true });
-		const imageBudget = new ImageBudget(8, () => {});
-		const ui = {
-			imageBudget,
-			requestRender: () => {},
-			requestComponentRender: () => {},
-		} as unknown as TUI;
-		const viewer = makeViewer(file, undefined, ui);
+		let store: TerminalImages | undefined;
+		const viewer = makeViewer(file, undefined, caps => {
+			store = new TerminalImages({ capabilities: () => caps, placeholders: () => true, budget: 8 });
+			return store;
+		});
 		try {
-			imageBudget.beginPass();
 			const rendered = viewer.render(80).join("\n");
-			imageBudget.endPass();
-			expect(rendered).toContain("a=p,U=1");
+			const sequences = store?.takeSequences();
+			expect(sequences).toContain("a=t");
+			expect(sequences).toContain("a=p,U=1");
 			expect(rendered).toContain("\u{10eeee}");
-			expect(imageBudget.takeTransmits().join("")).toContain("a=t");
 		} finally {
 			viewer.dispose();
 			cfgTerminalShowImages.clearOverride(Settings.instance);
-			setKittyGraphics(previousGraphics);
-			setTerminalImageProtocol(previousProtocol);
 			removeSyncWithRetries(dir);
 		}
 	});
@@ -458,7 +487,13 @@ describe("AgentTranscriptViewer", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
 		const file = path.join(dir, "__advisor.jsonl");
 		const baseline = `${[
-			JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" }),
+			JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "adv",
+				timestamp: TS,
+				cwd: "/tmp",
+			}),
 			messageLine("base", "BASEMARK"),
 		].join("\n")}\n`;
 		fs.writeFileSync(file, baseline);
@@ -546,7 +581,10 @@ describe("AgentTranscriptViewer", () => {
 			chat: () => {},
 			kill: () => {},
 			revive: () => {},
-			readTranscript: async () => ({ text: header, newSize: Buffer.byteLength(header, "utf-8") }),
+			readTranscript: async () => ({
+				text: header,
+				newSize: Buffer.byteLength(header, "utf-8"),
+			}),
 		};
 		const viewer = makeViewer("", remote);
 		try {
@@ -734,7 +772,11 @@ describe("AgentTranscriptViewer", () => {
 			// statSync and the sentinel read. The 250ms poll must not throw.
 			vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike) => {
 				if (String(p) === file)
-					return { ...realStat, size: realStat.size + 200, mtimeMs: realStat.mtimeMs + 10 } as fs.Stats;
+					return {
+						...realStat,
+						size: realStat.size + 200,
+						mtimeMs: realStat.mtimeMs + 10,
+					} as fs.Stats;
 				throw new Error("unexpected stat");
 			}) as typeof fs.statSync);
 			vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike) => {

@@ -127,6 +127,21 @@ describe("RpcDictationBridge", () => {
 		expect(await bridge.stop()).toEqual({ text: "" });
 	});
 
+	test("operator takeover ends the capture once with its preview and ignores late provider text", async () => {
+		const { bridge, frames, controller } = harness();
+		await bridge.start("remote");
+		controller.target.commitVolatileText("first");
+		controller.target.setVolatileText(" second");
+		bridge.dispose("operator takeover");
+		controller.target.commitVolatileText("private");
+		controller.callbacks.onStateChange("idle");
+		bridge.dispose();
+		expect(frames.filter(frame => frame.type === "dictation_end")).toEqual([
+			{ type: "dictation_end", captureId: "remote", text: "first second", error: "operator takeover" },
+		]);
+		expect(frames.at(-1)?.type).toBe("dictation_end");
+	});
+
 	test("stop cancels a pending start before recording and releases the microphone slot", async () => {
 		const controller = new FakeController();
 		controller.pendingStart = true;

@@ -878,6 +878,8 @@
 "cli.commands.autoresearch.dashboard.vs_baseline_run" = " vs. referencia · ejecución #{run}"
 "cli.commands.debug.logs.back_to_list" = "Esc volver a la lista"
 "cli.commands.debug.logs.controls" = "Esc cerrar · Ctrl-c copiar · Space expandir/contraer · Shift-↑/↓ seleccionar · Ctrl-a todo · o anteriores · Ctrl-p pid · / buscar · ? ayuda"
+"cli.commands.debug.logs.direct_controls" = "Esc borrar/cerrar · Ctrl-c copiar · Shift-↑/↓ seleccionar · Ctrl-a todo · Ctrl-o anteriores · Ctrl-p pid"
+"cli.commands.debug.logs.direct_status" = "Escribe para filtrar · Esc borra el filtro antes de cerrar"
 "cli.commands.debug.logs.copied_many" = "Se copiaron {count} entradas de registro"
 "cli.commands.debug.logs.copied_one" = "Se copió {count} entrada de registro"
 "cli.commands.debug.logs.copy" = "Copiar"

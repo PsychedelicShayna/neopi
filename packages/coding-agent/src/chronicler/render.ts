@@ -1,7 +1,7 @@
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isUserInvokedSkillPrompt } from "@oh-my-pi/pi-tui/chat/messages";
-import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { isUserInvokedSkillPrompt } from "../session/transcript/messages";
+import { textContent } from "../session/transcript/transcript-entry";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
 import { ADVISOR_RENDER_OPTIONS } from "../advisor/delta-split";

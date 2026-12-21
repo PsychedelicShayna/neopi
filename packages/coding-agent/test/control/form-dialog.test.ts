@@ -1,10 +1,9 @@
 import { expect, test, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
-import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
+import { nativeShell } from "../helpers/native-shell";
+import { AppFrame } from "../../src/modes/interactive/frame";
+import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -135,29 +134,18 @@ test.each([
 		}),
 	});
 	const host = new ControlHost({ session, role: "tui", dir: dir.path(), tmuxPane: null });
-	const editor = new CustomEditor(getEditorTheme());
-	const editorContainer = new Container();
-	const askContainer = new Container();
-	editorContainer.addChild(editor);
-	let focused: Component = editor;
-	const requestRender = vi.fn();
+	const frame = new AppFrame({ version: "test", shape: "box", quiet: true });
+	const { shell, composer } = frame;
+	shell.setHome(composer.field);
+	shell.focus(composer.field);
+	await using pane = await nativeShell(shell);
+	const askSlot = shell.dock.slot("ask");
 	const ui = new ExtensionUiController({
-		session,
+		session, shell, composer, hud: frame.hud,
 		settings: session.settings,
-		configureDialogEditor: (input: CustomEditor) => {
-			input.requestRender = requestRender;
-		},
+		keybindings: KeybindingsManager.inMemory(),
+		dialogVim: () => undefined,
 		sessionManager: manager,
-		editor,
-		editorContainer,
-		askContainer,
-		ui: {
-			getFocused: () => focused,
-			setFocus: (component: Component) => {
-				focused = component;
-			},
-			requestRender,
-		},
 		setToolUIContext: () => {},
 		syncComposerShape: () => {},
 		syncExtensionLinks: () => {},
@@ -207,25 +195,25 @@ test.each([
 
 		await Promise.all(clients.map(client => client.request({ type: "state" })));
 		expect(frames.map(seen => seen.length)).toEqual([0, mirror ? 1 : 0]);
-		expect(askContainer.children).toHaveLength(1);
+		expect(askSlot.occupied()).toBe(true);
 		if (historical) expect(model.calls).toHaveLength(0);
 		if (action !== "reply") {
 			expect(ui.focusAsk()).toBe(true);
-			const dialog = askContainer.children[0];
-			if (!(dialog instanceof HtmlFormDialog)) throw new Error("Expected the pane form");
-			dialog.handleInput("\x1b[B");
-			dialog.handleInput(" ");
-			expect(dialog.data()).toEqual({ name: "Draft" });
+			const list = pane.node("list", "f0");
+			const draft = pane.node("item", "o1");
+			pane.send({ ev: "select", sf: pane.sf, id: list.id, item: draft.id });
+			pane.send({ ev: "activate", sf: pane.sf, id: list.id, item: draft.id });
+			expect(pane.node("list", "f0").p.selected).toBe(draft.id);
 		}
 		if (action === "caller aborts with an edited pane") {
 			caller.abort();
 			expect(await result.promise).toBeUndefined();
 			expect(onAbandon).toHaveBeenCalledTimes(1);
-			expect(onAbandon).toHaveBeenCalledWith({ data: { name: "Draft" }, notes: [] });
+			expect(onAbandon).toHaveBeenCalledWith({ data: { name: "Draft" } });
 		} else if (mirror) {
 			const { id } = frames[1][0];
 			await a.request({ type: "extension_ui_response", id, cancelled: true });
-			expect(askContainer.children).toHaveLength(1);
+			expect(askSlot.occupied()).toBe(true);
 			await b.request({ type: "extension_ui_response", id, data: { name: "Ada" } });
 			expect(await result.promise).toEqual({ data: { name: "Ada" } });
 			expect(onAbandon).not.toHaveBeenCalled();
@@ -243,7 +231,7 @@ test.each([
 				}),
 			);
 		}
-		expect(askContainer.children).toHaveLength(0);
+		expect(askSlot.occupied()).toBe(false);
 	} finally {
 		release.resolve();
 		ui.cancelAsk();

@@ -1,7 +1,7 @@
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { THINKING_CHOICES, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import type { Model, ModelVariantRequestOverrides } from "@oh-my-pi/pi-catalog/types";
-import type { HubModelVariantField } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import type { HubModelVariantField } from "../modes/view-model/overlays/model-hub";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	cfgCompactionThresholdPercent,

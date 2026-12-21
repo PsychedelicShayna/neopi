@@ -1,0 +1,126 @@
+/**
+ * Rewind's terminal look (the `omp.rewind.bar` row): the transcript
+ * selectors' screen (`./transcript-view`) headed `↶ Rewind · pick the point
+ * to continue from`, the outlined turn boxed in the accent, then the counter
+ * and key hints (after the filter field while filtering).
+ *
+ * A turn with sibling branches splits the rest of the branch into columns,
+ * one per branch (the current path first) under a `⑂ n/m · label` head; the
+ * column ←/→ moved into has the accent head.
+ */
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { termOf } from "../panels/common";
+import { caretField } from "./common";
+import { type Lane, type LaneItem, laneRows, transcriptScreen } from "./transcript-view";
+
+/** One branch of a fork, drawn as a column. */
+export type RewindLookColumn = {
+	/** What the head names the branch by (`current` for the current path). */
+	readonly label: string;
+	/** The column ←/→ moved into. */
+	readonly active: boolean;
+	readonly turns: readonly LaneItem[];
+};
+
+/** The look's term facts. */
+export type RewindLookTerm = {
+	/** Turns drawn across the whole width. */
+	readonly turns: readonly LaneItem[];
+	/** Branches diverging after `turns`, side by side; none when the outlined turn has no siblings. */
+	readonly columns: readonly RewindLookColumn[];
+	/** Shown instead of the turns (a filter matching nothing). */
+	readonly empty?: string;
+	readonly counter: { readonly t: string; readonly s: string };
+	readonly filter?: { readonly text: string; readonly cursor: number };
+	readonly editing: boolean;
+	/** What ←/→ move between: user turns, or a fork's branches. */
+	readonly sideLabel: string;
+	/** Screen rows when the layer allots no height. */
+	readonly rows?: number;
+	readonly top?: number;
+	measure?(start: number, count: number): void;
+};
+
+/** Cells between branch columns. */
+const COLUMN_GAP = 2;
+/** Narrowest branch column. */
+const MIN_COLUMN = 24;
+
+/** Branch columns in `width` cells: a head row per column, a blank row, then the columns side by side. */
+function forkRows(cx: PaintContext, columns: readonly RewindLookColumn[], width: number): Lane {
+	const theme = cx.theme;
+	const count = columns.length;
+	const column = Math.max(MIN_COLUMN, Math.floor((width - COLUMN_GAP) / 2));
+	const stride = column + COLUMN_GAP;
+	const active = Math.max(0, columns.findIndex(branch => branch.active));
+	const end = Math.max(0, count * stride - COLUMN_GAP - width);
+	const left = Math.min(end, Math.max(0, Math.round(active * stride - (width - column) / 2)));
+	const first = Math.floor(left / stride);
+	const visible = columns.slice(first, Math.ceil((left + width) / stride));
+	const gap = " ".repeat(COLUMN_GAP);
+	const join = (cells: readonly string[]): string => {
+		const line = cells.map(cell => truncate(cell, column, "", true)).join(gap);
+		const offset = left - first * stride;
+		return sliceColumns(line, offset, offset + width);
+	};
+	const rows: string[] = [];
+	if (count > 2) {
+		const ascii = theme.symbols.preset === "ascii";
+		const edge = ascii ? "..." : "…";
+		const dots = columns.map((_, index) => index === active
+			? theme.style("accent", ascii ? "*" : "◉")
+			: theme.style("dim", ascii ? "o" : "○"));
+		const rail = (left > 0 ? edge + " " : "") + dots.join(" ") + (left < end ? " " + edge : "");
+		rows.push(" ".repeat(Math.max(0, Math.floor((width - visibleWidth(rail)) / 2))) + rail, "");
+	}
+	const heads = visible.map((branch, index) =>
+		` ${theme.style(branch.active ? "accent" : "dim", `⑂ ${first + index + 1}/${count}  ·  ${branch.label}`)}`,
+	);
+	rows.push(join(heads), "");
+	const offset = rows.length;
+	const lanes = visible.map(branch => laneRows(cx, branch.turns, column, "accent"));
+	const height = Math.max(0, ...lanes.map(lane => lane.rows.length));
+	for (let row = 0; row < height; row++) rows.push(join(lanes.map(lane => lane.rows[row] ?? "")));
+	const outline = lanes[active - first]?.outline;
+	return { rows, outline: outline && [outline[0] + offset, outline[1] + offset] };
+}
+
+function paintRewind(node: UiNode, cx: PaintContext): Block {
+	const term = termOf<RewindLookTerm>(node);
+	const theme = cx.theme;
+	const width = cx.width;
+	if (!term.turns || !term.columns || !term.counter || !term.sideLabel || width < 8) return { rows: [] };
+	const counter = theme.style(term.counter.s, term.counter.t);
+	const hints = term.editing
+		? "⏎ apply filter  ⎋ cancel edit"
+		: term.filter
+		? `↑/↓ step  ←/→ ${term.sideLabel}  f edit  ⏎ rewind  ⎋ show all`
+		: `↑/↓ step  ←/→ ${term.sideLabel}  f filter  ⏎ rewind  ⌃O expand  ⎋ cancel`;
+	const status = `${counter}  ${theme.style("dim", hints)}`;
+	const footer = term.filter
+		? `${term.editing ? caretField(theme, ` ${theme.style("accent", "filter:")} `, term.filter.text, term.filter.cursor, width) : ` filter: ${term.filter.text}`}  ${status}`
+		: ` ${status}`;
+
+	let body: Lane;
+	const spans: [number, number][] = [];
+	if (term.empty !== undefined) body = { rows: [theme.style("muted", `  ${term.empty}`)] };
+	else {
+		const lane = laneRows(cx, term.turns, width - 1, "accent", (start, end) => spans.push([start, end]));
+		const fork = term.columns.length > 0 ? forkRows(cx, term.columns, width - 1) : undefined;
+		const offset = lane.rows.length;
+		body = {
+			rows: fork ? [...lane.rows, ...fork.rows] : lane.rows,
+			outline: lane.outline ?? (fork?.outline && [fork.outline[0] + offset, fork.outline[1] + offset]),
+		};
+	}
+	const head = ` ↶ ${theme.style("strong", "Rewind")} · ${theme.style("dim", "pick the point to continue from")}`;
+	return transcriptScreen(node, cx, { head, body: { ...body, top: term.top, window: (start, end) => {
+		let count = 0;
+		for (const [a, b] of spans) if (a < end && b > start && b > a) count++;
+		term.measure?.(start, count);
+	} }, footer, rows: term.rows });
+}
+
+defineRolePainter("row", "omp.rewind.bar", paintRewind);

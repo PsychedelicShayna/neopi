@@ -17,13 +17,15 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 describe("InteractiveMode pre-quit extension gate", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let mode: InteractiveMode;
+	let term: ModeTerminal;
 	let session: AgentSession;
 	let beforeShutdown: ExtensionHandler<SessionBeforeShutdownEvent, SessionBeforeShutdownResult>;
 	let attempts: number;
@@ -92,13 +94,15 @@ describe("InteractiveMode pre-quit extension gate", () => {
 			modelRegistry,
 			extensionRunner: runner,
 		});
-		mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = vi.fn();
-		mode.ui.terminal.drainInput = async () => {};
+		// The prompts run on the shell: keys reach them through the terminal.
+		term = createModeTerminal();
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		vi.spyOn(postmortem, "exitProcess").mockImplementation(() => {
 			throw new Error("Unexpected forced process exit");
 		});
-		vi.spyOn(postmortem, "quit").mockImplementation(async () => {
+		vi.spyOn(postmortem, "quit").mockImplementation(async (_code, options) => {
+			await options?.beforeExit?.();
 			quitCalled.resolve();
 		});
 		await mode.initHooksAndCustomTools();
@@ -106,6 +110,8 @@ describe("InteractiveMode pre-quit extension gate", () => {
 
 	afterEach(async () => {
 		mode.stop();
+		await mode.shell.stop();
+		term.dispose();
 		await session.dispose();
 		vi.restoreAllMocks();
 		authStorage.close();
@@ -128,8 +134,8 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		expect(postmortem.quit).not.toHaveBeenCalled();
 		const prompt = mode.hookInput;
 		if (!prompt) throw new Error("metadata input was not presented");
-		prompt.handleInput("reached");
-		prompt.handleInput("\r");
+		term.type("reached");
+		term.press("enter");
 		await quitting;
 		expect(metadataAtShutdown).toEqual({ goal: "reached" });
 		expect(session.isDisposed).toBe(true);
@@ -148,14 +154,20 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		};
 		const quitting = mode.shutdown();
 		await entered.promise;
-		const prompt = mode.hookInput;
-		if (!prompt) throw new Error("metadata input was not presented");
-		expect(mode.ui.getFocused()).toBe(prompt);
-		for (const key of ["a", "b", "\x1b[D", "\x1b[3~", "c", "\x1b[D", "\x04"]) mode.ui.injectDebugInput(key);
-		expect(mode.ui.getFocused()).toBe(prompt);
+		const prompt = mode.shell.focused();
+		expect(prompt?.kind).toBe("input");
+		const menu = vi.spyOn(mode, "showAgentMenu");
+		term.type("ab");
+		term.press("left");
+		term.press("delete");
+		term.type("c");
+		term.press("left");
+		term.press("ctrl+d");
+		expect(mode.shell.focused()).toBe(prompt);
+		expect(menu).not.toHaveBeenCalled();
 		expect(postmortem.exitProcess).not.toHaveBeenCalled();
 		expect(session.isDisposed).toBe(false);
-		mode.ui.injectDebugInput("\r");
+		term.press("enter");
 		await quitting;
 		expect(answer).toBe("a");
 		expect(laterHandlers).toBe(1);
@@ -174,7 +186,7 @@ describe("InteractiveMode pre-quit extension gate", () => {
 		};
 		const quitting = mode.shutdown();
 		await entered.promise;
-		mode.ui.injectDebugInput("\x03");
+		term.press("ctrl+c");
 		await quitting;
 		expect(mode.isShuttingDown).toBe(false);
 		expect(session.isDisposed).toBe(false);
@@ -204,7 +216,7 @@ describe("InteractiveMode pre-quit extension gate", () => {
 			"an explicit Shutdown Agent selection",
 			(m: InteractiveMode): void => {
 				m.handleCtrlD();
-				m.ui.getFocused()?.handleInput?.("\r");
+				term.press("enter");
 			},
 		],
 		["a fatal close", (m: InteractiveMode): void => void m.shutdown({ cancellable: false })],

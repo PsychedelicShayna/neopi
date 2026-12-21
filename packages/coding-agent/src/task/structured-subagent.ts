@@ -9,7 +9,7 @@ import * as os from "node:os";
 import path from "node:path";
 import { $env, Snowflake } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset, compilePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
 	resolveAgentModelSelection,
@@ -39,12 +39,8 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID, type SubagentTranscriptSelection } from "../registry/agent-registry";
 import { journalCompletion } from "../session/model-usage-journal";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	type TaskEffort,
-	parseConfiguredThinkingLevel,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, type TaskEffort, parseConfiguredThinkingLevel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
@@ -83,7 +79,7 @@ import type {
 	StructuredSubagentOutput,
 	StructuredSubagentSchemaMode,
 	StructuredSubagentSchemaSource,
-} from "@oh-my-pi/pi-tui/tools/task";
+} from "./task-details";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
 import { pinSessionDefinitionsRoot } from "./session-definitions";

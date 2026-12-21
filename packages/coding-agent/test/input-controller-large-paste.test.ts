@@ -1,39 +1,43 @@
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
 /**
- * Large-paste menu: when a paste reaches the configured `paste.largeMenuThreshold` line count,
- * the editor's `onLargePaste` hook routes through `InputController.handleLargePaste`, which offers
- * to attach the text as an `<attachment>` block, save it to a `local://` file, or paste it inline.
- * Below the threshold (or when disabled) the editor keeps its default collapse-to-`[Paste]`-marker behavior.
+ * Large-paste menu: a marker-sized paste into the composer routes through
+ * `InputController.handleLargePaste`; once it reaches the configured `paste.largeMenuThreshold`
+ * line count the menu offers to attach the text as an `<attachment>` block, save it to a
+ * `local://` file, or paste it inline. Below the threshold (or when disabled) the paste is staged
+ * as a text-attachment chip.
  */
 
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import {
+	getKeybindings,
+	KeybindingsManager,
+	setKeybindings,
+} from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { Composer } from "../src/ui/composer/composer";
+import { createInputHarness } from "./helpers/input-harness";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import { key, sendKey } from "./ui/composer/harness";
 
-function createContext(options?: {
-	threshold?: number;
-	choice?: string;
-	artifactsDir?: string;
-	editor?: InteractiveModeContext["editor"];
-}) {
-	const insertTextAttachment = vi.fn();
-	const insertText = vi.fn();
-	const pasteText = vi.fn();
-	const requestRender = vi.fn();
+function createContext(options?: { threshold?: number; choice?: string; artifactsDir?: string }) {
+	const composer = new Composer();
+	const insertTextAttachment = vi.spyOn(composer, "insertTextAttachment");
+	const insertText = vi.spyOn(composer, "insertText");
 	const showStatus = vi.fn();
 	const showError = vi.fn();
 	const showHookSelector = vi.fn(async (_title: string, _options: unknown, _dialog?: unknown) => options?.choice);
+	const input = createInputHarness();
 	const ctx = {
-		editor:
-			options?.editor ??
-			({ insertTextAttachment, insertText, pasteText } as unknown as InteractiveModeContext["editor"]),
-		ui: { requestRender } as unknown as InteractiveModeContext["ui"],
+		composer,
+		...input.context,
+		keybindings: KeybindingsManager.inMemory(),
+		replMode: { active: false },
+		sidePanel: { docked: false, fullscreenActive: false },
 		settings: Settings.isolated({ "paste.largeMenuThreshold": options?.threshold ?? 100 }),
 		sessionManager: {
 			getCwd: () => process.cwd(),
@@ -46,9 +50,26 @@ function createContext(options?: {
 	} as unknown as InteractiveModeContext;
 	const controller = new InputController(ctx);
 	return {
+		ctx,
+		input,
+		composer,
 		controller,
-		spies: { insertTextAttachment, insertText, pasteText, requestRender, showStatus, showError, showHookSelector },
+		spies: { insertTextAttachment, insertText, showStatus, showError, showHookSelector },
 	};
+}
+
+/** Install the controller's input hooks with the composer focused. */
+function wireInput(ctx: InteractiveModeContext, controller: InputController, composer: Composer): void {
+	Object.assign(ctx, {
+		shell: { focused: () => composer.field, host: undefined, overlays: { open: () => false } },
+		keybindings: KeybindingsManager.inMemory(),
+		session: { extensionRunner: undefined, prewarmModelConnection: () => {} },
+		dictationSpaceHold: () => undefined,
+		noteLiveComposerActivity: vi.fn(),
+		syncIdleMaintenanceView: () => {},
+		updateEditorBorderColor: () => {},
+	});
+	controller.setupKeyHandlers();
 }
 
 afterEach(() => {
@@ -83,6 +104,21 @@ describe("InputController.handleLargePaste gate", () => {
 		expect(spies.insertTextAttachment).not.toHaveBeenCalled();
 	});
 
+	it("routes a threshold-sized paste into the composer through the menu once its read is in", async () => {
+		const { ctx, input, controller, composer, spies } = createContext({ threshold: 100 });
+		const menu = vi.spyOn(controller, "presentLargePasteMenu").mockResolvedValue();
+		wireInput(ctx, controller, composer);
+		const payload = Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n");
+
+		expect(input.paste(ctx, payload)).toBe("intercepted");
+		expect(menu).not.toHaveBeenCalled();
+		await Promise.resolve();
+
+		expect(menu).toHaveBeenCalledWith(payload, 100);
+		expect(spies.insertTextAttachment).not.toHaveBeenCalled();
+		expect(composer.text()).toBe("");
+	});
+
 	// The submit key shares the paste's terminal read (automation, batched
 	// reads). Opening the menu would leave the composer idle with the Enter
 	// consumed by the menu, so the paste is staged synchronously and the queued
@@ -91,34 +127,64 @@ describe("InputController.handleLargePaste gate", () => {
 		["legacy \\r", "\r"],
 		["kitty CSI-u", "\x1b[13u"],
 	] as const) {
-		it(`stages and submits a threshold-sized paste when Enter (${label}) shares the burst`, () => {
-			const editor = new CustomEditor(getEditorTheme());
-			const { controller, spies } = createContext({ threshold: 100, editor });
-			editor.onLargePaste = (text, lineCount, options) => controller.handleLargePaste(text, lineCount, options);
+		it(`stages and submits a threshold-sized paste when Enter (${label}) shares the burst`, async () => {
+			const { ctx, input, controller, composer, spies } = createContext({ threshold: 100 });
+			wireInput(ctx, controller, composer);
 			const submitted = vi.fn();
-			editor.onSubmit = submitted;
-			const payload = Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n");
-
-			editor.handleInput(`\x1b[200~${payload}\x1b[201~${enter}`);
-
+			composer.onSubmit = submitted;
+			const payload = Array.from({ length: 100 }, (_, i) => String(i)).join("\n");
+			for (const event of decodeInput("\x1b[200~" + payload + "\x1b[201~" + enter, { kitty: true })) input.dispatch(ctx, event);
+			await Promise.resolve();
 			expect(spies.showHookSelector).not.toHaveBeenCalled();
-			expect(submitted).toHaveBeenCalledWith(payload);
+			expect(submitted.mock.calls.map(call => call[0].trimEnd())).toEqual([payload]);
 		});
 	}
 
-	it("still presents the menu when a non-submit key shares the burst", () => {
-		const editor = new CustomEditor(getEditorTheme());
-		const { controller, spies } = createContext({ threshold: 100, editor });
-		editor.onLargePaste = (text, lineCount, options) => controller.handleLargePaste(text, lineCount, options);
+	it("still presents the menu when a non-submit key shares the burst", async () => {
+		const { ctx, input, controller, composer, spies } = createContext({ threshold: 12 });
+		wireInput(ctx, controller, composer);
 		const submitted = vi.fn();
-		editor.onSubmit = submitted;
-		const payload = Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n");
-
-		editor.handleInput(`\x1b[200~${payload}\x1b[201~x`);
-
+		composer.onSubmit = submitted;
+		const payload = Array.from({ length: 15 }, (_, i) => String(i)).join("\n");
+		for (const event of decodeInput("\x1b[200~" + payload + "\x1b[201~x")) {
+			if (input.dispatch(ctx, event) === "unhandled" && event.type === "key" && event.key.text) composer.insertText(event.key.text);
+		}
+		await Promise.resolve();
 		expect(spies.showHookSelector).toHaveBeenCalledTimes(1);
 		expect(submitted).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("x");
+		expect(composer.text()).toBe("x");
+	});
+
+	it("a remapped submit delivered with a large paste sends the pasted text instead of opening its menu", async () => {
+		const previous = getKeybindings();
+		const { ctx, input, controller, composer, spies } = createContext({ threshold: 12 });
+		wireInput(ctx, controller, composer);
+		ctx.keybindings.setUserBindings({ "tui.input.submit": "f4" });
+		setKeybindings(ctx.keybindings);
+		try {
+			const sent: string[] = [];
+			composer.onSubmit = text => sent.push(text);
+			const text = Array.from({ length: 15 }, (_, i) => `line ${i}`).join("\n");
+			input.paste(ctx, text);
+			input.press(ctx, "f4", { afterPaste: true });
+			await Promise.resolve();
+			expect(sent.map(draft => draft.trimEnd())).toEqual([text]);
+			expect(spies.showHookSelector).not.toHaveBeenCalled();
+		} finally {
+			setKeybindings(previous);
+		}
+	});
+
+	it("leaves a short paste to the composer", () => {
+		const { ctx, input, controller, composer, spies } = createContext({ threshold: 100 });
+		const menu = vi.spyOn(controller, "presentLargePasteMenu").mockResolvedValue();
+		wireInput(ctx, controller, composer);
+
+		expect(input.paste(ctx, "short")).toBe("composer");
+
+		expect(menu).not.toHaveBeenCalled();
+		expect(spies.showHookSelector).not.toHaveBeenCalled();
+		expect(composer.text()).toBe("short");
 	});
 });
 
@@ -132,17 +198,16 @@ describe("InputController.presentLargePasteMenu actions", () => {
 	});
 
 	it("recalls and submits the wrapped expansion rather than only the chip preview", async () => {
-		const editor = new CustomEditor(getEditorTheme());
-		const { controller } = createContext({ choice: "wrapped", editor });
+		const { controller, composer } = createContext({ choice: "wrapped" });
 		await controller.presentLargePasteMenu("line one\nline two", 2);
-		editor.clearDraftForRecall();
-		editor.addToHistory("intervening prompt");
-		editor.handleInput("\x1b[A");
-		editor.handleInput("\x1b[A");
+		composer.clearDraft();
+		composer.addToHistory("intervening prompt");
+		sendKey(composer.node, composer.field, key("\x1b[A"));
+		sendKey(composer.node, composer.field, key("\x1b[A"));
 		const submitted = vi.fn();
-		editor.onSubmit = submitted;
-		editor.handleInput("\r");
-		expect(submitted).toHaveBeenCalledWith("<attachment>\nline one\nline two\n</attachment>");
+		composer.onSubmit = submitted;
+		composer.submit();
+		expect(submitted.mock.calls[0]?.[0].trim()).toBe("<attachment>\nline one\nline two\n</attachment>");
 	});
 
 	it("pastes inline when explicitly selected", async () => {
@@ -197,18 +262,17 @@ describe("InputController.presentLargePasteMenu file attachment", () => {
 
 	it("recalls a paste-file reference without deleting or overwriting its content", async () => {
 		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-paste-recall-"));
-		const editor = new CustomEditor(getEditorTheme());
-		const { controller } = createContext({ choice: "file", artifactsDir: dir, editor });
+		const { controller, composer } = createContext({ choice: "file", artifactsDir: dir });
 		await controller.presentLargePasteMenu("first file\nsecond line", 2);
-		editor.clearDraftForRecall();
+		composer.clearDraft();
 		await controller.presentLargePasteMenu("another paste", 1);
-		editor.clearDraftForRecall();
-		editor.handleInput("\x1b[A");
-		editor.handleInput("\x1b[A");
+		composer.clearDraft();
+		sendKey(composer.node, composer.field, key("\x1b[A"));
+		sendKey(composer.node, composer.field, key("\x1b[A"));
 		const submitted = vi.fn();
-		editor.onSubmit = submitted;
-		editor.handleInput("\r");
-		expect(submitted).toHaveBeenCalledWith("local://paste-1.md");
+		composer.onSubmit = submitted;
+		composer.submit();
+		expect(submitted.mock.calls[0]?.[0].trimEnd()).toBe("local://paste-1.md");
 		expect(await Bun.file(path.join(dir, "local", "paste-1.md")).text()).toBe("first file\nsecond line");
 		expect(await Bun.file(path.join(dir, "local", "paste-2.md")).text()).toBe("another paste");
 	});

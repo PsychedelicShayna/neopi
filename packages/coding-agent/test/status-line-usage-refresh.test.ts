@@ -2,53 +2,79 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-tui/overlays/codex-reset-fireworks";
-import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
-import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
+import { statusLineHost } from "../src/modes/status-line-host";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { cfgTuiCodexResetFireworks } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/codex-reset-fireworks";
+import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
-import { cfgTuiCodexResetFireworks } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { disposeStatusLines, lineText, statusLine, statusSession } from "./helpers/session-status-line";
 
 async function flushMicrotasks(): Promise<void> {
-	await Promise.resolve();
-	await Promise.resolve();
+	for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+/** The status line waits this long after a paint before it fetches usage (startup paints first). */
+const FETCH_DELAY_MS = 1_500;
+
+/** The interactive status line over `session`, driven the way its host drives it. */
+class StatusLineComponent {
+	readonly line: SessionStatusLine;
+
+	constructor(session: AgentSession) {
+		this.line = statusLine(session);
+	}
+
+	/** A session event and the repaint after it: reading the facts starts a due usage fetch. */
+	refreshUsageInBackground(): void {
+		this.line.refresh();
+		this.line.facts();
+	}
+
+	getTopBorder(width: number): { content: string } {
+		return { content: lineText(this.line, width) };
+	}
+
+	updateSettings(settings: Partial<StatusLineSettings>): void {
+		this.line.previewSettings(settings);
+	}
+
+	setResetExpiryNoticeHandler(handler: (notice: string) => void): void {
+		this.line.onResetExpiryNotice = handler;
+	}
+
+	setCodexResetFireworksHandler(handler: (event: CodexResetFireworksEvent) => void): void {
+		this.line.onCodexResetFireworks = handler;
+	}
+
+	setSession(session: AgentSession, focusedAgentId?: string): void {
+		this.line.setSession(session, focusedAgentId);
+	}
+
+	dispose(): void {
+		this.line.dispose();
+	}
 }
 
 function makeSession(
 	fetchUsageReports: (signal?: AbortSignal) => Promise<unknown>,
 	getSessionId: () => string = () => "conversation-1",
 ): AgentSession {
-	const messages: unknown[] = [];
-	return {
+	const model = {
+		id: "model",
+		provider: "anthropic",
+		contextWindow: 200_000,
+		input: ["text"],
+	};
+	return statusSession({
 		fetchUsageReports,
-		messages,
-		state: { messages, model: { contextWindow: 200_000 } },
-		model: { contextWindow: 200_000 },
-		isStreaming: false,
-		isFastModeActive: () => false,
-		sessionManager: {
-			getUsageStatistics: () => ({
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				orchestrationInput: 0,
-				orchestrationOutput: 0,
-				orchestrationCacheRead: 0,
-				premiumRequests: 0,
-				cost: 0,
-			}),
-			getSessionName: () => "test",
-			getSessionId,
-		},
-		getAsyncJobSnapshot: () => ({ running: [] }),
-		getContextUsage: () => undefined,
-		contextUsageRevision: 0,
-	} as unknown as AgentSession;
+		state: { messages: [], model },
+		model,
+		sessionManager: { getSessionName: () => "test", getSessionId },
+	}) as unknown as AgentSession;
 }
 
 function usageReport(percent: number): unknown[] {
@@ -122,7 +148,10 @@ function codexUsageReport(
 						label: "7d",
 						resetsAt: state.sevenDayResetAt,
 					},
-					amount: { unit: "percent", usedFraction: state.sevenDayPercent / 100 },
+					amount: {
+						unit: "percent",
+						usedFraction: state.sevenDayPercent / 100,
+					},
 				},
 			],
 		},
@@ -131,7 +160,11 @@ function codexUsageReport(
 
 function makeCodexSession(
 	fetchUsageReports: (signal?: AbortSignal) => Promise<unknown>,
-	resolveActiveIdentity: () => { accountId: string; email?: string; orgId?: string } = () => ({
+	resolveActiveIdentity: () => {
+		accountId: string;
+		email?: string;
+		orgId?: string;
+	} = () => ({
 		accountId: "account-1",
 		email: "codex@example.com",
 	}),
@@ -139,12 +172,16 @@ function makeCodexSession(
 ): AgentSession {
 	const session = makeSession(fetchUsageReports, getSessionId) as unknown as Record<string, unknown>;
 	session.sessionId = "session-1";
-	session.state = {
-		messages: [],
-		model: { contextWindow: 200_000, provider: "openai-codex" },
+	const model = {
+		id: "gpt-5",
+		contextWindow: 200_000,
+		provider: "openai-codex",
+		input: ["text"],
 	};
-	session.model = { contextWindow: 200_000, provider: "openai-codex" };
+	session.state = { messages: [], model };
+	session.model = model;
 	session.modelRegistry = {
+		isUsingSubscription: () => false,
 		authStorage: {
 			oauth: { identity: resolveActiveIdentity },
 		},
@@ -155,7 +192,7 @@ function makeCodexSession(
 async function refreshUsage(component: StatusLineComponent, advanceMs = 0): Promise<void> {
 	if (advanceMs > 0) vi.advanceTimersByTime(advanceMs);
 	component.refreshUsageInBackground();
-	vi.advanceTimersByTime(0);
+	vi.advanceTimersByTime(FETCH_DELAY_MS);
 	await flushMicrotasks();
 }
 
@@ -163,24 +200,25 @@ function plain(text: string): string {
 	return stripVTControlCharacters(text);
 }
 
-describe("StatusLineComponent usage refresh", () => {
+describe("status line usage refresh", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		await initTheme();
 		vi.useFakeTimers();
 	});
 
 	afterEach(() => {
+		disposeStatusLines();
 		vi.useRealTimers();
 		resetSettingsForTest();
 	});
 
 	it("keeps provider bars and the shared fetch cadence across model switches", async () => {
 		const session = makeSession(async () => usageReport(10));
-		session.state.model = { ...session.state.model!, provider: "anthropic", id: "first" };
+		const state = session.state as { model: { provider: string; id: string } };
+		state.model = { ...state.model, provider: "anthropic", id: "first" };
 		const fetch = vi.spyOn(statusLineHost, "fetchUsageReports");
-		const component = new StatusLineComponent(session, statusLineHost);
+		const component = new StatusLineComponent(session);
 		component.updateSettings({
 			preset: "custom",
 			leftSegments: ["usage:anthropic:5h"],
@@ -191,8 +229,8 @@ describe("StatusLineComponent usage refresh", () => {
 			expect(plain(component.getTopBorder(120).content)).toContain("AN 5h …");
 			await refreshUsage(component);
 			expect(plain(component.getTopBorder(120).content)).toContain("AN 5h 10% now");
-			session.state.model = { ...session.state.model!, provider: "openai-codex", id: "second" };
-			component.invalidate();
+			state.model = { ...state.model, provider: "openai-codex", id: "second" };
+			component.line.refresh();
 			await refreshUsage(component, 60_000);
 			expect(plain(component.getTopBorder(120).content)).toContain("AN 5h 10% 1m");
 			expect(fetch).toHaveBeenCalledTimes(1);
@@ -205,10 +243,11 @@ describe("StatusLineComponent usage refresh", () => {
 	it("repaints bar ages while idle without polling outside the shared gate", async () => {
 		const session = makeSession(async () => usageReport(10));
 		const fetch = vi.spyOn(statusLineHost, "fetchUsageReports");
-		const component = new StatusLineComponent(session, statusLineHost);
+		const component = new StatusLineComponent(session);
 		let repaints = 0;
-		component.watchBranch(() => {
-			repaints++;
+		const dispose = createRoot(dispose => {
+			effect(() => { component.line.facts(); repaints++; });
+			return dispose;
 		});
 		component.updateSettings({ preset: "custom", leftSegments: ["usage:anthropic:5h"], rightSegments: [] });
 		try {
@@ -224,6 +263,7 @@ describe("StatusLineComponent usage refresh", () => {
 			vi.advanceTimersByTime(60_000);
 			expect(repaints).toBe(stopped);
 		} finally {
+			dispose();
 			component.dispose();
 			fetch.mockRestore();
 		}
@@ -241,7 +281,6 @@ describe("StatusLineComponent usage refresh", () => {
 					}
 					return usageReport(10);
 				}),
-				statusLineHost,
 			);
 			component.updateSettings({ preset: "custom", leftSegments: ["usage:anthropic:5h"], rightSegments: [] });
 			try {
@@ -259,7 +298,6 @@ describe("StatusLineComponent usage refresh", () => {
 	it("marks an unavailable first broker snapshot without retaining a loading placeholder", async () => {
 		const component = new StatusLineComponent(
 			makeSession(async () => null),
-			statusLineHost,
 		);
 		component.updateSettings({ preset: "custom", leftSegments: ["usage:anthropic:5h"], rightSegments: [] });
 		try {
@@ -278,7 +316,6 @@ describe("StatusLineComponent usage refresh", () => {
 				...codexUsageReport({ ...state, sevenDayPercent: 90 }, "other-account", "other@example.com"),
 				...codexUsageReport(state),
 			]),
-			statusLineHost,
 		);
 		component.updateSettings({ preset: "custom", leftSegments: ["usage:openai-codex:7d"], rightSegments: [] });
 		try {
@@ -297,13 +334,12 @@ describe("StatusLineComponent usage refresh", () => {
 				calls++;
 				return [];
 			}),
-			statusLineHost,
 		);
 
 		component.refreshUsageInBackground();
 		expect(calls).toBe(0);
 
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 
 		expect(calls).toBe(1);
@@ -316,11 +352,10 @@ describe("StatusLineComponent usage refresh", () => {
 				calls++;
 				return [];
 			}),
-			statusLineHost,
 		);
 		component.dispose();
 		component.getTopBorder(120);
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		expect(calls).toBe(0);
 	});
@@ -332,11 +367,10 @@ describe("StatusLineComponent usage refresh", () => {
 				signal = nextSignal;
 				return [];
 			}),
-			statusLineHost,
 		);
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 
 		expect(signal).toBeInstanceOf(AbortSignal);
@@ -349,11 +383,10 @@ describe("StatusLineComponent usage refresh", () => {
 				calls++;
 				return Promise.withResolvers<unknown>().promise;
 			}),
-			statusLineHost,
 		);
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		expect(calls).toBe(1);
 
@@ -364,7 +397,7 @@ describe("StatusLineComponent usage refresh", () => {
 		await flushMicrotasks();
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 
 		expect(calls).toBe(1);
@@ -372,10 +405,7 @@ describe("StatusLineComponent usage refresh", () => {
 
 	it("applies late usage reports that resolve after the startup timeout", async () => {
 		const late = Promise.withResolvers<unknown>();
-		const component = new StatusLineComponent(
-			makeSession(() => late.promise),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeSession(() => late.promise));
 		component.updateSettings({
 			preset: "custom",
 			leftSegments: ["usage"],
@@ -384,7 +414,7 @@ describe("StatusLineComponent usage refresh", () => {
 		});
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		vi.advanceTimersByTime(2_000);
 		await flushMicrotasks();
@@ -419,10 +449,7 @@ describe("StatusLineComponent usage refresh", () => {
 				},
 			],
 		};
-		const component = new StatusLineComponent(
-			makeSession(async () => reports),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeSession(async () => reports));
 		component.updateSettings({
 			preset: "custom",
 			leftSegments: ["usage"],
@@ -469,10 +496,7 @@ describe("StatusLineComponent usage refresh", () => {
 				grant("cedar", "cedar_ember", ["anthropic:7d"], 6),
 			],
 		};
-		const component = new StatusLineComponent(
-			makeSession(async () => reports),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeSession(async () => reports));
 		component.updateSettings({
 			preset: "custom",
 			leftSegments: ["usage"],
@@ -487,9 +511,21 @@ describe("StatusLineComponent usage refresh", () => {
 	});
 
 	it.each([
-		{ name: "keeps a reset beyond 7 days plain", expiresInHours: 8 * 24, text: "✦ 1 exp 8d" },
-		{ name: "flags a reset expiring within 7 days", expiresInHours: 5 * 24, text: "✦ 1 ▲ 1 exp 5d" },
-		{ name: "flags a reset expiring within 24 hours", expiresInHours: 6, text: "✦ 1 ▲ 1 exp 6h" },
+		{
+			name: "keeps a reset beyond 7 days plain",
+			expiresInHours: 8 * 24,
+			text: "✦ 1 exp 8d",
+		},
+		{
+			name: "flags a reset expiring within 7 days",
+			expiresInHours: 5 * 24,
+			text: "✦ 1 ▲ 1 exp 5d",
+		},
+		{
+			name: "flags a reset expiring within 24 hours",
+			expiresInHours: 6,
+			text: "✦ 1 ▲ 1 exp 6h",
+		},
 	])("$name in the active account's usage segment", async ({ expiresInHours, text }) => {
 		const state: CodexUsageState = {
 			sevenDayPercent: 60,
@@ -497,11 +533,12 @@ describe("StatusLineComponent usage refresh", () => {
 			savedResets: 1,
 			creditExpiresAt: [Date.now() + expiresInHours * 3_600_000],
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
-		component.updateSettings({ preset: "custom", leftSegments: ["usage"], rightSegments: [] });
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
+		component.updateSettings({
+			preset: "custom",
+			leftSegments: ["usage"],
+			rightSegments: [],
+		});
 
 		await refreshUsage(component);
 
@@ -548,17 +585,19 @@ describe("StatusLineComponent usage refresh", () => {
 				return [
 					...codexUsageReport({ sevenDayPercent: 10, sevenDayResetAt }),
 					...codexUsageReport(
-						{ sevenDayPercent: 60, sevenDayResetAt, savedResets: 1, creditExpiresAt },
+						{
+							sevenDayPercent: 60,
+							sevenDayResetAt,
+							savedResets: 1,
+							creditExpiresAt,
+						},
 						"account-2",
 						"codex@example.com",
 						"ws-team",
 					),
 				];
 			};
-			const component = new StatusLineComponent(
-				noticeSession(reports, await AgentStorage.open(noticeDbPath())),
-				statusLineHost,
-			);
+			const component = new StatusLineComponent(noticeSession(reports, await AgentStorage.open(noticeDbPath())));
 			const notices: string[] = [];
 			component.setResetExpiryNoticeHandler(notice => notices.push(notice));
 
@@ -580,7 +619,11 @@ describe("StatusLineComponent usage refresh", () => {
 						id: "anthropic:7d",
 						label: "Claude 7 Day",
 						scope: { provider: "anthropic", windowId: "7d" },
-						window: { id: "7d", label: "7d", resetsAt: Date.now() + 80 * 3_600_000 },
+						window: {
+							id: "7d",
+							label: "7d",
+							resetsAt: Date.now() + 80 * 3_600_000,
+						},
 						amount: { unit: "percent", usedFraction: 0.5 },
 					},
 				],
@@ -604,10 +647,12 @@ describe("StatusLineComponent usage refresh", () => {
 					],
 				},
 			});
-			const codex = codexUsageReport({ sevenDayPercent: 10, sevenDayResetAt: Date.now() + 80 * 3_600_000 });
+			const codex = codexUsageReport({
+				sevenDayPercent: 10,
+				sevenDayResetAt: Date.now() + 80 * 3_600_000,
+			});
 			const component = new StatusLineComponent(
 				noticeSession(async () => [...codex, claude()], await AgentStorage.open(noticeDbPath())),
-				statusLineHost,
 			);
 			const notices: string[] = [];
 			component.setResetExpiryNoticeHandler(notice => notices.push(notice));
@@ -623,14 +668,16 @@ describe("StatusLineComponent usage refresh", () => {
 			const sevenDayResetAt = Date.now() + 80 * 3_600_000;
 			const creditExpiresAt = [Date.now() + 5 * 3_600_000];
 			const reports = async () =>
-				codexUsageReport({ sevenDayPercent: 60, sevenDayResetAt, savedResets: 1, creditExpiresAt });
+				codexUsageReport({
+					sevenDayPercent: 60,
+					sevenDayResetAt,
+					savedResets: 1,
+					creditExpiresAt,
+				});
 			let conversation = "conversation-1";
 			const notices: string[] = [];
 			const openWindow = (storage: AgentStorage) => {
-				const component = new StatusLineComponent(
-					noticeSession(reports, storage, () => conversation),
-					statusLineHost,
-				);
+				const component = new StatusLineComponent(noticeSession(reports, storage, () => conversation));
 				component.setResetExpiryNoticeHandler(notice => notices.push(notice));
 				return component;
 			};
@@ -673,7 +720,7 @@ describe("StatusLineComponent usage refresh", () => {
 			const storage = await AgentStorage.open(noticeDbPath());
 			const main = noticeSession(reports, storage);
 			const subagent = noticeSession(reports, storage, () => "subagent-1");
-			const component = new StatusLineComponent(main, statusLineHost);
+			const component = new StatusLineComponent(main);
 			const notices: string[] = [];
 			component.setResetExpiryNoticeHandler(notice => notices.push(notice));
 
@@ -697,9 +744,12 @@ describe("StatusLineComponent usage refresh", () => {
 			};
 			const component = new StatusLineComponent(
 				noticeSession(async () => codexUsageReport(state), await AgentStorage.open(noticeDbPath())),
-				statusLineHost,
 			);
-			component.updateSettings({ preset: "custom", leftSegments: ["usage"], rightSegments: [] });
+			component.updateSettings({
+				preset: "custom",
+				leftSegments: ["usage"],
+				rightSegments: [],
+			});
 			const notices: string[] = [];
 			component.setResetExpiryNoticeHandler(notice => notices.push(notice));
 
@@ -726,9 +776,15 @@ describe("StatusLineComponent usage refresh", () => {
 		// Same provider + email + account throughout — only the org rotates.
 		base.state = {
 			messages: [],
-			model: { contextWindow: 200_000, provider: "anthropic" },
+			model: {
+				id: "model",
+				contextWindow: 200_000,
+				provider: "anthropic",
+				input: ["text"],
+			},
 		};
 		base.modelRegistry = {
+			isUsingSubscription: () => false,
 			authStorage: {
 				oauth: {
 					identity: () => ({
@@ -739,23 +795,23 @@ describe("StatusLineComponent usage refresh", () => {
 				},
 			},
 		};
-		const component = new StatusLineComponent(base as unknown as AgentSession, statusLineHost);
+		const component = new StatusLineComponent(base as unknown as AgentSession);
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		expect(calls).toBe(1);
 
 		// Same org within the cache TTL: served from cache, no refetch.
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		expect(calls).toBe(1);
 
 		// Org rotation under the same email/account must invalidate the cache.
 		orgId = "org-max";
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		expect(calls).toBe(2);
 	});
@@ -767,10 +823,7 @@ describe("StatusLineComponent usage refresh", () => {
 			sevenDayResetAt,
 			savedResets: 0,
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -795,10 +848,7 @@ describe("StatusLineComponent usage refresh", () => {
 			sevenDayResetAt,
 			savedResets: 0,
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -847,10 +897,7 @@ describe("StatusLineComponent usage refresh", () => {
 			tier: "spark",
 			plan: "pro",
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -861,7 +908,11 @@ describe("StatusLineComponent usage refresh", () => {
 
 		state = { ...state, sevenDayPercent: 42, tier: "spark" };
 		await refreshUsage(component, 5 * 60_000);
-		state = { ...state, sevenDayPercent: 2, sevenDayResetAt: sevenDayResetAt + 7 * 24 * 3_600_000 };
+		state = {
+			...state,
+			sevenDayPercent: 2,
+			sevenDayResetAt: sevenDayResetAt + 7 * 24 * 3_600_000,
+		};
 		await refreshUsage(component, 5 * 60_000);
 		expect(events).toEqual([{ kind: "unscheduled-weekly-reset" }]);
 		component.dispose();
@@ -894,7 +945,6 @@ describe("StatusLineComponent usage refresh", () => {
 				async () => reports,
 				() => ({ accountId: identityLookups.shift() ?? "account-a" }),
 			),
-			statusLineHost,
 		);
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
@@ -924,7 +974,11 @@ describe("StatusLineComponent usage refresh", () => {
 						workspaceId,
 					),
 					...codexUsageReport(
-						{ sevenDayPercent: 22, sevenDayResetAt, savedResets: bobSavedResets },
+						{
+							sevenDayPercent: 22,
+							sevenDayResetAt,
+							savedResets: bobSavedResets,
+						},
 						workspaceId,
 						"bob@example.com",
 						workspaceId,
@@ -936,7 +990,6 @@ describe("StatusLineComponent usage refresh", () => {
 					orgId: workspaceId,
 				}),
 			),
-			statusLineHost,
 		);
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
@@ -957,10 +1010,7 @@ describe("StatusLineComponent usage refresh", () => {
 			sevenDayResetAt,
 			savedResets: 1,
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -985,10 +1035,7 @@ describe("StatusLineComponent usage refresh", () => {
 			sevenDayResetAt,
 			savedResets: 1,
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -1011,10 +1058,7 @@ describe("StatusLineComponent usage refresh", () => {
 			sevenDayResetAt,
 			savedResets: 0,
 		};
-		const component = new StatusLineComponent(
-			makeCodexSession(async () => codexUsageReport(state)),
-			statusLineHost,
-		);
+		const component = new StatusLineComponent(makeCodexSession(async () => codexUsageReport(state)));
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
@@ -1046,13 +1090,12 @@ describe("StatusLineComponent usage refresh", () => {
 				calls++;
 				return calls === 1 ? stale.promise : codexUsageReport(current);
 			}),
-			statusLineHost,
 		);
 		const events: CodexResetFireworksEvent[] = [];
 		component.setCodexResetFireworksHandler(event => events.push(event));
 
 		component.refreshUsageInBackground();
-		vi.advanceTimersByTime(0);
+		vi.advanceTimersByTime(FETCH_DELAY_MS);
 		await flushMicrotasks();
 		vi.advanceTimersByTime(2_000);
 		await flushMicrotasks();

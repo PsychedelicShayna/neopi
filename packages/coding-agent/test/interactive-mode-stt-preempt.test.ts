@@ -2,6 +2,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
+import { BtwHistoryModel } from "../src/ui/overlays/panels/btw-history-panel-model";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -14,10 +16,10 @@ import * as capture from "../src/stt/shared-audio-capture";
 import * as asr from "../src/stt/asr-client";
 import * as downloader from "../src/stt/downloader";
 import { STTController } from "../src/stt/stt-controller";
-import { Input, type TUI } from "@oh-my-pi/pi-tui";
+import { createModeTerminal, pressKey } from "./helpers/mode-terminal";
 import { cfgSttEnabled } from "../src/stt/settings";
 import * as xai from "../src/stt/xai-stt";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -40,12 +42,97 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 	let audio: capture.AudioSink[];
 	let closed: number[];
 	let toggles: Promise<void>[];
-	let listeners: Parameters<TUI["addInputListener"]>[0][];
+	let term: ReturnType<typeof createModeTerminal>;
 	let throwOnStop: boolean;
+
+	it.each(["\x00", "\x1b[32;5u", "\x1b[32;5:1u", "\x1b[27;5;32~"])(
+		"keeps bare release repeats out of the draft after %j",
+		async chord => {
+			const configured = vi.spyOn(STTController.prototype, "holdStart");
+			vi.useFakeTimers();
+			try {
+				send(chord);
+				await toggles[0];
+				for (let i = 0; i < 8; i++) {
+					vi.advanceTimersByTime(40);
+					send(" ");
+				}
+				expect(audio).toHaveLength(1);
+				expect(configured).not.toHaveBeenCalled();
+				expect(mode.composer.text()).toBe("Existing draft: ");
+				send(chord);
+				expect(toggles).toHaveLength(2);
+				await toggles[1];
+				vi.advanceTimersByTime(1000);
+				for (let i = 0; i < 4; i++) {
+					vi.advanceTimersByTime(40);
+					send(" ");
+				}
+				await Promise.resolve();
+				expect(audio).toHaveLength(2);
+				expect(configured).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	function send(raw: string): void {
+		mode.shell.input({ type: "key", key: decodeKey(raw, { kitty: true, backspaceIsCtrl: false })! });
+	}
+
+	it("swallows Kitty repeats and modifier transitions, but accepts explicit fresh presses", async () => {
+		const configured = vi.spyOn(mode, "handleDictationToggle");
+		const hold = vi.spyOn(STTController.prototype, "holdStart");
+		vi.useFakeTimers();
+		try {
+			send("\x1b[32;5:1u");
+			await toggles[0];
+			for (let i = 0; i < 8; i++) {
+				vi.advanceTimersByTime(40);
+				send(i < 4 ? "\x1b[32;5:2u" : "\x1b[32;1:2u");
+			}
+			expect(toggles).toHaveLength(1);
+			expect(configured).not.toHaveBeenCalled();
+			expect(hold).not.toHaveBeenCalled();
+			expect(mode.composer.text()).toBe("Existing draft: ");
+			send("\x1b[32;1:3u");
+			send("\x1b[32;5:1u");
+			expect(toggles).toHaveLength(2);
+			await toggles[1];
+			send("\x1b[32;1:3u");
+			send("\x1b[32;7:1u");
+			expect(configured).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["\x00", "\x1b[32;5u", "\x1b[27;5;32~"])(
+		"preserves deliberate overlay word separators after %j starts a new typing gesture",
+		async chord => {
+			const answer = mode.showHookInput("Filter");
+			await term.waitFor(rows => rows.some(row => row.includes("Filter")));
+			vi.useFakeTimers();
+			try {
+				send(chord);
+				for (const key of ["a", " ", "b"]) {
+					vi.advanceTimersByTime(20);
+					send(key);
+				}
+				expect(toggles).toHaveLength(1);
+				expect(mode.composer.text()).toBe("Existing draft: ");
+				pressKey(mode.shell, "enter");
+			} finally {
+				vi.useRealTimers();
+			}
+			expect(await answer).toBe("a b");
+		},
+	);
 
 	async function pressXai(): Promise<void> {
 		const count = toggles.length;
-		mode.editor.handleInput("\x00");
+		pressKey(mode.shell, "ctrl+space");
 		expect(toggles).toHaveLength(count + 1);
 		await toggles[count];
 	}
@@ -73,17 +160,13 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			settings,
 			modelRegistry: registry,
 		});
-		mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
+		term = createModeTerminal();
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		vi.spyOn(mode, "showWarning").mockImplementation(() => {});
 		vi.spyOn(mode, "showStatus").mockImplementation(() => {});
 		toggles = [];
-		listeners = [];
 		throwOnStop = false;
-		vi.spyOn(mode.ui, "addInputListener").mockImplementation(listener => {
-			listeners.push(listener);
-			return () => {};
-		});
 		vi.spyOn(mode, "refreshSlashCommandState").mockResolvedValue(undefined);
 		const toggle = mode.handleSTTToggle.bind(mode);
 		vi.spyOn(mode, "handleSTTToggle").mockImplementation(() => {
@@ -91,7 +174,7 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			toggles.push(pending);
 			return pending;
 		});
-		mode.setEditorComponent(undefined);
+		await mode.init({ suppressWelcomeIntro: true });
 		audio = [];
 		closed = [];
 		vi.spyOn(capture, "sharedAudioCapture").mockImplementation((_rate, callback) => {
@@ -105,10 +188,13 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			};
 		});
 		vi.spyOn(xai, "transcribeXaiAudio").mockResolvedValue("xAI words");
-		mode.editor.setText("Existing draft: ");
+		mode.composer.setText("Existing draft: ");
 	});
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
+		vi.restoreAllMocks();
 		await session?.dispose();
 		auth?.close();
 		restoreSettingsTestState(saved);
@@ -130,17 +216,17 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			expect(mode.showWarning).not.toHaveBeenCalled();
 			expect(closed).toContain(0);
 			expect(audio).toHaveLength(2);
-			expect(mode.editor.getText()).toBe("Existing draft: ");
+			expect(mode.composer.text()).toBe("Existing draft: ");
 			if (phase === "transcribing") expect(native.mock.calls[0]![2].signal?.aborted).toBe(true);
 			// A retired provider and microphone are deliberately uncooperative after abort.
 			result.resolve({ text: "WRONG native words", usage });
 			await pending;
 			audio[0]!(new Error("late retired mic error"), new Float32Array());
-			expect(mode.editor.getText()).toBe("Existing draft: ");
+			expect(mode.composer.text()).toBe("Existing draft: ");
 			expect(mode.sttIdle).toBe(false);
 			audio[1]!(null, new Float32Array([0.5]));
 			await pressXai();
-			expect(mode.editor.getText()).toBe("Existing draft: xAI words");
+			expect(mode.composer.text()).toBe("Existing draft: xAI words");
 			expect(mode.sttIdle).toBe(true);
 			expect(mode.showWarning).not.toHaveBeenCalled();
 			// Taking over does not disable the selected configured provider.
@@ -171,7 +257,7 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			expect(startStream).not.toHaveBeenCalled();
 			expect(audio).toHaveLength(1);
 			expect(mode.showWarning).not.toHaveBeenCalled();
-			expect(mode.editor.getText()).toBe("Existing draft: ");
+			expect(mode.composer.text()).toBe("Existing draft: ");
 			expect(mode.sttIdle).toBe(false);
 		},
 	);
@@ -198,7 +284,7 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			});
 			await mode.handleDictationToggle();
 			segment?.("committed");
-			const draft = mode.editor.getText();
+			const draft = mode.composer.text();
 			partial?.("volatile");
 			const pending = phase === "transcribing" ? mode.handleDictationToggle() : Promise.resolve();
 			throwOnStop = true;
@@ -206,12 +292,12 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 			throwOnStop = false;
 			expect(audio).toHaveLength(2);
 			expect(closed).toContain(0);
-			expect(mode.editor.getText()).toBe(draft);
+			expect(mode.composer.text()).toBe(draft);
 			partial?.("late partial");
 			segment?.("late segment");
 			stopped.resolve("late final");
 			await pending;
-			expect(mode.editor.getText()).toBe(draft);
+			expect(mode.composer.text()).toBe(draft);
 			expect(mode.sttIdle).toBe(false);
 			expect(mode.showWarning).not.toHaveBeenCalled();
 		},
@@ -237,21 +323,26 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 	it.each([false, true])(
 		"takes over an actual Space hold (latched=%s) and ignores its retired release",
 		async latched => {
+			const end = vi.spyOn(STTController.prototype, "holdEnd");
 			vi.useFakeTimers();
 			try {
 				for (let i = 0; i < 4; i++) {
 					vi.advanceTimersByTime(40);
-					mode.editor.handleInput(" ");
+					pressKey(mode.shell, "space");
 				}
 				await Promise.resolve();
 				expect(audio).toHaveLength(1);
-				if (latched) mode.editor.handleInput("\x7f");
+				if (latched) pressKey(mode.shell, "backspace");
 				await pressXai();
 				expect(audio).toHaveLength(2);
 				vi.advanceTimersByTime(1000);
 				expect(mode.sttIdle).toBe(false);
 				expect(closed).toEqual([0]);
-				expect(mode.editor.getText()).toBe("Existing draft: ");
+				expect(mode.composer.text()).toBe("Existing draft: ");
+				expect(end).not.toHaveBeenCalled();
+				send(" ");
+				expect(mode.composer.text()).toBe("Existing draft:  ");
+				expect(end).not.toHaveBeenCalled();
 			} finally {
 				vi.useRealTimers();
 			}
@@ -259,39 +350,27 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 	);
 
 	it("keeps xAI on the main composer while a modal owns keyboard focus", async () => {
-		const filter = new Input();
-		filter.setValue("overlay filter");
-		const overlay = mode.ui.showOverlay(filter);
-		const pressGlobal = async () => {
-			const count = toggles.length;
-			for (const listener of listeners) {
-				if (listener("\x00")?.consume) break;
-			}
-			expect(toggles).toHaveLength(count + 1);
-			await toggles[count];
-		};
-		try {
-			await pressGlobal();
-			expect(audio).toHaveLength(1);
-			audio[0]!(null, new Float32Array([0.5]));
-			await pressGlobal();
-			expect(mode.editor.getText()).toBe("Existing draft: xAI words");
-			expect(filter.getValue()).toBe("overlay filter");
-		} finally {
-			overlay.hide();
-		}
+		const answer = mode.showHookEditor("Filter", "overlay filter", undefined, { promptStyle: true });
+		await term.waitFor(rows => rows.some(row => row.includes("overlay filter")));
+		await pressXai();
+		expect(audio).toHaveLength(1);
+		audio[0]!(null, new Float32Array([0.5]));
+		await pressXai();
+		expect(mode.composer.text()).toBe("Existing draft: xAI words");
+		pressKey(mode.shell, "enter");
+		expect(await answer).toBe("overlay filter");
 	});
 
 	it("reaches the xAI toggle with a locked composer chain", async () => {
-		mode.editor.setChainLock({ onSkip() {}, onCancel() {} });
+		mode.composer.chainLocked = true;
 		await pressXai();
 		expect(audio).toHaveLength(1);
-		mode.editor.setChainLock(undefined);
+		mode.composer.chainLocked = false;
 	});
 
 	it("does not let failed configured cleanup block the reserved xAI toggle", async () => {
 		await mode.handleDictationToggle();
-		vi.spyOn(mode.editor, "clearVolatileText").mockImplementationOnce(() => {
+		vi.spyOn(mode.composer, "clearVolatileText").mockImplementationOnce(() => {
 			throw new Error("retired target already disposed");
 		});
 		await pressXai();
@@ -300,27 +379,58 @@ describe("fork-owned Ctrl+Space: xAI preempts configured dictation", () => {
 		expect(mode.showWarning).not.toHaveBeenCalled();
 	});
 
-	it("releases a configured latch in another prompt without stopping the new xAI capture", async () => {
-		const input = new Input();
-		input.setValue("Follow-up");
-		input.spaceHold.handler = mode.dictationSpaceHold(input);
-		vi.useFakeTimers();
-		try {
-			for (let i = 0; i < 4; i++) {
-				vi.advanceTimersByTime(40);
-				input.handleInput(" ");
+	it.each([false, true])(
+		"releases a configured latch in another prompt without stopping the new xAI capture (preflight=%s)",
+		async cold => {
+			const cached = Promise.withResolvers<boolean>();
+			if (cold) {
+				settings.setModelRole("dictation", "local/whisper-base");
+				vi.spyOn(downloader, "isSttModelCached").mockReturnValue(cached.promise);
+				vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(undefined);
 			}
-			await Promise.resolve();
-			input.handleInput("\x7f");
-			expect(audio).toHaveLength(1);
-			await pressXai();
-			vi.advanceTimersByTime(1000);
-			input.handleInput(" ");
-			expect(input.getValue()).toBe("Follow-up ");
-			expect(mode.sttIdle).toBe(false);
-			expect(closed).toEqual([0]);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
+			const input = new BtwHistoryModel({
+				records: [
+					{
+						id: "a",
+						leafId: null,
+						question: "Initial",
+						answer: "Answer",
+						status: "complete",
+						createdAt: 0,
+						updatedAt: 0,
+					},
+				],
+				onClose() {},
+				onCopy() {},
+				onCancel() {},
+				onFollowUp: async () => true,
+				canFollowUp: () => true,
+				terminalRows: () => 30,
+				spaceHold: target => mode.dictationSpaceHold(target),
+			});
+			expect(input.openFollowUp("a")).toBe(true);
+			input.setDraft({ text: "Follow-up", cursor: 9 });
+			const send = (raw: string) => input.key(decodeKey(raw, { kitty: false, backspaceIsCtrl: false })!);
+			vi.useFakeTimers();
+			try {
+				for (let i = 0; i < 4; i++) {
+					vi.advanceTimersByTime(40);
+					send(" ");
+				}
+				await Promise.resolve();
+				send("\x7f");
+				expect(audio).toHaveLength(cold ? 0 : 1);
+				await pressXai();
+				vi.advanceTimersByTime(1000);
+				send(" ");
+				expect(input.composer?.draft.text).toBe("Follow-up ");
+				expect(mode.sttIdle).toBe(false);
+				expect(closed).toEqual(cold ? [] : [0]);
+			} finally {
+				cached.resolve(true);
+				input.dispose();
+				vi.useRealTimers();
+			}
+		},
+	);
 });

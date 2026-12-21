@@ -13,14 +13,14 @@
  * with backoff while the owner's publication is alive; an owner that exited,
  * or a grant the owner ended, closes the pane after showing why.
  */
-import type { TranscriptLiveState } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import { type Component, matchesKey, ProcessTerminal, truncateToWidth, TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import type { AgentHubRegistry, AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { type AgentTranscriptLiveFeed, AgentTranscriptViewer } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+import type { AgentTranscriptLiveFeed, TranscriptLiveState } from "../session/transcript/live-state";
+import { getKeybindings } from "../config/keybindings/keybindings";
+import { runStandalone } from "../ui/apps/fullscreen";
+import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
+import type { AgentHubRegistry, AgentRecordLike } from "../registry/agent-hub-types";
+import { AgentTranscriptViewer } from "../ui/overlays/panels/agent-transcript-viewer";
+import { AgentTranscriptViewerModel } from "../ui/overlays/panels/agent-transcript-viewer-model";
+import { firstOfKind } from "../modes/controllers/selector-views";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { ControlClient, ControlClientError } from "../control/client";
 import type { MonitorAgentSnapshot } from "../control/monitor-service";
@@ -307,57 +307,11 @@ export class MonitorAttachConnection {
 	}
 }
 
-/**
- * Fullscreen pane: the viewer, with its first row replaced by the monitor
- * header (owner, connection state, notices). Ctrl+C exits.
- */
-class MonitorPaneComponent implements Component {
-	constructor(
-		readonly viewer: AgentTranscriptViewer,
-		readonly connection: MonitorAttachConnection,
-		readonly exit: () => void,
-	) {}
-
-	render(width: number): readonly string[] {
-		const lines = [...this.viewer.render(width)];
-		if (lines.length > 0) lines[0] = truncateToWidth(this.#header(), width);
-		return lines;
-	}
-
-	#header(): string {
-		const connection = this.connection;
-		const owner = connection.owner?.title || connection.owner?.cwd || "owner session";
-		const head = `${theme.fg("accent", "npi monitor")} ${theme.fg("dim", theme.sep.dot)} ${owner}`;
-		const state =
-			connection.state === "live"
-				? theme.fg("success", "live")
-				: connection.state === "ended"
-					? theme.fg("error", `ended: ${connection.endReason ?? ""}`)
-					: theme.fg("warning", connection.state === "connecting" ? "connecting…" : "reconnecting…");
-		const notice = connection.notice
-			? ` ${theme.fg("dim", theme.sep.dot)} ${theme.fg("warning", connection.notice)}`
-			: "";
-		// Advisors never chat; an aborted subagent stops accepting messages, as in the Agent Hub.
-		const viewOnly = !connection.canChat || connection.record?.status === "aborted";
-		const mode = viewOnly ? ` ${theme.fg("dim", theme.sep.dot)} ${theme.fg("muted", "view only")}` : "";
-		return ` ${head} ${theme.fg("dim", theme.sep.dot)} ${state}${mode}${notice}`;
-	}
-
-	handleInput(data: string): void {
-		if (matchesKey(data, "ctrl+c")) {
-			this.exit();
-			return;
-		}
-		this.viewer.handleInput(data);
-	}
-
-	describe(cx: DescribeContext): NativeNode {
-		return this.viewer.describe(cx);
-	}
-
-	handleNativeEvent(event: NativeUiEvent): void {
-		this.viewer.handleNativeEvent(event);
-	}
+function monitorHeader(connection: MonitorAttachConnection): string {
+	const owner = connection.owner?.title || connection.owner?.cwd || "owner session";
+	const state = connection.state === "ended" ? `ended: ${connection.endReason ?? ""}` : connection.state;
+	const viewOnly = !connection.canChat || connection.record?.status === "aborted";
+	return ["npi monitor", owner, state, viewOnly && "view only", connection.notice].filter(Boolean).join(" · ");
 }
 
 /** How an attach pane ended. `closedByUser` is set for Esc or Ctrl+C, not when the owner ended it. */
@@ -384,44 +338,46 @@ export async function runMonitorAttach(options: MonitorAttachOptions): Promise<M
 	}
 	const done = Promise.withResolvers<boolean>();
 	const exit = (): void => done.resolve(true);
-	const ui = new TUI(new ProcessTerminal());
-	const keybindings = KeybindingsManager.create();
-	const viewer = new AgentTranscriptViewer({
-		agentId: record.id,
-		transcript: agentTranscriptSource,
-		registry: connection.registry,
-		remote: connection.remote,
-		live: connection.liveFeed,
-		ui,
-		cwd: connection.owner?.cwd ?? process.cwd(),
-		expandKeys: keybindings.getKeys("app.tools.expand"),
-		// No hub to toggle and no primary to return to: closing the viewer exits the pane.
-		hubKeys: [],
-		requestRender: () => ui.requestRender(),
-		onClose: exit,
-		onHubClose: exit,
-	});
-	const pane = new MonitorPaneComponent(viewer, connection, exit);
-	let lingerTimer: Timer | undefined;
-	const unsubscribe = connection.onChange(() => {
-		ui.requestRender();
-		if (connection.state === "ended" && !lingerTimer) {
-			lingerTimer = setTimeout(() => done.resolve(false), ENDED_LINGER_MS);
-		}
-	});
-	const overlay = ui.showOverlay(pane, { fullscreen: true, width: "100%", margin: 0 });
-	ui.setFocus(pane);
-	ui.start();
-	let closedByUser: boolean;
 	try {
-		closedByUser = await done.promise;
+		const closedByUser = await runStandalone({ title: "npi monitor" }, ({ rows }) => {
+			const model = new AgentTranscriptViewerModel({
+				agentId: record.id,
+				transcript: agentTranscriptSource,
+				registry: connection.registry,
+				remote: connection.remote,
+				live: connection.liveFeed,
+				monitor: {
+					header: () => monitorHeader(connection),
+					canChat: () => connection.canChat && connection.state === "live",
+				},
+				terminalRows: rows,
+				expandKeys: getKeybindings().keysFor("app.tools.expand"),
+				hubKeys: ["ctrl+c"],
+				onClose: exit,
+				onHubClose: exit,
+			});
+			let lingerTimer: Timer | undefined;
+			const refresh = () => {
+				model.touch();
+				if (connection.state === "ended" && !lingerTimer) {
+					lingerTimer = setTimeout(() => done.resolve(false), ENDED_LINGER_MS);
+				}
+			};
+			const unsubscribe = connection.onChange(refresh);
+			refresh();
+			return {
+				view: () => AgentTranscriptViewer({ model }),
+				focus: root => firstOfKind(root, "editor"),
+				done: done.promise,
+				dispose() {
+					clearTimeout(lingerTimer);
+					unsubscribe();
+					model.dispose();
+				},
+			};
+		});
+		return { exitCode: 0, closedByUser };
 	} finally {
-		clearTimeout(lingerTimer);
-		unsubscribe();
-		overlay.hide();
-		ui.stop();
-		viewer.dispose();
 		connection.dispose();
 	}
-	return { exitCode: 0, closedByUser };
 }

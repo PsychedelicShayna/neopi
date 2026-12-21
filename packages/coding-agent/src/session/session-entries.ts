@@ -1,4 +1,4 @@
-import type { AgentInheritance, InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+import type { AgentInheritance, InlineAgentAdvisor } from "../modes/view-model/overlays/agent-definition-fields";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
@@ -8,10 +8,10 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
-import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
+import type { StructuredSubagentSchemaMode } from "../task/task-details";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EffortOrigin, EffortSelection } from "../config/effort-policy";
 import type { ModelContextCaps } from "../config/model-patch";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";

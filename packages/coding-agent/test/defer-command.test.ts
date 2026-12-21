@@ -16,8 +16,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { runFocusedAgentCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/focused-agent-command";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -51,12 +49,10 @@ function harness() {
 		auth.close();
 		temp.removeSync();
 	});
-	const editor = new CustomEditor(getEditorTheme());
 	const ctx = createInteractiveModeContext({
 		session,
 		sessionManager: manager,
 		settings: session.settings,
-		editor,
 		onInputCallback: undefined,
 		handleTanCommand: vi.fn(async () => true),
 		flushPendingBashComponents: vi.fn(),
@@ -68,6 +64,7 @@ function harness() {
 		locallySubmittedUserSignatures: new Set(),
 		compactionQueuedMessages: [],
 	});
+	const editor = ctx.composer;
 	const controller = new InputController(ctx);
 	controller.setupEditorSubmitHandler();
 	return { ctx, editor, session, mock, controller, submit: async (text: string) => await editor.onSubmit?.(text) };
@@ -121,7 +118,7 @@ describe("/defer", () => {
 		await h.submit("/defer 5ms delayed prose");
 		h.editor.setText("new draft");
 		const image = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
-		h.editor.pendingImages = [image];
+		h.editor.pendingImages.splice(0, h.editor.pendingImages.length, image);
 		await waitUntil(() => h.mock.calls.length === 1);
 		expect(h.session.messages).toContainEqual(
 			expect.objectContaining({
@@ -129,7 +126,7 @@ describe("/defer", () => {
 				content: [{ type: "text", text: "delayed prose" }],
 			}),
 		);
-		expect(h.editor.getText()).toBe("new draft");
+		expect(h.editor.text()).toBe("new draft");
 		expect(h.editor.pendingImages).toEqual([image]);
 	});
 
@@ -146,7 +143,7 @@ describe("/defer", () => {
 			expect.objectContaining({ role: "user", content: [{ type: "text", text: "child-only deferred prompt" }] }),
 		);
 		expect(main.mock.calls).toHaveLength(0);
-		expect(main.editor.getText()).toBe("still editing Main");
+		expect(main.editor.text()).toBe("still editing Main");
 		expect((await runFocusedAgentCommand(main.session, "/defer cancel all")).output).toEqual([
 			"Cancelled 1 deferred submission.",
 		]);
@@ -186,7 +183,7 @@ describe("/defer", () => {
 			expect(retire).not.toHaveBeenCalled();
 			expect(route).not.toHaveBeenCalled();
 			expect(speech).toEqual(["unclaimed operator speech", "accepted pending handoff"]);
-			expect(h.editor.getText()).toBe("current operator draft");
+			expect(h.editor.text()).toBe("current operator draft");
 			expect(h.session.messages).toContainEqual(
 				expect.objectContaining({
 					role: "user",
@@ -206,9 +203,9 @@ describe("/defer", () => {
 		await h.submit("/defer 5ms /unknown-deferred-command");
 		h.editor.setText("current operator draft");
 		await Bun.sleep(30);
-		expect(h.editor.getExpandedText()).toContain("/unknown-deferred-command");
-		expect(h.editor.getExpandedText()).toContain("current operator draft");
-		expect(h.editor.getExpandedText()).not.toContain("previous submission");
+		expect(h.editor.expandedText()).toContain("/unknown-deferred-command");
+		expect(h.editor.expandedText()).toContain("current operator draft");
+		expect(h.editor.expandedText()).not.toContain("previous submission");
 		expect(h.mock.calls).toHaveLength(0);
 	});
 
@@ -216,9 +213,9 @@ describe("/defer", () => {
 		const h = harness();
 		await h.submit("/defer 5ms /defer 5ms /unknown-nested-command");
 		h.editor.setText("current operator draft");
-		await waitUntil(() => h.editor.getExpandedText().includes("/unknown-nested-command"));
-		expect(h.editor.getExpandedText()).toContain("/unknown-nested-command");
-		expect(h.editor.getExpandedText()).toContain("current operator draft");
+		await waitUntil(() => h.editor.expandedText().includes("/unknown-nested-command"));
+		expect(h.editor.expandedText()).toContain("/unknown-nested-command");
+		expect(h.editor.expandedText()).toContain("current operator draft");
 		expect(h.mock.calls).toHaveLength(0);
 	});
 
@@ -232,8 +229,8 @@ describe("/defer", () => {
 		await h.submit("/defer 5ms tan");
 		h.editor.setText("current operator draft");
 		await Bun.sleep(30);
-		expect(h.editor.getExpandedText()).toContain("tan");
-		expect(h.editor.getExpandedText()).toContain("current operator draft");
+		expect(h.editor.expandedText()).toContain("tan");
+		expect(h.editor.expandedText()).toContain("current operator draft");
 		expect(h.ctx.handleTanCommand).not.toHaveBeenCalled();
 	});
 
@@ -245,8 +242,8 @@ describe("/defer", () => {
 			else Object.assign(h.ctx, { collabGuest: { readOnly: true } });
 			h.editor.setText("current operator draft");
 			await Bun.sleep(30);
-			expect(h.editor.getExpandedText()).toContain(payload);
-			expect(h.editor.getExpandedText()).toContain("current operator draft");
+			expect(h.editor.expandedText()).toContain(payload);
+			expect(h.editor.expandedText()).toContain("current operator draft");
 			expect(h.mock.calls).toHaveLength(0);
 		}
 	});
@@ -256,24 +253,22 @@ describe("/defer", () => {
 		const prompt = vi.spyOn(h.session, "prompt").mockResolvedValue(true);
 		const deferredImage = { type: "image" as const, data: "b2xk", mimeType: "image/png" };
 		const newerImage = { type: "image" as const, data: "bmV3", mimeType: "image/png" };
-		h.editor.pendingImages = [deferredImage];
-		h.editor.pendingImageLinks = ["deferred.png"];
-		h.editor.imageLinks = h.editor.pendingImageLinks;
+		h.editor.pendingImages.splice(0, h.editor.pendingImages.length, deferredImage);
+		h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "deferred.png");
 		await h.submit("/defer 5ms inspect [Image #1]");
 		expect(h.editor.pendingImages).toEqual([]);
 		h.editor.setText("current draft [Image #1]");
-		h.editor.pendingImages = [newerImage];
-		h.editor.pendingImageLinks = ["newer.png"];
-		h.editor.imageLinks = h.editor.pendingImageLinks;
+		h.editor.pendingImages.splice(0, h.editor.pendingImages.length, newerImage);
+		h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "newer.png");
 		await waitUntil(() => prompt.mock.calls.length === 1);
 		expect(prompt).toHaveBeenCalledWith("inspect [Image #1]", {
 			streamingBehavior: "steer",
 			images: [deferredImage],
 		});
-		expect(h.editor.getExpandedText()).toBe("current draft [Image #1]");
+		expect(h.editor.expandedText()).toBe("current draft [Image #1]");
 		expect(h.editor.pendingImages).toEqual([newerImage]);
 		expect(h.editor.pendingImageLinks).toEqual(["newer.png"]);
-		expect(h.editor.imageLinks).toEqual(["newer.png"]);
+		expect(h.editor.imageLink({ label: "[Image #1]", kind: "image", n: 1, image: newerImage })).toBe("newer.png");
 	});
 
 	it("preserves a deferred literal command's whitespace and unexpanded payload", async () => {
@@ -313,7 +308,7 @@ describe("/defer", () => {
 			const focusedPrompt = vi.spyOn(focused.session, "prompt").mockResolvedValue(true);
 			const tan = vi.spyOn(h.ctx, "handleTanCommand");
 			const image = { type: "image" as const, mimeType: "image/png", data: "Y2FwdHVyZWQ=" };
-			if (!payload.startsWith("/")) h.editor.pendingImages = [image];
+			if (!payload.startsWith("/")) h.editor.pendingImages.splice(0, h.editor.pendingImages.length, image);
 			await h.submit(`/defer 10ms ${payload}`);
 			Object.defineProperty(h.ctx, "viewSession", { configurable: true, value: focused.session });
 			Object.defineProperty(h.ctx, "focusedAgentId", { configurable: true, value: "focused-task" });
@@ -375,7 +370,7 @@ describe("/defer", () => {
 			await Bun.sleep(0);
 			expect(h.mock.calls).toHaveLength(0);
 			expect(h.session.getQueuedMessages().steering).toEqual([]);
-			expect(h.editor.getExpandedText()).toBe("new conversation draft");
+			expect(h.editor.expandedText()).toBe("new conversation draft");
 		});
 	}
 
@@ -449,8 +444,8 @@ describe("/defer", () => {
 			const finished = Promise.withResolvers<void>();
 			const oldImage = { type: "image" as const, mimeType: "image/png", data: "b2xk" };
 			const newImage = { type: "image" as const, mimeType: "image/png", data: "bmV3" };
-			h.editor.pendingImages = [oldImage];
-			h.editor.pendingImageLinks = ["old.png"];
+			h.editor.pendingImages.splice(0, h.editor.pendingImages.length, oldImage);
+			h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "old.png");
 			vi.spyOn(h.ctx, "handleTanCommand").mockImplementation(async () => {
 				entered.resolve();
 				await release.promise;
@@ -475,9 +470,8 @@ describe("/defer", () => {
 			await entered.promise;
 			await h.session.newSession();
 			h.editor.setText("new conversation draft");
-			h.editor.pendingImages = [newImage];
-			h.editor.pendingImageLinks = ["new.png"];
-			h.editor.imageLinks = h.editor.pendingImageLinks;
+			h.editor.pendingImages.splice(0, h.editor.pendingImages.length, newImage);
+			h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "new.png");
 			release.resolve();
 			await finished.promise;
 			await Bun.sleep(25);
@@ -485,9 +479,9 @@ describe("/defer", () => {
 			expect(child?.mock.calls ?? []).toHaveLength(0);
 			expect(h.editor.pendingImages).toEqual([newImage]);
 			expect(h.editor.pendingImageLinks).toEqual(["new.png"]);
-			expect(h.editor.imageLinks).toEqual(["new.png"]);
+			expect(h.editor.imageLink({ label: "[Image #1]", kind: "image", n: 1, image: newImage })).toBe("new.png");
 			expect(h.session.getQueuedMessages()).toEqual(expect.objectContaining({ steering: [], followUp: [] }));
-			expect(h.editor.getExpandedText()).toBe("new conversation draft");
+			expect(h.editor.expandedText()).toBe("new conversation draft");
 		});
 	}
 
@@ -530,7 +524,7 @@ describe("/defer", () => {
 			h.editor.setText("new conversation draft");
 			await submitInteractiveInput(mode, h.session, input);
 			expect(h.mock.calls).toHaveLength(0);
-			expect(h.editor.getExpandedText()).toBe("new conversation draft");
+			expect(h.editor.expandedText()).toBe("new conversation draft");
 			expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 		});
 	}
@@ -555,7 +549,7 @@ describe("/defer", () => {
 		await finished.promise;
 		await Bun.sleep(25);
 		expect(h.mock.calls).toHaveLength(0);
-		expect(h.editor.getExpandedText()).toBe("new conversation draft");
+		expect(h.editor.expandedText()).toBe("new conversation draft");
 	});
 
 	it("cancels individual and all timers, including delays beyond the platform timer limit", async () => {

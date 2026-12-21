@@ -4,7 +4,7 @@ import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { providerMark } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import { providerMark } from "../view-model/overlays/model-browser";
 import {
 	cfgEffortPolicyMode,
 	cfgEffortRules,

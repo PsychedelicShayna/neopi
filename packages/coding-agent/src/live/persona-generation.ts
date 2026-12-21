@@ -1,5 +1,5 @@
 import { completeSimple } from "@oh-my-pi/pi-ai";
-import type { AuthorGenerationDeps } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import type { AuthorGenerationDeps } from "../modes/view-model/overlays/author-generation";
 import type {
 	PersonaConfigDoc,
 	PersonaConfigVariant,

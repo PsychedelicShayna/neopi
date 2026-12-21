@@ -20,7 +20,7 @@
  * {@link WireJobFeed} whose pulls and final push this module answers.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "../../tools/details/job-widget";
 import type {
 	AsyncJob,
 	AsyncJobDeliverySink,

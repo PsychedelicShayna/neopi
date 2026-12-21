@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
@@ -10,15 +10,23 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionUISelectItem,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { getThemeByName, initTheme, theme, type Theme } from "@oh-my-pi/pi-tui/theme";
+import { createRoot, isUiNode, jsx, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { tagImageAttachmentSource } from "../../src/utils/image-source";
+import { initTheme } from "../../src/ui/theme/service";
+import { AskDialog, AskDialogModel } from "../../src/ui/overlays/panels/ask-dialog";
+import { printRows } from "../../src/ui/print-rows";
+import { askPresenter, type AskDetails } from "../../src/ui/tools/ask";
+import type { ToolResult } from "../../src/ui/tools/contract";
+import { toolNodeProps } from "../../src/ui/transcript/tool-block";
+import "../../src/ui/styles/tools";
+import { mountLayer } from "../helpers/layer-terminal";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
-import { askToolRenderer } from "@oh-my-pi/pi-tui/tools/ask";
-import { AskDialogComponent } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
-import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { tagImageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { Api, AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -96,14 +104,37 @@ function selectItemLabel(option: ExtensionUISelectItem | undefined): string | un
 	return typeof option === "string" ? option : option?.label;
 }
 
-let darkTheme: Theme;
-
-beforeAll(async () => {
-	await initTheme(false);
-	const loadedTheme = await getThemeByName("dark");
-	if (!loadedTheme) throw new Error("Expected dark theme");
-	darkTheme = loadedTheme;
+const restoreTheme = currentTheme();
+const cleanups: Array<() => void> = [];
+beforeAll(() => initTheme({ dark: "dark", appearance: "dark" }));
+afterAll(() => setCurrentTheme(restoreTheme));
+afterEach(() => {
+	for (const dispose of cleanups.splice(0)) dispose();
 });
+
+/** Keep the same tool node for repeat paints, including historical untyped payloads. */
+function askNode(kind: "call" | "result", value: unknown, partial = false): UiNode {
+	return createRoot(dispose => {
+		cleanups.push(dispose);
+		const state = { expanded: true, isPartial: partial, argsComplete: !partial, executionStarted: kind === "result" };
+		const view = kind === "call" ? askPresenter.call!(value as Parameters<NonNullable<typeof askPresenter.call>>[0], state)
+			: askPresenter.result!(value as ToolResult<AskDetails>, state);
+		const children = resolveChildren(() => view?.body)();
+		const props = toolNodeProps({ name: "ask", label: "Ask", view, status: kind === "call" ? "pending" : "done",
+			expanded: true, hasBody: children.length > 0, args: kind === "call" ? value : undefined });
+		const node = jsx("tool", { ...props, children: [...children] });
+		if (!isUiNode(node)) throw new Error("Expected Ask tool node");
+		return node;
+	});
+}
+
+function paintAsk(node: UiNode, width: number): string {
+	return stripAnsi(printRows(() => node, width).join("\n"));
+}
+
+function nativeAsk(result: unknown): unknown {
+	return describeTree(askNode("result", result), staticEnvironment(currentTheme()));
+}
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -275,14 +306,16 @@ describe("AskTool item notes", () => {
 						.mockResolvedValueOnce("Second caveat")
 						.mockResolvedValueOnce("Why not B")
 						.mockResolvedValueOnce("Why not C");
-					const dialog = new AskDialogComponent(questions, {
+					const model = new AskDialogModel(questions, {
 						onSubmit: result => {
 							submitted = result;
 						},
 						onCancel: vi.fn(),
 						onPrompt,
-					});
-					const visible = stripAnsi(dialog.render(100).join("\n"));
+					}, { terminalRows: () => 40 });
+					const dialog = mountLayer(() => AskDialog({ model }), { columns: 100 });
+					cleanups.push(() => dialog.dispose());
+					const visible = dialog.text();
 					expect(visible).toContain("Preview canary");
 					if (multi) expect(visible).toContain("Choices");
 					const key = async (input: string) => {
@@ -329,15 +362,10 @@ describe("AskTool item notes", () => {
 			expect(content.text).toContain('Note on option "B" (not selected):\n  Why not B');
 			expect(content.text).toContain('Note on option "C" (not selected):\n  Why not C');
 			expect(content.text).toContain('Note on option "A" (selected):\n  Second caveat');
-			const rendered = stripAnsi(
-				askToolRenderer
-					.renderResult(result, { expanded: true, isPartial: false }, darkTheme)
-					.render(100)
-					.join("\n"),
-			);
+			const rendered = paintAsk(askNode("result", result), 100);
 			expect(rendered).toContain("Why not B");
 			expect(rendered).toContain("Why not C");
-			const native = JSON.stringify(askToolRenderer.describeResult(result));
+			const native = JSON.stringify(nativeAsk(result));
 			expect(native).toContain("Why not B");
 			expect(native).toContain("Why not C");
 			expect(native).toContain("Second caveat");
@@ -400,11 +428,9 @@ describe("AskTool item notes", () => {
 		if (content?.type !== "text") throw new Error("Expected text");
 		expect(content.text).toContain('Note on option "B" (not selected):\n  Avoid [Image #2]');
 		expect(content.text).toContain('Note on option "C" (selected):\n  Prefer [Image #3]');
-		const rendered = stripAnsi(
-			askToolRenderer.renderResult(result, { expanded: true, isPartial: false }, darkTheme).render(100).join("\n"),
-		);
+		const rendered = paintAsk(askNode("result", result), 100);
 		expect(rendered).toContain("Avoid [Image #2]");
-		expect(JSON.stringify(askToolRenderer.describeResult(result))).toContain("Prefer [Image #3]");
+		expect(JSON.stringify(nativeAsk(result))).toContain("Prefer [Image #3]");
 	});
 });
 
@@ -789,8 +815,7 @@ describe("AskTool option descriptions", () => {
 	});
 
 	it("renders descriptions under labels in ask call previews", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderCall(
+		const rendered = askNode("call",
 			{
 				question: "How should authentication continue?",
 				options: [
@@ -803,11 +828,8 @@ describe("AskTool option descriptions", () => {
 						description: "Launch the terminal setup flow to add credentials before continuing.",
 					},
 				],
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const renderedLines = stripAnsi(rendered.render(120).join("\n")).split("\n");
+			});
+		const renderedLines = paintAsk(rendered, 120).split("\n");
 		const labelLine = renderedLines.findIndex(line => line.includes("Use local credentials"));
 		const descriptionLine = renderedLines.findIndex(line =>
 			line.includes("Authenticate with provider keys already configured"),
@@ -1120,9 +1142,8 @@ describe("AskTool custom input", () => {
 		expect(result.content[0].text).toContain("alpha");
 		expect(result.content[0].text).toContain("custom detail");
 
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderResult(result, { expanded: true, isPartial: false }, theme!);
-		const renderedText = stripAnsi(rendered.render(120).join("\n"));
+		const rendered = askNode("result", result);
+		const renderedText = paintAsk(rendered, 120);
 		expect(renderedText).toContain("alpha");
 		expect(renderedText).toContain("custom detail");
 	});
@@ -1207,9 +1228,8 @@ describe("AskTool multiline custom input rendering", () => {
 
 		expect(result.details?.customInput).toBe(multilineText);
 
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderResult(result, { expanded: true, isPartial: false }, theme!);
-		const renderedText = stripAnsi(rendered.render(120).join("\n"));
+		const rendered = askNode("result", result);
+		const renderedText = paintAsk(rendered, 120);
 
 		// All three lines should appear
 		expect(renderedText).toContain("first line");
@@ -1218,7 +1238,7 @@ describe("AskTool multiline custom input rendering", () => {
 
 		// Count success glyphs — should be exactly one for the custom input block.
 		// The key contract is that continuation lines do NOT get their own glyph.
-		const successGlyph = theme!.symbol("status.success");
+		const successGlyph = currentTheme().symbols.symbol("status.success");
 		const successIconCount = (
 			renderedText.match(new RegExp(successGlyph.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || []
 		).length;
@@ -1261,9 +1281,8 @@ describe("AskTool multiline custom input rendering", () => {
 			context,
 		);
 
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderResult(result, { expanded: true, isPartial: false }, theme!);
-		const renderedText = stripAnsi(rendered.render(120).join("\n"));
+		const rendered = askNode("result", result);
+		const renderedText = paintAsk(rendered, 120);
 
 		expect(renderedText).toContain("second line");
 		expect(renderedText).not.toContain("(empty)");
@@ -1571,31 +1590,22 @@ describe("AskTool multi-question navigation", () => {
 
 describe("AskTool option markers", () => {
 	it("renders single-choice call options with circular radio markers, not checkboxes", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderCall(
-			{ question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] },
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		expect(text).toContain(theme!.radio.unselected);
-		expect(text).not.toContain(theme!.checkbox.unchecked);
+		const rendered = askNode("call",
+			{ question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] });
+		const text = paintAsk(rendered, 120);
+		expect(text).toContain(currentTheme().symbols.symbol("radio.unselected"));
+		expect(text).not.toContain(currentTheme().symbols.symbol("checkbox.unchecked"));
 	});
 
 	it("renders multi-select call options with rectangular checkbox markers, not radios", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderCall(
-			{ question: "Pick many", options: [{ label: "Alpha" }, { label: "Beta" }], multi: true },
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		expect(text).toContain(theme!.checkbox.unchecked);
-		expect(text).not.toContain(theme!.radio.unselected);
+		const rendered = askNode("call",
+			{ question: "Pick many", options: [{ label: "Alpha" }, { label: "Beta" }], multi: true });
+		const text = paintAsk(rendered, 120);
+		expect(text).toContain(currentTheme().symbols.symbol("checkbox.unchecked"));
+		expect(text).not.toContain(currentTheme().symbols.symbol("radio.unselected"));
 	});
 
 	it("keeps option rows stable across repeated renders", async () => {
-		const theme = darkTheme;
 		const options = [
 			{ label: "TypeScript" },
 			{ label: "Rust" },
@@ -1608,19 +1618,16 @@ describe("AskTool option markers", () => {
 			{ label: "Swift" },
 			{ label: "Haskell" },
 		];
-		const renderedCall = askToolRenderer.renderCall(
-			{ questions: [{ id: "fav_lang", question: "Which programming language?", options }] },
-			{ expanded: true, isPartial: true },
-			theme!,
-		);
+		const renderedCall = askNode("call",
+			{ questions: [{ id: "fav_lang", question: "Which programming language?", options }] }, true);
 
-		const firstCall = stripAnsi(renderedCall.render(120).join("\n"));
-		const secondCall = stripAnsi(renderedCall.render(120).join("\n"));
+		const firstCall = paintAsk(renderedCall, 120);
+		const secondCall = paintAsk(renderedCall, 120);
 		expect(secondCall).toBe(firstCall);
 		expect(secondCall.match(/TypeScript/g)?.length).toBe(1);
 		expect(secondCall.match(/Haskell/g)?.length).toBe(1);
 
-		const renderedResult = askToolRenderer.renderResult(
+		const renderedResult = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -1634,34 +1641,27 @@ describe("AskTool option markers", () => {
 						},
 					],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const firstResult = stripAnsi(renderedResult.render(120).join("\n"));
-		const secondResult = stripAnsi(renderedResult.render(120).join("\n"));
+			});
+		const firstResult = paintAsk(renderedResult, 120);
+		const secondResult = paintAsk(renderedResult, 120);
 		expect(secondResult).toBe(firstResult);
 		expect(secondResult.match(/TypeScript/g)?.length).toBe(1);
 		expect(secondResult.match(/Haskell/g)?.length).toBe(1);
 	});
 
 	it("keeps single-question option rows stable across repeated renders", async () => {
-		const theme = darkTheme;
 		// The question body comes from the Markdown render cache, which returns
 		// the SAME array on every render of identical text at identical width.
 		// Appending option rows in place would poison that cached entry, so a
 		// second render of the component would duplicate the options.
-		const renderedCall = askToolRenderer.renderCall(
-			{ question: "Which **language** do you prefer?", options: [{ label: "OptionDupCanary" }] },
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const first = stripAnsi(renderedCall.render(120).join("\n"));
-		const second = stripAnsi(renderedCall.render(120).join("\n"));
+		const renderedCall = askNode("call",
+			{ question: "Which **language** do you prefer?", options: [{ label: "OptionDupCanary" }] });
+		const first = paintAsk(renderedCall, 120);
+		const second = paintAsk(renderedCall, 120);
 		expect(second).toBe(first);
 		expect(second.match(/OptionDupCanary/g)?.length).toBe(1);
 
-		const renderedResult = askToolRenderer.renderResult(
+		const renderedResult = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -1670,92 +1670,69 @@ describe("AskTool option markers", () => {
 					options: ["OptionDupCanary"],
 					selectedOptions: ["OptionDupCanary"],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const firstResult = stripAnsi(renderedResult.render(120).join("\n"));
-		const secondResult = stripAnsi(renderedResult.render(120).join("\n"));
+			});
+		const firstResult = paintAsk(renderedResult, 120);
+		const secondResult = paintAsk(renderedResult, 120);
 		expect(secondResult).toBe(firstResult);
 		expect(secondResult.match(/OptionDupCanary/g)?.length).toBe(1);
 	});
 	it("renders single-choice result selection with a filled radio marker", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderResult(
+		const rendered = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: { question: "Pick one", multi: false, selectedOptions: ["Alpha"] },
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		expect(text).toContain(theme!.radio.selected);
-		expect(text).not.toContain(theme!.checkbox.checked);
+			});
+		const text = paintAsk(rendered, 120);
+		expect(text).toContain(currentTheme().symbols.symbol("radio.selected"));
+		expect(text).not.toContain(currentTheme().symbols.symbol("checkbox.checked"));
 	});
 
 	it("renders multi-select result selections with checkbox markers", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderResult(
+		const rendered = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: { question: "Pick many", multi: true, selectedOptions: ["Alpha", "Beta"] },
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		expect(text).toContain(theme!.checkbox.checked);
-		expect(text).not.toContain(theme!.radio.selected);
+			});
+		const text = paintAsk(rendered, 120);
+		expect(text).toContain(currentTheme().symbols.symbol("checkbox.checked"));
+		expect(text).not.toContain(currentTheme().symbols.symbol("radio.selected"));
 	});
 });
 
-describe("askToolRenderer malformed call args", () => {
+describe("Ask presenter malformed call args", () => {
 	it("renders double-encoded questions string instead of crashing the TUI", async () => {
-		const theme = darkTheme;
 		// Models occasionally JSON-encode the questions array as a string; a bare
 		// string passes a truthy `.length` check but has no `.map` (TUI crash).
 		const doubleEncoded = JSON.stringify([
 			{ id: "q1", question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] },
 		]);
-		const rendered = askToolRenderer.renderCall(
-			{ questions: doubleEncoded } as never,
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
+		const rendered = askNode("call",
+			{ questions: doubleEncoded } as never);
+		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[q1]");
 		expect(text).toContain("Pick one");
 		expect(text).toContain("Alpha");
 	});
 
 	it("falls back to the error frame for unparseable questions without throwing", async () => {
-		const theme = darkTheme;
 		for (const questions of ["[{trunc", 42, { 0: { id: "x" } }]) {
-			const rendered = askToolRenderer.renderCall(
-				{ questions } as never,
-				{ expanded: true, isPartial: true },
-				theme!,
-			);
-			const text = stripAnsi(rendered.render(120).join("\n"));
+			const rendered = askNode("call",
+				{ questions } as never, true);
+			const text = paintAsk(rendered, 120);
 			expect(text).toContain("No question provided");
 		}
 	});
 
 	it("drops malformed question entries and option items while keeping valid ones", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderCall(
+		const rendered = askNode("call",
 			{
 				questions: [
 					null,
 					"garbage",
 					{ id: "ok", question: "Real question", options: ["BareString", { label: "Proper" }, { nope: 1 }, 7] },
 				],
-			} as never,
-			{ expanded: true, isPartial: true },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
+			} as never, true);
+		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[ok]");
 		expect(text).toContain("Real question");
 		expect(text).toContain("BareString");
@@ -2034,7 +2011,7 @@ describe("AskTool rich ask dialog", () => {
 	});
 
 	it("does not emit terminal notifications for non-terminal prompt surfaces", async () => {
-		const sendNotification = spyOn(TERMINAL, "sendNotification").mockImplementation(() => {});
+		const sendNotification = spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 		const askDialog = vi.fn().mockResolvedValue({
 			kind: "submit",
 			results: [
@@ -2304,25 +2281,18 @@ describe("AskTool carriage-return sanitization", () => {
 	});
 
 	it("sanitizes carriage returns in legacy question text and transcript question ids", async () => {
-		const theme = darkTheme;
-		const rendered = askToolRenderer.renderCall(
+		const rendered = askNode("call",
 			{
 				questions: [{ id: "q\r\r3a", question: "Q3\r\rA?", options: [{ label: "Alpha" }] }],
-			} as never,
-			{ expanded: true, isPartial: true },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
+			} as never, true);
+		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[q 3a]");
 		expect(text).toContain("Q3 A?");
 		expect(text).not.toContain("\r");
 
-		const legacy = askToolRenderer.renderCall(
-			{ question: "Idle\r\rloop?", options: [{ label: "Alpha" }] },
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const legacyText = stripAnsi(legacy.render(120).join("\n"));
+		const legacy = askNode("call",
+			{ question: "Idle\r\rloop?", options: [{ label: "Alpha" }] });
+		const legacyText = paintAsk(legacy, 120);
 		expect(legacyText).toContain("Idle loop?");
 		expect(legacyText).not.toContain("\r");
 	});
@@ -2346,9 +2316,8 @@ describe("AskTool carriage-return sanitization", () => {
 	});
 
 	it("sanitizes persisted result details so pre-fix transcripts render as prose", async () => {
-		const theme = darkTheme;
 		// Multi-part branch: `\r`-laden id/question/labels flow into section labels and Markdown.
-		const multi = askToolRenderer.renderResult(
+		const multi = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -2362,18 +2331,15 @@ describe("AskTool carriage-return sanitization", () => {
 						},
 					],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const multiText = stripAnsi(multi.render(120).join("\n"));
+			});
+		const multiText = paintAsk(multi, 120);
 		expect(multiText).toContain("[q 3a]");
 		expect(multiText).toContain("Q3 A?");
 		expect(multiText).toContain("Abort log");
 		expect(multiText).not.toContain("\r");
 
 		// Single-question branch plus user-authored echo fields.
-		const single = askToolRenderer.renderResult(
+		const single = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -2383,25 +2349,19 @@ describe("AskTool carriage-return sanitization", () => {
 					selectedOptions: ["Alpha"],
 					notes: [{ option: "Alpha", note: "a\r\rnote" }],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const singleText = stripAnsi(single.render(120).join("\n"));
+			});
+		const singleText = paintAsk(single, 120);
 		expect(singleText).toContain("Idle loop?");
 		expect(singleText).toContain("a note");
 		expect(singleText).not.toContain("\r");
 
 		// Chat-redirect branch.
-		const chat = askToolRenderer.renderResult(
+		const chat = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: { chatRedirect: true, questions: ["Chat\r\rabout?"] },
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const chatText = stripAnsi(chat.render(120).join("\n"));
+			});
+		const chatText = paintAsk(chat, 120);
 		expect(chatText).toContain("Chat about?");
 		expect(chatText).not.toContain("\r");
 
@@ -2410,19 +2370,18 @@ describe("AskTool carriage-return sanitization", () => {
 			{ content: [{ type: "text", text: "stale\r\rtranscript" }] },
 			{ content: [{ type: "text", text: "stale\r\rtranscript" }], details: {} },
 		]) {
-			const fallback = askToolRenderer.renderResult(stale, { expanded: true, isPartial: false }, theme!);
-			const fallbackText = stripAnsi(fallback.render(120).join("\n"));
+			const fallback = askNode("result", stale);
+			const fallbackText = paintAsk(fallback, 120);
 			expect(fallbackText).toContain("stale transcript");
 			expect(fallbackText).not.toContain("\r");
 		}
 	});
 
 	it("keeps pre-fix colliding selections on their original row", async () => {
-		const theme = darkTheme;
 		// Pre-fix persisted result: distinct raw options merged by
 		// sanitization, only the second selected. Label matching would mark
 		// both rows; resolving against the raw labels keeps the marker right.
-		const rendered = askToolRenderer.renderResult(
+		const rendered = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -2436,25 +2395,21 @@ describe("AskTool carriage-return sanitization", () => {
 						},
 					],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
+			});
+		const text = paintAsk(rendered, 120);
 		expect(text).not.toContain("\r");
 		const rows = text.split("\n").filter(line => line.includes("Retry now"));
 		expect(rows).toHaveLength(2);
-		const checked = theme!.checkbox.checked;
+		const checked = currentTheme().symbols.symbol("checkbox.checked");
 		expect(rows[0]).not.toContain(checked);
 		expect(rows[1]).toContain(checked);
 	});
 
 	it("keeps every duplicate selection marked on pre-guard replay", async () => {
-		const theme = darkTheme;
 		// Before the duplicate-label guard, `options: ["A", "A"]` could record
 		// both rows selected. Each occurrence must consume a distinct index
 		// or replay unmarks history the old renderer showed as checked.
-		const rendered = askToolRenderer.renderResult(
+		const rendered = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -2468,13 +2423,10 @@ describe("AskTool carriage-return sanitization", () => {
 						},
 					],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		const checked = theme!.checkbox.checked;
-		const unchecked = theme!.checkbox.unchecked;
+			});
+		const text = paintAsk(rendered, 120);
+		const checked = currentTheme().symbols.symbol("checkbox.checked");
+		const unchecked = currentTheme().symbols.symbol("checkbox.unchecked");
 		const rows = text.split("\n").filter(line => line.includes(checked) || line.includes(unchecked));
 		expect(rows).toHaveLength(2);
 		expect(rows[0]).toContain(checked);
@@ -2503,11 +2455,10 @@ describe("AskTool carriage-return sanitization", () => {
 	});
 
 	it("marks every duplicate row for a single persisted occurrence", async () => {
-		const theme = darkTheme;
 		// The legacy selector recorded one occurrence for duplicate rows it
 		// marked together; the old label-keyed renderer showed both checked,
 		// so replay must too — not just the first index.
-		const rendered = askToolRenderer.renderResult(
+		const rendered = askNode("result",
 			{
 				content: [{ type: "text", text: "" }],
 				details: {
@@ -2521,13 +2472,10 @@ describe("AskTool carriage-return sanitization", () => {
 						},
 					],
 				},
-			},
-			{ expanded: true, isPartial: false },
-			theme!,
-		);
-		const text = stripAnsi(rendered.render(120).join("\n"));
-		const checked = theme!.checkbox.checked;
-		const unchecked = theme!.checkbox.unchecked;
+			});
+		const text = paintAsk(rendered, 120);
+		const checked = currentTheme().symbols.symbol("checkbox.checked");
+		const unchecked = currentTheme().symbols.symbol("checkbox.unchecked");
 		const rows = text.split("\n").filter(line => line.includes(checked) || line.includes(unchecked));
 		expect(rows).toHaveLength(2);
 		expect(rows[0]).toContain(checked);
@@ -2630,7 +2578,7 @@ describe("AskTool carriage-return sanitization", () => {
 				{
 					id: "q1",
 					question: "Q?",
-					options: [{ label: `${theme.status.success}\rDone selecting` }, { label: "Other" }],
+					options: [{ label: `${currentTheme().symbols.symbol("status.success")}\rDone selecting` }, { label: "Other" }],
 					multi: true,
 				},
 			],

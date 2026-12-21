@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { AgentGenerationSource } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+import type { AgentGenerationSource } from "../modes/view-model/overlays/agent-definition-fields";
 import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
 import type { NamedAdvisor } from "../advisor/config";
 import { loadCapability } from "../capability";

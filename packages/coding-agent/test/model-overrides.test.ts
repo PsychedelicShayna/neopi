@@ -1,4 +1,4 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
 import { afterEach, beforeAll, describe, expect, test, beforeEach } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { ModelConfigEditor } from "../src/config/model-config-editor";
 import { ModelsConfigFile } from "../src/config/models-config";
 import { getModelsConfigSchemaBundle } from "../src/config/models-config-schema-bundle";
-import { ModelConfigFields } from "@oh-my-pi/pi-tui/overlays/model-config-fields";
+import { ModelConfigFields } from "../src/modes/view-model/overlays/model-config-fields";
 import { ModelOverridesPanel, type HubModelConfigEntry } from "@oh-my-pi/pi-tui/overlays/model-overrides";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 

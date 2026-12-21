@@ -1,5 +1,5 @@
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../../autocomplete/autocomplete";
 import { PRODUCT_NAME, sanitizeText } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
@@ -20,7 +20,7 @@ import { getSecurityCoordinator, listKnownSecurityOperations } from "../../secur
 import { importCodexSecurityBundle, importSarifFile } from "../../security/importers";
 import type { SecurityTargetRequest } from "../../security/preflight";
 import { SecurityStore, writeSecurityFileAtomic } from "../../security/store";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../../utils/render-utils";
 import { parseCommandArgs } from "../../utils/command-args";
 import {
 	argumentValues,

@@ -1,4 +1,4 @@
-import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixturesConfigDoc } from "../modes/view-model/overlays/mixture-types";
 import { acquireFileLock, type FileLockHandle, toError } from "@oh-my-pi/pi-utils";
 import { formatModelString } from "../config/model-resolver";
 import {

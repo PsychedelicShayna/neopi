@@ -6,9 +6,9 @@
 import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { parseStatusLineEditorDraft, type StatusLineEditorDraft } from "@oh-my-pi/pi-tui/overlays/status-line-config";
-import { isIrcUnreadSegmentId } from "@oh-my-pi/pi-tui/status-line/schema";
-import type { StatusLineSegmentOptions } from "@oh-my-pi/pi-tui/status-line/types";
+import { isIrcUnreadSegmentId } from "../config/status-line-schema";
+import { parseStatusLineEditorDraft, type StatusLineEditorDraft } from "../modes/view-model/overlays/status-line-config";
+import type { StatusLineSegmentOptions } from "../modes/view-model/status-line/types";
 import { JsonStateStore } from "./json-state";
 
 export const STATUS_LINE_DRAFT_FILE = "neopi-statusline-draft.json";

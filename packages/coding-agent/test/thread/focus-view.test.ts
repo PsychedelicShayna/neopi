@@ -4,18 +4,13 @@
  * thread's `RemoteAgentSession` mirror of a real worker-homed `AgentSession`.
  */
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { Container } from "@oh-my-pi/pi-tui";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
-import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { type LayerTerminal, mountLayer } from "../helpers/layer-terminal";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -25,7 +20,7 @@ import { InputController } from "../../src/modes/controllers/input-controller";
 import { SelectorController } from "../../src/modes/controllers/selector-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
 import { TodoCommandController } from "../../src/modes/controllers/todo-command-controller";
-import { statusLineHost } from "../../src/modes/status-line-host";
+import { SessionStatusLine } from "../../src/modes/interactive/status-line";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { buildRpcSessionState } from "../../src/modes/rpc/rpc-session-state";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
@@ -47,8 +42,14 @@ import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { cfgTasksTodoClearDelay } from "../../src/tools/settings";
 import { TODO_HUD_STATE_CUSTOM_TYPE } from "../../src/tools/todo";
 import * as externalEditor from "../../src/utils/external-editor";
+import { Composer } from "../../src/ui/composer/composer";
+import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 const cleanups: Array<() => unknown> = [];
 let settingsState: SettingsTestState | undefined;
@@ -56,7 +57,6 @@ let settingsState: SettingsTestState | undefined;
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
 	AgentRegistry.resetGlobalForTests();
 	AgentLifecycleManager.resetGlobalForTests();
 	IrcBus.resetGlobalForTests();
@@ -179,7 +179,7 @@ function focusHarness(): FocusHarness {
 			setSession: (session: AgentViewSession) => {
 				statusSessions.push(session);
 			},
-			invalidate() {},
+			refresh() {},
 		},
 		clearTransientSessionUi() {},
 		renderInitialMessages: async () => {
@@ -198,7 +198,6 @@ function focusHarness(): FocusHarness {
 		updatePendingMessagesDisplay() {},
 		updateEditorBorderColor() {},
 		syncIdleMaintenanceView() {},
-		ui: { requestRender() {}, requestComponentRender() {} },
 		showStatus() {},
 		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
@@ -210,29 +209,10 @@ function focusHarness(): FocusHarness {
 
 /** The composer's submit path with `view` focused, as `InputController` dispatches it. */
 function composerFor(view: AgentViewSession, focusedAgentId: string) {
-	let editorText = "";
 	const showError = vi.fn();
-	const editor = {
-		setText(text: string) {
-			editorText = text;
-		},
-		getText: () => editorText,
-		setCollapsedText(text: string) {
-			editorText = text;
-		},
-		composerChips: () => [],
-		addToHistory: vi.fn(),
-		imageLinks: undefined as (string | undefined)[] | undefined,
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-		clearDraft() {
-			editorText = "";
-		},
-		onSubmit: undefined as ((text: string) => Promise<void>) | undefined,
-	};
+	const editor = new Composer();
 	const ctx = {
-		editor,
-		ui: { requestRender() {} },
+		composer: editor,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,
@@ -248,7 +228,8 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		showError,
 		async submit(text: string): Promise<void> {
 			editor.setText(text);
-			await editor.onSubmit?.(text);
+			editor.submit();
+			await controller.waitForSubmissionDispatches();
 		},
 	};
 }
@@ -269,13 +250,21 @@ describe("focused view of a worker-homed agent session", () => {
 		});
 		const navigateMain = vi.fn();
 		Object.assign(ctx.session, { navigateTree: navigateMain, sessionManager: main });
-		Object.assign(ctx.ui, { terminal: { rows: 40 }, getFocused: () => undefined, setFocus() {} });
+		const dialog: { layer?: LayerTerminal } = {};
+		const close = vi.fn();
 		Object.assign(ctx, {
 			sessionManager: main,
-			editor: { getText: () => "", setText() {} },
-			editorContainer: new Container(),
+			settings: Settings.instance,
+			composer: new Composer(),
+			shell: { size: () => ({ rows: 40, columns: 100 }) },
+			showEditorAreaDialog(factory: Parameters<InteractiveModeContext["showEditorAreaDialog"]>[0]) {
+				const layer = mountLayer(factory, { columns: 100, rows: 40 });
+				dialog.layer = layer;
+				cleanups.push(() => layer.dispose());
+				return { close };
+			},
 			showError: vi.fn(),
-			showHookSelector: async () => "none",
+			showHookSelector: async (_prompt: string, choices: string[]) => choices[0],
 		});
 		const selectorController = new SelectorController(ctx);
 		ctx.showTreeSelector = target => selectorController.showTreeSelector(target);
@@ -286,15 +275,19 @@ describe("focused view of a worker-homed agent session", () => {
 		if (!firstReply) throw new Error("Expected the worker's first reply in the mirrored tree");
 
 		expect(await executeBuiltinSlashCommand("/tree", { ctx, focusedSession: remote })).toBe(true);
-		const selector = ctx.editorContainer.children[0];
-		expect(selector).toBeInstanceOf(TreeSelectorComponent);
-		if (!(selector instanceof TreeSelectorComponent)) throw new Error("Worker tree selector did not open");
-		const display = stripVTControlCharacters(selector.render(100).join("\n"));
+		const selector = dialog.layer;
+		if (!selector) throw new Error("Worker tree selector did not open");
+		const display = selector.text();
 		expect(display).toContain("worker first question");
 		expect(display).toContain("worker second question");
 		expect(display).not.toContain("Main question");
 
-		await selector.getTreeList().onSelect?.(firstReply.id, { summarize: false });
+		const reloads = todoSources.length;
+		// From the current assistant leaf, step over the second prompt to the first reply.
+		selector.press("up", "up", "enter");
+		expect(close).toHaveBeenCalledTimes(1);
+		await waitFor(() => todoSources.length > reloads || vi.mocked(ctx.showError).mock.calls.length > 0);
+		expect(remote.sessionManager.getLeafId()).toBe(firstReply.id);
 
 		expect(ctx.showError).not.toHaveBeenCalled();
 		expect(controller.target).toBe(remote);
@@ -314,7 +307,7 @@ describe("focused view of a worker-homed agent session", () => {
 		const mainCommit = vi.fn();
 		const editorEnv = {};
 		Object.assign(ctx.session, { environment: { snapshot: () => editorEnv }, commitUserTodoEdit: mainCommit });
-		Object.assign(ctx.ui, { start() {}, stop() {} });
+		Object.assign(ctx, { suspend: <T>(run: () => Promise<T>) => run() });
 		Object.assign(ctx, { showError: vi.fn(), showWarning: vi.fn() });
 		await controller.focusAgent("W1");
 		const initial: TodoPhase[] = [{ name: "Worker", tasks: [{ content: "original task", status: "pending" }] }];
@@ -598,16 +591,19 @@ describe("focused view of a worker-homed agent session", () => {
 		remote.setThinkingLevel(ThinkingLevel.Low);
 		await waitFor(() => remote.state.thinkingLevel === ThinkingLevel.Low);
 
-		const statusLine = new StatusLineComponent(remote, statusLineHost);
+		const statusLine = new SessionStatusLine(remote);
 		cleanups.push(() => statusLine.dispose());
-		statusLine.updateSettings({
+		statusLine.previewSettings({
 			preset: "custom",
 			leftSegments: ["model"],
 			rightSegments: [],
 			separator: "none",
 			transparent: true,
 		});
-		const render = (): string => stripVTControlCharacters(statusLine.getTopBorder(160).content);
+		const render = (): string =>
+			statusSegs(statusLine.settings(), statusLine.facts())
+				.flatMap(seg => seg.spans.map(span => span.t))
+				.join("");
 		const before = render();
 		expect(before).toContain("Sonnet");
 		const selectors = remote.getAvailableEffortSelectors();
@@ -618,7 +614,6 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(async () => (await probe.report("W1")).configuredThinkingLevel === next);
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
-		statusLine.invalidate();
 		expect(render()).not.toBe(before);
 	});
 

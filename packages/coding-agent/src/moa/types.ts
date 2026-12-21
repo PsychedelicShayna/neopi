@@ -28,7 +28,7 @@ import type {
 	MixtureShow,
 	MixtureTraceDetails,
 	TransitPartName,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
 import type { TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import type { RoleChainCandidate } from "../config/model-resolver";
 import type { Settings } from "../config/settings";

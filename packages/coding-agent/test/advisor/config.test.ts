@@ -15,9 +15,10 @@ import {
 	serializeWatchdogConfig,
 	slugifyAdvisorName,
 } from "../../src/advisor/config";
-import type { TUI } from "@oh-my-pi/pi-tui";
-import { AdvisorConfigOverlayComponent, type WatchdogConfigDoc } from "@oh-my-pi/pi-tui/overlays/advisor-config";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import type { WatchdogConfigDoc } from "@oh-my-pi/pi-coding-agent/advisor/advisor-config-types";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
+import { AdvisorConfigOverlay } from "../../src/ui/overlays/advisor-config/advisor-config";
 
 describe("discoverAdvisorConfigs", () => {
 	let tmp: string;
@@ -55,6 +56,18 @@ describe("discoverAdvisorConfigs", () => {
 			["shared", { path: leafFile, scope: "project" }],
 			["native", { path: nativeFile, scope: "project-omp" }],
 			["ancestor", { path: rootFile, scope: "project" }],
+		]);
+	});
+
+	it("keeps the source of each effective advisor when distinct IDs share a display name", async () => {
+		const user = path.join(agentDir, "WATCHDOG.yml");
+		const project = path.join(tmp, "WATCHDOG.yml");
+		await Bun.write(user, "advisors:\n  - name: Reader\n    id: user-reader\n");
+		await Bun.write(project, "advisors:\n  - name: Reader\n    id: project-reader\n    enabled: false\n");
+		const result = await discoverAdvisorConfigs(tmp, agentDir);
+		expect(result.effectiveRoster).toEqual([
+			{ name: "Reader", sourceFile: user, scope: "user" },
+			{ name: "Reader", sourceFile: project, scope: "project", enabled: false },
 		]);
 	});
 
@@ -488,54 +501,28 @@ describe("WATCHDOG.yml file round-trip", () => {
 	});
 
 	it("keeps all advisors after cloning a name whose copy slug is already occupied", async () => {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("theme unavailable");
-		setThemeInstance(theme);
 		const original: WatchdogConfigDoc = {
 			advisors: [{ id: "original-review", name: "Review" }, { name: "Review-copy" }],
 		};
-		const overlay = new AdvisorConfigOverlayComponent(
-			{} as TUI,
-			{
-				getDefaultSystemPrompt: () => "",
-				getAvailableModels: () => [],
-				browserSource: {
-					revision: 0,
-					defaultThinkingLevel: "high",
-					modelProviderOrder: [],
-					knownRoleIds: [],
-					mruOrder: [],
-					modelPerf: new Map(),
-					getModelRole: () => undefined,
-					getRoleInfo: role => ({ name: role, section: "chat", accepts: () => true }),
-					defaultRoleChain: () => [],
-					resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
-				},
-				defaultToolNames: new Set(),
-				scopedModels: [],
-				availableToolNames: [],
-			},
-			"project",
-			original,
-			{
-				loadDoc: async () => original,
-				save: async () => {},
-				apply: async () => {},
-				close: () => {},
-				requestRender: () => {},
-				notify: () => {},
-			},
-		);
-		try {
-			overlay.handleInput("c");
-			expect(original.advisors[1].id).toBeTruthy();
-			expect(original.advisors[1].id).not.toBe(original.advisors[0].id);
-			await saveWatchdogConfigFile(path.join(tmp, "WATCHDOG.yml"), original);
-			const discovered = await discoverAdvisorConfigs(tmp, tmp);
-			expect(discovered.advisors.map(advisor => advisor.name)).toEqual(["Review", "Review (copy) 2", "Review-copy"]);
-		} finally {
-			overlay.dispose();
-		}
+		createRoot(dispose => {
+			try {
+				const overlay = AdvisorConfigOverlay({
+					scope: "project",
+					doc: original,
+					deps: { getAvailableModels: () => [], mruOrder: [], defaultToolNames: new Set(), scopedModels: [], availableToolNames: [] },
+					callbacks: { save: async () => {}, close: () => {}, notify: () => {} },
+				});
+				if (!isUiNode(overlay)) throw new Error("Expected an advisor roster");
+				expect(bubbleKey([overlay], { id: "c", raw: "c", kind: "press" })).toBe(true);
+			} finally {
+				dispose();
+			}
+		});
+		expect(original.advisors[1].id).toBeTruthy();
+		expect(original.advisors[1].id).not.toBe(original.advisors[0].id);
+		await saveWatchdogConfigFile(path.join(tmp, "WATCHDOG.yml"), original);
+		const discovered = await discoverAdvisorConfigs(tmp, tmp);
+		expect(discovered.advisors.map(advisor => advisor.name)).toEqual(["Review", "Review (copy) 2", "Review-copy"]);
 	});
 	it("persists each advisor's thinking preference through discovery and editor saves", async () => {
 		const file = path.join(tmp, "WATCHDOG.yml");

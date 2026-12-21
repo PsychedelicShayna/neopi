@@ -1,7 +1,7 @@
 // Read-only host session discovery (#355).
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { textContent } from "../session/transcript/transcript-entry";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getSessionCatalogCacheDir, getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";

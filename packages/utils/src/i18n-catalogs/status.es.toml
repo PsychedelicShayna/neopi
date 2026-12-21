@@ -10,7 +10,7 @@
 "status.hud.chain.step" = "paso {number}/{total} \"{step}\""
 "status.hud.chain.skipping" = "{stage} · omitiendo…"
 "status.hud.chain.skipped" = "se omitió \"{skipped}\" → {stage}"
-"status.hud.chain.label" = "Cadena {chain} · {transition} · {age}"
+"status.hud.chain.label" = "Cadena {chain} · {transition}"
 "status.hud.judge.failed" = " · {count} con error"
 "status.hud.download.failed" = "error: {reason}"
 "status.hud.download.unknown_error" = "error desconocido"

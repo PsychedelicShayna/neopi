@@ -1,7 +1,7 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
@@ -62,7 +62,7 @@ export class STTController {
 	#toggling = false;
 	#stopAfterStart = false;
 	/** Only the held gesture that starts a capture may finalize it. */
-	#holdOwned = false;
+	#holdTarget: (SttTarget & { cancelSpaceHold?(): void }) | undefined;
 	/** Cancels the start in flight: its model preflight wait and whatever start step follows it. */
 	#startAbort: AbortController | null = null;
 	#disposed = false;
@@ -109,6 +109,11 @@ export class STTController {
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
 			this.#getSessionProvider = createCaptureOrDependencies?.getSessionProvider;
 		}
+	}
+
+	/** Model preflight reserves the capture before recording begins. */
+	get starting(): boolean {
+		return this.#startAbort !== null;
 	}
 
 	get state(): SttState {
@@ -170,15 +175,21 @@ export class STTController {
 	 *  never stop) a capture the toggle chord already started. */
 	async holdStart(editor: SttTarget, options: SttCallbacks): Promise<void> {
 		if (this.#state !== "idle" || this.#toggling) return;
-		this.#holdOwned = true;
-		await this.start(editor, options);
-		if (this.#state === "idle") this.#holdOwned = false;
+		this.#holdTarget = editor;
+		try {
+			await this.start(editor, options);
+		} finally {
+			if (this.#state === "idle" && this.#holdTarget === editor) {
+				this.#holdTarget.cancelSpaceHold?.();
+				this.#holdTarget = undefined;
+			}
+		}
 	}
 
 	/** Stop the capture only when the matching held gesture started it. */
 	async holdEnd(): Promise<void> {
-		if (!this.#holdOwned) return;
-		this.#holdOwned = false;
+		if (!this.#holdTarget) return;
+		this.#holdTarget = undefined;
 		await this.stop();
 	}
 
@@ -625,7 +636,9 @@ export class STTController {
 		const editor = this.#streamEditor;
 		const callbacks = this.#streamCallbacks;
 		this.#disposed = true;
-		this.#holdOwned = false;
+		// During preflight no stream callback exists yet to retire a latched gesture.
+		if (!callbacks) this.#holdTarget?.cancelSpaceHold?.();
+		this.#holdTarget = undefined;
 		this.#startAbort?.abort();
 		if (this.#streamAbort) {
 			this.#streamAbort.abort();

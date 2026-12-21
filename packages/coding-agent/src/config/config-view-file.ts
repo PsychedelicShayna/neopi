@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { SettingsFileScope } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import type { SettingsFileScope } from "./settings-defs";
 import { resolveSettingsTomlPath, tomlSiblingPath } from "./settings-toml";
 
 export type ConfigViewTarget =

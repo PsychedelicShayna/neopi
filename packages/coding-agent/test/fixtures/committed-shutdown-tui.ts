@@ -6,11 +6,12 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { postmortem } from "@oh-my-pi/pi-utils";
 
 const cwd = process.cwd();
-initTheme();
+setCurrentTheme(loadThemeSync("dark"));
 await Settings.init({ inMemory: true, cwd });
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 const modelRegistry = new ModelRegistry(authStorage);

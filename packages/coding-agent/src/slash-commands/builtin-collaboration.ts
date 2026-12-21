@@ -1,10 +1,10 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import * as fs from "node:fs/promises";
 import { clearSubmittedText } from "./helpers/draft";
-import { type AutocompleteItem, Spacer } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { APP_NAME, formatAge, getAgentDir } from "@oh-my-pi/pi-utils";
 import { getLocale } from "@oh-my-pi/pi-utils/i18n";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
+import { formatKeyHint } from "../ui/keys/hints";
 import { discoverChains } from "../chains/config";
 import { discoverMixtures } from "../moa/config";
 import { checkMixture } from "../moa/registration";
@@ -16,12 +16,12 @@ import { entryProvenance } from "../config/entry-provenance";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../modes/types";
-import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "@oh-my-pi/pi-tui/overlays/copy-targets";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "../modes/view-model/overlays/copy-targets";
 import { applyBrowserModeChange } from "../tools/browser";
-import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { truncateToWidth } from "../utils/text-width";
 import { openPath } from "../utils/open";
 import { copyToClipboard } from "../utils/clipboard";
 import {
@@ -31,7 +31,7 @@ import {
 	completeCurrentArgument,
 } from "./builtin-completions";
 import { refreshStatusLine } from "./builtin-modes";
-import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
+import { CollabQrCode } from "../ui/transcript/figures/collab";
 import { launchMixtureWebEditor } from "./helpers/moa-web";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
@@ -42,6 +42,14 @@ import type { LiveAdvisor } from "../session/session-advisors";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 import { cfgChainingActive, cfgChainingAuto } from "../chains/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+/** Scheme-less display form of a collab browser deep link, OSC 8 linked to it. */
+function collabBrowserLink(webLink: string, label?: string): string {
+	const display = currentTheme().fg("accent", `\x1b[4m${label ?? webLink.replace(/^https?:\/\//, "")}\x1b[24m`);
+	if (/[\x00-\x1f\x7f]/.test(webLink)) return display;
+	return `\x1b]8;;${webLink}\x07${display}\x1b]8;;\x07`;
+}
 
 function advisorEnabledMessage(session: AgentSession): string {
 	const names = session
@@ -118,16 +126,16 @@ function advisorRestartCompletions(prefix: string, session: AgentSession | undef
 
 /** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
 function collabLinkHint(host: CollabHost, heading: string, view = false): string {
-	const bullet = theme.fg("accent", theme.format.bullet);
+	const bullet = currentTheme().fg("accent", currentTheme().symbols.symbol("format.bullet"));
 	const link = view ? host.viewLink : host.link;
 	const webLink = view ? host.webViewLink : host.webLink;
 	return [
 		// Keep the URL on the first row: under transcript pressure the status
 		// block is clipped to rendered[0], which used to drop the join link.
-		`${collabBrowserLink(webLink, t("commands.collaboration.joinBrowser"))}  ${theme.fg("success", heading)}`,
-		` ${bullet} ${theme.fg("muted", view ? t("commands.collaboration.watchTerminal") : t("commands.collaboration.joinTerminal"))} ${APP_NAME} join "${link}"`,
-		` ${bullet} ${theme.fg("muted", t("commands.collaboration.joinAnyBrowser"))} ${collabBrowserLink(webLink)}`,
-		theme.fg("dim", view ? t("commands.collaboration.viewAccess") : t("commands.collaboration.controlAccess")),
+		`${collabBrowserLink(webLink, t("commands.collaboration.joinBrowser"))}  ${currentTheme().fg("success", heading)}`,
+		` ${bullet} ${currentTheme().fg("muted", view ? t("commands.collaboration.watchTerminal") : t("commands.collaboration.joinTerminal"))} ${APP_NAME} join "${link}"`,
+		` ${bullet} ${currentTheme().fg("muted", t("commands.collaboration.joinAnyBrowser"))} ${collabBrowserLink(webLink)}`,
+		currentTheme().fg("dim", view ? t("commands.collaboration.viewAccess") : t("commands.collaboration.controlAccess")),
 	].join("\n");
 }
 
@@ -309,7 +317,7 @@ async function useMixture(runtime: Pick<SlashCommandRuntime, "session">, name: s
 }
 function showCollabQrCode(ctx: InteractiveModeContext, webLink: string): void {
 	try {
-		ctx.present([new Spacer(1), new CollabQrCodeComponent(webLink)]);
+		ctx.present(() => CollabQrCode({ url: webLink }));
 	} catch (err) {
 		ctx.showError(t("commands.collaboration.qrFailed", { error: errorMessage(err) }));
 	}
@@ -560,7 +568,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		},
 		handleTui: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			runtime.ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			if (verb === "configure") {
 				runtime.ctx.showChainConfigure();
 				return;
@@ -657,7 +665,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		},
 		handleTui: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			runtime.ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			if (verb === "web") {
 				const scope = rest.trim() || "project";
 				if (scope !== "project" && scope !== "user") {
@@ -964,10 +972,10 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					ctx.showStatus(t("commands.collaboration.noCollabHosts"));
 					return;
 				}
-				const bullet = theme.fg("accent", theme.format.bullet);
+				const bullet = currentTheme().fg("accent", currentTheme().symbols.symbol("format.bullet"));
 				const plural = hosts.length === 1 ? "" : "s";
 				const lines = [
-					theme.fg("success", t("commands.collaboration.collabHosts", { count: hosts.length, plural })),
+					currentTheme().fg("success", t("commands.collaboration.collabHosts", { count: hosts.length, plural })),
 				];
 				for (const host of hosts) {
 					// Registry strings come from other processes: strip controls,
@@ -997,9 +1005,12 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					lines.push(
 						// Fields are bounded above; each composed row is bounded too so the
 						// fixed details can never push it past one transcript line.
-						truncateToWidth(` ${bullet} ${session} ${theme.fg("muted", `— ${room}`)}`, TRUNCATE_LENGTHS.LINE),
-						truncateToWidth(`   ${theme.fg("muted", detail)}`, TRUNCATE_LENGTHS.LINE),
-						`   ${theme.fg("dim", `${APP_NAME} collab link ${host.instanceId}${host.access === "view" ? " --view" : ""}`)}`,
+						truncateToWidth(
+							` ${bullet} ${session} ${currentTheme().fg("muted", `— ${room}`)}`,
+							TRUNCATE_LENGTHS.LINE,
+						),
+						truncateToWidth(`   ${currentTheme().fg("muted", detail)}`, TRUNCATE_LENGTHS.LINE),
+						`   ${currentTheme().fg("dim", `${APP_NAME} collab link ${host.instanceId}${host.access === "view" ? " --view" : ""}`)}`,
 					);
 				}
 				ctx.showStatus(lines.join("\n"), { dim: false });

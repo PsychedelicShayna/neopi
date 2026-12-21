@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IrcDeliveryReceipt, IrcOutgoingTranscript } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcDeliveryReceipt, IrcOutgoingTranscript } from "../irc/irc-types";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { IrcBus } from "../irc/bus";
 import { IRC_EVERYONE, type IrcGroupRequest } from "../irc/groups";

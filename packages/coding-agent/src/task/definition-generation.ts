@@ -1,7 +1,7 @@
 import { completeSimple, type Message } from "@oh-my-pi/pi-ai";
 import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema";
-import type { AgentGenerationSource } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
-import type { AuthorTarget } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import type { AgentGenerationSource } from "../modes/view-model/overlays/agent-definition-fields";
+import type { AuthorTarget } from "../modes/view-model/overlays/author-generation";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { resolveAuthorTarget } from "../config/author-target";
 import { cfgOffline } from "../config/auxiliary-model-policy";

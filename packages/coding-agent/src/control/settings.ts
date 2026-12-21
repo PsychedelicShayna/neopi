@@ -22,6 +22,7 @@ export const cfgControlEnabled = register({
 
 export const cfgControlApprovals = register({
 	id: "control.approvals",
+	globalOnly: true,
 	type: "boolean",
 	default: false,
 	ui: {

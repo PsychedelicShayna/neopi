@@ -1,7 +1,7 @@
 import { PRODUCT_NAME } from "@oh-my-pi/pi-utils/dirs";
 import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { AgentProgress, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress, SingleResult } from "../task-details";
 import { type ExternalHarnessAdapter, type ExternalHarnessInput, externalHarnessEnv } from "./types";
 
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;

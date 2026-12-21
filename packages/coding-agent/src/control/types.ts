@@ -7,7 +7,7 @@
  * honored as an alias for the 53 RPC commands so unmodified RPC clients work.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "../tools/details/todo";
 import type { SettingsScope } from "../config/settings";
 import type {
 	RpcCommand,

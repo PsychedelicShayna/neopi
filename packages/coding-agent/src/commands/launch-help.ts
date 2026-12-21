@@ -1,8 +1,8 @@
 import { Args, type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
-import { CLI_THINKING_LEVELS } from "@oh-my-pi/pi-tui/thinking";
+import { formatKey, keyHintPlatform } from "../ui/keys/format";
+import { CLI_THINKING_LEVELS } from "../thinking/levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
 
 export const launchHelp = {
@@ -86,7 +86,7 @@ export const launchHelp = {
 		models: {
 			kind: "string",
 			get description() {
-				return t("cli.commands.launch.models_flag", { keyHint: formatKeyHint("ctrl+p") });
+				return t("cli.commands.launch.models_flag", { keyHint: formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() }) });
 			},
 		},
 		"no-tools": Flags.boolean({ description: "Disable all built-in tools" }),

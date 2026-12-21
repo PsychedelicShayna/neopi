@@ -1,18 +1,18 @@
 /**
- * Owns the `/cleanse` overlay lifecycle: mounts the {@link CleansePanelComponent}
- * above the editor and drives the shared cleanse core against it.
+ * Owns the `/cleanse` panel lifecycle: mounts the {@link CleansePanel} in the
+ * `cleanse` dock slot above the editor, drives the shared cleanse core against it, and maps Esc to
+ * cancel-then-dismiss (mirroring the `/omfg` panel).
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { runCleanse } from "../../cleanse";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { CleanseBoardModel } from "@oh-my-pi/pi-tui/apps/cleanse-board";
 import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
-import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
-import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
+import { actionKey } from "../../ui/keys/hints";
+import { CleansePanel, CleanseRun } from "../../ui/overlays/panels/cleanse-panel";
+import type { CleanseTargetChoice } from "../view-model/apps/cleanse-picker";
 import type { InteractiveModeContext } from "../types";
 
-interface CleanseRun {
-	panel: CleansePanelComponent;
+interface ActiveCleanse {
+	panel: CleanseRun;
 	abortController: AbortController;
 	settled: boolean;
 }
@@ -29,7 +29,7 @@ interface ParsedCleanseArgs {
 const cleanseUsage = () => t("overlays.cleanse_command_controller.usage");
 
 export class CleanseCommandController {
-	#active: CleanseRun | undefined;
+	#active: ActiveCleanse | undefined;
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
@@ -63,7 +63,7 @@ export class CleanseCommandController {
 		if (this.#active) {
 			this.ctx.showStatus(
 				t("overlays.cleanse_command_controller.already_active", {
-					part1: `${appKey(this.ctx.keybindings, "app.interrupt")}`,
+					part1: `${actionKey("app.interrupt", this.ctx.keybindings)}`,
 				}),
 			);
 			return;
@@ -73,23 +73,24 @@ export class CleanseCommandController {
 			this.ctx.showStatus(parsed.error);
 			return;
 		}
-		const run: CleanseRun = {
-			panel: new CleansePanelComponent({
-				request: parsed.request,
-				tui: this.ctx.ui,
-				model: new CleanseBoardModel(),
-			}),
+		const run: ActiveCleanse = {
+			panel: new CleanseRun(),
 			abortController: new AbortController(),
 			settled: false,
 		};
 		this.#active = run;
-		this.ctx.cleanseContainer.clear();
-		this.ctx.cleanseContainer.addChild(run.panel);
-		this.ctx.ui.requestRender();
+		this.ctx.shell.dock.slot("cleanse").set(() =>
+			CleansePanel({
+				run: run.panel,
+				request: parsed.request,
+				onCancel: () => this.handleCancel(),
+				onDismiss: () => this.handleEscape(),
+			}),
+		);
 		await this.#run(run, parsed, cwd);
 	}
 
-	async #run(run: CleanseRun, options: ParsedCleanseArgs, cwd?: string): Promise<void> {
+	async #run(run: ActiveCleanse, options: ParsedCleanseArgs, cwd?: string): Promise<void> {
 		try {
 			const result = await runCleanse(
 				{
@@ -153,12 +154,11 @@ export class CleanseCommandController {
 		return trimmed ? trimmed : null;
 	}
 
-	#close(run: CleanseRun): void {
+	#close(run: ActiveCleanse): void {
 		if (this.#active !== run) return;
 		this.#active = undefined;
-		run.panel.dispose();
-		this.ctx.cleanseContainer.clear();
-		this.ctx.ui.requestRender();
+		run.panel.close();
+		this.ctx.shell.dock.slot("cleanse").clear();
 	}
 }
 

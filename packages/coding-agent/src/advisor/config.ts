@@ -14,29 +14,30 @@ import { writeFileAtomically } from "../utils/atomic-file";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE, ADVISOR_MAX_BUDGET_PER_UPDATE } from "./emission-guard";
 import { collectRosterCandidates, isTomlConfigPath, readBoundedText } from "./watchdog";
 import { materializeYamlAlias, parseYamlMappingDocument, yamlDocumentRoot } from "../config/yaml-document";
-import type { AgentAdvisor, InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import type { AgentAdvisor, InlineAgentAdvisor } from "../modes/view-model/overlays/agent-definition-fields";
 
 import {
 	ADVISOR_SESSION_SCOPES,
 	ADVISOR_SYNC_BACKLOG_MODES,
 	type AdvisorConfig,
 	type AdvisorConfigScope,
+	type EffectiveAdvisorConfig,
 	type AdvisorSyncBacklog,
 	slugifyAdvisorName,
 	type WatchdogConfigDoc,
-} from "@oh-my-pi/pi-tui/overlays/advisor-config";
+} from "./advisor-config-types";
 
 export {
 	ADVISOR_REVIEW_MODES,
 	ADVISOR_SESSION_SCOPES,
 	ADVISOR_SYNC_BACKLOG_MODES,
 	slugifyAdvisorName,
-} from "@oh-my-pi/pi-tui/overlays/advisor-config";
+} from "./advisor-config-types";
 export type {
 	AdvisorReviewMode,
 	AdvisorSessionScope,
 	AdvisorSyncBacklog,
-} from "@oh-my-pi/pi-tui/overlays/advisor-config";
+} from "./advisor-config-types";
 
 const WATCHDOG_ADVISOR_KEYS = [
 	"id",
@@ -92,6 +93,8 @@ export type AdvisorRuntimeStatus = "running" | "paused" | "quota_exhausted" | "e
  * that is prepended (alongside `WATCHDOG.md`) to every advisor.
  */
 export interface DiscoveredAdvisors {
+	/** One source per winning identity, even when two IDs share a display name. */
+	effectiveRoster: readonly EffectiveAdvisorConfig[];
 	advisors: AdvisorConfig[];
 	/** Winning source for each advisor slug; display metadata only, never a new discovery policy. */
 	sources: ReadonlyMap<string, { path: string; scope: AdvisorConfigScope }>;
@@ -403,6 +406,7 @@ export async function discoverAdvisorConfigs(
 	}
 	const files: DiscoveredAdvisors["files"] = items.map(item => ({ path: item.path, scope: item.level }));
 	const advisors = new Map<string, AdvisorConfig>();
+	const effective = new Map<string, EffectiveAdvisorConfig>();
 	const sources = new Map<string, { path: string; scope: AdvisorConfigScope }>();
 	const sharedParts: string[] = [];
 	let sharedMaxNotesPerUpdate: number | undefined;
@@ -461,7 +465,9 @@ export async function discoverAdvisorConfigs(
 			const entryInstructions = entry.instructions?.trim()
 				? (await expandAtImports(entry.instructions, item.path)).trim() || undefined
 				: undefined;
-			advisors.set(duplicateId ? `duplicate:${item.path}:${index}` : entry.id ? `id:${entry.id}` : `name:${slug}`, {
+			const key = duplicateId ? `duplicate:${item.path}:${index}` : entry.id ? `id:${entry.id}` : `name:${slug}`;
+			effective.set(key, { name: entry.name, enabled: entry.enabled, sourceFile: item.path, scope: item.level });
+			advisors.set(key, {
 				id: duplicateId ? undefined : entry.id,
 				sourceScope: item.level,
 				name: entry.name,
@@ -491,6 +497,7 @@ export async function discoverAdvisorConfigs(
 	}
 	return {
 		advisors: [...advisors.values()],
+		effectiveRoster: [...effective.values()],
 		sources,
 		files,
 		sharedInstructions: sharedParts.length > 0 ? sharedParts.join("\n\n") : undefined,
@@ -1156,6 +1163,8 @@ export async function saveWatchdogConfigFile(
 		doc.enabled = true;
 	if (!options?.advisorField) ensureAdvisorIds(doc);
 	const toml = isTomlConfigPath(filePath);
+	// The native lock creates its claim beside the roster, before the atomic writer runs.
+	if (!toml) await fs.mkdir(path.dirname(filePath), { recursive: true });
 	await withFileLock(filePath, async () => {
 		let source = "";
 		try {

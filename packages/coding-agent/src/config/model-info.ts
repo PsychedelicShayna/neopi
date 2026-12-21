@@ -7,8 +7,8 @@ import {
 	AUTO_THINKING,
 	concreteThinkingLevel,
 	parseConfiguredThinkingLevel,
-	type ConfiguredThinkingLevel,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	findRetryFallbackCandidates,
 	formatRetryFallbackSelector,

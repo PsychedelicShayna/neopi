@@ -1,16 +1,17 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
-import { ToolExecutionComponent, type ToolExecutionHandle } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { ircDmId, ircRoomId } from "@oh-my-pi/pi-coding-agent/irc/client-model";
 import { OperatorIrcClient } from "@oh-my-pi/pi-coding-agent/irc/operator";
-import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { recapBlock } from "../../../src/modes/controllers/event-blocks";
+import { initTheme } from "../../../src/ui/theme/service";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { Component } from "@oh-my-pi/pi-tui";
+import { createRoot, effect, isSettled } from "@oh-my-pi/pi-tui";
+import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { blockText } from "../../helpers/transcript-text";
 
 beforeAll(() => {
 	initTheme();
@@ -31,17 +32,7 @@ function createContext(options: {
 	locallySubmittedSignatures?: string[];
 	pendingImages?: ImageContent[];
 }) {
-	let currentEditorText = options.editorText;
-	const setText = vi.fn((text: string) => {
-		currentEditorText = text;
-	});
-	const editor = {
-		setText,
-		getText: () => currentEditorText,
-		pendingImages: [...(options.pendingImages ?? [])],
-	};
 	const ctx = createInteractiveModeContext({
-		editor,
 		optimisticUserMessageSignature: options.optimisticSignature,
 		locallySubmittedUserSignatures: new Set<string>(options.locallySubmittedSignatures ?? []),
 	});
@@ -53,6 +44,18 @@ function createContext(options: {
 	});
 	ctx.clearOptimisticUserMessage = clearOptimisticUserMessage;
 	ctx.replaceOptimisticUserMessage = replaceOptimisticUserMessage;
+	const composer = ctx.composer;
+	composer.setText(options.editorText);
+	for (const image of options.pendingImages ?? []) {
+		composer.pendingImages.push({ type: "image", data: image.data, mimeType: image.mimeType });
+	}
+	const setText = vi.spyOn(composer, "setText");
+	const editor = {
+		getText: () => composer.text(),
+		get pendingImages() {
+			return composer.pendingImages.map(image => ({ type: "image", data: image.data, mimeType: image.mimeType }));
+		},
+	};
 	return {
 		ctx,
 		editor,
@@ -179,29 +182,28 @@ function createIrcMessage(timestamp: number): CustomMessage<{ from: string; mess
 	};
 }
 
+const ircCleanups: (() => void)[] = [];
+afterEach(() => { for (const dispose of ircCleanups.splice(0)) dispose(); });
+
+function observeTranscript(ctx: ReturnType<typeof createInteractiveModeContext>, live: boolean) {
+	const transcript = ctx.shell.transcript;
+	const runningTool = live ? ctx.present(() => recapBlock("running tool"), { live: true }) : undefined;
+	const published = vi.fn();
+	const dispose = createRoot(stop => {
+		effect(() => published(transcript.blocks()));
+		return stop;
+	});
+	published.mockClear();
+	ircCleanups.push(() => {
+		dispose();
+		ctx.shell.surface.dispose();
+	});
+	const rendered = () => transcript.blocks().map(block => blockText(block, 80));
+	return { ctx, transcript, runningTool, published, rendered };
+}
+
 function createIrcContext(options: { liveBlockAbove?: boolean } = {}) {
-	const ctx = createInteractiveModeContext();
-	const { chatContainer } = ctx;
-	let runningTool: Component | undefined;
-	if (options.liveBlockAbove) {
-		// A still-running tool: blocks under it stay in the live region, where
-		// their rows cannot commit to native scrollback.
-		runningTool = {
-			render: () => ["running tool"],
-			invalidate: () => {},
-			isTranscriptBlockFinalized: () => false,
-		} as Component;
-		chatContainer.addChild(runningTool);
-	}
-	const helpers = new UiHelpers(ctx);
-	ctx.addMessageToChat = vi.fn((message, options) => helpers.addMessageToChat(message, options));
-	return {
-		ctx,
-		chatContainer,
-		runningTool,
-		requestRender: ctx.ui.requestRender,
-		addMessageToChat: ctx.addMessageToChat,
-	};
+	return observeTranscript(createInteractiveModeContext(), !!options.liveBlockAbove);
 }
 
 describe("EventController IRC messages", () => {
@@ -213,52 +215,49 @@ describe("EventController IRC messages", () => {
 	it("renders an IRC message immediately and keeps it: nothing expires it", async () => {
 		vi.useFakeTimers();
 		const message = createIrcMessage(1);
-		const { ctx, chatContainer, requestRender } = createIrcContext({ liveBlockAbove: true });
+		const { ctx, transcript, published } = createIrcContext({ liveBlockAbove: true });
 		const controller = new EventController(ctx);
 
 		await controller.handleEvent({ type: "irc_message", message });
 
-		expect(chatContainer.children).toHaveLength(2);
-		// One requestRender from the IRC handler mounting the block. The blanket
-		// pre-render that `handleEvent` used to fire before every dispatch was
-		// removed in #4353 (it doubled the paint rate during streaming and did no
-		// visible work beyond what the handlers already trigger).
-		expect(requestRender).toHaveBeenCalledTimes(1);
+		expect(transcript.blocks()).toHaveLength(2);
+		// One observable transcript publication for the card; expiry must not republish it.
+		expect(published).toHaveBeenCalledTimes(1);
 
 		vi.advanceTimersByTime(60_000);
-		expect(chatContainer.children).toHaveLength(2);
-		expect(requestRender).toHaveBeenCalledTimes(1);
-		expect(Bun.stripANSI(chatContainer.children[0]!.render(80).join("\n"))).toContain("Ready 1");
+		expect(transcript.blocks()).toHaveLength(2);
+		expect(published).toHaveBeenCalledTimes(1);
+		expect(blockText(transcript.blocks()[0]!, 80)).toContain("Ready 1");
 	});
 
 	it("keeps every message of a burst, in arrival order, above the running block they arrived under", async () => {
-		const { ctx, chatContainer, runningTool } = createIrcContext({ liveBlockAbove: true });
+		const { ctx, transcript, runningTool } = createIrcContext({ liveBlockAbove: true });
 		const controller = new EventController(ctx);
 
 		for (let i = 0; i < 6; i++) {
 			await controller.handleEvent({ type: "irc_message", message: createIrcMessage(100 + i) });
 		}
-		expect(chatContainer.children).toHaveLength(7);
+		expect(transcript.blocks()).toHaveLength(7);
 		// The running block stays last: everything above it can scroll into history.
-		expect(chatContainer.children[6]).toBe(runningTool!);
-		const rendered = chatContainer.children.slice(0, 6).map(child => Bun.stripANSI(child.render(80).join("\n")));
+		expect(transcript.blocks()[6]).toBe(runningTool!);
+		const rendered = transcript.blocks().slice(0, 6).map(block => blockText(block, 80));
 		for (let i = 0; i < 6; i++) expect(rendered[i]).toContain(`Ready ${100 + i}`);
 	});
 
 	it("renders a duplicate IRC event once", async () => {
 		const message = createIrcMessage(2);
-		const { ctx, chatContainer, addMessageToChat } = createIrcContext({ liveBlockAbove: true });
+		const { ctx, transcript } = createIrcContext({ liveBlockAbove: true });
 		const controller = new EventController(ctx);
 
 		await controller.handleEvent({ type: "irc_message", message });
 		await controller.handleEvent({ type: "irc_message", message });
 
-		expect(addMessageToChat).toHaveBeenCalledTimes(1);
-		expect(chatContainer.children).toHaveLength(2);
+		expect(ctx.presentMessage).toHaveBeenCalledTimes(1);
+		expect(transcript.blocks()).toHaveLength(2);
 	});
 
 	it("keeps both remote cards arriving in one millisecond and does not redraw a message when the model consumes it", async () => {
-		const { ctx, chatContainer } = createIrcContext({ liveBlockAbove: true });
+		const { ctx, transcript } = createIrcContext({ liveBlockAbove: true });
 		ctx.initialChatRendered = true;
 		const controller = new EventController(ctx);
 		try {
@@ -276,13 +275,12 @@ describe("EventController IRC messages", () => {
 				await controller.handleEvent({ type: "irc_message", message });
 				await controller.handleEvent({ type: "message_start", message });
 			}
-			expect(chatContainer.children).toHaveLength(3);
-			const rendered = chatContainer.children.map(child => Bun.stripANSI(child.render(80).join("\n")));
+			expect(transcript.blocks()).toHaveLength(3);
+			const rendered = transcript.blocks().map(block => blockText(block, 80));
 			expect(rendered[0]).toContain("Main (primary) @ session workspace-one");
 			expect(rendered[1]).toContain("Main (primary) @ session workspace-two");
 		} finally {
 			controller.dispose();
-			chatContainer.dispose();
 		}
 	});
 
@@ -310,12 +308,12 @@ describe("EventController IRC messages", () => {
 			[observed, delivered],
 			[delivered, observed],
 		]) {
-			const { ctx, chatContainer } = createIrcContext();
+			const { ctx, transcript } = createIrcContext();
 			const controller = new EventController(ctx);
 			for (const message of order) await controller.handleEvent({ type: "irc_message", message });
 
-			expect(chatContainer.children).toHaveLength(1);
-			const rendered = Bun.stripANSI(chatContainer.children[0]!.render(80).join("\n"));
+			expect(transcript.blocks()).toHaveLength(1);
+			const rendered = blockText(transcript.blocks()[0]!, 80);
 			expect(rendered).toContain("#council");
 			expect(rendered).toContain(text);
 			// The delivered leg has no recipient to name; the observed one named the operator.
@@ -366,18 +364,7 @@ function createOperatorContext(focusedAgentId?: string) {
 		ircClient.dispose();
 		registry.unregister(root.id, root);
 	});
-	const { chatContainer } = ctx;
-	// A still-running tool, as in createIrcContext: cards under it stay in the live region.
-	const runningTool = {
-		render: () => ["running tool"],
-		invalidate: () => {},
-		isTranscriptBlockFinalized: () => false,
-	} as Component;
-	chatContainer.addChild(runningTool);
-	const helpers = new UiHelpers(ctx);
-	ctx.addMessageToChat = vi.fn((message, options) => helpers.addMessageToChat(message, options));
-	const rendered = () => chatContainer.children.map(child => Bun.stripANSI(child.render(80).join("\n")));
-	return { ctx, chatContainer, runningTool, rendered, ircClient, requestRender: ctx.ui.requestRender };
+	return { ...observeTranscript(ctx, true), ircClient };
 }
 
 describe("EventController IRC notifications to the operator", () => {
@@ -389,7 +376,7 @@ describe("EventController IRC notifications to the operator", () => {
 
 	it("shows a message addressed to her as a short card that retires after ten seconds, while a message delivered to the agent stays", async () => {
 		vi.useFakeTimers();
-		const { ctx, chatContainer, rendered, requestRender } = createOperatorContext();
+		const { ctx, transcript, rendered, published } = createOperatorContext();
 		const controller = new EventController(ctx);
 		const lines = Array.from({ length: 6 }, (_, index) => `line ${index + 1}`).join("\n");
 		const notice = createOperatorNotice(1, { body: lines });
@@ -397,25 +384,28 @@ describe("EventController IRC notifications to the operator", () => {
 		await controller.handleEvent({ type: "irc_message", message: createIrcMessage(2) });
 		await controller.handleEvent({ type: "irc_message", message: notice });
 
-		expect(chatContainer.children).toHaveLength(3);
+		expect(transcript.blocks()).toHaveLength(3);
 		const card = rendered().find(text => text.includes("line 1"));
 		// A preview, not the message: she reads the whole of it in the IRC viewer.
 		expect(card).toContain("Scout");
 		expect(card).toContain("Operator");
 		expect(card).not.toContain("line 6");
-		expect(requestRender).toHaveBeenCalledTimes(2);
+		expect(published).toHaveBeenCalledTimes(2);
 
 		vi.advanceTimersByTime(9_999);
-		expect(chatContainer.children).toHaveLength(3);
+		// Redelivery just before expiry must not duplicate the card or restart its lifetime.
+		await controller.handleEvent({ type: "irc_message", message: notice });
+		expect(published).toHaveBeenCalledTimes(2);
+		expect(transcript.blocks()).toHaveLength(3);
 
 		vi.advanceTimersByTime(1);
-		expect(chatContainer.children).toHaveLength(2);
+		expect(transcript.blocks()).toHaveLength(2);
 		expect(rendered().some(text => text.includes("line 1"))).toBe(false);
 		expect(rendered().some(text => text.includes("Ready 2"))).toBe(true);
-		expect(requestRender).toHaveBeenCalledTimes(3);
+		expect(published).toHaveBeenCalledTimes(3);
 
 		vi.advanceTimersByTime(60_000);
-		expect(chatContainer.children).toHaveLength(2);
+		expect(transcript.blocks()).toHaveLength(2);
 	});
 
 	it("applies room and DM policies to operator cards while viewing a child's transcript", async () => {
@@ -487,7 +477,7 @@ describe("EventController IRC notifications to the operator", () => {
 
 	it("evicts the oldest notification beyond four at once", async () => {
 		vi.useFakeTimers();
-		const { ctx, chatContainer, rendered } = createOperatorContext();
+		const { ctx, transcript, rendered } = createOperatorContext();
 		const controller = new EventController(ctx);
 
 		for (let i = 0; i < 5; i++) {
@@ -495,18 +485,18 @@ describe("EventController IRC notifications to the operator", () => {
 		}
 
 		// The running block and four cards: the fifth notification evicted the first.
-		expect(chatContainer.children).toHaveLength(5);
+		expect(transcript.blocks()).toHaveLength(5);
 		const text = rendered().join("\n");
 		expect(text).not.toContain("Decision 100");
 		for (let i = 1; i < 5; i++) expect(text).toContain(`Decision ${100 + i}`);
 
 		// The evicted card's timer is gone with it: the other four retire together, once.
 		vi.advanceTimersByTime(10_000);
-		expect(chatContainer.children).toHaveLength(1);
+		expect(transcript.blocks()).toHaveLength(1);
 	});
 
 	it("never shows a message between two other agents on the main screen", async () => {
-		const { ctx, chatContainer, requestRender } = createOperatorContext();
+		const { ctx, transcript, published } = createOperatorContext();
 		const controller = new EventController(ctx);
 
 		// As the bus reports traffic she is not part of: an observation, not a display record.
@@ -515,21 +505,21 @@ describe("EventController IRC notifications to the operator", () => {
 			message: { ...createOperatorNotice(200, { to: "Builder" }), display: false },
 		});
 
-		expect(chatContainer.children).toHaveLength(1);
-		expect(requestRender).not.toHaveBeenCalled();
+		expect(transcript.blocks()).toHaveLength(1);
+		expect(published).not.toHaveBeenCalled();
 	});
 
 	it("clears pending notification timers on dispose", async () => {
 		vi.useFakeTimers();
-		const { ctx, chatContainer, requestRender } = createOperatorContext();
+		const { ctx, transcript, published } = createOperatorContext();
 		const controller = new EventController(ctx);
 
 		await controller.handleEvent({ type: "irc_message", message: createOperatorNotice(4) });
 		controller.dispose();
 		vi.advanceTimersByTime(10_000);
 
-		expect(chatContainer.children).toHaveLength(2);
-		expect(requestRender).toHaveBeenCalledTimes(1);
+		expect(transcript.blocks()).toHaveLength(2);
+		expect(published).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -555,29 +545,63 @@ describe("EventController message_start (assistant role)", () => {
 	it("seals tool cards no result can reach, so they cannot block transcript retirement, and leaves a running call alone", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		const pendingTools = new Map<string, ToolExecutionHandle>();
+		const pendingTools = new Map<string, PendingTool>();
 		const ctx = createInteractiveModeContext({ pendingTools });
 		const controller = new EventController(ctx);
 		const card = (id: string) =>
-			new ToolExecutionComponent("bash", { command: "echo hi" }, {}, undefined, ctx.ui, process.cwd(), id);
+			ctx.presentToolCall({ name: "bash", args: { command: "echo hi" }, tool: undefined, id, cwd: process.cwd() });
 		// No call id routes to it: a preview left behind by a stream that never ended.
 		const untracked = card("gone");
-		ctx.chatContainer.addChild(untracked);
 		// Streamed by an earlier message, never started.
 		const stale = card("stale");
-		ctx.chatContainer.addChild(stale);
 		pendingTools.set("stale", stale);
 		await controller.handleEvent({ type: "tool_execution_start", toolCallId: "run", toolName: "bash", args: {} });
-		const running = pendingTools.get("run") as ToolExecutionComponent;
+		const running = pendingTools.get("run")!;
 
 		await controller.handleEvent({ type: "message_start", message: opening });
 
-		expect(untracked.isTranscriptBlockFinalized()).toBe(true);
-		expect(stale.isTranscriptBlockFinalized()).toBe(true);
+		expect(isSettled(untracked.block.node)).toBe(true);
+		expect(isSettled(stale.block.node)).toBe(true);
 		expect(pendingTools.has("stale")).toBe(false);
-		expect(running.isTranscriptBlockFinalized()).toBe(false);
+		expect(isSettled(running.block.node)).toBe(false);
 		expect(pendingTools.get("run")).toBe(running);
 		running.seal();
+		resetSettingsForTest();
+	});
+
+	it("leaves a finished todo snapshot displaceable, so the next todo update replaces its card", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: process.cwd() });
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		const todo = async (id: string, status: string) => {
+			const call = { type: "toolCall" as const, id, name: "todo", arguments: { op: "update" } };
+			await controller.handleEvent({ type: "message_start", message: { ...opening, content: [] } });
+			await controller.handleEvent({ type: "message_end", message: { ...opening, content: [call] } });
+			await controller.handleEvent({ type: "tool_execution_start", toolCallId: id, toolName: "todo", args: {} });
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "todo",
+				result: {
+					content: [{ type: "text", text: "ok" }],
+					details: { phases: [{ name: "Work", tasks: [{ content: "task", status }] }] },
+				},
+				isError: false,
+			});
+		};
+		const todoCards = () =>
+			ctx.shell.transcript
+				.blocks()
+				.map(block => ctx.transcriptEntry(block))
+				.filter(entry => entry?.kind === "tool" && entry.tool.call?.name === "todo");
+
+		await todo("todo-1", "pending");
+		// The next assistant message opens: the finished snapshot is not an orphan to seal.
+		await todo("todo-2", "in_progress");
+
+		expect(todoCards()).toHaveLength(1);
+		controller.dispose();
 		resetSettingsForTest();
 	});
 });

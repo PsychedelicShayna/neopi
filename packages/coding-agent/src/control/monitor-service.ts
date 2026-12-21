@@ -15,8 +15,8 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
-import type { TranscriptLiveState, TranscriptLiveTool } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import type { ToolResultFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
+import type { TranscriptLiveState, TranscriptLiveTool } from "../session/transcript/live-state";
+import type { ToolResultFrame } from "../session/transcript/tool-execution";
 import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { AgentRef, AgentRegistryApi, AgentStatus, RegistryEvent } from "../registry/agent-registry";
@@ -559,6 +559,7 @@ class MonitorStream {
 		const changedTools = new Set<string>();
 		let toolsReset = false;
 		this.#unsubscribeSource = source.subscribe(event => {
+			if (this.#stopped || this.#source !== source) return;
 			if (snapshotPending) {
 				switch (event.type) {
 					case "tool_execution_start":

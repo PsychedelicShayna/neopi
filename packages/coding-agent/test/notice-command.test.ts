@@ -78,7 +78,6 @@ describe("/notice operator command", () => {
 			clearOptimisticSkillMessage: vi.fn(),
 			restoreDroppedPrompt: vi.fn(),
 		};
-		let editorText = "";
 		const ctx = createInteractiveModeContext({
 			session,
 			sessionManager: manager,
@@ -92,29 +91,12 @@ describe("/notice operator command", () => {
 			fileSlashCommands: new Set(),
 			locallySubmittedUserSignatures: new Set(),
 			compactionQueuedMessages: [],
-			editor: {
-				getText: () => editorText,
-				getExpandedText: () => editorText,
-				setText: text => {
-					editorText = text;
-				},
-				pendingImages: [],
-				pendingImageLinks: [],
-				composerChips: () => [],
-				addToHistory: vi.fn(),
-				clearSubmittedDraft: vi.fn(),
-				setCollapsedText: vi.fn(text => {
-					editorText = text;
-				}),
-				setActionKeys: vi.fn(),
-				setCustomKeyHandler: vi.fn(),
-				clearCustomKeyHandlers: vi.fn(),
-			},
 		});
+		vi.spyOn(ctx.composer, "addToHistory");
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
 		async function submit(text: string): Promise<void> {
-			await ctx.editor.onSubmit?.(text);
+			await ctx.composer.onSubmit?.(text);
 		}
 		async function dispatch(): Promise<void> {
 			if (!submission) throw new Error("Expected foreground input submission");
@@ -136,7 +118,7 @@ describe("/notice operator command", () => {
 		expectNotice(harness.mock.calls[0].context.messages, payload);
 		expectNotice(harness.session.messages, payload);
 		expectNotice(harness.session.messages.filter(isUserAuthoredMessage), payload);
-		expect(harness.ctx.editor.addToHistory).toHaveBeenCalledWith(`/notice ${payload}`);
+		expect(harness.ctx.composer.addToHistory).toHaveBeenCalledWith(`/notice ${payload}`);
 		await harness.manager.flush();
 		const file = harness.manager.getSessionFile();
 		if (!file) throw new Error("Expected persisted session file");
@@ -168,7 +150,7 @@ describe("/notice operator command", () => {
 	it("keeps notice payloads literal when submitted with the follow-up chord", async () => {
 		const harness = createHarness();
 		const payload = "  follow-up :) {{literal}}\nsecond line  ";
-		harness.ctx.editor.getExpandedText = () => `/notice ${payload}`;
+		harness.ctx.composer.setText(`/notice ${payload}`);
 		await harness.controller.handleFollowUp();
 		await harness.dispatch();
 		expectNotice(harness.mock.calls[0].context.messages, payload);
@@ -228,7 +210,7 @@ describe("/notice operator command", () => {
 				expect(harness.session.getQueuedMessages().steering).toEqual([command]);
 				if (interrupt) harness.controller.restoreQueuedMessagesToEditor({ abort: true });
 				else harness.controller.handleDequeue();
-				expect(harness.ctx.editor.getText()).toBe(command);
+				expect(harness.ctx.composer.text()).toBe(command);
 				expect(harness.session.getQueuedMessages().steering).toEqual([]);
 				expect(
 					harness.session.agent.peekSteeringQueue().some(message => textOf(message) === "automatic hidden notice"),
@@ -262,7 +244,7 @@ describe("/notice operator command", () => {
 				return images;
 			});
 			const command = "/notice   restore after abort\nliteral {{text}}  ";
-			const dropped = vi.fn((prompt: DroppedPrompt) => harness.ctx.editor.setCollapsedText(prompt.text));
+			const dropped = vi.fn((prompt: DroppedPrompt) => harness.ctx.composer.setCollapsedText(prompt.text));
 			harness.session.setPromptDropped(dropped);
 			let pending: Promise<void> | undefined;
 			try {
@@ -278,7 +260,7 @@ describe("/notice operator command", () => {
 				releaseNormalization.resolve();
 				await pending;
 				expect(dropped).toHaveBeenCalledWith({ text: command, images: undefined });
-				expect(harness.ctx.editor.getText()).toBe(command);
+				expect(harness.ctx.composer.text()).toBe(command);
 				expect(harness.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
 				expect(harness.mock.calls).toHaveLength(busy ? 1 : 0);
 			} finally {

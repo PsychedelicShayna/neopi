@@ -10,8 +10,8 @@ import {
 	lookupBuiltinSlashCommand,
 	type TuiSlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { ensureTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 

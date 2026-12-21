@@ -1,4 +1,4 @@
-import type { SettingsToolEntry } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import type { SettingsToolEntry } from "./settings-defs";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { BUILTIN_TOOL_HELP, type BuiltinToolName, type HiddenToolName } from "../tools/builtin-names";
 import type { ToolCatalogEntry } from "../tools/tool-catalog";

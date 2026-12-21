@@ -47,9 +47,12 @@ import type { ControlSnapshot } from "../../src/control/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { LiveSessionController } from "../../src/live/controller";
 import { LiveCommandController } from "../../src/modes/controllers/live-command-controller";
-import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
+import { AppFrame } from "../../src/modes/interactive/frame";
+import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
+import { attachTuiPresenter } from "../../src/control/tui-presenter";
+import { nativeShell } from "../helpers/native-shell";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import { cfgControlApprovals } from "../../src/control/settings";
 import { makeAssistantMessage } from "../session-manager/helpers";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
@@ -136,6 +139,108 @@ describe("control host", () => {
 		return extra;
 	}
 
+	test("a pane edit beats a stale socket write and a covered dialog cannot answer its successor", async () => {
+		const { host, client } = await start({}, { role: "tui" });
+		const { shell, composer } = new AppFrame({ version: "test", shape: "box", quiet: true });
+		shell.setHome(composer.field);
+		shell.focus(composer.field);
+		await using pane = await nativeShell(shell);
+		const notices: string[] = [];
+		const detach = attachTuiPresenter(host, {
+			session: session!, shell, composer, keybindings: KeybindingsManager.inMemory(),
+			runAction: () => false,
+			rewind: async () => ({ status: "unchanged" }),
+			notify: text => notices.push(text),
+			dictationBusy: () => false,
+			viewTarget: () => undefined,
+		});
+		try {
+			const editor = pane.node("editor");
+			const before = host.revisions;
+			pane.send({ ev: "edit", sf: pane.sf, id: editor.id, from: 0, to: 0, len: 0, text: "mine", cursor: 4 });
+			expect(host.revisions.human).toBe(before.human + 1);
+			expect(await client.request({ type: "draft_set", if: { draft: before.draft }, text: "lost" })).toMatchObject({
+				success: false, code: "conflict",
+			});
+			expect(notices.some(text => text.includes("backed off"))).toBe(true);
+			expect((await client.request({ type: "draft_get" })).data).toEqual({ text: "mine", images: [] });
+			const human = host.revisions.human;
+			expect((await client.request({ type: "keys", keys: [{ key: "backspace" }] })).success).toBe(true);
+			expect(composer.text()).toBe("min");
+			expect(host.revisions.human).toBe(human);
+			const first = shell.overlays.show(() => jsx("col", { role: "first" }));
+			const id = host.presenter!.dialogs()[0]!.dialogId;
+			const second = shell.overlays.show(() => jsx("col", { role: "second" }));
+			const cancel = () => client.request({ type: "dialog_answer", dialogId: id, answer: null });
+			expect((await cancel()).success).toBe(false);
+			expect(shell.overlays.top()).toBe(second);
+			expect(first.closed).toBe(false);
+			second.close();
+			expect((await cancel()).success).toBe(true);
+			expect(first.closed).toBe(true);
+			expect((await cancel()).success).toBe(false);
+			expect(shell.focused()).toBe(composer.field);
+		} finally {
+			detach();
+		}
+	});
+
+	test("only user consent permits a one-shot socket approval; safety and persistent grants stay with the pane", async () => {
+		const { host, client } = await start({}, { role: "tui" });
+		const { shell, composer } = new AppFrame({ version: "test", shape: "box", quiet: true });
+		shell.setHome(composer.field);
+		shell.focus(composer.field);
+		await using pane = await nativeShell(shell);
+		const notices: string[] = [];
+		const settings = session!.settings;
+		const ui = new ExtensionUiController({
+			shell, composer, session, settings, closeLinkBrowser() {}, closeTranscriptCopyMode() {},
+			showStatus: (text: string) => notices.push(text),
+		} as unknown as InteractiveModeContext);
+		const detach = attachTuiPresenter(host, {
+			session: session!, shell, composer, keybindings: KeybindingsManager.inMemory(),
+			runAction: () => false, rewind: async () => ({ status: "unchanged" }),
+			notify: text => notices.push(text), dictationBusy: () => false, viewTarget: () => undefined,
+		});
+		const abort = new AbortController();
+		const open = (interactiveOnly: boolean) => ui.showCollabAwareApproval({
+			compact: "Allow read?", full: "Allow read?", session: "Approve for session",
+			tool: { name: "read", details: ["example"], interactiveOnly },
+			grants: [{ scope: "target", label: "File", alwaysLabel: "Always File" }],
+		}, { signal: abort.signal });
+		try {
+			settings.writeScopeValue(cfgControlApprovals, true, "project");
+			expect(cfgControlApprovals.get(settings)).toBe(false);
+			const pending = open(false);
+			const [dialog] = host.presenter!.dialogs();
+			expect(host.presenter!.dialogs()).toHaveLength(1);
+			expect(dialog).toMatchObject({ family: "approval", answerable: false });
+			const answer = (dialogId: string, value: unknown) => client.request({ type: "dialog_answer", dialogId, answer: value });
+			expect((await answer(dialog!.dialogId, true)).success).toBe(false);
+			settings.writeScopeValue(cfgControlApprovals, true, "global");
+			expect(host.presenter!.dialogs()[0]?.answerable).toBe(true);
+			expect((await answer(dialog!.dialogId, "Always File")).success).toBe(false);
+			expect((await answer(dialog!.dialogId, "Approve for session")).success).toBe(false);
+			expect((await client.request({type:"keys", keys:[{key:"enter"}]})).code).toBe("approval_owner_only");
+			expect(shell.dock.slot("approval").occupied()).toBe(true);
+			expect((await answer(dialog!.dialogId, { approved: true })).success).toBe(true);
+			expect(await pending).toBe("once");
+			expect(notices.some(line => line.includes("test#") && line.includes("approved read"))).toBe(true);
+			expect((await answer(dialog!.dialogId, true)).success).toBe(false);
+			const safety = open(true);
+			const next = host.presenter!.dialogs()[0]!;
+			expect(next.answerable).toBe(false);
+			expect((await answer(next.dialogId, true)).success).toBe(false);
+			expect(shell.dock.slot("approval").occupied()).toBe(true);
+			abort.abort();
+			expect(await safety).toBe("deny");
+			expect(host.presenter!.dialogs()).toEqual([]);
+		} finally {
+			abort.abort();
+			detach();
+		}
+	});
+
 	test.each(["rpc", "tui"] as const)("advertises rich-dialog provenance in %s ready frames", async role => {
 		const { host } = await start({}, { role });
 		const metadata = host.publication!.metadata();
@@ -196,24 +301,17 @@ describe("control host", () => {
 
 	async function startAskOwner(options?: ExtensionUIDialogOptions) {
 		const { host, client } = await start({}, { role: "tui" });
-		const editor = new CustomEditor(getEditorTheme());
-		const editorContainer = new Container();
-		const askContainer = new Container();
-		editorContainer.addChild(editor);
-		let focused: Component = editor;
+		const frame = new AppFrame({ version: "test", shape: "box", quiet: true });
+		const { shell, composer } = frame;
+		shell.setHome(composer.field);
+		shell.focus(composer.field);
+		const askSlot = shell.dock.slot("ask");
 		const mounted = Promise.withResolvers<void>();
 		const ui = new ExtensionUiController({
 			session: session!,
-			editor,
-			editorContainer,
-			askContainer,
-			ui: {
-				getFocused: () => focused,
-				setFocus: (component: Component) => {
-					focused = component;
-				},
-				requestRender: () => {},
-			},
+			shell, composer, hud: frame.hud,
+			keybindings: KeybindingsManager.inMemory(),
+			settings: session!.settings,
 			closeLinkBrowser: () => {},
 			closeTranscriptCopyMode: () => {},
 			statusLine: { setAwaitingAnswer: () => {} },
@@ -228,7 +326,7 @@ describe("control host", () => {
 				});
 			},
 		};
-		return { client, ui, editor, askContainer, mounted: mounted.promise, focused: () => focused };
+		return { client, ui, editor: composer.field, askSlot, mounted: mounted.promise, focused: shell.focused };
 	}
 
 	function nextAskFrame(connection: ControlClient, method: "ask" | "cancel") {
@@ -242,7 +340,7 @@ describe("control host", () => {
 	}
 
 	test("a terminal attachment negotiates and answers the typed Ask it initiates", async () => {
-		const { client, ui, editor, askContainer, focused } = await startAskOwner();
+		const { client, ui, editor, askSlot, focused } = await startAskOwner();
 		const other = await connectAnother("other guest");
 		const otherUiFrames: unknown[] = [];
 		other.onEvent(frame => {
@@ -279,7 +377,7 @@ describe("control host", () => {
 			{ id: "checks", selectedOptions: ["Unit", "Smoke"], customInput: "Manual too" },
 		];
 		await other.request({ type: "extension_ui_response", id: request.id, cancelled: true });
-		expect(askContainer.children).toHaveLength(1);
+		expect(askSlot.occupied()).toBe(true);
 		expect(otherUiFrames).toEqual([]);
 		expect((await client.request({ type: "extension_ui_response", id: request.id, answers })).success).toBe(true);
 		await session!.waitForIdle();
@@ -405,7 +503,7 @@ describe("control host", () => {
 			const abort = new AbortController();
 			const onTimeout = vi.fn();
 			const timeout = end === "timer expiry" ? 100 : undefined;
-			const { client, ui, askContainer } = await startAskOwner({ signal: abort.signal, timeout, onTimeout });
+			const { client, ui, askSlot } = await startAskOwner({ signal: abort.signal, timeout, onTimeout });
 			expect((await client.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
 			const cancels: unknown[] = [];
 			client.onEvent(frame => {
@@ -448,7 +546,7 @@ describe("control host", () => {
 				end === "abort" || end === "timer expiry" || end === "pane dismissal" ? [request.id] : [],
 			);
 			expect(onTimeout).toHaveBeenCalledTimes(end === "guest timeout" || end === "timer expiry" ? 1 : 0);
-			expect(askContainer.children).toEqual([]);
+			expect(askSlot.occupied()).toBe(false);
 		},
 	);
 
@@ -678,15 +776,16 @@ describe("control host", () => {
 		const stopRecorder = vi.fn(() => {});
 		const createRecorder = vi.fn(() => ({ stop: stopRecorder }));
 		const voices: Array<string | undefined> = [];
+		const frame = new AppFrame({ version: "test", shape: "box", quiet: true });
 		const owner = new LiveCommandController(
 			{
 				session: session!,
 				settings: session!.settings,
-				editor: new CustomEditor(getEditorTheme()),
-				liveTranscriptContainer: new Container(),
+				composer: frame.composer,
+				shell: frame.shell,
+				hud: frame.hud,
 				statusLine: { setLiveStatus: () => {}, setLiveLevels: () => false },
-				ui: { requestRender: () => {} },
-				keybindings: { getKeys: () => [] },
+				keybindings: KeybindingsManager.inMemory(),
 				showError: () => {},
 				showStatus: () => {},
 				extractAssistantText: () => "",
@@ -982,7 +1081,7 @@ describe("control host", () => {
 				session,
 				viewSession: child,
 				focusedAgentId: id,
-				statusLine: { invalidate() {} },
+				statusLine: { refresh() {} },
 				updateEditorBorderColor() {},
 				showStatus() {},
 			} as unknown as InteractiveModeContext;

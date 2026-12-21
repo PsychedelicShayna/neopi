@@ -1,5 +1,5 @@
 import { areJsonValuesEqual, dereferenceJsonSchema, isJsonObject as isObject } from "@oh-my-pi/pi-ai";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { parseCommandArgs } from "../utils/command-args";
 

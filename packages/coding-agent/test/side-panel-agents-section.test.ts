@@ -1,12 +1,14 @@
-import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentsSection } from "@oh-my-pi/pi-coding-agent/modes/side-panel/agents-section";
 import { cfgSidebarAgentOrder } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { parseSgrMouse, type SgrMouseEvent } from "@oh-my-pi/pi-tui";
-import { SidePanel } from "@oh-my-pi/pi-tui/chrome";
-import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { SidePanelController } from "../src/modes/controllers/side-panel-controller";
+import { KeybindingsManager } from "../src/config/keybindings/keybindings";
+import { Shell } from "../src/ui/shell";
+import type { AgentRecordLike } from "../src/registry/agent-hub-types";
+import type { ObservableSession } from "../src/task/session-observer-registry";
+import { initTheme } from "../src/ui/theme/service";
+import { cfgSidebarEnabled, cfgSidebarSide, cfgSidebarWidthColumns } from "../src/modes/settings";
 
 function ref(id: string, overrides: Partial<AgentRecordLike> = {}): AgentRecordLike {
 	return {
@@ -22,16 +24,10 @@ function ref(id: string, overrides: Partial<AgentRecordLike> = {}): AgentRecordL
 	};
 }
 
-function event(report: string): SgrMouseEvent {
-	const parsed = parseSgrMouse(report);
-	if (!parsed) throw new Error("bad report");
-	return parsed;
-}
+const cleanup: (() => void)[] = [];
+afterEach(() => { for (const stop of cleanup.splice(0)) stop(); });
 
-const leftClick = event("\x1b[<0;2;1M");
-const motion = event("\x1b[<35;2;1M");
-
-/** An Agents section in a real SidePanel, with the host's calls recorded. */
+/** A real shell and controller with a deterministic terminal size. */
 function harness(
 	agents: AgentRecordLike[],
 	sessions = new Map<string, ObservableSession>(),
@@ -63,16 +59,29 @@ function harness(
 		},
 		onChange: () => () => {},
 	});
-	const panel = new SidePanel({ onEmptyClick: () => section.clickEmpty() });
-	panel.register(section);
-	panel.setHeight(10);
+	let rows = 10;
+	class TestShell extends Shell {
+		override readonly size = () => ({ columns: 140, rows });
+	}
+	const shell = new TestShell();
+	cfgSidebarEnabled.override(settings, true);
+	cfgSidebarSide.override(settings, "left");
+	cfgSidebarWidthColumns.override(settings, 40);
+	const panel = new SidePanelController({ shell, settings, keybindings: KeybindingsManager.inMemory() });
+	cleanup.push(() => { panel.dispose(); shell.surface.dispose(); });
+	panel.registerView("agents", section);
+	panel.applySettings();
+	const setHeight = (height: number) => { rows = height; };
+	const pointer = (action: "move" | "press", row: number, col: number) => panel.routeInlineMouse({
+		action, row, col, button: action === "move" ? "none" : "left", mods: [],
+	});
 	const render = () => panel.render(40).map(line => Bun.stripANSI(line));
 	render();
-	return { panel, calls, render, section, settings, renders: () => renders };
+	return { panel, setHeight, pointer, calls, render, section, settings, renders: () => renders };
 }
 
-beforeAll(async () => {
-	await initTheme();
+beforeAll(() => {
+	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true } });
 });
 
 describe("AgentsSection", () => {
@@ -93,7 +102,7 @@ describe("AgentsSection", () => {
 		expect(order()).toEqual([-1, 4, 1]);
 		expect(h.render().find(row => row.includes("Advisor"))).toContain("read-only");
 		expect(h.render().some(row => row.includes("Main") || row.includes("Operator"))).toBe(false);
-		h.panel.setHeight(12);
+		h.setHeight(12);
 		agents[1] = ref("Parked", { status: "running", createdAt: 1, lastActivity: 4 });
 		expect(order()).toEqual([7, 4, 1]);
 	});
@@ -101,24 +110,24 @@ describe("AgentsSection", () => {
 	it("shows the agent clicked in the main area and returns to the primary on a second click or empty space", () => {
 		const h = harness([ref("Runner"), ref("Other", { createdAt: 1 })]);
 		// Row 0 is the title; agent rows follow in order.
-		h.panel.routeMouse(leftClick, 1, 2);
+		h.pointer("press", 1, 2);
 		expect(h.calls).toEqual(["focus Runner"]);
-		h.panel.routeMouse(leftClick, 1, 2);
+		h.pointer("press", 1, 2);
 		expect(h.calls).toEqual(["focus Runner", "primary"]);
-		h.panel.routeMouse(leftClick, 4, 2);
+		h.pointer("press", 4, 2);
 		h.render();
 		// Far below the document is empty panel space.
-		h.panel.routeMouse(leftClick, 8, 2);
+		h.pointer("press", 8, 2);
 		expect(h.calls).toEqual(["focus Runner", "primary", "focus Other", "primary"]);
 		// Empty space while the primary is shown does nothing.
-		h.panel.routeMouse(leftClick, 8, 2);
+		h.pointer("press", 8, 2);
 		expect(h.calls).toHaveLength(4);
 	});
 
 	it("selects agents by keyboard, reveals the selection, and acts on the selected agent", () => {
 		const agents = [ref("First", { createdAt: 1 }), ref("Second", { createdAt: 2 }), ref("Third", { createdAt: 3 })];
 		const h = harness(agents);
-		h.panel.setHeight(6);
+		h.setHeight(6);
 		const selected = () =>
 			h.panel
 				.render(40)
@@ -150,12 +159,12 @@ describe("AgentsSection", () => {
 	it("repaints only when the hovered row changes and drops the hover when the pointer leaves", () => {
 		const h = harness([ref("Runner")]);
 		const before = h.renders();
-		h.panel.routeMouse(motion, 1, 2);
-		h.panel.routeMouse(motion, 1, 3);
+		h.pointer("move", 1, 2);
+		h.pointer("move", 1, 3);
 		expect(h.renders()).toBe(before + 1);
-		h.panel.pointerLeave();
+		h.pointer("move", 1, 90);
 		expect(h.renders()).toBe(before + 2);
-		h.panel.pointerLeave();
+		h.pointer("move", 1, 90);
 		expect(h.renders()).toBe(before + 2);
 	});
 
@@ -177,12 +186,12 @@ describe("live Agents panel", () => {
 			ref("Advisor", { kind: "advisor", status: "running" }),
 		];
 		const h = harness(agents);
-		h.panel.setHeight(20);
+		h.setHeight(20);
 		const click = (label: string) => {
 			const lines = h.render();
 			const row = lines.findIndex(line => line.includes(label));
 			expect(row).toBe(19);
-			h.panel.routeMouse(leftClick, row, lines[row]!.indexOf(label));
+			h.pointer("press", row, lines[row]!.indexOf(label));
 		};
 		expect(h.render().join("\n")).toMatch(/Runner[\s\S]+Advisor|Advisor[\s\S]+Runner/);
 		expect(h.render().join("\n")).not.toMatch(/Parked|Idler/);
@@ -190,7 +199,7 @@ describe("live Agents panel", () => {
 		click("+Run");
 		click("+Auto");
 		const reopened = harness(agents, undefined, h.settings);
-		reopened.panel.setHeight(20);
+		reopened.setHeight(20);
 		expect(reopened.render().join("\n")).toMatch(/Parked[\s\S]+Advisor/);
 		expect(reopened.render().join("\n")).not.toMatch(/Runner|Idler/);
 		expect(reopened.render()[19]).toContain("-Auto");
@@ -203,23 +212,23 @@ describe("live Agents panel", () => {
 			ref("NewPark", { status: "parked", lastActivity: 4 }),
 		];
 		const h = harness(agents, undefined, Settings.isolated({ "sidebar.agents.filters": ["running", "parked"] }));
-		h.panel.setHeight(20);
+		h.setHeight(20);
 		expect(h.render().join("\n")).toMatch(/NewPark[\s\S]+OldPark[\s\S]+Runner/);
 		agents[1] = ref("OldPark", { createdAt: 0, lastActivity: 5 });
 		expect(h.render().join("\n")).toMatch(/NewPark[\s\S]+Runner[\s\S]+OldPark/);
 		agents.push(ref("Fresh", { createdAt: 6, lastActivity: 6 }));
-		h.panel.setHeight(6);
+		h.setHeight(6);
 		expect(h.render().join("\n")).toContain("Fresh");
 		expect(h.render().join("\n")).not.toContain("NewPark");
 		cfgSidebarAgentOrder.set(h.settings, "newest-at-top");
-		h.panel.setHeight(20);
+		h.setHeight(20);
 		expect(h.render().join("\n")).toMatch(/Fresh[\s\S]+OldPark[\s\S]+Runner[\s\S]+NewPark/);
 	});
 
 	it("keeps following the latest running agent when an older agent parks", () => {
 		const agents = [ref("FirstSpawn", { createdAt: 1 })];
 		const h = harness(agents, undefined, Settings.isolated({ "sidebar.agents.filters": ["running", "parked"] }));
-		h.panel.setHeight(4);
+		h.setHeight(4);
 		expect(h.render().join("\n")).toContain("FirstSpawn");
 
 		agents.push(ref("LatestSpawn", { createdAt: 2 }));

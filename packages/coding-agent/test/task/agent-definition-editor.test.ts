@@ -1,14 +1,16 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { setImmediate } from "node:timers/promises";
-import {
-	AgentDefinitionEditor,
-	type AgentDefinitionDraft,
-	type AgentEditorDeps,
-} from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
-import type { AgentDefinitionScope } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
-import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { TUI } from "@oh-my-pi/pi-tui";
+import { AgentDefinitionEditor, type DefinitionHandle } from "../../src/ui/overlays/pickers/agent-definition-editor";
+import type {
+	AgentDefinitionDraft,
+	AgentEditorDeps,
+	AgentDefinitionScope,
+} from "../../src/modes/view-model/overlays/agent-definition-fields";
+import type { AgentsHubDeps, HubAgent } from "../../src/ui/overlays/pickers/agents-hub";
+import { mountLayer } from "../helpers/layer-terminal";
+import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
+import type { UiEvent } from "@oh-my-pi/pi-tui";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import {
 	parseAgentDefinitionDocument,
 	serializeAgentDefinitionDocument,
@@ -18,13 +20,11 @@ import { isJTDSchema } from "@oh-my-pi/pi-coding-agent/tools/jtd-to-json-schema"
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { AuthorOverrideMemory } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import { AuthorOverrideMemory } from "../../src/modes/view-model/overlays/author-generation";
 
-const tui = { requestRender() {}, stop() {}, start() {}, terminal: { rows: 35 } } as unknown as TUI;
-const cx: DescribeContext = { cols: 120, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
-const ANSI = /\x1b\[[0-9;]*m/g;
-beforeAll(async () => {
-	await initTheme(false);
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+	for (const dispose of cleanup.splice(0)) dispose();
 });
 
 const roleModel = buildModel({
@@ -63,96 +63,153 @@ function setup(
 	const saves: SaveCall[] = [];
 	const requests: Parameters<AgentEditorDeps["generate"]>[0][] = [];
 	const memory = new AuthorOverrideMemory();
-	const editor = new AgentDefinitionEditor(
-		tui,
-		{
-			tools: listAgentDefinitionTools([{ name: "extension_tool", description: "Run the extension operation." }]),
-			readOnlyTools: ["read", "grep"],
-			roles: [{ id: "smol", label: "Smol", description: "Fast model" }],
-			listAdvisors: async () => [
-				{
-					name: "velvet",
-					scope: "project-omp",
-					config: { name: "velvet", model: "@advisor", instructions: "Watch closely." },
-				},
-			],
-			parse: parseAgentDefinitionDocument,
-			serialize: serializeAgentDefinitionDocument,
-			generate: async request => {
-				requests.push(request);
-				return {
-					fields: request.target === "name" ? { name: "generated" } : { description: "Generated description" },
-					conversationId: "retained",
-				};
-			},
-			existing: [{ name: "base", description: "A base", systemPrompt: "Base instructions" }],
-			save: async (draft, scope, options) => {
-				saves.push({
-					draft: parseAgentDefinitionDocument(serializeAgentDefinitionDocument(draft)),
-					scope,
-					asCopy: options?.asCopy,
-				});
-			},
-			externalEditor: async () => externalValue ?? null,
-			author: {
-				browserSource: {
-					revision: 0,
-					defaultThinkingLevel: "low",
-					modelProviderOrder: [],
-					knownRoleIds: [],
-					mruOrder: [],
-					modelPerf: new Map(),
-					getModelRole: () => undefined,
-					getRoleInfo: name => ({ name, section: "chat", accepts: () => true }),
-					defaultRoleChain: () => [],
-					resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
-				},
-				models: () => [roleModel, alternateModel],
-				preview: target =>
-					target.kind === "once"
-						? { selector: target.selector, effort: target.effort, model: alternateModel }
-						: { selector: "example/role-model", effort: ThinkingLevel.Low, model: roleModel },
-				memory,
-			},
-			outputSchemaDialect: schema => (isJTDSchema(schema) ? "jtd" : "json-schema"),
-			...overrides,
-		},
-		definition,
-		() => {
-			closed = true;
-		},
-		scope,
-	);
-	const rows = () => {
-		const node = editor.describe(cx);
-		if (node.k !== "picker") throw new Error(`Expected a picker, got ${node.k}`);
-		return node.p?.items ?? [];
+	const browserSource: AgentsHubDeps["browserSource"] = {
+		revision: 0,
+		defaultThinkingLevel: "low",
+		modelProviderOrder: [],
+		knownRoleIds: [],
+		mruOrder: [],
+		modelPerf: new Map(),
+		getModelRole: () => undefined,
+		getRoleInfo: name => ({ name, section: "chat", accepts: () => true }),
+		defaultRoleChain: () => [],
+		resolveRoleValue: () => ({ model: undefined, explicitThinkingLevel: false }),
 	};
-	const activate = (id: string) => editor.handleNativeEvent({ type: "activate", key: "", item: id });
-	const select = (id: string) => editor.handleNativeEvent({ type: "select", key: "", item: id });
-	const submit = () => editor.handleNativeEvent({ type: "action", key: "", act: "submit", mods: [] });
+	const config: AgentEditorDeps = {
+		tools: listAgentDefinitionTools([{ name: "extension_tool", description: "Run the extension operation." }]),
+		readOnlyTools: ["read", "grep"],
+		roles: [{ id: "smol", label: "Smol", description: "Fast model" }],
+		listAdvisors: async () => [
+			{
+				name: "velvet",
+				scope: "project-omp",
+				config: { name: "velvet", model: "@advisor", instructions: "Watch closely." },
+			},
+		],
+		parse: parseAgentDefinitionDocument,
+		serialize: serializeAgentDefinitionDocument,
+		generate: async request => {
+			requests.push(request);
+			return {
+				fields: request.target === "name" ? { name: "generated" } : { description: "Generated description" },
+				conversationId: "retained",
+			};
+		},
+		existing: [{ name: "base", description: "A base", systemPrompt: "Base instructions" }],
+		save: async (draft, scope, options) => {
+			saves.push({
+				draft: parseAgentDefinitionDocument(serializeAgentDefinitionDocument(draft)),
+				scope,
+				asCopy: options?.asCopy,
+			});
+		},
+		externalEditor: async () => externalValue ?? null,
+		author: {
+			browserSource,
+			models: () => [roleModel, alternateModel],
+			preview: target =>
+				target.kind === "once"
+					? { selector: target.selector, effort: target.effort, model: alternateModel }
+					: { selector: "example/role-model", effort: ThinkingLevel.Low, model: roleModel },
+			memory,
+		},
+		outputSchemaDialect: schema => (isJTDSchema(schema) ? "jtd" : "json-schema"),
+		...overrides,
+	};
+	const savedFile = !!(config.openDefinitionFile || config.remove || config.copy || config.definitionPath);
+	const destination = scope ?? "project";
+	const original: HubAgent | undefined = savedFile
+		? { ...definition, source: destination, scope: destination, filePath: "/project/draft.md", disabled: false }
+		: undefined;
+	const deps: AgentsHubDeps = {
+		editor: config,
+		browserSource,
+		loadAgents: async () => [],
+		getAvailableModels: () => [roleModel, alternateModel],
+		effectiveModelPatterns: () => [],
+		resolvePatterns: () => undefined,
+		effectivePrewalkPattern: () => undefined,
+		effectiveAdvisorPattern: () => undefined,
+		setAgentDisabled() {},
+		setAgentOverride() {},
+		sessionScopeAvailable: () => !config.sessionUnavailableReason?.(),
+		inspectDefinition: config.inspect,
+		openDefinitionFile: config.openDefinitionFile,
+		deleteDefinition: config.remove,
+		saveDefinition: async (target, draft, _original, _pins, operation) => {
+			if (operation === "copy") await config.copy!.save(target);
+			else await config.save(draft, target, { asCopy: !!original && !_original });
+			return "/project/" + draft.name + ".md";
+		},
+	};
+	let handle!: DefinitionHandle;
+	const layer = mountLayer(
+		() =>
+			AgentDefinitionEditor({
+				deps,
+				all: config.existing.map(a => ({ ...a, source: a.scope ?? "bundled", disabled: false })),
+				scope: destination,
+				original,
+				initial: {
+					original,
+					scope: destination,
+					draft: definition,
+					starting: config.serialize(definition),
+					filter: { value: "", focused: false, cursor: 0, query: "" },
+				},
+				ref: h => {
+					handle = h;
+				},
+				close: () => {
+					closed = true;
+				},
+				saved: async () => {
+					closed = true;
+				},
+				missing: name => config.createMissing?.(name),
+				create() {},
+				toRoster() {},
+			}),
+		{ columns: 140, rows: 35, fullscreen: true },
+	);
+	cleanup.push(layer.dispose);
+	const node = layer.term.surface.layer()[0]!.children()[0]!;
+	const picker = () => node.props() as TspPickerProps;
+	const rows = () => picker().items ?? [];
+	const send = (event: UiEvent) => bubbleEvent([node], event);
+	const activate = (item: string) => send({ type: "activate", key: "", item });
+	const select = (item: string) => send({ type: "select", key: "", item });
+	const submit = () => layer.handleInput("\r");
+	const position = () => handle.position();
+	const dirty = () => config.serialize(position().draft) !== position().starting;
+
 	/** Multiline fields go through the external editor path, as a user's $EDITOR would. */
 	const fill = async (id: string, value: string) => {
 		externalValue = value;
 		activate(id);
-		editor.handleNativeEvent({ type: "action", key: "", act: "external", mods: [] });
+		layer.press("ctrl+g");
 		await Bun.sleep(0);
 		submit();
 		externalValue = undefined;
 	};
 	/** Single-line fields are typed and submitted with Enter. */
 	const type = (value: string) => {
-		editor.handleInput(value);
-		editor.handleInput("\r");
+		layer.handleInput(value);
+		layer.handleInput("\r");
 	};
-	const back = () => editor.handleInput("\x1b");
+	const back = () => layer.handleInput("\x1b");
 	/** Keys through the editor's real input path; the mounted author panel receives them as the user's keyboard. */
 	const press = (...keys: string[]) => {
-		for (const key of keys) editor.handleInput(key);
+		for (const key of keys) layer.handleInput(key);
 	};
-	const screen = () => editor.render(140).join("\n").replace(ANSI, "");
+	const screen = () => layer.text();
 	return {
-		editor,
+		layer,
+		picker,
+		send,
+		position,
+		dirty,
+		handle,
 		rows,
 		activate,
 		select,
@@ -178,17 +235,16 @@ describe("agent definition editor", () => {
 		ui.activate("name");
 		ui.type("unsaved-draft");
 		ui.select("description");
-		expect(ui.screen()).toContain("Shown to the delegating agent");
+		expect(ui.screen()).toContain("When the delegating agent should choose this definition.");
 		const before = ui.screen();
-		ui.editor.handleInput("\x1bOP");
+		ui.layer.handleInput("\x1bOP");
 		expect(ui.screen()).toBe(before);
-		const root = ui.editor.describe(cx);
-		if (root.k !== "picker") throw new Error(`Expected a picker, got ${root.k}`);
-		expect(root.p?.actions?.flatMap(action => action.keys ?? [])).not.toEqual(
+		const root = ui.picker();
+		expect(root.actions?.flatMap(action => action.keys ?? [])).not.toEqual(
 			expect.arrayContaining([expect.stringMatching(/^f\d+$/i)]),
 		);
-		expect(root.p?.selected).toBe("description");
-		expect(ui.editor.definition.name).toBe("unsaved-draft");
+		expect(root.selected).toBe("description");
+		expect(ui.position().draft.name).toBe("unsaved-draft");
 		expect(ui.closed()).toBe(false);
 	});
 
@@ -201,41 +257,40 @@ describe("agent definition editor", () => {
 			externalEditor: async raw => `${raw} External draft change.`,
 		});
 		expect(ui.screen()).toContain("Ctrl+G open file");
-		ui.editor.handleInput("\x07");
-		await Promise.resolve();
+		ui.layer.handleInput("\x07");
+		await Bun.sleep(0);
 		expect(opens).toBe(1);
-		ui.editor.handleNativeEvent({ type: "action", key: "", act: "open-file", mods: [] });
-		await Promise.resolve();
+		ui.send({ type: "action", key: "", act: "open-file", mods: [] });
+		await Bun.sleep(0);
 		expect(opens).toBe(2);
 		ui.activate("systemPrompt");
-		ui.editor.handleInput("\x07");
-		await Promise.resolve();
+		ui.layer.handleInput("\x07");
+		await Bun.sleep(0);
 		ui.submit();
-		expect(ui.editor.definition.systemPrompt).toBe("Be useful. External draft change.");
+		expect(ui.position().draft.systemPrompt).toBe("Be useful. External draft change.");
 		expect(opens).toBe(2);
-		expect(ui.rows().find(row => row.id === "open-file")?.disabled).toBe(true);
-		ui.editor.handleInput("\x07");
+		expect(ui.rows().find(row => row.id === "open-file")?.disabled).toBeTruthy();
+		ui.layer.handleInput("\x07");
 		expect(opens).toBe(2);
 		expect(ui.screen()).toContain("Save or discard draft changes before opening the backing file.");
 	});
 
 	test("embedded detail exposes live field sections and respects the parent height", () => {
 		const ui = setup();
-		expect(ui.editor.rosterVisible).toBe(true);
-		expect(ui.editor.renderEmbedded(70, 9, true)).toHaveLength(9);
-		expect(ui.editor.renderEmbedded(70, 2, true)).toHaveLength(2);
-		const identity = ui.editor.detailSections().find(section => section.id === "identity");
-		expect(identity?.rows.find(row => row.id === "inherit")).toMatchObject({
+		expect(ui.handle.fields()?.find(row => row.id === "inherit")).toMatchObject({
 			label: "Inherits",
-			control: { k: "action", label: "all (default)", act: "edit" },
+			detail: "all (default)",
 		});
+		for (const height of [9, 2]) {
+			ui.layer.term.resize(70, height);
+			expect(ui.layer.lines()).toHaveLength(height);
+		}
 		ui.select("description");
-		expect(ui.editor.selectedDetailItem).toBe("description");
+		expect(ui.handle.selected()).toBe("description");
 		ui.activate("description");
-		expect(ui.editor.rosterVisible).toBe(false);
-		expect(ui.editor.detailSections()).toEqual([]);
+		expect(ui.handle.fields()).toBeUndefined();
 		ui.back();
-		expect(ui.editor.rosterVisible).toBe(true);
+		expect(ui.handle.fields()).toBeDefined();
 	});
 
 	test("Inherits opens from ANSI, defaults to all, and saves the selected mode", async () => {
@@ -245,19 +300,18 @@ describe("agent definition editor", () => {
 		});
 		expect(ui.screen()).toContain("Inherits");
 		expect(ui.rows().filter(row => row.id === "inherit")).toHaveLength(1);
-		ui.select("systemPrompt");
-		ui.editor.handleInput("\x1b[B");
-		expect(ui.editor.selectedDetailItem).toBe("inherit");
-		ui.editor.handleInput("\r");
-		const root = ui.editor.describe(cx);
-		if (root.k !== "picker") throw new Error(`Expected a picker, got ${root.k}`);
-		expect(root.p?.selected).toBe("all");
+		ui.select("harness");
+		ui.layer.handleInput("\x1b[B");
+		expect(ui.handle.selected()).toBe("inherit");
+		ui.layer.handleInput("\r");
+		const root = ui.picker();
+		expect(root.selected).toBe("all");
 		expect(ui.rows().map(row => row.id)).toEqual(["all", "context", "system", "none"]);
-		ui.editor.handleInput("\x1b[B");
-		ui.editor.handleInput("\r");
-		expect(ui.editor.definition.inherit).toBe("context");
+		ui.layer.handleInput("\x1b[B");
+		ui.layer.handleInput("\r");
+		expect(ui.position().draft.inherit).toBe("context");
 		ui.select("save");
-		ui.editor.handleInput("\r");
+		ui.layer.handleInput("\r");
 		expect((await saved.promise).inherit).toBe("context");
 	});
 
@@ -295,20 +349,13 @@ describe("agent definition editor", () => {
 		const ui = setup();
 		ui.activate("tools");
 		expect(ui.rows().map(row => row.id)).toEqual(
-			expect.arrayContaining([
-				"__defaults",
-				"__readonly",
-				"__none",
-				"item:read",
-				"item:yield",
-				"item:extension_tool",
-			]),
+			expect.arrayContaining(["default", "readonly", "none", "item:read", "item:yield", "item:extension_tool"]),
 		);
-		ui.activate("__none");
+		ui.activate("none");
 		ui.activate("item:read");
 		ui.activate("item:extension_tool");
 		ui.back(); // Esc applies the checklist
-		expect(ui.editor.definition.tools).toEqual(["read", "extension_tool"]);
+		expect(ui.position().draft.tools).toEqual(["read", "extension_tool"]);
 		ui.activate("save");
 		await Bun.sleep(0);
 		expect(ui.saves[0]?.draft.tools).toEqual(["read", "extension_tool"]);
@@ -318,36 +365,35 @@ describe("agent definition editor", () => {
 	test("the read-only preset selects only read-only catalog tools; default selection omits the field", () => {
 		const ui = setup({ name: "d", description: "D", systemPrompt: "", tools: ["bash"] });
 		ui.activate("tools");
-		ui.activate("__readonly");
-		ui.activate(ui.rows().find(row => row.id === "__done")!.id);
-		expect(ui.editor.definition.tools).toEqual(["read", "grep"]);
+		ui.activate("readonly");
+		ui.activate(ui.rows().find(row => row.id === "done")!.id);
+		expect(ui.position().draft.tools).toEqual(["read", "grep"]);
 		ui.activate("tools");
-		ui.activate("__defaults");
+		ui.activate("default");
 		ui.back();
-		expect(ui.editor.definition.tools).toBeUndefined();
-		ui.editor.dispose();
+		expect(ui.position().draft.tools).toBeUndefined();
 	});
 
 	test("ordinary tool toggles grant and remove explicitly without silently replacing omitted defaults", () => {
 		const ui = setup();
 		ui.activate("tools");
 		ui.back();
-		expect(ui.editor.definition.tools).toBeUndefined();
-		expect(ui.editor.dirty).toBe(false);
+		expect(ui.position().draft.tools).toBeUndefined();
+		expect(ui.dirty()).toBe(false);
 		ui.activate("tools");
 		ui.activate("item:read");
 		ui.activate("item:bash");
 		ui.activate("item:read");
-		ui.activate("__done");
-		expect(ui.editor.definition.tools).toEqual(["bash"]);
+		ui.activate("done");
+		expect(ui.position().draft.tools).toEqual(["bash"]);
 		ui.activate("tools");
 		ui.activate("item:bash");
 		ui.back();
-		expect(ui.editor.definition.tools).toEqual([]);
+		expect(ui.position().draft.tools).toEqual([]);
 		ui.activate("tools");
-		ui.activate("__defaults");
+		ui.activate("default");
 		ui.back();
-		expect(ui.editor.definition.tools).toBeUndefined();
+		expect(ui.position().draft.tools).toBeUndefined();
 	});
 
 	test("spawns keep selection order, accept unknown names and offer to create a missing target", () => {
@@ -355,36 +401,33 @@ describe("agent definition editor", () => {
 		const ui = setup(undefined, { createMissing: name => created.push(name) });
 		ui.activate("spawns");
 		ui.activate("item:base");
-		ui.activate("__custom");
+		ui.activate("custom");
 		ui.type("later");
 		expect(ui.rows().find(row => row.id === "item:later")?.label).toContain("[2]");
 		ui.back();
-		expect(ui.editor.definition.spawns).toEqual(["base", "later"]);
-		expect(ui.rows().map(row => row.id)).toContain("create:later");
-		ui.activate("create:later");
+		expect(ui.position().draft.spawns).toEqual(["base", "later"]);
+		expect(ui.rows().map(row => row.id)).toContain("missing:later");
+		ui.activate("missing:later");
 		expect(created).toEqual([]); // unsaved draft is never replaced silently
 		ui.activate("spawns");
-		ui.activate("__any");
+		ui.activate("any");
 		ui.back();
-		expect(ui.editor.definition.spawns).toBe("*");
-		ui.editor.dispose();
+		expect(ui.position().draft.spawns).toBe("*");
 	});
 
 	test("model fallbacks are added from roles and selectors, then reordered", () => {
 		const ui = setup();
 		ui.activate("model");
-		ui.activate("add-pattern");
+		ui.activate("pattern");
 		ui.type("anthropic/claude-x:high");
-		ui.activate("add-role");
-		ui.activate("@smol");
-		expect(ui.editor.definition.model).toEqual(["anthropic/claude-x:high", "@smol"]);
-		ui.activate("entry:1");
+		ui.activate("role:smol");
+		expect(ui.position().draft.model).toEqual(["anthropic/claude-x:high", "@smol"]);
+		ui.activate("fallback:1");
 		ui.activate("up");
-		expect(ui.editor.definition.model).toEqual(["@smol", "anthropic/claude-x:high"]);
-		ui.activate("entry:1");
+		expect(ui.position().draft.model).toEqual(["@smol", "anthropic/claude-x:high"]);
+		ui.activate("fallback:1");
 		ui.activate("remove");
-		expect(ui.editor.definition.model).toEqual(["@smol"]);
-		ui.editor.dispose();
+		expect(ui.position().draft.model).toEqual(["@smol"]);
 	});
 
 	test("prewalk and booleans write the manifest values the parser reads back", async () => {
@@ -445,20 +488,18 @@ describe("agent definition editor", () => {
 		ui.activate("0");
 		await ui.fill("text", "approved");
 		for (let i = 0; i < 5; i++) ui.back();
-		expect(ui.editor.definition.output).toMatchObject({ enum: ["approved"] });
-		ui.editor.dispose();
+		expect(ui.position().draft.output).toMatchObject({ enum: ["approved"] });
 	});
 
 	test("an output schema pasted as JSON replaces the structured schema", async () => {
 		const ui = setup();
 		ui.activate("output");
 		await ui.fill("json", '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}');
-		expect(ui.editor.definition.output).toEqual({
+		expect(ui.position().draft.output).toEqual({
 			type: "object",
 			properties: { ok: { type: "boolean" } },
 			required: ["ok"],
 		});
-		ui.editor.dispose();
 	});
 
 	test("builds JTD optional and required integer fields with metadata descriptions", async () => {
@@ -512,7 +553,7 @@ describe("agent definition editor", () => {
 				output,
 			}),
 		);
-		expect(ui.editor.definition).toMatchObject({
+		expect(ui.position().draft).toMatchObject({
 			name: "raw-agent",
 			tools: ["read"],
 			model: ["@task", "@smol"],
@@ -531,11 +572,12 @@ describe("agent definition editor", () => {
 		ui.activate("advisor");
 		ui.activate("named");
 		await Bun.sleep(0);
+		await Bun.sleep(0);
 		expect(ui.rows()[0]).toMatchObject({ label: "velvet", detail: "project-omp · @advisor" });
 		ui.activate(ui.rows()[0]!.id);
-		expect(ui.editor.definition.advisor).toEqual({ ref: "velvet", scope: "project-omp" });
+		expect(ui.position().draft.advisor).toEqual({ ref: "velvet", scope: "project-omp" });
 		ui.activate("advisor");
-		ui.activate("inline");
+		ui.activate("private");
 		expect(ui.rows().map(row => row.id)).toEqual(
 			expect.arrayContaining([
 				"name",
@@ -558,7 +600,7 @@ describe("agent definition editor", () => {
 		await ui.fill("instructions", "Private instructions");
 		ui.activate("delivery:concern");
 		ui.activate("on-yield");
-		expect(ui.editor.definition.advisor).toMatchObject({
+		expect(ui.position().draft.advisor).toMatchObject({
 			inline: { instructions: "Private instructions", delivery: { concern: "on-yield" } },
 		});
 		ui.back();
@@ -583,14 +625,14 @@ describe("agent definition editor", () => {
 			definition: { name: "draft", description: "A draft" },
 			authorTarget: { kind: "role" },
 		});
-		expect(ui.editor.selectedDetailItem).toBe("name");
+		expect(ui.handle.selected()).toBe("name");
 		ui.select("description");
-		ui.editor.handleInput("r");
+		ui.layer.handleInput("r");
 		await Bun.sleep(0);
 		expect(ui.requests[1]).toMatchObject({ target: "description", conversationId: "retained" });
 		ui.activate("description");
-		ui.editor.handleInput("r");
-		ui.editor.handleInput("R");
+		ui.layer.handleInput("r");
+		ui.layer.handleInput("R");
 		expect(ui.requests).toHaveLength(2);
 		ui.back(); // leaves the text field
 		ui.back(); // generated changes are unsaved: the leave guard asks
@@ -610,11 +652,11 @@ describe("agent definition editor", () => {
 		ui.activate("add");
 		ui.activate("0");
 		ui.select("text");
-		ui.editor.handleInput("r");
+		ui.layer.handleInput("r");
 		await Bun.sleep(0);
 		expect(ui.requests[0]?.target).toBe("output");
 		ui.activate("advisor");
-		ui.activate("inline");
+		ui.activate("private");
 		ui.activate("reviewMode");
 		ui.select("turn");
 		ui.press("\x12"); // Ctrl-R opens the author panel for this field.
@@ -625,15 +667,16 @@ describe("agent definition editor", () => {
 			comment: "Review once per turn",
 			conversationId: "retained",
 		});
-		ui.editor.dispose();
 	});
 
 	test("generate from existing sends selected definitions and preset fields", async () => {
 		const ui = setup({ name: "preset", description: "", systemPrompt: "", blocking: false, tools: [] });
-		ui.activate("from-existing");
-		ui.press(DOWN, ENTER);
+		ui.activate("generate");
+		ui.activate("sources");
 		await Bun.sleep(0);
-		ui.press(DOWN, " ", "\x1b", DOWN, ENTER); // no extra comment
+		ui.activate("base:0");
+		ui.back();
+		ui.activate("run"); // no extra comment
 		await Bun.sleep(0);
 		expect(ui.requests[0]).toMatchObject({
 			target: "all",
@@ -642,8 +685,7 @@ describe("agent definition editor", () => {
 			authorTarget: { kind: "role" },
 		});
 		expect(ui.requests[0]?.comment).toBeUndefined();
-		expect(ui.editor.selectedDetailItem).toBe("from-existing");
-		ui.editor.dispose();
+		expect(ui.handle.selected()).toBe("generate");
 	});
 
 	test("generation can combine an existing agent, other sources, and free text without choosing a model", async () => {
@@ -660,17 +702,18 @@ describe("agent definition editor", () => {
 				{ name: "shadow", description: "Duplicate", systemPrompt: "Fallback" },
 			],
 		});
-		ui.activate("from-existing");
-		ui.press(DOWN, ENTER);
+		ui.activate("generate");
+		ui.activate("sources");
 		await Bun.sleep(0);
 		const screen = ui.screen();
 		for (const label of ["agent: base", "advisor: base", "prompt: example", "agent: shadow", "skill: unused"])
 			expect(screen).toContain(label);
 		expect(screen.split("agent: shadow")).toHaveLength(2);
 		expect(screen).not.toContain("Choose a model");
-		ui.press(DOWN, " ", DOWN, " ", DOWN, " ", DOWN, " ", DOWN, " ", " ", "\x1b");
-		ui.press(UP, ENTER);
-		ui.editor.pasteText("Combine the agent and the examples.");
+		for (const id of ["base:0", "source:0", "source:1", "source:2", "source:3", "source:3"]) ui.activate(id);
+		ui.back();
+		ui.activate("brief");
+		ui.layer.term.paste("Combine the agent and the examples.");
 		ui.press(SAVE_BRIEF, ENTER);
 		await Bun.sleep(0);
 		expect(ui.requests).toHaveLength(1);
@@ -688,13 +731,12 @@ describe("agent definition editor", () => {
 		const rowIds = () => ui.rows().map(row => row.id);
 		const fields = rowIds();
 		const title = () => {
-			const node = ui.editor.describe(cx);
-			if (node.k !== "picker") throw new Error(`Expected a picker, got ${node.k}`);
-			return node.p?.title;
+			const node = ui.picker();
+			return node.title?.split(" · ")[0];
 		};
 
 		ui.activate("description");
-		expect(ui.screen()).toContain("Description · Enter save · Esc cancel");
+		expect(ui.screen()).toContain("Enter applies");
 		ui.back();
 		expect(ui.closed()).toBe(false);
 		expect(rowIds()).toEqual(fields);
@@ -713,12 +755,12 @@ describe("agent definition editor", () => {
 
 		ui.activate("advisor");
 		expect(title()).toBe("Advisor");
-		ui.activate("inline");
+		ui.activate("private");
 		expect(title()).toBe("Private advisor — saved in this definition only");
 		ui.back();
 		expect(ui.closed()).toBe(false);
 		expect(title()).toBe("Advisor");
-		expect(rowIds()).toContain("inline");
+		expect(rowIds()).toContain("private");
 		ui.back();
 		expect(ui.closed()).toBe(false);
 		expect(rowIds()).toEqual(fields);
@@ -727,7 +769,6 @@ describe("agent definition editor", () => {
 		expect(ui.closed()).toBe(false);
 		expect(title()).toBe("Unsaved changes");
 		expect(ui.rows().map(row => row.label)).toEqual(["Keep editing", "Save and close", "Discard changes"]);
-		ui.editor.dispose();
 	});
 
 	test("cancelling a run returns to the panel, then Esc to the field, without applying the late result", async () => {
@@ -735,17 +776,17 @@ describe("agent definition editor", () => {
 		const ui = setup(undefined, { generate: () => pending.promise });
 		ui.select("name");
 		ui.press("r");
-		expect(ui.editor.busy).toBe(true);
+		expect(ui.handle.blocksHistory()).toBe(true);
 		ui.press("\x03");
 		expect(ui.requests).toHaveLength(0);
 		expect(ui.screen()).toContain("Generate with");
-		expect(ui.editor.busy).toBe(true);
+		expect(ui.handle.blocksHistory()).toBe(true);
 		ui.back();
-		expect(ui.editor.busy).toBe(false);
-		expect(ui.editor.selectedDetailItem).toBe("name");
+		expect(ui.handle.blocksHistory()).toBe(false);
+		expect(ui.handle.selected()).toBe("name");
 		pending.resolve({ fields: { name: "late-write" } });
 		await Bun.sleep(0);
-		expect(ui.editor.definition.name).toBe("draft");
+		expect(ui.position().draft.name).toBe("draft");
 		ui.back();
 		expect(ui.closed()).toBe(true);
 	});
@@ -755,22 +796,24 @@ describe("agent definition editor", () => {
 		ui.memory.remember("agent", ONCE);
 		ui.activate("scope"); // manual edits before generation still retarget the save
 		ui.activate("scope"); // project → session → user
-		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user" });
+		expect(ui.position()).toMatchObject({ scope: "user" });
 		ui.select("description");
-		ui.press("R", DOWN, DOWN, ENTER, ENTER);
+		ui.press("R");
+		ui.activate("last");
 		expect(ui.screen()).toContain("example/alternate");
-		ui.press(ENTER); // confirms the effort; Generate is now highlighted
+		expect(ui.picker().items?.find(r => r.id === "run")?.detail).toContain("high");
 		expect(ui.requests).toHaveLength(0);
-		ui.press(ENTER);
+		ui.activate("run");
 		await Bun.sleep(0);
 		expect(ui.requests[0]).toMatchObject({ target: "description", authorTarget: ONCE });
-		expect(ui.editor.definition.description).toBe("Generated description");
+		expect(ui.position().draft.description).toBe("Generated description");
 		expect(ui.saves).toEqual([]);
-		expect(ui.editor.dirty).toBe(true);
-		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user", reviewing: true });
+		expect(ui.dirty()).toBe(true);
+		expect(ui.handle.blocksHistory()).toBe(true);
+		expect(ui.position()).toMatchObject({ scope: "user" });
 		ui.activate("scope");
-		expect(ui.editor.navigationSnapshot()).toMatchObject({ scope: "user" });
-		expect(ui.rows().find(row => row.id === "scope")?.disabled).toBe(true);
+		expect(ui.position()).toMatchObject({ scope: "user" });
+		expect(ui.rows().find(row => row.id === "scope")?.disabled).toBeTruthy();
 		ui.activate("save");
 		await Bun.sleep(0);
 		expect(ui.saves).toMatchObject([{ scope: "user", draft: { description: "Generated description" } }]);
@@ -781,31 +824,29 @@ describe("agent definition editor", () => {
 		ui.select("description");
 		ui.press("R");
 		ui.activate("save");
-		ui.editor.handleNativeEvent({ type: "action", key: "", act: "generate", mods: [] });
+		ui.send({ type: "action", key: "", act: "generate", mods: [] });
 		expect(ui.saves).toEqual([]);
 		expect(ui.requests).toEqual([]);
-		expect(ui.editor.busy).toBe(true);
-		ui.editor.dispose();
+		expect(ui.handle.blocksHistory()).toBe(true);
 	});
 
 	test("without author deps the editor offers no generation path and never opens a model picker", () => {
 		const ui = setup(undefined, { author: undefined });
-		expect(ui.rows().map(row => row.id)).not.toEqual(expect.arrayContaining(["generate", "from-existing"]));
-		const root = ui.editor.describe(cx);
-		if (root.k !== "picker") throw new Error(`Expected a picker, got ${root.k}`);
-		expect(root.p?.actions?.map(action => action.id)).not.toEqual(expect.arrayContaining(["generate", "comment"]));
+		expect(ui.rows().map(row => row.id)).not.toEqual(expect.arrayContaining(["generate", "generate"]));
+		const root = ui.picker();
+		expect(root.actions?.map(action => action.id)).not.toEqual(expect.arrayContaining(["generate", "comment"]));
 		ui.select("name");
 		ui.press("r", "R", "\x12");
 		expect(ui.requests).toEqual([]);
-		expect(ui.editor.busy).toBe(false);
+		expect(ui.handle.blocksHistory()).toBe(false);
 		expect(ui.screen()).not.toContain("Choose a model");
-		ui.editor.dispose();
 	});
 
 	test("save as copy writes a new definition under a new name", async () => {
-		const ui = setup();
+		const ui = setup(undefined, { definitionPath: "/project/draft.md" });
 		ui.activate("clone");
-		ui.editor.handleInput("\r");
+		ui.layer.handleInput("\r");
+		ui.activate("confirm");
 		await Bun.sleep(0);
 		expect(ui.saves[0]).toMatchObject({ draft: { name: "draft-copy" }, asCopy: true });
 		expect(ui.closed()).toBe(true);
@@ -816,9 +857,10 @@ describe("agent definition editor", () => {
 			{ name: "draft-copy", description: "", systemPrompt: "", scope: "project" as const },
 			{ name: "draft-copy-2", description: "", systemPrompt: "" },
 		];
-		const intoProject = setup(undefined, { existing });
+		const intoProject = setup(undefined, { existing, definitionPath: "/project/draft.md" });
 		intoProject.activate("clone");
-		intoProject.editor.handleInput("\r");
+		intoProject.layer.handleInput("\r");
+		intoProject.activate("confirm");
 		await Bun.sleep(0);
 		expect(intoProject.saves).toMatchObject([{ scope: "project", draft: { name: "draft-copy-2" }, asCopy: true }]);
 	});
@@ -827,9 +869,9 @@ describe("agent definition editor", () => {
 		const reason = "Session agent definitions are unavailable.";
 		const ui = setup(undefined, { sessionUnavailableReason: () => reason }, "session");
 		expect(ui.screen()).toContain(reason);
-		expect(ui.rows().find(row => row.id === "save")?.disabled).toBe(true);
-		expect(ui.rows().find(row => row.id === "clone")?.disabled).toBe(true);
-		ui.editor.handleInput("c");
+		expect(ui.rows().find(row => row.id === "save")?.disabled).toBeTruthy();
+		expect(ui.rows().find(row => row.id === "clone")?.disabled).toBeTruthy();
+		ui.layer.handleInput("c");
 		ui.activate("save");
 		await Bun.sleep(0);
 		expect(ui.saves).toEqual([]);
@@ -849,14 +891,14 @@ describe("agent definition editor", () => {
 			},
 			sessionUnavailableReason: () => (unavailable ? "No session directory" : undefined),
 		});
-		ui.editor.handleInput("c");
-		expect(ui.rows().map(row => row.id)).toEqual(["global", "session"]);
+		ui.layer.handleInput("c");
+		expect(ui.rows().map(row => row.id)).toEqual(["user", "session"]);
 		unavailable = true;
 		ui.activate("session");
 		await setImmediate();
 		expect(ui.screen()).toContain("No session directory");
 		expect(writes).toEqual([]);
-		ui.editor.handleInput("\x1b");
+		ui.layer.handleInput("\x1b");
 		ui.activate("copy");
 		expect(ui.rows().find(row => row.id === "session")?.disabled).toBeTruthy();
 	});
@@ -869,7 +911,7 @@ describe("agent definition editor", () => {
 			},
 		});
 		ui.activate("delete");
-		ui.activate("cancel");
+		ui.activate("back");
 		expect(removed).toBe(0);
 		ui.activate("delete");
 		ui.activate("confirm");
@@ -890,6 +932,5 @@ describe("agent definition editor", () => {
 		expect(screen).toContain("any type (default task)");
 		expect(screen).toContain("The task tool without spawns grants everything.");
 		expect(ui.rows().find(row => row.id === "spawns")?.label).toContain("⚠");
-		ui.editor.dispose();
 	});
 });

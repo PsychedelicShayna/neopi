@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { CustomMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
-import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
+import { sanitizeErrorLine } from "../modes/view-model/chrome/error-block";
 import { journalJudgmentUsage } from "../judgment";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";

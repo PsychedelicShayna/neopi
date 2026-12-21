@@ -183,20 +183,15 @@ describe("Ctrl-G external editor", () => {
 				Bun.env.VISUAL = editorPath;
 				delete Bun.env.EDITOR;
 				const editor = {
-					getExpandedText: () => "My response",
+					expandedText: () => "My response",
 					setText: vi.fn(),
-				};
-				const ui = {
-					getVisibleScreenRows: () => ["Visible question", "Running status"],
-					stop: vi.fn(),
-					start: vi.fn(),
-					requestRender: vi.fn(),
 				};
 				const showWarning = vi.fn();
 				const ctx = {
 					session: { environment: new SessionEnvironment() },
-					editor,
-					ui,
+					composer: editor,
+					shell: { host: { driver: { visibleRows: () => ["Visible question", "Running status"] } } },
+					suspend: (run: () => Promise<unknown>) => run(),
 					showWarning,
 				} as unknown as InteractiveModeContext;
 				await new InputController(ctx).openExternalEditor();

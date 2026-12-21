@@ -12,8 +12,8 @@ import {
 	type MixtureDefinition,
 	mixtureEdgeId,
 	type ModelMember,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+} from "../modes/view-model/overlays/mixture-types";
+import { toReasoningEffort } from "../thinking/levels";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../advisor/advise-tool";
 import type { ModelRegistry } from "../config/model-registry";

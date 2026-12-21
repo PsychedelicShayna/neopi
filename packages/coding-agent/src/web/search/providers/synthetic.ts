@@ -7,8 +7,8 @@
 
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { APP_NAME } from "@oh-my-pi/pi-utils";
-import type { SearchResponse, SearchSource } from "@oh-my-pi/pi-tui/tools/web-search-types";
-import { SearchProviderError } from "../../../web/search/types";
+import type { SearchResponse, SearchSource } from "../types";
+import { SearchProviderError } from "../types";
 import { formatQuery, parseSearchQuery } from "../query";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";

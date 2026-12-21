@@ -8,7 +8,7 @@ import {
 	executeBuiltinSlashCommand,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { buildNamedToolChoice } from "@oh-my-pi/pi-coding-agent/utils/tool-choice";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 
 function createRuntimeHarness(overrides?: { setForcedToolChoice?: (toolName: string) => void }) {
 	const setForcedToolChoice = vi.fn(overrides?.setForcedToolChoice ?? ((_toolName: string) => {}));
@@ -18,7 +18,7 @@ function createRuntimeHarness(overrides?: { setForcedToolChoice?: (toolName: str
 	const showError = vi.fn();
 
 	const ctx = {
-		editor: { setText } as unknown as InteractiveModeContext["editor"],
+		composer: { setText } as unknown as InteractiveModeContext["composer"],
 		session: { getActiveToolNames, setForcedToolChoice } as unknown as InteractiveModeContext["session"],
 		showStatus,
 		showError,

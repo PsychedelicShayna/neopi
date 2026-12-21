@@ -23,7 +23,7 @@ import minimalCriterion from "../prompts/system/auto-thinking-minimal-criterion.
 import type { Settings } from "../config/settings";
 import { type JudgmentUsage, resolveEffortJudge, resolveJudge, sharedJudgmentCache } from "../judgment";
 import questionFile from "../prompts/judge/auto-thinking.json" with { type: "json" };
-import { clampAutoThinkingEffort } from "@oh-my-pi/pi-tui/thinking";
+import { clampAutoThinkingEffort } from "../thinking/levels";
 import { preprocessTinyMessage } from "../tiny/message-preproc";
 import { readEffortContext, type EffortContextSession } from "./context";
 

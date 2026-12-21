@@ -1,5 +1,5 @@
-import type { IrcLogEntry, IrcLogSource } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcUnreadSource } from "@oh-my-pi/pi-tui/status-line/types";
+import type { IrcLogEntry, IrcLogSource } from "./irc-types";
+import type { IrcUnreadSource } from "../modes/view-model/status-line/types";
 
 export const IRC_TRAFFIC_ID = "traffic";
 type IrcRoomId = `room:${string}`;

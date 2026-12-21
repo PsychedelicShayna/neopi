@@ -3,9 +3,9 @@
  *
  * Handles /mcp subcommands for managing MCP servers.
  */
-import { type Component, replaceTabs, Spacer, Text } from "@oh-my-pi/pi-tui";
+import { signal } from "@oh-my-pi/pi-tui";
 import { getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+import { actionKey } from "../../ui/keys/hints";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { SourceMeta } from "../../capability/types";
 import {
@@ -50,83 +50,23 @@ import {
 	removeManagedMcpOAuthCredentials,
 } from "../../mcp/oauth-credentials";
 import type { MCPAuthChallenge, MCPConfigFile, MCPServerConfig, MCPServerConnection } from "../../mcp/types";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { urlHyperlinkAlways } from "@oh-my-pi/pi-tui/render";
+import { shortenPath } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
-import { ChatBlock } from "@oh-my-pi/pi-tui/chrome/chat-block";
-import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
-import { MCPAddWizard } from "@oh-my-pi/pi-tui/overlays/mcp-add-wizard";
-import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
+import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
+import { findNode } from "../../ui/styles/panels/common";
+import { reportTextView } from "./command-views";
 import { parseCommandArgs } from "../../utils/command-args";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { col, span, text } from "@oh-my-pi/pi-tui/native/describe";
-import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import type { InteractiveModeContext } from "../types";
 import { groupBySource, parseRemoveArgs, readScopeFlag, showCommandMessage } from "./command-controller-shared";
+import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
 
 import { cfgMcpEnableProjectConfig, cfgMcpIncludeServers } from "../../mcp/settings";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
-function mcpManualLoginTip() {
-	return t("commands.mcpController.headlessLogin");
-}
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
-/** MCP OAuth cancel handlers mapped to the handler each one restores when its flow unwinds. */
-const mcpOAuthCancelOriginals = new WeakMap<() => void, (() => void) | undefined>();
-
-/**
- * Hint block for an in-flight `/mcp test`. It remains active until settlement
- * seals its final text, after which TranscriptContainer can retire it as an
- * immutable history batch.
- */
-class MutableHintBlock extends TranscriptBlock {
-	#sealed = false;
-
-	isTranscriptBlockFinalized(): boolean {
-		return this.#sealed;
-	}
-
-	seal(): void {
-		this.#sealed = true;
-	}
-}
-
-/**
- * Minimum column budget for URL wrapping. Below this the terminal is
- * effectively unusable, but we still emit chunks so no character is silently
- * dropped and the user can widen and reflow.
- */
-const MCP_AUTH_MIN_WRAP_WIDTH = 16;
-
-/**
- * Wrap `url` into rows that each fit inside `width`. When the label + URL fit
- * on one line, returns a single indented row; otherwise puts the label on its
- * own indented row and slices the URL into fixed-width chunks that start at
- * column 0. Continuation chunks carry ZERO leading bytes on purpose: a
- * multi-row terminal selection includes the newline plus any leading indent,
- * and while address bars strip newlines they preserve or percent-encode
- * embedded spaces — an indent would corrupt the URL at every chunk boundary
- * (silently, when the damage lands inside a query value).
- *
- * Every chunk is wrapped in the same OSC 8 hyperlink (identical `id=`) to the
- * full `url`: without it, terminal URL auto-detection treats each row as its
- * own URL and a click opens a truncated authorize request (#20192).
- */
-function wrapUrlRows(label: string, url: string, width: number): string[] {
-	const indent = " ";
-	const sanitized = replaceTabs(url);
-	const effective = Math.max(MCP_AUTH_MIN_WRAP_WIDTH, Math.trunc(width));
-	const inlineWidth = indent.length + label.length + 1 + sanitized.length;
-	if (inlineWidth <= effective) {
-		return [`${indent}${theme.fg("muted", `${label} ${urlHyperlinkAlways(url, sanitized)}`)}`];
-	}
-	const rows: string[] = [`${indent}${theme.fg("muted", label)}`];
-	for (let i = 0; i < sanitized.length; i += effective) {
-		rows.push(theme.fg("muted", urlHyperlinkAlways(url, sanitized.slice(i, i + effective))));
-	}
-	return rows;
-}
 
 /** Host-side state of a server for the `/mcp` list: upstream state, pid, and how many sessions share it. */
 function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
@@ -136,123 +76,6 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
 	];
 	if (runtime.links > 1) parts.push(`shared by ${runtime.links} sessions`);
 	return parts.join(", ");
-}
-
-/**
- * Renders the MCP OAuth fallback URL. Always shows the full authorization URL
- * as the primary `Copy URL:` target — that works from any machine, including
- * SSH/WSL/headless sessions where the NeoPi-hosted `/launch` loopback URL would
- * resolve against the user's local browser and fail.
- *
- * The render is `width`-aware: on any viewport narrower than the composed row
- * ({@link TUI#prepareLine} truncates anything wider with `Ellipsis.Omit`, no
- * marker), the URL is hard-wrapped into width-fitted rows so the primary copy
- * target can never silently lose trailing OAuth parameters — the failure mode
- * that motivated #4418 in the first place. Browsers strip whitespace when a
- * multi-row selection is pasted into the address bar, so the reassembled URL
- * is byte-identical to what we rendered.
- *
- * When the flow's callback server hosts a short `launchUrl`, it is offered
- * as an additional local shortcut for wide-terminal local users. The OSC 8
- * hyperlink continues to carry the full URL for terminals that support it.
- */
-export class MCPAuthorizationLinkPrompt implements Component {
-	readonly #fullUrl: string;
-	readonly #launchUrl: string | undefined;
-	#node: NativeNode | undefined;
-
-	constructor(url: string, launchUrl?: string) {
-		this.#fullUrl = url;
-		this.#launchUrl = launchUrl && launchUrl !== url ? launchUrl : undefined;
-	}
-
-	invalidate(): void {}
-
-	/** Prompt, clickable full URL (open + copy), and optional local shortcut; immutable, so built once. */
-	describe(): NativeNode {
-		this.#node ??= col(
-			[
-				text([span(t("commands.mcpController.openAuthUrl"), "success")]),
-				text([span(t("commands.mcpController.authorizeLink"), "link", { href: this.#fullUrl })], {
-					href: this.#fullUrl,
-					actions: { click: "open", menu: ["open", "copy"] },
-				}),
-				urlCopyRow(t("commands.mcpController.urlToCopy"), this.#fullUrl),
-				...(this.#launchUrl ? [urlCopyRow(t("commands.mcpController.localShortcut"), this.#launchUrl)] : []),
-			],
-			{ gap: "xs" },
-		);
-		return this.#node;
-	}
-
-	render(width: number): readonly string[] {
-		const link = urlHyperlinkAlways(this.#fullUrl, t("commands.mcpController.authorizeLink"));
-		const lines: string[] = [
-			` ${theme.fg("success", t("commands.mcpController.openAuthUrl"))}`,
-			` ${theme.fg("accent", link)}`,
-			...wrapUrlRows(t("commands.mcpController.urlToCopy"), this.#fullUrl, width),
-		];
-		if (this.#launchUrl) {
-			lines.push(...wrapUrlRows(t("commands.mcpController.localShortcut"), this.#launchUrl, width));
-		}
-		return lines;
-	}
-}
-
-/** Labelled URL that copies on click and wraps anywhere so no parameter is hidden. */
-function urlCopyRow(label: string, url: string): NativeNode {
-	return text([span(`${label} `, "muted"), span(url, "mono", { href: url })], {
-		wrap: "char",
-		href: url,
-		actions: { click: "copy", menu: ["copy", "open"] },
-		title: t("commands.mcpController.copyUrl"),
-	});
-}
-
-/**
- * Animated "Connecting to …" transcript block. Owns its spinner interval: it
- * starts on mount and is cleared on {@link ChatBlock.finish}/dispose, so callers
- * never juggle `setInterval`/`clearInterval` or `requestRender` by hand.
- */
-class McpConnectingBlock extends ChatBlock {
-	readonly #text: Text;
-
-	constructor(private readonly serverName: string) {
-		super();
-		this.addChild(new Spacer(1));
-		const frame = theme.spinnerFrames[0] ?? "|";
-		this.#text = new Text(
-			theme.fg("muted", t("commands.mcpController.connecting", { spinner: frame, name: serverName })),
-			1,
-			0,
-		);
-		this.addChild(this.#text);
-	}
-
-	protected override onMount(): void {
-		const frames = theme.spinnerFrames;
-		let frame = 0;
-		const interval = setInterval(() => {
-			frame++;
-			this.#text.setText(
-				theme.fg(
-					"muted",
-					t("commands.mcpController.connecting", {
-						spinner: frames[frame % frames.length] ?? "|",
-						name: this.serverName,
-					}),
-				),
-			);
-			this.requestRender();
-		}, 80);
-		this.onCleanup(() => clearInterval(interval));
-	}
-
-	/** Replace the spinner line with a terminal status; pair with {@link finish}. */
-	setStatus(text: string): void {
-		this.#text.setText(text);
-		this.requestRender();
-	}
 }
 
 /** Reason recorded on the OAuth flow's AbortController when the user hits Esc. */
@@ -402,7 +225,7 @@ export class MCPCommandController {
 		const helpText = [
 			t("commands.mcpController.intro"),
 			"",
-			theme.fg("accent", t("commands.mcpController.commands")),
+			currentTheme().fg("accent", t("commands.mcpController.commands")),
 			t("commands.mcpController.helpAdd"),
 			"  /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]",
 			t("commands.mcpController.helpList"),
@@ -653,41 +476,29 @@ export class MCPCommandController {
 			return;
 		}
 
-		// Save current editor state
-		const done = () => {
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-		};
-
-		// Create wizard with OAuth handler and connection test
-		const wizard = new MCPAddWizard(
+		const model = new MCPAddWizardModel(
 			{ validateServerName, analyzeAuthError, discoverOAuthEndpoints, fetchResourceMetadataScopes },
-			async (name: string, config: MCPServerConfig, scope: "user" | "project") => {
-				done();
-				await this.#handleWizardComplete(name, config, scope);
+			{
+				onComplete: (name, config, scope) => {
+					wizard.close();
+					void this.#handleWizardComplete(name, config, scope);
+				},
+				onCancel: () => {
+					wizard.close();
+					this.#handleWizardCancel();
+				},
+				onOAuth: (authUrl, tokenUrl, clientId, clientSecret, scopes, options) =>
+					this.#handleOAuthFlow(authUrl, tokenUrl, clientId, clientSecret, scopes, options),
+				onTestConnection: config => this.#handleTestConnection(config),
 			},
-			() => {
-				done();
-				this.#handleWizardCancel();
-			},
-			async (authUrl: string, tokenUrl: string, clientId: string, clientSecret: string, scopes: string, options) => {
-				return await this.#handleOAuthFlow(authUrl, tokenUrl, clientId, clientSecret, scopes, options);
-			},
-			async (config: MCPServerConfig) => {
-				return await this.#handleTestConnection(config);
-			},
-			() => {
-				this.ctx.ui.requestRender();
-			},
-			parsed.initialName,
+			{ theme: currentTheme },
+			{ initialName: parsed.initialName },
 		);
-
-		// Replace editor with wizard
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(wizard);
-		this.ctx.ui.setFocus(wizard);
-		this.ctx.ui.requestRender();
+		// The wizard takes the composer's place until it completes or is cancelled.
+		this.ctx.closeLinkBrowser();
+		const wizard = this.ctx.showEditorAreaDialog(() => MCPAddWizard({ model }), {
+			focus: root => findNode(root, node => node.kind === "picker" || node.kind === "list") ?? root,
+		});
 	}
 
 	/**
@@ -776,56 +587,27 @@ export class MCPCommandController {
 		return {
 			callbacks: {
 				onAuth: info => {
-					// Show auth URL prominently in chat as one block
-					const block = new TranscriptBlock();
-					this.ctx.present(block);
-					block.addChild(new Text(theme.fg("accent", t("commands.mcp.oauthRequired")), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("muted", t("commands.mcpController.preparingAuth")), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(
-						new Text(
-							theme.fg(
-								"muted",
-								t("commands.mcpController.waitingForAuth", {
-									key: appKey(this.ctx.keybindings, "app.interrupt"),
-								}),
-							),
-							1,
-							0,
-						),
-					);
-					block.addChild(new Text(theme.fg("muted", mcpManualLoginTip()), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("accent", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"), 1, 0));
+					// Show auth URL prominently in chat as one block.
 					// `openPath` is best-effort — it logs spawn failures but never
-					// throws, so we always render the copy-URL fallback beneath the
-					// "attempting to open browser" line and no earlier try/catch is
-					// worth keeping.
+					// throws, so the copy-URL fallback always shows beneath the
+					// "attempting to open browser" line.
 					openPath(info.url);
 					// Stage the FULL authorization URL on the clipboard via OSC 52.
 					// The full URL works from any machine (unlike `launchUrl`, which
 					// only resolves against the OMP host), and OSC 52 is a
 					// wire-level protocol — the terminal writes it to the user's
 					// LOCAL clipboard even when OMP is on a remote SSH box.
-					// Best-effort: falls back to the visible copy-URL rows below
+					// Best-effort: the visible copy-URL rows remain the fallback
 					// whether or not the terminal honors OSC 52.
 					void copyToClipboard(info.url).catch(() => {});
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("success", t("commands.mcpController.openingBrowser")), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("muted", t("commands.mcpController.browserAlternative")), 1, 0));
-					block.addChild(new MCPAuthorizationLinkPrompt(info.url, info.launchUrl));
-					this.ctx.ui.requestRender();
+					const interruptKey = actionKey("app.interrupt", this.ctx.keybindings);
+					this.ctx.present(() => mcpOAuthBlock({ url: info.url, launchUrl: info.launchUrl, interruptKey }));
 				},
 				onProgress: message => {
-					this.ctx.present([new Spacer(1), new Text(theme.fg("muted", message), 1, 0)]);
+					this.ctx.present(() => mcpNoteBlock("muted", message));
 				},
 				onFlowComplete: () => {
-					this.ctx.present([
-						new Spacer(1),
-						new Text(theme.fg("success", t("commands.mcpController.browserAuthorized")), 1, 0),
-					]);
+					this.ctx.present(() => mcpNoteBlock("success", t("commands.mcpController.browserAuthorized")));
 				},
 				onManualCodeInput: signal => {
 					if (manualInputClaim) return manualInputClaim.promise;
@@ -854,41 +636,28 @@ export class MCPCommandController {
 	}
 
 	/**
-	 * Install the editor Esc hook for the duration of an MCP OAuth flow: Esc
-	 * aborts the supplied signal, which the shared engine races and reclassifies
-	 * as a neutral {@link MCPOAuthCancelledError}.
+	 * Claim the interrupt key (Ctrl+C by default) in the composer for the duration of an MCP OAuth flow: it
+	 * aborts the supplied signal, which the shared engine races and reclassifies as a neutral
+	 * {@link MCPOAuthCancelledError}.
 	 *
-	 * The hook installs when the flow's single-flight claim resolves (via the
-	 * engine's `onClaimed`), not when the flow starts: a flow superseded while
-	 * queued never claims, so it installs — and later restores — nothing.
-	 * Restoration resolves through any OAuth handler chain to the live default:
-	 * when a replacement flow installs while this one unwinds, the replacement
-	 * captures the session default underneath the chain rather than this flow's
-	 * already-dead handler, so unwinding either order leaves the default
-	 * (interrupt, cancel compaction) installed for the session.
+	 * The claim starts when the flow's single-flight claim resolves (via the engine's
+	 * `onClaimed`), not when the flow starts: a flow superseded while queued never claims, so it
+	 * holds nothing. Claims stack newest first, so overlapping flows unwind in any order and the
+	 * key returns to its default (interrupt, cancel compaction) once the last one settles. A
+	 * wizard holding the keys owns its own cancellation; only a focused composer can abort here.
 	 */
 	#withOAuthCancel<T>(run: (signal: AbortSignal, onClaimed: () => void) => Promise<T>): Promise<T> {
 		const escape = new AbortController();
-		const installed = (): void => {
-			escape.abort(MCP_OAUTH_USER_CANCEL_REASON);
-		};
-		// Chain through any OAuth handler already installed to the session
-		// default underneath it, so unwinding in either order restores the default.
-		const current = this.ctx.editor.onCancel;
-		const original =
-			current !== undefined && mcpOAuthCancelOriginals.has(current) ? mcpOAuthCancelOriginals.get(current) : current;
-		mcpOAuthCancelOriginals.set(installed, original);
+		let release: (() => void) | undefined;
 		const onClaimed = (): void => {
-			this.ctx.editor.onCancel = installed;
+			release ??= this.ctx.interceptInput(event => {
+				if (event.type !== "key" || this.ctx.shell.focused() !== this.ctx.composer.field) return false;
+				if (!this.ctx.keybindings.matches(event.key, "app.interrupt")) return false;
+				escape.abort(MCP_OAUTH_USER_CANCEL_REASON);
+				return true;
+			});
 		};
-		return run(escape.signal, onClaimed).finally(() => {
-			// Restore only while still owning the hook: a replacement flow
-			// installs its own handler after this one unwinds, and that
-			// handler (and the default it would restore) must survive here.
-			if (this.ctx.editor.onCancel === installed) {
-				this.ctx.editor.onCancel = original;
-			}
-		});
+		return run(escape.signal, onClaimed).finally(() => release?.());
 	}
 
 	/**
@@ -909,8 +678,8 @@ export class MCPCommandController {
 	): Promise<"connected" | "connecting" | "disconnected"> {
 		if (!this.ctx.mcpManager) return "disconnected";
 
-		const block = new McpConnectingBlock(name);
-		this.ctx.present(block);
+		const status = signal<string | undefined>(undefined);
+		const block = this.ctx.present(() => mcpConnectingBlock(name, status), { live: true });
 
 		try {
 			try {
@@ -924,21 +693,21 @@ export class MCPCommandController {
 				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
 			}
 			if (state === "connected") {
-				block.setStatus(
-					theme.fg("success", t("commands.mcpController.statusConnected", { icon: theme.status.enabled, name })),
+				status.set(
+					currentTheme().fg("success", t("commands.mcpController.statusConnected", { icon: currentTheme().symbols.symbol("status.enabled"), name })),
 				);
 			} else if (state === "connecting") {
-				block.setStatus(theme.fg("muted", t("commands.mcpController.statusConnecting", { name })));
+				status.set(currentTheme().fg("muted", t("commands.mcpController.statusConnecting", { name })));
 			} else {
-				block.setStatus(
+				status.set(
 					options?.suppressDisconnectedWarning
-						? theme.fg("muted", t("commands.mcpController.statusChecked", { name }))
-						: theme.fg("warning", t("commands.mcpController.statusNotConnected", { name })),
+						? currentTheme().fg("muted", t("commands.mcpController.statusChecked", { name }))
+						: currentTheme().fg("warning", t("commands.mcpController.statusNotConnected", { name })),
 				);
 			}
 			return state;
 		} finally {
-			block.finish();
+			this.ctx.shell.transcript.settle(block);
 		}
 	}
 
@@ -1002,35 +771,35 @@ export class MCPCommandController {
 
 			// Show success message
 			const scopeLabel = scope === "user" ? "user" : "project";
-			const lines = ["", theme.fg("success", t("commands.mcpController.added", { name, scope: scopeLabel })), ""];
+			const lines = ["", currentTheme().fg("success", t("commands.mcpController.added", { name, scope: scopeLabel })), ""];
 
 			if (isConnected) {
 				lines.push(
-					theme.fg("success", t("commands.mcpController.connectedToServer", { icon: theme.status.enabled })),
+					currentTheme().fg("success", t("commands.mcpController.connectedToServer", { icon: currentTheme().symbols.symbol("status.enabled") })),
 				);
 				lines.push("");
 			} else if (isConnecting) {
-				lines.push(theme.fg("muted", t("commands.mcpController.connectingInBackground")));
+				lines.push(currentTheme().fg("muted", t("commands.mcpController.connectingInBackground")));
 				lines.push(
-					theme.fg(
+					currentTheme().fg(
 						"muted",
-						t("commands.mcpController.testSoon", { command: theme.fg("accent", `/mcp test ${name}`) }),
+						t("commands.mcpController.testSoon", { command: currentTheme().fg("accent", `/mcp test ${name}`) }),
 					),
 				);
 				lines.push("");
 			} else {
-				lines.push(theme.fg("warning", t("commands.mcpController.notYetConnected")));
+				lines.push(currentTheme().fg("warning", t("commands.mcpController.notYetConnected")));
 				lines.push(
-					theme.fg(
+					currentTheme().fg(
 						"muted",
-						t("commands.mcpController.testHint", { command: theme.fg("accent", `/mcp test ${name}`) }),
+						t("commands.mcpController.testHint", { command: currentTheme().fg("accent", `/mcp test ${name}`) }),
 					),
 				);
 				lines.push("");
 			}
 
 			lines.push(
-				theme.fg("muted", t("commands.mcpController.listHint", { command: theme.fg("accent", "/mcp list") })),
+				currentTheme().fg("muted", t("commands.mcpController.listHint", { command: currentTheme().fg("accent", "/mcp list") })),
 			);
 			lines.push("");
 
@@ -1045,7 +814,7 @@ export class MCPCommandController {
 			} else if (errorMsg.includes("ENOSPC")) {
 				helpText = t("commands.mcpController.noDiskSpace");
 			} else if (errorMsg.includes("already exists")) {
-				helpText = t("commands.mcpController.existingServersHint", { command: theme.fg("accent", "/mcp list") });
+				helpText = t("commands.mcpController.existingServersHint", { command: currentTheme().fg("accent", "/mcp list") });
 			}
 
 			this.ctx.showError(t("commands.mcpController.addFailed", { error: errorMsg, help: helpText }));
@@ -1056,11 +825,11 @@ export class MCPCommandController {
 		this.#showMessage(
 			[
 				"",
-				theme.fg("muted", t("commands.mcpController.creationCancelled")),
+				currentTheme().fg("muted", t("commands.mcpController.creationCancelled")),
 				"",
-				theme.fg(
+				currentTheme().fg(
 					"dim",
-					t("commands.mcpController.cancelHint", { key: appKey(this.ctx.keybindings, "app.interrupt") }),
+					t("commands.mcpController.cancelHint", { key: actionKey("app.interrupt", this.ctx.keybindings) }),
 				),
 				"",
 			].join("\n"),
@@ -1115,9 +884,9 @@ export class MCPCommandController {
 				this.#showReport(
 					t("commands.mcpController.servers"),
 					[
-						theme.fg("muted", t("commands.mcp.noServers")),
+						currentTheme().fg("muted", t("commands.mcp.noServers")),
 						"",
-						t("commands.mcpController.addHint", { command: theme.fg("accent", "/mcp add") }),
+						t("commands.mcpController.addHint", { command: currentTheme().fg("accent", "/mcp add") }),
 					].join("\n"),
 				);
 				return;
@@ -1126,13 +895,13 @@ export class MCPCommandController {
 			const lines: string[] = [];
 			const runtimeOf = (name: string): string => {
 				const text = describeServerRuntime(this.ctx.mcpManager?.getServerRuntime(name));
-				return text ? theme.fg("dim", ` (${text})`) : "";
+				return text ? currentTheme().fg("dim", ` (${text})`) : "";
 			};
 
 			// Show user-level servers
 			if (userServers.length > 0) {
 				lines.push(
-					theme.fg("accent", t("commands.mcpController.userScope")) + theme.fg("muted", ` (${userPathLabel}):`),
+					currentTheme().fg("accent", t("commands.mcpController.userScope")) + currentTheme().fg("muted", ` (${userPathLabel}):`),
 				);
 				for (const name of userServers) {
 					const config = userConfig.mcpServers![name];
@@ -1143,14 +912,16 @@ export class MCPCommandController {
 							: (this.ctx.mcpManager?.getConnectionStatus(name) ?? "disconnected");
 					const status =
 						state === "inactive"
-							? theme.fg("warning", t("commands.mcpController.rowInactive"))
+							? currentTheme().fg("warning", t("commands.mcpController.rowInactive"))
 							: state === "connected"
-								? theme.fg("success", t("commands.mcpController.rowConnected"))
+								? currentTheme().fg("success", t("commands.mcpController.rowConnected"))
 								: state === "connecting"
-									? theme.fg("muted", t("commands.mcpController.rowConnecting"))
-									: theme.fg("muted", t("commands.mcpController.rowDisconnected"));
+									? currentTheme().fg("muted", t("commands.mcpController.rowConnecting"))
+									: currentTheme().fg("muted", t("commands.mcpController.rowDisconnected"));
 					const runtime = state === "inactive" ? "" : runtimeOf(name);
-					lines.push(`  ${theme.fg("accent", name)}${status}${runtime} ${theme.fg("dim", `[${type}]`)}`);
+					lines.push(
+						`  ${currentTheme().fg("accent", name)}${status}${runtime} ${currentTheme().fg("dim", `[${type}]`)}`,
+					);
 				}
 				lines.push("");
 			}
@@ -1158,8 +929,8 @@ export class MCPCommandController {
 			// Show project-level servers
 			if (projectServers.length > 0) {
 				lines.push(
-					theme.fg("accent", t("commands.mcpController.projectScope")) +
-						theme.fg("muted", ` (${projectPathLabel}):`),
+					currentTheme().fg("accent", t("commands.mcpController.projectScope")) +
+						currentTheme().fg("muted", ` (${projectPathLabel}):`),
 				);
 				for (const name of projectServers) {
 					const config = projectConfig.mcpServers![name];
@@ -1170,14 +941,16 @@ export class MCPCommandController {
 							: (this.ctx.mcpManager?.getConnectionStatus(name) ?? "disconnected");
 					const status =
 						state === "inactive"
-							? theme.fg("warning", t("commands.mcpController.rowInactive"))
+							? currentTheme().fg("warning", t("commands.mcpController.rowInactive"))
 							: state === "connected"
-								? theme.fg("success", t("commands.mcpController.rowConnected"))
+								? currentTheme().fg("success", t("commands.mcpController.rowConnected"))
 								: state === "connecting"
-									? theme.fg("muted", t("commands.mcpController.rowConnecting"))
-									: theme.fg("muted", t("commands.mcpController.rowDisconnected"));
+									? currentTheme().fg("muted", t("commands.mcpController.rowConnecting"))
+									: currentTheme().fg("muted", t("commands.mcpController.rowDisconnected"));
 					const runtime = state === "inactive" ? "" : runtimeOf(name);
-					lines.push(`  ${theme.fg("accent", name)}${status}${runtime} ${theme.fg("dim", `[${type}]`)}`);
+					lines.push(
+						`  ${currentTheme().fg("accent", name)}${status}${runtime} ${currentTheme().fg("dim", `[${type}]`)}`,
+					);
 				}
 				lines.push("");
 			}
@@ -1185,16 +958,16 @@ export class MCPCommandController {
 			// Show discovered servers (from .claude.json, .cursor/mcp.json, .vscode/mcp.json, etc.)
 			if (discoveredServers.length > 0) {
 				for (const { providerName, shortPath, items: entries } of groupBySource(discoveredServers, e => e.source)) {
-					lines.push(theme.fg("accent", providerName) + theme.fg("muted", ` (${shortPath}):`));
+					lines.push(currentTheme().fg("accent", providerName) + currentTheme().fg("muted", ` (${shortPath}):`));
 					for (const { name } of entries) {
 						const state = this.ctx.mcpManager!.getConnectionStatus(name);
 						const status =
 							state === "connected"
-								? theme.fg("success", t("commands.mcpController.rowConnected"))
+								? currentTheme().fg("success", t("commands.mcpController.rowConnected"))
 								: state === "connecting"
-									? theme.fg("muted", t("commands.mcpController.rowConnecting"))
-									: theme.fg("muted", t("commands.mcpController.rowDisconnected"));
-						lines.push(`  ${theme.fg("accent", name)}${status}${runtimeOf(name)}`);
+									? currentTheme().fg("muted", t("commands.mcpController.rowConnecting"))
+									: currentTheme().fg("muted", t("commands.mcpController.rowDisconnected"));
+						lines.push(`  ${currentTheme().fg("accent", name)}${status}${runtimeOf(name)}`);
 					}
 					lines.push("");
 				}
@@ -1204,12 +977,12 @@ export class MCPCommandController {
 			const relevantDisabled = [...disabledServerNames].filter(n => !configServerNames.has(n));
 			if (relevantDisabled.length > 0) {
 				lines.push(
-					theme.fg("accent", t("commands.mcpController.disabledHeading")) +
-						theme.fg("muted", t("commands.mcpController.discoveredServers")),
+					currentTheme().fg("accent", t("commands.mcpController.disabledHeading")) +
+						currentTheme().fg("muted", t("commands.mcpController.discoveredServers")),
 				);
 				for (const name of relevantDisabled) {
 					lines.push(
-						`  ${theme.fg("accent", name)}${theme.fg("warning", t("commands.mcpController.rowDisabled"))}`,
+						`  ${currentTheme().fg("accent", name)}${currentTheme().fg("warning", t("commands.mcpController.rowDisabled"))}`,
 					);
 				}
 				lines.push("");
@@ -1218,13 +991,13 @@ export class MCPCommandController {
 			// Show servers a built-in transform left unconnected, with the way back
 			if (builtinDrops?.size) {
 				lines.push(
-					theme.fg("accent", t("commands.mcpController.builtinReplacement")) +
-						theme.fg("muted", t("commands.mcpController.enableAfterReplacement")),
+					currentTheme().fg("accent", t("commands.mcpController.builtinReplacement")) +
+						currentTheme().fg("muted", t("commands.mcpController.enableAfterReplacement")),
 				);
 				for (const [name, drop] of builtinDrops) {
 					const detail = `${drop.reason} (${shortenPath(drop.source.path)})`;
 					lines.push(
-						`  ${theme.fg("accent", name)}${theme.fg("warning", t("commands.mcpController.rowReplaced"))} ${theme.fg("dim", detail)}`,
+						`  ${currentTheme().fg("accent", name)}${currentTheme().fg("warning", t("commands.mcpController.rowReplaced"))} ${currentTheme().fg("dim", detail)}`,
 					);
 				}
 				lines.push("");
@@ -1278,7 +1051,7 @@ export class MCPCommandController {
 			await this.reloadServers();
 
 			this.#showMessage(
-				["", theme.fg("success", t("commands.mcpController.removed", { name, scope })), ""].join("\n"),
+				["", currentTheme().fg("success", t("commands.mcpController.removed", { name, scope })), ""].join("\n"),
 			);
 		} catch (error) {
 			this.ctx.showError(
@@ -1316,8 +1089,7 @@ export class MCPCommandController {
 		// screen; a pre-hint failure must release Esc immediately so it is not
 		// swallowed for a prompt the user never saw.
 		let hintShown = false;
-		let hintText: Text | undefined;
-		let hintBlock: MutableHintBlock | undefined;
+		const hint = signal("");
 		// Outcome-branched settled text: a cancelled or failed test must not
 		// read as if it completed.
 		let settleNote = t("commands.mcpController.tested", { name });
@@ -1329,8 +1101,7 @@ export class MCPCommandController {
 		// #syncManagerConnection does not stop it).
 		abortController.signal.addEventListener("abort", () => {
 			if (settled || !hintShown) return;
-			hintText?.setText(theme.fg("muted", t("commands.mcpController.testing", { name })));
-			this.ctx.ui.requestRender();
+			hint.set(currentTheme().fg("muted", t("commands.mcpController.testing", { name })));
 		});
 		try {
 			// Race the config read against Esc: a slow/stuck `#resolveServerForAuth()`
@@ -1347,7 +1118,7 @@ export class MCPCommandController {
 			if (!found) {
 				this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
 				this.ctx.showError(
-					t("commands.mcpController.showAvailableHint", { name, command: theme.fg("accent", "/mcp list") }),
+					t("commands.mcpController.showAvailableHint", { name, command: currentTheme().fg("accent", "/mcp list") }),
 				);
 				return;
 			}
@@ -1372,23 +1143,16 @@ export class MCPCommandController {
 				return;
 			}
 
-			hintBlock = new MutableHintBlock();
-			hintBlock.addChild(new DynamicBorder());
-			const text = new Text(
-				theme.fg(
+			hint.set(
+				currentTheme().fg(
 					"muted",
 					t("commands.mcpController.testingCancellable", {
 						name,
-						key: appKey(this.ctx.keybindings, "app.interrupt"),
+						key: actionKey("app.interrupt", this.ctx.keybindings),
 					}),
 				),
-				1,
-				1,
 			);
-			hintBlock.addChild(text);
-			hintBlock.addChild(new DynamicBorder());
-			this.ctx.presentCommandOutput(hintBlock);
-			hintText = text;
+			this.ctx.presentCommandOutput(() => mcpTestHintBlock(hint));
 			hintShown = true;
 
 			// Resolve auth config if needed
@@ -1410,7 +1174,7 @@ export class MCPCommandController {
 
 			const lines = [
 				"",
-				theme.fg("success", t("commands.mcpController.testConnected", { icon: theme.status.enabled, name })),
+				currentTheme().fg("success", t("commands.mcpController.testConnected", { icon: currentTheme().symbols.symbol("status.enabled"), name })),
 				"",
 				t("commands.mcpController.testServer", {
 					name: connection.serverInfo.name,
@@ -1461,12 +1225,8 @@ export class MCPCommandController {
 			if (hintShown) {
 				// The test can no longer be cancelled: stop advertising Esc so a
 				// later press cannot be mistaken for test cancellation and abort
-				// the running agent turn after the grace expires. Sealing the
-				// block after the final text lets TranscriptContainer treat it
-				// as immutable history from here on.
-				hintText?.setText(theme.fg("muted", settleNote));
-				this.ctx.ui.requestRender();
-				hintBlock?.seal();
+				// the running agent turn after the grace expires.
+				hint.set(currentTheme().fg("muted", settleNote));
 			}
 			if (this.ctx.mcpTestEscapeHandlers.has(handleEscape)) {
 				if (hintShown) {
@@ -1514,7 +1274,7 @@ export class MCPCommandController {
 					this.#showMessage(
 						[
 							"",
-							theme.fg(
+							currentTheme().fg(
 								"muted",
 								t("commands.mcpController.alreadyEnabledOrDisabled", {
 									name,
@@ -1533,14 +1293,14 @@ export class MCPCommandController {
 					const state = await this.#waitForServerConnectionWithAnimation(name);
 					const status =
 						state === "connected"
-							? theme.fg("success", t("commands.mcpController.connectedTitle"))
+							? currentTheme().fg("success", t("commands.mcpController.connectedTitle"))
 							: state === "connecting"
-								? theme.fg("muted", t("commands.mcpController.connectingTitle"))
-								: theme.fg("warning", t("commands.mcpController.notConnectedYet"));
+								? currentTheme().fg("muted", t("commands.mcpController.connectingTitle"))
+								: currentTheme().fg("warning", t("commands.mcpController.notConnectedYet"));
 					this.#showMessage(
 						[
 							"",
-							theme.fg("success", t("commands.mcpController.enabled", { icon: theme.status.enabled, name })),
+							currentTheme().fg("success", t("commands.mcpController.enabled", { icon: currentTheme().symbols.symbol("status.enabled"), name })),
 							"",
 							t("commands.mcpController.status", { status }),
 							"",
@@ -1552,7 +1312,7 @@ export class MCPCommandController {
 					this.#showMessage(
 						[
 							"",
-							theme.fg("muted", t("commands.mcpController.disabled", { icon: theme.status.disabled, name })),
+							currentTheme().fg("muted", t("commands.mcpController.disabled", { icon: currentTheme().symbols.symbol("status.disabled"), name })),
 							"",
 						].join("\n"),
 					);
@@ -1564,7 +1324,7 @@ export class MCPCommandController {
 				this.#showMessage(
 					[
 						"",
-						theme.fg(
+						currentTheme().fg(
 							"muted",
 							t("commands.mcpController.alreadyEnabledOrDisabled", {
 								name,
@@ -1591,27 +1351,27 @@ export class MCPCommandController {
 				const state = await this.#waitForServerConnectionWithAnimation(name);
 				status =
 					state === "connected"
-						? theme.fg("success", t("commands.mcpController.connectedTitle"))
+						? currentTheme().fg("success", t("commands.mcpController.connectedTitle"))
 						: state === "connecting"
-							? theme.fg("muted", t("commands.mcpController.connectingTitle"))
-							: theme.fg("warning", t("commands.mcpController.notConnectedYet"));
+							? currentTheme().fg("muted", t("commands.mcpController.connectingTitle"))
+							: currentTheme().fg("warning", t("commands.mcpController.notConnectedYet"));
 			}
 
 			const lines = [
 				"",
 				enabled
-					? theme.fg(
+					? currentTheme().fg(
 							"success",
 							t("commands.mcpController.enabledInConfig", {
-								icon: theme.status.enabled,
+								icon: currentTheme().symbols.symbol("status.enabled"),
 								name,
 								scope: found.scope,
 							}),
 						)
-					: theme.fg(
+					: currentTheme().fg(
 							"muted",
 							t("commands.mcpController.disabledInConfig", {
-								icon: theme.status.disabled,
+								icon: currentTheme().symbols.symbol("status.disabled"),
 								name,
 								scope: found.scope,
 							}),
@@ -1668,7 +1428,7 @@ export class MCPCommandController {
 			if (found.discovered && currentAuth?.type !== "oauth") {
 				if (!removedUrlKeyedCredential) {
 					this.#showMessage(
-						["", theme.fg("muted", t("commands.mcpController.noAuthToClear", { name })), ""].join("\n"),
+						["", currentTheme().fg("muted", t("commands.mcpController.noAuthToClear", { name })), ""].join("\n"),
 					);
 					return;
 				}
@@ -1676,7 +1436,7 @@ export class MCPCommandController {
 				this.#showMessage(
 					[
 						"",
-						theme.fg("success", t("commands.mcpController.authCleared", { name, scope: found.scope })),
+						currentTheme().fg("success", t("commands.mcpController.authCleared", { name, scope: found.scope })),
 						"",
 					].join("\n"),
 				);
@@ -1688,7 +1448,7 @@ export class MCPCommandController {
 			await this.reloadServers();
 
 			this.#showMessage(
-				["", theme.fg("success", t("commands.mcpController.authCleared", { name, scope: found.scope })), ""].join(
+				["", currentTheme().fg("success", t("commands.mcpController.authCleared", { name, scope: found.scope })), ""].join(
 					"\n",
 				),
 			);
@@ -1750,7 +1510,7 @@ export class MCPCommandController {
 								: undefined,
 						onReauthorizing: () => {
 							this.#showMessage(
-								["", theme.fg("muted", t("commands.mcpController.reauthorizing", { name })), ""].join("\n"),
+								["", currentTheme().fg("muted", t("commands.mcpController.reauthorizing", { name })), ""].join("\n"),
 							);
 						},
 						// Install the cancel hook only once claimed, so a superseded flow restores nothing.
@@ -1765,15 +1525,15 @@ export class MCPCommandController {
 
 					const lines = [
 						"",
-						theme.fg("success", t("commands.mcpController.reauthorized", { name, scope: found.scope })),
+						currentTheme().fg("success", t("commands.mcpController.reauthorized", { name, scope: found.scope })),
 						"",
 						t("commands.mcpController.status", {
 							status:
 								state === "connected"
-									? theme.fg("success", t("commands.mcpController.connectedState"))
+									? currentTheme().fg("success", t("commands.mcpController.connectedState"))
 									: state === "connecting"
-										? theme.fg("muted", t("commands.mcpController.connectingState"))
-										: theme.fg("warning", t("commands.mcpController.notConnected")),
+										? currentTheme().fg("muted", t("commands.mcpController.connectingState"))
+										: currentTheme().fg("warning", t("commands.mcpController.notConnected")),
 						}),
 						"",
 					];
@@ -1800,7 +1560,7 @@ export class MCPCommandController {
 
 	async #handleReload(): Promise<void> {
 		try {
-			this.#showMessage(["", theme.fg("muted", t("commands.mcpController.reloading")), ""].join("\n"));
+			this.#showMessage(["", currentTheme().fg("muted", t("commands.mcpController.reloading")), ""].join("\n"));
 			await this.reloadServers();
 			const manager = this.ctx.mcpManager;
 			const connectedCount = manager?.getConnectedServers().length ?? 0;
@@ -1809,7 +1569,7 @@ export class MCPCommandController {
 			this.#showMessage(
 				[
 					"",
-					theme.fg("success", t("commands.mcpController.reloadComplete", { icon: theme.icon.loop })),
+					currentTheme().fg("success", t("commands.mcpController.reloadComplete", { icon: currentTheme().symbols.symbol("icon.loop") })),
 					t("commands.mcpController.connectedServers", { count: connectedCount }),
 					t("commands.mcpController.connectingServers", { count: connectingCount }),
 					"",
@@ -1835,7 +1595,7 @@ export class MCPCommandController {
 			return;
 		}
 
-		this.#showMessage(["", theme.fg("muted", t("commands.mcpController.reconnecting", { name })), ""].join("\n"));
+		this.#showMessage(["", currentTheme().fg("muted", t("commands.mcpController.reconnecting", { name })), ""].join("\n"));
 
 		try {
 			const connection = await this.ctx.mcpManager.reconnectServer(name, { manual: true });
@@ -1848,7 +1608,7 @@ export class MCPCommandController {
 				this.#showMessage(
 					[
 						"\n",
-						theme.fg("success", t("commands.mcpController.reconnected", { icon: theme.status.enabled, name })),
+						currentTheme().fg("success", t("commands.mcpController.reconnected", { icon: currentTheme().symbols.symbol("status.enabled"), name })),
 						t("commands.mcpController.testTools", { count: serverTools.length }),
 						"\n",
 					].join("\n"),
@@ -1891,7 +1651,7 @@ export class MCPCommandController {
 			return;
 		}
 
-		const errorLines = ["", theme.fg("warning", t("commands.mcpController.someConnectionsFailed")), ""];
+		const errorLines = ["", currentTheme().fg("warning", t("commands.mcpController.someConnectionsFailed")), ""];
 		for (const [serverName, error] of errors.entries()) {
 			errorLines.push(`  ${serverName}: ${error}`);
 		}
@@ -1951,24 +1711,24 @@ export class MCPCommandController {
 			if (resources.length === 0 && templates.length === 0) continue;
 			hasAny = true;
 
-			lines.push(`${theme.fg("accent", name)}:`);
+			lines.push(`${currentTheme().fg("accent", name)}:`);
 			for (const r of resources) {
-				const desc = r.description ? ` ${theme.fg("dim", r.description)}` : "";
-				const mime = r.mimeType ? ` ${theme.fg("dim", `[${r.mimeType}]`)}` : "";
-				lines.push(`  ${theme.fg("success", r.uri)}${mime}${desc}`);
+				const desc = r.description ? ` ${currentTheme().fg("dim", r.description)}` : "";
+				const mime = r.mimeType ? ` ${currentTheme().fg("dim", `[${r.mimeType}]`)}` : "";
+				lines.push(`  ${currentTheme().fg("success", r.uri)}${mime}${desc}`);
 			}
 			if (templates.length > 0) {
-				lines.push(`  ${theme.fg("muted", t("commands.mcpController.templates"))}`);
+				lines.push(`  ${currentTheme().fg("muted", t("commands.mcpController.templates"))}`);
 				for (const t of templates) {
-					const desc = t.description ? ` ${theme.fg("dim", t.description)}` : "";
-					lines.push(`    ${theme.fg("accent", t.uriTemplate)}${desc}`);
+					const desc = t.description ? ` ${currentTheme().fg("dim", t.description)}` : "";
+					lines.push(`    ${currentTheme().fg("accent", t.uriTemplate)}${desc}`);
 				}
 			}
 			lines.push("");
 		}
 
 		if (!hasAny) {
-			lines.push(theme.fg("muted", t("commands.mcp.noResources")));
+			lines.push(currentTheme().fg("muted", t("commands.mcp.noResources")));
 		}
 		this.#showReport(t("commands.mcpController.resources"), lines.join("\n"));
 	}
@@ -1991,16 +1751,16 @@ export class MCPCommandController {
 			if (!prompts?.length) continue;
 			hasAny = true;
 
-			lines.push(`${theme.fg("accent", name)}:`);
+			lines.push(`${currentTheme().fg("accent", name)}:`);
 			for (const p of prompts) {
 				const commandName = `${name}:${p.name}`;
-				const desc = p.description ? ` ${theme.fg("dim", p.description)}` : "";
-				lines.push(`  ${theme.fg("success", `/${commandName}`)}${desc}`);
+				const desc = p.description ? ` ${currentTheme().fg("dim", p.description)}` : "";
+				lines.push(`  ${currentTheme().fg("success", `/${commandName}`)}${desc}`);
 				if (p.arguments?.length) {
 					for (const arg of p.arguments) {
-						const required = arg.required ? theme.fg("warning", " *") : "";
+						const required = arg.required ? currentTheme().fg("warning", " *") : "";
 						const argDesc = arg.description ? ` - ${arg.description}` : "";
-						lines.push(`    ${arg.name}=${required}${theme.fg("dim", argDesc)}`);
+						lines.push(`    ${arg.name}=${required}${currentTheme().fg("dim", argDesc)}`);
 					}
 				}
 			}
@@ -2008,7 +1768,7 @@ export class MCPCommandController {
 		}
 
 		if (!hasAny) {
-			lines.push(theme.fg("muted", t("commands.mcp.noPrompts")));
+			lines.push(currentTheme().fg("muted", t("commands.mcp.noPrompts")));
 		}
 		this.#showReport(t("commands.mcpController.prompts"), lines.join("\n"));
 	}
@@ -2025,13 +1785,13 @@ export class MCPCommandController {
 		const { enabled, subscriptions } = this.ctx.mcpManager.getNotificationState();
 		const servers = this.ctx.mcpManager.getConnectedServers();
 		const statusIcon = enabled
-			? theme.fg("success", t("commands.mcp.enabled"))
-			: theme.fg("warning", t("commands.mcp.disabled"));
+			? currentTheme().fg("success", t("commands.mcp.enabled"))
+			: currentTheme().fg("warning", t("commands.mcp.disabled"));
 		const lines: string[] = [];
 		lines.push(
 			t("commands.mcpController.notificationsStatus", {
 				status: statusIcon,
-				setting: theme.fg("dim", t("commands.mcpController.notificationsSetting")),
+				setting: currentTheme().fg("dim", t("commands.mcpController.notificationsSetting")),
 			}),
 		);
 		lines.push("");
@@ -2052,9 +1812,9 @@ export class MCPCommandController {
 			if (!hasNotifications) continue;
 			hasAny = true;
 
-			lines.push(`${theme.fg("accent", name)}:`);
-			const check = theme.fg("success", "✓");
-			const cross = theme.fg("dim", "✗");
+			lines.push(`${currentTheme().fg("accent", name)}:`);
+			const check = currentTheme().fg("success", "✓");
+			const cross = currentTheme().fg("dim", "✗");
 			if (supportsToolsChanged) lines.push(`  ${check} tools/list_changed`);
 			if (supportsResourcesChanged) lines.push(`  ${check} resources/list_changed`);
 			if (supportsPromptsChanged) lines.push(`  ${check} prompts/list_changed`);
@@ -2064,27 +1824,27 @@ export class MCPCommandController {
 				const subCount = subscribedUris?.size ?? 0;
 				const subStatus =
 					enabled && subCount > 0
-						? theme.fg(
+						? currentTheme().fg(
 								"success",
 								t("commands.mcpController.subscribed", { count: subCount, plural: subCount !== 1 ? "s" : "" }),
 							)
 						: enabled
-							? theme.fg("muted", t("commands.mcpController.noSubscriptions"))
-							: theme.fg("dim", t("commands.mcpController.notificationsDisabled"));
+							? currentTheme().fg("muted", t("commands.mcpController.noSubscriptions"))
+							: currentTheme().fg("dim", t("commands.mcpController.notificationsDisabled"));
 				lines.push(`  ${check} resources/subscribe  ${subStatus}`);
 				if (enabled && subscribedUris && subscribedUris.size > 0) {
 					for (const uri of subscribedUris) {
-						lines.push(`    ${theme.fg("success", "✓")} ${theme.fg("dim", uri)}`);
+						lines.push(`    ${currentTheme().fg("success", "✓")} ${currentTheme().fg("dim", uri)}`);
 					}
 				}
 			} else if (supportsResources) {
-				lines.push(`  ${cross} resources/subscribe  ${theme.fg("dim", t("commands.mcpController.notSupported"))}`);
+				lines.push(`  ${cross} resources/subscribe  ${currentTheme().fg("dim", t("commands.mcpController.notSupported"))}`);
 			}
 			lines.push("");
 		}
 
 		if (!hasAny) {
-			lines.push(theme.fg("muted", t("commands.mcpController.noNotificationServers")));
+			lines.push(currentTheme().fg("muted", t("commands.mcpController.noNotificationServers")));
 		}
 		this.#showReport(t("commands.mcpController.notifications"), lines.join("\n"));
 	}
@@ -2098,6 +1858,6 @@ export class MCPCommandController {
 
 	/** A read-only listing shown outside the transcript (see `InteractiveModeContext.showCommandReport`). */
 	#showReport(title: string, text: string): void {
-		this.ctx.showCommandReport({ title, body: new Text(text.trim(), 0, 0) });
+		this.ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
 	}
 }

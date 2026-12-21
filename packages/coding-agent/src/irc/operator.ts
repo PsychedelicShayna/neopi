@@ -6,8 +6,8 @@
  * bus shows it on her UI and records it in the operator history.
  */
 import * as fs from "node:fs";
-import type { IrcLogSource } from "@oh-my-pi/pi-tui/tools/irc";
-import { shortModelSlugs } from "@oh-my-pi/pi-tui/render/model-slug";
+import type { IrcLogSource } from "./irc-types";
+import { shortModelSlugs } from "../utils/model-slug";
 import { isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type {

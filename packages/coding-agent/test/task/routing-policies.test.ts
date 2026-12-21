@@ -22,7 +22,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { StructuredSubagentRequest } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { getThemeByName } from "@oh-my-pi/pi-tui/theme";
+import { ToolCall } from "../../src/ui/transcript/tool-block";
+import { toolCallText } from "../helpers/tool-text";
 
 const policies = {
 	funnel: {
@@ -215,17 +216,14 @@ describe("named routing policies", () => {
 		const originalRoles = input.session.settings.getModelRoles();
 		const tool = await TaskTool.create(input.session);
 		const originalFallbacks = cfgRetryFallbackChains.get(input.session.settings);
-		const theme = (await getThemeByName("dark"))!;
-		const preview = Bun.stripANSI(
-			tool
-				.renderCall(
-					{ agent: "policy:funnel/scout", task: "Investigate." },
-					{ expanded: false, isPartial: false },
-					theme,
-				)
-				.render(160)
-				.join("\n"),
-		);
+		const call = new ToolCall({
+			id: "routing-policy",
+			name: "task",
+			args: { agent: "policy:funnel/scout", task: "Investigate." },
+			taskRoutingPreview: tool.routingPreview.bind(tool),
+		});
+		call.setArgsComplete();
+		const preview = toolCallText(call, 160);
 		expect(preview).toContain("example/investigator");
 		expect(preview).toContain("effort: medium");
 		expect(tool.description).toContain("policy:funnel/scout");

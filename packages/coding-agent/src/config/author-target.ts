@@ -10,13 +10,13 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { AuthorRoute, AuthorTarget } from "@oh-my-pi/pi-tui/overlays/author-generation";
+import type { AuthorRoute, AuthorTarget } from "../modes/view-model/overlays/author-generation";
 import {
 	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import { isMixtureModel } from "../moa/provider";

@@ -1,6 +1,6 @@
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
+import { imageAttachmentSource } from "../utils/image-source";
 import { prompt } from "@oh-my-pi/pi-utils";
 import bundledImageAttachmentPrompt from "../prompts/system/image-attachment.md" with { type: "text" };
 import bundledVideoAttachmentPrompt from "../prompts/system/video-attachment.md" with { type: "text" };

@@ -1,7 +1,9 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { rankSessionSearchMatches, SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { rankSessionSearchMatches } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
+import { firstOfKind, mountLayer } from "./helpers/layer-terminal";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
 
 /**
  * Contracts of the session picker's incremental search engine: a keystroke
@@ -44,53 +46,56 @@ function makeCorpus(): SessionInfo[] {
 	return sessions;
 }
 
-interface Harness {
-	selector: SessionSelectorComponent<SessionInfo>;
-	type: (text: string) => void;
-	/** Sessions in the published picker order, without selecting or confirming a row. */
-	filtered: () => SessionInfo[];
-	renders: () => number;
-}
+const open: (() => void)[] = [];
 
-function makeHarness(sessions: SessionInfo[], historyMatcher?: (query: string) => string[]): Harness {
-	let renders = 0;
-	const selector = new SessionSelectorComponent(
-		sessions,
-		() => {},
-		() => {},
-		historyMatcher ? { historyMatcher } : {},
+function makeHarness(sessions: SessionInfo[], historyMatcher?: (query: string) => string[]) {
+	const selector = mountLayer(() =>
+		SessionSelector({
+			sessions,
+			onSelect: () => {},
+			onCancel: () => {},
+			...(historyMatcher ? { historyMatcher } : {}),
+		}),
 	);
-	selector.setOnRequestRender(() => renders++);
-	const list = selector.getSessionList();
-	list.handleInput("/");
+	const layer = selector.term.surface.layer()[0];
+	const picker = layer && firstOfKind(layer, "picker");
+	if (!picker) throw new Error("Expected the mounted session picker");
 	const byPath = new Map(sessions.map(session => [session.path, session]));
-	const filtered = (): SessionInfo[] =>
-		list.pickerView().order.flatMap(entry => {
-			const session = typeof entry === "string" ? byPath.get(entry) : undefined;
-			return session ? [session] : [];
+	let order: readonly unknown[] = [];
+	let publications = 0;
+	const stop = createRoot(dispose => {
+		effect(() => {
+			const next = (picker.props() as { order: readonly unknown[] }).order;
+			if (next !== order) publications++;
+			order = next;
 		});
+		return dispose;
+	});
+	let closed = false;
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		selector.dispose();
+	};
+	open.push(() => { stop(); close(); });
+	selector.handleInput("/");
 	return {
 		selector,
-		type: text => {
-			if (!selector.filterFocused) list.handleInput("/");
-			for (const ch of text) list.handleInput(ch);
-		},
-		filtered,
-		renders: () => renders,
+		close,
+		type: (text: string) => { for (const ch of text) selector.handleInput(ch); },
+		filtered: () => order.filter((path): path is string => typeof path === "string").map(path => byPath.get(path)!),
+		renders: () => publications,
 	};
 }
 
 const ids = (sessions: SessionInfo[]): string[] => sessions.map(s => s.id);
-
-beforeAll(async () => {
-	await initTheme(false);
-});
 
 beforeEach(() => {
 	vi.useFakeTimers();
 });
 
 afterEach(() => {
+	for (const close of open.splice(0)) close();
 	vi.useRealTimers();
 });
 
@@ -201,7 +206,7 @@ describe("session picker incremental search", () => {
 		expect(ids(rankSessionSearchMatches(sessions, "dashboard"))).toEqual(before);
 		vi.runAllTimers();
 		expect(ids(harness.filtered())).toEqual([...before.slice(0, 5), "history", "body"]);
-		harness.selector.dispose();
+		harness.close();
 	});
 
 	it("preserves imported exact and partial title ties in source order", () => {
@@ -217,7 +222,7 @@ describe("session picker incremental search", () => {
 		const expected = ["b-exact", "d-exact", "a-partial", "c-partial"];
 		expect(ids(harness.filtered())).toEqual(expected);
 		expect(ids(rankSessionSearchMatches(sessions, "dashboard"))).toEqual(expected);
-		harness.selector.dispose();
+		harness.close();
 	});
 
 	it("prioritizes titles containing every query token even without a full-title match", () => {
@@ -231,7 +236,7 @@ describe("session picker incremental search", () => {
 		expect(ids(harness.filtered())).toEqual(["title", "body"]);
 		vi.runAllTimers();
 		expect(ids(harness.filtered())).toEqual(["title", "history", "body"]);
-		harness.selector.dispose();
+		harness.close();
 	});
 
 	it("skips the history merge after the user moves the selection", () => {
@@ -244,8 +249,8 @@ describe("session picker incremental search", () => {
 
 		harness.type("zzmarker");
 		const before = ids(harness.filtered());
-		harness.selector.getSessionList().handleInput("\n"); // confirm search before navigating
-		harness.selector.getSessionList().handleInput("\x1b[B"); // arrow down
+		harness.selector.handleInput("\n"); // confirm search before navigating
+		harness.selector.handleInput("\x1b[B"); // arrow down
 		vi.runAllTimers();
 
 		expect(calls).toEqual([]);
@@ -262,7 +267,7 @@ describe("session picker incremental search", () => {
 
 		harness.type("zzmarkr"); // partial fuzzy scan + scheduled history merge
 		const partial = harness.filtered().length;
-		harness.selector.dispose();
+		harness.close();
 		vi.runAllTimers();
 
 		expect(calls).toEqual([]);

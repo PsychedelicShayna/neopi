@@ -8,7 +8,7 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
  */
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import planProposalApprovedPrompt from "../prompts/system/plan-proposal-approved.md" with { type: "text" };
 import planProposalRefinePrompt from "../prompts/system/plan-proposal-refine.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";

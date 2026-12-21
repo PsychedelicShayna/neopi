@@ -1,8 +1,8 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type AgentMentionRosterEntry, createAgentMentionSource } from "@oh-my-pi/pi-coding-agent/irc/agent-mentions";
-import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { AgentRecordLike } from "../src/registry/agent-hub-types";
+import type { ObservableSession } from "../src/task/session-observer-registry";
+import { initTheme } from "../src/ui/theme/service";
 
 function ref(id: string, overrides: Partial<AgentRecordLike> = {}): AgentRecordLike {
 	return {

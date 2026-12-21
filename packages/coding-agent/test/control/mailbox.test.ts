@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { IrcBus } from "../../src/irc/bus";
 import { encodeSgrMouse } from "../../src/control/keys";
-import { parseSgrMouse } from "@oh-my-pi/pi-tui/mouse";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 
 describe("control mailbox", () => {
 	test("a reply queued before wait is still there for a later inbox read", async () => {
@@ -36,9 +36,8 @@ describe("control mailbox", () => {
 
 describe("control mouse", () => {
 	test("a click encodes to the SGR report the pane parses", () => {
-		const parsed = parseSgrMouse(encodeSgrMouse(3, 4, "click"));
-		expect(parsed?.col).toBe(3);
-		expect(parsed?.row).toBe(4);
-		expect(parsed?.leftClick).toBe(true);
+		expect(decodeInput(encodeSgrMouse(3, 4, "click"))).toMatchObject([
+			{ type: "mouse", mouse: { col: 3, row: 4, button: "left", action: "press" } },
+		]);
 	});
 });

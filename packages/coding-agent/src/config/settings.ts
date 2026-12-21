@@ -40,10 +40,9 @@ import {
 	SETTINGS_FILE_SCOPES,
 	type SettingsFileScope,
 	type SettingsResolution,
-} from "@oh-my-pi/pi-tui/overlays/settings-defs";
-import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { isLightTheme } from "@oh-my-pi/pi-tui/theme/theme";
+} from "./settings-defs";
+import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./model-selector";
 import { JSONC, YAML } from "bun";
 import { invalidate as invalidateCapabilityFsCache } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
@@ -81,6 +80,7 @@ import { cfgRetryFallbackChains } from "../session/settings";
 import { resolveConfiguredModelPatterns } from "./model-resolver";
 import { assertValidSelectorPattern, isGlobSelectorPattern, isRegexSelectorPattern } from "./selector-pattern";
 import { cfgShellPath } from "../exec/settings";
+import { isLightTheme } from "../ui/theme/service";
 import {
 	CONFIG_TOML,
 	overlaySettingsToml,

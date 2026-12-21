@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { getAgentDir, getModelDbPath, getProjectDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import {
 	cfgChroniclerBackfillConcurrency,
 	cfgChroniclerBackfillDrainMs,

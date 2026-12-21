@@ -4,7 +4,7 @@ import {
 	BUILTIN_SLASH_COMMANDS,
 	BUILTIN_SLASH_COMMANDS_INTERNAL,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 
 describe("declarative subcommand completion", () => {
 	it("gives the selected dropdown item the same ghost text as the closed-dropdown hint", async () => {

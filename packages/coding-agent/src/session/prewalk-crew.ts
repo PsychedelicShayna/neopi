@@ -7,7 +7,7 @@ import {
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 } from "../config/model-resolver";
-import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import type { Settings } from "../config/settings";
 import type { Prewalk } from "./agent-session-types";
 import {

@@ -18,7 +18,7 @@ import { READ_ONLY_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/task/read-only-p
 import {
 	agentDefinitionFieldSchema as fieldSchema,
 	type AgentAdvisor,
-} from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+} from "../src/modes/view-model/overlays/agent-definition-fields";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const model = buildModel({

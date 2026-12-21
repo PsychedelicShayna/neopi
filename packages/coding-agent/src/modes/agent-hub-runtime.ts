@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
-import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import type { AgentHubRegistry, AgentLifecycleLike, AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { type AgentCostSnapshot, aggregateCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import type { AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import type { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
+import type { AgentHubRegistry, AgentRecordLike } from "../registry/agent-hub-types";
+import { type AgentCostSnapshot, aggregateCost } from "./view-model/overlays/agent-hub-projection";
+import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
+import type { SessionObserverRegistry } from "../task/session-observer-registry";
 import { getBlobsDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
@@ -15,6 +15,8 @@ import { liveAdvisorRestart } from "../registry/live-advisors";
 import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { BlobStore } from "../session/blob-store";
 import { normalizeAssistantUsage, parseSessionEntries, resolveBlobRefsInEntriesSync } from "../session/session-loader";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
+import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
 /**
  * Filesystem and parser used by local and host-backed transcript viewers.
@@ -25,17 +27,25 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 	fs,
 	parseEntries: text => {
 		const entries = parseSessionEntries(text).filter(
-			entry => entry.type === "message" || entry.type === "model_change",
+			entry => entry.type === "message" || entry.type === "custom_message" || entry.type === "model_change",
 		);
 		resolveBlobRefsInEntriesSync(entries, new BlobStore(getBlobsDir()));
+		const parsed: ReturnType<AgentTranscriptSource["parseEntries"]> = [];
 		for (const entry of entries) {
-			if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+			if (entry.type === "custom_message") {
+				if (!entry.display) continue;
+				const message = customMessageEntryMessage(entry);
+				if (message) parsed.push({ ...entry, type: "message", message });
+			} else {
+				if (entry.type === "message" && entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+				parsed.push(entry);
+			}
 		}
-		return entries;
+		return parsed;
 	},
 };
 
-/** Host services used by the roster, without exposing runtime implementation to tui. */
+/** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
 export function createAgentHubRuntime(
 	options: {
 		registry?: AgentRegistryApi;
@@ -53,18 +63,9 @@ export function createAgentHubRuntime(
 		root?: () => AgentRef | undefined;
 	} = {},
 ): Pick<
-	AgentHubDeps<AgentRef>,
-	| "registry"
-	| "inSession"
-	| "lifecycle"
-	| "advisorRestart"
-	| "irc"
-	| "activity"
-	| "manageActivityLive"
-	| "transcript"
-	| "loadPersisted"
-	| "getRoleInfo"
-> {
+	AgentHubProps<AgentRef>,
+	"registry" | "inSession" | "advisorRestart" | "irc" | "activity" | "manageActivityLive" | "loadPersisted" | "getRoleInfo"
+> & { transcript: AgentTranscriptSource; lifecycle: () => Pick<AgentLifecycleApi, "ensureLive" | "release"> } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const owns = (id: string): boolean => registry.isInRootTree(id, options.root?.());
 	const lifecycle = (): AgentLifecycleApi => options.lifecycle ?? AgentLifecycleManager.global();
@@ -73,7 +74,7 @@ export function createAgentHubRuntime(
 		get: id => (owns(id) ? registry.get(id) : undefined),
 		onChange: listener => registry.onChange(listener),
 	};
-	const scopedLifecycle: AgentLifecycleLike<AgentRef> = {
+	const scopedLifecycle: Pick<AgentLifecycleApi, "ensureLive" | "release"> = {
 		ensureLive: async id => {
 			if (!owns(id)) throw new Error(`Agent ${id} belongs to another session.`);
 			return lifecycle().ensureLive(id);

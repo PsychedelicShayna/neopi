@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcLogEntry } from "./irc-types";
 import { isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import { writeFileAtomicallySync } from "../utils/atomic-file";
 import { ensureIrcOperatorStateDirectory } from "./operator-storage";

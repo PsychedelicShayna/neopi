@@ -1,6 +1,7 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import { batch } from "@oh-my-pi/pi-tui";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../../registry/agent-registry";
 import {
 	type LivePhase,
@@ -13,14 +14,9 @@ import { LIVE_INGEST_DEFAULTS, LiveIngestSettingsSource } from "../../live/inges
 import { stripLiveKeyword } from "../../live/keywords";
 import { DEFAULT_LIVE_MODEL } from "../../live/protocol";
 import { vocalizer } from "../../tts/vocalizer";
-import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { replaceTabs, truncateMiddleToWidth, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
-import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { chipLabel, chipLabelKind, COMPOSER_TOKEN_REGEX } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
-import type { InteractiveModeContext } from "../types";
-import { createAssistantMessageComponent } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
+import type { AssistantView, InteractiveModeContext } from "../types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { UserMessage } from "../../ui/transcript/messages/user-message";
 import { createLivePersonaFeature } from "../../live/personas";
 import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-profile";
 import type { RpcLiveStartOptions } from "../rpc/rpc-live";
@@ -75,27 +71,6 @@ interface ComposerUtterance {
 	/** Transcript text last shown as the volatile preview, without {@link prefix}. */
 	text: string;
 }
-
-/** One fixed-height live caption; finalized replies enter the transcript only after the primary turn settles. */
-class LiveAssistantCaption implements Component {
-	#text = "";
-
-	setText(text: string): void {
-		this.#text = replaceTabs(sanitizeText(text)).replace(/\s+/g, " ").trim();
-	}
-
-	render(width: number): readonly string[] {
-		if (!this.#text || width <= 0) return [];
-		const label = t("overlays.live_command_controller.voice");
-		const content = truncateMiddleToWidth(this.#text, Math.max(0, width - Bun.stringWidth(label)));
-		return [truncateToWidth(`${theme.fg("borderAccent", label)}${theme.fg("muted", content)}`, width)];
-	}
-}
-
-/**
- * Owns the realtime session lifecycle for `/live`. Speech previews type into the
- * ordinary composer; every sent batch clears that composer and enters its history.
- */
 export class LiveCommandController {
 	readonly #ctx: InteractiveModeContext;
 	readonly #createSession: LiveSessionFactory | undefined;
@@ -112,9 +87,8 @@ export class LiveCommandController {
 	#phase: LivePhase | undefined;
 	#destination: LiveInputDestination = "primary";
 	#resumeVocalizer: (() => void) | undefined;
-	#assistantTranscriptComponent: AssistantMessageComponent | undefined;
+	#assistantTranscript: AssistantView | undefined;
 	#model = DEFAULT_LIVE_MODEL;
-	#assistantCaption: LiveAssistantCaption | undefined;
 	#assistantTranscriptTurn = 0;
 	#assistantTranscriptStartedAt = 0;
 
@@ -259,9 +233,7 @@ export class LiveCommandController {
 		void session.sendOperatorText(text, "voice").then(delivered => {
 			if (!delivered) this.#restoreUndelivered(text);
 		});
-		const component = new UserMessageComponent(text);
-		if (theme.icon.mic) component.setReaction(theme.icon.mic);
-		this.#ctx.present(component);
+		this.#ctx.present(() => UserMessage({ model: { text, reaction: currentTheme().symbols.symbol("icon.mic") } }));
 		return "voice";
 	}
 
@@ -278,12 +250,11 @@ export class LiveCommandController {
 
 	/** A voice-only prompt never reached the voice agent (the call ended first): give it back. */
 	#restoreUndelivered(text: string): void {
-		const editor = this.#ctx.editor;
-		const draft = editor.getText();
+		const editor = this.#ctx.composer;
+		const draft = editor.text();
 		// After what is already there, so several undelivered prompts come back in order.
 		editor.setText(draft.trim() ? `${draft}\n${text}` : text);
 		this.#ctx.showWarning(t("overlays.live_command_controller.composer_restored"));
-		this.#ctx.ui.requestRender();
 	}
 
 	/**
@@ -336,8 +307,6 @@ export class LiveCommandController {
 		this.#showPhase("connecting");
 		this.#utterance = undefined;
 		this.#committedSpeech.clear();
-		this.#ctx.liveTranscriptContainer.clear();
-		this.#assistantCaption = undefined;
 		this.#resumeVocalizer = vocalizer.suspend();
 
 		const settingsSource = new LiveIngestSettingsSource(
@@ -371,24 +340,18 @@ export class LiveCommandController {
 				silenceMs: cfgLiveSubmitSilenceMs.get(this.#ctx.settings),
 			}),
 			composerText: expanded =>
-				this.#ctx.editor.chainLocked
+				this.#ctx.composer.chainLocked
 					? undefined
 					: expanded
-						? this.#ctx.editor.getExpandedText()
-						: this.#ctx.editor.getText(),
+						? this.#ctx.composer.expandedText()
+						: this.#ctx.composer.text(),
 			captureComposerExcludingTurns: turns => {
 				const ids = turns.flatMap(turn => {
 					const id = this.#committedSpeech.get(turn);
 					return id === undefined ? [] : [id];
 				});
-				const editor = this.#ctx.editor;
-				const mediaTokens = [...editor.getText().matchAll(COMPOSER_TOKEN_REGEX)]
-					.filter(
-						match =>
-							match[1] === "Image" || match[1] === "Video" || (!match[1] && chipLabelKind(match[0]) !== "paste"),
-					)
-					.map(match => match[0]);
-				const captured = editor.captureTextWithoutUtterances(ids, mediaTokens);
+				const editor = this.#ctx.composer;
+				const captured = editor.captureTextWithoutUtterances(ids);
 				const voiceOnlyTurns = turns.filter(turn => {
 					const id = this.#committedSpeech.get(turn);
 					return id !== undefined && captured.excludedIds.includes(id);
@@ -426,9 +389,7 @@ export class LiveCommandController {
 					this.#showPhase(phase);
 				},
 				onLevels: (input, output) => {
-					if (this.#session === session && this.#ctx.statusLine.setLiveLevels(input, output)) {
-						this.#ctx.ui.requestRender();
-					}
+					if (this.#session === session) this.#ctx.statusLine.setLiveLevels(input, output);
 				},
 				onTranscript: transcript => {
 					if (transcript) notifyRemote(() => remote?.onTranscript?.(transcript));
@@ -437,7 +398,7 @@ export class LiveCommandController {
 				},
 				onUserSpeech: speech => {
 					if (this.#session !== session) return;
-					if (this.#ctx.editor.chainLocked) {
+					if (this.#ctx.composer.chainLocked) {
 						// A chain owns the draft and drops writes; speech it never showed must not be
 						// handed off either.
 						session.retireComposerSpeech();
@@ -452,28 +413,25 @@ export class LiveCommandController {
 					if (this.#session !== session) return;
 					this.#editing = true;
 					try {
-						if (composerReceipts) this.#ctx.editor.removeUtterances(composerReceipts);
+						if (composerReceipts) this.#ctx.composer.removeUtterances(composerReceipts);
 						if (turns) {
 							const ids = turns.flatMap(turn => {
 								const id = this.#committedSpeech.get(turn);
 								return id === undefined ? [] : [id];
 							});
-							this.#ctx.editor.removeUtterances(ids);
+							this.#ctx.composer.removeUtterances(ids);
 							for (const turn of turns) this.#committedSpeech.delete(turn);
 						} else {
-							const chips = this.#ctx.editor
-								.composerChips()
-								.map(chip => (chip.kind === "paste" ? chip.text.label : chipLabel(chip.kind, chip.n)));
-							this.#ctx.editor.setText(chips.join(" "));
+							const chips = this.#ctx.composer.chips().map(chip => chip.label);
+							this.#ctx.composer.setText(chips.join(" "));
 							this.#committedSpeech.clear();
 							this.#utterance = undefined;
 						}
-						this.#ctx.editor.addToHistory(text);
+						this.#ctx.composer.addToHistory(text);
 					} finally {
 						this.#editing = false;
 					}
 					session.refreshTurnGate(false);
-					this.#ctx.ui.requestRender();
 				},
 				onDeliveryNotice: notice => {
 					if (this.#session !== session) return;
@@ -529,7 +487,6 @@ export class LiveCommandController {
 				}),
 			);
 		}
-		this.#ctx.ui.requestRender();
 
 		try {
 			await settingsSource.refresh();
@@ -590,36 +547,33 @@ export class LiveCommandController {
 		if (transcript.final && !transcript.text.trim()) {
 			// The recognizer withdrew the utterance.
 			this.#utterance = undefined;
-			this.#ctx.editor.clearVolatileText();
+			this.#ctx.composer.clearVolatileText();
 		} else if (transcript.final) {
 			this.#utterance = undefined;
 			this.#commitUtterance(utterance, transcript.text);
 		} else {
-			this.#ctx.editor.setVolatileText(`${utterance.prefix}${transcript.text}`);
+			this.#ctx.composer.setVolatileText(`${utterance.prefix}${transcript.text}`);
 			utterance.text = transcript.text;
 		}
-		this.#ctx.ui.requestRender();
 	}
 
 	#commitUtterance(utterance: ComposerUtterance, text: string): void {
-		const id = this.#ctx.editor.commitVolatileText(`${utterance.prefix}${text}${this.#separator("after")}`);
+		const id = this.#ctx.composer.commitVolatileText(`${utterance.prefix}${text}${this.#separator("after")}`);
 		if (id !== undefined) this.#committedSpeech.set(utterance.turn, id);
 		else this.#committedSpeech.delete(utterance.turn);
 	}
 
 	/** A space when the character on that side of the cursor would otherwise touch the speech. */
 	#separator(side: "before" | "after"): string {
-		const editor = this.#ctx.editor;
-		const { line, col } = editor.getCursor();
-		const text = editor.getLines()[line] ?? "";
-		const neighbour = side === "before" ? (col > 0 ? text[col - 1] : line > 0 ? "\n" : "") : text[col];
+		const editor = this.#ctx.composer;
+		const neighbour = editor.text()[editor.cursor() - (side === "before" ? 1 : 0)];
 		return neighbour && !/\s/.test(neighbour) ? " " : "";
 	}
 
 	#presentAssistantTranscript(transcript: LiveTranscript): void {
 		if (
 			transcript.turn < this.#assistantTranscriptTurn ||
-			(transcript.turn === this.#assistantTranscriptTurn && !this.#assistantTranscriptComponent)
+			(transcript.turn === this.#assistantTranscriptTurn && !this.#assistantTranscript)
 		) {
 			return;
 		}
@@ -628,16 +582,7 @@ export class LiveCommandController {
 			this.#assistantTranscriptTurn = transcript.turn;
 		}
 
-		let component = this.#assistantTranscriptComponent;
-		if (!component) {
-			component = createAssistantMessageComponent(this.#ctx);
-			component.setTextColorTransform(text => theme.fg("borderAccent", text));
-			this.#assistantTranscriptComponent = component;
-			this.#assistantTranscriptStartedAt = Date.now();
-			this.#assistantCaption = new LiveAssistantCaption();
-			this.#ctx.liveTranscriptContainer.clear();
-			this.#ctx.liveTranscriptContainer.addChild(this.#assistantCaption);
-		}
+		if (!this.#assistantTranscript) this.#assistantTranscriptStartedAt = Date.now();
 		const message: AssistantMessage = {
 			role: "assistant",
 			content: [{ type: "text", text: transcript.text }],
@@ -648,25 +593,29 @@ export class LiveCommandController {
 			stopReason: "stop",
 			timestamp: this.#assistantTranscriptStartedAt,
 		};
-		component.updateContent(message, { transient: !transcript.final });
-		this.#assistantCaption?.setText(transcript.text);
+		// The spoken reply reads in the accent, apart from typed turns.
+		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { tone: "accent" });
+		this.#assistantTranscript = view;
+		batch(() => {
+			this.#ctx.hud.queue.voiceCaption.set(!transcript.final);
+			view.message.set(message);
+			view.transient.set(!transcript.final);
+		});
 		if (transcript.final) {
-			this.#finalizeAssistantTranscript();
-			if (!this.#ctx.session.isStreaming) this.#ctx.liveTranscriptContainer.clear();
-		} else {
-			this.#ctx.ui.requestRender();
+			view.finalized.set(true);
+			this.#assistantTranscript = undefined;
+			this.#assistantTranscriptStartedAt = 0;
 		}
 	}
 
 	#finalizeAssistantTranscript(): void {
-		const component = this.#assistantTranscriptComponent;
-		if (!component) return;
-		component.markTranscriptBlockFinalized();
-		this.#ctx.presentCommandOutput(component, { preview: false });
-		this.#assistantTranscriptComponent = undefined;
+		const view = this.#assistantTranscript;
+		if (!view) return;
+		this.#ctx.hud.queue.voiceCaption.set(false);
+		view.finalized.set(true);
+		this.#assistantTranscript = undefined;
 		this.#assistantTranscriptStartedAt = 0;
 	}
-
 	#finish(session: LiveSessionController, error?: Error): void {
 		if (this.#session !== session) return;
 		const call = this.#call;
@@ -698,8 +647,6 @@ export class LiveCommandController {
 		for (const unsubscribe of this.#keywordSettingsUnsubscribe) unsubscribe();
 		this.#keywordSettingsUnsubscribe = [];
 		this.#finalizeAssistantTranscript();
-		this.#ctx.liveTranscriptContainer.clear();
-		this.#assistantCaption = undefined;
 		const utterance = this.#utterance;
 		this.#utterance = undefined;
 		if (utterance) this.#commitUtterance(utterance, utterance.text);
@@ -707,7 +654,6 @@ export class LiveCommandController {
 		this.#showPhase(undefined);
 		this.#resumeVocalizer?.();
 		this.#resumeVocalizer = undefined;
-		this.#ctx.ui.requestRender();
 	}
 
 	/** Mirror the call phase and input destination into the status-line mic icon; an error leaves it showing "disconnected". */
@@ -718,6 +664,5 @@ export class LiveCommandController {
 				? null
 				: { phase: phase === "error" ? "disconnected" : phase, destination: this.#destination },
 		);
-		this.#ctx.ui.requestRender();
 	}
 }

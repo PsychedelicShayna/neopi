@@ -9,7 +9,7 @@
  */
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
-import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "../modes/view-model/overlays/mixture-types";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";

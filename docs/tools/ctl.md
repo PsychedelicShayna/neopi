@@ -29,7 +29,9 @@ For `state`, `session` includes `model` (`provider` and `id`), `thinkingLevel`, 
 
 Use `rpc get_last_assistant_text` for the last visible reply, `rpc get_messages` for the live transcript, or `read` on `session.sessionFile` for the persisted journal. An in-memory session has no journal to read.
 
-Read `state` before writing. A conflict means the human at the pane edited concurrently; re-read state before retrying. Approvals stay with that pane unless `control.approvals` is on.
+Read `state` before writing. A conflict means the human at the pane edited concurrently; re-read state before retrying.
+
+The pane and control share one permission dialog, so a second selector cannot approve a different request. Only the user setting `control.approvals` permits an attributed, one-call `dialog_answer` (`true` to approve or `false` to deny). Use the current dialog ID; a stale ID is refused. Injected keys, mouse events and actions cannot choose a grant. Session and persistent grants and provider safety checks stay with the pane.
 
 ## CLI parity
 

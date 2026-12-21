@@ -15,9 +15,10 @@ import {
 	type SlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import { ensureThemeSync } from "@oh-my-pi/pi-tui/theme";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { initTheme } from "../../src/ui/theme/service";
 
 const command = lookupBuiltinSlashCommand("effort");
 
@@ -92,7 +93,7 @@ async function run(h: Harness, args: string): Promise<void> {
 
 describe("/effort slash command", () => {
 	it("is found by thinking and intelligence without registering a thinking alias", async () => {
-		ensureThemeSync();
+		initTheme();
 		const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], process.cwd());
 		for (const query of ["/thinking", "/intelligence"]) {
 			const suggestions = await provider.getSuggestions([query], 0, query.length);

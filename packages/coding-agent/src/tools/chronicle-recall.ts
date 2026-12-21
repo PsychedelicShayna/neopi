@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { cfgChroniclerRecallEnabled } from "../chronicler/settings";
 import { parseTimeBound } from "../chronicler/temporal/calendar";
 import {

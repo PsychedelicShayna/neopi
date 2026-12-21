@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import type { AgentProgress, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress, SingleResult } from "../task-details";
 import { PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { compilePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import claudeParentContextPrompt from "../../prompts/agents/claude-parent-context.md" with { type: "text" };

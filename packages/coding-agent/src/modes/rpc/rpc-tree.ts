@@ -1,7 +1,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
-import type { AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
+import type { AskToolDetails } from "../../tools/details/ask";
 import type { AgentSession } from "../../session/agent-session";
 import type { BranchSummaryEntry } from "../../session/session-entries";
 import { TreeNavigationError, type TreeNavigationExpected } from "../../session/tree-navigation";
