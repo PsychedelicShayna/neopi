@@ -144,7 +144,6 @@ describe("native journal notifications", () => {
 			sessionManager: manager,
 			agent: { state: { streamMessage: null } },
 			isSessionTransitioning: false,
-			obfuscator: undefined,
 			subscribeMessagePersistenceSettled: () => () => {},
 		});
 		expect(frames.filter(frame => frame.type === "journal_entry")).toMatchObject([{ entry: { id } }]);

@@ -363,12 +363,12 @@ describe("workspace-scoped rosters on a shared registry", () => {
 		const host = {
 			session,
 			sessionManager: session.sessionManager,
-			statusLine: { applyCwdChange() {} },
+			statusLine: { invalidateVcs: vi.fn() },
 			showError: (message: string) => errors.push(message),
 		} as unknown as InteractiveMode;
 		return {
 			errors,
-			apply: InteractiveMode.prototype.applyCwdChange.bind(host),
+			apply: (cwd: string) => InteractiveMode.prototype.applyCwdChange.call(host, cwd, { onWarning: vi.fn() }),
 			[Symbol.dispose]() {
 				setProjectDir(original);
 			},
@@ -430,7 +430,7 @@ describe("workspace-scoped rosters on a shared registry", () => {
 		let failTarget = true;
 		using interactive = interactiveWorkspace(source);
 		const onCwdChange = async (cwd: string) => {
-			if (!(await interactive.apply(cwd, { deferMixtureCommit: true }))) return false;
+			if (!(await interactive.apply(cwd))) return false;
 			if (cwd === targetDir && failTarget) {
 				// Session restoration now looks up saved selectors directly instead of listing available models.
 				vi.spyOn(fixture.registry, "find").mockImplementationOnce(() => {

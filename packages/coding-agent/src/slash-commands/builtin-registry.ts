@@ -1,23 +1,28 @@
-import type { SlashCommand } from "@oh-my-pi/pi-tui";
 import { COMMAND_TOKEN_CATALOGS, foldCommandToken, getLocale, LOCALES, t } from "@oh-my-pi/pi-utils/i18n";
 import { entryProvenance } from "../config/entry-provenance";
 import type { Settings } from "../config/settings";
-import { type ControlActor, runAsControlCommand } from "../control/actor";
+import { currentControlActor, runAsControlCommand } from "../control/actor";
 import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
-import type { AutocompleteItem } from "../autocomplete/autocomplete";
+import type { AutocompleteItem, SlashCommand } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
+import { reportTextView } from "../modes/controllers/command-views";
+import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
-import type { AgentViewSession } from "../session/agent-session-handle";
-import { dispatchFocusedAgentCommand } from "./focused-agent-command";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import { CHRONICLER_SLASH_COMMAND } from "./builtin-chronicler";
 import {
 	buildArgumentCompletions,
+	buildVerbCompletions,
+	buildCompactArgumentCompletions,
+	buildCompactInlineHint,
 	buildDirectoryArgumentCompletions,
 	buildEffortArgumentCompletions,
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
+	buildReloadArgumentCompletions,
+	buildModelRoleCompletions,
+	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
@@ -30,6 +35,7 @@ import { SPAWN_COMMAND } from "./builtin-agent-launcher";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { parseSlashCommand } from "./helpers/parse";
+import { isSubagentCommand } from "./subagent-commands";
 import type {
 	AcpBuiltinSlashCommandResult,
 	BuiltinSlashCommand,
@@ -45,8 +51,8 @@ export type { BuiltinSlashCommand, SubcommandDef } from "./types";
 /** TUI-specific runtime accepted by `executeBuiltinSlashCommand`. */
 export type BuiltinSlashCommandRuntime = TuiSlashCommandRuntime;
 
-export interface TuiBuiltinSlashCommand extends BuiltinSlashCommand {
-	displayName?: SlashCommand["displayName"];
+export interface TuiBuiltinSlashCommand
+	extends BuiltinSlashCommand, Pick<SlashCommand, "displayName" | "runInline" | "getInlineArgumentCompletions"> {
 	getArgumentCompletions?: (
 		prefix: string,
 		session?: AgentSession,
@@ -161,6 +167,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		hiddenAliases: command.hiddenAliases,
 		tags: command.tags,
 		allowArgs: command.allowArgs === true,
+		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
 			return command.description;
@@ -183,63 +190,89 @@ function materializeTuiBuiltinSlashCommand(
 	cmd: BuiltinSlashCommand,
 	runtime?: TuiSlashCommandRuntime,
 ): TuiBuiltinSlashCommand {
-	const materialized: TuiBuiltinSlashCommand = {
-		...cmd,
-		get description() {
-			return cmd.description;
-		},
-		get inlineHint() {
-			return cmd.inlineHint;
-		},
-	};
-	const inlineHint = cmd.inlineHint ? (text: string) => (text.trim() ? null : (cmd.inlineHint ?? null)) : undefined;
-	const customCompletions = cmd.getTuiArgumentCompletions;
-	if (customCompletions) {
-		materialized.getArgumentCompletions = prefix => customCompletions(prefix, runtime);
-		materialized.getInlineHint =
-			cmd.getTuiInlineHint ??
-			(cmd.subcommands
-				? buildSubcommandInlineHint(cmd.subcommands, { optional: cmd.subcommandOptional })
-				: inlineHint);
-	} else if (cmd.subcommands) {
-		const subcommands = cmd.subcommands;
-		// `/effort` narrows its declarative list to the viewed session.
-		if (runtime && cmd.name === "effort") {
-			materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
-			materialized.getInlineHint = buildEffortInlineHint(runtime);
-		} else {
-			const options = { optional: cmd.subcommandOptional, runtime };
-			materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
-			materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
-		}
-	} else if (cmd.name === "move") {
-		materialized.getArgumentCompletions = buildDirectoryArgumentCompletions();
-		if (inlineHint) materialized.getInlineHint = inlineHint;
-	} else if (cmd.name === "local" && runtime) {
-		materialized.getArgumentCompletions = buildLocalFileArgumentCompletions(runtime);
-		if (inlineHint) materialized.getInlineHint = inlineHint;
-	} else if (inlineHint) {
-		materialized.getInlineHint = inlineHint;
+	const materialized: TuiBuiltinSlashCommand = { ...cmd };
+	const { subcommands, inlineHint } = cmd;
+	// Narrow dynamic lists to values available in the current session.
+	if (subcommands && runtime && cmd.name === "effort") {
+		materialized.getArgumentCompletions = buildEffortArgumentCompletions(runtime);
+		materialized.getInlineHint = buildEffortInlineHint(runtime);
+	} else if (subcommands && runtime && cmd.name === "compact") {
+		materialized.getArgumentCompletions = buildCompactArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildCompactInlineHint(subcommands, runtime);
+	} else if (subcommands && runtime && cmd.name === "reload") {
+		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
+	} else if (subcommands) {
+		const options = { optional: cmd.subcommandOptional, runtime };
+		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
+		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
+	} else {
+		const complete =
+			cmd.name === "move"
+				? buildDirectoryArgumentCompletions()
+				: runtime && cmd.name === "local"
+					? buildLocalFileArgumentCompletions(runtime)
+					: runtime && cmd.modelArgument
+						? buildModelRoleCompletions(runtime)
+						: undefined;
+		if (complete) materialized.getArgumentCompletions = complete;
+		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
 	}
+	const customCompletions = cmd.getTuiArgumentCompletions;
+	if (customCompletions) materialized.getArgumentCompletions = prefix => customCompletions(prefix, runtime);
+	if (cmd.getTuiInlineHint) materialized.getInlineHint = cmd.getTuiInlineHint;
 	if (runtime && cmd.getTuiAutocompleteDescription) {
 		materialized.getAutocompleteDescription = () => cmd.getTuiAutocompleteDescription?.(runtime);
 	}
 	return materialized;
 }
 
-/**
- * Materialized builtin slash commands with completion functions derived from
- * declarative subcommand/hint definitions.
- */
+/** Builtin slash commands with completion functions derived from their declarative definitions. */
 export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<TuiBuiltinSlashCommand> = BUILTIN_SLASH_COMMAND_DEFS.map(cmd =>
 	materializeTuiBuiltinSlashCommand(cmd),
 );
 
-export function buildTuiBuiltinSlashCommands(runtime?: TuiSlashCommandRuntime): ReadonlyArray<TuiBuiltinSlashCommand> {
+/** Both the picker and dispatch draw from these exact, finite choices. */
+function inlineArgumentCompleter(command: SlashCommandSpec, runtime: TuiSlashCommandRuntime) {
+	if (command.inlineArgumentCompleter) return command.inlineArgumentCompleter(runtime);
+	const reviewed = command.subcommands?.filter(sub => sub.inline);
+	return reviewed?.length ? buildVerbCompletions(reviewed) : undefined;
+}
+
+export function buildTuiBuiltinSlashCommands(
+	runtime: TuiSlashCommandRuntime,
+	runInline?: (name: string, argument?: string) => void,
+): ReadonlyArray<TuiBuiltinSlashCommand> {
 	const { presentations } = BUILTIN_TUI_TOKENS.get(getLocale())!;
 	return BUILTIN_SLASH_COMMAND_DEFS.map(cmd => {
-		const command = materializeTuiBuiltinSlashCommand(cmd, runtime);
-		return Object.assign(command, presentations.get(cmd.name));
+		const item = Object.assign(materializeTuiBuiltinSlashCommand(cmd, runtime), presentations.get(cmd.name));
+		const spec = BUILTIN_SLASH_COMMAND_LOOKUP.get(cmd.name)!;
+		if (runInline && spec.inline) {
+			item.runInline = () => runInline(cmd.name);
+			const complete = inlineArgumentCompleter(spec, runtime);
+			if (complete) {
+				item.getInlineArgumentCompletions = prefix => {
+					const { ctx } = runtime;
+					if (ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[cmd.name]) return null;
+					const choices = complete(prefix);
+					if (!choices) return null;
+					const focused = ctx.focusedAgentId && !ctx.approvalOwnsComposer;
+					const rows: AutocompleteItem[] = [];
+					for (const choice of choices) {
+						const argument = choice.value.trimEnd();
+						if (focused && !isSubagentCommand(cmd.name, argument)) continue;
+						rows.push({
+							value: argument,
+							label: choice.label,
+							description: choice.description,
+							inlineAction: { accept: "pick", run: () => runInline(cmd.name, argument) },
+						});
+					}
+					return rows.length ? rows : null;
+				};
+			}
+		}
+		return item;
 	});
 }
 
@@ -249,6 +282,20 @@ export function buildTuiBuiltinSlashCommands(runtime?: TuiSlashCommandRuntime): 
  * ACP dispatcher requires `handle` and skips TUI-only entries.
  */
 export const BUILTIN_SLASH_COMMANDS_INTERNAL: ReadonlyArray<SlashCommandSpec> = BUILTIN_SLASH_COMMAND_REGISTRY;
+/**
+ * All names (primary + aliases) that are reserved by ACP builtins. Used to
+ * filter out extension commands that would shadow a builtin or its alias at
+ * dispatch time (e.g. `switch` is a hidden alias for `/model`, so an extension
+ * registering `switch` would appear in the palette but execute the builtin).
+ */
+export const ACP_BUILTIN_RESERVED_NAMES: ReadonlySet<string> = new Set(
+	BUILTIN_SLASH_COMMANDS_INTERNAL.filter(c => c.handle !== undefined).flatMap(c => [
+		c.name,
+		...(c.aliases ?? []),
+		...(c.hiddenAliases ?? []),
+	]),
+);
+
 /**
  * Dispatch a slash command in ACP/text mode. Returns:
  * - `false` when no builtin matched (or matched a TUI-only entry); the caller
@@ -281,87 +328,97 @@ export async function executeAcpBuiltinSlashCommand(
 export async function executeBuiltinSlashCommand(
 	text: string,
 	runtime: BuiltinSlashCommandRuntime,
-	commandActor?: ControlActor,
-	focusedTarget?: AgentViewSession,
+	target: "main" | "focused" = "main",
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
-	if (!parsed) return false;
+	return parsed ? runAsControlCommand(currentControlActor(), () => dispatchBuiltinSlashCommand(parsed, runtime, target)) : false;
+}
 
+/** Dispatch a picked command without interpreting an editor string as an invocation. */
+export function executeInlineBuiltinSlashCommand(
+	name: string,
+	args: string,
+	ctx: InteractiveModeContext,
+	target: "main" | "focused",
+): Promise<string | boolean> {
+	return dispatchBuiltinSlashCommand(
+		{ name, args, text: args ? `/${name} ${args}` : `/${name}` },
+		{ ctx, inline: true },
+		target,
+	);
+}
+
+async function dispatchBuiltinSlashCommand(
+	parsed: ParsedSlashCommand,
+	runtime: BuiltinSlashCommandRuntime,
+	target: "main" | "focused",
+): Promise<string | boolean> {
 	const command = resolveTuiBuiltinName(parsed.name);
 	if (!command) return false;
-	if (parsed.args.length > 0 && !command.allowArgs) {
-		return false;
+	if (parsed.args.length > 0 && !command.allowArgs) return false;
+	if (runtime.inline) {
+		if (!command.inline || command.name !== parsed.name) return false;
+		if (parsed.args) {
+			const choices = inlineArgumentCompleter(command, runtime)?.(parsed.args);
+			if (!choices?.some(choice => choice.value.trimEnd() === parsed.args)) return false;
+		}
 	}
+	const focused = target === "focused";
+	if (focused && !isSubagentCommand(command.name, parsed.args)) return false;
 	// Collab guests run a read-mostly replica: session-mutating builtins are
 	// host-only; the allowlist covers purely local/read-only commands.
 	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
 		runtime.ctx.showStatus(t("commands.registry.hostOnly", { command: command.name }));
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(
+				runtime.ctx.composer,
+				runtime.input?.richText ?? parsed.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
 		} else {
 			clearSubmittedText(runtime);
 		}
 		return true;
 	}
-	if (focusedTarget) {
-		const restoreInput = () => {
-			if (runtime.draftDetached && runtime.ctx.viewSession === focusedTarget) {
-				restoreDetachedDraft(runtime.ctx.composer, text, runtime.input?.images, runtime.input?.imageLinks);
-			}
-		};
-		const execution = await dispatchFocusedAgentCommand(focusedTarget, text, commandActor, runtime.input?.images);
-		if (!execution?.result) {
-			restoreInput();
-			runtime.ctx.showError(t("overlays.input_controller.focused_unavailable"));
-			return true;
-		}
-		const { result, output } = execution;
-		if ("consumed" in result && result.failed) {
-			restoreInput();
-			runtime.ctx.showError(output.join("\n") || t("overlays.input_controller.focused_unavailable"));
-			return true;
-		}
-		clearSubmittedText(runtime);
-		for (const line of output) runtime.ctx.showStatus(line);
-		return "prompt" in result ? result.prompt : true;
-	}
-	const { handleTui, handle } = command;
-	if (handleTui) {
-		const result = commandActor
-			? await runAsControlCommand(commandActor, async () => handleTui(parsed, runtime))
-			: await handleTui(parsed, runtime);
-		if (result && typeof result === "object" && "prompt" in result) return result.prompt;
-		return true;
-	}
-	if (handle) {
-		// No TUI-specific override → adapt the ACP/text-mode `handle` to the
-		// TUI by routing `runtime.output` through `ctx.showStatus`, clearing
-		// the editor after the call, and reusing the active session's plugin
-		// reload pipeline. Spec authors get a single body usable from either
-		// dispatcher without forcing every TUI test to construct the full
-		// `SlashCommandRuntime` shape.
+	// A focused view runs the same handler as main; session-scoped handlers act on the viewed session.
+	if (command.handleTui) return promptOrConsumed(await command.handleTui(parsed, runtime));
+	if (command.handle) {
+		// No TUI-specific override: adapt the text-mode `handle`, routing output
+		// through `ctx.showStatus` and clearing the editor after the call.
 		const ctx = runtime.ctx;
-		const adapted: SlashCommandRuntime = {
-			session: ctx.session,
-			sessionManager: ctx.sessionManager,
-			settings: ctx.settings,
-			cwd: ctx.sessionManager.getCwd(),
-			output: (text: string) => {
-				ctx.showStatus(text);
-			},
-			refreshCommands: () => ctx.refreshSlashCommandState(),
-			reloadPlugins: () => reloadTuiPluginState(ctx),
-			notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
-		};
-		const result = commandActor
-			? await runAsControlCommand(commandActor, async () => handle(parsed, adapted))
-			: await handle(parsed, adapted);
+		const session = focused ? ctx.commandSession() : ctx.session;
+		const result = session && (await command.handle(parsed, buildTuiSlashCommandRuntime(ctx, session)));
 		clearSubmittedText(runtime);
-		if (result && typeof result === "object" && "prompt" in result) return result.prompt;
-		return true;
+		return promptOrConsumed(result);
 	}
 	return false;
+}
+
+/**
+ * Adapt a builtin's text-mode `handle` to the interactive TUI: output goes to a
+ * status line (or a titled report panel via `runtime.report`) and the runtime
+ * resolves the session facts from `session`.
+ */
+function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: AgentSession): SlashCommandRuntime {
+	const { sessionManager, settings } = session;
+	return {
+		session,
+		sessionManager,
+		settings,
+		cwd: sessionManager.getCwd(),
+		output: (text, ...status) => ctx.showStatus(text, ...status),
+		warn: text => ctx.showWarning(text),
+		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
+		refreshCommands: () => ctx.refreshSlashCommandState(),
+		reloadPlugins: () => reloadTuiPluginState(ctx),
+		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
+	};
+}
+
+function promptOrConsumed(result: SlashCommandResult | void): string | true {
+	return result && "prompt" in result ? result.prompt : true;
 }
 
 /** One argument completion offered to a host without a terminal. */

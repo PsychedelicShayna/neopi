@@ -19,8 +19,8 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 | Field         | Type             | Required | Description                                                                                                                                          |
 | ------------- | ---------------- | -------: | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `text`        | `string`         |      Yes | Text to synthesize. Must be `1..15000` JavaScript string characters.                                                                                 |
-| `voice_id`    | `string`         |       No | Cloud voice id. Defaults: xAI `eve`, AssemblyAI `aai-kyla`, ElevenLabs George (`JBFqnCBsd6RMkjVDRZzb`), Soniox `Adrian`; OpenAI-compatible speech forwards it only when explicitly set. Local synthesis uses `tts.localVoice` instead. |
-| `language`    | `string`         |       No | Speech language. When omitted, xAI sends `auto`, AssemblyAI and ElevenLabs send none, and Soniox sends `en` (it requires one). Ignored by local and OpenAI-compatible speech. |
+| `voice_id`    | `string`         |       No | Cloud voice id. Omitted: the model's configured `voice`, else xAI's `eve`; OpenAI-compatible speech without either sends no voice. Local synthesis uses `tts.localVoice` instead. |
+| `language`    | `string`         |       No | Speech language for xAI; omitted sends `auto` (auto-detect). Ignored by local and OpenAI-compatible speech.                                         |
 | `output_path` | `string`         |      Yes | Destination resolved relative to session cwd. Case-insensitive `.wav` requests WAV; any other suffix requests MP3.                                   |
 | `sample_rate` | `number.integer` |       No | Sample-rate override for every cloud backend except OpenAI-compatible speech; each validates its supported rates. Ignored by local speech.            |
 | `bit_rate`    | `number.integer` |       No | MP3 bit-rate override for every cloud backend except OpenAI-compatible speech. Ignored by local speech.                                               |
@@ -30,7 +30,7 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 - Success returns one text block and `details = { bytes, voiceId, codec, backend }`.
    - Cloud: `Saved <bytes> bytes to <path> (model=<provider>/<model>, voice=<voice>, codec=<codec>, cost=$<usd>).`; `cost` appears when the catalog prices the call.
    - Local: names the actual WAV path, `<model>/<voice>`, sample rate, and any container substitution.
-   - `backend` is `"local-inference"` or the cloud API: `"xai-tts"`, `"openai-speech"`, `"assemblyai-tts"`, `"elevenlabs-tts"` or `"soniox-tts"`.
+   - `backend` is `"local-inference"`, `"xai-tts"`, `"openai-speech"`, or `"xiaomi-tts"`.
 - No matching speech model, exhaustion of missing-key/HTTP failures, or a `null` local-worker response returns `isError: true` with one text block and no `details`.
 - Other exceptions, caller cancellation, and transport timeouts propagate.
 
@@ -42,21 +42,22 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 4. Try candidates sequentially:
    - `local-inference` splits text with the local boundary ladder, calls the worker for each segment with the selected model id, `tts.localVoice`, and `tts.localSpeed`, joins the PCM in order, and writes PCM16 WAV. File generation has no playback deadline, so it does not insert pacing delays. Per-call voice, language, sample rate, and bit rate are ignored.
    - `xai-tts` calls the selected model's `<baseUrl>/tts` through the model-registry credential resolver. It sends text, voice, and `language` (`auto` when the caller gives none), and an explicit `output_format` only when WAV or non-default sample/MP3 bit rates require it.
-   - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is sent only when explicitly supplied. This includes compatible providers such as DeepInfra, not just OpenAI.
-   - `assemblyai-tts`, `elevenlabs-tts` and `soniox-tts` call their provider's REST synthesis endpoint. WAV is PCM16 (raw PCM is wrapped), and each reports the billed characters or generated seconds, priced from the catalog.
-5. Missing API keys, provider HTTP errors and a transport's validation error (an unsupported codec, sample rate or bit rate) advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
+   - `openai-speech` calls the selected model's `<baseUrl>/audio/speech` with `{ model, input, response_format, voice? }`; voice is `voice_id`, else the model's configured `voice`, else omitted. This includes compatible providers such as DeepInfra, not just OpenAI.
+   - `xiaomi-tts` posts Xiaomi MiMo's TTS request to `<baseUrl>/chat/completions`: the text as an `assistant` message, `instructions` as a leading `user` message when given, and `{ format, voice? }` under `audio`; the reply carries base64 audio at `choices[0].message.audio.data`.
+   - A cloud model whose `speechFormats` lacks the requested codec is asked for the other one (MP3 ↔ WAV) and the result goes to the sibling path with that extension; a model that returns neither is recorded as a failure and skipped.
+5. Missing API keys and provider HTTP errors advance to the next candidate. A local `null` response returns its error immediately; other failures do not trigger fallback.
 
 ## Modes / Variants
 
 - Local: Phonon 31M on-device inference (native omp-natives runtime, English only, 24 kHz); always WAV/PCM16. Model weights (~68 MB) may need downloading before local inference can run.
 - xAI: Grok Voice cloud synthesis; MP3 or WAV.
 - OpenAI-compatible speech: selected cloud model and endpoint; MP3 or WAV.
-- AssemblyAI, ElevenLabs and Soniox: MP3 or WAV; per-model text limits are enforced by the provider (AssemblyAI and Soniox 5,000 characters; ElevenLabs 5,000 for v3 up to 100,000 for v4).
+- Xiaomi (`xiaomi-tts`): MiMo TTS preset voices; MP3 or WAV.
 - Legacy `providers.tts` values (`local`, `xai`, `deepinfra`) migrate to speech-role selectors on settings load. `providers.tts` and `tts.localModel` are removed; local model selection now comes from the speech role.
 
 ## Side Effects
 
-- Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local for a non-WAV destination.
+- Filesystem: writes the destination, or a sibling `.wav` when the chain reaches local (or a WAV-only cloud model) for a non-WAV destination, or a sibling `.mp3` when an MP3-only cloud model serves a `.wav` destination.
 - Network: cloud synthesis calls the selected endpoint; local model loading may download/cache weights.
 - Session state: reads cwd, model registry, session id, speech-role settings, `tts.localVoice`, and `tts.localSpeed`.
 - Cancellation: cloud requests combine the caller signal with a 60-second timeout; local synthesis receives the caller signal.
@@ -82,43 +83,4 @@ The SDK registers this write-approved custom tool when `speechgen.enabled=true` 
 
 - No local MP3 encoder is bundled. A local request for `speech.mp3` writes `speech.wav` and reports the substitution.
 - There is no per-call model selector. Configure the speech role and fallback chain; local voice selection remains a setting.
-
-## Paced local playback
-
-Choose `local/kokoro-paced` for the speech role, or run
-`npi say --model kokoro-paced --file notes.md`. The original `local/kokoro`
-remains the default and keeps its existing spoken-reply and `say` behavior.
-Paced playback measures synthesis time and PCM duration for every segment.
-It waits until queued audio has only the predicted synthesis time plus the
-safety margin left, then starts the next segment. Estimates learn within the
-process across utterances; they are not persisted across restarts.
-
-Settings appear under Providers / Services:
-
-| Setting | Default | Effect |
-|---|---|---|
-| `tts.pacing` | `true` | Enable idle intervals for the explicitly selected paced engine. |
-| `tts.pacingMarginMs` | `350` | Extra time before the next playback deadline. Increase for a busy machine. |
-| `tts.pacingThreads` | `0` | ONNX intra-op threads for the paced engine. Zero preserves the runtime default; try two to reduce contention. |
-| `tts.segmentMinChars` | `80` | Preferred minimum after the first segment. |
-| `tts.segmentMaxChars` | `240` | Later segment target, clamped to 40–280 characters. |
-| `tts.segmentFirstChars` | `80` | Short first segment target. |
-| `tts.segmentMaxWords` | `40` | Word-count fallback for long clauses. |
-| `tts.segmentSentences` | `true` | Prefer full-stop sentence endings first. |
-| `tts.segmentCommas` | `true` | Prefer commas after sentence endings. |
-| `tts.segmentConjunctions` | `true` | Next prefer a cut before `and`, `or`, or `because`. |
-| `tts.segmentPunctuation` | `true` | Next try `: ; ! ?` and closing quotes/parentheses. |
-| `tts.segmentEllipsis` | `true` | Treat a run of dots as one sentence ending. |
-
-The last fallback is a word boundary. Closed quoted and parenthesized clauses
-stay together, so a long enclosed clause can exceed the length target.
-These segmentation settings also apply to the local `tts` tool's WAV output.
-The old engine's streaming splitter does not use them.
-
-Thinking speech already has an opt-in setting. `speech.mode=all` speaks text
-and thinking blocks; the default `assistant` speaks text only. Speech itself
-remains off until `speech.enabled=true`.
-
-Pacing cannot guarantee uninterrupted output when synthesis takes longer than
-the available audio, the machine stalls unexpectedly, or the model has not
-yet supplied the next text segment. Such delays never reorder or overlap audio.
+- `speech.enabled` (vocalizer) stays on local Phonon unless `speech.cloud` is on. With it on, an explicitly configured cloud model first in the role chain speaks each segment as WAV (models whose `speechFormats` lack `wav` are skipped). A failing model is dropped for the rest of the utterance; one that fails with a missing key, a 4xx other than 408/425/429, or audio that is not decodable WAV is skipped for five minutes. Cloud segments use the model's configured `voice` and the provider's default rate; `speech.voice` and `speech.speed` apply to local synthesis only. Audio from a fallback model with another sample rate is resampled to the utterance's first rate, and a warning is logged when every model in the chain failed.

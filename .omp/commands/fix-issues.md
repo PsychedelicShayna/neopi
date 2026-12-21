@@ -56,9 +56,41 @@ Create an ovnfs checkout from fetched `origin/nightly` following
 
 ### d. Commit and file
 
-Commit each logical fix with `Fixes #<N>`, signed and attributed per
-`docs/agents/policy.md`. Push and file the PR into `nightly`. Follow policy for
-review, delivery and checkout cleanup.
+git -C "$MAIN" fetch origin main
+git -C "$MAIN" worktree add -B "fix/issue-<N>" "$WT" origin/main
+```
+
+Branch: `fix/issue-<N>`; `fix/issue-<N>-<slug>` for multiple fixes. Worktree path follows `pr_checkout` convention.
+
+### d. Symlink artifacts
+
+Before any worktree build/test, use absolute paths:
+
+```bash
+cd "$WT"
+ln -snf "$MAIN/target"       "$WT/target"
+# Install worktree-local deps (hoisted @oh-my-pi/* links must resolve into $WT/packages/*)
+# and run root prepare (viewer.generated.json, extension.generated.json).
+bun install --frozen-lockfile
+
+# Only the .node binaries are expensive to rebuild. The rest of
+# packages/natives/native/ is tracked by git, so folder-level symlinks would
+# shadow real source files and break the fix.
+for f in "$MAIN"/packages/natives/native/*.node; do
+  [ -e "$f" ] && ln -snf "$f" "$WT/packages/natives/native/"
+done
+```
+
+NEVER symlink `$MAIN/node_modules` (workspace links resolve into `$MAIN/packages/*`, inherits stale deps, skips `prepare`) or whole `packages/natives/native/` (shadows tracked source).
+
+### e. Fix
+
+1. Move, never copy, failing test from main into same worktree path; remove it from main.
+2. Confirm failure in worktree/current branch.
+3. Fix source, following `AGENTS.md` patterns: root cause, not symptom; no product-code stubs/mocks.
+4. Re-run repro until passing.
+5. If real contract changed, add/adjust adjacent unit/contract tests; run only affected files, never full suite.
+6. `bun fmt` union of edited files.
 
 ### e. Report
 
@@ -81,7 +113,13 @@ After all subagents, print:
 |---|-------|--------|----------------|
 ```
 
-Group retained checkout paths by status, `fixed` first.
+Group worktree paths by status, `fixed` first, for batch `cd`/push.
+
+## Rules
+
+MUST: reproduce on current-cwd `main` before worktree; parallel one-issue subagents; check existing PR first and divert reasonable ones to `review-prs`; symlink `target` and native `*.node` and run `bun install --frozen-lockfile` before worktree builds/tests; conventional commits with body `Fixes #<N>`.
+
+MUST NOT: symlink `node_modules` or entire `packages/natives/native/`; push, open PRs, or comment on issues; ship stubs, product-code mocks, or `TODO: implement` placeholders; expand beyond reported bug into adjacent code smells.
 
 Check for existing PRs before working; do not duplicate their claims. Do not
 publish outside your authority or expand beyond the reported bug.

@@ -1,5 +1,5 @@
-import { THINKING_CHOICES } from "@oh-my-pi/pi-catalog/effort";
-import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
@@ -90,8 +90,9 @@ export class ModelRuleEditor {
 			return;
 		}
 		const models = this.models().filter(item => matchesSelectorPattern(selector, item.selector));
-		const options = THINKING_CHOICES.filter(level => (level !== "off" && kind(selector) !== "exact") ||
-			models.some(item => getSupportedThinkingLevels(item.model).includes(level)));
+		const options = kind(selector) === "exact"
+			? THINKING_EFFORTS.filter(level => models.some(item => getSupportedEfforts(item.model).includes(level)))
+			: THINKING_EFFORTS;
 		const saved = this.source.effortRules.find(rule => rule.selector === selector);
 		this.#draft = { kind: "levels", selector, levels: new EffortToggle(options, saved?.allowed), index: 0 };
 	}

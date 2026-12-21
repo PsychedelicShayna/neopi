@@ -8,7 +8,7 @@ test("sign out rejects stale, hidden and repeated credentials and never acts on 
 	const term = mountOverlay(() => LogoutAccountSelector({
 		provider: "Example", accounts: ["alpha", "beta"].map((label, i) => ({
 			credentialId: i + 1, label, provider: "example", detail: "", type: "oauth", active: i === 0,
-		})), onSelect: account => selected.push(account.credentialId), onCancel() {},
+		})), onSelect: account => selected.push(account.credentialId), onCancel() {}, onOpenConnection() { throw new Error("unexpected connection"); },
 	}));
 	const root = term.surface.layer()[0]!;
 	const path = [root, findKind(root, "picker")!];

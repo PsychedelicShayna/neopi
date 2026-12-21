@@ -36,7 +36,7 @@ provider "opencode-go" {
 		// deployment that rejects min_p (#759). Other hosts and Go models
 		// have independent sampling contracts.
 		models "deepseek-v4.1-flash" "deepseek-flash" {
-			unsupported-sampling-params "minP"
+			sampling-parameters "temperature" "top_p" "top_k" "presence_penalty" "repetition_penalty" "frequency_penalty"
 		}
 		models "deepseek-v4-pro" "omen-alpha" {
 			shared-prompt-cache #true
@@ -152,6 +152,13 @@ provider "opencode-go" {
 	// Space Bunny publishes low through max, without the generic minimal tier.
 	models "space-bunny-free" {
 		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+	// residue: the gateway's /models row and models.dev publish low/high/max for
+	// the free Savant SKU, so the generic ladder silently downgraded max to
+	// xhigh; high is the gateway's advertised default (issue #22272).
+	models "subq-savant-1.4-free" {
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
 	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
 	models "glm-5" "glm-5.1" {

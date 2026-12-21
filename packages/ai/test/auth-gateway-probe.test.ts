@@ -19,7 +19,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { providerWirePinScope } from "../src/utils/request-receipt";
 import { transportFetch } from "../src/utils/transport-fetch";
 import { withEnv } from "./helpers";
-import { completionsChunks } from "./helpers/factory-droid";
+import { completionsChunks } from "./helpers/sse-capture";
 
 const owner = "fixture-owner-bearer-secret";
 const fixtureBrokerBearer = "fixture-diagnostic-broker";

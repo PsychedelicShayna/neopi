@@ -5,6 +5,7 @@ import { useLiveStatus } from "../data/live";
 import type { TimeRange } from "../types";
 import { useTranslation } from "../i18n";
 import { Segmented } from "../ui";
+import * as statsTheme from "../useSystemTheme";
 import { CloseButton } from "./CloseButton";
 import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
@@ -79,17 +80,8 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					<span className="topbar-hide-narrow">
 						<LiveChip />
 					</span>
-					<Segmented
-						options={RANGE_OPTIONS.map(option => ({
-							...option,
-							label: tr(`range.${option.value}`, option.label),
-							title: tr(`range.title.${option.value}`, option.title),
-						}))}
-						value={range}
-						onChange={onRangeChange}
-						aria-label={tr("shell.time_range", "Time range")}
-					/>
-					<ThemeToggle />
+					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
+					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
 					<CloseButton />
 				</div>
 				{progress !== undefined && (

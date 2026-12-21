@@ -6,8 +6,9 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { observedRoute } from "../src/session/observed-model-failures";
-import { ModelBrowser } from "@oh-my-pi/pi-tui/overlays/model-browser";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { ModelBrowser } from "../src/ui/overlays/pickers/model-browser";
+import { ModelBrowserState } from "../src/ui/overlays/pickers/model-browser-state";
+import { mountLayer } from "./helpers/layer-terminal";
 import { sessionModelAvailability } from "../src/config/model-availability";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import { cfgRetryEnabled, cfgRetryFallbackChains } from "../src/session/settings";
@@ -142,9 +143,14 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 			const reason = registry.observedModelFailures.reasonFor(identity);
 			expect(reason).toContain("[redacted]");
 			expect(reason).not.toContain(fixtureKey);
-			const theme = await getThemeByName("dark");
-			if (!theme) throw new Error("Missing test theme");
-			setThemeInstance(theme);
+			function render(browser: ModelBrowserState): string {
+				const term = mountLayer(() => ModelBrowser({ browser }), { columns: 160, rows: 24 });
+				try {
+					return term.text(160);
+				} finally {
+					term.dispose();
+				}
+			}
 			const source = createModelBrowserSource(
 				settings,
 				undefined,
@@ -152,14 +158,14 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 				registry,
 				sessionModelAvailability(session),
 			);
-			const browser = new ModelBrowser(source);
+			const browser = new ModelBrowserState(source);
 			const selector = `${model.provider}/${model.id}`;
 			browser.setMruOrder([selector]);
 			browser.setItems([{ provider: model.provider, id, model, selector }]);
-			expect(browser.render(160).join("\n")).toContain("[redacted]");
+			expect(render(browser)).toContain("[redacted]");
 			browser.setQuery(id);
-			expect(browser.render(160).join("\n")).toContain("[redacted]");
-			expect(browser.getSelected()?.selector).toBe(selector);
+			expect(render(browser)).toContain("[redacted]");
+			expect(browser.selected()?.selector).toBe(selector);
 			cfgRetryEnabled.override(settings, true);
 			cfgRetryFallbackChains.override(settings, { [selector]: [`${provider}/${fallbackId}`] });
 			postedModels.length = 0;
@@ -170,7 +176,7 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 			cfgRetryEnabled.override(settings, false);
 			const fallbackReason = registry.observedModelFailures.reasonFor(identity);
 			expect(fallbackReason).toContain(rejection);
-			expect(browser.render(160).join("\n")).toContain(rejection);
+			expect(render(browser)).toContain(rejection);
 			await session.setModelTemporary({ ...model, headers: { Authorization: `Bearer ${headerKey}` } });
 			await session.prompt("Try a custom authorization header");
 			await session.waitForIdle();
@@ -186,14 +192,14 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 			await session.setModelTemporary(model);
 			activeKey = "fixture-other-account";
 			auth.keys.setRuntime(provider, activeKey);
-			expect(browser.render(160).join("\n")).not.toContain(rejection);
-			const reopened = new ModelBrowser(source);
+			expect(render(browser)).not.toContain(rejection);
+			const reopened = new ModelBrowserState(source);
 			reopened.setItems([{ provider, id, model, selector }]);
-			expect(reopened.render(160).join("\n")).not.toContain(rejection);
+			expect(render(reopened)).not.toContain(rejection);
 			await session.prompt("Try the other account");
 			await session.waitForIdle();
 			expect(registry.observedModelFailures.reasonFor(identity)).toBe(fallbackReason);
-			expect(browser.render(160).join("\n")).not.toContain("[redacted]");
+			expect(render(browser)).not.toContain("[redacted]");
 			activeKey = fixtureKey;
 			auth.keys.setRuntime(provider, fixtureKey);
 			emptyResponse = true;
@@ -211,7 +217,7 @@ test("shows a terminal provider failure in Recent and search, then clears it on 
 					}),
 				]);
 				expect(registry.observedModelFailures.reasonFor(identity)).toBeUndefined();
-				expect(browser.render(160).join("\n")).not.toContain("[redacted]");
+				expect(render(browser)).not.toContain("[redacted]");
 			} finally {
 				release.resolve();
 				await prompting;

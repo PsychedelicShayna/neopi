@@ -1,22 +1,14 @@
 import { LocalizedText, useTranslation, useLocale } from "../i18n";
-import type { Locale, Translation } from "../types";
 import { ArrowUpRight, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { getRecentErrors } from "../api";
 import { BarList } from "../charts";
 import { modelKey } from "../data/colors";
-import {
-	formatCompact,
-	formatFolder,
-	formatInteger,
-	formatMessageCost,
-	formatRelativeTime,
-	formatTimestamp,
-} from "../data/formatters";
+import { formatCompact, formatFolder, formatInteger, formatRelativeTime, formatTimestamp } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
 import { type ErrorGroupView, errorSignature, groupErrorsBySignature } from "../data/view-models";
-import type { MessageStats, TimeRange } from "../types";
+import type { Locale, MessageStats, TimeRange } from "../types";
 import {
 	Card,
 	type Column,
@@ -32,6 +24,7 @@ import {
 	Table,
 	TableSkeleton,
 } from "../ui";
+import { REQUEST_COST_COLUMN, RequestTable } from "../ui/RequestTable";
 import "./errors.css";
 
 export interface ErrorsRouteProps {
@@ -46,7 +39,6 @@ const LOAD_STEPS = [50, 200, 1_000] as const;
 export function ErrorsRoute({ active, range, onRequestClick }: ErrorsRouteProps) {
 	const locale = useLocale();
 	const tr = useTranslation();
-	const localizedFailureColumns = useMemo(() => failureColumns(locale, tr), [locale, tr]);
 	const [step, setStep] = useState(0);
 	const limit = LOAD_STEPS[step];
 	const errors = useQuery(["errors", range, limit], ({ signal }) => getRecentErrors(range, limit, signal), {
@@ -338,23 +330,12 @@ export function ErrorsRoute({ active, range, onRequestClick }: ErrorsRouteProps)
 					}
 				>
 					{() => (
-						<Table
+						<RequestTable
 							rows={filtered}
-							rowKey={row => row.id ?? `${row.sessionFile}:${row.entryId}`}
-							onRowClick={row => row.id !== undefined && onRequestClick(row.id)}
-							columns={localizedFailureColumns}
-							initialSort={{ key: "time", dir: "desc" }}
+							columns={FAILURE_COLUMNS}
 							limit={50}
-							dense
-							empty={
-								<EmptyState
-									title={tr("pages.errors.no_failures_match", "No failures match")}
-									hint={tr(
-										"pages.errors.clear_the_search_or_the_selected_filters",
-										"Clear the search or the selected filters.",
-									)}
-								/>
-							}
+							empty={<EmptyState title="No failures match" hint="Clear the search or the selected filters." />}
+							onRequestClick={onRequestClick}
 						/>
 					)}
 				</QueryView>
@@ -445,60 +426,50 @@ function SignatureDetail({ group, onRequestClick }: { group: ErrorGroupView; onR
 	);
 }
 
-function failureColumns(locale: Locale, tr: Translation): readonly Column<MessageStats>[] {
-	return [
-		{
-			key: "time",
-			header: <LocalizedText messageKey="pages.errors.when" english={"When"} />,
-			width: 120,
-			sort: row => row.timestamp,
-			render: row => (
-				<span className="muted" title={formatTimestamp(row.timestamp, locale)}>
-					{formatRelativeTime(row.timestamp, locale)}
-				</span>
-			),
-		},
-		{
-			key: "model",
-			header: <LocalizedText messageKey="pages.errors.model" english={"Model"} />,
-			sort: row => row.model,
-			render: row => <LabelCell primary={<span className="mono">{row.model}</span>} secondary={row.provider} />,
-		},
-		{
-			key: "error",
-			header: "Error",
-			sort: row => row.errorMessage ?? "",
-			render: row => (
-				<span className="errors-message" title={row.errorMessage ?? undefined}>
-					{row.errorMessage ?? <LocalizedText messageKey="pages.errors.unknown_error" english={"Unknown error"} />}
-				</span>
-			),
-		},
-		{
-			key: "project",
-			header: <LocalizedText messageKey="pages.errors.project" english={"Project"} />,
-			sort: row => row.folder,
-			render: row => (
-				<span className="mono muted" title={row.folder}>
-					{formatFolder(row.folder, tr)}
-				</span>
-			),
-		},
-		{
-			key: "tokens",
-			header: "Tokens",
-			align: "right",
-			sort: row => row.usage.totalTokens,
-			render: row => <span className="num">{formatInteger(row.usage.totalTokens)}</span>,
-		},
-		{
-			key: "cost",
-			header: <LocalizedText messageKey="pages.errors.cost" english={"Cost"} />,
-			title: "API-equivalent estimate",
-			titleKey: "pages.errors.api_equivalent_estimate",
-			align: "right",
-			sort: row => row.usage.cost.total,
-			render: row => <span className="num">{formatMessageCost(row, 4)}</span>,
-		},
-	];
-}
+const FAILURE_COLUMNS: readonly Column<MessageStats>[] = [
+	{
+		key: "time",
+		header: "When",
+		width: 120,
+		sort: row => row.timestamp,
+		render: row => (
+			<span className="muted" title={formatTimestamp(row.timestamp)}>
+				{formatRelativeTime(row.timestamp)}
+			</span>
+		),
+	},
+	{
+		key: "model",
+		header: "Model",
+		sort: row => row.model,
+		render: row => <LabelCell primary={<span className="mono">{row.model}</span>} secondary={row.provider} />,
+	},
+	{
+		key: "error",
+		header: "Error",
+		sort: row => row.errorMessage ?? "",
+		render: row => (
+			<span className="errors-message" title={row.errorMessage ?? undefined}>
+				{row.errorMessage ?? "Unknown error"}
+			</span>
+		),
+	},
+	{
+		key: "project",
+		header: "Project",
+		sort: row => row.folder,
+		render: row => (
+			<span className="mono muted" title={row.folder}>
+				{formatFolder(row.folder)}
+			</span>
+		),
+	},
+	{
+		key: "tokens",
+		header: "Tokens",
+		align: "right",
+		sort: row => row.usage.totalTokens,
+		render: row => <span className="num">{formatInteger(row.usage.totalTokens)}</span>,
+	},
+	REQUEST_COST_COLUMN,
+];

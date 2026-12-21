@@ -3,20 +3,8 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { Model } from "@oh-my-pi/pi-ai";
-import {
-	nativeRendering,
-	nativeSupports,
-	computed,
-	createRoot,
-	getOwner,
-	runWithOwner,
-	type JSXNode,
-	type KeyEvent,
-	onCleanup,
-	signal,
-	type UiEvent,
-	untrack,
-} from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, signal, type UiEvent, untrack } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type {
 	TspKvProps,
 	TspPrefsSection,
@@ -68,6 +56,12 @@ import { MenuKeyReader } from "../../keys/menu-navigation";
 import { MenuSearchField } from "../../keys/menu-search-field";
 import { bindingGlyph } from "../../styles/panels/common";
 import { actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { getOwner } from "@oh-my-pi/pi-tui";
+import { onCleanup } from "@oh-my-pi/pi-tui";
+import { runWithOwner } from "@oh-my-pi/pi-tui";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { nativeSupports } from "@oh-my-pi/pi-tui";
 
 /** One agent with its per-agent settings overrides resolved for display. */
 export interface HubAgent extends AgentDefinitionDraft {
@@ -145,17 +139,26 @@ export interface AgentsPosition {
 	scope: AgentDefinitionScope;
 	selected?: string;
 	scroll: number;
-	filter: ReturnType<MenuSearchField["navigationSnapshot"]>;
+	filter: { value: string; query: string; focused: boolean; cursor: number };
 	document?: DefinitionPosition;
 	rosterFocused: boolean;
 	strip?: Strip;
-	assigning?: { property: PropertyKind; browser: ReturnType<ModelBrowserState["navigationSnapshot"]> };
+	assigning?: { property: PropertyKind; browser: { query: string; value: string; cursor: number; filterFocused: boolean; selected?: string; top: { item: number; lineOffset: number } } };
 }
-export interface AgentsHandle {
+/** What the hub hands its host through {@link AgentsHubProps.ref}. */
+export interface AgentsHubHandle {
+	/** Rediscover agents (the host awaits the first load before showing the hub). */
 	reload(): Promise<void>;
 	position(): AgentsPosition;
 	blocksHistory(): boolean;
+	/**
+	 * The hub's key handler, for the host to route keys from a node that
+	 * outlives the hub's root: the root swaps between a picker and a card
+	 * (pattern input, model browser, create flow), so focus on it goes stale.
+	 */
+	onKey(key: KeyEvent): boolean;
 }
+
 export interface AgentsHubProps {
 	readonly initial?: AgentsPosition;
 	readonly visit?: (page: string) => void;
@@ -164,8 +167,7 @@ export interface AgentsHubProps {
 	readonly rows: () => number;
 	readonly onCancel: () => void;
 	readonly focusPage?: () => void;
-	/** Receives the hub's reload (the host awaits the first load before showing the hub). */
-	readonly ref?: (hub: AgentsHandle) => void;
+	readonly ref?: (hub: AgentsHubHandle) => void;
 }
 
 const SOURCE_LABEL: Record<AgentSource, string> = {
@@ -260,7 +262,6 @@ const isCancel = (key: KeyEvent): boolean => matchesSelectCancel(key);
 export function AgentsHub(props: AgentsHubProps): JSXNode {
 	const { deps } = props;
 	const revision = signal(0);
-	const touch = (): void => revision.update(n => n + 1);
 
 	let allAgents: HubAgent[] = [];
 	let activeEntryId = "source:project";
@@ -338,6 +339,34 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		return row?.kind === "agent" ? row.agent : undefined;
 	};
 
+	// Keep one preview for this selection, not a catalog cache shared between agents or hub opens.
+	let modelPreview:
+		| { agent: HubAgent; revision: number; override?: string; patterns: string; resolved?: string }
+		| undefined;
+	const modelFor = (agent: HubAgent) => {
+		const settingsRevision = deps.browserSource.revision;
+		if (
+			modelPreview?.agent === agent &&
+			modelPreview.revision === settingsRevision &&
+			modelPreview.override === agent.overrideModel
+		)
+			return modelPreview;
+		const patterns = deps.effectiveModelPatterns(agent);
+		modelPreview = {
+			agent,
+			revision: settingsRevision,
+			override: agent.overrideModel,
+			patterns: patterns.join(","),
+			resolved: deps.resolvePatterns(patterns),
+		};
+		return modelPreview;
+	};
+	const touch = (): void => {
+		if (modelPreview && (modelPreview.agent !== selectedAgent() || assigning || editors.length > 0))
+			modelPreview = undefined;
+		revision.set(revision() + 1);
+	};
+
 	const reload = async (): Promise<void> => {
 		if (disposed) return;
 		busy = true;
@@ -365,8 +394,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			buildRows();
 			loadError = error instanceof Error ? error.message : String(error);
 		}
-		busy = false;
-		if (!disposed) touch();
+		modelPreview = undefined;
+		touch();
 	};
 
 	// ─── Settings ───────────────────────────────────────────────────────────
@@ -381,9 +410,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	/** One line on what `property` resolves to now (notices). */
 	const describeProperty = (agent: HubAgent, property: PropertyKind): string => {
 		if (property === "model") {
-			const patterns = deps.effectiveModelPatterns(agent);
-			const resolved = deps.resolvePatterns(patterns);
-			const base = agent.overrideModel ?? (patterns.length > 0 ? patterns.join(",") : "session model");
+			const { patterns, resolved } = modelFor(agent);
+			const base = agent.overrideModel ?? (patterns || "session model");
 			return `${agent.name} model: ${base}${resolved ? ` → ${resolved}` : ""}`;
 		}
 		const pattern =
@@ -679,21 +707,6 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			browser.restoreNavigation(state.assigning.browser);
 		} else if (agent && state.strip) strip = { ...state.strip, agent };
 	};
-	props.ref?.({
-		reload,
-		blocksHistory: () => writing || editors.length > 1 || !!editors.at(-1)?.handle.blocksHistory(),
-		position: () => ({
-			target: deps.historyTarget,
-			scope: scope(),
-			selected: rows[rowIndex] && rowId(rows[rowIndex]!),
-			scroll: listScroll,
-			filter: filter.navigationSnapshot(),
-			rosterFocused,
-			document: editors.at(-1)?.handle.position(),
-			strip: strip ? { ...strip } : undefined,
-			assigning: assigning ? { property: assigning.property, browser: browser.navigationSnapshot() } : undefined,
-		}),
-	});
 
 	const onStripKey = (current: Strip, key: KeyEvent): void => {
 		if (isCancel(key)) return stripBack(current);
@@ -977,13 +990,17 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const action = chip.action;
 		switch (action.kind) {
 			case "toggle":
-				return chip.label === "enable" ? [span("● enable", "success")] : [span("⦸ disable", "dim")];
+				return chip.label === "enable"
+					? [span(`${currentTheme().symbols.symbol("status.enabled")} enable`, "success")]
+					: [span(`${currentTheme().symbols.symbol("status.disabled")} disable`, "dim")];
 			case "property":
 				return [span(action.property, "accent"), span(`: ${propertySummary(agent, action.property)}`, "dim")];
 			case "set": {
 				if (action.property === "model") return [span(chip.label, "warning")];
 				const current = property ? overrideFor(agent, property)?.toLowerCase() : undefined;
-				return current === action.value ? [span(`● ${chip.label}`, "accent")] : [span(chip.label, "muted")];
+				return current === action.value
+					? [span(`${currentTheme().symbols.symbol("status.enabled")} ${chip.label}`, "accent")]
+					: [span(chip.label, "muted")];
 			}
 			case "pick":
 				return [span(chip.label, "accent")];
@@ -1093,9 +1110,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<md text="Create a definition manually or draft it with Author." />,
 			];
 		const agent = row.agent;
-		const patterns = deps.effectiveModelPatterns(agent);
-		const resolved = deps.resolvePatterns(patterns);
-		const model = [patterns.length > 0 ? span(patterns.join(","), "mono") : span("session model", "dim")];
+		const { patterns, resolved } = modelFor(agent);
+		const model = [patterns ? span(patterns, "mono") : span("session model", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "mono success"));
 		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
@@ -1151,7 +1167,10 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			<item
 				key={rowId({ kind: "agent", agent })}
 				label={[
-					agent.disabled ? span("⦸ ", "dim") : span("● ", "success"),
+					span(
+						`${currentTheme().symbols.symbol(agent.disabled ? "status.disabled" : "status.enabled")} `,
+						agent.disabled ? "dim" : "success",
+					),
 					span(agent.name, agent.disabled ? "dim" : "strong"),
 				]}
 				detail={[span(SOURCE_LABEL[agent.source].toLowerCase(), "dim")]}
@@ -1169,9 +1188,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 					<text spans={[span("Select an agent to inspect", "dim")]} />
 				</section>
 			);
-		const patterns = deps.effectiveModelPatterns(agent);
-		const resolved = deps.resolvePatterns(patterns);
-		const model = [patterns.length > 0 ? span(patterns.join(",")) : span("(session model)", "dim")];
+		const { patterns, resolved } = modelFor(agent);
+		const model = [patterns ? span(patterns) : span("(session model)", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "success"));
 		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
@@ -1285,6 +1303,14 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	);
 
 	const cardChildren = (): JSXNode[] => {
+		const entry = activeEntry();
+		const sidebarList = (
+			<list key="scopes" selected={entry.id} shrink={0}>
+				{sidebar.map(item => (
+					<item key={item.id} label={[span(currentTheme().symbols.symbol("status.enabled") + " ", "muted"), span(item.label)]} />
+				))}
+			</list>
+		);
 		let body: JSXNode[];
 		if (assigning) {
 			browser.setFocused(true);
@@ -1390,11 +1416,11 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const agent = selectedAgent();
 		let detail: Extract<AgentsHubBody, { kind: "list" }>["detail"];
 		if (agent) {
-			const patterns = deps.effectiveModelPatterns(agent);
+			const { patterns, resolved } = modelFor(agent);
 			detail = {
 				description: agent.description,
-				patterns: patterns.join(","),
-				resolved: deps.resolvePatterns(patterns),
+				patterns,
+				resolved,
 				prewalk: deps.effectivePrewalkPattern(agent),
 				advisor: deps.effectiveAdvisorPattern(agent),
 				path: agent.filePath ? shortenPath(agent.filePath) : undefined,
@@ -1447,6 +1473,22 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		onSelect: (item: string, event: Extract<UiEvent, { type: "select" }>) => onPick(item, event.key, false),
 		onActivate: (item: string, event: Extract<UiEvent, { type: "activate" }>) => onPick(item, event.key, true),
 	};
+	props.ref?.({
+		reload,
+		onKey,
+		blocksHistory: () => writing || editors.length > 1 || !!editors.at(-1)?.handle.blocksHistory(),
+		position: () => ({
+			target: deps.historyTarget,
+			scope: scope(),
+			selected: rows[rowIndex] && rowId(rows[rowIndex]!),
+			scroll: listScroll,
+			filter: filter.navigationSnapshot(),
+			rosterFocused,
+			document: editors.at(-1)?.handle.position(),
+			strip: strip ? { ...strip } : undefined,
+			assigning: assigning ? { property: assigning.property, browser: browser.navigationSnapshot() } : undefined,
+		}),
+	});
 
 	const prefsSections = (): TspPrefsSection[] => {
 		const sections: TspPrefsSection[] = [{ id: "agents-chrome", title: "Scope", rows: [] }];

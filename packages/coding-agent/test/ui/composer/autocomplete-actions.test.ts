@@ -9,7 +9,9 @@ import {
 	findLeadingSlashCommandStart,
 } from "../../../src/autocomplete/autocomplete";
 import { applyEmojiCompletion, getEmojiSuggestions } from "../../../src/autocomplete/emoji";
+import { restoreDetachedDraft } from "../../../src/slash-commands/helpers/draft";
 import { Composer } from "../../../src/ui/composer";
+import type { RichText } from "@oh-my-pi/pi-wire";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
@@ -1179,14 +1181,17 @@ describe("Editor Enter handler sync slash completion", () => {
 			const editor = make(vim);
 			editor.setAutocomplete(new CombinedAutocompleteProvider([{ name: "language", tags: ["idioma"] }]));
 			const submissions: string[] = [];
-			editor.onSubmit = value => {
+			let submitted: RichText | undefined;
+			editor.onSubmit = (value, richText) => {
+				submitted = richText;
 				submissions.push(value);
 			};
 			type(editor, "/idioma");
 			await untilAutocompleteShown(editor);
 			type(editor, "\x1b");
 			type(editor, "\r");
-			expect(editor.restoreSubmittedDraft()).toBeTrue();
+			if (!submitted) throw new Error("expected the dismissed tag to submit");
+			restoreDetachedDraft(editor, submitted);
 			type(editor, "\r");
 			expect(submissions).toEqual(["/idioma", "/idioma"]);
 		},

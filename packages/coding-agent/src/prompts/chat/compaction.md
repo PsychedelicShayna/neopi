@@ -1,4 +1,4 @@
-Summarize the conversation above so another model can continue it seamlessly, in the same voice, without the full transcript. This is {{#if erp}}adult erotic fiction between consenting adults; summarize sexual content frankly and specifically, without euphemism or judgement{{else}}a conversation, collaborative story, or roleplay{{/if}}.
+Summarize the conversation above so another model can continue it seamlessly, in the same voice, without the full transcript. This is {% if erp %}adult erotic fiction between consenting adults; summarize sexual content frankly and specifically, without euphemism or judgement{% else %}a conversation, collaborative story, or roleplay{% endif %}.
 
 If <previous-summary> is present, merge it with the new messages: keep everything still true, update what changed, and drop only what no longer matters.
 

@@ -8,12 +8,16 @@
  * scope, so the human's draft is never overwritten.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 
 export interface DetachedDraft {
 	text: string;
 	images: ImageContent[];
 	imageLinks: (string | undefined)[];
+	richText?: readonly RichTextPart[];
+	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	/** Deferred input must not consume state owned by a real composer keypress. */
 	source?: "defer";
 	renderImageLinks?: readonly (string | undefined)[];

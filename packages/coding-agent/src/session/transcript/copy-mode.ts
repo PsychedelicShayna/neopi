@@ -11,8 +11,8 @@
  * selection and the sticky column work in terminal cells so wide characters line up as drawn.
  */
 import { compileVimPattern } from "@oh-my-pi/pi-tui/menu-search";
-import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { getSegmenter, sliceByColumn } from "../../utils/text-width";
+import { sliceColumns, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import {
 	bracketObject,
 	charClass,
@@ -31,7 +31,6 @@ import {
 	wordObject,
 } from "../../ui/composer/vim";
 
-const segmenter = getSegmenter();
 
 export type CopyModeMode = "normal" | "visual" | "visual-line" | "visual-block";
 
@@ -928,7 +927,7 @@ export class CopyModeState {
 			const rows: string[] = [];
 			for (let line = from.line; line <= to.line; line++) {
 				const row = this.#lineAt(line);
-				rows.push(sliceByColumn(row, left, Math.min(right, visibleWidth(row)) - left).trimEnd());
+				rows.push(sliceColumns(row, left, Math.min(right, visibleWidth(row))).trimEnd());
 			}
 			text = rows.join("\n");
 			this.#cursor = { line: from.line, col: this.#colAtCell(this.#lineAt(from.line), left) };
@@ -1172,7 +1171,7 @@ export class CopyModeState {
 	/** Start of the grapheme drawn at `cell`, or the last grapheme when the line is shorter. */
 	#colAtCell(text: string, cell: number): number {
 		let width = 0;
-		for (const seg of segmenter.segment(text)) {
+		for (const seg of segmentGraphemes(text)) {
 			width += visibleWidth(seg.segment);
 			if (width > cell) return seg.index;
 		}

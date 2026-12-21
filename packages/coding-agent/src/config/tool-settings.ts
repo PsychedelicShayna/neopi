@@ -15,6 +15,8 @@ const builtinLinks = {
 	debug: "debug.enabled",
 	eval: "eval.js",
 	github: "github.enabled",
+	gitlab: "gitlab.enabled",
+	video_read: "tools.commands",
 	glob: "glob.enabled",
 	grep: "grep.enabled",
 	find: "find.enabled",

@@ -1,4 +1,4 @@
-import { DEFAULT_ENDPOINTER_CONFIG, FloatBuffer, FloatRing, SpeechLevelGate } from "./endpointer";
+import { DEFAULT_SPEECH_LEVEL_CONFIG, FloatBuffer, FloatRing, SpeechLevelGate } from "./endpointer";
 
 export interface KeywordDetector {
 	detect(
@@ -77,7 +77,7 @@ export class WakeRecorder {
 			sensitivity === "normal"
 				? this.#level
 				: new SpeechLevelGate({
-						...DEFAULT_ENDPOINTER_CONFIG,
+						...DEFAULT_SPEECH_LEVEL_CONFIG,
 						minThreshold: sensitivity === "high" ? 0.004 : 0.012,
 						energyRatio: sensitivity === "high" ? 1.75 : 3.5,
 					});

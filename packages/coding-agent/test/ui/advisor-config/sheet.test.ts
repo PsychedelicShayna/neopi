@@ -27,6 +27,7 @@ async function open(aside: boolean, prefs: boolean) {
 				},
 				deps: {
 					effectiveRoster: roster,
+					resolveModel: () => undefined,
 					getAvailableModels: () => [],
 					scopedModels: [],
 					defaultToolNames: new Set(),

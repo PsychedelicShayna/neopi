@@ -15,7 +15,6 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { IrcBus } from "../../src/irc/bus";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { SelectorController } from "../../src/modes/controllers/selector-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
@@ -32,7 +31,7 @@ import type { RestoredQueuedMessage } from "../../src/session/agent-session-type
 import { SessionManager } from "../../src/session/session-manager";
 import { executeBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
 import type { SessionEntriesDelta, SessionRestorableQueue } from "../../src/thread/session-mirror";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
@@ -46,27 +45,21 @@ import { Composer } from "../../src/ui/composer/composer";
 import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { mirrorOf as mirrorOfSession, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-const cleanups: Array<() => unknown> = [];
+const cleanups = useAgentGlobals();
 let settingsState: SettingsTestState | undefined;
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
 	await Settings.init({ inMemory: true });
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
 });
 
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
+afterEach(() => {
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 });
@@ -101,23 +94,8 @@ async function startWorker(): Promise<FocusProbe> {
 	return probe.promise;
 }
 
-/**
- * Wait for a condition fed by another thread (mirror patches, worker-side
- * state). No in-process clock reaches a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function mirrorOf(id: string): RemoteAgentSession {
-	const session = AgentRegistry.global().get(id)?.session;
-	if (!(session instanceof RemoteAgentSession)) throw new Error(`expected a worker session mirror for ${id}`);
-	return session;
+	return mirrorOfSession(AgentRegistry.global().get(id)?.session);
 }
 
 function textOf(message: AgentMessage | null | undefined): string {
@@ -171,9 +149,15 @@ function focusHarness(): FocusHarness {
 				events.push(event);
 			},
 			resetTranscriptAnchors() {},
+			watchRequests() {},
+			restorePendingReply() {},
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			retargetView() {},
+			compactionWorkingSpec: () => undefined,
+			clearStaleAutoCompactionSpec() {},
+			watchCompactionRows() {},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {
@@ -181,6 +165,13 @@ function focusHarness(): FocusHarness {
 			},
 			refresh() {},
 		},
+		hud: {
+			status: { background: { inView: { set() {} } } },
+			jobs: { inView: { set() {} } },
+			tangents: { viewed: { set() {} } },
+		},
+		clearWorking: () => false,
+		parkView() {},
 		clearTransientSessionUi() {},
 		renderInitialMessages: async () => {
 			const view = focus.controller?.target;
@@ -213,6 +204,8 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 	const editor = new Composer();
 	const ctx = {
 		composer: editor,
+		settings: Settings.isolated(),
+		isGuidedGoalInterviewActive: () => false,
 		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
 		viewSession: view,
 		focusedAgentId,
@@ -252,6 +245,7 @@ describe("focused view of a worker-homed agent session", () => {
 		Object.assign(ctx.session, { navigateTree: navigateMain, sessionManager: main });
 		const dialog: { layer?: LayerTerminal } = {};
 		const close = vi.fn();
+		const showError = vi.fn();
 		Object.assign(ctx, {
 			sessionManager: main,
 			settings: Settings.instance,
@@ -263,11 +257,11 @@ describe("focused view of a worker-homed agent session", () => {
 				cleanups.push(() => layer.dispose());
 				return { close };
 			},
-			showError: vi.fn(),
+			showError,
 			showHookSelector: async (_prompt: string, choices: string[]) => choices[0],
 		});
 		const selectorController = new SelectorController(ctx);
-		ctx.showTreeSelector = target => selectorController.showTreeSelector(target);
+		ctx.showTreeSelector = () => selectorController.showTreeSelector();
 
 		await controller.focusAgent("W1");
 		const branch = remote.sessionManager.getBranch();
@@ -286,7 +280,7 @@ describe("focused view of a worker-homed agent session", () => {
 		// From the current assistant leaf, step over the second prompt to the first reply.
 		selector.press("up", "up", "enter");
 		expect(close).toHaveBeenCalledTimes(1);
-		await waitFor(() => todoSources.length > reloads || vi.mocked(ctx.showError).mock.calls.length > 0);
+		await waitFor(() => todoSources.length > reloads || showError.mock.calls.length > 0);
 		expect(remote.sessionManager.getLeafId()).toBe(firstReply.id);
 
 		expect(ctx.showError).not.toHaveBeenCalled();
@@ -407,7 +401,11 @@ describe("focused view of a worker-homed agent session", () => {
 		await running;
 		await waitFor(() => !remote.isStreaming);
 		const updates = view.events.flatMap(event => (event.type === "message_update" ? [textOf(event.message)] : []));
-		expect(updates.indexOf("Hel")).toBeLessThan(updates.indexOf("Hello"));
+		expect(updates.filter((text, index) => text !== updates[index - 1] && text.startsWith("Hel"))).toEqual([
+			"Hel",
+			"Hell",
+			"Hello",
+		]);
 		const types = view.events.map(event => event.type);
 		expect(types.indexOf("message_start")).toBeLessThan(types.indexOf("message_update"));
 		expect(types.lastIndexOf("message_end")).toBeLessThan(types.lastIndexOf("agent_end"));
@@ -557,9 +555,9 @@ describe("focused view of a worker-homed agent session", () => {
 		const remote = mirrorOf("W1");
 		const applyView = remote.applyView.bind(remote);
 		const snapshots: Array<SessionEntriesDelta | undefined> = [];
-		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries) => {
+		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries, tokenRate) => {
 			snapshots.push(entries);
-			applyView(state, entries);
+			applyView(state, entries, tokenRate);
 		});
 		cleanups.push(() => onView.mockRestore());
 		const view = focusHarness();
@@ -615,6 +613,46 @@ describe("focused view of a worker-homed agent session", () => {
 		await waitFor(() => remote.state.thinkingLevel === next);
 		expect(view.events.some(event => event.type === "thinking_level_changed")).toBe(true);
 		expect(render()).not.toBe(before);
+	});
+
+	it("mirrors the worker's live request trace without a focused view, and routes its restart home", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+
+		await probe.beginRequest("W1");
+		await waitFor(() => remote.requests.live?.frames === 1);
+		expect(remote.requests.live?.provider).toBe("anthropic");
+		expect(remote.requests.last?.id).toBe(remote.requests.live?.id);
+
+		// F5 on the mirror asks the worker to fail the attempt, instead of failing a local one twice.
+		expect(remote.requests.live?.restart()).toBe(true);
+		await waitFor(() => remote.requests.live?.restarting === true);
+		expect(await probe.restarting("W1")).toBe(true);
+
+		await probe.endRequest("W1");
+		await waitFor(() => remote.requests.live === undefined);
+		expect(remote.requests.last?.endedAt).toBeDefined();
+	});
+
+	it("mirrors the worker's raw SSE capture into the viewer's source only while subscribed", async () => {
+		const probe = await startWorker();
+		await probe.open("W1", await mainRegistry(), {});
+		const remote = mirrorOf("W1");
+		const view = focusHarness();
+		await view.controller.focusAgent("W1");
+
+		// Nothing crosses while nothing reads the capture.
+		await probe.recordRawSse("W1", '{"n":1}');
+		expect(remote.rawSseDebugBuffer.snapshot().records).toEqual([]);
+
+		// Subscribing starts the watch and replays what the home already holds.
+		const unsubscribe = remote.rawSseDebugBuffer.subscribe(() => {});
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 1);
+		await probe.recordRawSse("W1", '{"n":2}');
+		await waitFor(() => remote.rawSseDebugBuffer.snapshot().records.length === 2);
+		expect(remote.rawSseDebugBuffer.toRawText()).toContain('data: {"n":2}');
+		unsubscribe();
 	});
 
 	it("persists todo HUD writes into the worker session and serves the child's settings on main", async () => {

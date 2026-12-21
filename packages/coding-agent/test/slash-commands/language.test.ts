@@ -30,7 +30,7 @@ function setup(settings: Settings) {
 			showError: (message: string) => errors.push(message),
 		},
 	} as unknown as TuiSlashCommandRuntime;
-	const provider = () => new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands()], process.cwd());
+	const provider = () => new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands(runtime)], process.cwd());
 	return {
 		statuses,
 		errors,

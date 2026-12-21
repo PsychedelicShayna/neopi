@@ -112,11 +112,11 @@ function mount({
 		if (done) settle(node);
 		return node;
 	};
-	const answer = (revisable = false) => {
+	const answer = () => {
 		const message = signal<AssistantMessage | undefined>(undefined),
 			finalized = signal(false);
 		const node = add(
-			() => <AssistantMessageBlock model={{ message, transient: () => !finalized(), finalized, revisable }} />,
+			() => <AssistantMessageBlock model={{ message, transient: () => !finalized(), finalized }} />,
 			false,
 		);
 		return {
@@ -569,7 +569,7 @@ it("clears a replayed startup draft after streaming without mixing it into shell
 });
 it("lays out a revisable table just like a fresh answer and never publishes a provisional row", () => {
 	const h = mount({ count: 0, rows: 20 });
-	const a = h.answer(true);
+	const a = h.answer();
 	const rows = Array.from(
 		{ length: 24 },
 		(_, i) => `| R${String(i).padStart(2, "0")} | ${"cell ".repeat(1 + Math.floor(i / 3)).trim()} |`,
@@ -582,7 +582,7 @@ it("lays out a revisable table just like a fresh answer and never publishes a pr
 	const full = [head, ...rows].join("\n");
 	a.update(full, true);
 	const fresh = mount({ count: 0, rows: 20 });
-	fresh.answer(true).update(full, true);
+	fresh.answer().update(full, true);
 	expect(h.vt.transcript()).toEqual(fresh.vt.transcript());
 	expect(Array.from(h.all().join("\n").match(/R\d\d/g) ?? [])).toEqual(rows.map(r => r.slice(2, 5)));
 });

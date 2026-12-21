@@ -26,6 +26,7 @@ async function mount(doc: WatchdogConfigDoc = { advisors: [{ name: "Reviewer" }]
 				nav = n;
 			},
 			deps: {
+				resolveModel: () => undefined,
 				getAvailableModels: () => [],
 				scopedModels: [],
 				mruOrder: [],

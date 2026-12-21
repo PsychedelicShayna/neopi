@@ -163,7 +163,7 @@ describe("agents hub scoped definitions", () => {
 			["user", true],
 		]);
 		expect(await Bun.file(sourceFile).text()).toBe(parkedBody);
-		const active = await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts });
+		const active = await discoverAgents(f.cwd, undefined, undefined, undefined, { sessionDir: f.artifacts });
 		expect(active.agents.find(agent => agent.name === "review")?.filePath).toBe(target);
 		f.deps.dispose?.();
 	});
@@ -225,7 +225,7 @@ describe("agents hub scoped definitions", () => {
 		expect(target).toBe(path.join(f.sessionAgents, "review (copy) 3.md"));
 		const findCopy = async () => (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
 		const effective = async () =>
-			(await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts })).agents;
+			(await discoverAgents(f.cwd, undefined, undefined, undefined, { sessionDir: f.artifacts })).agents;
 		const copy = await findCopy();
 		expect(copy).toMatchObject({ name: "review (copy) 3", disabled: true, scopeEnabled: false, tools: ["read"] });
 		expect((await effective()).some(agent => agent.filePath === target)).toBe(false);

@@ -78,6 +78,7 @@ describe("STTController push-to-talk hold ownership", () => {
 		return {
 			showWarning: vi.fn(),
 			showStatus: vi.fn(),
+			clearStatus: vi.fn(),
 			onStateChange: vi.fn(),
 			requestRender: vi.fn(),
 		};
@@ -85,7 +86,7 @@ describe("STTController push-to-talk hold ownership", () => {
 
 	function makeController(): STTController {
 		controller = new STTController(
-			callback => {
+			async callback => {
 				onAudio = callback;
 				return { stop: stopCapture };
 			},

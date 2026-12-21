@@ -120,8 +120,6 @@ export class RpcModelsCommands {
 							id: provider.id,
 							name: provider.name,
 							available: provider.available,
-							loginKind: provider.loginKind,
-							deviceCode: provider.deviceCode,
 							...(provider.storeCredentialsAs ? { storeCredentialsAs: provider.storeCredentialsAs } : {}),
 							acceptsKeys: session.modelRegistry.hasProvider(provider.storeCredentialsAs ?? provider.id),
 							authenticated:

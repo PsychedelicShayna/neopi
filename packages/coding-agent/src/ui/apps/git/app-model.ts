@@ -12,18 +12,19 @@
  * pane's hunk and line actions, and routes keys and the pointer to the pane
  * with the keyboard.
  */
-import { type Accessor, batch, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, batch, type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { buildLineSelectionPatch, type HunkBlock, type WhitespaceMode } from "../../../cli/git-tui/model/diff-pane";
 import type { GitTuiHost } from "../../../cli/git-tui/model/git-tui";
 import type { SidebarAction } from "../../../cli/git-tui/model/sidebar";
 import type { ChangedFile, FileContents, GitTuiModel } from "../../../cli/git-tui/model/state";
-import { formatKey } from "../../keys/format";
-import { MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
+import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
 import { DiffPaneModel, type HunkAction, type ViewMode } from "./diff-pane-model";
 import { buildDiffDocument } from "./document";
 import { SidebarModel } from "./sidebar-model";
+import { MenuKeyReader } from "../../keys/menu-navigation";
+import { menuScrollBy } from "../../keys/menu-navigation";
 
 const REFRESH_MS = 2_000;
 
@@ -609,6 +610,12 @@ export class GitAppModel {
 
 	// ── input ──────────────────────────────────────────────────────────────
 
+	#moveDiffCursor(delta: number, by: ScrollRequest["by"]): true {
+		this.pane.moveCursor(delta, false);
+		if (this.pane.doc) this.pane.requestScroll(by);
+		return true;
+	}
+
 	/** A key nothing else consumed. */
 	handleKey(key: KeyEvent): boolean {
 		if (this.#disposed || key.kind === "release") return false;
@@ -672,7 +679,7 @@ export class GitAppModel {
 		}
 		if (focus === "sidebar") return this.sidebar.handleKey(key, action ?? null);
 		const by = action && menuScrollBy(action);
-		if (by) this.pane.nativeScroll.update(previous => ({ by, n: (previous?.n ?? 0) + 1 }));
+		if (by && this.pane.doc) this.pane.requestScroll(by);
 		if (action?.kind === "move") return (this.pane.moveCursor(action.delta, false), true);
 		if (action?.kind === "page" || action?.kind === "halfPage") {
 			const rows = Math.max(1, Math.floor(this.#layout.contentHeight / (action.kind === "halfPage" ? 2 : 1)));
@@ -681,15 +688,34 @@ export class GitAppModel {
 		if (action?.kind === "scroll") return (this.pane.scrollBy(action.delta), true);
 		if (action?.kind === "boundary") return (this.pane.cursorToEdge(action.edge === "first" ? "start" : "end"), true);
 		if (action?.kind === "confirm") return (this.jumpHunkOrFile(1), true);
+		const page = Math.max(1, this.#layout.contentHeight - 2);
 		switch (id) {
 			case "shift+up":
 				return (this.pane.moveCursor(-1, true), true);
 			case "shift+down":
 				return (this.pane.moveCursor(1, true), true);
-			case "alt+left":
+			case "up":
+				return this.#moveDiffCursor(-1, "line-up");
+			case "down":
+				return this.#moveDiffCursor(1, "line-down");
+			case "pageUp":
+				return this.#moveDiffCursor(-page, "page-up");
+			case "pageDown":
+				return this.#moveDiffCursor(page, "page-down");
+			case "left":
 				return (this.pane.scrollLeftBy(-8), true);
 			case "alt+right":
 				return (this.pane.scrollLeftBy(8), true);
+			case "home":
+				this.pane.cursorToEdge("start");
+				if (this.pane.doc) this.pane.requestScroll("start");
+				return true;
+			case "end":
+				this.pane.cursorToEdge("end");
+				if (this.pane.doc) this.pane.requestScroll("end");
+				return true;
+			case "enter":
+				return (this.jumpHunkOrFile(1), true);
 			case "space": {
 				// Hunk-view rows do not map back to document rows: Space acts on the focused hunk there.
 				const target = this.pane.patchTarget;

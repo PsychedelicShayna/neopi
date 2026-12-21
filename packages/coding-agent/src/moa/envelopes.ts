@@ -1,10 +1,5 @@
 import { resolvePromptAsset, compilePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
-/**
- * Envelope presets: Handlebars templates that frame what a member receives for
- * its hop. Compiled with `prompt.compile` (not `render`) so member output
- * whitespace survives. The `moa-parts` partial renders every declared transit
- * part; `registerPartial` is process-global, hence the prefixed name.
- */
+/** Envelope presets frame what a member receives for its hop. */
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { Answer, Question } from "@oh-my-pi/pi-ai/judgment";
 import type { JudgeKind } from "../judgment";
@@ -14,7 +9,6 @@ import bundledDisagreeEnvelope from "../prompts/moa/envelopes/disagree.md" with 
 import bundledHandoffEnvelope from "../prompts/moa/envelopes/handoff.md" with { type: "text" };
 import bundledJudgeEnvelope from "../prompts/moa/envelopes/judge.md" with { type: "text" };
 import bundledLimitEnvelope from "../prompts/moa/envelopes/limit.md" with { type: "text" };
-import bundledMoaPartsPartial from "../prompts/moa/envelopes/moa-parts.md" with { type: "text" };
 import limitNotice from "../prompts/moa/notices/limit.md" with { type: "text" };
 import pauseNotice from "../prompts/moa/notices/pause.md" with { type: "text" };
 import bundledDefenseRole from "../prompts/moa/roles/defense.md" with { type: "text" };
@@ -84,20 +78,6 @@ export type EnvelopeContext = {
 	limit?: { kind: "hops" | "budget" | "wall_clock"; value: string };
 };
 
-let registeredPartialSource: string | undefined;
-
-/** The bundled `moa-parts` partial every envelope may include. */
-export function moaPartsPartial(): string {
-	return resolvePromptAsset("moa/envelopes/moa-parts.md", bundledMoaPartsPartial).text;
-}
-
-function ensurePartial(): void {
-	const text = moaPartsPartial();
-	if (text === registeredPartialSource) return;
-	prompt.registerPartial("moa-parts", text);
-	registeredPartialSource = text;
-}
-
 /** A preset value containing a newline or `{{` is an inline template, not a preset name. */
 export function isInlineTemplate(value: string): boolean {
 	return value.includes("\n") || value.includes("{{");
@@ -105,8 +85,7 @@ export function isInlineTemplate(value: string): boolean {
 
 /** Render an envelope template; throws when the template does not compile. */
 export function renderEnvelope(template: string, context: EnvelopeContext): string {
-	ensurePartial();
-	return prompt.compile(template)(context).trim();
+	return prompt.render(template, context, { lenient: true }).trim();
 }
 
 /** The operator-facing notice for a run stopped by a limit. */
@@ -151,14 +130,14 @@ export function renderVerdict(template: string, input: VerdictInput): string {
 				? { score: input.answer.score.toFixed(2) }
 				: { noul: input.answer.noul.toFixed(2) };
 	return prompt
-		.compile(template)({
+		.render(template, {
 			member: input.member,
 			question: { type: input.question.type, instructions: input.question.instructions },
 			answer,
 			confidence: input.confidence?.toFixed(2),
 			judge: input.judge,
 			judgeKind: input.judgeKind,
-		})
+		}, { lenient: true })
 		.trim();
 }
 

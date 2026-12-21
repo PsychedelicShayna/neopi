@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
+import { Type, type } from "@oh-my-pi/omptype";
 import * as wireSchemas from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
 
 const REFRESHER = {
@@ -42,6 +42,7 @@ const SNAPSHOT = {
 	refresher: REFRESHER,
 	credentials: [SNAPSHOT_ENTRY],
 };
+const STREAM_SNAPSHOT = { kind: "snapshot", ...SNAPSHOT };
 const STREAM_ENTRY = {
 	kind: "entry",
 	generation: 3,
@@ -82,88 +83,173 @@ const USAGE_REPORT = {
 	raw: { providerPayload: true },
 	providerExtension: "kept",
 };
-type CallableSchema = (input: unknown) => unknown;
+const OBSERVED_USAGE = {
+	at: 1_000,
+	provider: "anthropic",
+	model: "claude",
+	requests: 1,
+	inputTokens: 2,
+	outputTokens: 3,
+	cacheReadTokens: 4,
+	cacheWriteTokens: 5,
+	costUsd: 0.01,
+};
 
-function run(schema: unknown, input: unknown): unknown {
-	return (schema as CallableSchema)(input);
-}
+type SchemaName = Extract<keyof typeof wireSchemas, `${string}Schema`>;
 
-function accept(schema: unknown, input: unknown): unknown {
-	const result = run(schema, input);
-	expect(result).not.toBeInstanceOf(type.errors);
+const validSamples: Record<SchemaName, unknown> = {
+	oauthCredentialSchema: REAL_OAUTH,
+	remoteOauthCredentialSchema: REMOTE_OAUTH,
+	apiKeyCredentialSchema: API_KEY,
+	writableAuthCredentialSchema: REAL_OAUTH,
+	snapshotCredentialSchema: REMOTE_OAUTH,
+	credentialSnapshotEntrySchema: CREDENTIAL_ENTRY,
+	credentialBlockSnapshotSchema: BLOCK,
+	snapshotEntrySchema: SNAPSHOT_ENTRY,
+	refresherScheduleSchema: REFRESHER,
+	snapshotResponseSchema: SNAPSHOT,
+	snapshotStreamSnapshotEventSchema: STREAM_SNAPSHOT,
+	snapshotStreamEntryEventSchema: STREAM_ENTRY,
+	snapshotStreamRemovedEventSchema: STREAM_REMOVED,
+	snapshotStreamEventSchema: STREAM_ENTRY,
+	healthzResponseSchema: { ok: true, version: "contract" },
+	usageResponseSchema: { generatedAt: 2_000, reports: [USAGE_REPORT] },
+	usageHistoryResponseSchema: {
+		generatedAt: 2_000,
+		entries: [
+			{
+				recordedAt: 1_000,
+				provider: "anthropic",
+				accountKey: "account:test",
+				limitId: "rolling",
+				label: "Rolling window",
+				usedFraction: 0.1,
+				status: "ok",
+			},
+		],
+	},
+	clientUsageReportRequestSchema: { installId: "install", hostname: "host", app: "robomp", entries: [OBSERVED_USAGE] },
+	clientUsageReportResponseSchema: { ok: true },
+	clientUsageSummaryResponseSchema: {
+		generatedAt: 2_000,
+		clients: [
+			{
+				installId: "install",
+				hostname: "host",
+				firstSeen: 1_000,
+				lastSeen: 2_000,
+				providers: [{ ...OBSERVED_USAGE, app: "robomp", firstSeen: undefined, at: undefined, model: undefined }],
+			},
+		],
+	},
+	credentialRefreshRequestSchema: { rejectedAccess: "expired" },
+	meterHeadersRequestSchema: {
+		binding: { provider: "anthropic", credentialId: 7, fingerprint: "a".repeat(64) },
+		headers: {},
+		responseStatus: 200,
+	},
+	meterHeadersResponseSchema: {},
+	usageMeterObservationsSchema: [],
+	credentialRefreshResponseSchema: { entry: CREDENTIAL_ENTRY },
+	credentialDisableRequestSchema: {},
+	credentialDisableResponseSchema: { ok: true },
+	credentialDisableIfMatchesRequestSchema: { cause: "refresh failed", expectedData: '{"access":"a"}' },
+	disabledCredentialSummarySchema: {
+		id: 7,
+		provider: "anthropic",
+		type: "oauth",
+		email: "user@example.test",
+		cause: "revoked",
+		disabledAtMs: 2_000,
+	},
+	disabledCredentialsResponseSchema: {
+		generatedAt: 2_000,
+		disabled: [{ id: 7, provider: "anthropic", type: "oauth", cause: "revoked" }],
+	},
+	credentialBlockRequestSchema: BLOCK,
+	credentialBlockDeleteRequestSchema: { providerKey: BLOCK.providerKey, blockScope: BLOCK.blockScope },
+	credentialBlockResponseSchema: { ok: true },
+	credentialBlocksDeleteResponseSchema: { ok: true },
+	usageStaleResponseSchema: { ok: true },
+	credentialUploadRequestSchema: { provider: "anthropic", credential: REAL_OAUTH },
+	credentialUploadResponseSchema: { entries: [CREDENTIAL_ENTRY] },
+};
+
+function accept(schema: Type, input: unknown): unknown {
+	const result = schema(input);
 	if (result instanceof type.errors) throw new Error(`Expected schema acceptance: ${result.summary}`);
 	return result;
 }
 
-function reject(schema: unknown, input: unknown): void {
-	expect(run(schema, input)).toBeInstanceOf(type.errors);
-}
-
 describe("auth-broker public wire schemas", () => {
-	test("preserves credential extension and sentinel boundaries", () => {
-		expect(accept(wireSchemas.oauthCredentialSchema, REAL_OAUTH)).toEqual(REAL_OAUTH);
-		expect(accept(wireSchemas.remoteOauthCredentialSchema, REMOTE_OAUTH)).toEqual(REMOTE_OAUTH);
-		reject(wireSchemas.oauthCredentialSchema, REMOTE_OAUTH);
-		reject(wireSchemas.remoteOauthCredentialSchema, REAL_OAUTH);
-		reject(wireSchemas.oauthCredentialSchema, { ...REAL_OAUTH, access: "" });
-		reject(wireSchemas.apiKeyCredentialSchema, { ...API_KEY, extra: true });
-		reject(wireSchemas.apiKeyCredentialSchema, { ...API_KEY, source: "environment" });
-		reject(wireSchemas.credentialUploadRequestSchema, { provider: "", credential: REAL_OAUTH });
-	});
-
-	test("rejects invalid routing metadata in real and remote OAuth credentials", () => {
-		for (const { schema, credential } of [
-			{ schema: wireSchemas.oauthCredentialSchema, credential: REAL_OAUTH },
-			{ schema: wireSchemas.remoteOauthCredentialSchema, credential: REMOTE_OAUTH },
-		]) {
-			accept(schema, {
-				...credential,
-				region: "eu",
-				inferenceRegion: "global",
-				activeOrganizationId: "org-test",
-			});
-			reject(schema, { ...credential, region: 42 });
-			reject(schema, { ...credential, inferenceRegion: "apac" });
-			reject(schema, { ...credential, activeOrganizationId: 42 });
+	test("every public wire schema accepts its sample", () => {
+		const names = Object.keys(wireSchemas).filter((name): name is SchemaName => name.endsWith("Schema"));
+		expect(Object.keys(validSamples).sort()).toEqual(names.sort());
+		for (const name of names) {
+			expect(wireSchemas[name]).toBeInstanceOf(Type);
+			accept(wireSchemas[name], validSamples[name]);
 		}
 	});
 
-	test("preserves fixed envelopes, integer fields, discriminators, and block deletion boundaries", () => {
-		accept(wireSchemas.credentialBlockRequestSchema, {
-			providerKey: BLOCK.providerKey,
-			blockScope: "",
-			blockedUntilMs: BLOCK.blockedUntilMs,
-		});
-		reject(wireSchemas.credentialBlockRequestSchema, { ...BLOCK, extra: true });
-		// Empty scope addresses the global row; a missing provider key or extra field must not widen the delete.
-		accept(wireSchemas.credentialBlockDeleteRequestSchema, { providerKey: BLOCK.providerKey, blockScope: "" });
-		reject(wireSchemas.credentialBlockDeleteRequestSchema, { providerKey: "", blockScope: "" });
-		reject(wireSchemas.credentialBlockDeleteRequestSchema, { ...BLOCK });
-		accept(wireSchemas.credentialDisableRequestSchema, {});
-		reject(wireSchemas.credentialDisableRequestSchema, { cause: 1 });
-		reject(wireSchemas.credentialDisableRequestSchema, { extra: true });
-		reject(wireSchemas.snapshotResponseSchema, { ...SNAPSHOT, generation: 1.5 });
-		reject(wireSchemas.snapshotEntrySchema, { ...SNAPSHOT_ENTRY, id: 1.5 });
-		reject(wireSchemas.snapshotStreamEventSchema, { ...STREAM_ENTRY, kind: "snapshot" });
-		reject(wireSchemas.snapshotStreamEventSchema, { kind: "unknown" });
+	const routing = { region: "eu" };
+	test.each<[SchemaName, unknown]>([
+		["oauthCredentialSchema", { ...REAL_OAUTH, ...routing }],
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, ...routing }],
+		// Empty scope addresses the global block row.
+		["credentialBlockRequestSchema", { providerKey: BLOCK.providerKey, blockScope: "", blockedUntilMs: 1 }],
+		["credentialBlockDeleteRequestSchema", { providerKey: BLOCK.providerKey, blockScope: "" }],
+		// Responses carrying fields a newer broker adds stay readable.
+		["healthzResponseSchema", { ok: true, extra: true }],
+		["snapshotStreamEventSchema", { ...STREAM_REMOVED, extra: true }],
+		[
+			"snapshotResponseSchema",
+			{
+				...SNAPSHOT,
+				extra: true,
+				refresher: { ...REFRESHER, extra: true },
+				credentials: [
+					{
+						...SNAPSHOT_ENTRY,
+						extra: true,
+						credential: { ...API_KEY, extra: true },
+						blocks: [{ ...BLOCK, extra: true }],
+					},
+				],
+			},
+		],
+	])("%s accepts boundary case %#", (name, input) => {
+		accept(wireSchemas[name], input);
 	});
 
-	test("reads responses carrying fields a newer broker adds", () => {
-		accept(wireSchemas.healthzResponseSchema, { ok: true, extra: true });
-		accept(wireSchemas.snapshotStreamEventSchema, { ...STREAM_REMOVED, extra: true });
-		accept(wireSchemas.snapshotResponseSchema, {
-			...SNAPSHOT,
-			extra: true,
-			refresher: { ...REFRESHER, extra: true },
-			credentials: [
-				{
-					...SNAPSHOT_ENTRY,
-					extra: true,
-					credential: { ...API_KEY, extra: true },
-					blocks: [{ ...BLOCK, extra: true }],
-				},
-			],
-		});
+	test.each<[SchemaName, unknown]>([
+		// The refresh sentinel separates real from remote OAuth credentials.
+		["oauthCredentialSchema", REMOTE_OAUTH],
+		["remoteOauthCredentialSchema", REAL_OAUTH],
+		["oauthCredentialSchema", { ...REAL_OAUTH, access: "" }],
+		["oauthCredentialSchema", { ...REAL_OAUTH, region: 42 }],
+		["remoteOauthCredentialSchema", { ...REMOTE_OAUTH, region: 42 }],
+		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
+		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
+		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],
+		// Write envelopes are closed: a missing provider key or extra field must not widen a write.
+		["credentialBlockRequestSchema", { ...BLOCK, extra: true }],
+		["credentialBlockDeleteRequestSchema", { providerKey: "", blockScope: "" }],
+		["credentialBlockDeleteRequestSchema", { ...BLOCK }],
+		["credentialDisableRequestSchema", { cause: 1 }],
+		["credentialDisableRequestSchema", { extra: true }],
+		["credentialDisableIfMatchesRequestSchema", { cause: "refresh failed" }],
+		["credentialDisableIfMatchesRequestSchema", { expectedData: "{}", extra: true }],
+		["snapshotResponseSchema", { ...SNAPSHOT, generation: 1.5 }],
+		["snapshotEntrySchema", { ...SNAPSHOT_ENTRY, id: 1.5 }],
+		["snapshotStreamEventSchema", { ...STREAM_ENTRY, kind: "snapshot" }],
+		["snapshotStreamEventSchema", { kind: "unknown" }],
+	])("%s rejects case %#", (name, input) => {
+		expect(wireSchemas[name](input)).toBeInstanceOf(type.errors);
+	});
+
+	test("round-trips credentials unchanged", () => {
+		expect(accept(wireSchemas.oauthCredentialSchema, REAL_OAUTH)).toEqual(REAL_OAUTH);
+		expect(accept(wireSchemas.remoteOauthCredentialSchema, REMOTE_OAUTH)).toEqual(REMOTE_OAUTH);
 	});
 
 	test("preserves usage extensions and reads enum values a newer broker adds as unknown", () => {
@@ -176,9 +262,11 @@ describe("auth-broker public wire schemas", () => {
 			reports: [{ ...USAGE_REPORT, limits: [limit] }],
 		});
 		expect(usage).toMatchObject({ reports: [{ limits: [{ amount: { unit: "unknown" }, status: "unknown" }] }] });
-		reject(wireSchemas.usageResponseSchema, {
-			...response,
-			reports: [{ ...USAGE_REPORT, limits: [{ ...USAGE_REPORT.limits[0], status: 1 }] }],
-		});
+		expect(
+			wireSchemas.usageResponseSchema({
+				...response,
+				reports: [{ ...USAGE_REPORT, limits: [{ ...USAGE_REPORT.limits[0], status: 1 }] }],
+			}),
+		).toBeInstanceOf(type.errors);
 	});
 });

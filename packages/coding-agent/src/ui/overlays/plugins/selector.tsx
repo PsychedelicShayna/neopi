@@ -1,20 +1,17 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The marketplace plugin selector: every plugin the configured marketplaces
- * offer (version, install state and scope as badges), picking one installs
- * it. A Tern terminal draws the picker sheet; the terminal draws the
- * `plugins` look.
+ * The marketplace plugin selector: every plugin the configured marketplaces offer (version, install state and
+ * scope as badges); picking one installs it. Typing filters the list by name, marketplace and description. The
+ * terminal draws the `plugins` look.
  */
-import { computed, type JSXNode, type KeyEvent, onCleanup, signal, type Accessor } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
-import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { fuzzyFilter } from "../../../utils/fuzzy";
-import { MenuKeyReader } from "../../keys/menu-navigation";
-import { MenuSearchField } from "../../keys/menu-search-field";
-import { PLUGIN_SELECTOR_ROWS } from "../../styles/settings/plugin-selector";
-import { closeAction, pickerAction } from "../pickers/select-sheet";
-import { confirmKbd } from "../../keys/hints";
+import "../../styles/settings/plugin-selector";
+import { SelectSheet } from "../pickers/select-sheet";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 
 /** A plugin a marketplace offers. */
 export interface PluginItem {
@@ -29,144 +26,96 @@ export interface PluginSelectorCallbacks {
 	onCancel(): void;
 }
 
-export interface PluginCatalogue {
+/** Keys the picker itself moves its selection with or confirms on: they never reach the search. */
+const PICKER_KEYS: ReadonlySet<string> = new Set(["up", "down", "pageUp", "pageDown", "enter", "home", "end"]);
+
+export function PluginSelector(props: {
 	marketplaceCount: number;
 	plugins: readonly PluginItem[];
 	installedIds: ReadonlySet<string>;
-	projectRegistryPath?: string;
-}
-
-export interface PluginNavigation {
-	search: ReturnType<MenuSearchField["navigationSnapshot"]>;
-	selected: string | null;
-	projectRegistryPath?: string;
-}
-
-export function PluginSelector(props: {
-	mode: "install" | "uninstall";
-	catalogue: Accessor<PluginCatalogue | Error | undefined>;
-	initial?: PluginNavigation;
-	onLeave?(state: PluginNavigation): void;
 	callbacks: PluginSelectorCallbacks;
 }): JSXNode {
-	const uninstall = props.mode === "uninstall";
-	const field = new MenuSearchField();
-	field.restoreNavigation(props.initial?.search);
-	const keys = new MenuKeyReader();
-	const search = signal({ text: field.value, query: field.query, cursor: field.cursor, focused: field.focused });
-	const target = signal(props.initial);
-	const rows = computed(() => {
-		const source = props.catalogue();
-		if (!source || source instanceof Error) return [];
-		return source.plugins.map(entry => {
-			const { plugin, marketplace, scope } = entry;
-			const base = plugin.name + "@" + marketplace;
-			const id = scope ? base + "#" + scope : base;
-			const installed = source.installedIds.has(base);
-			const item: TspPickerItem = {
-				id, label: plugin.name, detail: plugin.description, facts: { marketplace },
-				badges: [
-					...(plugin.version ? [{ text: plugin.version }] : []),
-					...(installed ? [{ text: t("overlays.plugin_selector.installed_badge"), tone: "success" as const }] : []),
-					...(scope ? [{ text: scope, tone: "accent" as const }] : []),
-				],
-			};
-			const label = plugin.name + (plugin.version ? "@" + plugin.version : "") + (installed ? t("overlays.plugin_selector.installed_tag") : "") + (scope ? " [" + scope + "]" : "");
-			return { entry, item, label, registry: scope === "project" ? source.projectRegistryPath : undefined };
+	const byId = new Map<string, PluginItem>();
+	const items: TspPickerItem[] = [];
+	const labels: Record<string, { label: string; detail?: string }> = {};
+	const searchText = new Map<string, string>();
+	for (const entry of props.plugins) {
+		const { plugin, marketplace, scope } = entry;
+		const id = scope ? `${plugin.name}@${marketplace}#${scope}` : `${plugin.name}@${marketplace}`;
+		const installed = props.installedIds.has(`${plugin.name}@${marketplace}`);
+		byId.set(id, entry);
+		items.push({
+			id,
+			label: plugin.name,
+			...(plugin.description ? { detail: plugin.description } : {}),
+			badges: [
+				...(plugin.version ? [{ text: plugin.version }] : []),
+				...(installed ? [{ text: "installed", tone: "success" as const }] : []),
+				...(scope ? [{ text: scope, tone: "accent" as const }] : []),
+			],
+			facts: { marketplace },
 		});
+		labels[id] = {
+			label: `${plugin.name}${plugin.version ? `@${plugin.version}` : ""}${installed ? " [installed]" : ""}${scope ? ` [${scope}]` : ""}`,
+			detail: plugin.description,
+		};
+		searchText.set(id, `${plugin.name} ${marketplace} ${plugin.description ?? ""}`);
+	}
+	if (items.length === 0) {
+		const detail =
+			props.marketplaceCount === 0
+				? "Add a marketplace first: /marketplace add <source>"
+				: "Configured marketplaces have no plugins";
+		items.push({ id: "__empty__", label: "No plugins available", detail, disabled: true });
+		labels.__empty__ = { label: "No plugins available", detail };
+	}
+
+	const search = signal<LineState>({ text: "", cursor: 0 });
+	const shown = computed<readonly TspPickerItem[]>(() => {
+		const query = search().text.trim();
+		// With no plugins the list holds only its placeholder, which keeps explaining why (e.g. no marketplace).
+		if (!query || byId.size === 0) return items;
+		return fuzzyFilter(items, query, item => searchText.get(item.id) ?? "");
 	});
-	const visible = computed(() => {
-		const query = search().query.trim();
-		if (!query) return rows();
-		const text = (row: ReturnType<typeof rows>[number]) => [row.label, row.entry.marketplace, row.entry.plugin.description].join(" ");
-		const regex = compileMenuRegex(query)?.regex;
-		return regex ? rows().filter(row => regex.test(text(row))) : fuzzyFilter(rows(), query, text);
-	});
-	const selected = computed(() => {
-		const wanted = target();
-		const list = visible();
-		if (!wanted) return list[0];
-		const row = list.find(row => row.item.id === wanted.selected);
-		if (!uninstall) return row ?? list[0];
-		if (row?.entry.scope === "project" && (!wanted.projectRegistryPath || row.registry !== wanted.projectRegistryPath)) return undefined;
-		return row;
-	});
-	const snapshot = () => ({ search: field.navigationSnapshot(), selected: selected()?.item.id ?? target()?.selected ?? null,
-		projectRegistryPath: selected() ? selected()?.registry : target()?.projectRegistryPath });
-	let settled = false;
-	onCleanup(() => { settled = true; props.onLeave?.(snapshot()); });
-	const actionId = () => uninstall ? "uninstall:" + selected()?.item.id : "confirm";
-	const publish = () => {
-		keys.reset();
-		const changed = field.query !== search.peek().query;
-		const missing = uninstall && target() && !selected();
-		search.set({ text: field.value, query: field.query, cursor: field.cursor, focused: field.focused });
-		if (changed && !missing) target.set(undefined);
-	};
-	const invalid = () => compileMenuRegex(search().text)?.error;
-	const confirm = () => {
-		if (settled || invalid()) return;
-		if (field.focused) { field.acceptPreview(); publish(); return; }
-		const entry = selected()?.entry;
-		if (!entry || (uninstall && !entry.scope)) return;
-		settled = true;
-		props.callbacks.onSelect(entry.plugin.name, entry.marketplace, entry.scope);
-	};
-	const pick = (id: string, activate: boolean) => {
-		const row = visible().find(row => row.item.id === id);
-		if (!row || invalid()) return;
-		if (field.focused) { if (activate) confirm(); return; }
-		target.set({ selected: id, projectRegistryPath: row.registry, search: field.navigationSnapshot() });
-		if (activate) confirm();
-	};
-	const onKey = (key: KeyEvent) => {
-		if (key.kind === "release") return true;
-		if (field.handle(key)) { publish(); return true; }
-		if (key.id === "space") { keys.reset(); if (!uninstall && key.kind !== "repeat") confirm(); return true; }
-		const action = keys.read(key);
-		if (!action || action === "pending") return true;
-		const list = visible();
-		const index = list.indexOf(selected()!);
-		switch (action.kind) {
-			case "search": field.focus(); publish(); break;
-			case "cancel": props.callbacks.onCancel(); break;
-			case "confirm": if (key.kind !== "repeat") confirm(); break;
-			case "move": case "page": case "halfPage": case "boundary": {
-				if (!list.length) break;
-				const last = list.length - 1;
-				const at = action.kind === "boundary" ? (action.edge === "first" ? 0 : last)
-					: index < 0 ? (action.delta > 0 ? 0 : last)
-					: action.kind === "move" ? (index + action.delta + list.length) % list.length
-					: Math.max(0, Math.min(last, index + action.delta * (action.kind === "page" ? PLUGIN_SELECTOR_ROWS : PLUGIN_SELECTOR_ROWS / 2)));
-				pick(list[at]!.item.id, false);
-			}
-		}
+	const selected = signal<string | null>(items[0]?.id ?? null);
+	const onKey = (key: KeyEvent): boolean => {
+		if (key.kind === "release") return false;
+		// The configured cancel key reaches the sheet, which closes; it never lands in the query.
+		if (matchesSelectCancel(key)) return false;
+		// The configured confirm key reaches the picker's confirm action, even when it is a printable key.
+		if (getKeybindings().matches(key, "tui.select.confirm")) return false;
+		// Typed text filters even when it collides with a navigation binding; other picker keys stay with the picker.
+		const typed = key.text !== undefined && key.text.length > 0;
+		if (!typed && (PICKER_KEYS.has(key.id) || PICKER_KEYS.has(selectKeyId(key)))) return false;
+		const next = editSearchLine(search(), key);
+		if (!next) return false;
+		const changed = next.text !== search().text;
+		search.set(next);
+		// The highlight stays on its plugin while it still matches, else moves to the best match.
+		if (changed && !shown().some(item => item.id === selected())) selected.set(shown()[0]?.id ?? null);
 		return true;
 	};
-	const message = () => {
-		const source = props.catalogue();
-		if (!source) return t("overlays.plugin_selector.loading");
-		if (source instanceof Error) return "Error: " + source.message;
-		if (invalid()) return invalid();
-		if (visible().length) return undefined;
-		if (rows().length) return "No matches. Press Esc to clear the search.";
-		if (uninstall) return t("overlays.plugin_selector.none_installed");
-		return source.marketplaceCount ? t("overlays.plugin_selector.marketplaces_empty") : "Unavailable: " + t("overlays.plugin_selector.add_marketplace");
-	};
+
 	return (
-		<col>
-			<picker key="picker" title={t("settings.selector.plugins")} icon="plus" noun="plugins" size="md" layout="rows" preview="none"
-				query={() => search().focused || search().text ? search().text : null} cursor={() => search().cursor}
-				selected={() => selected()?.item.id ?? null} confirm={null} items={() => visible().map(row => row.item)}
-				state={() => !props.catalogue() ? "loading" : props.catalogue() instanceof Error ? "error" : undefined}
-				empty={message} message={message} columns={[{ id: "marketplace", format: "dim" }]}
-				actions={() => selected() && !search().focused && !invalid() ? [pickerAction(actionId(), uninstall ? t("overlays.plugin_selector.uninstall") : t("overlays.plugin_selector.install"), confirmKbd(), { primary: true, danger: uninstall }), closeAction()] : [closeAction()]}
-				term={() => ({ look: "plugins", labels: Object.fromEntries(visible().map(row => [row.item.id, { label: row.label, detail: row.entry.plugin.description }])) })}
-				onKey={onKey} onSelect={id => pick(id, false)} onActivate={id => pick(id, true)}
-				onAction={act => {
-					if (act === actionId()) confirm();
-					else if (act === "close" || act === "cancel") { if (field.back()) publish(); else props.callbacks.onCancel(); }
+		<col onKey={onKey}>
+			<SelectSheet
+				title="Plugins"
+				icon="plus"
+				noun="plugins"
+				items={shown}
+				empty="No matching plugins"
+				selected={selected}
+				query={() => search().text}
+				cursor={() => search().cursor}
+				columns={[{ id: "marketplace", format: "dim" }]}
+				confirmLabel="Install"
+				term={{ look: "plugins", labels }}
+				onPick={id => {
+					const entry = byId.get(id);
+					if (entry) props.callbacks.onSelect(entry.plugin.name, entry.marketplace, entry.scope);
 				}}
+				acceptCancelAction={false}
+				onCancel={props.callbacks.onCancel}
 			/>
 		</col>
 	);

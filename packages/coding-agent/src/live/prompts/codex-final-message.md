@@ -1,1 +1,1 @@
-[BACKEND] {{{message}}}
+[BACKEND] {{ message }}

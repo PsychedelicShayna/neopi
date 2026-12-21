@@ -1,17 +1,10 @@
-/**
- * The `autoresearch` look (init/log/run_experiment, update_notes): a call is
- * its header (`log_experiment keep faster parse`, the argument cut to 100
- * characters); a run is `PASS 3.2s ms=12.50ms` in its tone over the output's
- * tail (five lines collapsed, all plus the full-output path expanded); a
- * running benchmark `Running 3s...`; a logged experiment one paragraph of
- * status, description and metrics. Other results paint their text.
- */
-import { t } from "@oh-my-pi/pi-utils/i18n";
+/** The `autoresearch` looks: call headers, run results with the output tail, running benchmarks, logged experiments. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { AutoresearchTerm } from "../../tools/autoresearch";
 import { defineToolLook, toolProps } from "./look";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** Characters of a header argument shown. */
 const ARG_CHARS = 100;

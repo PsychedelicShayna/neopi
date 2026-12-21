@@ -64,6 +64,7 @@ function mount(
 				onVisit: (previous, page) => visits.push({ page, previous }),
 				deps: {
 					effectiveRoster,
+					resolveModel: () => undefined,
 					getAvailableModels: () => [],
 					defaultToolNames: new Set(["read", "grep", "glob"]),
 					scopedModels: [],
@@ -506,6 +507,7 @@ it("shows ancestor and user sources in both renderers without copying them into 
 			doc,
 			deps: {
 				effectiveRoster: roster,
+				resolveModel: () => undefined,
 				getAvailableModels: () => [],
 				scopedModels: [],
 				mruOrder: [],

@@ -9,10 +9,11 @@
  * text in `muted`, cut to the width, in the rows the picture would take.
  */
 import type { TspExtent, TspImageProps } from "@oh-my-pi/pi-wire";
+import type { ImageRows } from "../../driver/images/store";
 import type { UiNode } from "../../node";
 import { type BlobEntry, getBlob } from "../../native/blobs";
 import { truncate } from "../../text/width";
-import { type Block, definePainter, type PaintContext } from "../paint";
+import { type Block, definePainter, EMPTY_BLOCK, type PaintContext } from "../paint";
 
 const kBase64 = Symbol("pi-tui.image.base64");
 
@@ -52,7 +53,49 @@ export interface Picture {
 	readonly w?: number;
 	readonly h?: number;
 	readonly max?: TspImageProps["max"];
-	readonly placeholdersOnly?: boolean;
+	/** Terminal-specific bounds used when the wire node leaves them unset. */
+	readonly term?: { readonly max?: TspImageProps["max"] };
+}
+
+/**
+ * What the terminal draws for `picture` at the context's size: its rows, the
+ * cells they span and whether they show the image, with `label` (styled) as
+ * the text fallback. Undefined when there is nothing to ask the terminal for
+ * (no image protocol, no registered blob, no pixel size). `cells` draws it
+ * only as cells of text, for a caller that puts other text on its rows.
+ */
+export function pictureRows(
+	picture: Picture,
+	cx: PaintContext,
+	options: { readonly label: string; readonly cells?: boolean },
+): ImageRows | undefined {
+	const fallback = truncate(options.label, cx.width);
+	const entry = picture.blob ? getBlob(picture.blob) : undefined;
+	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return undefined;
+	const cell = cx.images.cell();
+	const max = picture.max ?? picture.term?.max;
+	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(max?.w, cx.width) ?? cx.width));
+	const maxRows = Math.max(
+		1,
+		Math.min(cx.height ?? Number.POSITIVE_INFINITY, extentCells(max?.h, cx.height) ?? Number.POSITIVE_INFINITY),
+	);
+	// Natural size when it fits; else the caps (the store scales to fit both, either way).
+	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
+	return cx.images.rows(
+		{
+			key: picture.blob,
+			blob: picture.blob,
+			data: base64Of(entry),
+			mime: entry.mime,
+			widthPx: picture.w,
+			heightPx: picture.h,
+		},
+		{
+			...(fits ? {} : { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
+			fallback,
+			...(options.cells ? { cells: true } : {}),
+		},
+	);
 }
 
 /**
@@ -60,40 +103,19 @@ export interface Picture {
  * text shown when it cannot be drawn.
  */
 export function paintPicture(picture: Picture, cx: PaintContext, label: string): Block {
-	const fallback = truncate(label, cx.width);
-	const entry = picture.blob ? getBlob(picture.blob) : undefined;
-	if (!cx.images || !entry || !picture.blob || !picture.w || !picture.h) return { rows: [fallback] };
-	const cell = cx.images.cell();
-	const maxColumns = Math.max(1, Math.min(cx.width, extentCells(picture.max?.w, cx.width) ?? cx.width));
-	const maxRows = Math.max(
-		1,
-		Math.min(
-			cx.height ?? Number.POSITIVE_INFINITY,
-			extentCells(picture.max?.h, cx.height) ?? Number.POSITIVE_INFINITY,
-		),
-	);
-	// Natural size when it fits; else the caps (the store scales to fit both, either way).
-	const fits = Math.ceil(picture.w / cell.w) <= maxColumns && Math.ceil(picture.h / cell.h) <= maxRows;
-	const drawn = cx.images.rows(
-		{
-			key: picture.transientKey ?? picture.blob,
-			transient: picture.transientKey !== undefined,
-			data: base64Of(entry), mime: entry.mime, widthPx: picture.w, heightPx: picture.h,
-		},
-		{
-			...(!fits && { maxColumns, ...(Number.isFinite(maxRows) ? { maxRows } : {}) }),
-			fallback,
-			placeholdersOnly: picture.placeholdersOnly,
-		},
-	);
-	if (cx.images.textOnly) return { rows: drawn.rows.map((_, index) => index === 0 ? fallback : "") };
-	// The graphic's bounds need not constrain the panel's explanation for a missing preview.
-	return { rows: picture.placeholdersOnly && drawn.state === "fallback" ? [fallback] : drawn.rows };
+	if (cx.height === 0) return EMPTY_BLOCK;
+	return { rows: pictureRows(picture, cx, { label })?.rows ?? [truncate(label, cx.width)] };
+}
+
+/** How image `node` draws at this size, when the terminal can try its blob. */
+export function imageRows(node: UiNode, cx: PaintContext, label: string): ImageRows | undefined {
+	return pictureRows(node.props() as TspImageProps, cx, { label });
 }
 
 /** The rows of image `node` at the context's size (`label`: its fallback text, styled). */
 export function paintImage(node: UiNode, cx: PaintContext, label = imageLabel(node, cx)): Block {
-	return paintPicture(node.props() as TspImageProps, cx, label);
+	if (cx.height === 0) return EMPTY_BLOCK;
+	return { rows: imageRows(node, cx, label)?.rows ?? [truncate(label, cx.width)] };
 }
 
 definePainter("image", (node, cx) => paintImage(node, cx));

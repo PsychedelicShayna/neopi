@@ -10,8 +10,8 @@ import {
 	AuthorOverrideMemory,
 	type AuthorGenerationDeps,
 	type AuthorTarget,
-} from "@oh-my-pi/pi-tui/overlays/author-generation";
-import type { PersonaConfigDoc, PersonaConfigVariant } from "@oh-my-pi/pi-tui/overlays/persona-config";
+} from "../src/modes/view-model/overlays/author-generation";
+import type { PersonaConfigDoc, PersonaConfigVariant } from "../src/modes/view-model/overlays/persona-config";
 import * as authorTarget from "../src/config/author-target";
 import type { ModelRegistry } from "../src/config/model-registry";
 import { createLivePersonaGeneration } from "../src/live/persona-generation";

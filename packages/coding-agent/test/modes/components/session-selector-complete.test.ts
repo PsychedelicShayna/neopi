@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { rankSessionSearchMatches, type SessionListingResult } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import type { SessionListingResult } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -75,39 +75,29 @@ describe("session selector complete listing", () => {
 		}
 	});
 
-	it("keeps renamed titles searchable through cached regex rows and a stale complete scan", async () => {
-		const alpha = sessionEntry("alpha", "Old title", "2024-01-03T00:00:00Z");
-		const scanned = { ...alpha };
-		expect(rankSessionSearchMatches([scanned], "/Old title/")).toEqual([scanned]);
-		expect(rankSessionSearchMatches([scanned], "Old title")).toEqual([scanned]);
+	it("updates a row's folder when the complete listing reveals it", async () => {
 		const complete = Promise.withResolvers<SessionListingResult>();
-		const renamed = Promise.withResolvers<string>();
+		const cwd = "/work/far-project";
+		const scanned = sessionEntry("far", "Far", "2024-01-03T00:00:00Z", { path: "/sessions/far.jsonl", cwd });
 		const picker = mountSessionSelector({
-			sessions: [alpha], completeSessions: complete.promise,
-			onRename: async (_session, title) => { renamed.resolve(title); return title; },
+			sessions: [],
+			// history.db rows carry no cwd until the full scan lands.
+			loadAllSessions: async () => ({ sessions: [{ ...scanned, cwd: "" }], complete: complete.promise }),
 		});
 		try {
-			picker.term.type("//Old title/");
-			picker.press("enter");
-			expect(picker.screen()).toContain("Old title");
-			picker.press("f2");
-			picker.screen();
-			picker.press("ctrl+u");
-			picker.term.type("New title");
-			picker.press("enter");
-			await Promise.resolve();
-			expect(picker.screen()).not.toContain("Rename Session");
-			expect(await renamed.promise).toBe("New title");
-			await Promise.resolve();
-			picker.press("/", "ctrl+u", "enter");
-			expect(picker.screen()).not.toContain("Old title");
+			picker.press("tab");
+			for (let i = 0; i < 5; i++) await Promise.resolve();
+			expect(picker.screen()).toContain("/sessions");
+			expect(picker.screen()).not.toContain("Unknown project");
+
 			complete.resolve({ sessions: [scanned] });
 			await complete.promise;
-			expect(picker.screen()).toContain("New title");
-			picker.term.type("//New title/");
-			picker.press("enter");
-			expect(picker.picked).toEqual([]);
-			expect(picker.enter()).toMatchObject({ id: "alpha", title: "New title" });
-		} finally { picker.term.dispose(); }
+
+			expect(picker.screen()).toContain("far-project");
+			picker.press(..."far-project");
+			expect(picker.enter()?.id).toBe("far");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

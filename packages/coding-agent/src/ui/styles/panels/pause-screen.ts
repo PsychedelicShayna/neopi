@@ -11,10 +11,10 @@ import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { keyGlyph, termOf } from "./common";
-import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { keyLabel } from "../../keys/hints";
+import { termOf } from "./common";
+import { appInterruptKeys } from "../../../config/keybindings/matchers";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { canonicalKeyId } from "../../../config/keybindings/key-id";
 
 interface PauseTerm {
 	readonly since: number;
@@ -56,7 +56,7 @@ defineRolePainter("col", "omp.pause", (node, cx): Block => {
 	const clock = theme.fg("dim", `paused for ${formatDuration(cx.now() - (term.since ?? cx.now()), "clock")}`);
 	const settlement = settlementLines(theme, term);
 	const sessionLine = session ? theme.style("strong", session) : undefined;
-	const dismiss = keyGlyph(canonicalKeyId(getKeybindings().keysFor("app.navigation.dismiss")[0] ?? "enter"));
+	const interrupt = keyLabel(theme, appInterruptKeys()[0] ?? "escape");
 	const lines: string[] = [];
 	const full: string[] = [];
 	if (sessionLine) full.push(center(sessionLine, width), "");
@@ -67,10 +67,11 @@ defineRolePainter("col", "omp.pause", (node, cx): Block => {
 	const factLead = " ".repeat(Math.max(0, Math.floor((width - factWidth) / 2)));
 	for (const fact of facts) full.push(`${factLead}${theme.fg("muted", fact)}`);
 	for (const line of settlement) full.push(center(line, width));
-	full.push(center(clock, width), "", center(theme.fg("dim", t("overlays.pause_screen.resume_keys", { esc: dismiss, value: "⏎", value2: "␣" })), width));
+	const resumeHint = `${interrupt} · ${keyLabel(theme, "enter")} · ${keyLabel(theme, "space")} — resume`;
+	full.push(center(clock, width), "", center(theme.fg("dim", resumeHint), width));
 
 	const title = center(theme.style("strong", theme.fg("accent", "▌▌ P A U S E D")), width);
-	const resume = center(theme.fg("dim", t("overlays.pause_screen.resume_hint", { esc: dismiss })), width);
+	const resume = center(theme.fg("dim", t("overlays.pause_screen.resume_hint", { esc: interrupt })), width);
 	const compact: string[] = [];
 	if (sessionLine) compact.push(center(sessionLine, width));
 	compact.push(title, "", center(clock, width), ...settlement.map(line => center(line, width)), resume);
@@ -81,8 +82,8 @@ defineRolePainter("col", "omp.pause", (node, cx): Block => {
 		const settled = (term.work?.unsettledTurns ?? 0) === 0 && (term.work?.unfinishedJobs ?? 0) === 0;
 		lines.push(
 			center(
-				theme.fg(settled ? "success" : "warning", settled ? t("overlays.pause_screen.resume_short", { esc: dismiss })
-					: t("overlays.pause_screen.compact_counts_resume", { esc: dismiss, unsettledTurns: String(term.work?.unsettledTurns ?? 0), unfinishedJobs: String(term.work?.unfinishedJobs ?? 0) })),
+				theme.fg(settled ? "success" : "warning", settled ? t("overlays.pause_screen.resume_short", { esc: interrupt })
+					: t("overlays.pause_screen.compact_counts_resume", { esc: interrupt, unsettledTurns: String(term.work?.unsettledTurns ?? 0), unfinishedJobs: String(term.work?.unfinishedJobs ?? 0) })),
 				width,
 			),
 		);

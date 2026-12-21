@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { ModelFolderRules } from "@oh-my-pi/pi-tui/overlays/model-folder-rules";
+import type { ModelFolderRules } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-folder-rules";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { cfgModelFolders } from "../../src/config/model-settings";

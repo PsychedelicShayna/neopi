@@ -1,18 +1,5 @@
 import type { Model } from "../types";
-import { bundledCatalogAxisProviders } from "./cascade";
-import { resolveCatalogPolicy } from "./catalog-policy";
-
-/**
- * One rule-owned catalog axis of `model`, or undefined. Few providers carry
- * the context-window axes, so every other row skips identity classification
- * and cascade ranking, which dominate a cold catalog-wide pass. Matching rows
- * read the process-wide policy memo, keyed by every cascade input.
- */
-function ruleCatalogAxis(model: Model, key: string): unknown {
-	const providers = bundledCatalogAxisProviders(key);
-	if (providers !== null && !providers.has(model.providerType ?? model.provider)) return undefined;
-	return resolveCatalogPolicy(model)[key];
-}
+import { resolveCatalogAxis } from "./resolve";
 
 /**
  * Extended-context capacity. Curated maxima correct stale lower discovery
@@ -20,8 +7,9 @@ function ruleCatalogAxis(model: Model, key: string): unknown {
  * only when extended context is enabled, before explicit user overrides.
  */
 export function resolveMaxContextWindow(model: Model): number | undefined {
-	const rule = ruleCatalogAxis(model, "maxContextWindow");
-	const curated = typeof rule === "number" && Number.isFinite(rule) && rule > 0 ? rule : undefined;
+	const assigned = resolveCatalogAxis(model, "maxContextWindow");
+	const curated = typeof assigned === "number" && Number.isFinite(assigned) && assigned > 0 ? assigned : undefined;
+
 	const maximum = model.maxContextWindow;
 	if (typeof maximum === "number" && Number.isFinite(maximum) && maximum > 0) {
 		return Math.max(maximum, curated ?? 0);
@@ -48,7 +36,7 @@ export function codexOverrideCeiling(model: Model): number | undefined {
  * it here keeps provider deployment contracts out of TypeScript.
  */
 export function clampsContextOverride(model: Model): boolean {
-	return ruleCatalogAxis(model, "clampContextOverride") === true;
+	return resolveCatalogAxis(model, "clampContextOverride") === true;
 }
 
 /**

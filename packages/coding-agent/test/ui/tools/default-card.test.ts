@@ -105,6 +105,6 @@ describe("generic fallback card", () => {
 	it("expands JSON the tree would cut as every raw row", () => {
 		const values = Array.from({ length: 300 }, (_, i) => `value-${i}`);
 		const output = toolCallText(toolCall(generic(JSON.stringify(values, null, 2))));
-		expect(output.match(/"value-\d+"/g)).toEqual(values.map(v => JSON.stringify(v)));
+		expect([...(output.match(/"value-\d+"/g) ?? [])]).toEqual(values.map(v => JSON.stringify(v)));
 	});
 });

@@ -29,7 +29,7 @@ import {
 import { ABSENT, type MixtureSource, mixtureSources, sourceId } from "./authoring-files";
 import { discoverMixtures, MIXTURES_FILE_NAME } from "./config";
 import { DEFAULT_TERMINATE_THRESHOLD } from "./decisions";
-import { BUNDLED_ENVELOPES, BUNDLED_ROLES, moaPartsPartial } from "./envelopes";
+import { BUNDLED_ENVELOPES, BUNDLED_ROLES } from "./envelopes";
 import { formatMixtureIssue } from "./findings";
 import { isMixtureModel, MixtureCatalog } from "./provider";
 import { discoverRegistrableMixtures, type MixtureRegistrationContext } from "./registration";
@@ -327,7 +327,7 @@ export function startMixtureWebEditor(options: MixtureWebEditorOptions): Mixture
 				transcriptBudgetTokens: cfgMoaTranscriptBudgetTokens.get(settings),
 				partBudgetTokens: cfgMoaPartBudgetTokens.get(settings),
 			},
-			bundled: { envelopes: bundled(BUNDLED_ENVELOPES), roles: bundled(BUNDLED_ROLES), partial: moaPartsPartial() },
+			bundled: { envelopes: bundled(BUNDLED_ENVELOPES), roles: bundled(BUNDLED_ROLES) },
 			limits: {
 				members: MAX_MEMBERS,
 				edges: MAX_EDGES,

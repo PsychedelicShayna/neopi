@@ -350,6 +350,7 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		setToolUIContext: () => {},
 		syncComposerShape: () => {},
 		syncExtensionLinks: () => {},
+		isGuidedGoalInterviewActive: () => false,
 		isKnownSlashCommand: (text: string) => text === command,
 		skillCommands: new Map(),
 		fileSlashCommands: new Set(),

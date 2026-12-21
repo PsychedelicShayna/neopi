@@ -79,6 +79,7 @@ export const RPC_COMMAND_TYPES = [
 	"set_follow_up_mode",
 	"set_interrupt_mode",
 	"compact",
+	"clear_context",
 	"set_auto_compaction",
 	"set_cache_warming",
 	"set_auto_retry",

@@ -5,22 +5,28 @@
 //! mono `f32` contract: the N-API classes in omp-natives adapt it to
 //! TypeScript, and [`crate::live`] shares [`PlaybackStream`] for remote-audio
 //! rendering.
+//!
+//! # Public API
+//! - [`CaptureStream::start`] opens a microphone (by [`crate::device`] id or
+//!   the system default, see [`CaptureOptions`]) and delivers mono `f32` PCM at
+//!   the requested rate to a realtime callback.
+//! - [`PlaybackStream::start`] / [`PlaybackStream::start_with`] open a speaker
+//!   and accept PCM through [`PlaybackWriter`]; [`PlaybackOptions`] picks the
+//!   device, the jitter reserve, and taps of the rendered output (dumps, the
+//!   echo canceller's reference).
 
-use std::{
-	collections::VecDeque,
-	sync::{
-		Arc,
-		atomic::{AtomicBool, AtomicU32, Ordering},
-	},
-	time::Duration,
+use std::sync::{
+	Arc,
+	atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
-use parking_lot::Mutex;
+use flume::TryRecvError;
 use tokio::sync::Notify;
 
 use crate::{
 	VoiceResult,
-	device::{CaptureDevice, DeviceConfig, PlaybackDevice, PlaybackFill, playback_drain_periods},
+	device::{CaptureDevice, DeviceConfig, PlaybackDevice, playback_drain_periods},
+	dump::SampleTap,
 };
 
 // PulseAudio TCP playback stutters with a 20 ms target buffer; 50 ms absorbs
@@ -43,120 +49,6 @@ const CAPTURE_PERIOD_MS: u32 = 20;
 // wakes — so count one extra empty callback: the racy, possibly-uncommitted
 // write is always the last one, which is margin rather than accounted flush.
 const PLAYBACK_DRAIN_MARGIN_CALLBACKS: usize = 1;
-/// Speaker backlog past which the oldest queued audio is dropped so playback
-/// catches up to live. Two seconds absorbs a decode burst without letting a
-/// stalled playout lag the conversation. The bound is on the queue the decoder
-/// feeds, not the OS device buffer.
-const PLAYBACK_QUEUE_BOUND: Duration = Duration::from_secs(2);
-
-/// Queued speaker audio and how much has been dropped to stay near the bound.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlaybackQueueStats {
-	pub queued_ms:  u32,
-	pub dropped_ms: u32,
-}
-
-#[derive(Debug)]
-enum PlaybackRecv {
-	Empty,
-	Disconnected,
-}
-
-struct PlaybackQueueInner {
-	chunks:          VecDeque<Vec<f32>>,
-	queued_samples:  usize,
-	dropped_samples: u64,
-	senders:         usize,
-}
-
-/// Shared playback queue. `write` never waits for the speaker: when the queued
-/// duration exceeds [`PLAYBACK_QUEUE_BOUND`], the oldest chunks are discarded
-/// and the newest audio stays. The render callback and the decoder share one
-/// short mutex; neither waits for playout.
-struct PlaybackQueue {
-	inner:         Mutex<PlaybackQueueInner>,
-	sample_rate:   u32,
-	bound_samples: usize,
-}
-
-impl PlaybackQueue {
-	fn new(sample_rate: u32) -> Self {
-		let bound_samples =
-			(u64::from(sample_rate) * PLAYBACK_QUEUE_BOUND.as_millis() as u64 / 1_000) as usize;
-		Self {
-			inner: Mutex::new(PlaybackQueueInner {
-				chunks:          VecDeque::new(),
-				queued_samples:  0,
-				dropped_samples: 0,
-				senders:         0,
-			}),
-			sample_rate,
-			bound_samples,
-		}
-	}
-
-	fn retain_sender(&self) {
-		self.inner.lock().senders += 1;
-	}
-
-	fn release_sender(&self) {
-		let mut inner = self.inner.lock();
-		inner.senders = inner.senders.saturating_sub(1);
-	}
-
-	/// Queue `samples`, dropping the oldest audio until the backlog is within
-	/// the bound. Returns false when every producer has already been dropped.
-	/// A single newest chunk larger than the bound is kept: catch-up must not
-	/// discard the audio that just arrived.
-	fn push(&self, samples: &[f32]) -> bool {
-		if samples.is_empty() {
-			return true;
-		}
-		let mut inner = self.inner.lock();
-		if inner.senders == 0 {
-			return false;
-		}
-		let mut queued = inner.queued_samples + samples.len();
-		inner.chunks.push_back(samples.to_vec());
-		while queued > self.bound_samples && inner.chunks.len() > 1 {
-			let Some(old) = inner.chunks.pop_front() else {
-				break;
-			};
-			queued -= old.len();
-			inner.dropped_samples += old.len() as u64;
-		}
-		inner.queued_samples = queued;
-		true
-	}
-
-	fn try_pop(&self) -> Result<Vec<f32>, PlaybackRecv> {
-		let mut inner = self.inner.lock();
-		if let Some(chunk) = inner.chunks.pop_front() {
-			inner.queued_samples -= chunk.len();
-			return Ok(chunk);
-		}
-		if inner.senders == 0 {
-			Err(PlaybackRecv::Disconnected)
-		} else {
-			Err(PlaybackRecv::Empty)
-		}
-	}
-
-	fn stats(&self) -> PlaybackQueueStats {
-		let inner = self.inner.lock();
-		PlaybackQueueStats {
-			queued_ms:  samples_to_ms(inner.queued_samples as u64, self.sample_rate),
-			dropped_ms: samples_to_ms(inner.dropped_samples, self.sample_rate),
-		}
-	}
-}
-
-fn samples_to_ms(samples: u64, sample_rate: u32) -> u32 {
-	if sample_rate == 0 {
-		return 0;
-	}
-	u32::try_from(samples.saturating_mul(1_000) / u64::from(sample_rate)).unwrap_or(u32::MAX)
-}
 // Output ramps to silence over this long when the queue runs dry and back
 // up when audio resumes, so a producer stall is a soft dropout instead of a
 // waveform step (a click). Short enough to stay inaudible as a fade.
@@ -168,20 +60,60 @@ const PLAYBACK_FADE_MS: usize = 5;
 /// Held as an `Arc` by both the stream and its N-API wrapper so
 /// [`PlaybackState::wait_for_drain`] can outlive the stream lock.
 pub struct PlaybackState {
-	gain_bits: AtomicU32,
-	drained:   AtomicBool,
-	stopped:   AtomicBool,
-	notify:    Notify,
+	gain_bits:  AtomicU32,
+	/// Samples written but not yet taken by the renderer. Writers add before
+	/// sending, so this never undercounts what the channel holds.
+	queued:     AtomicUsize,
+	/// Highest `queued` value any write reached.
+	max_queued: AtomicUsize,
+	/// Times the renderer ran dry mid-audio while the producer stayed
+	/// connected.
+	underruns:  AtomicU64,
+	/// Silence inserted by a depth-targeted renderer to grow its queue.
+	stretched:  AtomicU64,
+	/// Queued silence a depth-targeted renderer skipped to cut latency.
+	trimmed:    AtomicU64,
+	drained:    AtomicBool,
+	stopped:    AtomicBool,
+	notify:     Notify,
 }
 
 impl PlaybackState {
 	fn new() -> Self {
 		Self {
-			gain_bits: AtomicU32::new(1.0f32.to_bits()),
-			drained:   AtomicBool::new(false),
-			stopped:   AtomicBool::new(false),
-			notify:    Notify::new(),
+			gain_bits:  AtomicU32::new(1.0f32.to_bits()),
+			queued:     AtomicUsize::new(0),
+			max_queued: AtomicUsize::new(0),
+			underruns:  AtomicU64::new(0),
+			stretched:  AtomicU64::new(0),
+			trimmed:    AtomicU64::new(0),
+			drained:    AtomicBool::new(false),
+			stopped:    AtomicBool::new(false),
+			notify:     Notify::new(),
 		}
+	}
+
+	/// Times the renderer ran out of queued audio mid-waveform while the
+	/// producer was still connected. A producer that pauses between bursts
+	/// (TTS) also counts every burst end; a continuous one (live RTP) does
+	/// not.
+	pub fn underruns(&self) -> u64 {
+		self.underruns.load(Ordering::Relaxed)
+	}
+
+	/// Samples of silence inserted to grow the queue toward its depth target.
+	pub fn stretched_samples(&self) -> u64 {
+		self.stretched.load(Ordering::Relaxed)
+	}
+
+	/// Queued silent samples skipped to shrink the queue toward its target.
+	pub fn trimmed_samples(&self) -> u64 {
+		self.trimmed.load(Ordering::Relaxed)
+	}
+
+	/// Peak number of samples queued ahead of the renderer.
+	pub fn max_queued_samples(&self) -> usize {
+		self.max_queued.load(Ordering::Relaxed)
 	}
 
 	fn gain(&self) -> f32 {
@@ -218,20 +150,14 @@ impl PlaybackState {
 
 /// Producer endpoint for one native playback device. Cloned into the WebRTC
 /// remote-audio decoder so it can feed the same speaker stream.
+#[derive(Clone)]
 pub struct PlaybackWriter {
-	queue: Arc<PlaybackQueue>,
+	tx:    flume::Sender<Vec<f32>>,
 	state: Arc<PlaybackState>,
 }
 
 impl PlaybackWriter {
-	fn new(queue: Arc<PlaybackQueue>, state: Arc<PlaybackState>) -> Self {
-		queue.retain_sender();
-		Self { queue, state }
-	}
-
-	/// Queue mono floating-point samples without blocking the caller. Audio
-	/// past the playback bound is dropped from the front of the queue; this
-	/// never waits for the speaker and never fails because the queue is full.
+	/// Queue mono floating-point samples without blocking the caller.
 	pub fn write(&self, samples: &[f32]) -> VoiceResult<()> {
 		if samples.is_empty() {
 			return Ok(());
@@ -239,67 +165,195 @@ impl PlaybackWriter {
 		if self.state.stopped.load(Ordering::Acquire) || self.state.drained.load(Ordering::Acquire) {
 			return Err("Native audio playback is closed".to_owned());
 		}
-		if self.queue.push(samples) {
-			Ok(())
-		} else {
-			Err("Native audio playback is closed".to_owned())
+		let queued = self.state.queued.fetch_add(samples.len(), Ordering::AcqRel) + samples.len();
+		self.state.max_queued.fetch_max(queued, Ordering::Relaxed);
+		if self.tx.send(samples.to_vec()).is_err() {
+			self.state.queued.fetch_sub(samples.len(), Ordering::AcqRel);
+			return Err("Native audio playback is closed".to_owned());
+		}
+		Ok(())
+	}
+}
+
+/// Mean-square level below which a short window counts as silence:
+/// -50 dBFS RMS. Live speech pauses sit at -60 to -90 dBFS with peaks
+/// near -55; speech nuclei sit above -35 and word edges span -50 to -35.
+const SILENCE_MEAN_SQUARE: f32 = 1e-5;
+/// Window, in ms, over which silence is judged on both sides of the cursor.
+const SILENCE_WINDOW_MS: usize = 10;
+/// Queue depth above the target tolerated before silence is trimmed.
+const TRIM_MARGIN_MS: usize = 80;
+/// Quiet audio played before a pause counts as a sentence or turn boundary
+/// that may be stretched or trimmed; shorter inter-word gaps are left alone.
+const PAUSE_MIN_MS: usize = 120;
+/// Pause length that may be stretched when the queue is below half its
+/// target and an underrun is imminent.
+const STARVING_PAUSE_MIN_MS: usize = 60;
+/// Silence one pause may gain unless the queue is starving.
+const PAUSE_STRETCH_CAP_MS: usize = 40;
+
+/// Queue depth, in samples, a [`JitterReserve::Target`] renderer steers
+/// toward. Shared so the producer can retune it while audio plays.
+#[derive(Clone, Debug, Default)]
+pub struct DepthTarget(Arc<AtomicUsize>);
+
+impl DepthTarget {
+	/// A target of `samples`.
+	pub fn new(samples: usize) -> Self {
+		Self(Arc::new(AtomicUsize::new(samples)))
+	}
+
+	/// Current target in samples.
+	pub fn get(&self) -> usize {
+		self.0.load(Ordering::Relaxed)
+	}
+
+	/// Retarget to `samples`.
+	pub fn set(&self, samples: usize) {
+		self.0.store(samples, Ordering::Relaxed);
+	}
+}
+
+/// Audio held back before playback starts and after each underrun, so a
+/// network-paced producer survives arrival jitter as one short rebuffer
+/// instead of a hole in every late period.
+#[derive(Clone, Debug)]
+pub enum JitterReserve {
+	/// A constant reserve; zero plays samples as soon as they are queued.
+	Fixed { ms: u32 },
+	/// For a producer that streams continuously, silence included: the
+	/// target is both the (re)buffer level and the depth the renderer keeps
+	/// during playback by stretching or trimming silence, never speech.
+	Target(DepthTarget),
+}
+
+/// Construction options for [`PlaybackStream::start_with`].
+pub struct PlaybackOptions {
+	/// Jitter reserve policy.
+	pub reserve: JitterReserve,
+	/// Receives exactly the samples handed to the device, inserted silence
+	/// and fades included.
+	pub taps:    Vec<SampleTap>,
+	/// Output device id from [`crate::device::list_outputs`]; `None` plays
+	/// to the system default.
+	pub device:  Option<String>,
+}
+
+/// Options for [`CaptureStream::start`].
+#[derive(Clone, Debug, Default)]
+pub struct CaptureOptions {
+	/// Input device id from [`crate::device::list_inputs`]; `None` captures
+	/// from the system default.
+	pub device: Option<String>,
+}
+
+/// Renderer-side reserve, in samples.
+#[derive(Clone, Debug)]
+enum Reserve {
+	Fixed(usize),
+	Target { target: DepthTarget, pauses: PausePolicy },
+}
+
+/// Pause rules for a depth-targeted renderer, in samples.
+#[derive(Clone, Copy, Debug)]
+struct PausePolicy {
+	/// Silence-judgement window.
+	window:         usize,
+	trim_margin:    usize,
+	min_quiet:      usize,
+	starving_quiet: usize,
+	stretch_cap:    usize,
+}
+
+impl Reserve {
+	fn new(reserve: JitterReserve, sample_rate: u32) -> Self {
+		let samples = |ms: usize| sample_rate as usize * ms / 1000;
+		match reserve {
+			JitterReserve::Fixed { ms } => Self::Fixed(samples(ms as usize)),
+			JitterReserve::Target(target) => Self::Target {
+				target,
+				pauses: PausePolicy {
+					window:         samples(SILENCE_WINDOW_MS),
+					trim_margin:    samples(TRIM_MARGIN_MS),
+					min_quiet:      samples(PAUSE_MIN_MS),
+					starving_quiet: samples(STARVING_PAUSE_MIN_MS),
+					stretch_cap:    samples(PAUSE_STRETCH_CAP_MS),
+				},
+			},
 		}
 	}
 }
 
-impl Clone for PlaybackWriter {
-	fn clone(&self) -> Self {
-		self.queue.retain_sender();
-		Self { queue: Arc::clone(&self.queue), state: Arc::clone(&self.state) }
-	}
-}
-
-impl Drop for PlaybackWriter {
-	fn drop(&mut self) {
-		self.queue.release_sender();
-	}
+/// Whether `samples` is non-empty and below the silence level.
+fn is_quiet(samples: &[f32]) -> bool {
+	!samples.is_empty()
+		&& samples.iter().map(|sample| sample * sample).sum::<f32>() / (samples.len() as f32)
+			< SILENCE_MEAN_SQUARE
 }
 
 /// Running mono playback stream shared by N-API playback and native WebRTC.
 pub struct PlaybackStream {
-	device: Option<PlaybackDevice>,
-	writer: Option<PlaybackWriter>,
-	state:  Arc<PlaybackState>,
-	queue:  Arc<PlaybackQueue>,
+	device:     Option<PlaybackDevice>,
+	writer:     Option<PlaybackWriter>,
+	state:      Arc<PlaybackState>,
+	latency_ms: u32,
 }
 
 impl PlaybackStream {
 	/// Open and start the default speaker at the requested logical sample rate.
+	///
+	/// `jitter_buffer_ms` of audio is held back before playback starts and
+	/// again after every underrun, so a network-paced producer survives
+	/// arrival jitter as one short rebuffer instead of a hole in every late
+	/// period. Partial bursts play after one reserve's worth of device
+	/// callbacks even while the producer remains connected. Zero plays
+	/// samples as soon as they are queued. Either way, output fades out when
+	/// the queue runs dry and fades back in when audio resumes.
 	pub fn start(sample_rate: u32, jitter_buffer_ms: u32) -> VoiceResult<Self> {
-		let (mut stream, config, fill) = Self::prepare(sample_rate, jitter_buffer_ms)?;
-		stream.device = Some(
-			PlaybackDevice::start(config, fill)
-				.map_err(|error| format!("Failed to open the default speaker: {error}"))?,
-		);
-		Ok(stream)
+		Self::start_with(sample_rate, PlaybackOptions {
+			reserve: JitterReserve::Fixed { ms: jitter_buffer_ms },
+			taps:    Vec::new(),
+			device:  None,
+		})
 	}
 
-	/// Register the producer before a backend can synchronously prime its
-	/// buffers.
-	fn prepare(
-		sample_rate: u32,
-		jitter_buffer_ms: u32,
-	) -> VoiceResult<(Self, DeviceConfig, PlaybackFill)> {
+	/// [`PlaybackStream::start`] with an explicit reserve policy and an
+	/// optional tap of the rendered output.
+	pub fn start_with(sample_rate: u32, options: PlaybackOptions) -> VoiceResult<Self> {
 		let sample_rate = audio_sample_rate(sample_rate)?;
 		let state = Arc::new(PlaybackState::new());
-		let queue = Arc::new(PlaybackQueue::new(sample_rate));
-		let writer = PlaybackWriter::new(Arc::clone(&queue), Arc::clone(&state));
+		let (tx, rx) = flume::unbounded::<Vec<f32>>();
 		let config = DeviceConfig { sample_rate, period_ms: PLAYBACK_PERIOD_MS };
 		let mut renderer = Renderer::new(
-			Arc::clone(&queue),
+			rx,
 			Arc::clone(&state),
 			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS,
-			sample_rate as usize * jitter_buffer_ms as usize / 1000,
+			Reserve::new(options.reserve, sample_rate),
 			sample_rate as usize * PLAYBACK_FADE_MS / 1000,
+			options.taps,
 		);
-		let fill: PlaybackFill = Box::new(move |output| renderer.fill(output));
+		let device = PlaybackDevice::start(
+			config,
+			options.device.as_deref(),
+			Box::new(move |output| renderer.fill(output)),
+		)
+		.map_err(|error| match &options.device {
+			Some(id) => format!("Failed to open the speaker \"{id}\": {error}"),
+			None => format!("Failed to open the default speaker: {error}"),
+		})?;
 
-		Ok((Self { device: None, writer: Some(writer), state, queue }, config, fill))
+		Ok(Self {
+			device: Some(device),
+			writer: Some(PlaybackWriter { tx, state: Arc::clone(&state) }),
+			latency_ms: playback_drain_periods(config) * PLAYBACK_PERIOD_MS,
+			state,
+		})
+	}
+
+	/// Audio the OS holds between a renderer callback and the speaker, in
+	/// ms: how long after a tap sees samples they are heard.
+	pub const fn device_latency_ms(&self) -> u32 {
+		self.latency_ms
 	}
 
 	/// Clone the producer endpoint used by the remote-audio decoder.
@@ -314,11 +368,6 @@ impl PlaybackStream {
 	/// releasing the stream lock.
 	pub fn state(&self) -> Arc<PlaybackState> {
 		Arc::clone(&self.state)
-	}
-
-	/// Queued speaker duration and audio dropped to stay near the bound.
-	pub fn queue_stats(&self) -> PlaybackQueueStats {
-		self.queue.stats()
 	}
 
 	/// Close the producer side so the render callback can detect drain.
@@ -369,15 +418,20 @@ fn audio_sample_rate(sample_rate: u32) -> VoiceResult<u32> {
 /// device loss, stop) marks the stream stopped so `wait_for_drain` waiters
 /// wake instead of outliving the render path.
 struct Renderer {
-	queue:               Arc<PlaybackQueue>,
+	rx:                  flume::Receiver<Vec<f32>>,
 	state:               Arc<PlaybackState>,
 	current:             Vec<f32>,
 	cursor:              usize,
 	empty_callbacks:     usize,
 	drain_callbacks:     usize,
-	/// Samples that must be queued before output (re)starts; zero disables.
-	reserve:             usize,
+	/// Samples that must be queued before output (re)starts, and for a
+	/// target the depth kept during playback; zero disables.
+	reserve:             Reserve,
 	buffering:           bool,
+	/// Played samples since the last loud window (target mode only).
+	quiet_run:           usize,
+	/// Silence inserted into the current pause.
+	pause_stretched:     usize,
 	buffering_callbacks: usize,
 	/// Ramp length in samples for both gap edges; zero disables ramping.
 	fade:                usize,
@@ -390,25 +444,34 @@ struct Renderer {
 	/// Level the running fade-out decays from, and samples it has left.
 	tail_level:          f32,
 	tail_left:           usize,
+	/// Each receives exactly what the device is handed.
+	taps:                Vec<SampleTap>,
 }
 
 impl Renderer {
-	const fn new(
-		queue: Arc<PlaybackQueue>,
+	fn new(
+		rx: flume::Receiver<Vec<f32>>,
 		state: Arc<PlaybackState>,
 		drain_callbacks: usize,
-		reserve: usize,
+		reserve: Reserve,
 		fade: usize,
+		taps: Vec<SampleTap>,
 	) -> Self {
+		let buffering = match &reserve {
+			Reserve::Fixed(samples) => *samples > 0,
+			Reserve::Target { target, .. } => target.get() > 0,
+		};
 		Self {
-			queue,
+			rx,
 			state,
 			current: Vec::new(),
 			cursor: 0,
 			empty_callbacks: 0,
 			drain_callbacks,
 			reserve,
-			buffering: reserve > 0,
+			buffering,
+			quiet_run: 0,
+			pause_stretched: 0,
 			buffering_callbacks: 0,
 			fade,
 			sounding: false,
@@ -416,7 +479,81 @@ impl Renderer {
 			fade_in: 0,
 			tail_level: 0.0,
 			tail_left: 0,
+			taps,
 		}
+	}
+
+	fn reserve_samples(&self) -> usize {
+		match &self.reserve {
+			Reserve::Fixed(samples) => *samples,
+			Reserve::Target { target, .. } => target.get(),
+		}
+	}
+
+	/// Samples queued ahead of the device: channel plus the current chunk.
+	fn depth(&self) -> usize {
+		self.state.queued.load(Ordering::Acquire) + self.current.len() - self.cursor
+	}
+
+	/// Move the next queued chunk into `current` once it is used up. Leaves
+	/// an empty or closed queue for `play` to classify.
+	fn load_current(&mut self) -> bool {
+		if self.cursor < self.current.len() {
+			return true;
+		}
+		let Ok(next) = self.rx.try_recv() else {
+			return false;
+		};
+		self.state.queued.fetch_sub(next.len(), Ordering::AcqRel);
+		self.current = next;
+		self.cursor = 0;
+		self.empty_callbacks = 0;
+		true
+	}
+
+	fn upcoming_quiet(&self, window: usize) -> bool {
+		let end = (self.cursor + window).min(self.current.len());
+		is_quiet(&self.current[self.cursor..end])
+	}
+
+	/// Steer the queue toward its target inside pauses and return how many
+	/// samples of silence to insert at the front of this `period`-sample
+	/// callback. Only a pause already quiet for `min_quiet` (a sentence or
+	/// turn boundary) is stretched, by at most `stretch_cap` in total, or
+	/// trimmed down to the target once the queue exceeds it by
+	/// `trim_margin`. A queue below half its target may stretch any pause of
+	/// `starving_quiet` without the cap. The audio about to play must be
+	/// quiet too, so speech is never stretched or cut.
+	fn steer_depth(&mut self, target: usize, pauses: PausePolicy, period: usize) -> usize {
+		if self.quiet_run < pauses.starving_quiet
+			|| !self.load_current()
+			|| !self.upcoming_quiet(pauses.window)
+		{
+			return 0;
+		}
+		let mut depth = self.depth();
+		if depth < target / 2 {
+			return period.min(target - depth);
+		}
+		if self.quiet_run < pauses.min_quiet {
+			return 0;
+		}
+		if depth < target {
+			return period
+				.min(target - depth)
+				.min(pauses.stretch_cap.saturating_sub(self.pause_stretched));
+		}
+		if depth > target + pauses.trim_margin {
+			while depth > target && self.load_current() && self.upcoming_quiet(pauses.window) {
+				let skip = (self.current.len() - self.cursor)
+					.min(pauses.window)
+					.min(depth - target);
+				self.cursor += skip;
+				depth -= skip;
+				self.state.trimmed.fetch_add(skip as u64, Ordering::Relaxed);
+			}
+		}
+		0
 	}
 
 	/// Fill one device buffer, fading to silence when the queue runs dry.
@@ -447,6 +584,9 @@ impl Renderer {
 			}
 		}
 		self.last = output[output.len() - 1];
+		for tap in &self.taps {
+			tap.push(output);
+		}
 	}
 
 	/// Copy queued audio into the front of `output`; returns how many
@@ -454,10 +594,7 @@ impl Renderer {
 	/// dry.
 	fn play(&mut self, output: &mut [f32]) -> usize {
 		if self.buffering {
-			let (queued, connected) = {
-				let inner = self.queue.inner.lock();
-				(inner.queued_samples, inner.senders > 0)
-			};
+			let queued = self.state.queued.load(Ordering::Acquire);
 			if queued == 0 {
 				// Silence before a burst must not consume its rebuffer window.
 				self.buffering_callbacks = 0;
@@ -467,35 +604,69 @@ impl Renderer {
 			// A connected live writer stays open between turns. Once a burst
 			// has waited one reserve of callback periods, play even its short
 			// tail instead of holding it for the next turn.
-			if queued < self.reserve
-				&& connected
-				&& (queued == 0 || self.buffering_callbacks < self.reserve.div_ceil(output.len()))
+			let reserve = self.reserve_samples();
+			if queued < reserve
+				&& !self.rx.is_disconnected()
+				&& (queued == 0 || self.buffering_callbacks < reserve.div_ceil(output.len()))
 			{
 				return 0;
 			}
 			self.buffering = false;
 			self.buffering_callbacks = 0;
 		}
-
-		let gain = self.state.gain();
 		let mut output_offset = 0;
+		if let Reserve::Target { target, pauses } = &self.reserve {
+			let (target, pauses) = (target.get(), *pauses);
+			let stretch = self.steer_depth(target, pauses, output.len());
+			if stretch > 0 {
+				self.pause_stretched += stretch;
+				self
+					.state
+					.stretched
+					.fetch_add(stretch as u64, Ordering::Relaxed);
+				if stretch == output.len() {
+					return 0;
+				}
+				// Inserted silence leads this callback: fade the previous
+				// waveform out across it; the resumed audio fades back in.
+				if self.sounding {
+					self.sounding = false;
+					self.tail_level = self.last;
+					self.tail_left = self.fade;
+				}
+				for sample in &mut output[..stretch] {
+					if self.tail_left == 0 {
+						break;
+					}
+					self.tail_left -= 1;
+					*sample = self.tail_level * self.tail_left as f32 / self.fade as f32;
+				}
+				output_offset = stretch;
+			}
+		}
+		let copied_from = output_offset;
+		let gain = self.state.gain();
 		while output_offset < output.len() {
 			if self.cursor == self.current.len() {
-				match self.queue.try_pop() {
+				match self.rx.try_recv() {
 					Ok(next) => {
+						self.state.queued.fetch_sub(next.len(), Ordering::AcqRel);
 						self.current = next;
 						self.cursor = 0;
 						self.empty_callbacks = 0;
 						continue;
 					},
-					Err(PlaybackRecv::Empty) => {
+					Err(TryRecvError::Empty) => {
 						// Underrun: rebuild the reserve before resuming.
+						if self.sounding {
+							self.state.underruns.fetch_add(1, Ordering::Relaxed);
+						}
 						self.empty_callbacks = 0;
-						self.buffering = self.reserve > 0;
+						self.buffering = self.reserve_samples() > 0;
 						self.buffering_callbacks = 0;
 						break;
 					},
-					Err(PlaybackRecv::Disconnected) => {
+					Err(TryRecvError::Disconnected) => {
 						self.empty_callbacks += 1;
 						if self.empty_callbacks >= self.drain_callbacks {
 							self.state.mark_drained();
@@ -522,6 +693,17 @@ impl Renderer {
 			self.ramp(destination);
 			self.cursor += count;
 			output_offset += count;
+		}
+		if let Reserve::Target { pauses, .. } = &self.reserve {
+			let window = pauses.window;
+			for played in output[copied_from..output_offset].chunks(window) {
+				if is_quiet(played) {
+					self.quiet_run += played.len();
+				} else {
+					self.quiet_run = 0;
+					self.pause_stretched = 0;
+				}
+			}
 		}
 		output_offset
 	}
@@ -555,13 +737,18 @@ impl Drop for Renderer {
 /// chunks to its callback. Wraps the platform device so N-API callers never
 /// see backend types.
 pub struct CaptureStream {
-	device: Option<CaptureDevice>,
+	device:     Option<CaptureDevice>,
+	latency_ms: u32,
 }
 
 impl CaptureStream {
-	/// Open the default microphone at the requested sample rate. `on_audio`
-	/// runs on the realtime audio thread — it must not block.
-	pub fn start<C>(sample_rate: u32, mut on_audio: C) -> VoiceResult<Self>
+	/// Open the microphone `options` selects at the requested sample rate.
+	/// `on_audio` runs on the realtime audio thread — it must not block.
+	///
+	/// # Errors
+	/// The rate is out of range, the device id is unknown, or the OS refuses
+	/// to open the device.
+	pub fn start<C>(sample_rate: u32, options: CaptureOptions, mut on_audio: C) -> VoiceResult<Self>
 	where
 		C: FnMut(&[f32]) + Send + 'static,
 	{
@@ -569,14 +756,23 @@ impl CaptureStream {
 		let config = DeviceConfig { sample_rate, period_ms: CAPTURE_PERIOD_MS };
 		let device = CaptureDevice::start(
 			config,
+			options.device.as_deref(),
 			Box::new(move |samples| {
 				if !samples.is_empty() {
 					on_audio(samples);
 				}
 			}),
 		)
-		.map_err(|error| format!("Failed to open the default microphone: {error}"))?;
-		Ok(Self { device: Some(device) })
+		.map_err(|error| match &options.device {
+			Some(id) => format!("Failed to open the microphone \"{id}\": {error}"),
+			None => format!("Failed to open the default microphone: {error}"),
+		})?;
+		Ok(Self { device: Some(device), latency_ms: CAPTURE_PERIOD_MS })
+	}
+
+	/// Audio the OS buffers between the microphone and `on_audio`, in ms.
+	pub const fn device_latency_ms(&self) -> u32 {
+		self.latency_ms
 	}
 
 	/// Stop capture immediately and release the microphone.
@@ -612,46 +808,152 @@ mod tests {
 	// period-sized local target.
 	const LOCAL_DRAIN_CALLBACKS: usize = 3 + PLAYBACK_DRAIN_MARGIN_CALLBACKS;
 
-	#[test]
-	fn playback_priming_cannot_drain_before_the_first_decoder_write() {
-		let (mut stream, config, mut fill) = PlaybackStream::prepare(48_000, 0).unwrap();
-		let drain_callbacks =
-			(playback_drain_periods(config) as usize) + PLAYBACK_DRAIN_MARGIN_CALLBACKS;
-		let mut output = [1.0; 16];
-
-		// Model synchronous CoreAudio priming plus a running callback before
-		// the decoder has received any remote audio.
-		for _ in 0..drain_callbacks + 1 {
-			fill(&mut output);
-			assert_eq!(output, [0.0; 16]);
-			assert!(!stream.state.drained.load(Ordering::Acquire));
-		}
-
-		let writer = stream.writer().unwrap();
-		writer
-			.write(&[0.5; 16])
-			.expect("priming must not close the writer");
-		fill(&mut output);
-		assert!(output.iter().any(|sample| *sample > 0.0));
-		assert!(output.iter().all(|sample| *sample <= 0.5));
-		assert!(!stream.state.drained.load(Ordering::Acquire));
-
-		drop(writer);
-		stream.finish_input();
-		for _ in 0..drain_callbacks {
-			fill(&mut output);
-		}
-		assert!(stream.state.drained.load(Ordering::Acquire));
-	}
-
 	/// Renderer plus its writer; `fade` zero keeps sample values exact for
 	/// tests that assert queue and reserve mechanics.
 	fn renderer(drain_callbacks: usize, reserve: usize, fade: usize) -> (PlaybackWriter, Renderer) {
 		let state = Arc::new(PlaybackState::new());
-		let queue = Arc::new(PlaybackQueue::new(48_000));
-		let writer = PlaybackWriter::new(Arc::clone(&queue), Arc::clone(&state));
-		(writer, Renderer::new(queue, state, drain_callbacks, reserve, fade))
+		let (tx, rx) = flume::unbounded();
+		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		(writer, Renderer::new(rx, state, drain_callbacks, Reserve::Fixed(reserve), fade, Vec::new()))
 	}
+
+	/// Live stream at 48 kHz with 20 ms device periods and 20 ms frames.
+	const TARGET_FRAME: usize = 960;
+	/// -66 dBFS: an inter-word pause floor.
+	const PAUSE: f32 = 0.0005;
+	/// -10 dBFS: speech.
+	const SPEECH: f32 = 0.3;
+
+	fn target_renderer(target_ms: usize) -> (PlaybackWriter, Renderer, DepthTarget) {
+		let state = Arc::new(PlaybackState::new());
+		let (tx, rx) = flume::unbounded();
+		let writer = PlaybackWriter { tx, state: Arc::clone(&state) };
+		let target = DepthTarget::new(48 * target_ms);
+		let reserve = Reserve::new(JitterReserve::Target(target.clone()), 48_000);
+		(writer, Renderer::new(rx, state, LOCAL_DRAIN_CALLBACKS, reserve, 0, Vec::new()), target)
+	}
+
+	/// Steady live stream: one frame of `level` arrives per device period.
+	/// Returns how many output samples carried speech.
+	fn stream(
+		writer: &PlaybackWriter,
+		renderer: &mut Renderer,
+		level: f32,
+		periods: usize,
+	) -> usize {
+		let mut output = [0.0; TARGET_FRAME];
+		let mut played = 0;
+		for _ in 0..periods {
+			writer
+				.write(&[level; TARGET_FRAME])
+				.expect("writer is connected");
+			renderer.fill(&mut output);
+			played += output.iter().filter(|sample| **sample == SPEECH).count();
+		}
+		played
+	}
+
+	/// Plays `pattern` as a steady live stream (one frame per period),
+	/// returning how many output samples carried speech.
+	fn stream_pattern(writer: &PlaybackWriter, renderer: &mut Renderer, pattern: &[f32]) -> usize {
+		pattern
+			.iter()
+			.map(|level| stream(writer, renderer, *level, 1))
+			.sum()
+	}
+
+	/// `pause_frames` of pause between one-frame words, `words` times.
+	fn speech_with_pauses(pause_frames: usize, words: usize) -> Vec<f32> {
+		let mut pattern = Vec::new();
+		for _ in 0..words {
+			pattern.push(SPEECH);
+			pattern.extend(std::iter::repeat_n(PAUSE, pause_frames));
+		}
+		pattern
+	}
+
+	#[test]
+	fn inter_word_gaps_are_not_stretched() {
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		let before = renderer.depth();
+		// Short of target but not starving: 80 ms gaps between words.
+		target.set(48 * 180);
+		stream_pattern(&writer, &mut renderer, &speech_with_pauses(4, 20));
+		assert_eq!(renderer.state.stretched_samples(), 0);
+		assert_eq!(renderer.depth(), before);
+	}
+
+	#[test]
+	fn long_pauses_are_stretched_up_to_the_per_pause_cap() {
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		let before = renderer.depth();
+		target.set(48 * 180);
+		// Two 400 ms sentence pauses: each gains exactly 40 ms, although the
+		// queue stays short of its target.
+		stream_pattern(&writer, &mut renderer, &speech_with_pauses(20, 1));
+		assert_eq!(renderer.state.stretched_samples(), 48 * 40);
+		stream_pattern(&writer, &mut renderer, &speech_with_pauses(20, 1));
+		assert_eq!(renderer.state.stretched_samples(), 48 * 80);
+		assert_eq!(renderer.depth(), before + 48 * 80);
+		assert_eq!(renderer.state.trimmed_samples(), 0);
+		assert_eq!(renderer.state.underruns(), 0);
+	}
+
+	#[test]
+	fn starving_queue_stretches_shorter_pauses_past_the_cap() {
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		let before = renderer.depth();
+		// Depth (100 ms) is under half of a 300 ms target.
+		target.set(48 * 300);
+		stream_pattern(&writer, &mut renderer, &speech_with_pauses(4, 1));
+		// Keep speaking until the 80 ms pause has played out.
+		stream(&writer, &mut renderer, SPEECH, 10);
+		let stretched = renderer.state.stretched_samples() as usize;
+		assert!(stretched > 48 * 40, "starving pause gained {stretched} samples");
+		assert_eq!(renderer.depth(), before + stretched);
+		assert!(renderer.depth() + TARGET_FRAME >= 48 * 150, "queue left starvation");
+	}
+
+	#[test]
+	fn speech_is_never_stretched() {
+		let (writer, mut renderer, target) = target_renderer(100);
+		stream(&writer, &mut renderer, SPEECH, 20);
+		let before = renderer.depth();
+		target.set(48 * 200);
+		let periods = 50;
+		let played = stream(&writer, &mut renderer, SPEECH, periods);
+		assert_eq!(played, periods * TARGET_FRAME, "every period plays speech");
+		assert_eq!(renderer.depth(), before, "speech depth is left alone");
+		assert_eq!(renderer.state.stretched_samples(), 0);
+	}
+
+	#[test]
+	fn excess_depth_is_trimmed_only_in_silence() {
+		let (writer, mut renderer, _target) = target_renderer(100);
+		// 400 ms of speech arrives in a burst, far above target + margin.
+		for _ in 0..20 {
+			writer
+				.write(&[SPEECH; TARGET_FRAME])
+				.expect("writer is connected");
+		}
+		let mut played = stream(&writer, &mut renderer, SPEECH, 10);
+		assert_eq!(renderer.state.trimmed_samples(), 0, "speech is never trimmed");
+		assert_eq!(renderer.depth(), 20 * TARGET_FRAME);
+		// 80 ms inter-word gaps are not trimmed either.
+		played += stream_pattern(&writer, &mut renderer, &speech_with_pauses(4, 10));
+		assert_eq!(renderer.state.trimmed_samples(), 0, "inter-word gaps are never trimmed");
+		assert_eq!(renderer.depth(), 20 * TARGET_FRAME);
+		// Once the backlog plays out into a pause, the excess pause is cut.
+		played += stream(&writer, &mut renderer, PAUSE, 40);
+		assert_eq!(played, 40 * TARGET_FRAME, "all speech played");
+		assert!(renderer.state.trimmed_samples() > 0);
+		assert!(renderer.depth() <= 48 * 100 + TARGET_FRAME, "depth {} trimmed", renderer.depth());
+		assert_eq!(renderer.state.stretched_samples(), 0);
+	}
+
 	#[test]
 	fn playback_preserves_chunk_order_and_applies_render_gain() {
 		let (writer, mut renderer) = renderer(LOCAL_DRAIN_CALLBACKS, 0, 0);
@@ -777,7 +1079,7 @@ mod tests {
 		const SAMPLE_RATE: usize = 48_000;
 		const FRAME: usize = SAMPLE_RATE / 50;
 		const PERIOD_US: u64 = 20_000;
-		let reserve = SAMPLE_RATE * crate::live::OUTPUT_JITTER_BUFFER_MS as usize / 1000;
+		let reserve = SAMPLE_RATE * crate::live::OUTPUT_DEPTH_INITIAL_MS as usize / 1000;
 		let mut seed: u64 = 17_114;
 		let mut random = move |modulo: u64| {
 			seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -842,7 +1144,7 @@ mod tests {
 		const HZ: f32 = 440.0;
 		// Largest step the tone itself takes between adjacent samples.
 		let natural = AMPLITUDE * std::f32::consts::TAU * HZ / SAMPLE_RATE as f32;
-		let live_reserve = SAMPLE_RATE * crate::live::OUTPUT_JITTER_BUFFER_MS as usize / 1000;
+		let live_reserve = SAMPLE_RATE * crate::live::OUTPUT_DEPTH_INITIAL_MS as usize / 1000;
 		let fade = SAMPLE_RATE * PLAYBACK_FADE_MS / 1000;
 		// Live on macOS/Windows (stall lands on a callback boundary), live on
 		// Linux (stall lands mid-callback), and reserve-free local playback
@@ -896,41 +1198,6 @@ mod tests {
 		}
 	}
 
-	/// Past ~2 s of queued audio, the oldest chunks are dropped and the newest
-	/// stay. `write` returns immediately so the decoder is never blocked, and
-	/// the stats report both the remaining depth and the dropped duration.
-	#[test]
-	fn playback_queue_drops_oldest_past_bound_and_reports_depth() {
-		let rate = 48_000u32;
-		let state = Arc::new(PlaybackState::new());
-		let queue = Arc::new(PlaybackQueue::new(rate));
-		let writer = PlaybackWriter::new(Arc::clone(&queue), Arc::clone(&state));
-		let one_second = rate as usize;
-		writer
-			.write(&vec![1.0; one_second])
-			.expect("overflow drops oldest instead of failing the decoder");
-		writer
-			.write(&vec![2.0; one_second])
-			.expect("second second queues");
-		writer
-			.write(&vec![3.0; one_second])
-			.expect("third second drops the oldest and still returns");
-
-		let stats = queue.stats();
-		assert_eq!(stats.queued_ms, 2_000, "depth stays at the bound");
-		assert_eq!(stats.dropped_ms, 1_000, "the oldest second was dropped");
-
-		let first = queue.try_pop().expect("newest-but-one second remains");
-		let second = queue.try_pop().expect("newest second remains");
-		assert!(first.iter().all(|sample| *sample == 2.0), "oldest audio was dropped");
-		assert!(second.iter().all(|sample| *sample == 3.0), "newest audio was kept");
-		assert!(queue.try_pop().is_err(), "nothing older remains queued");
-
-		let after = queue.stats();
-		assert_eq!(after.queued_ms, 0);
-		assert_eq!(after.dropped_ms, 1_000, "drops stay reported after playout");
-	}
-
 	#[test]
 	fn opt_in_default_playback_initializes_and_stops() {
 		if env::var_os("OMP_NATIVE_AUDIO_PLAYBACK_TEST").is_none() {
@@ -949,7 +1216,7 @@ mod tests {
 
 		let callbacks = Arc::new(AtomicUsize::new(0));
 		let callback_count = Arc::clone(&callbacks);
-		let mut stream = CaptureStream::start(16_000, move |_samples| {
+		let mut stream = CaptureStream::start(16_000, CaptureOptions::default(), move |_samples| {
 			callback_count.fetch_add(1, Ordering::Relaxed);
 		})
 		.expect("default capture device starts");
@@ -963,5 +1230,48 @@ mod tests {
 			panic!("capture device started but delivered no frames within five seconds");
 		}
 		stream.stop().expect("capture device stops");
+	}
+
+	/// Lists this host's devices, then opens the default input by its id
+	/// for 200 ms.
+	#[test]
+	fn opt_in_listed_default_input_opens_by_id() {
+		if env::var_os("OMP_NATIVE_AUDIO_CAPTURE_TEST").is_none() {
+			return;
+		}
+
+		let inputs = crate::device::list_inputs().expect("inputs list");
+		let outputs = crate::device::list_outputs().expect("outputs list");
+		eprintln!("inputs: {inputs:#?}\noutputs: {outputs:#?}");
+		let default = inputs
+			.iter()
+			.find(|device| device.is_default)
+			.expect("a default input is marked");
+		let callbacks = Arc::new(AtomicUsize::new(0));
+		let callback_count = Arc::clone(&callbacks);
+		let options = CaptureOptions { device: Some(default.id.clone()) };
+		let mut stream = CaptureStream::start(16_000, options, move |_samples| {
+			callback_count.fetch_add(1, Ordering::Relaxed);
+		})
+		.expect("default input opens by id");
+		sleep(Duration::from_millis(200));
+		stream.stop().expect("capture device stops");
+		assert!(callbacks.load(Ordering::Relaxed) > 0, "no audio from {}", default.name);
+	}
+
+	#[test]
+	fn unknown_device_ids_fail_naming_the_id() {
+		const ID: &str = "omp-test-no-such-device";
+		let capture =
+			CaptureStream::start(16_000, CaptureOptions { device: Some(ID.to_owned()) }, |_| {});
+		let playback = PlaybackStream::start_with(16_000, PlaybackOptions {
+			reserve: JitterReserve::Fixed { ms: 0 },
+			taps:    Vec::new(),
+			device:  Some(ID.to_owned()),
+		});
+		for error in [capture.err(), playback.err()] {
+			let error = error.expect("an unknown device id fails to open");
+			assert!(error.contains(&format!("\"{ID}\"")), "{error}");
+		}
 	}
 }

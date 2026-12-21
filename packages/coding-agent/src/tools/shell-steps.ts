@@ -15,10 +15,7 @@ const STEP_LABEL_CHARS = 48;
 /** Bytes off a stream's end a view reads: screens of text, not the megabyte a stream keeps. */
 const STREAM_TAIL_BYTES = 64 * 1024;
 
-/**
- * A place a run's command writes that is not its own output: a pipe between
- * two of its stages, or a file it redirects into.
- */
+/** A place a run's command writes besides its own output: a pipe between two stages, or a redirect target file. */
 export interface ShellStream {
 	/** Stable within the run (`pipe:1`, `file:2`, see {@link shellStreamId}). */
 	readonly id: string;
@@ -31,7 +28,6 @@ export interface ShellStream {
 	readonly node?: string;
 	/** Bytes written so far; a file's size. */
 	readonly bytes: number;
-	/** Whether more may arrive. */
 	readonly open: boolean;
 	/** Milliseconds since the UNIX epoch of its last write (a pipe's open time before any; 0 when unknown). */
 	readonly modified: number;
@@ -41,10 +37,9 @@ export interface ShellStream {
 
 /** A stream's id among its run's sources: `pipe:<n>`, or `file:<n>` for a redirected file. */
 export function shellStreamId(info: PipeStreamInfo): string {
-	return `${info.file ? "file" : "pipe"}:${info.id}`;
+	return `${info.kind}:${info.id}`;
 }
 
-/** The newest text of stream `id` from its first whole line on; undefined for binary data. */
 function streamTail(streams: PipeStreams, id: number, total: number): string | undefined {
 	const chunk = streams.read(id, Math.max(0, total - STREAM_TAIL_BYTES));
 	if (!chunk) return "";
@@ -56,17 +51,23 @@ function streamTail(streams: PipeStreams, id: number, total: number): string | u
 
 /** A run's tapped pipes and redirected files as {@link ShellStream}s, oldest first. */
 export function nativeShellStreams(streams: PipeStreams): ShellStream[] {
-	return streams.list().map(info => ({
-		id: shellStreamId(info),
-		kind: info.file ? "file" : "pipe",
-		producer: info.producer,
-		consumer: info.consumer,
-		...(info.node !== undefined ? { node: info.node } : {}),
-		bytes: info.total,
-		open: info.open,
-		modified: info.modified,
-		tail: () => streamTail(streams, info.id, info.total),
-	}));
+	return streams.list().flatMap(info =>
+		info.kind === "output"
+			? []
+			: [
+					{
+						id: shellStreamId(info),
+						kind: info.kind,
+						producer: info.producer,
+						consumer: info.consumer,
+						...(info.node !== undefined ? { node: info.node } : {}),
+						bytes: info.total,
+						open: info.open,
+						modified: info.modified,
+						tail: () => streamTail(streams, info.id, info.total),
+					},
+				],
+	);
 }
 
 /** What a run offers a {@link ShellSteps} view, read anew every frame. */

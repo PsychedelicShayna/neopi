@@ -150,7 +150,7 @@ for (const transaction of [
 		});
 		expect(panel.blocksMenuHistory).toBe(false); // registry reads are not writes
 		await ready(panel, "npm:hjkl");
-		panel.event({ type: "activate", key: "", mods: [], item: transaction.startsWith("npm") ? "npm:hjkl" : "mkt:user:hjkl@tests" });
+		panel.event({ type: "activate", key: "", item: transaction.startsWith("npm") ? "npm:hjkl" : "mkt:user:hjkl@tests" });
 		expect(panel.blocksMenuHistory).toBe(false); // detail configuration reads are not writes
 		await ready(panel, "config:flag");
 		const item = transaction.endsWith("enabled")
@@ -158,7 +158,7 @@ for (const transaction of [
 			: transaction === "npm-feature"
 				? "feature:sample"
 				: "config:flag";
-		panel.event({ mods: [], type: "change", key: "", item, value: !transaction.endsWith("enabled") });
+		panel.event({ type: "change", key: "", item, value: !transaction.endsWith("enabled") });
 		expect(panel.blocksMenuHistory).toBe(true);
 		expect(pending).toEqual([1]);
 		await writeStarted.promise;
@@ -185,7 +185,7 @@ for (const kind of ["npm", "marketplace"] as const) {
 		const page = createPluginSettings(host, callbacks);
 		await ready(page, "npm:hjkl");
 		for (const key of ["/", "h", "j", "\r"]) press(page, key);
-		page.event({ type: "activate", key: "", mods: [], item: kind === "npm" ? "npm:hjkl" : "mkt:user:hjkl@tests" });
+		page.event({ type: "activate", key: "", item: kind === "npm" ? "npm:hjkl" : "mkt:user:hjkl@tests" });
 		await ready(page, "config:token");
 		const initial = page.navigationSnapshot();
 		page.dispose();

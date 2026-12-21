@@ -5,16 +5,15 @@
  * terminal draws keycaps), then a `Close esc` action. The terminal draws it
  * as a titled list of `keys  description` rows (`omp.app.git.help` look).
  */
-import { type Accessor, type JSXNode, type KeyEvent, nativeRendering, signal, type Signal } from "@oh-my-pi/pi-tui";
-import type { TspScrollBy, TspSpan } from "@oh-my-pi/pi-wire";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { getMenuSearchVimMode, MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
+import { type Accessor, type JSXNode, type KeyEvent, signal, type Signal, type ScrollRequest } from "@oh-my-pi/pi-tui";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../../styles/apps/git/help";
 import "../../styles/overlays/bare-sheet";
-import { formatKey } from "../../keys/format";
 import { ActionButton } from "../../overlays/panels/common";
 import { formatKeyHint } from "../../keys/hints";
 import type { SheetAttributes } from "../../overlays/sheet";
+import { getMenuSearchVimMode, MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** One shortcut: its keys (`alt+down`) and what it does. */
 export interface GitShortcut {
@@ -123,22 +122,14 @@ export interface GitHelpProps {
 	onClose(): void;
 }
 
-/**
- * Keycap glyphs of `keys` (`⌥↓` on macOS, `Alt+↓` elsewhere): unicode keycaps
- * in terminal rows, the theme's own glyphs where Tern draws the sheet.
- */
-const keySpans = (keys: readonly string[], native: boolean): TspSpan[] =>
-	keys.map(key => ({
-		s: "key",
-		t: native ? formatKeyHint(key) : formatKey(key, { preset: "unicode", platform: process.platform }),
-	}));
+/** The shortcut's keycaps for the native help table. */
+const keySpans = (keys: readonly string[]): TspSpan[] => keys.map(key => ({ s: "key", t: formatKeyHint(key) }));
 
 /** The shortcuts sheet (see the module docs). */
 export function GitHelp(props: GitHelpProps): JSXNode {
-	const native = nativeRendering();
 	const offset = props.offset ?? signal(0);
 	const keys = new MenuKeyReader();
-	const scroll = signal<{ by: TspScrollBy; n: number } | undefined>(undefined);
+	const scroll = signal<ScrollRequest | undefined>(undefined);
 	let page = 1;
 	let limit = 0;
 	const viewport = (total: number, height: number) => {
@@ -151,7 +142,7 @@ export function GitHelp(props: GitHelpProps): JSXNode {
 			role="omp.app.git.help"
 			gap="lg"
 			scroll={scroll}
-			term={() => ({ title: t("cli.commands.git.shortcuts"), hint: t("cli.commands.git.help.back", { key: formatKeyHint("escape") }), viewport })}
+			term={() => ({ groups: shortcutGroups(), viewport })}
 			onAction={act => {
 				if (act === "close") props.onClose();
 			}}
@@ -183,7 +174,7 @@ export function GitHelp(props: GitHelpProps): JSXNode {
 						]}
 						rows={group.rows.map((row, index) => ({
 							id: String(index),
-							cells: { keys: keySpans(row.keys, native), does: t(row.label) },
+							cells: { keys: keySpans(row.keys), does: t(row.label) },
 						}))}
 					/>
 				</section>

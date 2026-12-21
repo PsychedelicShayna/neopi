@@ -4,8 +4,8 @@ import { getAgentDir, getProjectAgentDir, getProjectDir } from "./dirs";
 import { isEnoent, isEnotdir } from "./fs-error";
 import * as logger from "./logger";
 import { LRUCache } from "./lru";
-import { compile, render, renderTracked, type TemplateContext, type TrackedRender } from "./prompt";
-import { parseTemplate, TemplateSyntaxError } from "./template";
+import { render, renderTracked, type TemplateContext, type TrackedRender } from "./prompt";
+import { compile, TemplateError } from "./template";
 
 export type PromptAssetSource = "project" | "user" | "bundled";
 
@@ -38,7 +38,7 @@ interface CachedOverride {
 	text: string;
 	hash: string;
 	checked: boolean;
-	error?: TemplateSyntaxError;
+	error?: TemplateError;
 	warned: boolean;
 }
 
@@ -217,20 +217,15 @@ export function resolvePromptAsset(id: string, bundled: string, options: PromptA
 	if (entry && entry.text !== bundled) {
 		if (!entry.checked) {
 			try {
-				parseTemplate(entry.text);
+				compile(entry.text);
 			} catch (error) {
-				if (!(error instanceof TemplateSyntaxError)) throw error;
+				if (!(error instanceof TemplateError)) throw error;
+				error.message = `invalid prompt override ${asset.path}: ${error.message}`;
 				entry.error = error;
 			}
 			entry.checked = true;
 		}
-		if (entry.error && options.kind !== "notice") {
-			throw new TemplateSyntaxError(
-				`invalid prompt override ${asset.path}: ${entry.error.message}`,
-				entry.error.loc,
-				entry.error.expression,
-			);
-		}
+		if (entry.error && options.kind !== "notice") throw entry.error;
 		if (entry.error) {
 			if (!entry.warned) {
 				logger.warn("Invalid prompt notice override; using bundled template", {
@@ -324,7 +319,7 @@ export function renderPromptAssetTracked(
 	}
 }
 
-/** Resolve at compilation time and preserve the unformatted prompt.compile return contract. */
+/** Resolve at compilation time and return the unformatted rendered text. */
 export function compilePromptAsset(
 	id: string,
 	bundled: string,
@@ -338,14 +333,14 @@ export function compilePromptAsset(
 	let fallbackUsed = false;
 	return context => {
 		try {
-			const text = compiled(context);
+			const text = compiled.render(context).text;
 			if (fallbackUsed) {
 				recordProvenance(id, asset, cwd, agentDir);
 				fallbackUsed = false;
 			}
 			return text;
 		} catch (error) {
-			const fallback = compile(renderFallback(id, bundled, asset, resolvedOptions, error))(context);
+			const fallback = compile(renderFallback(id, bundled, asset, resolvedOptions, error)).render(context).text;
 			fallbackUsed = true;
 			return fallback;
 		}

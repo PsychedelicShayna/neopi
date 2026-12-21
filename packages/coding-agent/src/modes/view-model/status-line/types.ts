@@ -40,14 +40,20 @@ export interface CollabStatus {
 
 export interface StatusLineSegmentOptions {
 	pi?: { showProfile?: boolean };
-	model?: { showThinkingLevel?: boolean };
-	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean };
+	model?: {
+		showThinkingLevel?: boolean;
+		showProvider?: boolean;
+		display?: "name" | "id" | "full";
+		maxLength?: number;
+	};
+	/** `truncate` picks the end cut past `maxLength`: `start` (default) keeps the tail, `end` keeps the head. */
+	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean; truncate?: "start" | "end" };
 	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
-	/** Per-widget text templates for `usage:<provider>:<window>[:<tier>]` bars, keyed by segment id. */
+	/** `showResetCredits: false` drops the saved-reset badge (`✦ 2 exp 12d 5h`), keeping the quota windows. */
+	usage?: { showResetCredits?: boolean };
 	usageBars?: { templates?: Record<string, string> };
 	liveMeter?: { template?: string };
-	/** Text templates of the `irc_unread*` segments, keyed by segment id. */
 	ircUnread?: { templates?: Record<string, string> };
 }
 

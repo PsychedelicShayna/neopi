@@ -4,8 +4,9 @@ import { synthesizeAssemblyAiSpeech } from "./assemblyai-tts";
 import { synthesizeElevenLabsSpeech } from "./elevenlabs-tts";
 import { synthesizeOpenAiSpeech } from "./openai-speech";
 import { synthesizeSonioxSpeech } from "./soniox-tts";
-import type { SpeechOptions, SpeechRequest, SpeechResult } from "./types";
+import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
 import { synthesizeXaiSpeech } from "./xai-tts";
+import { synthesizeXiaomiSpeech } from "./xiaomi-tts";
 
 export * from "./assemblyai-tts";
 export * from "./elevenlabs-tts";
@@ -15,6 +16,7 @@ export * from "./transport";
 export * from "./types";
 export * from "./wav";
 export * from "./xai-tts";
+export * from "./xiaomi-tts";
 
 /** Catalog APIs {@link synthesizeSpeech} serves; the `tts` tool and the gateway gate on these. */
 export const SPEECH_APIS = [
@@ -23,20 +25,30 @@ export const SPEECH_APIS = [
 	"assemblyai-tts",
 	"elevenlabs-tts",
 	"soniox-tts",
-] as const satisfies readonly Api[];
+	"xiaomi-tts",
+] as const;
 export type SpeechApi = (typeof SPEECH_APIS)[number];
 
 /** Whether a catalog API synthesizes speech through a cloud transport (local inference is tool-only). */
 export function isSpeechApi(api: Api): api is SpeechApi {
-	return (SPEECH_APIS as readonly Api[]).includes(api);
+	return SPEECH_APIS.some(candidate => candidate === api);
 }
 
-/** Synthesize speech through the transport selected by the catalog model's `api`. */
+/** Whether a speech model returns `format`; a model without `speechFormats` accepts every format. */
+export function speechModelSupportsFormat(model: Model<Api>, format: SpeechFormat): boolean {
+	return model.speechFormats?.includes(format) ?? true;
+}
+
+/**
+ * Synthesize speech through the transport selected by the catalog model's `api`.
+ * A request without a voice takes the model's configured default (`voice`).
+ */
 export function synthesizeSpeech(
 	model: Model<Api>,
 	request: SpeechRequest,
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
+	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
 	switch (model.api) {
 		case "xai-tts":
 			return synthesizeXaiSpeech(model, request, options);
@@ -48,6 +60,8 @@ export function synthesizeSpeech(
 			return synthesizeElevenLabsSpeech(model, request, options);
 		case "soniox-tts":
 			return synthesizeSonioxSpeech(model, request, options);
+		case "xiaomi-tts":
+			return synthesizeXiaomiSpeech(model, request, options);
 		default:
 			throw new AIError.ConfigurationError(`Unsupported speech API: ${model.api}`);
 	}

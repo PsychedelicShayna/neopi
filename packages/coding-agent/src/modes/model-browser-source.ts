@@ -1,12 +1,8 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
-import type { ModelAvailabilitySnapshot } from "./view-model/overlays/model-browser";
-import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
-import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
-import { formatModelStringWithRouting, resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
+import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
+import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
-import { buildServiceTierByFamily } from "../config/service-tier";
-import type { Settings, SettingsScope } from "../config/settings";
-import { cfgRoleSettings, type RoleSettings } from "../config/role-settings";
+import type { Settings } from "../config/settings";
 import {
 	cfgEffortPolicyMode,
 	cfgEffortRules,
@@ -29,20 +25,20 @@ import {
 	cfgNewModelTierDays,
 	cfgModelRoleStorage,
 } from "../config/model-settings";
-import {
-	cfgDefaultThinkingLevel,
-	cfgRetryFallbackChains,
-	cfgTierAnthropic,
-	cfgTierGoogle,
-	cfgTierOpenai,
-} from "../session/settings";
+import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers } from "../session/settings";
 import type { ModelHubSource } from "./view-model/overlays/model-hub";
+import type { SettingsScope } from "../config/settings";
+import type { ModelAvailabilitySnapshot } from "./view-model/overlays/model-browser";
+import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
+import { cfgRoleSettings } from "../config/role-settings";
+import type { RoleSettings } from "../config/role-settings";
+import { formatModelStringWithRouting } from "../config/model-resolver";
 
 /**
  * Supply live model-overlay preferences and runtime resolution from the host.
  * @param settings - Settings backing preferences, roles, and model perf
  * @param sessionServiceTier - The live session's effective tier for a model
- *   (`/fast`, `/fast ultra`, `/slow`, resumed tiers). Omit only where no session
+ *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
  */
 export function createModelBrowserSource(
@@ -99,6 +95,7 @@ export function createModelBrowserSource(
 		get revision() {
 			return settings.revision;
 		},
+		preferences: settings,
 		get defaultThinkingLevel() {
 			return cfgDefaultThinkingLevel.get(settings);
 		},
@@ -117,14 +114,7 @@ export function createModelBrowserSource(
 		serviceTierFor: model => {
 			const tier = sessionServiceTier
 				? sessionServiceTier(model)
-				: resolveModelServiceTier(
-						buildServiceTierByFamily(
-							cfgTierOpenai.get(settings),
-							cfgTierAnthropic.get(settings),
-							cfgTierGoogle.get(settings),
-						),
-						model,
-					);
+				: resolveModelServiceTier(cfgTiers.get(settings), model);
 			// Label only a tier the request carries as `service_tier`: that is what the
 			// provider echoes back as the served tier, which keys the perf row.
 			return shouldSendServiceTier(tier, model) ? tier : undefined;
@@ -139,7 +129,8 @@ export function createModelBrowserSource(
 			return cfgRetryFallbackChains.get(settings);
 		},
 		get modelRoleStorage() {
-			return cfgModelRoleStorage.get(settings);
+			// A session on a preset keeps role edits to itself (no persisted scope to pick).
+			return sessionModelPresetInEffect(settings) ? "session" : cfgModelRoleStorage.get(settings);
 		},
 		get cycleOrder() {
 			return cfgCycleOrder.get(settings);

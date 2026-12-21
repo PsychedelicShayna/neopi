@@ -392,6 +392,47 @@ function buildToolsView(data: ToolDashboardStats | null, range: TimeRange, tr: T
 	};
 }
 
+/** The tool-name column, swatched in the tool's chart color; shared by the tool and tool × model tables. */
+function toolColumn<T extends { tool: string }>(colors: ReadonlyMap<string, string>): Column<T> {
+	return {
+		key: "tool",
+		header: "Tool",
+		sort: row => row.tool,
+		render: row => (
+			<span className="row" style={{ gap: 8 }}>
+				<Swatch color={colors.get(row.tool) ?? OTHER_COLOR} />
+				<span className="mono truncate tools-name" title={row.tool}>
+					{row.tool}
+				</span>
+			</span>
+		),
+	};
+}
+
+/** The result-characters column shared by the tool and tool × model tables. */
+function resultCharsColumn<T extends { resultChars: number }>(): Column<T> {
+	return {
+		key: "result",
+		header: "Result",
+		title: "Characters of tool-result text fed back into context",
+		align: "right",
+		sort: row => row.resultChars,
+		render: row => <span className="num">{formatCompact(row.resultChars)}</span>,
+	};
+}
+
+/** Error count beside an error-rate badge, toned by severity once any call failed. */
+function ErrorsCell({ errors, errorRate }: { errors: number; errorRate: number }) {
+	return (
+		<span className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
+			<span className="num dim">{formatInteger(errors)}</span>
+			<Badge tone={errors > 0 ? errorRateTone(errorRate) : "neutral"} mono>
+				{formatErrorRate(errorRate)}
+			</Badge>
+		</span>
+	);
+}
+
 function buildToolColumns(
 	maxCalls: number,
 	colors: ReadonlyMap<string, string>,
@@ -400,19 +441,7 @@ function buildToolColumns(
 	locale: Locale,
 ): Column<ToolRowView>[] {
 	return [
-		{
-			key: "tool",
-			header: <LocalizedText messageKey="pages.tools.tool" english={"Tool"} />,
-			sort: row => row.tool,
-			render: row => (
-				<span className="row" style={{ gap: 8 }}>
-					<Swatch color={colors.get(row.tool) ?? OTHER_COLOR} />
-					<span className="mono truncate tools-name" title={row.tool}>
-						{row.tool}
-					</span>
-				</span>
-			),
-		},
+		toolColumn(colors),
 		{
 			key: "trend",
 			header: <LocalizedText messageKey="pages.tools.trend" english={"Trend"} />,
@@ -456,14 +485,7 @@ function buildToolColumns(
 			titleKey: "pages.tools.calls_whose_result_came_back_flagged_as",
 			align: "right",
 			sort: row => row.errorRate,
-			render: row => (
-				<span className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
-					<span className="num dim">{formatInteger(row.errors)}</span>
-					<Badge tone={row.errors > 0 ? errorRateTone(row.errorRate) : "neutral"} mono>
-						{formatErrorRate(row.errorRate)}
-					</Badge>
-				</span>
-			),
+			render: row => <ErrorsCell errors={row.errors} errorRate={row.errorRate} />,
 		},
 		{
 			key: "args",
@@ -474,15 +496,7 @@ function buildToolColumns(
 			sort: row => row.argsChars,
 			render: row => <span className="num">{formatCompact(row.argsChars)}</span>,
 		},
-		{
-			key: "result",
-			header: <LocalizedText messageKey="pages.tools.result" english={"Result"} />,
-			title: "Characters of tool-result text fed back into context",
-			titleKey: "pages.tools.characters_of_tool_result_text_fed_back",
-			align: "right",
-			sort: row => row.resultChars,
-			render: row => <span className="num">{formatCompact(row.resultChars)}</span>,
-		},
+		resultCharsColumn(),
 		{
 			key: "avgResult",
 			header: <LocalizedText messageKey="pages.tools.result_call" english={"Result / call"} />,
@@ -570,19 +584,7 @@ function ToolModelTable({
 	const columns = useMemo<Column<ToolModelRow>[]>(() => {
 		const maxCalls = filtered.reduce((max, r) => Math.max(max, r.calls), 0);
 		return [
-			{
-				key: "tool",
-				header: tr("pages.tools.tool", "Tool"),
-				sort: row => row.tool,
-				render: row => (
-					<span className="row" style={{ gap: 8 }}>
-						<Swatch color={colors.get(row.tool) ?? OTHER_COLOR} />
-						<span className="mono truncate tools-name" title={row.tool}>
-							{row.tool}
-						</span>
-					</span>
-				),
-			},
+			toolColumn(colors),
 			{
 				key: "model",
 				header: tr("pages.tools.model", "Model"),
@@ -606,26 +608,9 @@ function ToolModelTable({
 				header: tr("pages.tools.errors", "Errors"),
 				align: "right",
 				sort: row => row.errorRate,
-				render: row => (
-					<span className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
-						<span className="num dim">{formatInteger(row.errors)}</span>
-						<Badge tone={row.errors > 0 ? errorRateTone(row.errorRate) : "neutral"} mono>
-							{formatErrorRate(row.errorRate)}
-						</Badge>
-					</span>
-				),
+				render: row => <ErrorsCell errors={row.errors} errorRate={row.errorRate} />,
 			},
-			{
-				key: "result",
-				header: tr("pages.tools.result", "Result"),
-				title: tr(
-					"pages.tools.characters_of_tool_result_text_fed_back",
-					"Characters of tool-result text fed back into context",
-				),
-				align: "right",
-				sort: row => row.resultChars,
-				render: row => <span className="num">{formatCompact(row.resultChars)}</span>,
-			},
+			resultCharsColumn(),
 			{
 				key: "tokens",
 				header: tr("pages.tools.attr_tokens", "Attr. tokens"),

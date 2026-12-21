@@ -111,25 +111,19 @@ function resendText(status: PromptCacheStatus): string {
 	}
 }
 
-/**
- * The hover card's two lines: whether the next message reads the cache (until when, or why not), then what it
- * sends. The terminal shows the card later without repainting it, so it names no time relative to now.
- */
+function cachedReads(status: PromptCacheStatus): number {
+	return Math.min(status.cachedTokens, status.nextTokens);
+}
+
+/** The hover card's cache state and next-message estimate, without relative times that could go stale. */
 export function promptCacheBrief(status: PromptCacheStatus, nowMs: number): readonly [string, string] {
 	if (status.state === "cold") {
 		const why = status.reason ? ` — ${coldReasonText(status.reason)}` : "";
-		return [
-			t("status.cache.cold_header", { why }),
-			t("status.cache.next_message_resend", { resend: resendText(status) }),
-		];
+		return [`Not cached${why}`, `Next message ${resendText(status)}`];
 	}
-	const cached = status.inferred ? t("status.cache.likely_cached") : t("status.cache.cached");
-	const until =
-		status.ttlMs === undefined
-			? t("status.cache.no_expiry_suffix")
-			: t("status.cache.until", { time: when(status.touchedAt + status.ttlMs, nowMs) });
-	const reads = formatNumber(Math.min(status.cachedTokens, status.nextTokens));
-	return [`${cached}${until}`, t("status.cache.next_read", { reads })];
+	const cached = status.inferred ? "Likely cached" : "Cached";
+	const until = status.expiresAt === undefined ? ", no expiry" : ` until ${when(status.expiresAt, nowMs)}`;
+	return [`${cached}${until}`, `Next message reads ~${formatNumber(cachedReads(status))} from cache`];
 }
 
 /** The `/session` rows, in display order; times say how long ago or ahead of `nowMs` they are. */
@@ -161,8 +155,8 @@ export function promptCacheDetails(status: PromptCacheStatus, nowMs: number): Pr
 			},
 		];
 	}
-	const expiresAt = status.ttlMs === undefined ? undefined : status.touchedAt + status.ttlMs;
-	const reads = Math.min(status.cachedTokens, status.nextTokens);
+	const { expiresAt } = status;
+	const reads = cachedReads(status);
 	return [
 		{
 			label: t("status.cache.state"),

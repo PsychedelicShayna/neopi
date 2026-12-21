@@ -96,7 +96,7 @@ describe("/notice operator command", () => {
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
 		async function submit(text: string): Promise<void> {
-			await ctx.composer.onSubmit?.(text);
+			await ctx.composer.onSubmit?.(text, []);
 		}
 		async function dispatch(): Promise<void> {
 			if (!submission) throw new Error("Expected foreground input submission");
@@ -244,7 +244,7 @@ describe("/notice operator command", () => {
 				return images;
 			});
 			const command = "/notice   restore after abort\nliteral {{text}}  ";
-			const dropped = vi.fn((prompt: DroppedPrompt) => harness.ctx.composer.setCollapsedText(prompt.text));
+			const dropped = vi.fn((prompt: DroppedPrompt) => harness.ctx.composer.setText(prompt.text));
 			harness.session.setPromptDropped(dropped);
 			let pending: Promise<void> | undefined;
 			try {

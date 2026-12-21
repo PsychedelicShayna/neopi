@@ -11,7 +11,7 @@ import { runGitTui } from "../cli/git-tui";
 import { Settings, settings } from "../config/settings";
 import { setMenuSearchVimMode } from "../ui/keys/menu-navigation";
 
-import { cfgColorBlindMode, cfgSymbolPreset, cfgSymbolBrandGlyph, cfgSymbolEffortGlyphs, cfgThemeDark, cfgThemeLight, cfgTuiVimMode } from "../modes/settings";
+import { cfgTuiVimMode, themePreferences } from "../modes/settings";
 import { initTheme } from "../ui/theme/service";
 
 export default class Git extends Command {
@@ -40,13 +40,7 @@ export default class Git extends Command {
 		// exactly like interactive mode (bare initTheme falls back to built-ins).
 		await Settings.init({ cwd: getProjectDir() });
 		setMenuSearchVimMode(cfgTuiVimMode.get(settings));
-		initTheme({
-			symbolPreset: cfgSymbolPreset.get(settings),
-			symbolCyclers: { brand: cfgSymbolBrandGlyph.get(settings), effort: cfgSymbolEffortGlyphs.get(settings) },
-			colorBlindMode: cfgColorBlindMode.get(settings),
-			dark: cfgThemeDark.get(settings),
-			light: cfgThemeLight.get(settings),
-		});
+		initTheme(themePreferences(settings));
 		await runGitTui({ cwd: flags.dir, revision: args.revision });
 	}
 }

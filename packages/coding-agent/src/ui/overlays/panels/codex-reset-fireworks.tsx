@@ -1,9 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * The Codex quota celebration: a weekly usage reset arrived early, or saved
- * resets were banked. Natively a centered card (sparkles, a shimmering title,
- * what happened, Close); the terminal draws fireworks over a banner.
- */
+/** The Codex quota celebration (early weekly reset, banked resets): a centered card; the terminal draws fireworks. */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { CodexResetFireworksEvent } from "../../../modes/view-model/overlays/codex-reset-fireworks";
@@ -21,33 +17,20 @@ export interface CodexResetFireworksProps {
 	onClose(): void;
 }
 
-/** Title and line of an event. */
-function fireworksText(event: CodexResetFireworksEvent) {
-	const esc = "⎋";
-	if (event.kind === "unscheduled-weekly-reset") return {
-		title: t("overlays.codex_reset_fireworks.openai_reset"),
-		line: t("overlays.codex_reset_fireworks.weekly_cleared"),
-		banner: t("overlays.codex_reset_fireworks.weekly_cleared_return", { esc }),
-	};
-	const available = String(event.available);
-	const added = String(event.added);
-	return {
-		title: t("overlays.codex_reset_fireworks.saved_reset"),
-		line: event.added === 1 ? t("overlays.codex_reset_fireworks.new_reset", { available })
-			: t("overlays.codex_reset_fireworks.resets", { added, available }),
-		banner: event.added === 1 ? t("overlays.codex_reset_fireworks.new_reset_return", { available, esc })
-			: t("overlays.codex_reset_fireworks.resets_return", { added, available, esc }),
-	};
+function fireworksText(event: CodexResetFireworksEvent): { title: string; line: string } {
+	if (event.kind === "unscheduled-weekly-reset") return { title: "OpenAI reset", line: "Weekly usage cleared early" };
+	const banked = event.added === 1 ? "New reset banked" : `${event.added} resets banked`;
+	return { title: "Saved reset", line: `${banked} · ${event.available} available` };
 }
 
 export function CodexResetFireworks(props: CodexResetFireworksProps): JSXNode {
-	const { title, line, banner } = fireworksText(props.event);
+	const { title, line } = fireworksText(props.event);
 	return (
 		<col
 			role={rowsRole("omp.fireworks")}
 			align="center"
 			gap="sm"
-			term={{ title, line: banner, startedAt: props.startedAt }}
+			term={{ title, line, startedAt: props.startedAt }}
 			onKey={key => {
 				if (key.kind === "release" || key.id !== "escape") return false;
 				props.onClose();

@@ -18,7 +18,8 @@ export const anonymizeHelp = {
 } satisfies CommandMetadata;
 
 export const authHelp = {
-	description: "Export or import stored provider credentials (API keys and OAuth logins) as JSON",
+	description:
+		"Export or import stored provider credentials (API keys and OAuth logins) as JSON, or show or set the key that encrypts them",
 } satisfies CommandMetadata;
 
 export const authBrokerHelp = {
@@ -41,7 +42,8 @@ export const benchHelp = {
 
 /** Root help for NeoPi's Chrome extension and relay. */
 export const browserRelayHelp = {
-	description: "Install or sync the NeoPi Chrome extension; its native host serves the browser relay",
+	description:
+		`Install the ${PRODUCT_NAME} extension for manual loading in Chrome, sync it, or restart Chrome without its debugging infobar`,
 } satisfies CommandMetadata;
 
 export const cleanseHelp = {
@@ -89,6 +91,11 @@ export const compressHelp = {
 
 export const configHelp = { description: "Manage configuration settings" } satisfies CommandMetadata;
 
+export const debugHelp = {
+	description:
+		"Profile, dump a report bundle, or collect memory stats of a running omp from another terminal (SIGUSR2; results in ~/.omp/reports). Signals only an omp session that advertises the handler in ~/.omp/debug/<pid>.ready. The target's main event loop must come back to answer: a wedged main thread cannot",
+} satisfies CommandMetadata;
+
 export const dryBalanceHelp = {
 	description: "Dry-run OAuth account balancing across random session ids",
 } satisfies CommandMetadata;
@@ -105,6 +112,17 @@ export const gcHelp = { description: "Run storage garbage collection" } satisfie
 export const ifBenchHelp = {
 	description:
 		"Benchmark instruction following and working memory: one cached thread of glyph array actions with a moving cat-sound directive",
+} satisfies CommandMetadata;
+/** Short help for the working-memory retrieval and sorting span benchmark. */
+export const wmBenchHelp = {
+	description:
+		"Estimate reliable working-memory span: filter and numerically sort progressively larger shuffled lists of Korean and Chinese names",
+} satisfies CommandMetadata;
+
+/** Short help for the incompressible knowledge and memorization parameter-size benchmark. */
+export const sizeBenchHelp = {
+	description:
+		"Estimate model parameter count and memory profile using incompressible Wikidata facts and public-domain text memorization",
 } satisfies CommandMetadata;
 export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
@@ -138,6 +156,11 @@ export const modelsHelp = { description: "List, search, and refresh available mo
 
 export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
+/** Help shared by the command registry and `omp mv --help`. */
+export const mvHelp = {
+	description: "Move a folder and its OMP sessions, prompt history, and recaps",
+} satisfies CommandMetadata;
+
 export const playHelp = {
 	description: "Replay a /record session recording in the terminal (space pauses, q quits)",
 } satisfies CommandMetadata;
@@ -157,15 +180,23 @@ export const renderHelp = {
 	description: "Draw a session's entire thread through the production transcript pipeline (with repaint timing)",
 } satisfies CommandMetadata;
 
+export const renderSystemHelp = {
+	description:
+		"Print the system prompt a fresh session in the current directory sends: settings, skills, rules, context files, extensions and MCP tools included",
+} satisfies CommandMetadata;
+
 export const sayHelp = {
 	description: "Synthesize text with the local TTS engine and play it through the speakers",
 } satisfies CommandMetadata;
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
 
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
+
 export const sessionHelp = {
-	description:
-		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
+	description: "Transfer, import, or check ownership of saved sessions",
 } satisfies CommandMetadata;
 
 export const shareHelp = {
@@ -201,10 +232,16 @@ export function nativeShellHelp(name: keyof typeof NATIVE_SHELL_DESCRIPTIONS) {
 export const skillHelp = {
 	description: "Install, search, publish, and manage skills on the Skillshare registry (skills.omp.sh)",
 } satisfies CommandMetadata;
+export const spotHelp = {
+	description:
+		"Print the first 1 MiB of a file (or stdin) heat-tinted, ranking its nonblank lines together with Stencil Spotlight",
+} satisfies CommandMetadata;
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
-export const statsHelp = { description: "View usage statistics" } satisfies CommandMetadata;
+export const statsHelp = {
+	description: "View usage statistics and composer prediction acceptance",
+} satisfies CommandMetadata;
 
 export const streamHelp = {
 	description: `Broadcast local ${PRODUCT_NAME} session screens and chat to your public live channel`,

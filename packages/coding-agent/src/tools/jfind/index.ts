@@ -6,15 +6,16 @@
  */
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { FindToolDetails } from "../details/find";
+import { earlierCalls, OBSERVED_BY } from "../earlier-calls";
 import { ToolError } from "../tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { sessionResolveContext } from "../../internal-urls/context";
 import { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
 import {
-	hasNativeJudge,
 	type JudgeDeps,
+	judgeGateOpen,
 	journalJudgmentUsage,
 	nativeJudgeRejection,
 	resolveJudge,
@@ -31,15 +32,16 @@ import {
 	resolveSearchResultPath,
 	searchPathTier,
 } from "../path-utils";
-import { searchApprovalCacheTargets } from "../search-approval-targets";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
 import type { ToolUnavailableReason } from "../tool-availability";
 import { toolResult } from "../tool-result";
-import { type CascadeResult, runCascade } from "./cascade";
+import { Semaphore } from "../../task/parallel";
+import { type CascadeResult, PARALLEL, runCascade } from "./cascade";
 import { rankedHeat } from "./passages";
 import { resolveSearchRoot } from "./tree";
 
-import { cfgFindEnabled, cfgFindHitThreshold } from "../settings";
+import { cfgFindEnabled, cfgFindHitThreshold, cfgFindTimeoutMs } from "../settings";
 
 const findSchema = type({
 	query: "string",
@@ -53,8 +55,11 @@ export type FindToolInput = typeof findSchema.infer;
 const RANGES_SHOWN = 3;
 const LEXICAL_GUIDANCE = "Use `grep` for lexical search with likely identifiers or literals.";
 
-/** Wall-clock budget for one `find` call; a stalled judge ends it with the hits verified so far instead of blocking the turn. */
-export const FIND_TIMEOUT_MS = 20_000;
+/** Judge request slots per session: concurrent `find` calls share them instead of each sending {@link PARALLEL}. */
+const kJudgeSlots = Symbol("find.judgeSlots");
+interface SessionWithJudgeSlots extends ToolSession {
+	[kJudgeSlots]?: Semaphore;
+}
 
 /**
  * Resolve `find.enabled` for a session: `auto` enables `find` only when the
@@ -62,20 +67,22 @@ export const FIND_TIMEOUT_MS = 20_000;
  * rather than a prompted small model or a native route that rejected the account.
  * Gates tool creation and the `find` hints in sibling tool prompts.
  */
-export function findUnavailableReason(session: ToolSession): ToolUnavailableReason | undefined {
-	const mode = cfgFindEnabled.get(session.settings);
-	if (mode !== "auto") return mode === "on" ? undefined : "switch-off";
-	if (
-		session.modelRegistry !== undefined &&
-		hasNativeJudge(session.settings, session.modelRegistry, session.getActiveModel?.())
-	) {
-		return undefined;
-	}
-	return "no-usable-judge";
+export function isFindEnabled(session: ToolSession): boolean {
+	return judgeGateOpen(
+		cfgFindEnabled.get(session.settings),
+		session.settings,
+		session.modelRegistry,
+		session.getActiveModel?.(),
+	);
 }
 
-export function isFindEnabled(session: ToolSession): boolean {
-	return findUnavailableReason(session) === undefined;
+/**
+ * Whether sibling tool descriptions (`grep`, `glob`, `bash`) point at `find`:
+ * the prompt-frozen {@link ToolSession.findHintVisible} in a managed session,
+ * else the live roster, else the setting.
+ */
+export function findHintVisible(session: ToolSession): boolean {
+	return session.findHintVisible ?? session.isToolActive?.("find") ?? isFindEnabled(session);
 }
 
 /** Semantic search tool: describe a behavior, get files and line ranges that implement it. */
@@ -86,6 +93,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const root = (args as { path?: string } | null | undefined)?.path;
 		return searchApprovalCacheTargets(root ? [root] : [], this.session.cwd, entry => entry);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { query?: unknown; path?: unknown } | null | undefined;
+		const root = typeof a?.path === "string" ? [a.path] : [];
+		return searchApprovalDetails(this.session.cwd, root, { label: "Query", value: a?.query });
 	};
 	readonly loadMode = "essential";
 	readonly label = "Find";
@@ -107,7 +119,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		params: FindToolInput,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const query = params.query.trim();
 		if (query.length === 0) throw new ToolError("`query` must be a non-empty description");
 		const cwd = this.session.cwd;
@@ -146,7 +161,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const verifyJudge = verifyModel ? resolveJudge({ ...judgeDeps, leadModel: verifyModel }) : undefined;
 		const experiment = this.session.spotlight;
 		const started = performance.now();
-		const deadline = AbortSignal.timeout(FIND_TIMEOUT_MS);
+		const timeoutMs = cfgFindTimeoutMs.get(this.session.settings);
+		const deadline = AbortSignal.timeout(timeoutMs);
 		// The phase the deadline interrupts, named when nothing was verified before it.
 		let phase = "lexical scan";
 		let result: CascadeResult | undefined;
@@ -159,9 +175,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				judge,
 				verifyJudge,
 				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
 				signal,
 				deadline,
+				deadlineAt: started + timeoutMs,
 				threshold: cfgFindHitThreshold.get(this.session.settings),
 				onProgress: message => {
 					// Keep the phase the deadline interrupted; the cascade still reads files after it.
@@ -174,7 +192,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		}
 		if (!result) {
 			throw new ToolError(
-				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any file was judged. Narrow \`path\`.${fallback}`,
+				`find timed out after ${formatDuration(timeoutMs)} at "${phase}", before any file was judged. Narrow \`path\` to a smaller tree, or use grep.`,
 			);
 		}
 		const elapsedMs = performance.now() - started;
@@ -225,8 +243,19 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		if (disabled) {
 			out.push(`find judge unavailable: ${disabled}. Nothing was judged for "${query}"${where}.`);
 		} else if (coverage === "unavailable") {
+			const failed =
+				stats.expired > 0
+					? `${stats.failed} judge requests failed and ${stats.expired} ran out of time`
+					: `all ${stats.requests} judge requests failed`;
 			out.push(
-				`find unavailable for "${query}"${where}: all ${stats.requests} judge requests failed, nothing was judged. This is not evidence of absence.`,
+				`find unavailable for "${query}"${where}: ${failed}, nothing was judged. This is not evidence of absence; use grep.`,
+			);
+		} else if (timeout?.verified === 0) {
+			// Every request sent ran out of its wave's time: the judge is slow, so a narrower scope alone may not help.
+			const slow =
+				stats.requests > 0 && stats.expired === stats.requests ? " (the judge answered no request in time)" : "";
+			out.push(
+				`find timed out after ${formatDuration(timeoutMs)} at "${phase}", before any passage was verified${slow}. This is not evidence of absence; narrow \`path\`, or use grep.`,
 			);
 		} else if (timeout && hits.length === 0) {
 			out.push(`No verified hits yet for "${query}"${where}. This is not evidence of absence.`);
@@ -236,16 +265,17 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			);
 		} else if (hits.length === 0) {
 			out.push(`no hits for "${query}"${where} (τ ${threshold.toFixed(2)})`);
+			if (stats.filesVerified < stats.listed) {
+				out.push(
+					`not exhaustive: passages were verified in ${stats.filesVerified} of ${stats.listed} eligible files; the others may still match. Narrow \`path\` or use grep.`,
+				);
+			}
 		} else {
 			out.push(`${hits.length} hit(s) for "${query}"${where} (τ ${threshold.toFixed(2)}), strongest first`);
 		}
-		if (timeout?.passages === 0) {
+		if (timeout && timeout.verified > 0) {
 			out.push(
-				`find timed out after ${formatDuration(FIND_TIMEOUT_MS)} at "${phase}", before any passage was verified. Narrow \`path\`.`,
-			);
-		} else if (timeout) {
-			out.push(
-				`partial: timed out after ${formatDuration(FIND_TIMEOUT_MS)} with ${timeout.verified} of ${timeout.passages} passages verified; unverified files may still match. Narrow \`path\` for a complete search.`,
+				`partial: timed out after ${formatDuration(timeoutMs)} with ${timeout.verified} of ${timeout.passages} passages verified; unverified files may still match. Narrow \`path\` for a complete search.`,
 			);
 		}
 		if (coverage === "partial" && stats.failed > 0) {
@@ -253,7 +283,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				`partial: ${stats.failed} of ${stats.requests} judge requests failed; unjudged files may still match`,
 			);
 		}
-		if (hasGrep && (timeout || coverage === "unavailable")) out.push(LEXICAL_GUIDANCE);
+		if (coverage === "partial" && stats.expired > 0 && timeout?.verified !== 0) {
+			out.push(
+				`partial: ${stats.expired} of ${stats.requests} judge requests ran out of time; unjudged files may still match`,
+			);
+		}
 		if (hits.length > 0) out.push("");
 		for (const hit of hits) {
 			const seen = hit.truncated ? `${hit.linesSeen} lines judged, partial` : `${hit.linesSeen} lines judged`;
@@ -270,7 +304,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		const unanswered = stats.unanswered > 0 ? ` · ${stats.unanswered} unanswered` : "";
 		out.push(
 			"",
-			`listed ${stats.listed} · judged ${stats.judged} · read ${stats.filesRead} files (${formatBytes(stats.fileBytes)}) · ${stats.requests} requests${unanswered} · ${formatNumber(stats.inputTokens)} tokens · $${stats.cost.toFixed(4)} · ${formatDuration(elapsedMs)} wall / ${formatDuration(stats.apiMs)} api`,
+			`listed ${stats.listed} · scored ${stats.judged} filenames · read ${stats.filesRead} files (${formatBytes(stats.fileBytes)}) · verified ${stats.windowsJudged} passages · ${stats.requests} requests${unanswered} · ${formatNumber(stats.inputTokens)} tokens · $${stats.cost.toFixed(4)} · ${formatDuration(elapsedMs)} wall / ${formatDuration(stats.apiMs)} api`,
 		);
 		if (stats.failures.length > 0) out.push("failures:", ...stats.failures.map(failure => `  ${failure}`));
 		const builder = toolResult(details).text(out.join("\n"));

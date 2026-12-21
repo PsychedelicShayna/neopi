@@ -1,11 +1,29 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { createRoot, effect, type KeyEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import { createRoot, effect, type KeyEvent, type PasteEvent, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getAgentDir, isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
+import {
+	compactAudioAtoms,
+	compactImageAtoms,
+	decodeRichTextJson,
+	encodeRichTextClipboard,
+	legacyTextToRichText,
+	numberedChipLabel,
+	obfuscateRichText,
+	richTextToLlmText,
+	richTextToPlainCopy,
+	shiftAudioAtoms,
+	shiftImageAtoms,
+} from "../../atoms";
+import { type DetectedSecretSpan, detectPastedSecrets, isUnsafeSecretName, secretEnds } from "../../secrets/detect";
+import { generateEphemeralSecretId, normalizeSecretId } from "../../secrets/id";
+import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../../secrets/settings";
 import type { AutocompleteProvider, SlashCommand } from "../../autocomplete/autocomplete";
 import { expandEmoticons } from "../../autocomplete/emoji";
 import { createModelMentionSource } from "../../autocomplete/model-mention";
@@ -13,7 +31,8 @@ import { createPromptActionAutocompleteProvider } from "../../autocomplete/promp
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import { t, t as translate } from "@oh-my-pi/pi-utils/i18n";
-import { currentDeferredDraft, runWithoutDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
+import { currentDetachedDraft, runWithoutDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
+import { isDeferredSubmissionActive, waitForDeferredInput } from "../../neopi/defer";
 import { KeySequenceReader } from "../../config/keybindings/keybindings";
 import { isReservedKey } from "../../config/keybindings/app-keybindings";
 import { SPACE_HOLD_RELEASE_MS } from "../../config/keybindings/space-hold";
@@ -22,42 +41,42 @@ import type { ChainConfig } from "../view-model/overlays/chain-types";
 import { discoverChains } from "../../chains/config";
 import { ChainControl, enabledChainSteps, runChain } from "../../chains/runner";
 import type { ChainProgress } from "../../ui/dock/progress";
+import { cfgChainingActive, cfgChainingAuto } from "../../chains/settings";
 import { resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { mentionedAgents } from "../view-model/prompt/agent-mention-syntax";
-import { type ControlActor, currentControlActor } from "../../control/actor";
+import { controlOperationActor, currentControlActor } from "../../control/actor";
+import { sendOperatorDms } from "../../slash-commands/helpers/irc";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
+import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
-import { isDeferredSubmissionActive, waitForDeferredInput } from "../../neopi/defer";
-import type { LiveSubmitRoute } from "./live-command-controller";
-import { cycleSubagentThinkingLevel, runSubagentFastCommand } from "../../registry/subagent-controls";
-import { PromptDroppedError } from "../../session/agent-session";
-import type { DequeuedMessage, RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { executeBuiltinSlashCommand, resolveTuiBuiltinName } from "../../slash-commands/builtin-registry";
-import { focusedCommandRoute, type FocusedCommandEffect } from "../../slash-commands/focused-command-effects";
+import { cfgHideThinkingBlock } from "../../session/settings";
+import {
+	executeBuiltinSlashCommand,
+	executeInlineBuiltinSlashCommand,
+	lookupBuiltinSlashCommand,
+} from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
-import { sendOperatorDms } from "../../slash-commands/helpers/irc";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
 import { resolveReadPath } from "../../tools/path-utils";
 import { vocalizer } from "../../tts/vocalizer";
-import { sanitizePaste } from "../../ui/composer/draft-text";
-import { chipLabel, collapsesPaste } from "../../ui/composer/attachments";
-import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
+import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
-import { combineAtomizers } from "../../ui/composer/composer";
-import { modelMentionAtomizer } from "../../ui/composer/model-mention-chips";
-import { agentMentionAtomizer } from "../../ui/composer/agent-mention-chips";
-import { skillAtomizer } from "../../ui/composer/skill-chips";
+import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
+import { draftAddress } from "../../ui/composer/address";
+import { CANCEL_COMPACTION_ACTION, FOCUS_ACTION } from "../../ui/composer/composer";
 import { getSkillSlashCommandName } from "../../extensibility/skills";
 import { attachSpelling } from "../../ui/composer/spelling";
+import { feedback } from "../view-model/chrome/status-notice";
 import { MacOSSpellingProvider } from "../view-model/prompt/macos-spelling";
 import { actionKey, actionKeys, formatDoubleTap } from "../../ui/keys/hints";
 import {
@@ -68,8 +87,8 @@ import {
 	readTextFromClipboard,
 } from "../../utils/clipboard";
 import { EnhancedPasteController } from "../../utils/enhanced-paste";
-import { getEditorCommand, openInEditor, extractExternalEditorMessage, formatExternalEditorDraft } from "../../utils/external-editor";
-import { htmlToPaste } from "../../utils/html-paste";
+import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { htmlToPaste, withoutBlankImages } from "../../utils/html-paste";
 import { blobExtensionForImageMimeType } from "../../utils/image-format";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-input";
 import { loadImageInput } from "../../utils/image-loading";
@@ -77,9 +96,13 @@ import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
+import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
 import { buildVideoContactSheetPng, probeVideo, VideoError } from "../../utils/video";
+import { AudioError, prepareAudioContent } from "../../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../../utils/audio-preview";
+import { persistSessionMediaFile } from "../../utils/media-file";
 import { isVideoPath } from "../../utils/video-preview";
 import { openLocalFileInEditor } from "../local-file-editor";
 import { createModelBrowserSource } from "../model-browser-source";
@@ -89,29 +112,69 @@ import { parseReplEvalInput } from "./repl-input";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
-	cfgDisplayHideToolActivity,
+	cfgConfirmClear,
+	cfgConfirmExit,
+	cfgConfirmInterrupt,
+	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
-	cfgImagesAutoResize,
+	cfgImagesNoAutoResize,
 	cfgMotionResolved,
+	cfgPasteAutoFileThreshold,
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
 	cfgSpellingTypoDetection,
+	cfgSteeringTarget,
+	isContinueShortcut,
+	TOOL_ACTIVITY_MODES,
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
-import { compactImageMarkers, formatVisionMarker, shiftImageMarkers } from "../view-model/prompt/composer-attachments";
-import { extractImagePastePathsFromText, extractImagePathFromText } from "../view-model/prompt/custom-editor";
-import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
-import { cfgHideThinkingBlock } from "../../session/settings";
-import { cfgChainingActive, cfgChainingAuto } from "../../chains/settings";
+import {
+	extractImagePastePathsFromText,
+	extractImagePathFromText,
+	extractPastePathsFromText,
+} from "../view-model/prompt/custom-editor";
+import {
+	formatQueuedRichText,
+	parseQueueShorthand,
+	splitQueuedMessages,
+	splitQueuedRichText,
+	stripDraftPrefix,
+} from "../view-model/prompt/queue-input";
+import { resolveTuiBuiltinName } from "../../slash-commands/builtin-registry";
+import { type FocusedCommandEffect, focusedCommandRoute } from "../../slash-commands/focused-command-effects";
+import { isSubagentCommand } from "../../slash-commands/subagent-commands";
+import { cycleSubagentThinkingLevel } from "../../registry/subagent-controls";
+const FOCUSED_COMMAND_EFFECT_MESSAGES = {
+	transcript: "overlays.input_controller.focused_effect_transcript",
+	dispatch: "overlays.input_controller.focused_effect_dispatch",
+	jobs: "overlays.input_controller.focused_effect_jobs",
+	tool: "overlays.input_controller.focused_effect_tool",
+	account: "overlays.input_controller.focused_effect_account",
+	kernel: "overlays.input_controller.focused_effect_kernel",
+	mode: "overlays.input_controller.focused_effect_mode",
+	profile: "overlays.input_controller.focused_effect_profile",
+	session: "overlays.input_controller.focused_effect_session",
+	settings: "overlays.input_controller.focused_effect_settings",
+	external: "overlays.input_controller.focused_effect_external",
+	files: "overlays.input_controller.focused_effect_files",
+	process: "overlays.input_controller.focused_effect_process",
+	unknown: "overlays.input_controller.focused_effect_unknown",
+} as const satisfies Record<FocusedCommandEffect, string>;
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
 
-function cancelsDeferredInput(command: ReturnType<typeof parseSlashCommand>): boolean {
-	return command?.name === "defer" && /^cancel(?:\s|$)/.test(command.args);
-}
+const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
+	os.homedir(),
+	"Library",
+	"Group Containers",
+	"group.com.apple.coreservices.useractivityd",
+)}${path.sep}`;
+
+const REMOTE_CLIPBOARD_STATUS =
+	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
 
 /**
  * Slash commands that may carry secrets in their arguments should never be
@@ -139,6 +202,7 @@ export function shouldSkipHistory(slashText: string): boolean {
 	if (name === "login" && hasArgs) return true;
 	// /join <link> — the link carries the 32-byte room key and write token.
 	if (name === "join" && hasArgs) return true;
+	if (name === "secrets" && hasArgs) return true;
 	if (name === "mcp") {
 		const args = body.slice(sep + 1).trim();
 		return args.startsWith("add") && /--token\s/.test(args);
@@ -151,11 +215,39 @@ type PromptPasteTarget = NonNullable<InteractiveModeContext["promptPasteTarget"]
 
 /** Where a pasted image lands: the main editor's attachments, or a prompt that opted into images. */
 interface ImagePasteSink {
-	attach(image: ImageContent, unsupportedMessage: string, sourcePath?: string): Promise<boolean>;
+	/**
+	 * Attach `image`, or the image a read still in progress yields (`null`: none came). Resolves once
+	 * it is attached; false when it is not (unsupported, unreadable).
+	 */
+	attach(
+		image: ImageContent | Promise<ImageContent | null>,
+		unsupportedMessage: string,
+		sourcePath?: string,
+	): Promise<boolean>;
 	pasteText(text: string): void;
+	/** Aborted when the user cancels the paste (Esc or Ctrl+C while it holds input). */
+	readonly signal?: AbortSignal;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
+	/** Main editor only; without it an audio path lands as text. */
+	attachAudio?(path: string): Promise<void>;
 }
+
+/** An image paste's hold on later input, until the paste is in the draft (`InputController#trackImagePaste`). */
+interface PasteHold {
+	/** Let input through before the paste settles: its chip is in the draft. */
+	release(): void;
+	/** Aborted when the user cancels the paste; the hold is released then too. */
+	readonly signal: AbortSignal;
+}
+
+/** A hold kept until the paste settles: loading chips do not release it, cancelling the paste does. */
+function holdUntilSettled(hold: PasteHold): PasteHold {
+	return { release: () => {}, signal: hold.signal };
+}
+
+/** Longest a pasted video's probe and preview may take before its path lands as text instead. */
+const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
@@ -163,27 +255,16 @@ interface PromptImagePaste {
 	finish(): void;
 }
 
-const FOCUSED_COMMAND_EFFECT_MESSAGES = {
-	transcript: "overlays.input_controller.focused_effect_transcript",
-	dispatch: "overlays.input_controller.focused_effect_dispatch",
-	jobs: "overlays.input_controller.focused_effect_jobs",
-	tool: "overlays.input_controller.focused_effect_tool",
-	account: "overlays.input_controller.focused_effect_account",
-	kernel: "overlays.input_controller.focused_effect_kernel",
-	mode: "overlays.input_controller.focused_effect_mode",
-	profile: "overlays.input_controller.focused_effect_profile",
-	session: "overlays.input_controller.focused_effect_session",
-	settings: "overlays.input_controller.focused_effect_settings",
-	external: "overlays.input_controller.focused_effect_external",
-	files: "overlays.input_controller.focused_effect_files",
-	process: "overlays.input_controller.focused_effect_process",
-	unknown: "overlays.input_controller.focused_effect_unknown",
-} as const satisfies Record<FocusedCommandEffect, string>;
+const SHELL_PROMPT_COMMAND_RE =
+	/^(?:\.{0,2}\/|~\/|cd(?:\s|$)|sudo(?:\s|$)|git(?:\s|$)|bun(?:\s|$)|npm(?:\s|$)|pnpm(?:\s|$)|yarn(?:\s|$)|node(?:\s|$)|python\d*(?:\s|$)|cargo(?:\s|$)|go(?:\s|$)|make(?:\s|$)|docker(?:\s|$)|kubectl(?:\s|$))/;
+const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/;
+const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s+\S+\s+tok\/s:\s+\S+/m;
 
 /** Commands whose handler owns the submitted draft, images included: Enter takes it out of the editor first. */
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
+	"precise",
 	"goal",
 	"guided-goal",
 	"tan",
@@ -193,15 +274,68 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"cleanse",
 ]);
 
-/** A single leading `?` starts a side question. `??` remains ordinary input. */
+function looksLikePastedShellPrompt(code: string): boolean {
+	const firstLine = code.split("\n", 1)[0]?.trimStart() ?? "";
+	return (
+		SHELL_PROMPT_COMMAND_RE.test(firstLine) ||
+		SHELL_PROMPT_OPERATOR_RE.test(firstLine) ||
+		OMP_STATUS_LINE_RE.test(code)
+	);
+}
+
+/**
+ * Length of the `$`/`$$` Python sigil, or 0 when the draft is not Python. The sigil
+ * counts only once whitespace follows it: a bare `$` may still become prose such as
+ * `$HOME` (#2944), so claiming Python mode before the next key would flip back.
+ */
+function pythonCommandPrefixLength(trimmedText: string): 0 | 1 | 2 {
+	if (trimmedText.charCodeAt(0) !== 36 /* $ */) return 0;
+	const prefixLength = trimmedText.charCodeAt(1) === 36 /* $ */ ? 2 : 1;
+	const next = trimmedText.charCodeAt(prefixLength);
+	return next === 32 || next === 9 || next === 10 || next === 13 ? prefixLength : 0;
+}
+
+/** The side question after a single leading `?`, or undefined when the draft has no such sigil. */
 function parseBtwShortcutInput(text: string): string | undefined {
 	const trimmed = text.trimStart();
 	return trimmed[0] === "?" && trimmed[1] !== "?" ? trimmed.slice(1).trim() : undefined;
 }
 
-/** Wrap pasted text in `<attachment>` tags so the model treats it as one quoted block. */
-function wrapPasteInAttachmentBlock(content: string): string {
-	return `<attachment>\n${content}\n</attachment>`;
+/** Whether the draft leads with `!!` or `$$`: a shell run kept from the model. */
+function excludedShellRun(text: string): boolean {
+	const trimmed = text.trimStart();
+	return trimmed.startsWith("!!") || trimmed.startsWith("$$");
+}
+
+function parsePythonCommandInput(text: string): { code: string; isExcluded: boolean } | undefined {
+	const trimmed = text.trimStart();
+	const prefixLength = pythonCommandPrefixLength(trimmed);
+	if (prefixLength === 0) return undefined;
+	const code = trimmed.slice(prefixLength).trim();
+	if (prefixLength === 1 && looksLikePastedShellPrompt(code)) return undefined;
+	return { code, isExcluded: prefixLength === 2 };
+}
+
+/**
+ * Whether the draft opens with a collapsed paste. Its submitted text then starts with the
+ * paste's content, so a leading `!` or `$ ` (Markdown's `![alt](url)`) was pasted, not typed:
+ * the composer showed no shell or Python mode for it.
+ */
+function opensWithPaste(richText: RichText | undefined): boolean {
+	if (richText === undefined) return false;
+	for (const part of flattenRichText(richText)) {
+		if (typeof part === "string" || part.type === "md") {
+			if ((typeof part === "string" ? part : part.data).trim()) return false;
+			continue;
+		}
+		return part.type === "paste";
+	}
+	return false;
+}
+
+/** Whether a submitted draft runs as a `!` shell or `$` Python command rather than going out as a message. */
+function isCommandDraft(text: string, richText: RichText | undefined): boolean {
+	return (text.startsWith("!") || parsePythonCommandInput(text) !== undefined) && !opensWithPaste(richText);
 }
 
 /** Run a teardown abort that must never throw (Esc / Ctrl+C path). A thrown
@@ -223,17 +357,14 @@ function safeAbort(label: string, fn: () => void): void {
 // apart) on a stray click, which used to pop the hub with no key ever pressed.
 // Three or more rapid taps are likewise treated as a burst, not a gesture. A
 // deliberate human double-tap is always tens of milliseconds apart.
-/** Status when a submit holds because a voice handoff of the same speech just landed. */
-const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
-const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
-
 /** Chain step outputs longer than this show as a collapsed paste chip while the lock holds them. */
 const CHAIN_DISPLAY_COLLAPSE_CHARS = 8_000;
 /** Picker entry that sends the prompt unchanged. */
 const SEND_WITHOUT_CHAIN = "Send without a chain";
 
-/** Native composer action prefix for the viewing header's agent crumbs. */
-const FOCUS_ACTION = "focus:";
+const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
+const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
+const ESCAPE_GESTURE_MS = 500;
 
 /** Whether `node` is `root` or lies below it. */
 function containsNode(root: UiNode, node: UiNode): boolean {
@@ -241,17 +372,33 @@ function containsNode(root: UiNode, node: UiNode): boolean {
 	for (const child of root.children()) if (containsNode(child, node)) return true;
 	return false;
 }
+
+/** Clipboard reads an {@link InputController} pastes from. */
+interface ClipboardReads {
+	readImage: typeof readImageFromClipboard;
+	readText: typeof readTextFromClipboard;
+	readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
+	/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
+	isTerminalLocal?: typeof isClipboardTerminalLocal;
+}
+
 export class InputController {
+	/** Replace the composer's pending images (and their chip links, `undefined` each when omitted). */
+	#setPendingImages(images: readonly ImageContent[], links?: readonly (string | undefined)[]): void {
+		const composer = this.ctx.composer;
+		composer.pendingImages.splice(0, composer.pendingImages.length, ...images);
+		composer.pendingImageLinks.splice(
+			0,
+			composer.pendingImageLinks.length,
+			...(links ?? images.map(() => undefined)),
+		);
+		composer.relinkImages();
+	}
+
 	constructor(
 		private ctx: InteractiveModeContext,
 		/** Injectable clipboard reads so tests can drive paste flows without a real clipboard. */
-		private clipboard: {
-			readImage: typeof readImageFromClipboard;
-			readText: typeof readTextFromClipboard;
-			readMacFileUrls?: typeof readMacFileUrlsFromClipboard;
-			/** False when the readable clipboard is not the terminal's (SSH); omitted means local. */
-			isTerminalLocal?: typeof isClipboardTerminalLocal;
-		} = {
+		private clipboard: ClipboardReads = {
 			readImage: readImageFromClipboard,
 			readText: readTextFromClipboard,
 			readMacFileUrls: readMacFileUrlsFromClipboard,
@@ -317,15 +464,6 @@ export class InputController {
 		if (submit) queueMicrotask(() => this.ctx.composer.submit());
 	}
 
-	#restoreRejectedPrompt(text: string, images?: ImageContent[], links?: (string | undefined)[]): void {
-		const composer = this.ctx.composer;
-		if (composer.text() || composer.pendingImages.length) {
-			composer.rememberDraft(text, images, links);
-			return;
-		}
-		this.#setPendingImages(images ?? [], links);
-		composer.setCollapsedText(text);
-	}
 	/**
 	 * Settles when the latest submission (Enter or the follow-up key) has passed its input hooks.
 	 * Each submission awaits the previous one's, so queue placement follows submission order.
@@ -343,6 +481,10 @@ export class InputController {
 	// (>= LEFT_DOUBLE_TAP_MAX_GAP_MS) starts a fresh sequence. See
 	// #detectLeftDoubleTap.
 	#leftTapCount = 0;
+	/** Arms the `input.confirmExit: double` gate; the tap window matches the Ctrl+C double-press. */
+	#lastExitTapTime = 0;
+	/** Arms the `input.confirmClear: double` gate on a non-empty draft; same window as the exit double-press. */
+	#lastClearTapTime = 0;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -351,49 +493,286 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
-	/** A paste and the input behind it belong to the original focus, never its successor. */
-	readonly #pasteQueues = new Map<UiNode | null, { pending: number; failed: boolean; events: InputEvent[] }>();
+	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
+	#imagePastes = 0;
+	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
+	readonly #imagePasteAborts = new Set<AbortController>();
+	#secretPastes = 0;
+	#copiedRichText:
+		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
+		| undefined;
+	#invalidateSecretsAutocomplete: (() => void) | undefined;
+	/**
+	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
+	 * submission waits for the draft's attachments, replayed in order once they are. A completed
+	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
+	 */
+	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	/** Queued enhanced-paste handovers holding the composer's submissions until they run ({@link #afterHeldInput}). */
+	readonly #handoverReservations = new Map<() => void, () => void>();
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
 	 */
 	#pendingLargePaste: { readonly text: string; readonly lineCount: number } | undefined;
-	/** Main-editor destination: images become pending attachments. */
-	readonly #editorImageSink: ImagePasteSink = {
-		attach: (image, unsupportedMessage, sourcePath) =>
-			this.#normalizeAndInsertPastedImage(image, unsupportedMessage, sourcePath),
-		pasteText: text => this.#pasteIntoComposer(text),
-		attachVideo: path => this.#insertPendingVideoPreview(path),
-	};
+	/**
+	 * Main-editor destination of one paste: a loading chip can release the hold on later input
+	 * unless more parts of the same paste still need to take their places in the draft.
+	 */
+	#editorImageSink(hold?: PasteHold): ImagePasteSink {
+		return {
+			attach: (image, unsupportedMessage, sourcePath) => {
+				const load = this.#beginComposerAttachment("image");
+				hold?.release();
+				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
+			},
+			pasteText: text => this.#pasteIntoComposer(text),
+			signal: hold?.signal,
+			attachVideo: path => this.#attachPastedVideo(path, hold),
+			attachAudio: path => this.#attachPastedAudio(path, hold),
+		};
+	}
+
+	/**
+	 * Whether typed input becomes the loop prompt: only while an enabled loop has none (fresh, or
+	 * paused, which clears it). Once captured, the prompt belongs to the loop; typed input steers
+	 * once and `/loop <prompt>` replaces it (#7348).
+	 */
+	#capturesLoopPrompt(): boolean {
+		return this.ctx.loopModeEnabled && !this.ctx.loopPrompt;
+	}
 
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 	}
 
-	/** Paste `text` into the composer: a marker-sized paste goes through the large-paste flow. */
+	/**
+	 * The opt-in `input.confirmInterrupt` gate in front of a main-turn stop: runs `stop` at once
+	 * when the setting is off or the press came from the stop control (`confirmed`), else only
+	 * after the dialog answers yes. The dialog belongs to the turn that opened it: that turn's
+	 * `agent_end` dismisses it, so a late yes can never stop a turn started after it (loop mode).
+	 */
+	#confirmTurnStop(confirmed: boolean, stop: () => void): void {
+		if (confirmed || !cfgConfirmInterrupt.get(this.ctx.settings)) {
+			stop();
+			return;
+		}
+		const session = this.ctx.session;
+		const turnEnded = new AbortController();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") turnEnded.abort();
+		});
+		this.ctx
+			.showHookConfirm(
+				"Stop current turn?",
+				"This interrupts the agent's running turn.",
+				{ signal: turnEnded.signal },
+				{ kind: "user" },
+			)
+			.then(
+				yes => {
+					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
+				},
+				error => logger.warn("Stop confirmation failed; the turn keeps running", { error: String(error) }),
+			)
+			.finally(unsubscribe);
+	}
+
+	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
 	#pasteIntoComposer(text: string): void {
-		const normalized = sanitizePaste(text);
-		if (collapsesPaste(normalized)) this.handleLargePaste(normalized, normalized.split("\n").length);
-		else this.ctx.composer.insertText(normalized);
+		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.insertText(text.replace(/\r\n?/g, "\n"));
+	}
+
+	#handleComposerTextPaste(raw: string, inBand = false): boolean {
+		const text = raw.replace(/\r\n?/g, "\n");
+		const cached = this.#clipboardDocument(text);
+		if (cached) {
+			void this.#pasteClipboardDocument(cached.richText, cached.images);
+			return true;
+		}
+		const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
+		if (spans.length > 0) {
+			void this.#duringProtectedPaste(async () => {
+				const sessionId = this.ctx.session.sessionId;
+				const rich = await this.#namePastedSecrets(text, spans);
+				if (this.ctx.session.sessionId !== sessionId) return;
+				if (collapsesPaste(text)) {
+					const lineCount = text.split("\n").length;
+					await this.#resolveLargePaste(rich, lineCount);
+				} else {
+					this.ctx.composer.insertRichText(rich);
+				}
+			});
+			return true;
+		}
+		if (!collapsesPaste(text)) return false;
+		const lineCount = text.split("\n").length;
+		if (!inBand) {
+			this.handleLargePaste(text, lineCount);
+			return true;
+		}
+		if (!this.#savesLargePasteToFile(text, lineCount) && !this.#largePasteOpensMenu(lineCount)) return false;
+		const pending = { text, lineCount };
+		this.#pendingLargePaste = pending;
+		queueMicrotask(() => {
+			if (this.#pendingLargePaste !== pending) return;
+			this.#pendingLargePaste = undefined;
+			void this.#resolveLargePaste(text, lineCount);
+		});
+		return true;
+	}
+
+	async #duringProtectedPaste<T>(operation: () => Promise<T>): Promise<T | undefined> {
+		this.#secretPastes++;
+		try {
+			return await operation();
+		} catch {
+			this.ctx.showWarning("The paste could not be protected and was not inserted");
+			return undefined;
+		} finally {
+			if (--this.#secretPastes === 0) this.#replayHeldInput();
+		}
+	}
+
+	async #namePastedSecrets(text: string, spans: readonly DetectedSecretSpan[]): Promise<readonly RichTextPart[]> {
+		const session = this.ctx.session;
+		const sessionId = session.sessionId;
+		const store = await session.userSecretStore.catch(() => undefined);
+		const lock = currentTheme().symbols.symbol("chip.secret");
+		// Each distinct value's atom, or `undefined` once the user said it is not a secret.
+		const decided = new Map<string, Extract<RichTextAtom, { type: "secret" }> | undefined>();
+		const activeIds = new Set(session.obfuscator?.getNamedSecrets().map(entry => entry.id));
+		const total = new Set(spans.map(span => span.value)).size;
+		const parts: RichTextPart[] = [];
+		let end = 0;
+		for (const span of spans) {
+			if (session.sessionId !== sessionId) return [];
+			let atom = decided.get(span.value);
+			if (!decided.has(span.value)) {
+				const activeId = session.obfuscator?.findNamedSecretIdByValue(span.value);
+				const existingId = activeId ?? store?.findIdByValue(span.value);
+				if (existingId) {
+					const info = session.obfuscator?.describeNamedSecret(existingId);
+					if (!info) await session.registerNamedSecret(existingId, span.value);
+					atom = { type: "secret", id: existingId, n: info?.n, ephemeral: info?.ephemeral };
+					this.ctx.showStatus(
+						`Reused secret ${numberedChipLabel(lock, info?.ephemeral ? (info.n ?? 1) : existingId)}`,
+					);
+				} else {
+					const progress = total > 1 ? ` (${decided.size + 1}/${total})` : "";
+					const answer = await this.ctx.showSecretPastePrompt({
+						title: `Secret detected${progress}`,
+						secret: { kind: span.label, length: span.value.length, ...secretEnds(span.value) },
+						validate: name => {
+							if (!store) return "Can't save here; clear the name";
+							if (!normalizeSecretId(name)) return "Letters, digits, . - _";
+							if (isUnsafeSecretName(name, span.value)) return "Name gives the secret away";
+							return undefined;
+						},
+					});
+					if (session.sessionId !== sessionId) return [];
+					if (answer?.kind === "plain") {
+						decided.set(span.value, undefined);
+						continue;
+					}
+					let id = answer?.name ? normalizeSecretId(answer.name) : undefined;
+					if (id && store?.has(id) && store.get(id) !== span.value) {
+						const overwrite = await this.ctx.showHookConfirm(
+							"Overwrite secret?",
+							`Secret "@s:${id}" already exists. Replace its stored value?`,
+							undefined,
+							{ kind: "user" },
+						);
+						if (session.sessionId !== sessionId) return [];
+						if (!overwrite) id = undefined;
+					}
+					if (id && store) {
+						store.set(id, span.value);
+						await session.registerNamedSecret(id, span.value);
+						this.invalidateSecretsAutocomplete();
+						atom = { type: "secret", id };
+						this.ctx.showStatus(`Saved secret @s:${id}`);
+					} else {
+						let ephemeralId = generateEphemeralSecretId(activeIds);
+						while (store?.has(ephemeralId)) {
+							activeIds.add(ephemeralId);
+							ephemeralId = generateEphemeralSecretId(activeIds);
+						}
+						const { n } = await session.registerNamedSecret(ephemeralId, span.value, { ephemeral: true });
+						activeIds.add(ephemeralId);
+						atom = { type: "secret", id: ephemeralId, n, ephemeral: true };
+						this.ctx.showStatus(`Protected as ephemeral ${numberedChipLabel(lock, n ?? 1)} (this session only)`);
+					}
+				}
+				decided.set(span.value, atom);
+			}
+			// Not a secret: the value stays in the plain text sliced before the next span.
+			if (!atom) continue;
+			if (span.start > end) parts.push(text.slice(end, span.start));
+			parts.push(atom);
+			end = span.end;
+		}
+		if (end < text.length) parts.push(text.slice(end));
+		return parts;
 	}
 
 	/** Clear the composer draft and its attachments, recording `historyText` (the submission) for Up. */
-	#clearDraft(historyText?: string): void {
-		if (historyText !== undefined) this.ctx.composer.addToHistory(historyText);
-		this.ctx.composer.setText("");
-		this.#setPendingImages([]);
+	#clearDraft(historyText?: string, richText?: readonly RichTextPart[]): void {
+		if (historyText !== undefined && !shouldSkipHistory(historyText)) {
+			this.ctx.composer.addToHistory(historyText, richText);
+		}
+		this.ctx.composer.setRichText([], []);
 	}
 
-	/** Replace the composer's pending images (and their chip links, `undefined` each when omitted). */
-	#setPendingImages(images: readonly ImageContent[], links?: readonly (string | undefined)[]): void {
-		const composer = this.ctx.composer;
-		composer.pendingImages.splice(0, composer.pendingImages.length, ...images);
-		composer.pendingImageLinks.splice(
-			0,
-			composer.pendingImageLinks.length,
-			...(links ?? images.map(() => undefined)),
-		);
-		composer.relinkImages();
+	/**
+	 * Hands a failed submission back to the editor (images first, then the collapsed text so
+	 * chip tokens survive) and reports the error, so the user can retry the draft.
+	 */
+	#restoreFailedSubmission(
+		rich: RichText,
+		images: readonly ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		error: unknown,
+	): void {
+		restoreDetachedDraft(this.ctx.composer, rich, images, imageLinks);
+		this.ctx.showError(error instanceof Error ? error.message : String(error));
+	}
+
+	/**
+	 * Dispatches `text` as a steering prompt (queued behind a running turn, sent directly when idle).
+	 * The forwarding callback shares the draft recovery path with dispatch.
+	 */
+	async #promptSteer(
+		text: string,
+		richText: readonly RichTextPart[] | undefined,
+		images: ImageContent[] | undefined,
+		imageLinks: readonly (string | undefined)[] | undefined,
+		onForwarded: (forwarded: boolean) => void,
+		onError?: () => void,
+		audios?: AudioContent[],
+	): Promise<void> {
+		try {
+			const forwarded = await this.ctx.withLocalSubmission(
+				text,
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, commandActor: controlOperationActor(undefined) }),
+				{ imageCount: images?.length ?? 0, richText },
+			);
+			onForwarded(forwarded);
+		} catch (error) {
+			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
+			onError?.();
+		}
+	}
+
+	/**
+	 * Records a handled builtin slash command in history. Returns the prompt text to continue
+	 * with (the input itself when unhandled, the remainder a command returned), or `undefined`
+	 * when the command consumed the input.
+	 */
+	#settleSlashCommand(text: string, result: string | boolean, richText?: readonly RichTextPart[]): string | undefined {
+		if (result === false) return text;
+		if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
+		return result === true ? undefined : result;
 	}
 
 	/** Whether the composer's field holds keyboard focus. */
@@ -411,9 +790,9 @@ export class InputController {
 	}
 
 	/**
-	 * Wire the composer's key bindings, the app-wide shortcuts, input interception (link hints,
-	 * pastes into the composer, enhanced paste) and draft tracking. Re-running replaces the earlier
-	 * wiring.
+	 * Wire the composer's key bindings and paste handling, the app-wide shortcuts, input
+	 * interception (link hints, enhanced paste) and draft tracking. Re-running replaces the
+	 * earlier wiring.
 	 */
 	setupKeyHandlers(): void {
 		for (const remove of this.#keyHooks.splice(0)) remove();
@@ -425,9 +804,10 @@ export class InputController {
 		this.#draftText ??= composer.text();
 		this.#keyHooks.push(
 			composer.addKeyHandler(key => this.#onComposerKey(key)),
+			composer.addPasteHandler(paste => this.#onComposerPaste(paste)),
 			this.ctx.addGlobalKeyHandler(key => this.#onGlobalKey(key)),
-			this.ctx.interceptInput(event => this.#onComposerInput(event)),
-			// The link browser owns tag input once its overlay is open.
+			this.ctx.interceptInput(event => this.#stagePendingPaste(event)),
+			// Newest interceptor first: a tag letter typed in link-hint mode reaches nothing else.
 			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
@@ -473,24 +853,21 @@ export class InputController {
 				}),
 				isSuggestionsKey: key => this.ctx.keybindings.matches(key, "tui.editor.spellingSuggestions"),
 			}),
+			attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")),
 		);
 		// A `/skill:<name>` of a known skill shows as a chip linking to its SKILL.md; a `^provider/id`
-		// mention of a taggable model as a model chip.
-		composer.setAtomizer(
-			combineAtomizers(
-				skillAtomizer(
-					name => this.ctx.skillCommands.get(getSkillSlashCommandName({ name }))?.filePath,
-					() => currentTheme().symbols.symbol("icon.extensionSkill"),
-				),
-				modelMentionAtomizer({
-					resolve: selector => this.ctx.session.resolveModelMention(selector),
-					selectorOf: agent => this.ctx.session.modelMentions.find(mention => mention.agent === agent)?.selector,
-					icon: () => currentTheme().symbols.symbol("icon.model"),
-				}),
-				agentMentionAtomizer(name => this.ctx.agentMentions?.mentionable(name) ?? false),
-			),
-		);
-		this.#keyHooks.push(() => composer.setAtomizer(undefined));
+		// mention of a taggable model as a model chip; an agent or session URL under its name.
+		composer.setRichTextParser({
+			mentionHost: this.ctx.session.mentionHost,
+			resolveSkill: name => this.ctx.skillCommands.get(getSkillSlashCommandName({ name }))?.filePath,
+			resolveModel: selector => this.ctx.session.resolveModelMention(selector),
+			resolveSecret: id => {
+				if (!isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings))) return false;
+				const info = this.ctx.session.obfuscator?.describeNamedSecret(id);
+				return info ? { type: "secret", id, n: info.n, ephemeral: info.ephemeral } : true;
+			},
+		});
+		this.#keyHooks.push(() => composer.setRichTextParser(undefined));
 		// Images restored without a link (a recalled or returned draft) get their chip link back.
 		composer.setImageLinkResolver(images => materializeImageChipLinks(images, this.ctx.sessionManager));
 		// Push-to-talk uses its own binding, separate from the STT toggle.
@@ -538,13 +915,13 @@ export class InputController {
 		if (key.kind === "release") return false;
 		const km = this.ctx.keybindings;
 		const matches = (id: Keybinding) => km.matches(key, id);
-		if (matches("app.interrupt") && ((this.ctx.isShuttingDown && this.ctx.cancelPendingClose()) || this.ctx.cancelAsk())) {
-			this.#copyModeSequence.reset();
-			return true;
-		}
 		if (matches("app.navigation.back") || matches("app.navigation.forward")) {
 			this.#copyModeSequence.reset();
 			this.ctx.navigateMenuHistory(matches("app.navigation.back") ? -1 : 1);
+			return true;
+		}
+		if (matches("app.interrupt") && ((this.ctx.isShuttingDown && this.ctx.cancelPendingClose()) || this.ctx.cancelAsk())) {
+			this.#copyModeSequence.reset();
 			return true;
 		}
 		if (this.#chainLock && this.#composerFocused()) {
@@ -625,14 +1002,15 @@ export class InputController {
 			void this.cycleRoleModel("forward");
 			return true;
 		}
-		if (km.matches(key, "app.thinking.cycle")) {
+		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
 			this.cycleThinkingFromComposer();
 			return true;
 		}
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
-		// Visual mode; only then does Escape dismiss the current view.
-		if (km.matches(key, "app.navigation.dismiss") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
-			this.handleDismiss();
+		// Visual mode; only then is Esc the interrupt.
+		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
+			// A draft addressed to an agent drops its address first; the next Esc interrupts.
+			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 			return true;
 		}
 		if (km.matches(key, "app.interrupt")) {
@@ -675,15 +1053,13 @@ export class InputController {
 		const actions: [Keybinding, () => void][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
 			["app.session.new", () => void this.ctx.handleNewCommand()],
-			["app.session.tree", () => this.ctx.showTreeSelector()],
-			["app.session.fork", () => this.ctx.showUserMessageSelector()],
+			["app.session.tree", () => void this.ctx.showTreeSelector()],
+			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
 			["app.message.followUp", () => void this.handleFollowUp()],
 			["app.message.chain", () => this.#submitThroughChain()],
 			["app.repl.toggle", () => this.ctx.setReplTarget(this.ctx.replMode.toggle())],
 			["app.dictation.toggle", () => void this.ctx.handleDictationToggle()],
-			["app.live.mute", () => void this.ctx.handleLiveMute()],
-			["app.live.destination.cycle", () => this.ctx.handleLiveDestinationCycle()],
 			["app.settings.open", () => this.ctx.showSettingsSelector()],
 			["app.irc.viewer", () => this.ctx.showIrcViewer()],
 			["app.irc.traffic", () => this.ctx.showIrcViewer("traffic")],
@@ -732,7 +1108,13 @@ export class InputController {
 			return true;
 		}
 		if (act === "interrupt") {
-			this.handleCtrlC();
+			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleInterrupt({ confirmed: true });
+			return true;
+		}
+		if (act === CANCEL_COMPACTION_ACTION) {
+			if (!this.ctx.viewSession.cancelPendingColdCompaction?.()) return false;
+			this.ctx.syncComposerState();
 			return true;
 		}
 		// The viewing header: an ancestor crumb, or back to main.
@@ -793,7 +1175,7 @@ export class InputController {
 			return true;
 		}
 		if (km.matches(key, "app.tools.toggleVisibility")) {
-			this.toggleToolActivityVisibility();
+			this.cycleToolActivity();
 			return true;
 		}
 		if (km.matches(key, "app.display.reset")) {
@@ -812,99 +1194,224 @@ export class InputController {
 	}
 
 	/**
-	 * A paste into the composer: an empty bracketed paste is the terminal's cue that the clipboard
-	 * holds an image (#3601), explicit image or video paths attach (#3506), and a marker-sized
-	 * paste goes through the large-paste flow. Anything else is the composer's own paste. A submit
-	 * key sent in the same read as a menu-sized paste stages the paste before it submits.
+	 * A submit key sent in the same read as a menu-sized paste stages the paste before it
+	 * submits: nobody could have answered the menu in between.
 	 */
-	#onComposerInput(event: InputEvent): boolean {
-		if (event.type === "key") {
-			const pending = this.#pendingLargePaste;
-			if (
-				pending &&
-				event.key.afterPaste &&
-				event.key.raw !== "\n" &&
-				this.ctx.keybindings.matches(event.key, "tui.input.submit")
-			) {
-				this.#pendingLargePaste = undefined;
-				this.ctx.composer.insertTextAttachment(pending.text);
-			}
-			return false;
+	#stagePendingPaste(event: InputEvent): boolean {
+		const pending = this.#pendingLargePaste;
+		if (
+			pending &&
+			event.type === "key" &&
+			event.key.afterPaste &&
+			event.key.raw !== "\n" &&
+			this.ctx.keybindings.matches(event.key, "tui.input.submit")
+		) {
+			this.#pendingLargePaste = undefined;
+			this.ctx.composer.insertTextAttachment(pending.text);
 		}
-		if (event.type !== "paste") return false;
-		if (!this.#composerFocused() && !(this.ctx.approvalOwnsComposer && this.#composerTakesPaste())) return false;
-		const content = event.paste.text;
-		if (content.length === 0) {
+		return false;
+	}
+
+	async #recoverStagedRtfdText(pastedPath: string): Promise<string | undefined> {
+		try {
+			const fileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			if (fileUrls.length !== 1 || fileUrls[0] !== pastedPath) return undefined;
+			const text = await this.clipboard.readText();
+			if (text.length === 0) return undefined;
+			const currentFileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			return currentFileUrls.length === 1 && currentFileUrls[0] === pastedPath ? text : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	/**
+	 * A paste into the composer, however it got there (the terminal's bracketed paste, an
+	 * enhanced paste's text, a dialog or an extension handing one over): an empty one is the
+	 * terminal's cue that the clipboard holds an image (#3601), explicit image or video paths
+	 * attach (#3506), and a menu-sized one waits for the large-paste menu. Anything else is the
+	 * composer's own paste: typed, or collapsed into a text chip.
+	 */
+	#onComposerPaste(paste: PasteEvent): boolean {
+		const content = paste.text;
+		if (this.#handleComposerTextPaste(content, true)) return true;
+		if (!content) {
 			void this.handleImagePaste();
 			return true;
 		}
-		const paths = extractImagePastePathsFromText(content);
-		if (paths) {
-			void this.#trackImagePaste(
-				(async () => {
-					for (const path of paths) await this.handleImagePathPaste(path);
-				})(),
-			);
+		const pastedPaths =
+			process.platform === "darwin" && this.#clipboardIsTerminalLocal() && /\.rtfd["']?\s*$/i.test(content)
+				? extractPastePathsFromText(content)
+				: undefined;
+		if (
+			pastedPaths?.length === 1 &&
+			/\.rtfd$/i.test(pastedPaths[0]) &&
+			pastedPaths[0].startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
+		) {
+			const pastedPath = pastedPaths[0];
+			void this.#trackImagePaste(async () => {
+				const text = await this.#recoverStagedRtfdText(pastedPath);
+				this.#pasteIntoComposer(text ?? content);
+			});
 			return true;
 		}
-		const text = sanitizePaste(content);
-		if (!collapsesPaste(text)) return false;
-		const lineCount = text.split("\n").length;
-		if (!this.#largePasteOpensMenu(lineCount)) return this.handleLargePaste(text, lineCount);
-		// The menu opens once the rest of this read is in: a submit key sent with the paste takes it.
-		const pending = { text, lineCount };
-		this.#pendingLargePaste = pending;
-		queueMicrotask(() => {
-			if (this.#pendingLargePaste !== pending) return;
-			this.#pendingLargePaste = undefined;
-			void this.presentLargePasteMenu(text, lineCount);
-		});
+		const paths = extractImagePastePathsFromText(content);
+		if (!paths) return false;
+		if (paths.length === 1) void this.handleImagePathPaste(paths[0]!);
+		else void this.#pasteImageIntoFocus(sink => this.#pasteImagePaths(paths, sink), { holdUntilSettled: true });
 		return true;
 	}
 
+	/**
+	 * Holds key and paste input while an image paste is not yet in the draft (see
+	 * {@link #trackImagePaste}), and while a submission waits for the draft's attachments.
+	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
-		if (!this.#pasteQueues.size || (event.type !== "key" && event.type !== "paste")) return false;
-		const focus = this.ctx.shell.focused();
-		const queue = this.#pasteQueues.get(focus);
-		if (!queue) return false;
-		if (event.type === "key" &&
-			(this.ctx.keybindings.matches(event.key, "tui.select.cancel") || this.ctx.keybindings.matches(event.key, "app.interrupt"))) {
-			// A cancel must be able to retire a prompt even with a stalled clipboard bridge.
-			queue.events.length = 0;
-			return false;
+		if (event.type !== "key" && event.type !== "paste") return false;
+		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
+			const id = event.key.id;
+			if (id === "escape" || id === "ctrl+c") {
+				// Cancels the pastes that hold input: unloaded paths land as text, and held input
+				// (keys, bracketed and enhanced pastes alike) resumes.
+				for (const abort of this.#imagePasteAborts) abort.abort();
+				return true;
+			}
 		}
-		queue.events.push(event);
-		return true;
+		return this.#holdIfHeld(event);
 	};
 
-	#trackImagePaste<T>(paste: Promise<T>): Promise<T> {
-		const focus = this.ctx.shell.focused();
-		const queue = this.#pasteQueues.get(focus) ?? { pending: 0, failed: false, events: [] as InputEvent[] };
-		if (queue.pending === 0) this.#pasteQueues.set(focus, queue);
-		queue.pending++;
-		const settle = (failed: boolean): void => {
-			queue.failed ||= failed;
-			if (--queue.pending) return;
-			this.#pasteQueues.delete(focus);
-			for (const event of queue.events) {
-				if (this.ctx.shell.focused() !== focus || focus?.disposed) break;
-				// A failed clipboard read must not submit an empty answer or approve a tool.
-				if (queue.failed && event.type === "key" && (event.key.id === "enter" ||
-					this.ctx.keybindings.matches(event.key, "tui.input.submit") ||
-					this.ctx.keybindings.matches(event.key, "app.approval.approve"))) continue;
-				if (!this.#holdInput(event)) this.ctx.shell.input(event, { after: this.#holdInput });
+	/**
+	 * Hand a completed enhanced paste over now, or after the input held before it: it lands in
+	 * arrival order with keys, and reaches a protected paste's own dialog at once, as keys do. A
+	 * queued handover holds the composer's submissions, so a Send click waits until it is placed.
+	 */
+	#afterHeldInput(paste: () => void): void {
+		const handover = (): void => {
+			const reserved = this.#handoverReservations.get(handover);
+			this.#handoverReservations.delete(handover);
+			try {
+				paste();
+			} finally {
+				reserved?.();
 			}
 		};
-		paste.then(value => settle(value === false), () => settle(true));
-		return paste;
+		// Queued ahead of any submission still waiting: a Send click after it waits until it is placed.
+		const reserves = !this.ctx.composer.waitingForAttachments();
+		if (!this.#holdIfHeld(handover)) {
+			paste();
+			return;
+		}
+		if (reserves) this.#handoverReservations.set(handover, this.ctx.composer.reserveAttachments());
 	}
 
-	/** Escape dismisses a view. Only the interrupt binding or an explicit Stop cancels work. */
-	handleDismiss(): void {
+	/** Queue `entry` behind the held input when input is held (see {@link #holdInput}). */
+	#holdIfHeld(entry: InputEvent | (() => void)): boolean {
+		const composer = this.ctx.composer;
+		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
+		if (
+			this.#secretPastes === 0 &&
+			this.#imagePastes === 0 &&
+			!composer.waitingForAttachments() &&
+			this.#heldInput.length === 0
+		)
+			return false;
+		this.#heldInput.push(entry);
+		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
+			void composer.whenAttached().then(() => this.#replayHeldInput());
+		}
+		return true;
+	}
+
+	/**
+	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
+	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
+	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
+	 * cancels it through `hold.signal` and releases the hold.
+	 */
+	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
+		this.#imagePastes++;
+		let holding = true;
+		const abort = new AbortController();
+		this.#imagePasteAborts.add(abort);
+		const hold: PasteHold = {
+			release: () => {
+				if (!holding) return;
+				holding = false;
+				this.#imagePasteAborts.delete(abort);
+				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
+				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
+			},
+			signal: abort.signal,
+		};
+		abort.signal.addEventListener("abort", hold.release, { once: true });
+		const pasted = paste(hold);
+		pasted.then(hold.release, hold.release);
+		return pasted;
+	}
+
+	/**
+	 * Replay held input through the hooks after the hold, then the focus path; a new image paste
+	 * holds the rest again, as does a submission that waits for the draft's attachments.
+	 */
+	#replayHeldInput(): void {
+		const composer = this.ctx.composer;
+		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
+			// A handover that holds the submission was queued before it, and so was everything ahead of it: that
+			// prefix goes first, as the submission waits for the handover. Later input waits for the submission.
+			const aheadOfSubmit = this.#handoverReservations.size > 0;
+			if (!aheadOfSubmit && composer.waitingForAttachments()) {
+				void composer.whenAttached().then(() => this.#replayHeldInput());
+				return;
+			}
+			const held = this.#heldInput.shift()!;
+			if (typeof held === "function") {
+				held();
+				// A large paste opens its menu in a microtask: the input after it goes to that menu.
+				if (this.#pendingLargePaste) {
+					queueMicrotask(() => this.#replayHeldInput());
+					return;
+				}
+			} else this.ctx.shell.input(held, { after: this.#holdInput });
+		}
+	}
+
+	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
+	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
+		const confirmed = options?.confirmed === true;
+		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
+		// Cancel every overlapping test before any main-turn or side-channel action.
+		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
+			// One Esc cancels every advertised /mcp test and consumes the ownership;
+			// the next Esc must reach the actions below instead of being swallowed
+			// by a stale registration or grace timer.
+			const handlers = [...this.ctx.mcpTestEscapeHandlers];
+			this.ctx.mcpTestEscapeHandlers.clear();
+			for (const handler of handlers) handler();
+			return;
+		}
+
+		// Side-channel panels own Esc for cancellation or closing before
+		// loop mode, maintenance, or the underlying main turn.
+		// Active context maintenance owns Esc: compaction and retry backoff advertise
+		// "(esc to cancel)". Dispatch on live session state instead of
+		// swapping Esc handlers — interleaved start/end events used
+		// to clobber the single saved-handler slot (auto-compaction start
+		// → /compact → auto end → manual finally), leaving Esc wired to a
+		// stale no-op closure until restart.
+		//
+		// While a subagent is focused, Esc honors the advertised view action
+		// ("Esc returns to main") instead of cancelling maintenance —
+		// accidentally killing a focused subagent's compaction on the way out
+		// was #2819. The auto-maintenance loaders relabel their hint to match
+		// (see EventController). Main-session maintenance still owns Esc and
+		// stays cancellable from the main view (manual compaction is main-only).
 		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) {
 			return;
 		}
-		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgDismiss()) {
+		if (this.ctx.handleTangentEscape()) {
+			return;
+		}
+		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgCancel()) {
 			return;
 		}
 		if (this.ctx.hasActiveCleanse() && this.ctx.handleCleanseEscape()) {
@@ -913,18 +1420,101 @@ export class InputController {
 		if (this.ctx.dismissCommandReport()) {
 			return;
 		}
+		// Command output queued mid-turn is hidden, not dropped: it still enters the transcript at the settle.
+		if (this.ctx.dismissDeferredCommandOutput()) {
+			return;
+		}
 
+		if (!this.ctx.focusedAgentId) {
+			const viewSession = this.ctx.viewSession;
+			let aborted = false;
+			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
+				safeAbort("compaction", () => viewSession.abortCompaction());
+				aborted = true;
+			}
+			if (viewSession.isRetrying) {
+				const cancelRetry = (): void => safeAbort("retry", () => viewSession.abortRetry());
+				// A retry whose request already runs is the turn: cancelling it stops the turn, so it asks first.
+				if (viewSession.isRetryRequestInFlight) this.#confirmTurnStop(confirmed, cancelRetry);
+				else cancelRetry();
+				aborted = true;
+			}
+			if (aborted) return;
+		}
+
+		if (vocalizer.isSpeaking()) {
+			// Playback from the completed response can overlap the next agent
+			// turn. Silence it before interrupting any ongoing main-turn work.
+			vocalizer.clear();
+			this.ctx.lastEscapeTime = 0;
+			return;
+		}
+
+		if (this.ctx.loopModeEnabled) {
+			// Esc suspends the loop even mid-iteration: abort the live turn,
+			// then drop the captured prompt so the 800ms auto-resubmit never
+			// fires. Loop stays enabled (paused) — the next manual prompt
+			// resumes with a new body.
+			const pause = (): void => {
+				if (this.ctx.session.isStreaming) {
+					this.#abortStreamingTurn();
+				}
+				this.ctx.pauseLoop();
+				this.ctx.cancelPendingSubmission();
+				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
+				this.#restoreYieldCompactionOnStop();
+			};
+			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
+			else pause();
+			return;
+		}
 		if (this.ctx.focusedAgentId) {
 			void this.ctx.unfocusSession();
 			return;
 		}
-		if (
-			this.ctx.composer.text().trim() ||
-			this.ctx.session.isStreaming ||
-			this.ctx.working ||
-			this.ctx.session.isBashRunning ||
-			this.ctx.session.isEvalRunning
-		) {
+		// The run is paused and only outside work (background jobs, child agents,
+		// peer messages) can resume it; its row stays mounted, so this is checked
+		// before the loader's abort.
+		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
+		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.working !== "turn") return;
+				// A turn the model has not answered yet — not even its first reasoning token — is
+				// withdrawn rather than left as an empty reply: its prompt returns to the editor,
+				// as a cancelled submission would. Queued input comes back ahead of the abort, so
+				// the rewind's queue clear cannot drop it.
+				if (this.ctx.restoreUnstartedTurn(() => this.#withdrawQueuedMessages({ forInterrupt: true }))) return;
+				this.restoreQueuedMessagesToEditor({ abort: true });
+			});
+		} else if (this.ctx.session.isBashRunning) {
+			this.ctx.session.abortBash();
+		} else if (this.ctx.isBashMode) {
+			this.ctx.composer.setText("");
+			this.ctx.isBashMode = false;
+			this.ctx.updateEditorBorderColor();
+		} else if (this.ctx.session.isEvalRunning) {
+			this.ctx.session.abortEval();
+		} else if (this.ctx.isPythonMode) {
+			this.ctx.composer.setText("");
+			this.ctx.isPythonMode = false;
+			this.ctx.updateEditorBorderColor();
+		} else if (this.ctx.isBtwMode) {
+			this.ctx.composer.setText("");
+			this.ctx.isBtwMode = false;
+			this.ctx.updateEditorBorderColor();
+		} else if (awaitingAsyncWork) {
+			// End the wait: the run ends now. The jobs keep running; their results
+			// land in context for the next prompt instead of starting a turn.
+			void this.ctx.eventController.stopAwaitingAsyncWork();
+		} else if (this.ctx.session.isStreaming) {
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
+			});
+		} else if (this.ctx.cancelAsk()) {
+			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
+			this.ctx.lastEscapeTime = 0;
+		} else if (this.ctx.composer.text().trim()) {
+			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;
 		} else {
 			// Double-Escape with an empty editor runs the configured action:
@@ -932,11 +1522,11 @@ export class InputController {
 			const doubleEscapeAction = cfgDoubleEscapeAction.get(settings);
 			if (doubleEscapeAction !== "none") {
 				const now = Date.now();
-				if (now - this.ctx.lastEscapeTime < 500) {
+				if (now - this.ctx.lastEscapeTime < ESCAPE_GESTURE_MS) {
 					if (doubleEscapeAction === "tree") {
-						this.ctx.showTreeSelector();
+						void this.ctx.showTreeSelector();
 					} else {
-						this.ctx.showUserMessageSelector();
+						void this.ctx.showUserMessageSelector({ ignoreEscapeUntil: now + ESCAPE_GESTURE_MS });
 					}
 					this.ctx.lastEscapeTime = 0;
 				} else {
@@ -965,8 +1555,8 @@ export class InputController {
 	#onDraftChange(text: string): void {
 		if (text === this.#draftText) return;
 		const wasComposing = (this.#draftText ?? "").trim() !== "";
+		const wasExcluded = excludedShellRun(this.#draftText ?? "");
 		this.#draftText = text;
-		this.ctx.noteLiveComposerActivity();
 		// Typing signals an imminent turn; refresh the API connection now so
 		// the handshake overlaps composition instead of delaying the send.
 		if (text) this.ctx.session.prewarmModelConnection();
@@ -984,6 +1574,9 @@ export class InputController {
 			wasBtwMode !== this.ctx.isBtwMode
 		) {
 			this.ctx.updateEditorBorderColor();
+		} else if ((this.ctx.isBashMode || this.ctx.isPythonMode) && wasExcluded !== excludedShellRun(text)) {
+			// `!` ↔ `!!` (or `$` ↔ `$$`) keeps the mode but flips whether its run reaches the model.
+			this.ctx.syncComposerState();
 		}
 	}
 
@@ -997,7 +1590,7 @@ export class InputController {
 				this.handleCtrlC();
 				return true;
 			case "app.navigation.dismiss":
-				this.handleDismiss();
+				if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 				return true;
 			case "app.agent.menu":
 				if (!this.ctx.isTeardownCommitted && (!this.#composerFocused() || this.#chainLock))
@@ -1031,7 +1624,7 @@ export class InputController {
 				this.toggleToolOutputExpansion();
 				return true;
 			case "app.tools.toggleVisibility":
-				this.toggleToolActivityVisibility();
+				this.cycleToolActivity();
 				return true;
 			case "app.message.followUp":
 				void this.handleFollowUp();
@@ -1109,12 +1702,6 @@ export class InputController {
 			case "app.live.toggle":
 				void this.ctx.handleLiveCommand();
 				return true;
-			case "app.live.mute":
-				void this.ctx.handleLiveMute();
-				return true;
-			case "app.live.destination.cycle":
-				void this.ctx.handleLiveDestinationCycle();
-				return true;
 			case "app.sidebar.toggle":
 				this.ctx.sidePanel.toggleFocus();
 				return true;
@@ -1185,20 +1772,41 @@ export class InputController {
 
 	#setupEnhancedPaste(): void {
 		if (!this.#enhancedPaste) {
+			// A completed paste is handed over in arrival order with held keys (see {@link #afterHeldInput}).
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
-				pasteText: text => this.#pasteTextIntoFocus(text),
-				pasteImage: image =>
-					this.#pasteImageIntoFocus(sink =>
-						sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`),
+				pasteText: text => this.#afterHeldInput(() => this.#pasteTextIntoFocus(text)),
+				pasteImage: (image, mimeType) =>
+					this.#afterHeldInput(
+						() =>
+							void this.#pasteImageIntoFocus(sink =>
+								sink.attach(image, `Unsupported pasted image format: ${mimeType}`),
+							),
 					),
 				// Styled text goes where images do: the composer, or a prompt that takes them.
 				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
-				pasteHtml: html => this.#pasteHtml(html),
+				pasteHtml: html => this.#afterHeldInput(() => void this.#pasteHtml(html)),
+				acceptsRichText: () => this.#composerTakesPaste(),
+				pasteRichText: json =>
+					this.#afterHeldInput(() => {
+						if (!this.#composerTakesPaste()) return;
+						const rich = decodeRichTextJson(json);
+						if (rich !== undefined) void this.#pasteClipboardDocument(rich);
+					}),
 				showStatus: message => this.ctx.showStatus(message),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
-					void this.handleImagePaste();
+					// Read the clipboard now: a copy made before the queued placement runs must not replace it.
+					const clipboard = this.#snapshotClipboard();
+					// A Send click waits until the read content is placed, not only until the handover runs.
+					const composer = this.ctx.composer;
+					const reserved =
+						this.#composerTakesPaste() && !composer.waitingForAttachments()
+							? composer.reserveAttachments()
+							: undefined;
+					this.#afterHeldInput(
+						() => void this.#trackImagePaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
+					);
 					return true;
 				},
 			});
@@ -1220,42 +1828,74 @@ export class InputController {
 		this.#enhancedPaste?.enable();
 	}
 
-	/** Enforce the deleted-chip contract at submit time: images whose inline token was removed
-	 *  from the draft are dropped, and surviving markers are renumbered to the dense 1..K the
-	 *  positional `[Image #N] ↔ images[N-1]` mapping requires. Returns the rewritten text. */
-	#compactDraftImages(text: string): string {
-		const { pendingImages, pendingImageLinks } = this.ctx.composer;
-		const compacted = compactImageMarkers(text, pendingImages.length);
-		if (!compacted) return text;
-		this.#setPendingImages(
-			compacted.keep.map(i => pendingImages[i]!),
-			compacted.keep.map(i => pendingImageLinks[i]),
-		);
-		return compacted.text.trim();
+	/** Capture a draft and densely index only the images kept in its document. */
+	#captureDraft(text: string, richText?: readonly RichTextPart[], literal = false) {
+		const { pendingImages, pendingImageLinks, pendingAudios, pendingAudioLinks } = this.ctx.composer;
+		const obfuscator = this.ctx.session.obfuscator;
+		if (obfuscator?.obfuscates()) {
+			richText = obfuscateRichText(richText ?? text, obfuscator);
+			text = literal ? richTextToLlmText(richText).trimStart() : richTextToLlmText(richText).trim();
+		}
+		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
+		if (compacted) {
+			richText = compacted.richText;
+			text = literal ? richTextToLlmText(richText).trimStart() : richTextToLlmText(richText).trim();
+		}
+		const compactedAudios = richText ? compactAudioAtoms(richText, pendingAudios.length) : null;
+		if (compactedAudios) {
+			richText = compactedAudios.richText;
+			text = literal ? richTextToLlmText(richText).trimStart() : richTextToLlmText(richText).trim();
+		}
+		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
+		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];
+		const audios = compactedAudios ? compactedAudios.keep.map(i => pendingAudios[i]!) : [...pendingAudios];
+		const audioLinks = compactedAudios ? compactedAudios.keep.map(i => pendingAudioLinks[i]) : [...pendingAudioLinks];
+		return {
+			text,
+			richText,
+			images: images.length ? images : undefined,
+			imageLinks: imageLinks.length ? imageLinks : undefined,
+			audios: audios.length ? audios : undefined,
+			audioLinks: audioLinks.length ? audioLinks : undefined,
+		};
 	}
 
-	#dropSubmittedPending(images: ImageContent[] | undefined): void {
-		if (!images?.length) return;
+	#dropSubmittedPending(images: ImageContent[] | undefined, audios?: AudioContent[]): void {
 		const composer = this.ctx.composer;
-		// Drop the snapshot only while it is still the live prefix: attachments
-		// added while the handler was pending stay in place, renumbered from #1.
-		if (!images.every((image, index) => composer.pendingImages[index] === image)) return;
-		const newerDraft = composer.expandedText();
-		composer.pendingImages.splice(0, images.length);
-		composer.pendingImageLinks.splice(0, images.length);
-		const renumbered = shiftImageMarkers(newerDraft, -images.length);
-		if (renumbered !== newerDraft) composer.setCollapsedText(renumbered);
+		if (images?.length && images.every((image, index) => composer.pendingImages[index] === image)) {
+			composer.setRichText(
+				shiftImageAtoms(composer.richText(), -images.length),
+				composer.pendingImages.slice(images.length),
+				composer.pendingImageLinks.slice(images.length),
+			);
+		}
+		if (audios?.length && audios.every((audio, index) => composer.pendingAudios[index] === audio)) {
+			composer.pendingAudios.splice(0, audios.length);
+			composer.pendingAudioLinks.splice(0, audios.length);
+			const shifted = shiftAudioAtoms(composer.richText(), -audios.length);
+			composer.setRichText(shifted);
+		}
 	}
 
 	async #runInputHandlers(
 		text: string,
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-	): Promise<{ text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] } | undefined> {
+		richText?: readonly RichTextPart[],
+	): Promise<
+		| {
+				text: string;
+				images?: ImageContent[];
+				imageLinks?: (string | undefined)[];
+				richText?: readonly RichTextPart[];
+		  }
+		| undefined
+	> {
 		const session = this.ctx.session;
 		const sessionManager = this.ctx.sessionManager;
 		const isCurrent = session.captureSubmissionGuard();
-		const result = await session.extensionRunner?.emitInput(text, images, "interactive");
+		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
+		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
 		if (
 			this.ctx.session !== session ||
 			this.ctx.sessionManager !== sessionManager ||
@@ -1264,7 +1904,11 @@ export class InputController {
 		)
 			return undefined;
 		if (result?.handled) return undefined;
-		if (result?.text !== undefined) text = result.text.trim();
+		if (result?.text !== undefined && result.text !== masked) {
+			text = result.text.trim();
+			// Extension input hooks still exchange provider-style media references.
+			richText = images?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
+		}
 		if (result?.images !== undefined) {
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, sessionManager);
@@ -1276,672 +1920,13 @@ export class InputController {
 			)
 				return undefined;
 		}
-		if (!text && !images?.length) return undefined;
-		return { text, images, imageLinks };
+		if (!text && !images?.length && !richText?.length) return undefined;
+		return { text, images, imageLinks, richText };
 	}
 
-	setupEditorSubmitHandler(): void {
-		const submit = async (text: string, commandActor?: ControlActor) => {
-			const deferred = currentDeferredDraft() !== undefined;
-			if (!isDeferredSubmissionActive()) return;
-			// A timer owns no real Enter gesture or live-call speech admission.
-			const forceChain = !deferred && this.#chainNextSubmit;
-			const toRepl = !deferred && this.#replNextSubmit;
-			if (!deferred) {
-				this.#chainNextSubmit = false;
-				this.#replNextSubmit = false;
-			}
-			if (toRepl && this.ctx.replMode.active && !isReplBypass(text) && text.trim()) {
-				await this.#runReplCell(text);
-				return;
-			}
-			const submittedText = text;
-			// Text entered after the submitted draft belongs to the next submission.
-			const draftText = this.ctx.composer.text();
-			const armed = deferred ? undefined : this.#armedBareCommand;
-			if (!deferred) this.#armedBareCommand = undefined;
-			const armedBareCommand =
-				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
-			// Notices and deferred input stay literal until their own submission is interpreted.
-			const command = parseSlashCommand(text.trimStart());
-			const commandName = command?.name;
-			const literalInput = commandName === "notice" || commandName === "defer";
-			text = literalInput ? text.trimStart() : this.#compactDraftImages(text.trim());
-			const hasPendingImages = this.ctx.composer.pendingImages.length > 0;
-			if (!literalInput && (!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) && text) {
-				text = expandEmoticons(text);
-			}
-			const warnedSlashText = deferred ? undefined : this.#unknownSlashWarned;
-			if (!deferred) this.#unknownSlashWarned = undefined;
-			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
-			const btwQuestion = literalInput ? undefined : parseBtwShortcutInput(text);
-			if (btwQuestion) text = `/btw ${btwQuestion}`;
-
-			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
-			// Enter does nothing); commands and shell drafts run as usual.
-			if (
-				this.ctx.isBtwFocused &&
-				!text.startsWith("/") &&
-				!text.startsWith("!") &&
-				parseReplEvalInput(text, this.ctx.session.extensionRunner?.getEvalBackendAliases()) === undefined
-			) {
-				if (text) await this.#submitBtwFollowUp(text);
-				return;
-			}
-
-			// Focused chat stays with its agent unless main owns an approval draft.
-			if (!deferred && this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-				if (this.ctx.liveCallActive && !this.ctx.discardLiveSpeech()) {
-					this.#holdForLiveHandoff(text);
-					return;
-				}
-				await this.#submitToFocusedSession(text, "steer", commandActor);
-				return;
-			}
-
-			// Empty submit while streaming with queued (or live-steered) messages:
-			// abort the active turn and let the post-unwind drain deliver the
-			// agent-core queue.
-			if (!text && !hasPendingImages && this.ctx.session.isStreaming) {
-				if (this.ctx.session.hasInterruptibleInput) {
-					const aborting = this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
-					await aborting;
-					this.ctx.updatePendingMessagesDisplay();
-				}
-				return;
-			}
-
-			if (!text && !hasPendingImages) return;
-
-			// Continue shortcuts: "." or "c" resume the agent without a visible user
-			// message, interrupting a running turn (see AgentSession.resume). During a
-			// /guided-goal interview "c" is a plausible answer (e.g. option C), so it is
-			// sent as a normal reply there.
-			if (text === "." || (text === "c" && !this.ctx.isGuidedGoalInterviewActive())) {
-				if (this.ctx.onInputCallback) {
-					this.#clearDraft();
-					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
-				} else if (this.ctx.session.isStreaming) {
-					// The input loop is parked on the running turn's prompt; resume here.
-					this.#clearDraft();
-					try {
-						await this.ctx.session.resume();
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
-				}
-				return;
-			}
-
-			// Live call: Enter is the operator's own handoff and may address the voice agent
-			// instead of, or alongside, the main agent. Harness commands (`/`, `!`, `$`) stay
-			// with the harness, but still consume the speech dictated into them; image drafts
-			// always reach the main agent.
-			let liveRoute: LiveSubmitRoute = "primary";
-			if (!deferred && this.ctx.liveCallActive) {
-				// `$` is a harness command only when it parses as REPL input; `$HOME` stays prose.
-				const harnessCommand =
-					/^[/!]/.test(text) ||
-					parseReplEvalInput(text, this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined;
-				if (harnessCommand) {
-					if (!this.ctx.discardLiveSpeech()) liveRoute = "held";
-				} else {
-					liveRoute = this.ctx.routeLiveSubmit(text, { hasImages: hasPendingImages });
-				}
-			}
-			if (liveRoute === "held") {
-				this.#holdForLiveHandoff(text);
-				return;
-			}
-			if (liveRoute === "voice") {
-				this.ctx.composer.addToHistory(text);
-				this.#clearDraft();
-				return;
-			}
-
-			const runner = this.ctx.session.extensionRunner;
-			let inputImages =
-				this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
-			let inputImageLinks =
-				this.ctx.composer.pendingImageLinks.length > 0 ? [...this.ctx.composer.pendingImageLinks] : undefined;
-			let hasInputImages = (inputImages?.length ?? 0) > 0;
-			const submittedImages = inputImages;
-
-			// Cancellation must reach the scheduler while an earlier deferred hook is held.
-			// Do not replace its barrier: ordinary Enter/follow-up input still waits for that hook.
-			if (!cancelsDeferredInput(command)) {
-				// Hooks share submission order with the follow-up key. Keep the fork's
-				// admission guard across the wait so cancelled or replaced input stays stale.
-				const session = this.ctx.session;
-				const isCurrent = session.captureSubmissionGuard();
-				const earlier = this.#submissionHookOrder;
-				const hooksDone = Promise.withResolvers<void>();
-				this.#submissionHookOrder = hooksDone.promise;
-				try {
-					await earlier;
-					if (this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive()) return;
-					if (session.hasPendingDeferredExtensions) {
-						await session.loadDeferredExtensions();
-						if (this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive()) return;
-					}
-					if (!literalInput && runner?.hasHandlers("input")) {
-						const input = await this.#runInputHandlers(text, inputImages, inputImageLinks);
-						if (this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive()) return;
-						if (!input) {
-							// Only submitted attachments are dropped; later typing owns its draft.
-							this.#dropSubmittedPending(inputImages);
-							return;
-						}
-						({ text, images: inputImages, imageLinks: inputImageLinks } = input);
-						hasInputImages = (inputImages?.length ?? 0) > 0;
-					}
-				} finally {
-					hooksDone.resolve();
-				}
-			}
-			const submittedMode = parseSlashCommand(text)?.name;
-			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
-			if (draftDetached) this.#dropSubmittedPending(submittedImages);
-
-			if (!text && !hasInputImages) return;
-			// Input hooks have settled what the main agent receives; share that, not the raw draft.
-
-			const queueBody = parseQueueShorthand(text);
-			if (queueBody !== undefined) {
-				const accepted = await this.#queueForYield(queueBody, {
-					typedText: submittedText,
-					historyText: !deferred && this.ctx.liveCallActive ? undefined : text,
-					images: inputImages,
-					imageLinks: inputImageLinks,
-					live: !deferred && this.ctx.liveCallActive,
-				});
-				if (accepted.length > 0 && !deferred && this.ctx.liveCallActive) {
-					this.ctx.composer.addToHistory(accepted.join("\n\n"));
-				}
-				return;
-			}
-
-			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
-			if (bareSlashCommand?.confirm) {
-				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
-				this.ctx.composer.setText(text);
-				this.ctx.showStatus(
-					translate("overlays.input_controller.confirm_command", {
-						command: `${bareSlashCommand.command}`,
-						text: `${text}`,
-					}),
-				);
-				if (forceChain) this.#chainNextSubmit = true;
-				return;
-			}
-			if (bareSlashCommand) text = bareSlashCommand.command;
-
-			// Check the submitted top-level command before a built-in can rewrite its prompt.
-			// Confirmation is valid for only the next submission, even when it returns early.
-			const unknownSlash =
-				text !== warnedSlashText &&
-				!this.ctx.collabGuest &&
-				text.startsWith("/") &&
-				!this.ctx.isKnownSlashCommand(text) &&
-				!isKnownSkillCommand(this.ctx, text)
-					? findUnknownSlashCommand(text, this.ctx.slashCommandNames)
-					: undefined;
-			if (unknownSlash) {
-				this.#unknownSlashWarned = text;
-				const newerDraft = Boolean(this.ctx.composer.text());
-				this.#showUnknownSlashWarning(unknownSlash, newerDraft ? undefined : "Enter");
-				if (newerDraft) {
-					// An input hook may have awaited while the operator started a new draft.
-					this.ctx.composer.addToHistory(text);
-				} else {
-					if (!this.ctx.composer.restoreSubmittedDraft()) this.ctx.composer.setCollapsedText(text);
-				}
-				if (forceChain) this.#chainNextSubmit = true;
-				return;
-			}
-			// Handle built-in slash commands
-			if (text) {
-				this.#recordSlashCommandUsage(text);
-				const input =
-					(inputImages?.length ?? 0) > 0 || (inputImageLinks?.length ?? 0) > 0
-						? { images: inputImages, imageLinks: inputImageLinks }
-						: undefined;
-				let slashResult: string | boolean;
-				try {
-					slashResult = await executeBuiltinSlashCommand(
-						text,
-						{ ctx: this.ctx, input, draftDetached, typedText: submittedText },
-						commandActor,
-					);
-				} catch (error) {
-					if (!isDeferredSubmissionActive()) return;
-					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
-					// this caller — the one that took the draft's images out of the
-					// editor before dispatch — restores the submission and reports
-					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
-					if (!draftDetached) throw error;
-					restoreDetachedDraft(this.ctx.composer, text, inputImages, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					return;
-				}
-				if (!isDeferredSubmissionActive()) return;
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls
-					// "/loop 10 fix bug" rather than just "fix bug".
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
-				}
-			}
-
-			// Collab guest: prompts execute on the host; local slash/skill/bash/
-			// python execution is host-only (builtins are gated inside
-			// executeBuiltinSlashCommand, which already consumed allowed ones).
-			if (this.ctx.collabGuest) {
-				if (text.startsWith("/")) {
-					this.ctx.showStatus(
-						translate("overlays.input_controller.command_host_only", { value: `${text.split(/\s+/, 1)[0]}` }),
-					);
-					this.ctx.composer.setText(deferred ? text : "");
-					return;
-				}
-				if (
-					text.startsWith("!") ||
-					parseReplEvalInput(text, this.ctx.session.extensionRunner?.getEvalBackendAliases())
-				) {
-					this.ctx.showStatus(translate("overlays.input_controller.execution_host_only"));
-					this.ctx.composer.setText(deferred ? text : "");
-					return;
-				}
-				if (this.ctx.collabGuest.readOnly) {
-					// Keep the typed text: the prompt was not consumed.
-					this.ctx.showStatus(translate("overlays.input_controller.collab_read_only"));
-					if (deferred) this.ctx.composer.setText(text);
-					return;
-				}
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#clearDraft(text);
-				// No local render: the prompt comes back from the host as a
-				// collab-prompt event/entry and renders with the author badge.
-				this.ctx.collabGuest.sendPrompt(text, images);
-				return;
-			}
-
-			// `side: true` file commands answer as a /btw side question: off the
-			// transcript and runnable mid-turn, so they never steer the running work.
-			// The side question carries text only, so the submitted attachments drop.
-			if (
-				await this.#runSideFileCommand(text, {
-					detach: () => this.#detachSideSubmission(draftText, submittedImages),
-					restore: () => this.#restoreResetSubmission(submittedText),
-				})
-			) {
-				return;
-			}
-
-			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
-			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
-			// During compaction, queue immediately so bash/python/loop-mode branches do
-			// not consume the skill before the compaction-resume path re-parses it.
-			if (text && isKnownSkillCommand(this.ctx, text)) {
-				// Capture here too: this branch's own early returns below would
-				// otherwise skip the non-skill capture further down.
-				if (this.ctx.loopModeEnabled) {
-					this.ctx.setLoopPrompt(text);
-				}
-				if (this.ctx.session.isCompacting) {
-					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-					this.ctx.queueCompactionMessage(text, "steer", images);
-					return;
-				}
-				const handled = await this.#invokeSkillCommand(
-					text,
-					"steer",
-					inputImages,
-					inputImageLinks,
-					false,
-					deferred ? undefined : this.#reserveLiveEntryId(),
-				);
-				if (!isDeferredSubmissionActive()) return;
-				if (handled) {
-					// The dispatch above ran the turn inline without resolving the input
-					// callback, so nothing re-enters `getUserInput` to arm the next
-					// iteration. Arm it here, now that the turn has settled.
-					if (this.ctx.loopModeEnabled) {
-						this.ctx.armLoopAutoSubmit();
-					}
-					return;
-				}
-			}
-
-			// Handle bash command (! for normal, !! for excluded from context)
-			if (text.startsWith("!")) {
-				const isExcluded = text.startsWith("!!");
-				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
-				if (command) {
-					if (this.ctx.session.isBashRunning) {
-						this.ctx.showWarning(
-							translate("overlays.input_controller.bash_running", {
-								appKey: `${actionKey("app.interrupt", this.ctx.keybindings)}`,
-							}),
-						);
-						this.ctx.composer.setText(text);
-						return;
-					}
-					this.ctx.composer.addToHistory(text);
-					await this.ctx.handleBashCommand(command, isExcluded);
-					this.ctx.isBashMode = false;
-					this.ctx.updateEditorBorderColor();
-					return;
-				}
-			}
-
-			// Handle generic user eval commands for built-ins and registered aliases.
-			const evalCommand = parseReplEvalInput(text, runner?.getEvalBackendAliases());
-			if (evalCommand) {
-				if (this.ctx.session.isEvalLanguageRunning(evalCommand.language)) {
-					this.ctx.showWarning(
-						translate("overlays.input_controller.kernel_busy", {
-							language: `${evalCommand.language}`,
-							appKey: `${actionKey("app.interrupt", this.ctx.keybindings)}`,
-						}),
-					);
-					this.ctx.composer.setText(text);
-					return;
-				}
-				this.ctx.composer.addToHistory(text);
-				this.#clearDraft();
-				await this.ctx.handleEvalCommand(
-					evalCommand.language,
-					evalCommand.code,
-					evalCommand.excludeFromContext,
-					evalCommand.reset,
-					evalCommand.alias,
-				);
-				this.ctx.isPythonMode = false;
-				this.ctx.updateEditorBorderColor();
-				return;
-			}
-
-			// Queue input during compaction
-			if (this.ctx.session.isCompacting) {
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				const heldMention = this.#mentionDispatch(submittedText);
-				this.ctx.queueCompactionMessage(
-					text,
-					"steer",
-					images,
-					heldMention && {
-						onDispatched: heldMention.onPromptDispatched,
-						excludeFileMentions: heldMention.excludeFileMentions,
-					},
-				);
-				// An inline `/loop` body queued here arms the loop only when it is
-				// an actual model prompt. Skill/bash/python bodies never reach this
-				// branch, but an extension-command body would otherwise be retained
-				// as loopPrompt while the drain executes it locally — and idle
-				// submissions never arm commands.
-				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text)) this.ctx.setLoopPrompt(text);
-				return;
-			}
-
-			// Extension commands are local actions. Execute them before the normal
-			// submission path creates an optimistic user message; otherwise a
-			// consumed command remains rendered like a prompt sent to the model.
-			if (this.#isLocalExtensionCommand(text)) {
-				this.#clearDraft(text);
-				try {
-					await this.ctx.session.prompt(text, { images: inputImages, ...(commandActor && { commandActor }) });
-				} catch (error) {
-					// Restore the snapshot only when nothing newer was attached
-					// while the command ran; otherwise the newer draft wins.
-					if (inputImages && inputImages.length > 0 && this.ctx.composer.pendingImages.length === 0) {
-						this.#setPendingImages(
-							[...inputImages],
-							inputImageLinks ? [...inputImageLinks] : inputImages.map(() => undefined),
-						);
-					}
-					this.ctx.composer.setCollapsedText(text);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				return;
-			}
-
-			// Post-processing chain: only plain prompts reach here. The typed text
-			// stays in history so Up recalls what was written, not the rewrite.
-			const typedText = text;
-			if (forceChain || (isSettingsInitialized() && cfgChainingAuto.get(settings))) {
-				this.ctx.composer.chainLocked = true;
-				try {
-					const outcome = await this.#applyPostProcessingChain(text);
-					if (!isDeferredSubmissionActive()) return;
-					if (!outcome.send) {
-						if (inputImages && inputImages.length > 0) {
-							this.#setPendingImages(inputImages, inputImageLinks);
-						}
-						if (outcome.text === typedText && this.ctx.composer.restoreSubmittedDraft()) {
-							// An untouched draft comes back as displayed, large pastes still collapsed.
-						} else {
-							// A later step failed: Up still recalls what was typed, and a large rewrite
-							// shows collapsed.
-							this.ctx.composer.addToHistory(typedText);
-							if (outcome.text.length > CHAIN_DISPLAY_COLLAPSE_CHARS) {
-								this.ctx.composer.setText("");
-								this.ctx.composer.insertTextAttachment(outcome.text);
-							} else {
-								this.ctx.composer.setCollapsedText(outcome.text);
-							}
-						}
-						return;
-					}
-					text = outcome.text;
-				} finally {
-					this.ctx.composer.clearSubmittedDraft();
-					runWithoutDetachedDraft(() => this.#releaseChainComposer());
-				}
-			}
-			// The submitted-draft snapshot served the live hold and the chain; it holds paste
-			// payloads, so release it once the prompt is on its way.
-			this.ctx.composer.clearSubmittedDraft();
-			// Only the prompt about to reach the main agent, after hooks and the chain.
-			const liveEntryId = deferred ? undefined : this.#reserveLiveEntryId();
-
-			// Recipients come from what she typed: a hook, the chain or a prompt-returning command adds none.
-			// They are DMed only once the session actually dispatches this prompt (live or queued).
-			const mention = this.#mentionDispatch(submittedText);
-			// If streaming, use prompt() with steer behavior
-			// This handles extension commands (execute immediately), prompt template expansion, and queueing
-			if (this.ctx.session.isStreaming) {
-				this.ctx.composer.addToHistory(!deferred && this.ctx.liveCallActive ? text : typedText);
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#setPendingImages([]);
-				// Record the signature so the queued message's eventual delivery
-				// (a user-role `message_start` event) leaves any draft the user has
-				// typed since queuing intact. Same protection as #783, applied to
-				// the streaming/queue path.
-				const live = this.#liveDispatch(liveEntryId);
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() =>
-							this.ctx.session.prompt(text, {
-								streamingBehavior: "steer",
-								images,
-								...(commandActor && { commandActor }),
-								...(mention && {
-									onPromptDispatched: mention.onPromptDispatched,
-									excludeFileMentions: mention.excludeFileMentions,
-								}),
-								...live.options,
-							}),
-						{ imageCount: images?.length ?? 0 },
-					);
-					live.settle(forwarded);
-					// An inline `/loop` body arms the loop only after dispatch
-					// confirms it was forwarded: arming before the await would
-					// retain a body whose dispatch rejects, resubmitting a failed
-					// prompt after every yield. A rejection leaves prior loop
-					// state untouched, so the previous body (if any) survives.
-					if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
-				} catch (error) {
-					live.settle(false);
-					this.#restoreRejectedPrompt(text, images, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				this.ctx.updatePendingMessagesDisplay();
-				return;
-			}
-			// Normal message submission
-			// While loop mode is on, an idle user-typed prompt becomes the new loop
-			// prompt that auto-resubmits after each yield. This arms synchronously,
-			// before any await: arming after a turn-length dispatch would race the
-			// reschedule timer and strand the waiter. Non-forward outcomes (local
-			// consume, rejection) park the loop at their own dispatch sites, so a
-			// failed body degrades to idle instead of looping errors.
-			if (this.ctx.loopModeEnabled) {
-				this.ctx.setLoopPrompt(text);
-			}
-			// First, move any pending bash components to chat
-			this.ctx.flushPendingExecRuns();
-
-			if (this.ctx.onInputCallback) {
-				// Include any pending images from clipboard paste
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#setPendingImages([]);
-
-				// Render user message immediately, then let session events catch up.
-				// Tag the submission as "steer": this is a normal Enter the controller
-				// believed was idle, but a background turn can start in the gap before
-				// `submitInteractiveInput` dispatches it. Steering matches the
-				// streaming-branch Enter (above) and keeps the message from throwing
-				// AgentBusyError on that race.
-				const submission = this.ctx.startPendingSubmission(
-					{
-						text,
-						images,
-						imageLinks: inputImageLinks,
-						streamingBehavior: "steer",
-						entryId: liveEntryId,
-						...(mention && {
-							onPromptDispatched: mention.onPromptDispatched,
-							excludeFileMentions: mention.excludeFileMentions,
-						}),
-					},
-					{ clearEditor: false },
-				);
-				if (commandActor) submission.commandActor = commandActor;
-				const consumed = waitForDeferredInput(submission);
-				this.ctx.onInputCallback(submission);
-				await consumed;
-			} else {
-				// No input waiter: the main loop is between turns (post-turn
-				// epilogue, retry backoff, or a scheduled continue) with the agent
-				// momentarily idle. The editor already cleared itself on Enter, so
-				// falling through here would silently swallow the message. Submit a
-				// real prompt directly; if a background turn starts in the gap,
-				// `streamingBehavior: "steer"` preserves the typed-message queueing
-				// semantics instead of throwing AgentBusyError.
-				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
-				this.#setPendingImages([]);
-				const live = this.#liveDispatch(liveEntryId);
-				try {
-					const forwarded = await this.ctx.withLocalSubmission(
-						text,
-						() =>
-							this.ctx.session.prompt(text, {
-								streamingBehavior: "steer",
-								images,
-								...(commandActor && { commandActor }),
-								...(mention && {
-									onPromptDispatched: mention.onPromptDispatched,
-									excludeFileMentions: mention.excludeFileMentions,
-								}),
-								...live.options,
-							}),
-						{
-							imageCount: images?.length ?? 0,
-						},
-					);
-					live.settle(forwarded);
-					// The idle block above already armed this body synchronously.
-					// A locally-consumed dispatch starts no turn: park the armed
-					// loop instead of resubmitting a local action on next idle.
-					if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				} catch (error) {
-					live.settle(false);
-					this.#restoreRejectedPrompt(text, images, inputImageLinks);
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-					// Dispatch rejected after the body was armed: park it so the
-					// failed prompt is not resubmitted on next idle.
-					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
-				}
-				this.ctx.updatePendingMessagesDisplay();
-			}
-			this.ctx.composer.addToHistory(!deferred && this.ctx.liveCallActive ? text : typedText);
-		};
-		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
-		// expansion, `/queue`, mode commands), the same as for the follow-up key.
-		this.ctx.composer.onSubmit = (text, commandActor?: ControlActor) =>
-			this.#trackSubmission(text, value => submit(value, commandActor));
-	}
-
-	/** A voice handoff of the draft's speech landed as the operator submitted: put the draft back
-	 *  (submit already emptied the composer) for review instead of sending it twice. */
-	#holdForLiveHandoff(text: string): void {
-		// The draft as displayed, spoken spans included, so the landing handoff can still remove
-		// its speech from it.
-		if (!this.ctx.composer.restoreSubmittedDraft()) this.ctx.composer.setCollapsedText(text);
-		this.ctx.showStatus(translate("overlays.input_controller.voice_handoff_hold"));
-	}
-
-	/** Release a live entry id whose message never reached the session; no-op outside a live call. */
-	#releaseLiveEntryId(entryId: string | undefined): void {
-		if (entryId !== undefined) this.ctx.sessionManager.releaseEntryId(entryId);
-	}
-
-	/**
-	 * Prompt options carrying a reserved live entry id, plus its settlement: the id is released
-	 * unless the session admitted the message and forwarded it. Empty options outside a live call.
-	 */
-	#liveDispatch(entryId: string | undefined): {
-		options: { entryId?: string; onPromptAdmitted?: () => void };
-		settle(forwarded: boolean): void;
-	} {
-		if (entryId === undefined) return { options: {}, settle: () => {} };
-		let admitted = false;
-		return {
-			options: {
-				entryId,
-				onPromptAdmitted: () => {
-					admitted = true;
-				},
-			},
-			settle: forwarded => {
-				if (!admitted || !forwarded) this.#releaseLiveEntryId(entryId);
-			},
-		};
-	}
-
-	/**
-	 * During a live call, reserve the session entry id of a message about to reach the main agent
-	 * and share it with the voice agent, which speaks that message's answer when the destination is
-	 * `both`. Undefined outside a call. Callers release the id if the message is never admitted.
-	 */
-	#reserveLiveEntryId(): string | undefined {
-		if (!this.ctx.liveCallActive) return undefined;
-		const entryId = this.ctx.sessionManager.reserveEntryId();
-		this.ctx.shareLiveSubmit(entryId);
-		return entryId;
-	}
-
-	/** Chain keybinding: submit the composer through the active chain once. */
 	/**
 	 * Run one REPL cell in the selected kernel. The code keeps its indentation;
-	 * local execution stays host-only in collab and consumes dictated speech.
+	 * local execution stays host-only in collab.
 	 */
 	async #runReplCell(code: string): Promise<void> {
 		const target = this.ctx.replMode.target;
@@ -1950,10 +1935,6 @@ export class InputController {
 		if (this.ctx.collabGuest) {
 			this.ctx.showStatus(translate("overlays.input_controller.execution_host_only"));
 			restore();
-			return;
-		}
-		if (this.ctx.liveCallActive && !this.ctx.discardLiveSpeech()) {
-			this.#holdForLiveHandoff(code);
 			return;
 		}
 		if (target === "bash") {
@@ -2020,7 +2001,7 @@ export class InputController {
 			this.ctx.composer.clearDraft();
 			this.ctx.showStatus(translate("overlays.input_controller.submit_text_saved"));
 		}
-		if (!this.ctx.composer.restoreSubmittedDraft()) this.ctx.composer.setCollapsedText(text);
+		this.ctx.composer.setText(text);
 		this.#copyModeSequence.reset();
 		this.#chainLock = {
 			onSkip: () => {
@@ -2155,6 +2136,571 @@ export class InputController {
 	}
 
 	/**
+	 * DM a plain prompt, as typed, to every distinct Agent Hub agent it `@`-mentions, waking
+	 * each; `except` (the agent the prompt itself goes to) gets none. Runs beside the
+	 * dispatch and reports each delivery like `/irc`. Eval/REPL input and remote-control
+	 * submissions (not typed by the operator, so not hers to send) never fan out.
+	 */
+	#mentionDispatch(
+		typed: string,
+		except?: string,
+	): { onPromptDispatched: () => void; excludeFileMentions: string[] } | undefined {
+		const source = this.ctx.agentMentions;
+		if (!source || !typed.includes("@") || currentControlActor()) return undefined;
+		if (parseReplEvalInput(typed.trim(), this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined) {
+			return undefined;
+		}
+		const recognized = mentionedAgents(typed, name => source.mentionable(name));
+		if (recognized.length === 0) return undefined;
+		const peers = recognized.filter(name => name !== except);
+		let sent = false;
+		return {
+			excludeFileMentions: recognized,
+			onPromptDispatched: () => {
+				if (sent) return;
+				sent = true;
+				if (peers.length > 0) void sendOperatorDms(this.ctx, peers, typed.trim());
+			},
+		};
+	}
+
+	setupEditorSubmitHandler(): void {
+		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+			const detached = currentDetachedDraft() !== undefined;
+			if (!isDeferredSubmissionActive()) return;
+			// A deferred or control submission owns no physical Enter gesture.
+			const forceChain = !detached && this.#chainNextSubmit;
+			const toRepl = !detached && this.#replNextSubmit;
+			if (!detached) {
+				this.#chainNextSubmit = false;
+				this.#replNextSubmit = false;
+			}
+			const submittedText = raw;
+			const submittedImages = [...this.ctx.composer.pendingImages];
+			const submittedAudios = [...this.ctx.composer.pendingAudios];
+			// Notices and deferred input stay literal until their own submission is interpreted.
+			const commandName = parseSlashCommand(raw.trimStart())?.name;
+			const literalInput = commandName === "notice" || commandName === "defer";
+			const captured = this.#captureDraft(literalInput ? raw.trimStart() : raw.trim(), document, literalInput);
+			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
+			if (toRepl && this.ctx.replMode.active && !isReplBypass(text) && text.trim()) {
+				await this.#runReplCell(text);
+				return;
+			}
+			const inputAudios = captured.audios;
+			this.#dropSubmittedPending(submittedImages, submittedAudios);
+			// The composer resets its text before calling onSubmit, so this is normally empty;
+			// different editor text after an await below is a newer draft.
+			const draftText = this.ctx.composer.text();
+			const armed = detached ? undefined : this.#armedBareCommand;
+			if (!detached) this.#armedBareCommand = undefined;
+			const armedBareCommand =
+				armed && armed.sessionId === this.ctx.sessionManager.getSessionId() ? armed.text : undefined;
+			const hasPendingImages = Boolean(inputImages?.length || inputAudios?.length);
+			// The user is at the keyboard: peers this instance is talking to get a fresh wake budget.
+			if (!detached && (text || hasPendingImages || richText?.length)) agentMesh()?.noteUserInput();
+			if (
+				!literalInput &&
+				(!isSettingsInitialized() || cfgEmojiAutocomplete.get(settings)) &&
+				text &&
+				!richText?.some(part => typeof part !== "string")
+			) {
+				text = expandEmoticons(text);
+				richText = [text];
+			}
+			const warnedSlashText = detached ? undefined : this.#unknownSlashWarned;
+			if (!detached) this.#unknownSlashWarned = undefined;
+			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
+			const btwQuestion = literalInput ? undefined : parseBtwShortcutInput(text);
+			if (btwQuestion) text = `/btw ${btwQuestion}`;
+
+			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
+			// Enter does nothing); commands and shell drafts run as usual.
+			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+				if (text || richText?.length)
+					await this.#submitBtwFollowUp(
+						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						richText,
+						inputImages,
+						inputImageLinks,
+					);
+				return;
+			}
+
+			// A tangent the composer talks to takes plain drafts as the user's messages to it (an empty
+			// Enter does nothing); commands and shell drafts run as usual.
+			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+				if (!text && !hasPendingImages && !richText?.length) return;
+				this.#clearDraft(text, richText);
+				try {
+					await this.ctx.submitTangentMessage(text, inputImages, richText);
+				} catch (error) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+				return;
+			}
+
+			// A draft that starts with an agent's mention goes to that agent as the user's message,
+			// without moving the view (a parked agent revives).
+			const address = draftAddress(text);
+			if (address && !this.ctx.approvalOwnsComposer && this.ctx.isAddressable(address.id)) {
+				const body = text.slice(address.bodyFrom).trim();
+				// A bare address sends nothing: keep it for the message to come.
+				if (!body && !hasPendingImages) {
+					this.ctx.composer.addressTo(address.id);
+					return;
+				}
+				this.#clearDraft(text, richText);
+				try {
+					const first = richText?.[0];
+					const bodyRichText =
+						typeof first === "string"
+							? stripDraftPrefix(richText, address.bodyFrom)
+							: richText && flattenRichText(richText.slice(1));
+					await this.ctx.sendToAgent(address.id, body, inputImages, bodyRichText);
+				} catch (error) {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+				return;
+			}
+
+			// Focused subagent session: the editor is a plain chat box for it.
+			// Everything below (slash/bash/python, loop,
+			// compaction queueing) is main-session-only. A tool-approval dialog
+			// owning the composer is the main session's, so its draft steers main.
+			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
+				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
+				return;
+			}
+
+			// Empty submit while streaming with queued (or live-steered) messages:
+			// abort the active turn and let the post-unwind drain deliver the
+			// agent-core queue.
+			if (!text && !hasPendingImages && !richText?.length && this.ctx.session.isStreaming) {
+				if (this.ctx.session.hasInterruptibleInput) {
+					const aborting = this.ctx.session.abort({
+						reason: USER_INTERRUPT_LABEL,
+						deliverQueuedMessages: true,
+						detachTools: true,
+					});
+					await aborting;
+					this.ctx.updatePendingMessagesDisplay();
+				}
+				return;
+			}
+
+			if (!text && !hasPendingImages && !richText?.length) return;
+
+			// Continue shortcuts resume the agent without a visible user message,
+			// interrupting a running turn (see AgentSession.resume).
+			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) {
+				if (this.ctx.onInputCallback) {
+					this.#clearDraft();
+					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
+				} else if (this.ctx.session.isStreaming) {
+					// The input loop is parked on the running turn's prompt; resume here.
+					this.#clearDraft();
+					try {
+						await this.ctx.session.resume();
+					} catch (error) {
+						this.ctx.showError(error instanceof Error ? error.message : String(error));
+					}
+				}
+				return;
+			}
+
+			const runner = this.ctx.session.extensionRunner;
+			let hasInputImages = Boolean(inputImages?.length);
+
+			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
+			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
+			const earlier = this.#submissionHookOrder;
+			const hooksDone = Promise.withResolvers<void>();
+			this.#submissionHookOrder = hooksDone.promise;
+			try {
+				await earlier;
+				// A startup-deferred extension's input hook must see the first submission.
+				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
+				if (!literalInput && runner?.hasHandlers("input")) {
+					// A hook may consume the draft before any command is dispatched.
+					// Only the command itself can open a dialog for the submitting client.
+					const runHooks = () => this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
+					const input = await (detached ? this.ctx.session.agent.runWithUnattributedTurn(runHooks) : runHooks());
+					if (!input) {
+						// The handler consumed the submission. The editor text was reset
+						// before this callback ran, so anything in it now is a newer draft;
+						// only the submitted attachments are dropped, and only while they
+						// are still the live prefix.
+						return;
+					}
+					({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
+					hasInputImages = (inputImages?.length ?? 0) > 0;
+				}
+			} finally {
+				hooksDone.resolve();
+			}
+			const submittedMode = parseSlashCommand(text)?.name;
+			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
+
+			if (!text && !hasInputImages && !richText?.length) return;
+
+			const queueBody = parseQueueShorthand(text);
+			if (queueBody !== undefined) {
+				await this.#queueForYield(queueBody, {
+					historyText: text,
+					original: { text, richText },
+					richText: stripDraftPrefix(richText, 2),
+					images: inputImages,
+					imageLinks: inputImageLinks,
+				});
+				return;
+			}
+
+			const bareSlashCommand = this.#resolveBareSlashCommand(text, submittedText, hasInputImages, armedBareCommand);
+			if (bareSlashCommand?.confirm) {
+				if (!detached) this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
+				this.ctx.composer.setText(text);
+				this.ctx.showStatus(
+					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
+					feedback.hint,
+				);
+				if (forceChain) this.#chainNextSubmit = true;
+				return;
+			}
+			if (bareSlashCommand) text = bareSlashCommand.command;
+
+			// Check the submitted top-level command before a built-in can rewrite its prompt.
+			// Confirmation is valid for only the next submission, even when it returns early.
+			const unknownSlash =
+				text !== warnedSlashText &&
+				!this.ctx.collabGuest &&
+				text.startsWith("/") &&
+				!this.ctx.isKnownSlashCommand(text) &&
+				!isKnownSkillCommand(this.ctx, text)
+					? findUnknownSlashCommand(text, this.ctx.slashCommandNames)
+					: undefined;
+			if (unknownSlash) {
+				if (!detached) this.#unknownSlashWarned = text;
+				const newerDraft = Boolean(this.ctx.composer.text());
+				this.#showUnknownSlashWarning(unknownSlash, newerDraft ? undefined : "Enter");
+				if (newerDraft) {
+					// An input hook may have awaited while the operator started a new draft.
+					this.ctx.composer.addToHistory(text, richText);
+				} else {
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+				}
+				if (forceChain) this.#chainNextSubmit = true;
+				return;
+			}
+			// Handle built-in slash commands
+			if (text) {
+				this.#recordSlashCommandUsage(text);
+				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
+				let slashResult: string | boolean;
+				try {
+					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
+				} catch (error) {
+					if (!isDeferredSubmissionActive()) return;
+					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
+					// this caller — the one that took the draft's images out of the
+					// editor before dispatch — restores the submission and reports
+					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
+					if (!draftDetached) throw error;
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return;
+				}
+				// A returned string is the remaining prompt; history keeps the original
+				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
+				const remaining = this.#settleSlashCommand(text, slashResult, richText);
+				if (remaining === undefined) return;
+				if (remaining !== text) {
+					richText = text.endsWith(remaining)
+						? stripDraftPrefix(richText, text.length - remaining.length)
+						: undefined;
+					text = remaining;
+				}
+			}
+
+			// Collab guest: prompts execute on the host; local slash/skill/bash/
+			// python execution is host-only (builtins are gated inside
+			// executeBuiltinSlashCommand, which already consumed allowed ones).
+			if (this.ctx.collabGuest) {
+				if (text.startsWith("/")) {
+					this.ctx.showStatus(
+						translate("overlays.input_controller.command_host_only", { value: `${text.split(/\s+/, 1)[0]}` }),
+					);
+					this.ctx.composer.setText(detached ? text : "");
+					return;
+				}
+				if (isCommandDraft(text, richText)) {
+					this.ctx.showStatus("Local execution is host-only during a collab session");
+					this.ctx.composer.setText("");
+					return;
+				}
+				if (this.ctx.collabGuest.readOnly) {
+					// Keep the typed text: the prompt was not consumed.
+					this.ctx.showStatus(translate("overlays.input_controller.collab_read_only"));
+					restoreDetachedDraft(this.ctx.composer, richText ?? text, inputImages, inputImageLinks);
+					return;
+				}
+				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				this.#clearDraft(text, richText);
+				// No local render: the prompt comes back from the host as a
+				// collab-prompt event/entry and renders with the author badge.
+				this.ctx.collabGuest.sendPrompt(text, images);
+				return;
+			}
+
+			// `side: true` file commands answer as a /btw side question: off the
+			// transcript and runnable mid-turn, so they never steer the running work.
+			// The side question carries text only, so the submitted attachments drop.
+			if (
+				await this.#runSideFileCommand(text, {
+					detach: () => this.#detachSideSubmission(draftText, submittedImages),
+					restore: () =>
+						restoreDetachedDraft(this.ctx.composer, richText ?? submittedText, inputImages, inputImageLinks),
+				})
+			) {
+				return;
+			}
+
+			// Handle skill commands (/skill:name [args]). Enter ⇒ steer (matches the
+			// free-text Enter semantics below); Ctrl+Enter routes through `handleFollowUp`.
+			// During compaction, queue immediately so bash/python/loop-mode branches do
+			// not consume the skill before the compaction-resume path re-parses it.
+			if (isKnownSkillCommand(this.ctx, text, richText)) {
+				// Capture here too: this branch's own early returns below would
+				// otherwise skip the non-skill capture further down.
+				if (this.#capturesLoopPrompt()) {
+					this.ctx.setLoopPrompt(text);
+				}
+				if (this.ctx.session.isCompacting) {
+					const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+					return;
+				}
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
+					// The dispatch above ran the turn inline without resolving the input
+					// callback, so nothing re-enters `getUserInput` to arm the next
+					// iteration. Arm it here, now that the turn has settled.
+					if (this.ctx.loopModeEnabled) {
+						this.ctx.armLoopAutoSubmit();
+					}
+					return;
+				}
+			}
+
+			// Handle bash command (! for normal, !! for excluded from context)
+			const pastedSigil = opensWithPaste(richText);
+			if (text.startsWith("!") && !pastedSigil) {
+				const isExcluded = text.startsWith("!!");
+				const command = isExcluded ? text.slice(2).trim() : text.slice(1).trim();
+				if (command) {
+					if (this.ctx.session.isBashRunning) {
+						this.ctx.showWarning(
+							translate("overlays.input_controller.bash_running", {
+								appKey: `${actionKey("app.interrupt", this.ctx.keybindings)}`,
+							}),
+						);
+						this.ctx.composer.setText(text);
+						return;
+					}
+					this.ctx.composer.addToHistory(text);
+					await this.ctx.handleBashCommand(command, isExcluded);
+					this.ctx.isBashMode = false;
+					this.ctx.updateEditorBorderColor();
+					return;
+				}
+			}
+
+			// Handle python command (`$ <code>` for normal, `$$ <code>` for excluded from context).
+			// Shell-style variables such as `$HOME` are normal prose unless a space follows the sigil.
+			const pythonCommand = pastedSigil ? undefined : parsePythonCommandInput(text);
+			if (pythonCommand) {
+				const { code, isExcluded } = pythonCommand;
+				if (code) {
+					if (this.ctx.session.isEvalRunning) {
+						this.ctx.showWarning(
+							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
+						);
+						this.ctx.composer.setText(text);
+						return;
+					}
+					this.ctx.composer.addToHistory(text);
+					await this.ctx.handlePythonCommand(code, isExcluded);
+					this.ctx.isPythonMode = false;
+					this.ctx.updateEditorBorderColor();
+					return;
+				}
+			}
+
+			// Queue input during compaction
+			if (this.ctx.session.isCompacting) {
+				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				this.ctx.queueCompactionMessage(text, "steer", images, { richText });
+				// An inline `/loop` body queued here arms the loop only when it is
+				// an actual model prompt. Skill/bash/python bodies never reach this
+				// branch, but an extension-command body would otherwise be retained
+				// as loopPrompt while the drain executes it locally — and idle
+				// submissions never arm commands.
+				if (submittedMode === "loop" && !this.#isLocalExtensionCommand(text)) this.ctx.setLoopPrompt(text);
+				return;
+			}
+
+			// Extension commands are local actions. Execute them before the normal
+			// submission path creates an optimistic user message; otherwise a
+			// consumed command remains rendered like a prompt sent to the model.
+			if (this.#isLocalExtensionCommand(text)) {
+				this.#clearDraft(text, richText);
+				try {
+					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText, commandActor: controlOperationActor(undefined) });
+				} catch (error) {
+					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
+				}
+				return;
+			}
+
+			// Post-processing chain: only plain prompts reach here. The typed text
+			// stays in history so Up recalls what was written, not the rewrite.
+			const typedText = text;
+			if (forceChain || (isSettingsInitialized() && cfgChainingAuto.get(settings))) {
+				this.ctx.composer.chainLocked = true;
+				try {
+					const outcome = await this.#applyPostProcessingChain(text);
+					if (!isDeferredSubmissionActive()) return;
+					if (!outcome.send) {
+						if (inputImages && inputImages.length > 0) {
+							this.#setPendingImages(inputImages, inputImageLinks);
+						}
+						if (outcome.text === typedText) {
+							this.ctx.composer.setRichText(richText ?? typedText, inputImages ?? [], inputImageLinks);
+						} else {
+							// A later step failed: Up still recalls what was typed, and a large rewrite
+							// shows collapsed.
+							this.ctx.composer.addToHistory(typedText);
+							if (outcome.text.length > CHAIN_DISPLAY_COLLAPSE_CHARS) {
+								this.ctx.composer.setText("");
+								this.ctx.composer.insertTextAttachment(outcome.text);
+							} else {
+								this.ctx.composer.setText(outcome.text);
+							}
+						}
+						return;
+					}
+					text = outcome.text;
+				} finally {
+					runWithoutDetachedDraft(() => this.#releaseChainComposer());
+				}
+			}
+			// If streaming, use prompt() with steer behavior
+			// This handles extension commands (execute immediately), prompt template expansion, and queueing
+			if (this.ctx.session.isStreaming) {
+				this.ctx.composer.addToHistory(text, richText);
+				// Enter already cleared the editor synchronously. A later clear here
+				// can erase the tail of an unbracketed paste arriving after Enter.
+				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// `steeringTarget: aside`: a plain message goes to the run's /btw side conversation, which
+				// answers without interrupting and steers the agent only with what it must act on.
+				// Commands, `/loop` bodies, audio (a side turn cannot hear it), and a message no side
+				// turn took steer as usual.
+				if (
+					cfgSteeringTarget.get(this.ctx.settings) === "aside" &&
+					submittedMode !== "loop" &&
+					!inputAudios?.length &&
+					!text.startsWith("/") &&
+					!isCommandDraft(text, richText) &&
+					(await this.ctx.askBtwWhileWorking({
+						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						images,
+						draft: { text, richText, imageLinks: inputImageLinks },
+					}))
+				)
+					return;
+				// Record the signature so the queued message's eventual delivery
+				// (a user-role `message_start` event) leaves any draft the user has
+				// typed since queuing intact. Same protection as #783, applied to
+				// the streaming/queue path.
+				await this.#promptSteer(
+					text,
+					richText,
+					images,
+					inputImageLinks,
+					forwarded => {
+						if (submittedMode === "loop" && forwarded) this.ctx.setLoopPrompt(text);
+					},
+					undefined,
+					inputAudios,
+				);
+				this.ctx.updatePendingMessagesDisplay();
+				return;
+			}
+			// Normal message submission
+			// While loop mode is on without a captured prompt (fresh or paused), an idle
+			// user-typed prompt becomes the loop prompt that auto-resubmits after each yield. This arms synchronously,
+			// before any await: arming after a turn-length dispatch would race the
+			// reschedule timer and strand the waiter. Non-forward outcomes (local
+			// consume, rejection) park the loop at their own dispatch sites, so a
+			// failed body degrades to idle instead of looping errors.
+			if (this.#capturesLoopPrompt()) {
+				this.ctx.setLoopPrompt(text);
+			}
+			// First, move any pending bash components to chat
+			this.ctx.flushPendingExecRuns();
+
+			if (this.ctx.onInputCallback) {
+				// Include any pending images from clipboard paste
+				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				// Render user message immediately, then let session events catch up.
+				// Tag the submission as "steer": this is a normal Enter the controller
+				// believed was idle, but a background turn can start in the gap before
+				// `submitInteractiveInput` dispatches it. Steering matches the
+				// streaming-branch Enter (above) and keeps the message from throwing
+				// AgentBusyError on that race.
+				const submission = this.ctx.startPendingSubmission(
+					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
+					{ clearEditor: false },
+				);
+				submission.commandActor = controlOperationActor(undefined);
+				const consumed = waitForDeferredInput(submission);
+				this.ctx.onInputCallback(submission);
+				await consumed;
+			} else {
+				// No input waiter: the main loop is between turns (post-turn
+				// epilogue, retry backoff, or a scheduled continue) with the agent
+				// momentarily idle. The editor already cleared itself on Enter, so
+				// falling through here would silently swallow the message. Submit a
+				// real prompt directly; if a background turn starts in the gap,
+				// `streamingBehavior: "steer"` preserves the typed-message queueing
+				// semantics instead of throwing AgentBusyError.
+				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
+				const parkLoop = () => {
+					if (this.ctx.loopPrompt === text) this.ctx.pauseLoop();
+				};
+				await this.#promptSteer(
+					text,
+					richText,
+					images,
+					inputImageLinks,
+					forwarded => {
+						if (!forwarded) parkLoop();
+					},
+					parkLoop,
+					inputAudios,
+				);
+				this.ctx.updatePendingMessagesDisplay();
+			}
+			this.ctx.composer.addToHistory(text, richText);
+		};
+		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
+		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
+		// settles when this submission's dispatch ends.
+		this.ctx.composer.onSubmit = (text, richText) => this.#trackSubmission(text, richText, submit);
+	}
+
+	/**
 	 * Map a bare command word (no leading `/`) to its slash form, or return
 	 * `undefined` to leave the submission as a prompt. The whole submitted input
 	 * must be the word — no surrounding whitespace, arguments, attachments, or
@@ -2244,18 +2790,20 @@ export class InputController {
 	}
 
 	/** Sends a draft (and its attachments) to the focused `/btw` note's topic; gives it back when none started. */
-	async #submitBtwFollowUp(text: string): Promise<void> {
-		const composer = this.ctx.composer;
-		const images = composer.pendingImages.length > 0 ? [...composer.pendingImages] : undefined;
-		const imageLinks = composer.pendingImageLinks.length > 0 ? [...composer.pendingImageLinks] : undefined;
+	async #submitBtwFollowUp(
+		text: string,
+		richText?: readonly RichTextPart[],
+		images?: ImageContent[],
+		imageLinks?: (string | undefined)[],
+	): Promise<void> {
 		this.#clearDraft();
 		if (await this.ctx.submitBtwFollowUp(text, images)) return;
-		restoreDetachedDraft(composer, text, images, imageLinks);
+		restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 	}
 
 	/** Put back a submission the editor reset on Enter, unless a newer draft took its place. */
-	#restoreResetSubmission(submittedText: string): void {
-		if (!this.ctx.composer.text()) this.ctx.composer.setText(submittedText);
+	#restoreResetSubmission(rich: RichText): void {
+		if (!this.ctx.composer.text()) this.ctx.composer.setRichText(rich);
 	}
 
 	/**
@@ -2288,40 +2836,41 @@ export class InputController {
 		);
 	}
 
-	/**
-	 * DM a plain prompt, as typed, to every distinct Agent Hub agent it `@`-mentions, waking
-	 * each; `except` (the agent the prompt itself goes to) gets none. Runs beside the
-	 * dispatch and reports each delivery like `/irc`. Eval/REPL input and remote-control
-	 * submissions (not typed by the operator, so not hers to send) never fan out.
-	 */
-	#mentionDispatch(
-		typed: string,
-		except?: string,
-	): { onPromptDispatched: () => void; excludeFileMentions: string[] } | undefined {
-		const source = this.ctx.agentMentions;
-		if (!source || !typed.includes("@") || currentControlActor()) return undefined;
-		if (parseReplEvalInput(typed.trim(), this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined) {
-			return undefined;
-		}
-		const recognized = mentionedAgents(typed, name => source.mentionable(name));
-		if (recognized.length === 0) return undefined;
-		const peers = recognized.filter(name => name !== except);
-		let sent = false;
-		return {
-			excludeFileMentions: recognized,
-			onPromptDispatched: () => {
-				if (sent) return;
-				sent = true;
-				if (peers.length > 0) void sendOperatorDms(this.ctx, peers, typed.trim());
-			},
-		};
+	#showMainSessionRequired(): void {
+		this.ctx.showStatus(
+			`That command runs in the main session — press ${formatDoubleTap("left")} to return first`,
+			feedback.hint,
+		);
 	}
 
-	/** Submit to the focused agent, except for explicitly confirmed host-owned commands. */
+	/** Invoke just the picked command, with no draft ownership or prompt fallback. */
+	async runInlineBuiltin(name: string, argument = ""): Promise<void> {
+		const focused = this.ctx.approvalOwnsComposer ? undefined : this.ctx.focusedAgentId;
+		try {
+			if (focused && isSubagentCommand(name, argument)) {
+				const { effect } = focusedCommandRoute(name, argument);
+				if (effect) {
+					const target = this.ctx.viewSession;
+					const main = this.ctx.session;
+					if (!(await this.#confirmFocusedCommand(name, effect))) return;
+					if (this.ctx.focusedAgentId !== focused || this.ctx.viewSession !== target || this.ctx.session !== main) return;
+				}
+			}
+			const result = await executeInlineBuiltinSlashCommand(name, argument, this.ctx, focused ? "focused" : "main");
+			if (result === true) commandUsage.record(name);
+			else if (focused) this.#showMainSessionRequired();
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
 	async #submitToFocusedSession(
 		text: string,
 		streamingBehavior: "steer" | "followUp",
-		commandActor?: ControlActor,
+		richText?: readonly RichTextPart[],
+		images?: ImageContent[],
+		imageLinks?: (string | undefined)[],
 	): Promise<void> {
 		const target = this.ctx.viewSession;
 		const focusedId = this.ctx.focusedAgentId;
@@ -2330,14 +2879,13 @@ export class InputController {
 		let commandPrompt = false;
 		let draftDetached = false;
 		const draftText = this.ctx.composer.text();
-		const images = this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
-		const imageLinks =
-			images && this.ctx.composer.pendingImageLinks.length > 0
-				? [...this.ctx.composer.pendingImageLinks]
-				: undefined;
-		if (!text && !images) {
+		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {
-				const aborting = target.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+				const aborting = target.abort({
+					reason: USER_INTERRUPT_LABEL,
+					deliverQueuedMessages: true,
+					detachTools: true,
+				});
 				await aborting;
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -2345,81 +2893,31 @@ export class InputController {
 		}
 		if (text?.startsWith("/")) {
 			const parsed = parseSlashCommand(text);
-			if (parsed?.name === "fast") {
-				try {
-					const message = await runSubagentFastCommand(target, parsed.args);
-					this.#recordSlashCommandUsage(text);
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					const editor = this.ctx.composer;
-					if (
-						editor.text() === draftText &&
-						editor.pendingImages.length === (images?.length ?? 0) &&
-						(!images || images.every((image, index) => editor.pendingImages[index] === image))
-					) {
-						this.#clearDraft();
-					} else {
-						if (editor.text() === draftText) editor.setText("");
-						this.#dropSubmittedPending(images);
-					}
-					this.ctx.statusLine.refresh();
-					this.ctx.updateEditorBorderColor();
-					this.ctx.showStatus(message);
-				} catch (error) {
-					if (this.ctx.viewSession === target && this.ctx.session === main && !this.ctx.composer.pendingImages.length) {
-						this.#restoreFocusedCommandDraft(text);
-					}
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
-				}
-				return;
-			}
 			const builtin = parsed && resolveTuiBuiltinName(parsed.name);
-			if (parsed && builtin && (builtin.allowArgs || !parsed.args)) {
-				const route = focusedCommandRoute(builtin.name, parsed.args);
-				if (route.effect) {
-					const confirmed = await this.#confirmFocusedCommand(
-						parsed.name,
-						route.effect,
-						route.target === "main" ? this.ctx.sessionManager.getSessionName() || "Main" : undefined,
-					);
-					if (
-						this.ctx.focusedAgentId !== focusedId ||
-						this.ctx.viewSession !== target ||
-						this.ctx.session !== main
-					)
+			if (parsed && builtin && (builtin.allowArgs || !parsed.args) && isSubagentCommand(builtin.name, parsed.args)) {
+				const { effect } = focusedCommandRoute(builtin.name, parsed.args);
+				if (effect) {
+					const confirmed = await this.#confirmFocusedCommand(parsed.name, effect);
+					if (this.ctx.focusedAgentId !== focusedId || this.ctx.viewSession !== target || this.ctx.session !== main)
 						return;
 					if (!confirmed) {
-						this.#restoreFocusedCommandDraft(text);
+						if (!this.ctx.composer.text()) restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 						return;
 					}
 				}
-				try {
-					const input = images ? { images, imageLinks } : undefined;
-					draftDetached = route.target === "home";
-					if (draftDetached) this.#detachSideSubmission(draftText, images);
-					const result = await executeBuiltinSlashCommand(
-						text,
-						{
-							ctx: this.ctx,
-							input,
-							draftDetached,
-							typedText: text,
-							focusedSession: route.target === "view" ? target : undefined,
-						},
-						commandActor,
-						route.target === "home" ? target : undefined,
-					);
-					this.#recordSlashCommandUsage(text);
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					if (typeof result !== "string") return;
-					text = result;
-					commandPrompt = true;
-					if (route.target === "main") promptTarget = main;
-				} catch (error) {
-					if (draftDetached && this.ctx.viewSession === target) {
-						restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
-					}
-					this.ctx.showError(error instanceof Error ? error.message : String(error));
+			}
+			const input = { richText, images, imageLinks };
+			const result = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input }, "focused");
+			if (result !== false) {
+				this.#recordSlashCommandUsage(text);
+				if (result === true) {
+					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text, richText);
 					return;
+				}
+				// A residual prompt (a command that expands to one) steers the focused agent.
+				if (typeof result === "string") {
+					richText = text.endsWith(result) ? stripDraftPrefix(richText, text.length - result.length) : undefined;
+					text = result;
 				}
 			}
 		}
@@ -2430,81 +2928,36 @@ export class InputController {
 			!this.#matchesBuiltinSlashCommand(text) &&
 			(await this.#runSideFileCommand(text, {
 				detach: () => this.#detachSideSubmission(draftText, images),
-				restore: () => this.#restoreResetSubmission(text),
+				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
 			}))
 		) {
 			return;
 		}
-		if (
-			!commandPrompt &&
-			(text.startsWith("!") || parseReplEvalInput(text, this.ctx.session.extensionRunner?.getEvalBackendAliases()))
-		) {
-			this.ctx.showStatus(
-				translate("overlays.input_controller.focused_local_execution", { value: formatDoubleTap("left") }),
-			);
-			this.#restoreFocusedCommandDraft(text);
+		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+			this.#showMainSessionRequired();
+			// Enter took the draft; give it back so the user can return to main and send it there.
+			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 			return;
 		}
-		const slash = !commandPrompt && parseSlashCommand(text);
-		if (slash) {
-			if (this.ctx.collabGuest) {
-				this.ctx.showStatus(translate("overlays.input_controller.command_host_only", { value: `/${slash.name}` }));
-				return;
-			}
-			const confirmed = await this.#confirmFocusedCommand(slash.name, "unknown");
-			if (this.ctx.focusedAgentId !== focusedId || this.ctx.viewSession !== target || this.ctx.session !== main)
-				return;
-			if (!confirmed) {
-				this.#restoreFocusedCommandDraft(text);
-				return;
-			}
-		}
-		const isContinueShortcut = streamingBehavior === "steer" && !images && (text === "." || text === "c");
-		if (!draftDetached) {
-			this.ctx.composer.addToHistory(text);
-			this.#detachSideSubmission(draftText, images);
-		}
+		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);
+		this.#clearDraft(text, richText);
 		try {
-			// Continue shortcuts do not request queueing: keep rejecting them while
-			// busy instead of scheduling another continuation behind the active turn.
-			if (isContinueShortcut && !commandPrompt) {
-				await promptTarget.resume();
-			} else if (slash) {
-				// Let the home session resolve extensions and prompt templates, without
-				// optimistically painting a user message for a locally consumed command.
-				await target.prompt(text, { streamingBehavior, images, ...(commandActor && { commandActor }) });
+			if (resume) {
+				await target.resume();
 			} else {
-				// The focused agent receives the prompt itself; anyone else it mentions gets a DM,
-				// but only once the target session actually dispatches the prompt.
-				const mention = commandPrompt ? undefined : this.#mentionDispatch(text, focusedId);
 				await this.ctx.withLocalSubmission(
 					text,
-					() =>
-						promptTarget.prompt(text, {
-							streamingBehavior,
-							images,
-							...(commandActor && { commandActor }),
-							...(mention && {
-								onPromptDispatched: mention.onPromptDispatched,
-								excludeFileMentions: mention.excludeFileMentions,
-							}),
-						}),
-					{ imageCount: images?.length ?? 0 },
+					() => target.prompt(text, { streamingBehavior, images, richText, commandActor: controlOperationActor(undefined) }),
+					{
+						imageCount: images?.length ?? 0,
+						richText,
+					},
 				);
 			}
 		} catch (error) {
-			if (this.ctx.viewSession === target) {
-				if (draftDetached) restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
-				else this.#restoreRejectedPrompt(text, images, imageLinks);
-			}
-			this.ctx.showError(error instanceof Error ? error.message : String(error));
+			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 		}
 		this.ctx.updatePendingMessagesDisplay();
-	}
-
-	#restoreFocusedCommandDraft(text: string): void {
-		const editor = this.ctx.composer;
-		if (!editor.text() && !editor.restoreSubmittedDraft()) editor.setCollapsedText(text);
 	}
 
 	async #confirmFocusedCommand(name: string, effect: FocusedCommandEffect, mainSession?: string): Promise<boolean> {
@@ -2523,66 +2976,6 @@ export class InputController {
 				{ value: "run", label: translate("overlays.input_controller.focused_run") },
 			])) === "run"
 		);
-	}
-
-	handleCtrlC(): void {
-		if (this.ctx.isTeardownCommitted || this.ctx.teardownFailed) return;
-		if (this.ctx.cancelAsk()) return;
-		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
-			const handlers = [...this.ctx.mcpTestEscapeHandlers];
-			this.ctx.mcpTestEscapeHandlers.clear();
-			for (const handler of handlers) handler();
-			return;
-		}
-		if (this.ctx.handleBtwCancel()) return;
-		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgCancel()) return;
-		if (this.ctx.handleCleanseCancel()) return;
-
-		if (!this.ctx.focusedAgentId) {
-			const viewSession = this.ctx.viewSession;
-			let aborted = false;
-			if (viewSession.isCompacting || this.ctx.session.isBackgroundCompacting) {
-				safeAbort("compaction", () => viewSession.abortCompaction());
-				aborted = true;
-			}
-			if (viewSession.isRetrying) {
-				safeAbort("retry", () => viewSession.abortRetry());
-				aborted = true;
-			}
-			if (aborted) return;
-		}
-		if (vocalizer.isSpeaking()) {
-			vocalizer.clear();
-			return;
-		}
-		if (this.ctx.loopModeEnabled) {
-			if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
-			this.ctx.pauseLoop();
-			this.ctx.cancelPendingSubmission();
-			this.#restoreYieldCompactionOnStop();
-			return;
-		}
-		if (this.ctx.focusedAgentId) return;
-		if (this.ctx.collabGuest) {
-			if (this.ctx.collabGuest.state?.isStreaming || this.ctx.working === "turn") this.ctx.collabGuest.sendAbort();
-			return;
-		}
-		if (this.ctx.working === "turn" && this.ctx.cancelPendingSubmission()) {
-			this.#restoreYieldCompactionOnStop();
-			return;
-		}
-		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
-		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
-			this.restoreQueuedMessagesToEditor({ abort: true });
-		} else if (this.ctx.session.isBashRunning) {
-			this.ctx.session.abortBash();
-		} else if (this.ctx.session.isEvalRunning) {
-			this.ctx.session.abortEval();
-		} else if (awaitingAsyncWork) {
-			void this.ctx.eventController.stopAwaitingAsyncWork();
-		} else if (this.ctx.session.isStreaming) {
-			this.#abortStreamingTurn();
-		}
 	}
 
 	#flushBeforeClose(): void {
@@ -2616,19 +3009,131 @@ export class InputController {
 		});
 	}
 
-	handleCtrlD(): void {
-		if (this.ctx.isTeardownCommitted) {
-			this.#forceShutdown();
+	handleCtrlC(): void {
+		// Sync-flush the session JSONL so in-flight writes survive a hard exit.
+		// The terminal driver consumes Ctrl+C as a key event in raw mode, so postmortem's
+		// process-level SIGINT handler never fires. shutdown() awaits its own
+		// async flush — this sync pass is a superset that also covers the
+		// first-press case and the hard-abort path below.
+		try {
+			this.ctx.sessionManager.flushSync();
+		} catch (err) {
+			logger.warn("session-manager sync flush on Ctrl+C failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+
+		// Hard-abort: a Ctrl+C arriving while shutdown() is already running
+		// means the user has waited long enough for whatever teardown step is
+		// stuck (typically an extension's session_shutdown handler hanging on
+		// IPC). The 2s session_shutdown cap (see runner.ts) already bounds the
+		// common case; this is the defense-in-depth ladder for everything
+		// else. See issue #2600.
+		if (this.ctx.isShuttingDown) {
+			// Route through postmortem: this hard-abort can fire while an
+			// extension-load guard window is open, where raw process.exit is a
+			// throwing ExtensionExitError stub (#11789). exitProcess skips the
+			// postmortem cleanups, so hand the terminal back first: shutdown() has
+			// not stopped the terminal driver yet, and a kitty keyboard frame left pushed
+			// makes the parent shell receive Ctrl+C as `CSI 99;5u` (prints `9;5u`).
+			emergencyTerminalRestore();
+			postmortem.exitProcess(130); // 128 + SIGINT
+		}
+
+		// A graceful close already failed at the memoized dispose stage (#12238),
+		// so re-running it can only re-fail. The user was told one more Ctrl+C
+		// exits; honour that with a single press — skip the double-tap gate below
+		// and let shutdown() take its force-quit escape hatch.
+		if (this.ctx.teardownFailed) {
+			void this.ctx.shutdown();
 			return;
 		}
-		this.ctx.showAgentMenu(
-			() => {
-				this.#flushBeforeClose();
-				void this.ctx.shutdown();
-			},
-			() => void this.ctx.restart(),
-			() => this.#forceShutdown(),
-		);
+
+		const now = Date.now();
+		if (now - this.ctx.lastSigintTime < 500) {
+			void this.ctx.shutdown();
+			return;
+		}
+		if (this.#gateClear(now)) return;
+		this.ctx.clearEditor();
+		this.ctx.lastSigintTime = now;
+	}
+
+	/**
+	 * The opt-in `input.confirmClear` gate for clearing a non-empty draft. `double` hints on the
+	 * first press and clears on a second inside the 500ms window; `confirm` clears only on an
+	 * explicit yes. A gated clear never arms the double-press exit, so a burst of presses on a
+	 * full draft cannot clear it and quit in one go. An empty draft keeps the plain
+	 * clear-then-exit ladder.
+	 */
+	#gateClear(now: number): boolean {
+		const mode = cfgConfirmClear.get(this.ctx.settings);
+		if (mode === "off") return false;
+		const composer = this.ctx.composer;
+		if (!composer.text().trim() && composer.pendingImages.length === 0) return false;
+		if (mode === "double") {
+			if (now - this.#lastClearTapTime < 500) {
+				this.#lastClearTapTime = 0;
+				this.ctx.clearEditor();
+			} else {
+				this.#lastClearTapTime = now;
+				this.ctx.showStatus(
+					`Press ${actionKey("app.interrupt", this.ctx.keybindings)} again to clear the prompt`,
+					feedback.hint,
+				);
+			}
+			return true;
+		}
+		this.ctx
+			.showHookConfirm("Clear the prompt?", "This discards the current draft.", undefined, { kind: "user" })
+			.then(
+				yes => {
+					if (yes) this.ctx.clearEditor();
+				},
+				error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
+			);
+		return true;
+	}
+
+	handleCtrlD(): void {
+		// Editor text (if any) is snapshotted at the start of shutdown() and
+		// persisted as a draft for the next resume. Empty text is also fine —
+		// shutdown clears any stale sidecar in that case.
+		if (this.#gateExit()) return;
+		void this.ctx.shutdown();
+	}
+
+	/**
+	 * The opt-in `input.confirmExit` gate for the exit chord on an empty editor.
+	 * `double` reuses the Ctrl+C double-press pattern (a hint on the first press,
+	 * quit on a second one inside the 500ms window); `confirm` asks before
+	 * quitting and any answer but an explicit yes keeps the session. Both are
+	 * skipped once shutdown is already running or teardown has failed — the same
+	 * force-quit ladder as Ctrl+C must stay reachable (#12238).
+	 */
+	#gateExit(): boolean {
+		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
+		const mode = cfgConfirmExit.get(this.ctx.settings);
+		if (mode === "off") return false;
+		if (mode === "double") {
+			const now = Date.now();
+			if (now - this.#lastExitTapTime < 500) {
+				this.#lastExitTapTime = 0;
+				return false;
+			}
+			this.#lastExitTapTime = now;
+			this.ctx.showStatus(`Press ${actionKey("app.agent.menu", this.ctx.keybindings)} again to exit`, feedback.hint);
+			return true;
+		}
+		this.ctx
+			.showHookConfirm("Exit NeoPi?", "This ends the session and its running work.", undefined, { kind: "user" })
+			.then(
+				confirmed => {
+					if (confirmed) void this.ctx.shutdown();
+				},
+				error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
+			);
+		return true;
 	}
 
 	handleCtrlZ(): void {
@@ -2699,6 +3204,7 @@ export class InputController {
 			.then(
 				() => {
 					resendProgramStatus();
+					resendProgramResume();
 				},
 				(err: unknown) => {
 					const reason = err instanceof Error ? err.message : String(err);
@@ -2719,7 +3225,7 @@ export class InputController {
 		// as local and does not blank the editor the dequeue just restored to.
 		this.ctx.locallySubmittedUserSignatures.delete(`${popped.text}\u0000${popped.images?.length ?? 0}`);
 		this.#restoreEntriesToEditor([popped], { queued: this.#restoresAsQueued(popped) });
-		this.ctx.showStatus(translate("overlays.input_controller.queued_message_restored"));
+		this.ctx.showStatus("Restored last queued message to editor", feedback.state);
 	}
 
 	/**
@@ -2732,7 +3238,11 @@ export class InputController {
 			popped.queue === "followUp" &&
 			!this.ctx.focusedAgentId &&
 			!this.#matchesBuiltinSlashCommand(popped.text) &&
-			!isKnownSkillCommand(this.ctx, popped.text)
+			!isKnownSkillCommand(
+				this.ctx,
+				popped.text,
+				popped.richText === undefined ? undefined : flattenRichText(popped.richText),
+			)
 		);
 	}
 
@@ -2755,11 +3265,21 @@ export class InputController {
 		if (compaction.length > 0) {
 			const last = compaction[compaction.length - 1];
 			this.ctx.compactionQueuedMessages = compaction.slice(0, -1);
-			return { text: last.text, images: last.images, queue: last.mode === "steer" ? "steering" : "followUp" };
+			return {
+				text: last.text,
+				richText: last.richText,
+				images: last.images,
+				queue: last.mode === "steer" ? "steering" : "followUp",
+			};
 		}
 		if (yieldCompaction) {
 			this.ctx.yieldCompaction = undefined;
-			return { text: yieldCompaction.text, queue: "followUp" };
+			return {
+				text: yieldCompaction.text,
+				richText: yieldCompaction.richText,
+				images: yieldCompaction.images,
+				queue: "followUp",
+			};
 		}
 		return undefined;
 	}
@@ -2776,47 +3296,34 @@ export class InputController {
 		streamingBehavior: "steer" | "followUp",
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-		preserveDraft = false,
-		entryId?: string,
+		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean },
 	): Promise<boolean> {
-		if (!isKnownSkillCommand(this.ctx, text)) {
-			this.#releaseLiveEntryId(entryId);
-			return false;
-		}
+		const richText = options?.richText;
+		const preserveDraft = options?.preserveDraft;
+		if (!isKnownSkillCommand(this.ctx, text, richText)) return false;
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
 		const restoreDraft = () => {
 			if (preserveDraft) {
-				restoreDetachedDraft(this.ctx.composer, text, draftImages, draftImageLinks);
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, draftImages, draftImageLinks);
 			} else {
-				this.ctx.composer.setText(text);
-				if (draftImages && draftImages.length > 0) {
-					this.#setPendingImages(
-						[...draftImages],
-						draftImageLinks ? [...draftImageLinks] : draftImages.map(() => undefined),
-					);
-				}
-				// Images first: collapsing reads `pendingImages.length` to decide which markers become chips.
-				this.ctx.composer.setCollapsedText(text);
+				this.ctx.composer.setRichText(richText ?? text, draftImages ?? [], draftImageLinks);
 			}
 		};
 
-		if (preserveDraft) this.ctx.composer.addToHistory(text);
-		else this.#clearDraft(text);
-		const live = this.#liveDispatch(entryId);
+		if (preserveDraft) this.ctx.composer.addToHistory(text, richText);
+		else this.#clearDraft(text, richText);
 		try {
 			const dispatched = await invokeSkillCommandFromText(this.ctx, text, streamingBehavior, {
 				images: draftImages,
 				imageLinks: draftImageLinks,
+				richText,
 				optimistic: true,
 				propagateErrors: true,
-				...live.options,
 			});
-			live.settle(true);
 			if (!dispatched) restoreDraft();
 			return dispatched;
 		} catch (error) {
-			live.settle(false);
 			restoreDraft();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
@@ -2832,11 +3339,31 @@ export class InputController {
 			this.ctx.showStatus(translate("overlays.input_controller.retry_host_only"));
 			return;
 		}
+		// Mid-request there is no failed turn yet: F5 abandons the request in flight instead.
+		if (this.ctx.viewSession.requests.live) {
+			this.restartRequest();
+			return;
+		}
 		const didRetry = await this.ctx.viewSession.retry();
 		// Composer text is an unsent draft, not the request retry() resends.
 		if (!didRetry) {
 			this.ctx.showStatus(translate("overlays.input_controller.nothing_to_retry"));
 		}
+	}
+
+	/**
+	 * Fail the viewed session's provider request in flight as a stream stall, so the
+	 * session's automatic retry sends it again (F5 mid-request, the connection
+	 * line's Abort & retry).
+	 */
+	restartRequest(): void {
+		if (this.ctx.collabGuest) {
+			this.ctx.showStatus("Restarting a request is host-only during a collab session");
+			return;
+		}
+		const live = this.ctx.viewSession.requests?.live;
+		if (!live) this.ctx.showStatus("No request in flight");
+		else if (!live.restart()) this.ctx.showStatus("The request is already being aborted");
 	}
 
 	/**
@@ -2847,293 +3374,178 @@ export class InputController {
 	 */
 	async handleQueueCommand(
 		text: string,
-		detached?: Pick<SubmittedUserInput, "text" | "images" | "imageLinks">,
-		typedText?: string,
+		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
 	): Promise<void> {
-		const source = detached ?? {
-			images: this.ctx.composer.pendingImages,
-			imageLinks: this.ctx.composer.pendingImageLinks,
-		};
-		const images = source.images?.length ? [...source.images] : undefined;
-		const imageLinks = images && source.imageLinks?.length ? [...source.imageLinks] : undefined;
+		const composer = this.ctx.composer;
+		const original = detached?.richText ?? (detached ? undefined : composer.richText());
+		const source = detached ?? { images: [...composer.pendingImages], imageLinks: [...composer.pendingImageLinks] };
+		const textPrefix = detached
+			? detached.text.length - text.length
+			: composer.expandedText().trim().length - text.length;
 		await this.#queueForYield(text, {
-			typedText,
-			images,
-			imageLinks,
-			detachedText: detached?.text,
-			focused: !detached && Boolean(this.ctx.focusedAgentId) && !this.ctx.approvalOwnsComposer,
+			richText: stripDraftPrefix(original, Math.max(0, textPrefix)),
+			images: source.images?.length ? source.images : undefined,
+			imageLinks: source.imageLinks?.length ? source.imageLinks : undefined,
+			original: detached ? { text: detached.text, richText: original } : undefined,
 		});
-	}
-
-	/** Queue body of a typed draft: shorthand body, a typed /queue's args, or the draft itself. */
-	#typedQueueBody(typedText: string): string {
-		const slash = parseSlashCommand(typedText);
-		return parseQueueShorthand(typedText) ?? (slash?.name === "queue" ? slash.args : typedText);
 	}
 
 	async #queueForYield(
 		text: string,
 		options: {
 			historyText?: string;
-			/** The draft as typed, before input hooks: mention intent comes from it, per split item. */
-			typedText?: string;
+			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
-			focused?: boolean;
 			imageLinks?: (string | undefined)[];
-			/** The submitted draft already left the editor; anything there now is newer. Restored on failure. */
-			detachedText?: string;
-			/** Live call: reserve and share each message's entry id so the voice agent speaks the answers. */
-			live?: boolean;
+			original?: { text: string; richText?: readonly RichTextPart[] };
 		},
-	): Promise<readonly string[]> {
-		// Queue shorthand reaches this helper before the normal guest input gate.
-		// Like /queue, it must not submit to the guest's local session.
+	): Promise<void> {
+		const composer = this.ctx.composer;
+		const original = options.original ?? { text: options.historyText ?? text, richText: options.richText };
 		if (this.ctx.collabGuest) {
-			this.ctx.showStatus(translate("overlays.input_controller.queue_host_only"));
-			this.ctx.composer.setText(options.detachedText ?? options.historyText ?? text);
-			return [];
-		}
-		const { focused } = options;
-		const main = this.ctx.session;
-		const target = focused ? this.ctx.viewSession : main;
-
-		const splitMessages = splitQueuedMessages(text);
-		if (splitMessages.length === 0 && !options.images?.length) {
-			if (options.detachedText === undefined) this.#clearDraft();
-			this.ctx.showWarning(translate("overlays.input_controller.queue_usage"));
-			return [];
+			this.ctx.showStatus("/queue is host-only during a collab session");
+			restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
+			return;
 		}
 
-		const messages = splitMessages.length > 0 ? splitMessages : [""];
-		const typedBody = options.typedText !== undefined ? this.#typedQueueBody(options.typedText) : undefined;
-		const typedItems = typedBody !== undefined ? splitQueuedMessages(typedBody) : undefined;
-		// No trusted typed draft, no mention: rewritten or programmatic queue text never authorizes a DM.
-		const mentions = messages.map((_m, i) =>
-			typedItems
-				? this.#mentionDispatch(typedItems[i] ?? "", focused ? this.ctx.focusedAgentId : undefined)
-				: undefined,
-		);
-		const originalDraft = this.ctx.composer.text();
-		const images = options.images?.length ? [...options.images] : undefined;
-		const imageLinks = options.imageLinks
-			? [...options.imageLinks]
-			: images
-				? images.map(() => undefined)
-				: undefined;
-		if (options.detachedText === undefined) this.#clearDraft(options.historyText);
-
-		if (!focused) this.releaseStaleYieldCompaction();
-		if (!focused && (this.ctx.session.isCompacting || this.ctx.yieldCompaction)) {
-			for (let index = 0; index < messages.length; index++) {
-				const held = mentions[index];
-				this.ctx.compactionQueuedMessages.push({
-					text: messages[index] ?? "",
-					literalPayload: true,
-					mode: "followUp",
-					images: index === 0 ? images : undefined,
-					...(held && { onDispatched: held.onPromptDispatched, excludeFileMentions: held.excludeFileMentions }),
+		const messages: { text: string; richText?: readonly RichTextPart[]; images?: ImageContent[] }[] = [];
+		const hasAtoms = options.richText?.some(part => typeof part !== "string");
+		if (hasAtoms && options.richText) {
+			for (const rich of splitQueuedRichText(options.richText)) {
+				const compacted = options.images ? compactImageAtoms(rich, options.images) : undefined;
+				const richText = compacted?.richText ?? rich;
+				const imageList = compacted?.keep.map(index => options.images![index]!) ?? options.images;
+				messages.push({
+					text: richTextToLlmText(richText),
+					richText,
+					images: imageList?.length ? imageList : undefined,
 				});
+			}
+		} else {
+			const split = splitQueuedMessages(text);
+			if (split.length === 0 && options.images?.length) split.push("");
+			for (const [index, item] of split.entries())
+				messages.push({ text: item, images: index === 0 ? options.images : undefined });
+		}
+		if (messages.length === 0) {
+			if (!options.original) this.#clearDraft();
+			this.ctx.showWarning("Usage: /queue <message> (or start a prompt with -> / =>)");
+			return;
+		}
+		if (options.historyText !== undefined && !shouldSkipHistory(options.historyText)) {
+			composer.addToHistory(options.historyText, original.richText);
+		}
+		if (!options.original) this.#clearDraft();
+
+		this.releaseStaleYieldCompaction();
+		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
+			for (const message of messages) {
+				this.ctx.compactionQueuedMessages.push({ ...message, mode: "followUp", literalPayload: true });
 			}
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.showStatus(
 				messages.length === 1
-					? translate("overlays.input_controller.queued_after_compaction")
-					: translate("overlays.input_controller.queued_after_compaction_count", { length: `${messages.length}` }),
+					? "Queued message for after compaction"
+					: `Queued ${messages.length} messages for after compaction`,
+				feedback.state,
 			);
-			return messages;
+			return;
 		}
 
-		const queue = focused && !target.isStreaming ? this.ctx.viewSession.getQueuedMessages() : undefined;
-		const startImmediately =
-			!target.isStreaming &&
-			(queue
-				? queue.steering.length + queue.followUp.length + queue.liveSteered === 0
-				: main.queuedMessageCount === 0);
-		// Compaction-queued messages carry no reserved id: they reach the session only after the flush.
-		const entryIds = options.live && !focused ? messages.map(() => this.#reserveLiveEntryId()) : [];
-		const releaseFrom = (index: number) => {
-			for (const id of entryIds.slice(index)) this.#releaseLiveEntryId(id);
-		};
+		const startImmediately = !this.ctx.session.isStreaming && this.ctx.session.queuedMessageCount === 0;
 		let queuedCount = 0;
 		try {
 			if (startImmediately) {
-				// The session queues the rest when it admits the first, so nothing can run ahead of it,
-				// and hands the whole list back if the first never reaches the agent.
-				const [first = "", ...rest] = messages;
-				const followUps = rest.length > 0 ? rest : undefined;
-				const restDispatch = mentions
-					.slice(1)
-					.map(m => m && { onPromptDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions });
-				const followUpDispatch = followUps && restDispatch.some(Boolean) ? restDispatch : undefined;
-				const [firstEntryId, ...restEntryIds] = entryIds;
-				const followUpEntryIds = followUps && restEntryIds.length > 0 ? (restEntryIds as string[]) : undefined;
-				const disposeRest = rest.map(message => this.ctx.recordLocalSubmission(message));
-				if (!focused && this.ctx.onInputCallback) {
+				const [first, ...rest] = messages;
+				const followUps: PromptFollowUp[] | undefined = rest.length
+					? rest.map(item =>
+							item.richText ? { text: item.text, richText: item.richText, images: item.images } : item.text,
+						)
+					: undefined;
+				const disposeRest = rest.map(message =>
+					this.ctx.recordLocalSubmission(message.text, message.images?.length ?? 0, message.richText),
+				);
+				const imageLinks = first!.images?.map(image => options.imageLinks?.[options.images?.indexOf(image) ?? -1]);
+				if (this.ctx.onInputCallback) {
 					this.ctx.onInputCallback(
 						this.ctx.startPendingSubmission({
-							text: first,
-							images,
+							...first!,
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
-							...(mentions[0] && {
-								onPromptDispatched: mentions[0].onPromptDispatched,
-								excludeFileMentions: mentions[0].excludeFileMentions,
-							}),
-							...(followUpDispatch && { followUpDispatch }),
-							...(firstEntryId !== undefined && { entryId: firstEntryId, followUpEntryIds }),
 						}),
 					);
 				} else {
-					let admitted = false;
 					try {
-						const forwarded = await this.ctx.withLocalSubmission(
-							first,
+						await this.ctx.withLocalSubmission(
+							first!.text,
 							() =>
-								target.prompt(first, {
-									images,
+								this.ctx.session.prompt(first!.text, {
+									images: first!.images,
+									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
-									throwOnDrop: true,
-									...(mentions[0] && {
-										onPromptDispatched: mentions[0].onPromptDispatched,
-										excludeFileMentions: mentions[0].excludeFileMentions,
-									}),
-									...(followUpDispatch && { followUpDispatch }),
-									...(firstEntryId !== undefined && {
-										entryId: firstEntryId,
-										followUpEntryIds,
-										onPromptAdmitted: () => {
-											admitted = true;
-										},
-									}),
 								}),
-							{ imageCount: images?.length ?? 0 },
+							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
-						// A local command consumed the first item: it writes no entry. The session owns
-						// the follow-ups' ids from here (queued, or released on hand-back).
-						if (!forwarded) this.#releaseLiveEntryId(firstEntryId);
-						else if (!admitted) releaseFrom(0);
 					} catch (error) {
-						this.#releaseLiveEntryId(firstEntryId);
-						if (!admitted) releaseFrom(1);
 						for (const dispose of disposeRest) dispose();
-						if (!followUps && !(error instanceof PromptDroppedError)) throw error;
-						// Session owns dropped-prompt/list handback; do not restore it again in the outer catch.
+						if (!followUps) throw error;
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
-						return [];
+						return;
 					}
 				}
 				queuedCount = messages.length;
 			}
 			while (queuedCount < messages.length) {
-				const message = messages[queuedCount] ?? "";
-				const queuedImages = queuedCount === 0 ? images : undefined;
-				const entryId = entryIds[queuedCount];
-				let queued = false;
+				const item = messages[queuedCount]!;
 				await this.ctx.withLocalSubmission(
-					message,
-					async () => {
-						if (focused) {
-							const mention = mentions[queuedCount];
-							await target.prompt(message, {
-								images: queuedImages,
-								streamingBehavior: "followUp",
-								runCommands: false,
-								...(mention && {
-									onPromptDispatched: mention.onPromptDispatched,
-									excludeFileMentions: mention.excludeFileMentions,
-								}),
-							});
-						} else if (entryId !== undefined) {
-							const mention = mentions[queuedCount];
-							await main.followUp(message, queuedImages, {
-								entryId,
-								onPromptQueued: () => {
-									queued = true;
-								},
-								...(mention && {
-									onPromptDispatched: mention.onPromptDispatched,
-									excludeFileMentions: mention.excludeFileMentions,
-								}),
-							});
-						} else {
-							const mention = mentions[queuedCount];
-							if (mention) {
-								await main.followUp(message, queuedImages, {
-									onPromptDispatched: mention.onPromptDispatched,
-									excludeFileMentions: mention.excludeFileMentions,
-								});
-							} else {
-								await main.followUp(message, queuedImages);
-							}
-						}
+					item.text,
+					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
+					{
+						imageCount: item.images?.length ?? 0,
+						richText: item.richText,
 					},
-					{ imageCount: queuedImages?.length ?? 0 },
 				);
-				if (!queued) this.#releaseLiveEntryId(entryId);
 				queuedCount++;
 			}
 		} catch (error) {
-			releaseFrom(queuedCount);
 			if (queuedCount === 0) {
-				if (options.detachedText !== undefined) {
-					restoreDetachedDraft(this.ctx.composer, options.detachedText, images, imageLinks);
-				} else {
-					this.ctx.composer.setText(originalDraft);
-					if (images) {
-						this.#setPendingImages(images, imageLinks ?? images.map(() => undefined));
-					}
-				}
+				restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
 			} else {
-				const restored = formatQueueShorthand(messages.slice(queuedCount));
-				if (options.detachedText !== undefined) restoreDetachedDraft(this.ctx.composer, restored);
-				else this.ctx.composer.setText(restored);
+				this.#restoreEntriesToEditor(messages.slice(queuedCount), { queued: true, keepQueuePrefix: true });
 			}
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
 
 		this.ctx.updatePendingMessagesDisplay();
-		if (queuedCount === messages.length) {
+		// A message sent right away shows in the transcript; only the ones left waiting need a status.
+		const waiting = startImmediately ? queuedCount - 1 : queuedCount;
+		if (queuedCount === messages.length && waiting > 0) {
 			this.ctx.showStatus(
 				startImmediately
-					? queuedCount === 1
-						? translate("overlays.input_controller.sent_queued")
-						: translate("overlays.input_controller.sent_first_queued_rest", { value: `${queuedCount - 1}` })
-					: queuedCount === 1
-						? translate("overlays.input_controller.queued_agent_yield")
-						: translate("overlays.input_controller.queued_agent_yield_count", { queuedCount: `${queuedCount}` }),
+					? `Sent first message; queued ${waiting} for later yields`
+					: waiting === 1
+						? "Queued message for when the agent yields"
+						: `Queued ${waiting} messages for when the agent yields`,
+				feedback.state,
 			);
 		}
-		return messages.slice(0, queuedCount);
 	}
 
 	/** Send editor text as a follow-up message (queued behind current stream). */
 	async handleFollowUp(): Promise<void> {
-		const draft = this.ctx.composer.expandedText();
-		const command = parseSlashCommand(draft.trimStart());
-		if (command?.name === "notice" || cancelsDeferredInput(command)) {
-			// Notices and cancellation are operator commands, independent of the prose follow-up chord.
-			await this.ctx.composer.onSubmit?.(draft);
-			return;
-		}
-		let text = this.#compactDraftImages(draft.trim());
-		let images = this.ctx.composer.pendingImages.length > 0 ? [...this.ctx.composer.pendingImages] : undefined;
-		let imageLinks =
-			images && this.ctx.composer.pendingImageLinks.length > 0
-				? [...this.ctx.composer.pendingImageLinks]
-				: undefined;
-		if (!text && !images) return;
-		// Sending the composer is the operator's handoff on this path too. The draft is still in
-		// the composer here, so holding only needs the status.
-		if (this.ctx.liveCallActive && !this.ctx.discardLiveSpeech()) {
-			this.ctx.showStatus(translate("overlays.input_controller.voice_handoff_hold"));
-			return;
-		}
+		// Sent with its attachments: one still loading holds the follow-up until it is in.
+		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
+		const composer = this.ctx.composer;
+		const captured = this.#captureDraft(composer.expandedText().trim(), composer.richText());
+		let { text, richText, images, imageLinks } = captured;
+		const audios = captured.audios;
+		if (!text && !images && !audios && !richText?.length) return;
 
 		// Focused Enter and Ctrl+Enter share command dispatch and confirmation.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp");
+			await this.#submitToFocusedSession(text, "followUp", richText, images, imageLinks);
 			return;
 		}
 
@@ -3171,13 +3583,11 @@ export class InputController {
 				}
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks);
-						if (this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive()) return;
+						const input = await this.#runInputHandlers(text, images, imageLinks, richText);
 						if (!input) return;
-						({ text, images, imageLinks } = input);
+						({ text, richText, images, imageLinks } = input);
 					} catch (error) {
-						if (this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive()) return;
-						restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
+						restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 						return;
 					}
@@ -3185,20 +3595,7 @@ export class InputController {
 			} finally {
 				hooksDone.resolve();
 			}
-			// The final command token is known only after deferred extensions and input hooks.
-			if (!this.ctx.collabGuest && text !== warnedSlashText) {
-				const unknown = findUnknownSlashCommand(text, this.ctx.slashCommandNames, { tagsOnly: true });
-				if (unknown && !this.ctx.isKnownSlashCommand(text) && !isKnownSkillCommand(this.ctx, text)) {
-					this.#unknownSlashWarned = text;
-					restoreDetachedDraft(this.ctx.composer, submitted.text, submitted.images, submitted.imageLinks);
-					this.#showUnknownSlashWarning(
-						unknown,
-						actionKeys("app.message.followUp", this.ctx.keybindings) || "Ctrl+Enter",
-					);
-					return;
-				}
-			}
-			await this.#dispatchFollowUp(text, images, imageLinks, origin, admitted, draft);
+			await this.#dispatchFollowUp(text, richText, images, imageLinks, origin, admitted, audios);
 		} finally {
 			admitted();
 		}
@@ -3207,16 +3604,18 @@ export class InputController {
 	/** Dispatch a follow-up-key submission that passed its input hooks. `admitted` fires once the session holds it. */
 	async #dispatchFollowUp(
 		text: string,
+		richText: readonly RichTextPart[] | undefined,
 		images: ImageContent[] | undefined,
 		imageLinks: (string | undefined)[] | undefined,
 		origin: ConversationPosition,
 		admitted: () => void,
-		/** The draft as typed: only its mentions are DMed, never ones a hook or command added. */
-		typed: string,
+		audios?: AudioContent[],
 	): Promise<void> {
 		// Ctrl+Enter detached the draft before the first await, so a side command
 		// has no editor state left to release; a render failure hands it back.
-		const restoreSideDraft = { restore: () => restoreDetachedDraft(this.ctx.composer, text, images, imageLinks) };
+		const restoreSideDraft = {
+			restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
+		};
 
 		// Compaction first: while compacting, free text gets queued via
 		// `queueCompactionMessage`, and `/skill:*` rides the same queue so a
@@ -3228,7 +3627,11 @@ export class InputController {
 		// A compaction queued for the next yield holds later follow-ups the same
 		// way, so they run after it.
 		this.releaseStaleYieldCompaction();
-		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
+		if (
+			(this.ctx.session.isCompacting || this.ctx.yieldCompaction) &&
+			!shouldSkipHistory(text) &&
+			parseSlashCommand(text)?.name !== "secrets"
+		) {
 			if (
 				text &&
 				!this.#matchesBuiltinSlashCommand(text) &&
@@ -3236,67 +3639,40 @@ export class InputController {
 			) {
 				return;
 			}
-			const postSlash = parseSlashCommand(text);
-			if (postSlash?.name === "queue") {
-				const deliveryItems = splitQueuedMessages(postSlash.args);
-				if (deliveryItems.length > 0) {
-					const typedItems = splitQueuedMessages(this.#typedQueueBody(typed));
-					deliveryItems.forEach((item, index) => {
-						const m = this.#mentionDispatch(typedItems[index] ?? "");
-						this.ctx.compactionQueuedMessages.push({
-							text: item,
-							literalPayload: true,
-							mode: "followUp",
-							images: index === 0 ? images : undefined,
-							...(m && { onDispatched: m.onPromptDispatched, excludeFileMentions: m.excludeFileMentions }),
-						});
-					});
-					this.ctx.composer.addToHistory(text);
-					this.ctx.updatePendingMessagesDisplay();
-					this.ctx.showStatus(
-						deliveryItems.length === 1
-							? translate("overlays.input_controller.queued_after_compaction")
-							: translate("overlays.input_controller.queued_after_compaction_count", {
-									length: `${deliveryItems.length}`,
-								}),
-					);
-					return;
-				}
+			const slash = parseSlashCommand(text);
+			if (slash?.name === "queue" && slash.args) {
+				await this.#queueForYield(slash.args, {
+					historyText: text,
+					original: { text, richText },
+					richText: stripDraftPrefix(richText, text.length - slash.args.length),
+					images,
+					imageLinks,
+				});
+				return;
 			}
-			const heldMention = this.#mentionDispatch(this.#typedQueueBody(typed));
-			this.ctx.queueCompactionMessage(text, "followUp", images, {
-				preserveDraft: true,
-				...(heldMention && {
-					onDispatched: heldMention.onPromptDispatched,
-					excludeFileMentions: heldMention.excludeFileMentions,
-				}),
-			});
+			this.ctx.queueCompactionMessage(text, "followUp", images, { preserveDraft: true, richText });
 			return;
 		}
 
 		if (text) {
 			try {
-				const input =
-					(images?.length ?? 0) > 0 || (imageLinks?.length ?? 0) > 0 ? { images, imageLinks } : undefined;
+				const input = { richText, images, imageLinks };
 				const slashResult = await executeBuiltinSlashCommand(text, {
 					ctx: this.ctx,
 					input,
 					draftDetached: true,
-					typedText: typed,
 					followUp: origin,
 				});
-				if (slashResult === true) {
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					return;
-				}
-				if (typeof slashResult === "string") {
-					// Command handled but returned remaining text to use as prompt.
-					// Record the original slash command text so Up Arrow recalls it.
-					if (!shouldSkipHistory(text)) this.ctx.composer.addToHistory(text);
-					text = slashResult;
+				const remaining = this.#settleSlashCommand(text, slashResult, richText);
+				if (remaining === undefined) return;
+				if (remaining !== text) {
+					richText = text.endsWith(remaining)
+						? stripDraftPrefix(richText, text.length - remaining.length)
+						: undefined;
+					text = remaining;
 				}
 			} catch (error) {
-				restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 				this.ctx.showError(error instanceof Error ? error.message : String(error));
 				return;
 			}
@@ -3307,7 +3683,7 @@ export class InputController {
 		// Skill commands invoke through the custom-message path regardless of
 		// which keybinding submitted them. Enter routes them as `steer`;
 		// Ctrl+Enter (this handler) routes them as `followUp`.
-		if (text && (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, true))) {
+		if (await this.#invokeSkillCommand(text, "followUp", images, imageLinks, { richText, preserveDraft: true })) {
 			return;
 		}
 
@@ -3315,13 +3691,12 @@ export class InputController {
 		// queue rejection): restore both text AND pending images so an image-only
 		// or text+image draft can be retried, mirroring the main submit error path.
 		const restoreOnError = (error: unknown) => {
-			restoreDetachedDraft(this.ctx.composer, text, images, imageLinks);
+			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		};
 
-		const mention = this.#mentionDispatch(typed);
 		if (this.ctx.session.isStreaming) {
-			this.ctx.composer.addToHistory(text);
+			this.ctx.composer.addToHistory(text, richText);
 			try {
 				await this.ctx.withLocalSubmission(
 					text,
@@ -3329,15 +3704,13 @@ export class InputController {
 						const pending = this.ctx.session.prompt(text, {
 							streamingBehavior: "followUp",
 							images,
-							...(mention && {
-								onPromptDispatched: mention.onPromptDispatched,
-								excludeFileMentions: mention.excludeFileMentions,
-							}),
+							audios,
+							richText,
 						});
 						admitted();
 						return pending;
 					},
-					{ imageCount: images?.length ?? 0 },
+					{ imageCount: images?.length ?? 0, richText },
 				);
 			} catch (error) {
 				restoreOnError(error);
@@ -3347,22 +3720,16 @@ export class InputController {
 		}
 
 		// Not streaming — just submit normally
-		this.ctx.composer.addToHistory(text);
+		this.ctx.composer.addToHistory(text, richText);
 		try {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, {
-						images,
-						...(mention && {
-							onPromptDispatched: mention.onPromptDispatched,
-							excludeFileMentions: mention.excludeFileMentions,
-						}),
-					});
+					const pending = this.ctx.session.prompt(text, { images, audios, richText });
 					admitted();
 					return pending;
 				},
-				{ imageCount: images?.length ?? 0 },
+				{ imageCount: images?.length ?? 0, richText },
 			);
 		} catch (error) {
 			restoreOnError(error);
@@ -3370,11 +3737,24 @@ export class InputController {
 	}
 
 	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		const queued = this.#withdrawQueuedMessages({
+			forInterrupt: options?.abort,
+			currentText: options?.currentText,
+		});
+		if (options?.abort) {
+			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: queued > 0 });
+		}
+		return queued;
+	}
+
+	/**
+	 * Hand every queued message back to the editor without stopping the run; the caller decides
+	 * whether the run ends. `forInterrupt` records extension/agent messages in the transcript so a
+	 * post-abort drain cannot auto-resume on them. Returns the number of restored entries.
+	 */
+	#withdrawQueuedMessages(options?: { forInterrupt?: boolean; currentText?: string }): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
-		// On Esc (abort) the abort below records queued extension/agent messages in the
-		// transcript without a turn, so the post-abort drain can't auto-resume on them;
-		// plain Alt+Up dequeue leaves them queued for the continuing stream.
-		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.abort });
+		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.forInterrupt });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
 		// agent queue `clearQueue()` drains — but the pending bar shows the same
 		// "Alt+Up to edit" hint for them (ui-helpers `updatePendingMessagesDisplay`).
@@ -3386,16 +3766,13 @@ export class InputController {
 		this.ctx.yieldCompaction = undefined;
 		const allQueued = [
 			...steering,
-			...compactionQueued.filter(e => e.mode === "steer").map(e => ({ text: e.text, images: e.images })),
+			...compactionQueued.filter(e => e.mode === "steer"),
 			...followUp,
-			...(yieldCompaction ? [{ text: yieldCompaction.text }] : []),
-			...compactionQueued.filter(e => e.mode === "followUp").map(e => ({ text: e.text, images: e.images })),
+			...(yieldCompaction ? [yieldCompaction] : []),
+			...compactionQueued.filter(e => e.mode === "followUp"),
 		];
-		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
-		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
-		}
-		return restored;
+		this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
+		return allQueued.length;
 	}
 
 	/**
@@ -3410,10 +3787,7 @@ export class InputController {
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor([
-			...(request ? [{ text: request.text }] : []),
-			...held.map(e => ({ text: e.text, images: e.images })),
-		]);
+		this.#restoreEntriesToEditor([...(request ? [request] : []), ...held]);
 		this.ctx.showStatus(status);
 	}
 
@@ -3440,15 +3814,19 @@ export class InputController {
 	}
 
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
-	async #trackSubmission(text: string, dispatch: (text: string) => Promise<void>): Promise<void> {
+	async #trackSubmission(
+		text: string,
+		richText: readonly RichTextPart[],
+		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+	): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text);
+			await dispatch(text, richText);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
-			this.#restoreResetSubmission(text);
+			this.#restoreResetSubmission(richText ?? text);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
 			this.#submissionDispatches.delete(done.promise);
@@ -3466,77 +3844,102 @@ export class InputController {
 	 */
 	#restoreEntriesToEditor(
 		entries: RestoredQueuedMessage[],
-		options?: { currentText?: string; queued?: boolean },
+		options?: { currentText?: string; queued?: boolean; keepQueuePrefix?: boolean },
 	): number {
 		if (entries.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
 			return 0;
 		}
-		// Image markers are positional: `[Image #N]` ↔ `pendingImages[N-1]`
-		// (legacy drafts may still carry a trailing `attachment://N`). Each queued
-		// message numbered its references against its own local image list
-		// (1..K). Because we prepend the queued text but append the queued images
-		// to `pendingImages`, any existing draft images (M of them) — plus images
-		// already pulled in by earlier queued messages — shift the slot index that
-		// every reference must point to. Bumping each message's marker and URI
-		// indices by the running offset keeps the merged text aligned with the merged
-		// `pendingImages` order; draft markers stay valid because draft images
-		// keep their original positions.
-		const queuedImages = entries.flatMap(e => e.images ?? []);
-		let queuedText: string;
-		if (queuedImages.length > 0) {
-			const parts: string[] = [];
-			let imageOffset = this.ctx.composer.pendingImages.length;
-			for (const entry of entries) {
-				parts.push(shiftImageMarkers(entry.text, imageOffset));
-				if (entry.images && entry.images.length > 0) imageOffset += entry.images.length;
+		const composer = this.ctx.composer;
+		const images = [...composer.pendingImages];
+		const links = [...composer.pendingImageLinks];
+		const restored: RichText[] = [];
+		for (const entry of entries) {
+			const rich = entry.richText ?? legacyTextToRichText(entry.text);
+			restored.push(shiftImageAtoms(rich, images.length, entry.images?.length ?? 0));
+			if (entry.images) {
+				images.push(...entry.images);
+				links.push(...entry.images.map(() => undefined));
 			}
-			queuedText = parts.join("\n\n");
-		} else {
-			queuedText = entries.map(e => e.text).join("\n\n");
 		}
-		const current = options?.currentText ?? this.ctx.composer.text();
-		const queuedDraft = options?.queued ? (current.trim() ? parseQueueShorthand(current) : "") : undefined;
-		const combinedText =
-			queuedDraft === undefined
-				? [queuedText, current].filter(t => t.trim()).join("\n\n")
-				: formatQueueShorthand([queuedText, ...splitQueuedMessages(queuedDraft)]);
-		// Hand queued images back to the pending-image buffer first (links are
-		// re-materialized lazily), then set the text: setCollapsedText folds the
-		// renumbered `[Image #N, WxH]` references back into chip tokens, and the
-		// collapse only recognizes indices within the merged pendingImages range.
-		if (queuedImages.length > 0) {
-			this.ctx.composer.pendingImages.push(...queuedImages);
-			this.ctx.composer.pendingImageLinks.push(...queuedImages.map(() => undefined));
-		}
-		this.ctx.composer.setCollapsedText(combinedText);
+		const current = options?.currentText;
+		const draft =
+			current === undefined || current === composer.text() ? composer.richText() : legacyTextToRichText(current);
+		const queuedDraft = options?.queued && parseQueueShorthand(richTextToLlmText(draft).trim()) !== undefined;
+		const combined: RichText =
+			options?.queued && (queuedDraft || !flattenRichText(draft).length)
+				? formatQueuedRichText(
+						queuedDraft
+							? [...restored, ...splitQueuedRichText(stripDraftPrefix(flattenRichText(draft), 2) ?? [])]
+							: restored,
+					)
+				: [
+						...(options?.keepQueuePrefix
+							? [formatQueuedRichText(restored)]
+							: restored.flatMap((rich, index) => (index ? ["\n\n", rich] : [rich]))),
+						...(flattenRichText(draft).length ? ["\n\n", draft] : []),
+					];
+		composer.setRichText(combined, images, links);
 		this.ctx.updatePendingMessagesDisplay();
 		return entries.length;
 	}
 
-	async #insertPendingImage(imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
-		// A paste still normalizing when a chain took the composer would attach an image the
-		// chain's submission never sends and its dispatch then clears.
-		if (this.#chainLock) {
-			this.ctx.showStatus(translate("overlays.input_controller.composer_chain_locked"));
-			return;
+	/**
+	 * Insert the chip of an image or video attachment still loading, numbered after the draft's
+	 * images. The buffer holds the compact chip token; the atom table expands it to the bracketed
+	 * marker (the wire/transcript format) on submit, its pixel size stated once it lands.
+	 */
+	#beginComposerAttachment(kind: "image" | "video"): AttachmentLoad {
+		return this.ctx.composer.beginAttachment(kind);
+	}
+
+	/**
+	 * Load a pasted image (or the image a read in progress yields) into chip `load`: normalized,
+	 * auto-resized and committed as {@link #preparePastedImage} does, then landed. False, the chip
+	 * gone, when there is no supported image.
+	 */
+	async #loadPastedImage(
+		load: AttachmentLoad,
+		pending: ImageContent | Promise<ImageContent | null>,
+		unsupportedMessage: string,
+		sourcePath?: string,
+	): Promise<boolean> {
+		try {
+			const image = await pending;
+			if (!image) {
+				load.fail();
+				return false;
+			}
+			load.progress(0.1);
+			const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath, fraction =>
+				load.progress(fraction),
+			);
+			if (!prepared) {
+				load.fail();
+				return false;
+			}
+			await this.#landAttachment(load, prepared.image, prepared.source);
+			return true;
+		} catch (error) {
+			load.fail();
+			throw error;
 		}
+	}
+
+	/** Land `imageData` in chip `load`, tagged with its `source` file, with its chip link and pixel size. */
+	async #landAttachment(load: AttachmentLoad, imageData: ImageContent, source?: ImageAttachmentSource): Promise<void> {
 		const image: ImageContent = source
-			? tagImageAttachmentSource(imageData, source.path, source.kind)
+			? tagImageAttachmentSource(imageData, source.path, source.kind, {
+					keptPath: source.keptPath,
+					videoId: source.videoId,
+				})
 			: { type: "image", data: imageData.data, mimeType: imageData.mimeType };
 		// The source URL stays on the image for the model; the chip opens the file itself,
 		// or a stable blob copy of the original bytes behind an internal URL (else the payload).
 		const [imageLink] = await materializeImageChipLinks([image], this.ctx.sessionManager);
+		load.progress(0.95);
 		const dims = await this.#imageDimensions(imageData);
-		const imageNum = this.ctx.composer.pendingImages.length + 1;
-		const kind = source?.kind ?? "image";
-		// The buffer holds the compact chip token; the atom table expands it to the bracketed
-		// marker (the wire/transcript format) on submit.
-		this.ctx.composer.insertAtom(chipLabel(kind, imageNum), formatVisionMarker(kind, imageNum, dims), {
-			kind,
-			image,
-			link: imageLink,
-		});
+		load.land(image, dims && { w: dims.width, h: dims.height }, imageLink);
 	}
 
 	/** Probe pixel dimensions for the marker label (`[Image #N, WxH]`). Returns undefined when the
@@ -3574,13 +3977,19 @@ export class InputController {
 		return true;
 	}
 
-	async #normalizePastedImage(image: ImageContent, unsupportedMessage: string): Promise<ImageContent | null> {
+	/** Convert `image` to a supported format and auto-resize it; `progress` hears each step done (0–1). */
+	async #normalizePastedImage(
+		image: ImageContent,
+		unsupportedMessage: string,
+		progress?: (fraction: number) => void,
+	): Promise<ImageContent | null> {
 		let imageData = await ensureSupportedImageInput(image);
 		if (!imageData) {
 			this.ctx.showStatus(unsupportedMessage);
 			return null;
 		}
-		if (cfgImagesAutoResize.get(settings)) {
+		progress?.(0.3);
+		if (!cfgImagesNoAutoResize.get(settings)) {
 			try {
 				const resized = await resizeImage({ type: "image", data: imageData.data, mimeType: imageData.mimeType });
 				imageData = { type: "image", data: resized.data, mimeType: resized.mimeType };
@@ -3588,6 +3997,7 @@ export class InputController {
 				// Keep the normalized image when resize fails.
 			}
 		}
+		progress?.(0.75);
 		return imageData;
 	}
 
@@ -3601,28 +4011,19 @@ export class InputController {
 		image: ImageContent,
 		unsupportedMessage: string,
 		sourcePath?: string,
+		progress?: (fraction: number) => void,
 	): Promise<{
 		image: ImageContent;
 		source: ImageAttachmentSource | undefined;
 	} | null> {
-		const normalized = await this.#normalizePastedImage(image, unsupportedMessage);
+		const normalized = await this.#normalizePastedImage(image, unsupportedMessage, progress);
 		if (!normalized) return null;
 		const path = sourcePath ?? (await this.#persistPastedImage(image));
+		progress?.(0.85);
 		return {
 			image: normalized,
 			source: path ? { path, kind: "image" } : undefined,
 		};
-	}
-
-	async #normalizeAndInsertPastedImage(
-		image: ImageContent,
-		unsupportedMessage: string,
-		sourcePath?: string,
-	): Promise<boolean> {
-		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
-		if (!prepared) return false;
-		await this.#insertPendingImage(prepared.image, prepared.source);
-		return true;
 	}
 
 	/**
@@ -3670,26 +4071,78 @@ export class InputController {
 	 */
 	/**
 	 * Attach a pasted video path as a contact-sheet preview grid through the
-	 * image pipeline. A missing ffmpeg (or probe failure) degrades to a text
-	 * paste with an actionable status; ENOENT propagates to the caller's
-	 * clipboard-fallback handling.
+	 * image pipeline: its chip shows (ending the paste's `hold`) once the path
+	 * resolves, loading while the sheet is built. A missing ffmpeg (or probe
+	 * failure) degrades to a text paste with an actionable status; ENOENT
+	 * propagates to the caller's clipboard-fallback handling.
 	 */
-	async #insertPendingVideoPreview(pastedPath: string): Promise<void> {
+	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		const load = this.#beginComposerAttachment("video");
+		hold?.release();
+		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
-			const absolutePath = resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
-			const meta = await probeVideo(absolutePath);
-			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
+			const meta = await probeVideo(absolutePath, signal);
+			if (!meta.videoCodec && meta.audioCodec) {
+				// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
+				load.fail();
+				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
+				return;
+			}
+			load.progress(0.2);
+			const [sheet, kept] = await Promise.all([
+				buildVideoContactSheetPng(absolutePath, meta, signal),
+				persistSessionMediaFile(absolutePath, "video", this.ctx.sessionManager),
+			]);
+			load.progress(0.6);
 			const preview = await this.#normalizePastedImage(
 				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
 				translate("overlays.input_controller.unsupported_video_preview"),
 			);
-			if (preview) await this.#insertPendingImage(preview, { path: absolutePath, kind: "video" });
+			if (!preview) {
+				load.fail();
+				return;
+			}
+			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video", keptPath: kept?.url });
 		} catch (error) {
 			if (error instanceof VideoError) {
 				this.ctx.composer.insertText(pastedPath);
+				// Failing the last load can synchronously submit this draft.
+				load.fail();
 				this.ctx.showStatus(error.message);
 				return;
 			}
+			load.fail();
+			throw error;
+		}
+	}
+
+	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
+		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		const load = this.ctx.composer.beginAudioAttachment();
+		hold?.release();
+		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
+		try {
+			load.progress(0.2);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			load.progress(0.5);
+			const prepared = await prepareAudioContent(absolutePath, {
+				signal,
+				sourcePath: kept?.url ?? absolutePath,
+				mimeType: mimeOverride,
+			});
+			load.progress(0.95);
+			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+		} catch (error) {
+			if (error instanceof AudioError) {
+				this.ctx.composer.insertText(pastedPath);
+				load.fail();
+				this.ctx.showStatus(error.message);
+				return;
+			}
+			load.fail();
 			throw error;
 		}
 	}
@@ -3707,27 +4160,107 @@ export class InputController {
 
 	/**
 	 * Paste clipboard HTML as Markdown: text alone as a text paste, else its text and images
-	 * in order through the focused image destination, each image attached where it stood.
+	 * in order through the focused image destination, each image attached where it stood. A
+	 * page's blank placeholder images are left out, and text that reaches the large-paste menu
+	 * gets one decision for the whole paste.
 	 */
 	async #pasteHtml(html: string): Promise<void> {
-		const parts = htmlToPaste(html);
-		if (!parts) {
-			this.ctx.showStatus(translate("overlays.input_controller.paste_empty"));
+		const parsed = htmlToPaste(html);
+		if (parsed?.richText !== undefined && this.#composerTakesPaste()) {
+			await this.#pasteClipboardDocument(parsed.richText, parsed.images);
 			return;
 		}
-		if (parts.every(part => typeof part === "string")) {
-			this.#pasteTextIntoFocus(parts.join(""));
+		if (!parsed) {
+			this.ctx.showStatus("Clipboard paste was empty");
 			return;
 		}
-		await this.#pasteImageIntoFocus(async sink => {
-			for (const part of parts) {
-				if (typeof part === "string") sink.pasteText(part);
-				else
-					await sink.attach(
-						part,
-						translate("overlays.input_controller.unsupported_pasted_image", { mimeType: `${part.mimeType}` }),
-					);
+		if (parsed.every(part => typeof part === "string")) {
+			this.#pasteTextIntoFocus(parsed.join(""));
+			return;
+		}
+		// The paste lands where it started, even if a dialog takes focus while its images are checked.
+		const destination = this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget();
+		// A Send click (which no input hold sees) waits for the paste's parts, as for its loading chips.
+		const reserved = destination === "composer" ? this.ctx.composer.reserveAttachments() : undefined;
+		// Later input waits while the images are checked, as it does for their loading chips.
+		await this.#trackImagePaste(async hold => {
+			// Only a page's own HTML holds placeholders; an omp or Tern copy's images are attachments.
+			const { parts, blank } =
+				parsed.richText === undefined ? await withoutBlankImages(parsed) : { parts: parsed, blank: 0 };
+			// Esc or Ctrl+C while the images were checked cancels the paste before any of it lands.
+			if (hold.signal.aborted) {
+				this.ctx.showStatus("Paste cancelled");
+				return;
 			}
+			if (blank > 0) this.ctx.showStatus(`Left out ${blank} blank placeholder image${blank === 1 ? "" : "s"}`);
+			const images = parts.filter((part): part is ImageContent => typeof part !== "string");
+			if (images.length === 0) {
+				const text = parts.join("");
+				if (!text.trim()) return;
+				if (destination === "composer") {
+					if (this.#composerTakesPaste()) this.#pasteTextIntoFocus(text);
+					else this.#pasteIntoComposer(text);
+				} else if (destination) {
+					// The prompt it started in, and only while that prompt still holds focus, as an image paste's text.
+					if (this.#focusedPromptPasteTarget() === destination) this.#pasteTextIntoFocus(text);
+				} else this.#pasteTextIntoFocus(text);
+				return;
+			}
+			if (destination === "composer") {
+				// Numbered as the composer will number their chips, after the draft's own images.
+				let n = this.ctx.composer.pendingImages.length;
+				const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
+				const lineCount = text.split("\n").length;
+				if (
+					collapsesPaste(text) &&
+					(this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
+				) {
+					await this.#pasteLargeRichText(text, lineCount, images, hold);
+					return;
+				}
+			}
+			await this.#routeImagePaste(
+				sink => {
+					// Every part takes its place at once (an image as its loading chip), in order.
+					const attached: Promise<boolean>[] = [];
+					for (const part of parts) {
+						if (typeof part === "string") sink.pasteText(part);
+						else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+					}
+					return Promise.all(attached);
+				},
+				hold,
+				destination,
+			);
+		}).finally(reserved);
+	}
+
+	/**
+	 * A rich paste whose text reaches the large-paste menu: one decision covers all of it, each
+	 * image marked `[image N]` where it stood (a saved file keeps the order), and the images follow
+	 * in the composer as chips, in that order. Composer input waits until they are in the draft, as
+	 * for a protected paste, while the menu (after a pasted secret's prompt) takes keys.
+	 */
+	async #pasteLargeRichText(
+		text: string,
+		lineCount: number,
+		images: readonly ImageContent[],
+		hold: PasteHold,
+	): Promise<void> {
+		await this.#duringProtectedPaste(async () => {
+			hold.release();
+			const sessionId = this.ctx.session.sessionId;
+			const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
+			const content = spans.length > 0 ? await this.#namePastedSecrets(text, spans) : text;
+			if (this.ctx.session.sessionId !== sessionId) return;
+			await this.#resolveLargePaste(content, lineCount);
+			// The composer that took the text, not whatever holds focus once the menu closes.
+			await this.#trackImagePaste(chips => {
+				const sink = this.#editorImageSink(chips);
+				return Promise.all(
+					images.map(image => sink.attach(image, `Unsupported pasted image format: ${image.mimeType}`)),
+				);
+			});
 		});
 	}
 
@@ -3747,21 +4280,34 @@ export class InputController {
 	}
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
-	#pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
-		return this.#trackImagePaste(this.#routeImagePaste(paste));
+	#pasteImageIntoFocus(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		{ holdUntilSettled: untilSettled = false } = {},
+	): Promise<void> {
+		return this.#trackImagePaste(hold =>
+			this.#routeImagePaste(
+				paste,
+				untilSettled ? holdUntilSettled(hold) : hold,
+				this.#composerTakesPaste() ? "composer" : this.#focusedPromptPasteTarget(),
+			),
+		);
 	}
 
-	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
-		if (this.#composerTakesPaste()) {
-			await paste(this.#editorImageSink);
+	/** Paste into `destination`, chosen when the paste began: the composer or an image-accepting prompt. */
+	async #routeImagePaste(
+		paste: (sink: ImagePasteSink) => Promise<unknown>,
+		hold: PasteHold,
+		destination: "composer" | PromptPasteTarget | undefined,
+	): Promise<void> {
+		if (destination === "composer") {
+			await paste(this.#editorImageSink(hold));
 			return;
 		}
-		const target = this.#focusedPromptPasteTarget();
-		if (!target) {
-			this.ctx.showStatus(translate("overlays.input_controller.image_paste_unsupported"));
+		if (!destination) {
+			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(target);
+		const promptPaste = this.#beginPromptImagePaste(destination);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
@@ -3772,17 +4318,26 @@ export class InputController {
 	/** Start one paste into an image-accepting prompt; `finish` delivers the collected text once. */
 	#beginPromptImagePaste(target: PromptPasteTarget): PromptImagePaste {
 		const pasted: string[] = [];
+		// Images attach one after another, in the order the paste hands them over.
+		let attaching: Promise<unknown> = Promise.resolve();
 		return {
 			sink: {
-				attach: (image, unsupportedMessage, sourcePath) =>
-					this.#attachPromptImage(target, image, unsupportedMessage, sourcePath),
+				attach: (pending, unsupportedMessage, sourcePath) => {
+					const attached = attaching.then(async () => {
+						const image = await pending;
+						return image ? this.#attachPromptImage(target, image, unsupportedMessage, sourcePath) : false;
+					});
+					attaching = attached.catch(() => {});
+					return attached;
+				},
 				pasteText: text => {
 					pasted.push(text);
 				},
 			},
 			finish: () => {
 				const text = pasted.join(" ");
-				if (text && this.#focusedPromptPasteTarget() === target) this.ctx.shell.paste(text);
+				// Typed, not pasted again: the prompt would take a refused path for a path paste, forever.
+				if (text && this.#focusedPromptPasteTarget() === target) target.insertText(text);
 			},
 		};
 	}
@@ -3795,10 +4350,10 @@ export class InputController {
 		return this.clipboard.isTerminalLocal?.() ?? true;
 	}
 
-	async #tryPasteClipboardImage(sink: ImagePasteSink): Promise<boolean> {
+	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) return false;
 		try {
-			const image = await this.clipboard.readImage();
+			const image = await clipboard.readImage();
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
@@ -3814,8 +4369,38 @@ export class InputController {
 		return this.#pasteImageIntoFocus(sink => this.#pasteImagePath(path, sink));
 	}
 
-	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
+	async #pasteImagePaths(
+		paths: readonly string[],
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
+		// The fallback for one path (a clipboard image or literal text) must land before the next path.
+		for (const [index, path] of paths.entries()) {
+			if (sink.signal?.aborted) {
+				// A cancelled paste keeps the paths it has not loaded, as text.
+				sink.pasteText(paths.slice(index).join(" "));
+				return;
+			}
+			await this.#pasteImagePath(path, sink, clipboard);
+		}
+	}
+
+	/** `clipboard`: where an unreadable path falls back to the copied image ({@link #snapshotClipboard}). */
+	async #pasteImagePath(
+		path: string,
+		sink: ImagePasteSink,
+		clipboard: ClipboardReads = this.clipboard,
+	): Promise<void> {
 		try {
+			if (isAudioPath(path)) {
+				if (sink.attachAudio) {
+					await sink.attachAudio(path);
+					return;
+				}
+				sink.pasteText(path);
+				this.ctx.showStatus("Audio paste is not supported in this prompt");
+				return;
+			}
 			if (isVideoPath(path)) {
 				if (sink.attachVideo) {
 					await sink.attachVideo(path);
@@ -3830,7 +4415,7 @@ export class InputController {
 			if (!image) {
 				// Path resolved but is not a readable image (e.g. a zero-byte or
 				// locked transient screenshot file). Prefer the clipboard bytes.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				sink.pasteText(path);
 				this.ctx.showStatus(translate("overlays.input_controller.pasted_path_not_image"));
 				return;
@@ -3850,7 +4435,7 @@ export class InputController {
 				// #2375: the bracketed paste forwarded by a local terminal carries a
 				// path on the *local* filesystem. The bytes may still be on the
 				// clipboard (Win+Shift+S), so try those before giving up.
-				if (await this.#tryPasteClipboardImage(sink)) return;
+				if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 				// Over SSH the clipboard lives on the remote host, so the path is
 				// genuinely unreachable; pasting it as text would look like the
 				// image was attached when nothing was sent. Surface an SSH-aware
@@ -3874,18 +4459,36 @@ export class InputController {
 				);
 				return;
 			}
-			if (await this.#tryPasteClipboardImage(sink)) return;
+			if (await this.#tryPasteClipboardImage(sink, clipboard)) return;
 			sink.pasteText(path);
 			this.ctx.showStatus(translate("overlays.input_controller.pasted_image_path_failed"));
 		}
 	}
 
-	/** Paste the clipboard's image (or its text) into the focused destination; later input waits for it. */
+	/**
+	 * Paste the clipboard's image (or its text) into the focused destination; later input waits
+	 * for it to be in the draft (an image's chip, loading). Settles once it is attached.
+	 */
 	handleImagePaste(): Promise<boolean> {
-		return this.#trackImagePaste(this.#pasteClipboard());
+		return this.#trackImagePaste(hold => this.#pasteClipboard(hold));
 	}
 
-	async #pasteClipboard(): Promise<boolean> {
+	/** The clipboard's contents read now, for a paste placed later ({@link #pasteClipboard}). */
+	#snapshotClipboard(): ClipboardReads {
+		const image = this.clipboard.readImage();
+		const text = this.clipboard.readText();
+		const fileUrls = this.clipboard.readMacFileUrls?.();
+		// The paste may skip a read (a text-only prompt skips the image): none surfaces as an unhandled rejection.
+		for (const read of [image, text, fileUrls]) read?.catch(() => {});
+		return {
+			readImage: () => image,
+			readText: () => text,
+			readMacFileUrls: fileUrls && (() => fileUrls),
+			isTerminalLocal: this.clipboard.isTerminalLocal,
+		};
+	}
+
+	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(translate("overlays.input_controller.remote_clipboard"));
 			return false;
@@ -3901,7 +4504,6 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			const sink = promptPaste?.sink ?? this.#editorImageSink;
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
 			// `public.file-url` representation and a generated 1024x1024
 			// file-icon bitmap on the pasteboard. `arboard::get_image()`
@@ -3922,15 +4524,18 @@ export class InputController {
 			// `readMacFileUrls` returns an empty list off Darwin, so on every
 			// other platform this is a no-op and the bitmap read below still
 			// runs first.
-			const fileUrls = textOnlyFocus ? [] : ((await this.clipboard.readMacFileUrls?.()) ?? []);
-			let attachedFromFileUrls = false;
-			for (const url of fileUrls) {
-				const candidate = extractImagePathFromText(url);
-				if (!candidate) continue;
-				await this.#pasteImagePath(candidate, sink);
-				attachedFromFileUrls = true;
+			const paths: string[] = [];
+			if (!textOnlyFocus) {
+				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
+					const candidate = extractImagePathFromText(url);
+					if (candidate) paths.push(candidate);
+				}
 			}
-			if (attachedFromFileUrls) return true;
+			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
+			if (paths.length > 0) {
+				await this.#pasteImagePaths(paths, sink, clipboard);
+				return true;
+			}
 			// No usable image-file URL (pure bitmap pasteboard: screenshots,
 			// browser copies, or a non-image Finder selection). Fall to the
 			// image representation. The text bridge starts alongside the image
@@ -3938,14 +4543,22 @@ export class InputController {
 			// so serial awaits stall an empty clipboard by their sum before
 			// "Clipboard is empty" can surface. Image precedence is preserved —
 			// a resolved text payload is discarded unused when an image is present.
-			const textPromise = this.clipboard.readText();
+			const textPromise = clipboard.readText();
 			// Settle-mark the shared promise so a later image throw (which skips
 			// the text await below) can never surface as an unhandled rejection.
 			textPromise.then(
 				() => {},
 				() => {},
 			);
-			const image = await this.clipboard.readImage();
+			if (!modalFocus && this.#copiedRichText) {
+				const copied = this.#clipboardDocument((await textPromise).replace(/\r\n?/g, "\n"));
+				if (copied) {
+					hold.release();
+					await this.#pasteClipboardDocument(copied.richText, copied.images);
+					return true;
+				}
+			}
+			const image = await clipboard.readImage();
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus(translate("overlays.input_controller.image_paste_unsupported"));
@@ -3978,7 +4591,7 @@ export class InputController {
 			// terminals do this for image clipboards).
 			const imagePath = textOnlyFocus ? null : extractImagePathFromText(text);
 			if (imagePath) {
-				await this.#pasteImagePath(imagePath, sink);
+				await this.#pasteImagePath(imagePath, sink, clipboard);
 				return true;
 			}
 			// Keep the initiating prompt as the only possible modal destination.
@@ -4012,20 +4625,15 @@ export class InputController {
 	}
 
 	/**
-	 * A marker-sized paste into the composer: gate it behind the large-paste menu. Returns
-	 * `true` to intercept (the editor skips its default `[Paste]` marker) once the paste reaches the
-	 * configured `paste.largeMenuThreshold` line count; otherwise `false` for default collapse-to-marker
-	 * behavior. The async menu is fired and forgotten — the editor only needs the synchronous verdict.
+	 * A paste big enough to collapse, read from the clipboard into the composer: pastes over
+	 * `paste.autoFileThreshold` lines save straight to a `local://` file, pastes reaching
+	 * `paste.largeMenuThreshold` open the large-paste menu (fired and forgotten), and the rest
+	 * collapse to a text chip.
 	 */
-	handleLargePaste(text: string, lineCount: number): boolean {
-		if (!this.#largePasteOpensMenu(lineCount)) {
-			// Below the menu threshold: stage the paste as a text-attachment chip
-			// (a compact token in the draft).
-			this.ctx.composer.insertTextAttachment(text);
-			return true;
-		}
-		void this.presentLargePasteMenu(text, lineCount);
-		return true;
+	handleLargePaste(text: string, lineCount: number): void {
+		if (this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
+			void this.#resolveLargePaste(text, lineCount);
+		else this.ctx.composer.insertTextAttachment(text);
 	}
 
 	/** Whether a paste of `lineCount` lines reaches the large-paste menu (`paste.largeMenuThreshold`). */
@@ -4035,38 +4643,65 @@ export class InputController {
 	}
 
 	/**
-	 * Present the large-paste menu and apply the chosen action: wrap in `<attachment>` tags (collapsed
-	 * to a `[Paste]` marker that expands on submit), save the text to a file and reference its path so
-	 * the agent can `read` it on demand, or paste inline. Cancelling (Esc) falls back to the default
-	 * inline paste marker, so the pasted content is never lost.
+	 * Whether a paste skips the large-paste menu and saves straight to a `local://` file
+	 * (`paste.autoFileThreshold`; 0 disables auto-saving).
 	 */
-	async presentLargePasteMenu(text: string, lineCount: number): Promise<void> {
+	#savesLargePasteToFile(content: RichText, lineCount: number): content is string {
+		const threshold = cfgPasteAutoFileThreshold.get(this.ctx.settings);
+		return threshold > 0 && lineCount > threshold && typeof content === "string";
+	}
+
+	/**
+	 * Apply the large-paste decision: over `paste.autoFileThreshold` lines save straight to
+	 * `local://`, at the menu threshold present the menu, otherwise collapse to a text chip. Saves
+	 * hold later input until the file and its reference are in the draft.
+	 */
+	async #resolveLargePaste(content: RichText, lineCount: number): Promise<void> {
+		if (this.#savesLargePasteToFile(content, lineCount)) {
+			await this.#duringProtectedPaste(() => this.#attachPasteAsFile(content, lineCount));
+		} else if (this.#largePasteOpensMenu(lineCount)) {
+			await this.presentLargePasteMenu(content, lineCount);
+		} else {
+			this.ctx.composer.insertTextAttachment(content);
+		}
+	}
+
+	/**
+	 * Present the large-paste menu and apply the chosen action: wrap in `<attachment>` tags (a text
+	 * chip that expands to the wrapped block on submit), save the text to a file and reference its
+	 * path so the agent can `read` it on demand, paste inline (a text chip), or insert the raw text
+	 * into the editor as ordinary editable text (useful when the clipboard lives on a remote client
+	 * and the host-clipboard raw-paste shortcut cannot reach it). Cancelling (Esc) falls back to the
+	 * inline chip, so the pasted content is never lost.
+	 */
+	async presentLargePasteMenu(content: RichText, lineCount: number): Promise<void> {
+		const WRAPPED_BLOCK = "Attach as a wrapped block";
+		const LOCAL_FILE = "Attach as local file";
+		const INLINE = "Paste inline";
+		const EDITABLE_TEXT = "Insert as editable text";
+
 		let choice: string | undefined;
 		try {
 			choice = await this.ctx.showHookSelector(
 				translate("overlays.input_controller.pasted_lines", { lineCount: `${lineCount}` }),
 				[
 					{
-						value: "wrapped",
-						label: translate("overlays.input_controller.attach_wrapped"),
-						description: translate("overlays.input_controller.wrapped_description"),
+						label: WRAPPED_BLOCK,
+						description: "Wrap the text in <attachment> tags, collapsed to a chip",
+						icon: "code",
 					},
-					{
-						value: "file",
-						label: translate("overlays.input_controller.attach_local_file"),
-						description: translate("overlays.input_controller.local_file_description"),
-					},
-					{
-						value: "inline",
-						label: translate("overlays.input_controller.paste_inline"),
-						description: translate("overlays.input_controller.inline_description"),
-					},
+					...(typeof content === "string"
+						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file", icon: "file" }]
+						: []),
+					{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
+					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
 				],
 				{
 					helpText: translate("overlays.input_controller.paste_inline_help", {
 						editorKey: `${actionKey("tui.select.cancel", this.ctx.keybindings)}`,
 					}),
 				},
+				{ kind: "user" },
 			);
 		} catch (error) {
 			logger.warn("large-paste menu failed", { error: error instanceof Error ? error.message : String(error) });
@@ -4074,18 +4709,18 @@ export class InputController {
 		}
 
 		switch (choice) {
-			case "wrapped":
-				this.ctx.composer.insertTextAttachment(text, wrapPasteInAttachmentBlock(text));
+			case WRAPPED_BLOCK:
+				this.ctx.composer.insertTextAttachment(content, { wrapped: true });
 				break;
-			case "file":
-				await this.#attachPasteAsFile(text, lineCount);
+			case LOCAL_FILE:
+				if (typeof content === "string") await this.#attachPasteAsFile(content, lineCount);
 				break;
-			case "inline":
-				this.ctx.composer.insertTextAttachment(text);
+			case EDITABLE_TEXT:
+				this.ctx.composer.insertRichText(content);
 				break;
+			case INLINE:
 			default:
-				// Esc / cancel: keep the original behavior — stage as a text-attachment chip.
-				this.ctx.composer.insertTextAttachment(text);
+				this.ctx.composer.insertTextAttachment(content);
 				break;
 		}
 	}
@@ -4093,7 +4728,7 @@ export class InputController {
 	/**
 	 * Save a large paste to the session's `local://` store and insert a clean `local://paste-N.md`
 	 * reference into the editor so the agent can `read` it on demand — instead of inlining the text or
-	 * leaking a raw temp path. Falls back to an inline paste marker when the write fails, so the
+	 * leaking a raw temp path. Falls back to an inline text chip when the write fails, so the
 	 * content is never lost.
 	 */
 	async #attachPasteAsFile(text: string, lineCount: number): Promise<void> {
@@ -4127,7 +4762,7 @@ export class InputController {
 
 	/**
 	 * Record a usage hit for a submitted known slash command so autocomplete
-	 * can rank frequent commands first. Builtin aliases canonicalize to the
+	 * can rank frequently and recently used commands first. Builtin aliases canonicalize to the
 	 * primary name; skill/custom/file/template commands record their full
 	 * first token (which may contain `:`).
 	 */
@@ -4151,31 +4786,130 @@ export class InputController {
 
 	createAutocompleteProvider(commands: SlashCommand[], basePath: string): AutocompleteProvider {
 		void commandUsage.load();
-		return createPromptActionAutocompleteProvider({
+		const modelHost = {
+			source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
+			registry: this.ctx.session.modelRegistry,
+			scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
+		};
+		const provider = createPromptActionAutocompleteProvider({
 			commands,
 			basePath,
-			commandUsage: name => commandUsage.get(name),
+			commandUsage: name => commandUsage.frecency(name),
 			emojiAutocomplete: () => cfgEmojiAutocomplete.get(this.ctx.settings),
-			modelMentions: createModelMentionSource({
-				source: createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
-				registry: this.ctx.session.modelRegistry,
-				scopedModels: () => this.ctx.session.scopedModels.map(s => s.model),
-			}),
-			agentMentions: this.ctx.agentMentions,
-			// This TUI host uses the default registry; the receiving session can change with focus.
+			modelMentions: createModelMentionSource(modelHost),
+			mentionModels: modelHost,
+			secrets: {
+				isEnabled: () => isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)),
+				listPersisted: async () => (await this.ctx.session.userSecretStore).listMeta(),
+				listSessionEphemeral: () =>
+					this.ctx.session.obfuscator
+						?.getNamedSecrets()
+						.flatMap(entry => (entry.ephemeral && entry.n !== undefined ? [{ id: entry.id, n: entry.n }] : [])) ??
+					[],
+			},
+			// The interactive host uses the default registry; the receiving session can change with focus.
 			internalUrlCaller: () => {
-				const manager = this.ctx.viewSession.sessionManager;
-				return { cwd: manager.getCwd(), sessionId: manager.getSessionId(), sessionFile: manager.getSessionFile() };
+				const { sessionManager: manager, activeRepoRoot } = this.ctx.viewSession;
+				return {
+					cwd: manager.getCwd(),
+					sessionId: manager.getSessionId(),
+					sessionFile: manager.getSessionFile(),
+					activeRepoRoot,
+				};
 			},
 			keybindings: this.ctx.keybindings,
 			copyCurrentLine: () => this.handleCopyCurrentLine(),
 			copyPrompt: () => this.handleCopyPrompt(),
-			undo: prefix => this.ctx.composer.undo(prefix),
+			undo: () => this.ctx.composer.undo(),
 			moveCursorToMessageEnd: () => this.ctx.composer.setCursor(this.ctx.composer.text().length),
 			moveCursorToMessageStart: () => this.ctx.composer.setCursor(0),
 			moveCursorToLineStart: () => this.ctx.composer.setCursor(this.#caretLine().start),
 			moveCursorToLineEnd: () => this.ctx.composer.setCursor(this.#caretLine().end),
 		});
+		this.#invalidateSecretsAutocomplete = () => provider.invalidateSecrets();
+		return provider;
+	}
+
+	/** Refresh saved IDs after a vault mutation, without resolving any secret value. */
+	invalidateSecretsAutocomplete(): void {
+		this.#invalidateSecretsAutocomplete?.();
+	}
+
+	#clipboardDocument(text: string) {
+		const copied = this.#copiedRichText;
+		return copied?.text === text ? copied : undefined;
+	}
+
+	async #protectClipboardParts(rich: RichText): Promise<readonly RichTextPart[]> {
+		const parts: RichTextPart[] = [];
+		const session = this.ctx.session;
+		const enabled = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings));
+		for (const part of flattenRichText(rich)) {
+			if (typeof part === "string" || part.type === "md") {
+				const text = typeof part === "string" ? part : part.data;
+				const spans = enabled ? detectPastedSecrets(text) : [];
+				if (spans.length > 0) parts.push(...(await this.#namePastedSecrets(text, spans)));
+				else parts.push(part);
+			} else if (part.type === "secret" && part.ephemeral) {
+				const active =
+					enabled && part.id
+						? session.obfuscator?.getNamedSecrets().find(entry => entry.ephemeral && entry.id === part.id)
+						: undefined;
+				if (active) {
+					parts.push({ type: "secret", id: active.id, n: active.n ?? part.n, ephemeral: true });
+				} else {
+					this.ctx.showWarning("Ephemeral secret belongs to another session and was not pasted");
+				}
+			} else if (part.type === "secret" && part.id && enabled) {
+				const atom = await session.activateNamedSecret(part.id);
+				parts.push(atom ?? `@s:${part.id}`);
+			} else if (part.type === "secret" && !part.id) {
+				if (part.ref && session.obfuscator?.describePlaceholder(`$$${part.ref}$$`)) parts.push(part);
+			} else if (part.type === "paste") {
+				parts.push({ ...part, content: await this.#protectClipboardParts(part.content) });
+			} else {
+				parts.push(part);
+			}
+		}
+		return session.obfuscator?.obfuscates() ? obfuscateRichText(parts, session.obfuscator) : parts;
+	}
+
+	async #pasteClipboardDocument(rich: RichText, images?: readonly (ImageContent | undefined)[]): Promise<void> {
+		await this.#duringProtectedPaste(async () => {
+			const sessionId = this.ctx.session.sessionId;
+			const parts = await this.#protectClipboardParts(rich);
+			if (sessionId === this.ctx.session.sessionId) this.ctx.composer.insertRichText(parts, images ?? []);
+		});
+	}
+
+	/** Read a Vim clipboard paste through the same admission path as a composer paste. */
+	async readRichClipboard(): Promise<
+		{ richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] } | undefined
+	> {
+		if (!this.#clipboardIsTerminalLocal()) return undefined;
+		return this.#duringProtectedPaste(async () => {
+			const text = (await this.clipboard.readText()).replace(/\r\n?/g, "\n");
+			const cached = this.#clipboardDocument(text);
+			const richText = await this.#protectClipboardParts(cached?.richText ?? text);
+			return { richText, images: cached?.images };
+		});
+	}
+
+	/** Write a safe external projection and retain the same document for terminal-only round trips. */
+	async copyRichText(rich: RichText, images?: readonly (ImageContent | undefined)[]): Promise<void> {
+		const obfuscator = this.ctx.session.obfuscator;
+		const safe = obfuscator?.obfuscates() ? obfuscateRichText(rich, obfuscator) : flattenRichText(rich);
+		if (!safe.some(part => typeof part !== "string")) {
+			this.#copiedRichText = undefined;
+			await copyToClipboard(richTextToPlainCopy(safe));
+			return;
+		}
+		const compacted = images ? compactImageAtoms(safe, images) : null;
+		const richText = compacted?.richText ?? safe;
+		const media = images && (compacted ? compacted.keep.map(i => images[i]) : images.slice());
+		const encoded = encodeRichTextClipboard(richText, media);
+		this.#copiedRichText = { text: encoded.text, richText, images: media };
+		await copyToClipboard(encoded.text, { html: encoded.html, richText: encoded.richtextJson });
 	}
 
 	/** The composer line holding the caret: its text and its start and end offsets. */
@@ -4190,33 +4924,26 @@ export class InputController {
 
 	/** Copy the current editor line to the system clipboard. */
 	handleCopyCurrentLine(): void {
-		const { text } = this.#caretLine();
-		if (!text) {
-			this.ctx.showStatus(t("interactive.copy.empty"));
-			return;
-		}
-		try {
-			copyToClipboard(text);
-			const sanitized = sanitizeText(text);
-			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(t("interactive.copy.line", { preview }));
-		} catch {
-			this.ctx.showWarning(t("interactive.copy.failed"));
-		}
+		const { start, end } = this.#caretLine();
+		void this.#copyWithPreview(this.ctx.composer.sliceRichText(start, end), "Copied line");
 	}
 
 	/** Copy current prompt text to system clipboard. */
 	handleCopyPrompt(): void {
-		const text = this.ctx.composer.text();
-		if (!text) {
-			this.ctx.showStatus(t("interactive.copy.empty"));
+		void this.#copyWithPreview(this.ctx.composer.richText(), "Copied");
+	}
+
+	/** Preview only the plain, masked clipboard projection. */
+	async #copyWithPreview(rich: readonly RichTextPart[], label: string): Promise<void> {
+		if (rich.length === 0) {
+			this.ctx.showStatus("Nothing to copy");
 			return;
 		}
 		try {
-			copyToClipboard(text);
-			const sanitized = sanitizeText(text);
-			const preview = sanitized.length > 30 ? `${sanitized.slice(0, 30)}...` : sanitized;
-			this.ctx.showStatus(t("interactive.copy.preview", { preview }));
+			await this.copyRichText(rich, this.ctx.composer.pendingImages);
+			const text = sanitizeText(this.#copiedRichText?.text ?? richTextToPlainCopy(rich));
+			const preview = text.length > 30 ? `${text.slice(0, 30)}…` : text;
+			this.ctx.showStatus(preview ? `${label}: ${preview}` : label, feedback.receipt);
 		} catch {
 			this.ctx.showWarning(t("interactive.copy.failed"));
 		}
@@ -4265,7 +4992,7 @@ export class InputController {
 	}
 
 	toggleToolOutputExpansion(): void {
-		if (this.ctx.hideToolActivity) {
+		if (this.ctx.toolActivity === "hidden") {
 			const visibilityKey = actionKey("app.tools.toggleVisibility", this.ctx.keybindings);
 			const visibilityHint = visibilityKey
 				? translate("overlays.input_controller.visibility_hint", { visibilityKey: `${visibilityKey}` })
@@ -4277,24 +5004,23 @@ export class InputController {
 		}
 		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
 		this.ctx.showStatus(
-			translate("overlays.input_controller.tool_output_expansion", {
-				value: `${this.ctx.toolOutputExpanded ? translate("overlays.input_controller.enabled") : translate("overlays.input_controller.disabled")}`,
-			}),
+			`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`,
+			feedback.state,
 		);
 	}
 
-	toggleToolActivityVisibility(): void {
-		this.ctx.hideToolActivity = !this.ctx.hideToolActivity;
-		cfgDisplayHideToolActivity.set(this.ctx.settings, this.ctx.hideToolActivity);
-		if (!this.ctx.hideToolActivity) this.ctx.toolOutputExpanded = false;
-		// Live blocks follow the flag; tool rows already retired to terminal history change only
+	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
+	cycleToolActivity(): void {
+		const next =
+			TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(this.ctx.toolActivity) + 1) % TOOL_ACTIVITY_MODES.length]!;
+		this.ctx.toolActivity = next;
+		cfgDisplayToolActivity.set(this.ctx.settings, next);
+		// A new mode starts folded: Ctrl+O left on would draw every concise row as its full card.
+		this.ctx.toolOutputExpanded = false;
+		// Live blocks follow the mode; tool rows already retired to terminal history change only
 		// when the scrollback is rebuilt.
 		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(
-			translate("overlays.input_controller.tool_activity", {
-				value: `${this.ctx.hideToolActivity ? "hidden" : "visible"}`,
-			}),
-		);
+		this.ctx.showStatus(`Tool activity: ${next}`, feedback.state);
 	}
 
 	setToolsExpanded(expanded: boolean): void {
@@ -4320,11 +5046,7 @@ export class InputController {
 		// An explicit display gesture: rebuild terminal history so the change also applies to rows
 		// already retired from the viewport (#10177).
 		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(
-			translate("overlays.input_controller.thinking_blocks", {
-				value: `${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`,
-			}),
-		);
+		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`, feedback.state);
 	}
 
 	async openExternalEditor(): Promise<void> {
@@ -4335,15 +5057,10 @@ export class InputController {
 			return;
 		}
 
-		const visible = this.ctx.shell.host?.driver.visibleRows() ?? [];
-		const currentText = formatExternalEditorDraft(visible, this.ctx.composer.expandedText());
+		const currentText = this.ctx.composer.expandedText();
 		try {
 			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md", env }));
-			if (result !== null) {
-				const message = extractExternalEditorMessage(result);
-				if (message === null) this.ctx.showWarning(translate("overlays.input_controller.external_editor_marker_removed"));
-				else this.ctx.composer.setText(message);
-			}
+			if (result !== null) this.ctx.composer.setText(result);
 		} catch (error) {
 			this.ctx.showWarning(
 				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
@@ -4377,17 +5094,15 @@ export class InputController {
 			this.#extensionShortcuts.set(id, () => {
 				// Bound once at startup; a live `disabledExtensions` edit may have suspended the owner since.
 				if (!runner.isExtensionActive(shortcut.extensionPath)) return;
-				const ctx = runner.createCommandContext();
-				try {
-					runner.runScoped(() => shortcut.handler(ctx));
-				} catch (err) {
+				const ctx = runner.createCommandContext(shortcut.extensionPath);
+				void Promise.try(() => runner.runScoped(() => shortcut.handler(ctx))).catch(err => {
 					runner.emitError({
 						extensionPath: shortcut.extensionPath,
 						event: "shortcut",
 						error: err instanceof Error ? err.message : String(err),
 						stack: err instanceof Error ? err.stack : undefined,
 					});
-				}
+				});
 			});
 		}
 	}

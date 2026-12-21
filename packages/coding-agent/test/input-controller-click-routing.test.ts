@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
-import { PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { SubagentHud, SubagentHudModel, subagentEntries } from "../src/ui/dock/subagents";
 import { Shell } from "../src/ui/shell";
+
+// This ID used to identify the toggle, but is now a valid agent ID.
+const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 
 function mount(firstId = "Worker") {
 	const model = new SubagentHudModel();

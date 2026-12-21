@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";

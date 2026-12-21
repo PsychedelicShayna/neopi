@@ -3,11 +3,21 @@
  * derived facts both faces (the native dashboard and the terminal text
  * dashboard) share: status tallies, the best run, the mode line.
  */
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { currentResults } from "../../../autoresearch/results-data";
+import {
+	currentResults,
+	findBaselineMetric,
+	findBaselineRunNumber,
+	findBaselineSecondary,
+	isBetter,
+} from "../../../autoresearch/results-data";
 import { formatNum } from "../../../autoresearch/tool-details";
-import type { ExperimentResult, ExperimentState, ExperimentStatus } from "../../../autoresearch/tool-details";
-import { isBetter } from "../../../autoresearch/results-data";
+import type {
+	ExperimentResult,
+	ExperimentState,
+	ExperimentStatus,
+	NumericMetricMap,
+} from "../../../autoresearch/tool-details";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** The experiment runtime the dashboard shows. */
 export interface AutoresearchDashboardRuntime {
@@ -49,6 +59,46 @@ export function findBestResult(state: ExperimentState): IndexedResult | null {
 		if (!best || isBetter(result.metric, best.result.metric, state.bestDirection)) best = { index, result };
 	});
 	return best;
+}
+
+/** What both dashboard faces summarize about the current segment. */
+export interface SegmentSummary {
+	readonly current: ExperimentResult[];
+	readonly counts: Record<ExperimentStatus, number>;
+	readonly baseline: number | null;
+	readonly baselineRun: number | null;
+	readonly baselineSecondary: NumericMetricMap;
+	readonly best: IndexedResult | null;
+	/** {@link secondarySummary} of each measured secondary metric at the best run; empty without one. */
+	readonly bestSecondary: string[];
+}
+
+/** The current segment's runs, tallies, baseline and best run, for the native and terminal dashboards. */
+export function segmentSummary(state: ExperimentState): SegmentSummary {
+	const current = currentResults(state.results, state.currentSegment);
+	const baselineSecondary = findBaselineSecondary(state.results, state.currentSegment, state.secondaryMetrics);
+	const best = findBestResult(state);
+	const bestSecondary = best
+		? state.secondaryMetrics
+				.map(metric =>
+					secondarySummary(
+						metric.name,
+						best.result.metrics[metric.name],
+						baselineSecondary[metric.name],
+						metric.unit,
+					),
+				)
+				.filter(detail => detail !== null)
+		: [];
+	return {
+		current,
+		counts: statusCounts(current),
+		baseline: findBaselineMetric(state.results, state.currentSegment),
+		baselineRun: findBaselineRunNumber(state.results, state.currentSegment),
+		baselineSecondary,
+		best,
+		bestSecondary,
+	};
 }
 
 /** Runs of the current segment, with their positions. */
@@ -101,7 +151,7 @@ export function secondaryCell(value: number | undefined, unit: string, baseline:
 }
 
 /** `name value change` of a secondary metric at the best run, or null when unmeasured. */
-export function secondarySummary(
+function secondarySummary(
 	name: string,
 	value: number | undefined,
 	baseline: number | undefined,

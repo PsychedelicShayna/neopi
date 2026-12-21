@@ -19,6 +19,7 @@ import { matchesAppInterrupt, matchesSelectCancel } from "../../../config/keybin
 import { MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { listKeyId } from "../../../config/keybindings/matchers";
 
 type TransportType = "stdio" | "http" | "sse";
 type AuthMethod = "none" | "oauth" | "manual";
@@ -308,6 +309,7 @@ const REAL_CLOCK: MCPAddWizardClock = {
 	delay: ms => Bun.sleep(ms),
 	every(ms, tick) {
 		const handle = setInterval(tick, ms);
+		handle.unref?.();
 		return () => clearInterval(handle);
 	},
 };
@@ -363,6 +365,7 @@ export class MCPAddWizardModel {
 	/** Bumped when a test starts and on every step back: a test settling later is stale. */
 	#attempt = 0;
 	#oauthAbort: AbortController | null = null;
+	#stopHealthSpinner: (() => void) | null = null;
 	readonly #clock: MCPAddWizardClock;
 	#rev = 0;
 
@@ -385,11 +388,6 @@ export class MCPAddWizardModel {
 
 	touch(): void {
 		this.rev.set(++this.#rev);
-	}
-
-	/** Whether Back exists on the mounted step (the name step cancels instead). */
-	hasBack(): boolean {
-		return this.step !== "name";
 	}
 
 	/** The phase strip: whether Auth was skipped (no credentials needed). */
@@ -663,9 +661,8 @@ export class MCPAddWizardModel {
 			this.paste(key.text);
 			return true;
 		}
-		if (matchesAppInterrupt(key)) {
-			if (this.#oauthAbort) this.#oauthAbort.abort("MCP OAuth flow cancelled by user");
-			else this.action("cancel");
+		if (key.id === "ctrl+c") {
+			this.#cancelWizard();
 			return true;
 		}
 		if (this.#oauthAbort) return true;
@@ -675,32 +672,14 @@ export class MCPAddWizardModel {
 			else return key.id === "tab";
 			return true;
 		}
-		if (this.view.kind === "choice" && (this.help || key.text === "?")) {
-			this.#keys.reset();
-			if (key.text === "?" || matchesSelectCancel(key)) this.help = !this.help;
-			this.touch();
-			return true;
-		}
-		if (key.id === "escape" || getKeybindings().matches(key, "app.navigation.dismiss")) this.action("back");
-		else if (this.view.kind !== "async") {
-			const action = this.#keys.read(key);
-			if (!action || action === "pending") return true;
-			if (action.kind === "cancel") this.action("back");
-			else if (action.kind === "confirm") this.#choose();
-			else if (this.view.kind === "choice") {
-				const count = this.view.choices.length;
-				if (action.kind === "move") this.selected = (this.selected + action.delta + count) % count;
-				else if (action.kind === "boundary") this.selected = action.edge === "first" ? 0 : count - 1;
-				else if (action.kind === "page" || action.kind === "halfPage") {
-					const step = action.kind === "page" ? count : Math.max(1, Math.floor(count / 2));
-					this.selected = Math.max(0, Math.min(count - 1, this.selected + action.delta * step));
-				} else if (action.kind === "scroll") {
-					const by = menuScrollBy(action);
-					if (by) this.choiceScroll = { by, n: (this.choiceScroll?.n ?? 0) + 1 };
-				}
-				this.touch();
-			}
-		}
+		const nav = listKeyId(key.id);
+		if (this.view.kind === "async" && nav !== "escape") return true;
+		if (nav === "escape") {
+			if (this.step === "name") this.#cancelWizard();
+			else this.#goBack();
+		} else if (nav === "enter") this.#choose();
+		else if (nav === "up") this.#moveSelection(-1);
+		else if (nav === "down") this.#moveSelection(1);
 		return true;
 	}
 
@@ -745,12 +724,12 @@ export class MCPAddWizardModel {
 				this.#settled = true;
 				this.#attempt++;
 				this.#oauthAbort?.abort("MCP OAuth flow cancelled by user");
-				this.callbacks.onCancel();
+				this.#cancelWizard();
 				return;
 			case "back":
 				if (this.#oauthAbort) this.#oauthAbort.abort("MCP OAuth flow cancelled by user");
 				else if (this.view.kind === "input") this.#cancelInput();
-				else if (this.step === "name") this.action("cancel");
+				else if (this.step === "name") this.#cancelWizard();
 				else this.#goBack();
 				break;
 			case "next":
@@ -775,7 +754,7 @@ export class MCPAddWizardModel {
 	}
 
 	#cancelInput(): void {
-		if (this.step === "name") this.action("cancel");
+		if (this.step === "name") this.#cancelWizard();
 		else this.#goBack();
 	}
 
@@ -921,9 +900,15 @@ export class MCPAddWizardModel {
 		}
 	}
 
+	#moveSelection(delta: number): void {
+		const count = this.#maxIndex() + 1;
+		this.selected = (this.selected + delta + count) % count;
+	}
+
 	#goBack(): void {
 		this.#rememberDraft();
 		this.#attempt++;
+		this.#cancelHealthCheck();
 		this.#validationError = null;
 		const s = this.state;
 		const connection = s.transport === "stdio" ? "args" : "url";
@@ -979,7 +964,25 @@ export class MCPAddWizardModel {
 				this.selected = s.scope === "user" ? 0 : 1;
 				break;
 		}
+
 		this.#show();
+	}
+
+	#cancelHealthCheck(): void {
+		this.#stopHealthSpinner?.();
+		this.#stopHealthSpinner = null;
+	}
+
+	#cancelWizard(): void {
+		this.dispose();
+		this.callbacks.onCancel();
+	}
+
+	dispose(): void {
+		this.#attempt++;
+		this.#cancelHealthCheck();
+		this.#oauthAbort?.abort();
+		this.#oauthAbort = null;
 	}
 
 	// ─── Async steps ────────────────────────────────────────────────────────
@@ -1135,6 +1138,7 @@ export class MCPAddWizardModel {
 			back: t("overlays.mcp_add_wizard.stop_waiting"),
 		});
 		const abort = new AbortController();
+		const attempt = ++this.#attempt;
 		this.#oauthAbort = abort;
 		try {
 			const fallback = s.oauthResourceIsFallback || (!s.oauthResource && s.transport !== "stdio");
@@ -1156,15 +1160,14 @@ export class MCPAddWizardModel {
 				},
 			);
 			this.#oauthAbort = null;
-			if (this.#settled) return;
-			abort.signal.throwIfAborted();
+			if (attempt !== this.#attempt) return;
 			s.oauthCredentialId = result.credentialId;
 			if (result.clientId) s.oauthClientId = result.clientId;
 			s.oauthResource = result.resource ?? resource;
 			await this.#healthCheck();
 		} catch (error) {
 			this.#oauthAbort = null;
-			if (this.#settled) return;
+			if (attempt !== this.#attempt) return;
 			const cancelled = error instanceof Error && error.name === "MCPOAuthCancelledError";
 			const display = displayText(error instanceof Error ? error.message : String(error));
 			let tip: string | undefined;
@@ -1182,7 +1185,8 @@ export class MCPAddWizardModel {
 
 	async #healthCheck(): Promise<void> {
 		const attempt = ++this.#attempt;
-		const signedIn: WizardStatus = { key: "signed-in", state: "ok", label: t("overlays.mcp_add_wizard.signed_in") };
+		this.#cancelHealthCheck();
+		const signedIn: WizardStatus = { key: "signed-in", state: "ok", label: "Signed in" };
 		const checking = {
 			phase: PHASE_AUTH,
 			title: t("overlays.mcp_add_wizard.checking_server"),
@@ -1200,35 +1204,49 @@ export class MCPAddWizardModel {
 			statuses: [signedIn, { key: "health", state: "busy", label: t("overlays.mcp_add_wizard.waiting_for_server") }],
 		});
 		const stop = this.#clock.every(80, () => {
+			if (attempt !== this.#attempt) {
+				stop();
+				if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
+				return;
+			}
 			this.ticks++;
 			this.touch();
 		});
+		this.#stopHealthSpinner = stop;
 		let failure: unknown;
 		let failed = false;
-		const test = this.callbacks.onTestConnection;
-		if (test) {
-			try {
-				const { promise: timeout, reject } = Promise.withResolvers<never>();
-				const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
+		try {
+			const test = this.callbacks.onTestConnection;
+			if (test) {
 				try {
-					await Promise.race([test(this.#config(true, true)), timeout]);
-				} finally {
-					clearTimeout(timer);
+					const { promise: timeout, reject } = Promise.withResolvers<never>();
+					const timer = setTimeout(() => reject(new Error("Health check timed out after 10 seconds")), 10_000);
+					timer.unref?.();
+					try {
+						await Promise.race([test(this.#config(true, true)), timeout]);
+					} finally {
+						clearTimeout(timer);
+					}
+				} catch (error) {
+					failed = true;
+					failure = error;
 				}
-			} catch (error) {
-				failed = true;
-				failure = error;
 			}
+		} finally {
+			stop();
+			if (this.#stopHealthSpinner === stop) this.#stopHealthSpinner = null;
 		}
-		stop();
 		if (attempt !== this.#attempt) return;
 		this.#async(
 			failed
 				? {
 						...checking,
 						lines: [
-							{ text: t("overlays.mcp_add_wizard.health_check_running"), tone: "muted" },
-							{ text: t("overlays.mcp_add_wizard.health_check_failed"), tone: "warning" },
+							{ text: "Running connection health check...", tone: "muted" },
+							{
+								text: `${this.terminal.theme().symbols.symbol("status.warning")} Health check failed (will still save config)`,
+								tone: "warning",
+							},
 							{ text: "" },
 							{ text: displayText(failure instanceof Error ? failure.message : String(failure)), tone: "muted" },
 						],

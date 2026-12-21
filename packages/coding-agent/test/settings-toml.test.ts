@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
 import { orderedSettings } from "../src/config/all-settings";
 import { dumpSettingsToml, overlaySettingsToml } from "../src/config/settings-toml";
-import { parseConfigArgs } from "../src/cli/config-cli";
+import Config from "../src/commands/config";
 import { cfgCompactionEnabled } from "../src/session/context-settings";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
@@ -111,6 +111,7 @@ describe("settings.toml", () => {
 		}
 		await Bun.write(path.join(agentDir, "settings.toml"), text);
 		expect(await Settings.loadReadOnly({ agentDir, cwd })).toBeInstanceOf(Settings);
-		expect(parseConfigArgs(["config", "dump-toml"])?.action).toBe("dump-toml");
+		const command = new Config(["dump-toml"], { bin: "npi", version: "test", commands: new Map([["config", Config]]) });
+		expect((await command.parse(Config)).args.action).toBe("dump-toml");
 	});
 });

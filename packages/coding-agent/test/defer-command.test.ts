@@ -19,6 +19,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { submitDraft } from "./helpers/tcodingagen16";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -55,7 +56,6 @@ function harness() {
 		settings: session.settings,
 		onInputCallback: undefined,
 		handleTanCommand: vi.fn(async () => true),
-		flushPendingBashComponents: vi.fn(),
 		withLocalSubmission: async <T>(_text: string, fn: () => Promise<T>): Promise<T> => await fn(),
 		isKnownSlashCommand: text => lookupBuiltinSlashCommand(text.slice(1).split(/\s|:/, 1)[0] ?? "") !== undefined,
 		slashCommandNames: new Set(["defer", "tan"]),
@@ -67,7 +67,7 @@ function harness() {
 	const editor = ctx.composer;
 	const controller = new InputController(ctx);
 	controller.setupEditorSubmitHandler();
-	return { ctx, editor, session, mock, controller, submit: async (text: string) => await editor.onSubmit?.(text) };
+	return { ctx, editor, session, mock, controller, submit: async (text: string) => await submitDraft(editor, text) };
 }
 
 async function waitUntil(predicate: () => boolean): Promise<void> {
@@ -257,18 +257,17 @@ describe("/defer", () => {
 		h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "deferred.png");
 		await h.submit("/defer 5ms inspect [Image #1]");
 		expect(h.editor.pendingImages).toEqual([]);
-		h.editor.setText("current draft [Image #1]");
-		h.editor.pendingImages.splice(0, h.editor.pendingImages.length, newerImage);
-		h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "newer.png");
+		h.editor.setRichText(["current draft ", { type: "image", n: 1 }], [newerImage], ["newer.png"]);
+		const draft = h.editor.richText();
 		await waitUntil(() => prompt.mock.calls.length === 1);
-		expect(prompt).toHaveBeenCalledWith("inspect [Image #1]", {
-			streamingBehavior: "steer",
-			images: [deferredImage],
-		});
-		expect(h.editor.expandedText()).toBe("current draft [Image #1]");
+		expect(prompt).toHaveBeenCalledWith(
+			"inspect [Image #1]",
+			expect.objectContaining({ streamingBehavior: "steer", images: [deferredImage] }),
+		);
+		expect(h.editor.richText()).toEqual(draft);
 		expect(h.editor.pendingImages).toEqual([newerImage]);
 		expect(h.editor.pendingImageLinks).toEqual(["newer.png"]);
-		expect(h.editor.imageLink({ label: "[Image #1]", kind: "image", n: 1, image: newerImage })).toBe("newer.png");
+		expect(h.editor.imageLink(h.editor.chips()[0]!)).toBe("newer.png");
 	});
 
 	it("preserves a deferred literal command's whitespace and unexpanded payload", async () => {
@@ -330,8 +329,8 @@ describe("/defer", () => {
 			const finished = Promise.withResolvers<void>();
 			let delivery: Promise<void> | undefined;
 			const onSubmit = h.editor.onSubmit;
-			h.editor.onSubmit = text => {
-				const pending = Promise.resolve(onSubmit?.(text));
+			h.editor.onSubmit = (text, richText) => {
+				const pending = Promise.resolve(onSubmit?.(text, richText));
 				if (text === "old conversation payload") delivery = pending;
 				return pending;
 			};
@@ -469,9 +468,8 @@ describe("/defer", () => {
 			await h.submit("/defer 5ms /tan old command [Image #1]");
 			await entered.promise;
 			await h.session.newSession();
-			h.editor.setText("new conversation draft");
-			h.editor.pendingImages.splice(0, h.editor.pendingImages.length, newImage);
-			h.editor.pendingImageLinks.splice(0, h.editor.pendingImageLinks.length, "new.png");
+			h.editor.setRichText(["new conversation draft ", { type: "image", n: 1 }], [newImage], ["new.png"]);
+			const draft = h.editor.richText();
 			release.resolve();
 			await finished.promise;
 			await Bun.sleep(25);
@@ -479,9 +477,9 @@ describe("/defer", () => {
 			expect(child?.mock.calls ?? []).toHaveLength(0);
 			expect(h.editor.pendingImages).toEqual([newImage]);
 			expect(h.editor.pendingImageLinks).toEqual(["new.png"]);
-			expect(h.editor.imageLink({ label: "[Image #1]", kind: "image", n: 1, image: newImage })).toBe("new.png");
+			expect(h.editor.imageLink(h.editor.chips()[0]!)).toBe("new.png");
 			expect(h.session.getQueuedMessages()).toEqual(expect.objectContaining({ steering: [], followUp: [] }));
-			expect(h.editor.expandedText()).toBe("new conversation draft");
+			expect(h.editor.richText()).toEqual(draft);
 		});
 	}
 

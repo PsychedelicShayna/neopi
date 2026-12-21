@@ -644,7 +644,7 @@ function newPreset(kind) {
 	commit(
 		T("act.newPreset"),
 		() => {
-			(mix[kind] ??= {})[name] = kind === "roles" ? "" : "{{> moa-parts}}";
+			(mix[kind] ??= {})[name] = kind === "roles" ? "" : boot.bundled.envelopes.handoff;
 		},
 		{ quiet: true },
 	);
@@ -2146,13 +2146,13 @@ function panelVerdict(n) {
 
 /* ═══════════════════════════ A PATH ═══════════════════════════ */
 /* Renders a template the way the engine would, with chips standing in for text that only exists during a run.
-   Handles the constructs the bundled templates use: {{name}}, {{#if name}}…{{/if}} and the {{> moa-parts}} partial. */
+   Handles the bundled output tags and conditional blocks. */
 function renderTemplate(source, lookupVar) {
-	let src = source.replace(/\{\{>\s*moa-parts\s*\}\}/g, boot.bundled.partial ?? "");
-	const block = /\{\{#if\s+([\w.]+)\s*\}\}((?:(?!\{\{#if)[\s\S])*?)\{\{\/if\}\}/;
+	let src = source;
+	const block = /\{%\s*if\s+([\w.]+)\s*%\}((?:(?!\{%\s*if\b)[\s\S])*?)\{%\s*endif\s*%\}/;
 	for (let m, tries = 0; (m = block.exec(src)) && tries < 200; tries++) {
 		const v = lookupVar(m[1]),
-			[yes, no = ""] = m[2].split(/\{\{else\}\}/);
+			[yes, no = ""] = m[2].split(/\{%\s*else\s*%\}/);
 		src = src.slice(0, m.index) + (v != null && v !== "" ? yes : no) + src.slice(m.index + m[0].length);
 	}
 	src = src.replace(/\n{3,}/g, "\n\n").trim();
@@ -2224,7 +2224,6 @@ function insertChips(area, e) {
 		"{{from.id}}",
 		"{{to.id}}",
 		...PARTS.map(p => `{{x.${partToken(p)}}}`),
-		"{{> moa-parts}}",
 	];
 	return h(
 		"div",
@@ -2559,7 +2558,7 @@ function panelEdge(e) {
 									T("act.envelope"),
 									() => {
 										if (v === " custom") {
-											e.envelope = source ?? "{{> moa-parts}}";
+											e.envelope = source ?? boot.bundled.envelopes.handoff;
 											e.$inline = true;
 										} else {
 											delete e.$inline;

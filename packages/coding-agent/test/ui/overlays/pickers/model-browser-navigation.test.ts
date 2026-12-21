@@ -260,7 +260,7 @@ test("discovery dates survive fuzzy search and paid speech is not free token usa
 	menu.setQuery("model");
 	expect(menu.queryMatches?.map(item => item.id)).toEqual([second.id, first.id]);
 	expect(menu.render(140)[2]).toContain("2026-12-20");
-	expect(menu.pickerItem(paid).facts).toMatchObject({ discovered: "2026-12-20", price: "$0.21/h" });
+	expect(menu.pickerItems([paid]).items[0]?.facts).toMatchObject({ discovered: "2026-12-20", price: "$0.21/h" });
 	menu.setQuery("free");
 	expect(menu.queryMatches?.map(item => item.id)).toEqual([first.id]);
 });

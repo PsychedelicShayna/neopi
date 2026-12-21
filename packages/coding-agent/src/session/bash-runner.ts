@@ -8,6 +8,7 @@ import {
 	drainAbortedShells,
 	executeBash as executeBashCommand,
 	releaseShellSessions,
+	sessionShellEnv,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
@@ -95,6 +96,8 @@ export class BashRunner {
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
+		const abortController = new AbortController();
+		this.#abortControllers.add(abortController);
 		try {
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
@@ -105,6 +108,7 @@ export class BashRunner {
 					cwd,
 				});
 				if (hookResult?.result) {
+					this.#abortControllers.delete(abortController);
 					targetTransferred = true;
 					await this.#recordResultForTarget(target, command, hookResult.result, options);
 					return hookResult.result;
@@ -121,14 +125,12 @@ export class BashRunner {
 			// and a legacy hook that mutates its context.env in place (a supported
 			// pattern) would otherwise poison that cache for every later command.
 			const shellEnv =
-				options?.useUserShell === true
+				options?.useUserShell === true && !abortController.signal.aborted
 					? extensionRunner
 							?.getRegisteredTool("bash")
 							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
 					: undefined;
 
-			const abortController = new AbortController();
-			this.#abortControllers.add(abortController);
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
@@ -141,8 +143,10 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: shellEnv,
-					environment: this.#host.environment,
+					env: {
+						...shellEnv,
+						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
+					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
@@ -154,6 +158,7 @@ export class BashRunner {
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
 		} finally {
+			this.#abortControllers.delete(abortController);
 			if (!targetTransferred) await this.#releaseSessionTarget(target);
 		}
 	}

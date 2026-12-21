@@ -13,7 +13,7 @@ import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import { encodeKeyId } from "./keys";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import { currentControlActor, runAsControlActor } from "./actor";
+import { currentControlActor, runAsControlActor, runAsControlCommand } from "./actor";
 import { DialogRegistry, dialogRegistry, setDialogRegistry, trackMountedDialog } from "./dialogs";
 import type { ControlHost } from "./host";
 import type { ControlPresenter, RewindOutcome } from "./presenter";
@@ -101,7 +101,8 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 				await runWithDetachedDraft(async () => {
 					if (!composer.onSubmit) throw new Error("The composer is not ready for submission");
 					composer.setDraft(submitted, images);
-					await composer.onSubmit(submitted, commandActor);
+					const submit = composer.onSubmit;
+					await runAsControlCommand(commandActor, async () => submit(submitted, composer.richText()));
 				});
 				return { delivery: "started" };
 			});

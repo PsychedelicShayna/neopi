@@ -1,4 +1,5 @@
 import type { FramePlan, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { Vt, type VtOptions } from "./vt";
 export const CAPABILITIES: TerminalCapabilities = {
 	truecolor: true,
@@ -11,6 +12,11 @@ export const CAPABILITIES: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: null,
+	cellAspect: null,
+	emoji: CONSERVATIVE_EMOJI,
+	styledUnderlines: false,
+	italics: false,
+	glyphs: false,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,

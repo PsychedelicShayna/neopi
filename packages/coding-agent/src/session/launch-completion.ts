@@ -1,3 +1,4 @@
+import { prompt } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 
 import type { DaemonCompletionEvent } from "../daemon/protocol";

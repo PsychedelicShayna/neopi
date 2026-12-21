@@ -14,7 +14,7 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { $ } from "bun";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
+import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { stampNativeVersion } from "../../../scripts/stamp-native-version";
 import { generateEnumExports } from "./gen-enums";
 
@@ -60,41 +60,28 @@ const rustDir = path.join(repoRoot, "crates/natives");
 const nativeDir = path.join(import.meta.dir, "../native");
 const packageJsonPath = path.join(import.meta.dir, "../package.json");
 
-const requestedVariant = Bun.env.OMP_NATIVE_X64_VARIANT?.trim();
-if (requestedVariant && requestedVariant !== "baseline" && requestedVariant !== "modern") {
-	throw new Error(`OMP_NATIVE_X64_VARIANT must be "baseline" or "modern" (got ${JSON.stringify(requestedVariant)})`);
-}
-if (requestedVariant && process.arch !== "x64") {
-	throw new Error(`OMP_NATIVE_X64_VARIANT is only valid on x64 hosts (got ${process.arch})`);
-}
-const localAddon = resolveLocalHostAddon({
-	platform: process.platform,
-	arch: process.arch,
-	avx2: requestedVariant ? requestedVariant === "modern" : detectHostAvx2Support(),
-});
-const effectiveVariant = localAddon.x64Variant;
-const variantSuffix = effectiveVariant ? `-${effectiveVariant}` : "";
+const localAddon = resolveLocalHostAddon({ platform: process.platform, arch: process.arch });
 
-// Pin Rust target-cpu so x64 baseline/modern variants get a reproducible ISA
-// floor instead of inheriting the host CPU when RUSTFLAGS is unset. Shipping
-// Windows addons also links the MSVC CRT statically so clean systems need no
-// VC++ Redistributable. Non-x64 builds otherwise keep the target's defaults:
-// target-cpu=native would bake in the build host and trips ring 0.17's
-// aarch64-apple const assertion (CAPS_STATIC == MIN_STATIC_FEATURES).
-const expectedTargetCpu =
-	effectiveVariant === "modern" ? "x86-64-v3" : effectiveVariant === "baseline" ? "x86-64-v2" : undefined;
-const configuredTargetCpu = Bun.env.RUSTFLAGS?.match(/(?:^|\s)-C\s*target-cpu=([^\s]+)/)?.[1];
-if (requestedVariant && configuredTargetCpu && configuredTargetCpu !== expectedTargetCpu) {
-	throw new Error(
-		`OMP_NATIVE_X64_VARIANT=${requestedVariant} requires target-cpu=${expectedTargetCpu}, ` +
-			`but RUSTFLAGS selects target-cpu=${configuredTargetCpu}`,
-	);
-}
+// Pin Rust target-cpu so x64 addons get a reproducible x86-64-v2 ISA floor
+// (hot paths dispatch on runtime CPU features for AVX2 and up) instead of
+// inheriting the host CPU when RUSTFLAGS is unset; generic tuning keeps the
+// dispatched AVX2 loads whole (see _X64_RUSTC_FLAGS in
+// crates/natives/BUILD.bazel). Non-x64 builds keep
+// the target's default CPU features: `-C target-cpu=native` would bake the build
+// host's CPU features into the addon and trips ring 0.17's aarch64-apple
+// const assertion (CAPS_STATIC == MIN_STATIC_FEATURES). Shipping Windows addons
+// also link the MSVC CRT statically so clean systems need no VC++ Redistributable.
 if (!Bun.env.RUSTFLAGS) {
 	const rustFlags: string[] = [];
-	if (process.platform === "win32") rustFlags.push("-C", "target-feature=+crt-static");
-	if (expectedTargetCpu) rustFlags.push("-C", `target-cpu=${expectedTargetCpu}`);
-	if (rustFlags.length > 0) Bun.env.RUSTFLAGS = rustFlags.join(" ");
+	if (process.platform === "win32") {
+		rustFlags.push("-C", "target-feature=+crt-static");
+	}
+	if (process.arch === "x64") {
+		rustFlags.push("-C", "target-cpu=x86-64-v2", "-Z", "tune-cpu=generic");
+	}
+	if (rustFlags.length > 0) {
+		Bun.env.RUSTFLAGS = rustFlags.join(" ");
+	}
 }
 
 async function cleanupStaleTemps(dir: string): Promise<void> {
@@ -186,14 +173,12 @@ async function installGeneratedBindings(outputDir: string): Promise<void> {
 const canonicalAddonFilename = localAddon.filename;
 const canonicalAddonPath = path.join(nativeDir, canonicalAddonFilename);
 
-console.log(`Building omp-natives bindings for ${process.platform}-${process.arch}${variantSuffix} (local)…`);
+console.log(`Building omp-natives bindings for ${process.platform}-${process.arch} (local)…`);
 
 await fs.mkdir(nativeDir, { recursive: true });
 await cleanupStaleTemps(nativeDir);
 await fs.mkdir(path.join(nativeDir, ".build"), { recursive: true });
-const buildOutputDir = await fs.mkdtemp(
-	path.join(nativeDir, ".build", `${process.platform}-${process.arch}-${effectiveVariant ?? "default"}-local-`),
-);
+const buildOutputDir = await fs.mkdtemp(path.join(nativeDir, ".build", `${process.platform}-${process.arch}-local-`));
 
 // Resolve the CLI's JS entry from the package manifest rather than the
 // `node_modules/.bin` shim: `bunx @napi-rs/cli` can pick up the wrong bin on

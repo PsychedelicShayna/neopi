@@ -1,4 +1,4 @@
-import type { KeysApi, Model } from "@oh-my-pi/pi-ai";
+import type { CredentialsApi, KeysApi, Model } from "@oh-my-pi/pi-ai";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -64,7 +64,8 @@ export interface ModelHubSource extends ModelBrowserSource {
 	/** Maximum age of a discovered model list before entering its provider refreshes it. */
 	readonly providerRefreshStalenessMs?: number;
 	readonly fallbackChains: Record<string, string[]>;
-	readonly modelRoleStorage: "global" | "project";
+	/** Where role edits go: `session` while the session is on a model preset, else the configured storage. */
+	readonly modelRoleStorage: "global" | "project" | "session";
 	/** Current role-authoring scope; absent retains the embedding host's scope picker. */
 	readonly editingScope?: ModelRoleSelectionScope;
 	cycleScope?(): void;
@@ -105,7 +106,7 @@ export interface ModelHubSource extends ModelBrowserSource {
 
 /** Catalog capabilities required by the model hub. */
 export interface ModelHubRegistry extends ModelBrowserRegistry {
-	readonly authStorage: { readonly keys: Pick<KeysApi, "source"> };
+	readonly authStorage: { readonly keys: Pick<KeysApi, "source">; readonly credentials: Pick<CredentialsApi, "list"> };
 	readonly modelConfig?: Pick<ModelOverridesHost, "list" | "schema" | "save" | "remove">;
 	getModelSightings?(newerThan: number): ReadonlyMap<string, number>;
 	getDiscoverableProviders(): string[];
@@ -118,6 +119,7 @@ export interface ModelHubRegistry extends ModelBrowserRegistry {
 		  }
 		| undefined;
 	find(provider: string, id: string): Model | undefined;
+	refreshIfStale(): Promise<boolean>;
 	refresh(strategy: "online" | "offline", options?: { refreshCommandCredentials?: boolean }): Promise<void>;
 	refreshProvider(
 		provider: string,
@@ -174,8 +176,11 @@ export interface ModelHubCallbacks {
 	onFallbackChainKeyChange?: (previousKey: string, key: string) => boolean | void;
 	/** Locked provider activation: forward to the /login flow. */
 	onLoginRequest?: (providerId: string) => void;
-	/** Open the mixture graph editor from a selected mixture model. */
 	onDefineMixture?: (name?: string) => void;
+	/** Open a provider's `manage-url`, where the user turns its access on or off at the host. */
+	onManageAccess?: (url: string) => void;
+	/** Pick the mark a provider shows in Tern's pickers (`providerIcons.<id>` in models.yml). */
+	onPickProviderIcon?: (providerId: string) => void;
 	/** Returns the rebuilt `--models` scope for the hub to list; `undefined` keeps the current one. */
 	onCatalogRefreshed?: (
 		providerId?: string,

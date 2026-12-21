@@ -1,4 +1,6 @@
 import { entryProvenance } from "./entry-provenance";
+import { CHAT_INCLUDES } from "../chat/chat-mode";
+import { MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import {
@@ -19,13 +21,14 @@ import {
 } from "../session/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { CHAT_INCLUDES } from "../chat/chat-mode";
-import { MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
-import { cfgComposerPredictions, cfgTuiVimMode } from "../modes/settings";
+import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageItems } from "../modes/settings";
+import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgEffortPolicyMode } from "./effort-policy";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgAuthUnpausedProviders } from "./model-settings";
+import { cfgSpotlightExperimentEnabled } from "../spotlight/settings";
+import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
@@ -41,6 +44,8 @@ const CONDITIONS: Record<string, (scope: Settings) => boolean> = {
 	advisorEnabled: whenSettings(s => cfgAdvisorEnabled.get(s) === true),
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
 	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),
+	usageLinesShown: whenSettings(s => cfgDisplayUsageEnabled.get(s) === true),
+	requestUsageShown: whenSettings(s => showsUsage(usageItems(s), "request")),
 	hindsightActive: whenSettings(s => cfgMemoryBackend.get(s) === "hindsight"),
 	mnemopiActive: whenSettings(s => cfgMemoryBackend.get(s) === "mnemopi"),
 	autolearnActive: whenSettings(s => cfgAutolearnEnabled.get(s) === true),
@@ -51,6 +56,11 @@ const CONDITIONS: Record<string, (scope: Settings) => boolean> = {
 	planAutosaveEnabled: whenSettings(s => cfgPlanEnabled.get(s) && cfgPlanAutosave.get(s)),
 	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
 	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
+	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
+	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
+	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
+	// Off, nothing calls Spotlight, so the panel does not show it as a choice either.
+	spotlightEnabled: whenSettings(s => cfgSpotlightExperimentEnabled.get(s)),
 };
 
 const DESCRIPTION_VALUES = {
@@ -77,6 +87,7 @@ function envNote(setting: AnySetting): (() => string) | undefined {
  */
 export function createSettingsHost(scope: Settings = settings, initialScope: SettingsScope = "global"): SettingsHost {
 	let editingScope = initialScope;
+	const optionCondition = (name: string): boolean => CONDITIONS[name]?.(scope) ?? true;
 	const entries: SettingsDisplayEntry[] = [];
 	for (const tab of SETTING_TABS) {
 		for (const setting of orderedSettings()) {
@@ -127,6 +138,7 @@ export function createSettingsHost(scope: Settings = settings, initialScope: Set
 					setting.definition.globalOnly || condition
 						? () => (!setting.definition.globalOnly || editingScope === "global") && (condition?.(scope) ?? true)
 						: undefined,
+				optionCondition,
 			});
 		}
 	}

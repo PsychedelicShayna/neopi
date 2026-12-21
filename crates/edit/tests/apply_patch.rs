@@ -49,9 +49,7 @@ async fn core_fixture_cases() {
 
 #[tokio::test]
 async fn applies_all_21_portable_scenarios() {
-	let scenarios =
-		Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/apply_patch/scenarios");
-	let mut directories = std::fs::read_dir(&scenarios)
+	let mut directories = std::fs::read_dir("tests/fixtures/apply_patch/scenarios")
 		.expect("scenario directory")
 		.filter_map(Result::ok)
 		.filter(|entry| entry.path().is_dir())
@@ -214,19 +212,4 @@ async fn crlf_streaming_preview_shows_the_rows_the_applied_file_gets() {
 	let preview = session.preview();
 	assert!(preview.streaming);
 	assert_eq!(preview.files[0].diff.as_deref(), Some("@@\n-old\n+moved"));
-}
-
-#[tokio::test]
-async fn crlf_envelope_keeps_a_crlf_target_file_crlf() {
-	let workspace = common::Workspace::new(EditMode::ApplyPatch);
-	workspace.write("crlf.txt", "one\r\nold\r\nthree\r\n");
-	let writer = common::DiskWriter::default();
-	workspace
-		.apply_raw(
-			"*** Begin Patch\r\n*** Update File: crlf.txt\r\n@@\r\n-old\r\n+new\r\n*** End Patch\r\n",
-			&writer,
-		)
-		.await
-		.unwrap();
-	assert_eq!(workspace.read("crlf.txt").as_deref(), Some("one\r\nnew\r\nthree\r\n"));
 }

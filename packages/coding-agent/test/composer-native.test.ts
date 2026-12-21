@@ -172,6 +172,7 @@ function session() {
 		"thinking.cycle": vi.fn(),
 		"thinking.set": vi.fn(),
 		"dictation.toggle": vi.fn(),
+		"session.move": vi.fn(),
 	};
 	const view = { facts, settings: () => ({ preset: "default" as const, compactThinkingLevel: compact() }) };
 	frame.setStatusLine(view, { actions, rate });
@@ -281,8 +282,8 @@ it("counts only the first queued pill and routes Edit through dequeue", async ()
 	await using peer = await nativeShell(frame.shell);
 	for (const count of [3, 1, 2]) {
 		queue.groups.set([
-			{ label: "Steering", messages: ["one", "two"].slice(0, count) },
-			{ label: "After yield", messages: count === 3 ? ["three"] : [] },
+			{ kind: "steering", messages: ["one", "two"].slice(0, count) },
+			{ kind: "follow-up", messages: count === 3 ? ["three"] : [] },
 		]);
 		const pills = peer.children(peer.get(peer.get(peer.node("row", "edit").parent!).parent!));
 		expect(pills).toHaveLength(count);

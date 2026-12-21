@@ -1,16 +1,11 @@
-/**
- * The `goal` look: a pending call is one line (`⏳ Goal: set "objective" ·
- * budget 50K`); a result is a card (`╭─── ◎ Goal: check ⟦paused⟧ ───╮`) with
- * the objective in quotes, the usage and the completion report, on the
- * status background; no goal is one warning line.
- */
-import { t } from "@oh-my-pi/pi-utils/i18n";
+/** The `goal` look: a pending one-liner, or a card with the objective, usage and completion report. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { GoalTerm } from "../../tools/goal";
 import { type FrameSection, frameRows } from "./frame";
 import { defineToolLook, toolProps } from "./look";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** Objective characters a pending call / a card shows. */
 const CALL_OBJECTIVE = 60;

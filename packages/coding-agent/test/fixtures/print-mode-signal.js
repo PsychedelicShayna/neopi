@@ -17,8 +17,8 @@ const session = {
 		onPersistenceError: () => () => {},
 		onPersistenceNotice: () => () => {},
 	},
-	prepareForPrintMode() {},
-	setTextOutputCommitted() {},
+	disableStopTimeTodoReminders() {},
+	setTextOutput() {},
 	async waitForIdle() {},
 	async prompt() {
 		process.kill(process.pid, "SIGTERM");

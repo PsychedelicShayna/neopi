@@ -5,7 +5,6 @@ import type { AskToolDetails } from "../../tools/details/ask";
 import type { AgentSession } from "../../session/agent-session";
 import type { BranchSummaryEntry } from "../../session/session-entries";
 import { TreeNavigationError, type TreeNavigationExpected } from "../../session/tree-navigation";
-import type { RpcAskDialogQuestion } from "./rpc-types";
 
 /** Fields consumed by the native ask re-answer operation. */
 export type RpcTreeAskReanswer = Pick<AgentToolResult<AskToolDetails>, "content" | "details" | "isError">;
@@ -32,7 +31,7 @@ export interface RpcNavigateTreeResult {
 	editorText?: string;
 	editorImages?: ImageContent[];
 	summaryEntry?: BranchSummaryEntry;
-	reopenAsk?: { toolCallId: string; questions: RpcAskDialogQuestion[] };
+	reopenAsk?: { toolCallId: string; html: string };
 	askReanswerCommitted?: boolean;
 	resumeToken?: string;
 }
@@ -42,11 +41,6 @@ export interface RpcResumeTreeResult {
 }
 
 const itemNote = { "option?": "string", note: "string" } as const;
-const answerMetadata = {
-	"customInput?": "string",
-	"notes?": [itemNote, "[]"],
-	"timedOut?": "boolean",
-} as const;
 const reanswerSchema = type({
 	content: [
 		[
@@ -61,14 +55,25 @@ const reanswerSchema = type({
 		"[]",
 	],
 	"details?": {
-		...answerMetadata,
-		"question?": "string",
-		"options?": "string[]",
-		"multi?": "boolean",
-		"selectedOptions?": "string[]",
+		answers: [{ name: "string", question: "string", answer: "string" }, "[]"],
+		"notes?": [
+			{
+				name: "string",
+				question: "string",
+				option: "string",
+				"value?": "string | boolean",
+				"unchosen?": "boolean",
+				text: "string",
+				"images?": [{ type: "'image'", data: "string", mimeType: "string" }, "[]"],
+			},
+			"[]",
+		],
+		"timedOut?": "boolean",
 		"results?": [
 			{
-				...answerMetadata,
+				"customInput?": "string",
+				"notes?": [itemNote, "[]"],
+				"timedOut?": "boolean",
 				id: "string",
 				question: "string",
 				options: "string[]",

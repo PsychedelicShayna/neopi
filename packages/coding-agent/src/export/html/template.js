@@ -18,6 +18,7 @@
       }
 
       const marked = new globalThis.ompMarkdown.Marked();
+      const compactionEntryLabel = globalThis.ompCompactionEntryLabel;
       const THEME_STORAGE_KEY = 'omp-export-theme';
       const themeSelect = document.getElementById('theme-select');
       let themePreference = 'auto';
@@ -338,6 +339,8 @@
       function getSearchableText(entry, label) {
         const parts = [];
         if (label) parts.push(label);
+        const action = compactionEntryLabel(entry);
+        if (action) parts.push(action);
 
         switch (entry.type) {
           case 'message': {
@@ -345,7 +348,7 @@
             parts.push(msg.role);
             if (msg.content) parts.push(extractContent(msg.content));
             if (msg.role === 'bashExecution' && msg.command) parts.push(msg.command);
-            if (msg.role === 'jsExecution' && msg.code) parts.push(msg.code);
+            if ((msg.role === 'pythonExecution' || msg.role === 'jsExecution') && msg.code) parts.push(msg.code);
             break;
           }
           case 'custom_message':
@@ -395,7 +398,7 @@
           }
 
           // Apply filter mode
-          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type);
+          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry));
           let passesFilter = true;
 
           switch (filterMode) {
@@ -489,8 +492,8 @@
         return div.innerHTML;
       }
 
-      function viewerHtml(key, english, values) {
-        return escapeHtml(viewerText(key, english, values)).replaceAll('"', '&quot;');
+      function escapeDoubleQuotedAttribute(value) {
+        return value.replace(/[&"]/g, char => char === '&' ? '&amp;' : '&quot;');
       }
 
       function canonicalizeMessage(text) {
@@ -522,6 +525,10 @@
        */
       function getTreeNodeDisplayHtml(entry, label) {
         const labelHtml = label ? `<span class="tree-label">[${escapeHtml(label)}]</span> ` : '';
+        const action = compactionEntryLabel(entry);
+        if (action && entry.type !== 'compaction' && entry.customType !== 'handoff') {
+          return labelHtml + `<span class="tree-compaction">${escapeHtml(action)}</span>`;
+        }
 
         switch (entry.type) {
           case 'message': {
@@ -558,21 +565,22 @@
               const cmd = truncate(normalizeTreeText(msg.command || ''));
               return labelHtml + `<span class="tree-role-tool">[bash]:</span> ${escapeHtml(cmd)}`;
             }
-            if (msg.role === 'jsExecution') {
+            if (msg.role === 'pythonExecution' || msg.role === 'jsExecution') {
+              const language = msg.role === 'pythonExecution' ? 'python' : 'js';
               const code = truncate(normalizeTreeText(msg.code || ''));
-              return labelHtml + `<span class="tree-role-tool">[js]:</span> ${escapeHtml(code)}`;
+              return labelHtml + `<span class="tree-role-tool">[${language}]:</span> ${escapeHtml(code)}`;
             }
             return labelHtml + `<span class="tree-muted">[${msg.role}]</span>`;
           }
           case 'compaction':
-            return labelHtml + `<span class="tree-compaction">[${viewerHtml('tools.export.tree_compaction', "compaction: {tokens}k tokens", { tokens: Math.round(entry.tokensBefore / 1000) })}]</span>`;
+            return labelHtml + `<span class="tree-compaction">[${escapeHtml(action)}: ${Math.round(entry.tokensBefore/1000)}k tokens]</span>`;
           case 'branch_summary': {
             const summary = truncate(normalizeTreeText(entry.summary || ''));
             return labelHtml + `<span class="tree-branch-summary">[${viewerHtml('tools.export.branch_summary', "branch summary")}]:</span> ${escapeHtml(summary)}`;
           }
           case 'custom_message': {
             const content = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
-            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
+            return labelHtml + `<span class="tree-custom">[${escapeHtml(action || entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
           }
           case 'model_change':
             return labelHtml + `<span class="tree-muted">[${viewerHtml('tools.export.tree_model', "model: ")}${escapeHtml(entry.model)}]</span>`;
@@ -1144,6 +1152,29 @@
         </button>`;
       }
 
+      function renderMessageContent(content) {
+        let images = '';
+        let text = content;
+        if (Array.isArray(content)) {
+          const textBlocks = [];
+          for (const block of content) {
+            if (block.type === 'image') {
+              const src = escapeDoubleQuotedAttribute(`data:${block.mimeType};base64,${block.data}`);
+              images += `<img src="${src}" class="message-image" />`;
+            } else if (block.type === 'text') {
+              textBlocks.push(block.text);
+            }
+          }
+          text = textBlocks.join('\n');
+        }
+
+        let html = images ? `<div class="message-images">${images}</div>` : '';
+        if (text.trim()) {
+          html += `<div class="markdown-content">${safeMarkedParse(text)}</div>`;
+        }
+        return html;
+      }
+
       function renderEntry(entry, sctx) {
         const ts = formatTimestamp(entry.timestamp);
         const tsHtml = ts ? `<div class="message-timestamp">${ts}</div>` : '';
@@ -1155,27 +1186,7 @@
           const msg = entry.message;
 
           if (msg.role === 'user') {
-            let html = `<div class="user-message" id="${entryId}">${copyBtnHtml}${tsHtml}`;
-            const content = msg.content;
-
-            if (Array.isArray(content)) {
-              const images = content.filter(c => c.type === 'image');
-              if (images.length > 0) {
-                html += '<div class="message-images">';
-                for (const img of images) {
-                  html += `<img src="data:${img.mimeType};base64,${img.data}" class="message-image" />`;
-                }
-                html += '</div>';
-              }
-            }
-
-            const text = typeof content === 'string' ? content : 
-              content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-            if (text.trim()) {
-              html += `<div class="markdown-content">${safeMarkedParse(text)}</div>`;
-            }
-            html += '</div>';
-            return html;
+            return `<div class="user-message" id="${entryId}">${copyBtnHtml}${tsHtml}${renderMessageContent(msg.content)}</div>`;
           }
 
           if (msg.role === 'developer') {
@@ -1242,15 +1253,16 @@
             return html;
           }
 
-          if (msg.role === 'jsExecution') {
-            const isError = msg.cancelled || (msg.exitCode !== 0 && msg.exitCode !== null);
+          if (msg.role === 'pythonExecution' || msg.role === 'jsExecution') {
+            const hasFailed = msg.exitCode != null && msg.exitCode !== 0;
+            const isError = msg.cancelled || hasFailed;
             let html = `<div class="tool-execution ${isError ? 'error' : 'success'}" id="${entryId}">${tsHtml}`;
             html += `<div class="tool-command">$ ${escapeHtml(msg.code)}</div>`;
             if (msg.output) html += formatExpandableOutput(msg.output, 10);
             if (msg.cancelled) {
-              html += '<div style="color: var(--warning)">' + viewerHtml('tools.export.cancelled', "(cancelled)") + '</div>';
-            } else if (msg.exitCode !== 0 && msg.exitCode !== null) {
-              html += `<div style="color: var(--error)">${viewerHtml('tools.export.exit_code', "(exit {code})", { code: msg.exitCode })}</div>`;
+              html += '<div style="color: var(--warning)">(cancelled)</div>';
+            } else if (hasFailed) {
+              html += `<div style="color: var(--error)">(exit ${msg.exitCode})</div>`;
             }
             html += '</div>';
             return html;
@@ -1270,11 +1282,13 @@
         }
 
 
+        const action = compactionEntryLabel(entry);
         if (entry.type === 'compaction') {
+          const before = `${entry.tokensBefore.toLocaleString()} tokens before compaction`;
           return `<div class="compaction" id="${entryId}" onclick="this.classList.toggle('expanded')">
-            <div class="compaction-label">${viewerHtml('tools.export.compaction', "[compaction]")}</div>
-            <div class="compaction-collapsed">${viewerHtml('tools.export.compacted_from', "Compacted from {count} tokens", { count: entry.tokensBefore.toLocaleString() })}</div>
-            <div class="compaction-content"><strong>${viewerHtml('tools.export.compacted_from', "Compacted from {count} tokens", { count: entry.tokensBefore.toLocaleString() })}</strong>\n\n${escapeHtml(entry.summary)}</div>
+            <div class="compaction-label">[${escapeHtml(action)}]</div>
+            <div class="compaction-collapsed">${before}</div>
+            <div class="compaction-content"><strong>${before}</strong>\n\n${escapeHtml(entry.summary)}</div>
           </div>`;
         }
 
@@ -1285,10 +1299,15 @@
           </div>`;
         }
 
+        if (action && entry.customType !== 'handoff' && (entry.type === 'custom' || entry.display)) {
+          return `<div class="hook-message" id="${entryId}">${tsHtml}
+            <div class="hook-type">${escapeHtml(action)}</div>
+          </div>`;
+        }
         if (entry.type === 'custom_message' && entry.display) {
           return `<div class="hook-message" id="${entryId}">${tsHtml}
-            <div class="hook-type">[${escapeHtml(entry.customType)}]</div>
-            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
+            <div class="hook-type">[${escapeHtml(action || entry.customType)}]</div>
+            ${renderMessageContent(entry.content)}
           </div>`;
         }
 

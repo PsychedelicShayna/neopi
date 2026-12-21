@@ -18,6 +18,7 @@ import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } f
 const deps: AdvisorConfigDeps = {
 	getDefaultSystemPrompt: () => "Test",
 	getAvailableModels: () => [],
+	resolveModel: () => undefined,
 	defaultToolNames: new Set(),
 	scopedModels: [],
 	availableToolNames: [],

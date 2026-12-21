@@ -1,24 +1,9 @@
-import type { AvailableCommand } from "@oh-my-pi/pi-utils/acp";
-import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "./builtin-registry";
+import { ACP_BUILTIN_RESERVED_NAMES, lookupBuiltinSlashCommand } from "./builtin-registry";
 import { parseSlashCommand } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
 export type { AcpBuiltinSlashCommandResult } from "./types";
 export { executeAcpBuiltinSlashCommand } from "./builtin-registry";
-
-/**
- * All names (primary + aliases) that are reserved by ACP builtins. Used to
- * filter out extension commands that would shadow a builtin or its alias at
- * dispatch time (e.g. `switch` is a hidden alias for `/model`, so an extension
- * registering `switch` would appear in the palette but execute the builtin).
- */
-export const ACP_BUILTIN_RESERVED_NAMES: ReadonlySet<string> = new Set(
-	BUILTIN_SLASH_COMMANDS_INTERNAL.filter(c => c.handle !== undefined).flatMap(c => [
-		c.name,
-		...(c.aliases ?? []),
-		...(c.hiddenAliases ?? []),
-	]),
-);
 
 /**
  * Whether an extension command named `name` would be captured by ACP builtin
@@ -35,31 +20,12 @@ export function isAcpBuiltinShadowedName(name: string): boolean {
 }
 
 /**
- * Commands advertised to ACP clients. Entries without a text-mode `handle`
- * (e.g. `/quit`, `/login`, dashboards) are filtered out so the client doesn't
- * see commands it cannot drive.
- */
-export const ACP_BUILTIN_SLASH_COMMANDS: AvailableCommand[] = BUILTIN_SLASH_COMMANDS_INTERNAL.filter(
-	command => command.handle !== undefined,
-).map(command => {
-	// Honor mode-specific copy: ACP clients receive concise text-mode
-	// descriptions/hints when the spec sets `acpDescription` / `acpInputHint`,
-	// otherwise fall back to the unified `description` / `inlineHint`.
-	return {
-		name: command.name,
-		get description() {
-			return command.acpDescription ?? command.description;
-		},
-		get input() {
-			const hint = command.acpInputHint ?? command.inlineHint;
-			return hint ? { hint } : undefined;
-		},
-	};
-});
-
-/**
- * The builtin a slash text names when it needs the terminal UI (no text-mode `handle`), else
- * `undefined`. Hosts without a TUI use it to refuse such text instead of sending it to the model.
+ * Dispatch a slash command in ACP/text mode. Returns:
+ * - `false` when no builtin matched (or matched a TUI-only entry); the caller
+ *   should forward the input as a prompt.
+ * - `{ consumed: true }` when the command handled the input entirely.
+ * - `{ prompt }` when the command was handled but a residual prompt should be
+ *   sent to the model.
  */
 export function lookupTuiOnlyBuiltin(text: string): SlashCommandSpec | undefined {
 	const parsed = parseSlashCommand(text);

@@ -5,6 +5,11 @@
  *   settled main nodes into terminal history; a Tern terminal scrolls it.
  * - `dock`: live chrome under it (composer, status line, HUDs).
  * - `layer`: floating content (overlays, toasts, pickers, sheets).
+ * - `coverInline`: draw the current regions on a temporary native screen. The
+ *   terminal retains its inline document underneath, unchanged until uncovered.
+ * - `holdDock`: whether an inline dock keeps its screen rows while the
+ *   content above it shrinks (blank rows pad it down) or follows that content
+ *   up. Default true.
  *
  * The program owns keyboard focus (`focus`) and finality (`settle`). Both
  * backends read the same surface; neither paints anything the program did not
@@ -22,6 +27,8 @@ export interface SurfaceTemplate {
 	readonly dock?: JSXNode;
 	readonly layer?: JSXNode;
 	readonly sideDock?: Accessor<SideDock | undefined>;
+	readonly coverInline?: Accessor<boolean>;
+	readonly holdDock?: Accessor<boolean>;
 }
 
 const kSettled = Symbol("pi-tui.settled");
@@ -55,6 +62,14 @@ export interface Surface {
 	readonly dock: Accessor<readonly UiNode[]>;
 	readonly layer: Accessor<readonly UiNode[]>;
 	readonly sideDock?: Accessor<SideDock | undefined>;
+	/** Show the active regions on a screen while preserving the previous inline document. */
+	readonly coverInline?: Accessor<boolean>;
+	/**
+	 * Inline: whether a dock that reached the screen bottom keeps its rows while the content above it
+	 * shrinks, blank rows padding it down (reactive; default true). False lets the dock rise under
+	 * that content, leaving the vacated rows blank below it.
+	 */
+	readonly holdDock?: Accessor<boolean>;
 	/** The node holding keyboard focus (an `editor`, `input`, `list`, `picker`, …), or null. */
 	readonly focused: Accessor<UiNode | null>;
 	/** Move keyboard focus (both backends draw the caret/focus ring there and route keys to it). */
@@ -73,6 +88,8 @@ export function createSurface(template: () => SurfaceTemplate): Surface {
 			dock: resolveChildren(regions.dock),
 			layer: resolveChildren(regions.layer),
 			...(regions.sideDock ? { sideDock: regions.sideDock } : {}),
+			coverInline: regions.coverInline,
+			holdDock: regions.holdDock,
 			focused,
 			focus: node => focused.set(node),
 			dispose,

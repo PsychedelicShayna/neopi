@@ -24,8 +24,7 @@ import {
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
-import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
-import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -45,6 +44,8 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
+import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
 
 /** No loaded skill owns the URL's name; the only miss an MCP server may fill. */
 class UnknownSkillError extends Error {}
@@ -330,6 +331,8 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			target = await locateSkillTarget(url, context, false);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
+			// An agent limited to no MCP server has no resource to fall back to: never wait on MCP startup.
+			if (context?.session?.mcpServers?.length === 0) throw error;
 			// Loaded skills always win; otherwise serve the resource an MCP server advertises under
 			// exactly this URI (Figma's `skill://figma/figma-use/SKILL.md`). Templates stay behind `mcp://`.
 			// A deferred MCP startup that fails cannot change the diagnosis: the skill is still unknown.
@@ -351,7 +354,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			}
 			const resource =
 				mcpManager &&
-				(await readMcpResource(mcpManager, url, {
+				(await readMcpResource(scopeMCPManager(mcpManager, context?.session?.mcpServers), url, {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,

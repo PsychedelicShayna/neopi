@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { IrcBus } from "../../src/irc/bus";
 import { executeSend } from "../../src/irc/messaging";
 import { registerIrcOperator } from "../../src/irc/operator";

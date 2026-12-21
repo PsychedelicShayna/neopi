@@ -1,6 +1,6 @@
 /**
  * Framed extension and hook messages (`card` roles `omp.custom`,
- * `omp.custom.delegation`, `omp.hook`): a rounded outline in the border
+ * `omp.hook`): a rounded outline in the border
  * color around a `customMessageBg` fill, one row and one cell of padding
  * inside; the bold `customMessageLabel` type tag (with its glyph) and a blank
  * row, then the body as Markdown in `customMessageText`, folded to its first
@@ -11,12 +11,12 @@
  * keeps the full width, flush at the left edge.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";
-import { padTo, replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { terminalPaddingX } from "../terminal-padding";
 import { fillRow, propsOf, termOf } from "./fill";
 
 interface FrameTerm {
@@ -92,21 +92,22 @@ function paintFrameCustom(node: UiNode, cx: PaintContext): Block {
 	return { rows: block.rows };
 }
 
-defineRolePainter("card", "omp.chronicler", (node, cx) => {
-	const { theme, width } = cx;
-	const box = theme.symbols.box;
-	const edge = (text: string) => fgSgr(theme.dark ? "#60a5fa" : "#2563eb", theme.depth) + text + "\x1b[39m";
-	const inner = Math.max(0, width - 2);
-	const rule = box.horizontal.repeat(inner);
-	const rail = edge(box.vertical);
-	const title = propsOf<{ head: { t: string }[] }>(node).head?.[0]?.t ?? "";
-	const content = wrap(theme.style("strong", title), Math.max(1, inner - 2));
-	for (const child of node.children()) content.push(...cx.paint(child, Math.max(1, inner - 2)).rows);
-	return { rows: [edge(box.topLeft + rule + box.topRight),
-		...content.map(row => rail + padTo(" " + row, inner) + rail), edge(box.bottomLeft + rule + box.bottomRight)] };
-});
-
-for (const role of ["omp.custom", "omp.custom.delegation", "omp.hook"]) {
+for (const role of ["omp.custom", "omp.hook"]) {
 	defineRolePainter("card", role, paintFrameCard);
 	defineRolePainter("col", role, paintFrameCustom);
 }
+defineRolePainter("col", "omp.custom.delegation", paintFrameCustom);
+
+defineRolePainter("row", "omp.user.spoken", (node, cx): Block => {
+	if (cx.width <= 0) return EMPTY_BLOCK;
+	const margin = Math.min(terminalPaddingX(), Math.floor((cx.width - 1) / 2));
+	const available = cx.width - 2 * margin;
+	const inset = available >= 3 ? 1 : 0;
+	const { rows } = cx.paint(node.children()[0]!, available - 2 * inset);
+	if (!rows.length) return EMPTY_BLOCK;
+	const content = rows.reduce((width, row) => Math.max(width, visibleWidth(row)), 0);
+	const width = content + 2 * inset;
+	const lead = spaces(available - width + margin);
+	const side = spaces(inset);
+	return { rows: rows.map(row => `${lead}${fillRow(cx.theme, "userMessageBg", `${side}${row}`, width)}`) };
+});

@@ -35,7 +35,7 @@ export interface LoopSampler {
 	stop(): void;
 	/** Returns the samples taken since the previous drain, oldest first, and forgets them. */
 	drain(): LoopSample[];
-	/** Forgets the samples taken since the previous drain without converting their stacks. */
+	/** Clears samples without converting their stacks to watchdog frames. */
 	discard(): void;
 }
 
@@ -58,11 +58,27 @@ const TOP_LIMIT = 4;
 // them does. Each sample it records keeps the functions on its stack, and what
 // they close over, alive until drained.
 let runningSamplers = 0;
+// Outstanding holdLoopSampling() calls; while nonzero, samplers leave the
+// shared buffer to the profile holder.
+let holds = 0;
+
 /**
- * JSC sampling interval in microseconds. A logged block outlasts the default
- * 250 ms threshold, so ten-millisecond samples still name its cause; JSC's
- * 1 ms default interrupted the JS thread a thousand times a second.
+ * Yields the shared JSC sampling profiler to another consumer (e.g. an
+ * inspector CPU profile): until the returned release runs, samplers neither
+ * drain nor discard, so the holder keeps every sample. Release restarts
+ * sampling at the loop sampler's interval, since the holder's stop halts it.
  */
+export function holdLoopSampling(): () => void {
+	holds++;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		if (--holds > 0 || runningSamplers === 0) return;
+		startSamplingProfiler(undefined, SAMPLE_INTERVAL_US);
+		samplingProfilerStackTraces();
+	};
+}
 const SAMPLE_INTERVAL_US = 10_000;
 
 /**
@@ -87,13 +103,15 @@ export function createJscLoopSampler(): LoopSampler | null {
 			if (!running) return;
 			running = false;
 			// bun:jsc has no stop call; profile() pauses the shared profiler and
-			// clears its buffer once its callback returns.
-			if (--runningSamplers === 0) profile(() => {});
+			// clears its buffer once its callback returns. Keep its sampling interval:
+			// returning to Bun's 1 ms default here costs idle CPU on Windows.
+			if (--runningSamplers === 0) profile(() => {}, SAMPLE_INTERVAL_US);
 		},
 		discard(): void {
-			samplingProfilerStackTraces();
+			if (holds === 0) samplingProfilerStackTraces();
 		},
 		drain(): LoopSample[] {
+			if (holds > 0) return [];
 			const { traces } = samplingProfilerStackTraces();
 			return traces.map((trace): LoopSample => ({
 				atMs: trace.timestamp * 1000,

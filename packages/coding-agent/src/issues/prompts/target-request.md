@@ -1,20 +1,20 @@
-`/issue` request {{requestId}}. The operator's words, verbatim:
+`/issue` request {{ requestId }}. The operator's words, verbatim:
 
 <operator-request>
-{{prose}}
+{{ prose }}
 </operator-request>
 
-Foreground: {{#if foregroundRepo}}`{{foregroundRepo}}` checkout `{{foregroundCwd}}`{{else}}`{{foregroundCwd}}` (no GitHub repository){{/if}}
+Foreground: {% if foregroundRepo %}`{{ foregroundRepo }}` checkout `{{ foregroundCwd }}`{% else %}`{{ foregroundCwd }}` (no GitHub repository){% endif %}
 
 <inventory>
-{{#each repositories}}
-- `{{repo}}`{{#if description}} — {{description}}{{/if}}{{#if flags}} [{{flags}}]{{/if}}{{#if checkouts}} · checkouts: {{checkouts}}{{else}} · no local checkout{{/if}}
-{{/each}}
+{% for repository2 in repositories %}
+- `{{ repository2.repo }}`{% if repository2.description %} — {{ repository2.description }}{% endif %}{% if repository2.flags %} [{{ repository2.flags }}]{% endif %}{% if repository2.checkouts %} · checkouts: {{ repository2.checkouts }}{% else %} · no local checkout{% endif %}
+{% endfor %}
 </inventory>
-{{#if warnings}}
+{% if warnings %}
 
 Inventory warnings:
-{{#each warnings}}
-- {{this}}
-{{/each}}
-{{/if}}
+{% for warning in warnings %}
+- {{ warning }}
+{% endfor %}
+{% endif %}

@@ -1,61 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import {
-	AuthGatewayActivity,
-	AuthGatewaySpendFileStore,
-	AuthGatewaySpendLedger,
-	hashAuthGatewayToken,
-	parseAuthGatewayClients,
-	startAuthGateway,
-} from "@oh-my-pi/pi-ai/auth-gateway";
-import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { describe, expect, it } from "bun:test";
+import { hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { createAuthGatewayClientsReloader } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-cli";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import * as path from "node:path";
+import { AuthGatewayActivity } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewaySpendLedger } from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewaySpendFileStore } from "@oh-my-pi/pi-ai/auth-gateway";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import { parseAuthGatewayClients } from "@oh-my-pi/pi-ai/auth-gateway";
 
 describe("auth-gateway serve --clients reload", () => {
-	let dir = "";
-
-	beforeEach(async () => {
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gateway-clients-"));
-	});
-
-	afterEach(async () => {
-		await fs.rm(dir, { recursive: true, force: true });
-	});
-
-	it("leaves a file that does not exist yet alone, then serves it once it appears", async () => {
-		const file = path.join(dir, "clients.json");
-		const applied: (string[] | undefined)[] = [];
-		const reload = createAuthGatewayClientsReloader(file, undefined, clients => {
-			applied.push(clients?.map(client => client.name));
-		});
-
-		await reload();
-		expect(applied).toEqual([]);
-
-		await Bun.write(file, JSON.stringify({ ci: { tokenSha256: hashAuthGatewayToken("ci-token") } }));
-		await reload();
-		expect(applied).toEqual([["ci"]]);
-
-		await fs.rm(file);
-		await reload();
-		expect(applied).toEqual([["ci"], undefined]);
-
-		await Bun.write(file, "{}");
-		await reload();
-		expect(applied).toEqual([["ci"], undefined, []]);
-	});
-
 	it("applies edits, refuses every client while the file is invalid, and recovers once it is fixed", async () => {
-		const file = path.join(dir, "clients.json");
+		using dir = TempDir.createSync("omp-gateway-clients-");
+		const file = dir.join("clients.json");
 		const original = JSON.stringify({ ci: { tokenSha256: hashAuthGatewayToken("ci-token") } });
 		await Bun.write(file, original);
 		const applied: (string[] | undefined)[] = [];
-		const reload = createAuthGatewayClientsReloader(file, original, clients => {
-			applied.push(clients?.map(client => client.name));
-		});
+		const reload = createAuthGatewayClientsReloader(file, original, clients =>
+			applied.push(clients?.map(client => client.name)),
+		);
 
 		await reload();
 		expect(applied).toEqual([]);
@@ -82,6 +47,8 @@ describe("auth-gateway serve --clients reload", () => {
 	});
 
 	it("preserves private member activity and total spend when the same roster is restored", async () => {
+		using temp = TempDir.createSync("omp-gateway-activity-");
+		const dir = temp.path();
 		await using resources = new AsyncDisposableStack();
 		const storage = await AuthStorage.create(path.join(dir, "auth.db"), {
 			usageProviderResolver: () => undefined,

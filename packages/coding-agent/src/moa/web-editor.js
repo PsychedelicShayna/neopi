@@ -1327,7 +1327,6 @@ function normalizeBoot(data) {
 		bundled: {
 			roles: data.bundled?.roles ?? {},
 			envelopes: data.bundled?.envelopes ?? {},
-			partial: data.bundled?.partial ?? data.bundled?.partials?.["moa-parts"] ?? "",
 		},
 		limits: { members: lim.members ?? 32, edges: lim.edges ?? 128 },
 		defaults: {

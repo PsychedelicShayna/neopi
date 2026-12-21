@@ -11,18 +11,18 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import * as nodePath from "node:path";
 import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import type { FindCoverage, FindLexicalMatch } from "../../tools/details/find";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 import { fileHref } from "./file-common";
-import { countText, inlineErrorView, pathSpans } from "./search-common";
+import { countText, FileRow, inlineErrorView, pathSpans } from "./search-common";
 
 /** The args find shows. */
 export interface FindArgs {
 	readonly query?: string;
-	readonly grep_keywords?: readonly string[];
+	readonly grep_keywords?: unknown;
 	readonly path?: string;
 }
 
@@ -47,6 +47,8 @@ export interface FindHit {
 export interface FindStats {
 	readonly requests: number;
 	readonly failed: number;
+	/** Absent in results recorded before wave expiries were counted apart from failures. */
+	readonly expired?: number;
 	readonly filesRead: number;
 	readonly inputTokens: number;
 	readonly outputTokens: number;
@@ -62,15 +64,11 @@ export interface FindDetails {
 	readonly cwd?: string;
 	readonly elapsedMs?: number;
 	readonly hits?: readonly FindHit[];
-	readonly coverage?: "complete" | "partial";
+	readonly coverage?: FindCoverage;
 	readonly stats?: FindStats;
 	readonly scopePath?: string;
 	readonly timeout?: { readonly verified: number; readonly passages: number };
-	readonly lexicalFallback?: readonly {
-		readonly rel: string;
-		readonly line: number;
-		readonly snippet: string;
-	}[];
+	readonly lexicalFallback?: readonly FindLexicalMatch[];
 }
 
 /** Hits listed while collapsed. */
@@ -126,10 +124,12 @@ function findHead(query: string | undefined, meta: readonly TspText[]): ToolHead
 }
 
 function callView(args: FindArgs | undefined, meta?: readonly TspText[]): ToolView {
-	const keywords = args?.grep_keywords ?? [];
+	const keywords = args?.grep_keywords;
 	const facts: string[] = [];
-	if (keywords.length > 0) facts.push(keywords.join(" "));
-	if (args?.path) facts.push(t("tools.common.scope", { path: args.path }));
+	if (Array.isArray(keywords) && keywords.length > 0 && keywords.every(keyword => typeof keyword === "string")) {
+		facts.push(keywords.join(" "));
+	}
+	if (args?.path) facts.push(`in ${args.path}`);
 	return {
 		head: findHead(args?.query, meta ?? facts),
 		term: { look: "find", query: args?.query, facts } satisfies FindTerm,
@@ -184,16 +184,17 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 	call: args => callView(args),
 	result(result, state, args): ToolView {
 		const details = result.details;
-		if (result.isError) {
-			const message = resultText(result) || t("tools.common.unknown_error");
+		const lexical = details?.lexicalFallback ?? [];
+		if (result.isError && lexical.length === 0) {
+			const message = resultText(result) || "Unknown error";
 			return inlineErrorView(findHead(args?.query, []), message, {
 				term: { look: "find", result: true, error: message } satisfies FindTerm,
 			});
 		}
 		if (!details?.hits) {
 			const progress = resultText(result);
-			if (state.isPartial || !progress) {
-				return callView(args, progress ? [[{ s: "muted", t: progress, fx: "shimmer" }]] : undefined);
+			if (state.isPartial && !state.cancelled && progress) {
+				return callView(args, [[{ s: "muted", t: progress, fx: "shimmer" }]]);
 			}
 			return callView(args);
 		}
@@ -201,11 +202,14 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		const hits = details.hits;
 		const stats = details.stats;
 		const warnings: string[] = [];
-		if (stats && stats.failed > 0) warnings.push(t("tools.find.requests_failed", { failed: stats.failed, total: stats.requests }));
+		if (stats && stats.failed > 0) warnings.push(`${stats.failed}/${stats.requests} requests failed`);
+		if (stats?.expired) warnings.push(`${stats.expired}/${stats.requests} requests ran out of time`);
 		if (details.timeout)
 			warnings.push(t("tools.find.timeout_passages", { verified: details.timeout.verified, total: details.timeout.passages }));
 		const warningMeta = warnings.map((text): TspText => [{ s: "warning", t: text }]);
-		const failures = stats?.failures ?? [];
+		const reason = result.isError ? resultText(result).split("\n", 1)[0] : undefined;
+		const errors = stats?.failures ?? [];
+		const failures = reason ? [reason, ...errors] : errors;
 		const failureNodes = failures.map((failure, i) => (
 			<text key={`fail${i}`} role="omp.tool.notice" spans={[{ s: "warning", t: failure }]} wrap="word" />
 		));
@@ -221,26 +225,30 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 			failures,
 		};
 		if (hits.length === 0) {
-			const lexical = details.lexicalFallback ?? [];
-			const empty = lexical.length ? t("tools.find.unranked") : t(details.coverage === "partial" ? "tools.find.no_relevant_judged" : "tools.find.no_relevant");
-			const facts = [t("tools.common.no_hits_count"), ...(scope ? [scope] : [])];
+			const status = details.coverage === "unavailable" ? "unavailable" : countText(0, "hit");
+			const empty =
+				lexical.length > 0
+					? "Unranked literal keyword matches (not semantically judged)"
+					: "No relevant passages found";
 			return {
-				head: findHead(args?.query, [...facts, ...warningMeta]),
-				tone: "warning",
+				head: findHead(args?.query, [status, ...warningMeta]),
+				tone: result.isError ? "error" : "warning",
 				body: [
-					<text spans={[{ t: empty, s: "muted" }]} wrap="word" />,
-					lexical.map((match, i) => (
-						<text
-							key={`lex${i}`}
-							spans={[{ s: "muted", t: `${match.rel}:${match.line}` }, { t: ` ${replaceTabs(match.snippet)}` }]}
-							wrap="word"
-						/>
+					lexical.length > 0 && <text role="omp.tool.notice" spans={[{ s: "muted", t: empty }]} wrap="word" />,
+					lexical.map(match => (
+						<col key={`${match.rel}:${match.line}`} role="omp.tool.search.file" gap="xs">
+							<FileRow
+								path={match.rel}
+								cwd={splitUrlScheme(match.rel) === undefined ? details.cwd : undefined}
+							/>
+							<code path={match.rel} start={match.line} numbers wrap text={match.snippet} />
+						</col>
 					)),
 					failureNodes,
 				],
 				term: {
 					...base,
-					facts: [...facts, ...[cost, took].filter((fact): fact is string => fact !== undefined)],
+					facts: [status, ...[cost, took].filter((fact): fact is string => fact !== undefined)],
 					empty,
 					lexical: lexical.map(match => ({
 						label: `${match.rel}:${match.line}`,

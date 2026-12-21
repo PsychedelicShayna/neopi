@@ -1,4 +1,4 @@
-import { useTranslation } from "../i18n";
+import { errorMessage } from "@oh-my-pi/pi-utils/type-guards";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -12,6 +12,7 @@ import { SERIES_COLORS } from "../data/colors";
 import { formatCost, formatInteger, formatPercent } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { rangeMeta } from "../data/range";
+import { useTranslation } from "../i18n";
 import type {
 	FrustrationCounts,
 	FrustrationEstimate,
@@ -125,10 +126,6 @@ export function FrustrationRoute({ active, range }: FrustrationRouteProps) {
 /** `part / whole` as a percentage string; `–` when there is nothing to divide. */
 function rate(part: number, whole: number): string {
 	return whole > 0 ? formatPercent(part / whole) : "–";
-}
-
-function errorMessage(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
 }
 
 function formatElapsed(ms: number): string {

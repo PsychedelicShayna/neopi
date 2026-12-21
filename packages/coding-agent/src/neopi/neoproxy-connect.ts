@@ -71,7 +71,7 @@ async function connect(
 ): Promise<ApiKeyLoginResult> {
 	const { id, name } = provider;
 	callbacks.signal?.throwIfAborted();
-	const file = ModelsConfigFile.relocate(registry.getConfigFile());
+	const file = ModelsConfigFile.relocate(registry.modelsConfigPath());
 	const loaded = file.tryLoad(true);
 	if (loaded.status === "error") throw loaded.error;
 	const previous = loaded.value ?? null;
@@ -238,7 +238,7 @@ function storedProxyKeys(registry: ModelRegistry, provider: ProxyLoginProvider["
  * id with the number of models it grants, and the discovery/cache state.
  */
 export function describeNeoProxy(registry: ModelRegistry): string {
-	const loaded = ModelsConfigFile.relocate(registry.getConfigFile()).tryLoad(true);
+	const loaded = ModelsConfigFile.relocate(registry.modelsConfigPath()).tryLoad(true);
 	const baseUrl = loaded.status === "error" ? undefined : loaded.value?.providers?.neoproxy?.baseUrl;
 	const keys = storedProxyKeys(registry, NEOPROXY_PROVIDER_ID);
 	if (!baseUrl && keys.length === 0) {

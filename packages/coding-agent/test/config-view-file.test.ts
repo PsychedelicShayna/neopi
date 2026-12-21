@@ -5,8 +5,9 @@ import * as path from "node:path";
 import { resolveConfigViewFile, type ConfigViewFiles } from "../src/config/config-view-file";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import type { TspPrefsProps } from "@oh-my-pi/pi-wire";
-import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { SettingsWindow } from "../src/ui/overlays/settings/settings";
+import { mountOverlay } from "./helpers/overlay-terminal";
+import { initTheme } from "../src/ui/theme/service";
 import { createSettingsHost } from "../src/config/settings-ui";
 import { createPluginSettingsHost } from "../src/extensibility/plugins/settings-host";
 
@@ -23,7 +24,7 @@ async function fixture(): Promise<{ dir: string; files: ConfigViewFiles }> {
 				getConfigFile: scope => path.join(dir, scope === "project" ? "project" : "user", "config.yaml"),
 				mirrorState: () => ({ sessionSettingsPath: undefined }),
 			},
-			models: { getConfigFile: () => path.join(dir, "custom-models.yml") },
+			models: { modelsConfigPath: () => path.join(dir, "custom-models.yml") },
 		},
 	};
 }
@@ -34,7 +35,7 @@ afterEach(async () => {
 });
 
 beforeAll(async () => {
-	await initTheme(false);
+	await initTheme();
 });
 
 describe("configuration view file mapping", () => {
@@ -130,52 +131,45 @@ for (const scope of ["global", "project"] as const) {
 			await Bun.write(yamlPath, "colorBlindMode: false\n");
 			if (toml) await Bun.write(tomlPath, "colorBlindMode = false\n");
 			const settings = await Settings.loadIsolated({ cwd, agentDir });
-			const rendered = Promise.withResolvers<void>();
-			let reloaded = false;
+			const edited = Promise.withResolvers<void>();
 			let selectedPath: string | undefined;
-			const view = new SettingsSelectorComponent(
-				{
+			const view = mountOverlay(() => SettingsWindow({
+				context: {
 					settings: createSettingsHost(settings, scope),
 					plugins: createPluginSettingsHost(cwd),
 					availableThinkingLevels: [],
-					thinkingLevel: undefined,
 					availableThemes: ["dark"],
 					providers: [],
-					requestRender: () => {
-						// Opening the editor also renders, before the settings are reloaded.
-						if (reloaded) rendered.resolve();
-					},
 				},
-				{
+				callbacks: {
 					onChange: () => {},
 					onCancel: () => {},
-					onOpenConfigFile: async () => {
-						selectedPath = await resolveConfigViewFile({ kind: "settings", scope }, { ...files, settings });
+					onOpenConfigFile: async selectedScope => {
+						selectedPath = await resolveConfigViewFile({ kind: "settings", scope: selectedScope }, { ...files, settings });
 						if (!selectedPath) throw new Error("Missing settings file");
 						await Bun.write(
 							selectedPath,
 							selectedPath.endsWith(".toml") ? "colorBlindMode = true\n" : "colorBlindMode: true\n",
 						);
 						await settings.reloadFromDisk();
-						reloaded = true;
+						edited.resolve();
 					},
 				},
-			);
+			}), { focusKind: "prefs" });
 			const displayedSwitch = () => {
-				const props = view.describe({
-					cols: 120,
-					dark: true,
-					reduceMotion: false,
-					supports: () => true,
-					feature: () => true,
-				}).p as TspPrefsProps;
+				const props = view.surface.layer()[0]!.props() as TspPrefsProps;
 				return props.sections.flatMap(section => section.rows).find(row => row.id === "colorBlindMode")?.control;
 			};
-			expect(displayedSwitch()).toMatchObject({ k: "switch", on: false });
-			view.handleInput("\x07");
-			await rendered.promise;
-			expect(selectedPath).toBe(toml ? tomlPath : yamlPath);
-			expect(displayedSwitch()).toMatchObject({ k: "switch", on: true });
+			try {
+				expect(displayedSwitch()).toMatchObject({ k: "switch", on: false });
+				view.press("ctrl+g");
+				await edited.promise;
+				await Promise.resolve();
+				expect(selectedPath).toBe(toml ? tomlPath : yamlPath);
+				expect(displayedSwitch()).toMatchObject({ k: "switch", on: true });
+			} finally {
+				view.dispose();
+			}
 		});
 	}
 }

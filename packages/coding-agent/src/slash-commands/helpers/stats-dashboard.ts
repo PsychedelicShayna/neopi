@@ -107,10 +107,3 @@ export async function launchStatsDashboard(
 
 	return { url, message: t("commands.dashboard.syncing", { status: serverLine }) };
 }
-
-export function stopStatsDashboard(): void {
-	if (!activeStatsServer) return;
-	activeStatsServer.stop();
-	activeStatsServer = undefined;
-	stats.closeDb();
-}

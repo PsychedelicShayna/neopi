@@ -9,7 +9,8 @@
  * lanes), and the footer: interrupt cancels while running and Escape dismisses once
  * the run ended. {@link CleanseRun} is the board the cleanse command drives.
  */
-import { type JSXNode, nativeRendering, nativeSupports, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { getLocale, t, type Locale } from "@oh-my-pi/pi-utils/i18n";
 import { toolIntentLabel, type TspSpan, type TspTone } from "@oh-my-pi/pi-wire";
@@ -27,6 +28,8 @@ import { Hints } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { interruptKbd, kbdOf } from "../../keys/hints";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { nativeSupports } from "@oh-my-pi/pi-tui";
 
 /** Log entries kept on screen. */
 export const LOG_LIMIT = 14;
@@ -80,12 +83,12 @@ interface RepairState {
 /** How a run ended. */
 export type CleanseEnding = "clean" | "unresolved" | "unsupported" | "cancelled";
 
-const ENDINGS: Readonly<Record<CleanseEnding | "error", { readonly tone: TspTone; readonly label: () => string }>> = {
-	clean: { tone: "success", label: () => t("overlays.cleanse_panel.clean", { success: "✔" }) },
-	unresolved: { tone: "warning", label: () => t("overlays.cleanse_panel.diagnostics_remain", { warning: "⚠" }) },
-	unsupported: { tone: "warning", label: () => t("overlays.cleanse_panel.no_checker", { warning: "⚠" }) },
-	cancelled: { tone: "warning", label: () => t("overlays.cleanse_panel.cancelled", { warning: "⚠" }) },
-	error: { tone: "error", label: () => t("overlays.cleanse_panel.error", { error: "✘" }) },
+const ENDINGS: Readonly<Record<CleanseEnding | "error", { readonly tone: TspTone; readonly label: string }>> = {
+	clean: { tone: "success", label: "Clean" },
+	unresolved: { tone: "warning", label: "Diagnostics remain" },
+	unsupported: { tone: "warning", label: "No runnable checker" },
+	cancelled: { tone: "warning", label: "Cancelled" },
+	error: { tone: "error", label: "Error" },
 };
 
 /** The files of an assignment as a lane names them: the first, `+N` more. */
@@ -219,10 +222,17 @@ export class CleanseRun implements CleanseStatusBoard {
 	}
 	/** The run ended. */
 	finish(ending: CleanseEnding): void {
-		if (!this.#closed) this.ending$.set(ending);
+		if (this.#closed) return;
+		this.phase$.set(undefined);
+		this.checkers$.set([]);
+		this.repair$.set(undefined);
+		this.ending$.set(ending);
 	}
 	markError(message: string): void {
 		if (this.#closed) return;
+		this.phase$.set(undefined);
+		this.checkers$.set([]);
+		this.repair$.set(undefined);
 		this.error$.set(sanitizeDisplayText(message));
 		this.ending$.set("error");
 	}
@@ -387,7 +397,7 @@ export function CleansePanel(props: CleansePanelProps): JSXNode {
 					</col>
 				)
 			}
-			<CleanseLive run={run} />
+			{() => !run.ending$() && <CleanseLive run={run} />}
 			{() => run.ending$() === "error" && <text key="error" wrap="word" spans={[{ s: "error", t: run.error$() }]} />}
 			{() => {
 				const end = ending();
@@ -395,8 +405,10 @@ export function CleansePanel(props: CleansePanelProps): JSXNode {
 				const [dismiss] = getKeybindings().keysFor("app.navigation.dismiss");
 				return (
 					<row key="footer" align="center" gap="md" wrap>
-						<text spans={[{ s: end.tone, t: end.label() }]} />
-						<Hints hints={[{ keys: dismiss ? kbdOf(dismiss) : [], label: t("overlays.cleanse_panel.dismiss") }]} />
+						<text
+							spans={[{ s: end.tone, t: `${currentTheme().symbols.symbol(`status.${end.tone}`)} ${end.label}` }]}
+						/>
+						<Hints hints={[{ keys: interruptKbd(), label: "dismiss" }]} />
 					</row>
 				);
 			}}

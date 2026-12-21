@@ -8,12 +8,15 @@ import { untrack } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
-import { cleanupForExit, drainStdout, exitProcess, Reason } from "@oh-my-pi/pi-utils/postmortem";
+import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { configOverlayPaths, readConfigOverlay } from "../config/config-overlays";
 import { initTheme } from "../ui/theme/service";
 import { composerBorderColor } from "./interactive/border-color";
 import { AppFrame } from "./interactive/frame";
 import { type StartupCache, type StartupPreferences, sharedStartupCache } from "./interactive/startup-cache";
 import { predictedStatusLine, type StatusPrediction } from "./interactive/status-prediction";
+import { ownStartupFrame } from "./startup-frame";
 import type { ComposerThemePreferences } from "./view-model/prompt/composer-cache";
 import type { OverlayHandle } from "../ui/shell/overlays";
 import { firstOfKind } from "./controllers/selector-views";
@@ -26,13 +29,15 @@ const STARTUP_DEFAULTS: StartupPreferences = {
 	resizeScrollback: "rebuild",
 	autocompleteMaxVisible: 5,
 	vim: false,
+	imeSafeCursor: false,
+	screen: "inline",
 };
 
 /** Inputs available at the CLI prepaint boundary before command modules load. */
 export interface PrepaintComposerOptions {
 	/** Driver options (test streams). */
 	readonly driver?: TerminalDriverOptions;
-	/** Host-owned emergency exit before the interactive mode's keys take over. */
+	/** Override the host's emergency exit before interactive keybindings take over. */
 	readonly exit?: (code: number) => void;
 	readonly version?: string;
 	readonly cwd?: string;
@@ -45,134 +50,46 @@ export interface PrepaintComposerOptions {
 	readonly cache?: boolean;
 }
 
-/** Final settings pushed into the live frame after Settings and the theme resolve. */
-export interface PrepaintComposerPreferences extends StartupPreferences {
-	readonly theme: ComposerThemePreferences;
-}
-
-interface PendingFrame {
-	readonly frame: AppFrame;
-	/** Settles once the frame drew its first frame. */
-	readonly started: Promise<void>;
-	readonly cwd: string;
-	/** Speculation store to refresh; `undefined` when caching is off or unavailable. */
-	readonly cache: StartupCache | undefined;
-	readonly releaseKeys: (replay: boolean) => void;
-}
-
-let pending: PendingFrame | undefined;
-
-/** Ownership token that transfers one started frame to InteractiveMode. */
-export class ComposerLease {
-	readonly frame: AppFrame;
-	/** Settles once the frame drew its first frame (the interactive mode adopts a started frame). */
-	readonly ready: Promise<void>;
-	readonly #releaseKeys: (replay: boolean) => void;
-	#settled = false;
-
-	constructor(frame: AppFrame, ready: Promise<void>, releaseKeys: (replay: boolean) => void) {
-		this.frame = frame;
-		this.ready = ready;
-		this.#releaseKeys = releaseKeys;
-	}
-
-	/**
-	 * The interactive mode owns the frame from now on. The emergency keys stay live until its own key
-	 * handlers are installed ({@link AppFrame.releaseStartupKeys}): a stalled startup still exits.
-	 */
-	adopt(): void {
-		if (this.#settled) return;
-		this.#settled = true;
-		this.frame.holdStartupKeys(this.#releaseKeys);
-	}
-
-	/** Stop an unadopted frame when startup exits before InteractiveMode. */
-	dispose(): void {
-		if (this.#settled) return;
-		this.#settled = true;
-		this.#releaseKeys(false);
-		// A pending probe can still attach a host after dispose.
-		void this.ready.then(() => this.frame.shell.stop(), () => {});
-	}
-}
-
-/** The extension loader can still own process.exit. Normal shutdown must also close the startup cache. */
-async function exitStartup(code: number): Promise<never> {
-	if (code !== 0) return exitProcess(code);
-	try {
-		await cleanupForExit(Reason.MANUAL);
-		await drainStdout();
-	} finally {
-		exitProcess(code);
-	}
-}
-
-/** One driver owns terminal probes and typing. A shortcut needs the mode's handlers;
- * never replay the keys behind it into a dialog it opened. */
-function startupKeys(frame: AppFrame, exit: (code: number) => void) {
-	const { shell, composer } = frame;
-	const held: InputEvent[] = [];
-	let menu: OverlayHandle | undefined;
-	let exiting = false;
-	let requested = false;
-	const close = (): boolean => {
-		if (!menu || menu.closed) return false;
-		menu.close();
-		menu = undefined;
-		return true;
-	};
-	const quit = (code: number): void => {
-		exiting = true;
-		void shell.stop().finally(() => exit(code));
-	};
-	const openMenu = () => {
-		if (menu || composer.text() || shell.focused() !== composer.field) return;
-		menu = shell.overlays.show(() => agentMenu({
-			shutdown: () => quit(0), forceShutdown: () => quit(130), close,
-		}), { focus: root => firstOfKind(root, "picker") });
-	};
-	const remove = shell.interceptInput(event => {
-		if (exiting) return true;
-		if (event.type !== "key" && event.type !== "paste") return false;
-		if (shell.focused() !== composer.field) return false;
-		if (event.type === "key") {
-			const key = event.key;
-			if (key.kind === "release") return false;
-			if (key.id === "ctrl+c") {
-				requested = false;
-				return true;
-			}
-			if (key.id === "ctrl+d") {
-				if (composer.text() !== "") composer.deleteCharForward();
-				else if (key.kind === "press") {
-					if (shell.host) openMenu();
-					else requested = true;
-				}
-				return true;
-			}
-			if (!held.length && (key.id === "enter" || key.id === "delete" || key.id === "backspace" ||
-				key.id === "left" || key.id === "right" || key.id === "home" || key.id === "end" ||
-				(key.text && !/^(?:alt|ctrl|super)\+/.test(key.id)))) return false;
-		} else if (!held.length && event.paste.text) return false;
-		held.push(event);
-		return true;
-	});
-	const release = (replay: boolean) => {
-		requested = false;
-		remove();
-		close();
-		if (!replay || exiting) return;
-		for (const event of held) {
-			if (shell.focused() !== composer.field) break;
-			shell.input(event);
-		}
-	};
-	return { release, ready: () => { if (requested) openMenu(); } };
-}
-
 /** Start the frame with the cached preferences. */
 export function beginStartupComposer(options: PrepaintComposerOptions = {}): void {
-	if (pending) throw new Error("A prepaint composer is already active");
+	ownStartupFrame(() => startFrame(options));
+}
+
+/**
+ * Whether the config overlays (`PI_CONFIG_FILES`, then the `--config` `files`) leave the cached first
+ * frame valid: none sets a setting declared `prepaint`, nor a scalar at a group holding one (legacy
+ * `theme: <name>` migrates into `theme.dark`). An unreadable overlay fails the launch, so nothing
+ * paints before its error.
+ */
+export async function overlaysKeepPrepaint(files: readonly string[]): Promise<boolean> {
+	const paths = configOverlayPaths(getProjectDir(), files);
+	if (paths.length === 0) return true;
+	// Latency boundary: only a launch with overlays loads the declarations that mark prepaint settings.
+	const [{ all }] = await Promise.all([import("../config/registry"), import("./settings")]);
+	const ids = all().flatMap(setting => (setting.definition.prepaint ? [setting.id] : []));
+	try {
+		for (const file of paths) {
+			if (configuresAny(await readConfigOverlay(file), ids)) return false;
+		}
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+/** Whether `layer` (nested under `prefix`) sets one of `ids` or a scalar at a group holding one. */
+function configuresAny(layer: Record<string, unknown>, ids: readonly string[], prefix = ""): boolean {
+	for (const key in layer) {
+		const value = layer[key];
+		const id = prefix ? `${prefix}.${key}` : key;
+		if (ids.includes(id)) return true;
+		if (!ids.some(target => target.startsWith(`${id}.`))) continue;
+		if (!isRecord(value) || configuresAny(value, ids, id)) return true;
+	}
+	return false;
+}
+
+function startFrame(options: PrepaintComposerOptions) {
 	// The project dir the session will report (macOS `/private/tmp` → `/tmp`): the cache key the
 	// live bar writes under, and the path the predicted bar shows.
 	const cwd = options.cwd ?? getProjectDir();
@@ -195,7 +112,9 @@ export function beginStartupComposer(options: PrepaintComposerOptions = {}): voi
 		intro: true,
 		vim: preferences.vim,
 		autocompleteMaxVisible: preferences.autocompleteMaxVisible,
+		imeSafeCursor: preferences.imeSafeCursor,
 	});
+	frame.screen.set(preferences.screen);
 	// Nothing would submit yet: the interactive mode lifts this once its pipeline exists.
 	frame.welcome.branding.set(preferences.startupBranding ?? "new");
 	frame.composer.setDisableSubmit(true);
@@ -211,22 +130,50 @@ export function beginStartupComposer(options: PrepaintComposerOptions = {}): voi
 			thinkingLevel: status?.facts.thinkingLevel ?? "off",
 		}),
 	);
-	const keys = startupKeys(frame, options.exit ?? exitStartup);
+	// The keyboard belongs to the host even while a tool factory has guarded process.exit.
+	const exit = options.exit ?? ((code: number) => exitProcess(code, { emitExitEvent: true }));
+	// Until the interactive mode's keys exist: Ctrl+C clears a draft, then exits (130); Ctrl+D
+	// forward-deletes in a draft and exits (0) on an empty one, so a raw-mode user can always abort.
+	// Ahead of the focused composer, which takes both keys for its own editing.
+	const deferred: InputEvent[] = [];
+	const removeStartupKeys = frame.shell.interceptInput(event => {
+		// Never let an uninspected paste (or keys after it) into the prepaint document.
+		if (event.type === "paste") {
+			deferred.push(event);
+			return true;
+		}
+		if (event.type !== "key") return false;
+		const draft = deferred.length > 0 || untrack(frame.composer.text) !== "";
+		if (event.key.kind !== "release") {
+			if (event.key.id === "ctrl+c") {
+				if (draft) {
+					deferred.length = 0;
+					frame.composer.setText("");
+				} else exit(130);
+				return true;
+			}
+			if (event.key.id === "ctrl+d" && !draft) {
+				exit(0);
+				return true;
+			}
+		}
+		if (deferred.length === 0) return false;
+		deferred.push(event);
+		return true;
+	});
+	const releaseKeys = (replay?: boolean) => {
+		removeStartupKeys();
+		if (replay) for (const event of deferred) frame.shell.input(event);
+		deferred.length = 0;
+	};
 	const started = frame.start({
 		clearHistory: true,
 		resizeScrollback: preferences.resizeScrollback,
 		...(options.driver ? { driver: options.driver } : {}),
 	});
-	pending = { frame, started, cwd, cache, releaseKeys: keys.release };
-	void started.then(() => {
-		keys.ready();
-		if (cache) rememberAppearance(frame, cache, cwd);
-	}, () => {
-		// The original rejection stays on the lease for its consumer.
-		keys.release(false);
-		if (pending?.frame === frame) pending = undefined;
-		void frame.shell.stop();
-	});
+	// Remember the background the terminal reports (OSC 11), so the next launch paints for it.
+	if (cache) void started.then(() => rememberAppearance(frame, cache, cwd));
+	return { frame, started, cwd, cache, releaseKeys };
 }
 
 /** Cache each appearance the terminal reports for the frame's lifetime (its driver's). */
@@ -239,30 +186,4 @@ function rememberAppearance(frame: AppFrame, cache: StartupCache, cwd: string): 
 	};
 	record(driver.capabilities);
 	driver.onCapabilities(record);
-}
-
-/** Take the prepaint frame away from the module-level startup owner. */
-export function takeStartupComposerLease(): ComposerLease | undefined {
-	const current = pending;
-	pending = undefined;
-	return current ? new ComposerLease(current.frame, current.started, current.releaseKeys) : undefined;
-}
-
-/** Stop and forget a prepaint frame that never reached InteractiveMode. */
-export function stopPendingStartupComposer(): void {
-	takeStartupComposerLease()?.dispose();
-}
-
-/** Apply the resolved settings to the pending frame and cache them for the next first frame. */
-export function applyStartupComposerPreferences(update: PrepaintComposerPreferences): void {
-	const current = pending;
-	if (!current) return;
-	const { theme, ...preferences } = update;
-	const { frame } = current;
-	frame.setShape(preferences.composerShape);
-	frame.setQuiet(preferences.quiet);
-	frame.welcome.branding.set(preferences.startupBranding ?? "new");
-	frame.composer.setVim(preferences.vim);
-	frame.composer.setAutocompleteMaxVisible(preferences.autocompleteMaxVisible);
-	current.cache?.write(current.cwd, preferences, theme);
 }

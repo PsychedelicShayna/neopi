@@ -38,8 +38,8 @@ import {
 	percentChange,
 	runNumberOf,
 	secondaryCell,
-	secondarySummary,
 	segmentRuns,
+	segmentSummary,
 	statusCounts,
 } from "./model";
 
@@ -204,12 +204,7 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 		return <text key="summary" spans={[span(t("cli.commands.autoresearch.dashboard.empty"), "dim")]} />;
 	}
 
-	const current = currentResults(state.results, state.currentSegment);
-	const counts = statusCounts(current);
-	const baseline = findBaselineMetric(state.results, state.currentSegment);
-	const baselineRun = findBaselineRunNumber(state.results, state.currentSegment);
-	const baselineSecondary = findBaselineSecondary(state.results, state.currentSegment, state.secondaryMetrics);
-	const best = findBestResult(state);
+	const { current, counts, baseline, baselineRun, baselineSecondary, best, bestSecondary } = segmentSummary(state);
 	const items: { k: string; v: TspText }[] = [
 		{
 			k: t("cli.commands.autoresearch.dashboard.current_segment"),
@@ -246,18 +241,8 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 		if (state.confidence !== null) {
 			value.push(span(`  ${t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })}`, confidenceToken(state.confidence)));
 		}
-		items.push({ k: t("cli.commands.autoresearch.dashboard.best"), v: value });
-		const details = state.secondaryMetrics
-			.map(metric =>
-				secondarySummary(
-					metric.name,
-					best.result.metrics[metric.name],
-					baselineSecondary[metric.name],
-					metric.unit,
-				),
-			)
-			.filter(detail => detail !== null);
-		if (details.length > 0) items.push({ k: t("cli.commands.autoresearch.dashboard.secondary"), v: details.join("  ") });
+		items.push({ k: "Best", v: value });
+		if (bestSecondary.length > 0) items.push({ k: "Secondary", v: bestSecondary.join("  ") });
 	}
 
 	const cols: TspTableColumn[] = [

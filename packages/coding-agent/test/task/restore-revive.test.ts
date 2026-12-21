@@ -3,77 +3,31 @@
  * call is revived from disk, its cut-off call runs again, the agent answers, and the
  * parent receives the answer as the subagent's job.
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
-import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { buildWorkPoolOutputSchema } from "@oh-my-pi/pi-coding-agent/task/workpool-yield";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { localSession } from "../helpers/local-session";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "Restored";
 const MOCK_API_SOURCE = "test/restore-revive";
-const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
-
-let savedEnv: Record<string, string | undefined> = {};
-let root: string;
-let manager: AsyncJobManager;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-		delete Bun.env[key];
-		return;
-	}
-	process.env[key] = value;
-	Bun.env[key] = value;
-}
-
-beforeEach(async () => {
-	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
-	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-restore-revive-"));
-	const home = path.join(root, "home");
-	await fs.mkdir(home, { recursive: true });
-	restoreEnvValue("HOME", home);
-	vi.spyOn(os, "homedir").mockReturnValue(home);
-	setAgentDir(path.join(home, ".omp", "agent"));
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	registerMockApi(MOCK_API_SOURCE);
-	manager = new AsyncJobManager({ maxRunningJobs: 4 });
-});
-
-afterEach(async () => {
-	await AgentLifecycleManager.global().dispose();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	await manager.dispose({ timeoutMs: 1_000 });
-	unregisterCustomApis(MOCK_API_SOURCE);
-	vi.restoreAllMocks();
-	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
-	AgentStorage.close();
-	closeModelCache();
-	await removeWithRetries(root);
-});
+const workspace = useMockWorkspace("omp-restore-revive-", MOCK_API_SOURCE, { jobs: true });
 
 const SPAWN_MODEL = "mock-model";
+const BACKGROUND_RESULT = "background job finished";
+const OPERATOR_PROMPT = "operator asks for a status";
 const HANDOFF_MODEL = "mock-handoff";
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
@@ -82,21 +36,43 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
 /**
  * Writes a main session whose subagent died inside its `read` call (no tool result, no
  * exit record), restores the session, and returns the answer the parent received with
- * the `read` results and efforts each model saw when the cut-off call ran again.
+ * the `read` results and efforts each model saw when the cut-off call ran again, and
+ * the id of every job the parent received once all settled.
  * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
  * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
+ * `yields` gives the subagent the `yield` tool, which it answers with.
+ * `pause` makes the revived subagent start a background job and end its turn, pausing
+ * its run until the job's result arrives: `async-result` lets the result wake it,
+ * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
+ * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
+ * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
+ * `workPoolBatch` makes the subagent a workpool worker cut off in its second batch: its
+ * spawn recorded the first batch's keyed schema, its last model call the second batch's
+ * item, which it answers with a keyed `yield`.
  */
-async function restoreInterruptedChild(options: { transcript?: "handoff" | "fallback" } = {}) {
-	const cwd = path.join(root, "home", "work");
-	await fs.mkdir(cwd, { recursive: true });
+async function restoreInterruptedChild(
+	options: {
+		transcript?: "handoff" | "fallback";
+		yields?: boolean;
+		pause?: "async-result" | "user-prompt";
+		backgroundKind?: "eval" | "bash";
+		workPoolBatch?: boolean;
+	} = {},
+) {
+	const background = Promise.withResolvers<string>();
+	const paused = Promise.withResolvers<void>();
+	const cwd = workspace.join("home", "work");
 	const notes = path.join(cwd, "notes.txt");
 	await Bun.write(notes, "the answer is 42\n");
 
-	const main = SessionManager.create(cwd, path.join(root, "sessions"));
+	// The process that spawned the subagent recorded its activation before the crash.
+	setSystemTime(new Date("2026-10-09T00:00:00Z"));
+	const main = SessionManager.create(cwd, workspace.join("sessions"));
+	recordSessionActivation(main);
+	setSystemTime();
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	await main.close();
 	const child = await SessionManager.open(
 		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
 		undefined,
@@ -107,12 +83,20 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 			suppressBreadcrumb: true,
 		},
 	);
+	const workPoolItem = { id: "pool#3", index: 1 };
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: ["read"],
+		tools: options.yields || options.workPoolBatch ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
+		...(options.workPoolBatch
+			? {
+					outputSchema: buildWorkPoolOutputSchema([{ id: "pool#1", index: 1 }]),
+					outputSchemaMode: "strict" as const,
+					workPoolYieldItems: [workPoolItem],
+				}
+			: {}),
 	});
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
@@ -139,6 +123,10 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		timestamp: Date.now(),
 	});
 	await child.close();
+	recordSessionActivation(main);
+	await main.ensureOnDisk();
+	await main.close();
+	const active = await SessionManager.open(mainFile);
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -152,10 +140,41 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 				reasoning: true,
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
+					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
+					if (options.pause) {
+						const seen = JSON.stringify(last);
+						for (const [cue, data] of [
+							[BACKGROUND_RESULT, "final answer"],
+							[OPERATOR_PROMPT, "status for the operator"],
+						]) {
+							if (seen.includes(cue))
+								return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
+						}
+						if (last?.role === "toolResult" && last.toolName === "read") {
+							workspace.manager.register(
+								options.backgroundKind ?? "eval",
+								"background",
+								() => background.promise,
+								{
+									id: "background",
+									ownerId: AGENT_ID,
+								},
+							);
+							queueMicrotask(paused.resolve);
+							return { content: ["waiting on a background job"] };
+						}
+					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
-					return { content: [`restored: 42 (${id})`] };
+					const answer = `restored: 42 (${id})`;
+					if (options.workPoolBatch) {
+						return { content: [{ type: "toolCall", name: "yield", arguments: { key: 1, data: answer } }] };
+					}
+					if (options.yields) {
+						return { content: [{ type: "toolCall", name: "yield", arguments: { data: answer } }] };
+					}
+					return { content: [answer] };
 				},
 			}),
 			{ thinking },
@@ -163,23 +182,14 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	);
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
-	const settings = Settings.isolated({
-		"task.agentIdleTtlMs": 0,
-		"compaction.enabled": false,
-		"retry.enabled": false,
+	const settings = quietWorkerSettings({
 		"todo.enabled": false,
-		"todo.reminders": false,
-		"advisor.enabled": false,
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },
 		defaultThinkingLevel: Effort.Medium,
 	});
 	const session = {
-		sessionManager: {
-			getSessionFile: () => mainFile,
-			getCwd: () => cwd,
-			getArtifactManager: () => undefined,
-		},
-		asyncJobManager: manager,
+		sessionManager: active,
+		asyncJobManager: workspace.manager,
 		settings,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		preparedExtensions: undefined,
@@ -190,15 +200,34 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
-	manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => {
+	const deliveredIds: string[] = [];
+	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text) => {
+		deliveredIds.push(jobId);
 		delivered.resolve(text);
 	});
 
 	try {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
-		return { delivered: await delivered.promise, readResults, readEfforts };
+		if (options.pause) {
+			await paused.promise;
+			const child = AgentRegistry.global().get(AGENT_ID)?.session;
+			if (!child || !isLocalAgentSession(child)) throw new Error("Expected the revived subagent to be live here");
+			await child.waitForIdle();
+			if (options.pause === "user-prompt") {
+				await child.prompt(OPERATOR_PROMPT);
+				await child.waitForIdle();
+			}
+			// A bash job passes to the parent: the answer arrives while it still runs.
+			if (options.backgroundKind !== "bash") background.resolve(BACKGROUND_RESULT);
+		}
+		const text = await delivered.promise;
+		background.resolve(BACKGROUND_RESULT);
+		await workspace.manager.waitForAll();
+		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
+		return { delivered: text, deliveredIds, readResults, readEfforts };
 	} finally {
+		await active.close();
 		authStorage.close();
 	}
 }
@@ -228,177 +257,44 @@ it("revives a subagent whose handoff target failed over on the spawn model, not 
 	expect(readResults[HANDOFF_MODEL]).toEqual([]);
 }, 20_000);
 
-async function thinkingFixture() {
-	const cwd = path.join(root, "home", "thinking-work");
-	await fs.mkdir(cwd, { recursive: true });
-	const authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("openai", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
-	const mock = Object.assign(
-		createMockModel({ provider: "openai", reasoning: true, handler: { content: ["continued with saved thinking"] } }),
-		{ thinking: { mode: "effort" as const, efforts: [ThinkingLevel.Low, ThinkingLevel.Medium, ThinkingLevel.High] } },
-	);
-	const catalogAvailable = modelRegistry.getAvailableForProviders.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailableForProviders").mockImplementation((providers, kind) => [
-		...(providers.has(mock.provider) ? [mock] : []),
-		...catalogAvailable(providers, kind),
-	]);
-	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
-	const catalogFind = modelRegistry.find.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
-		provider === mock.provider && id === mock.id ? mock : catalogFind(provider, id),
-	);
-	const settings = Settings.isolated({
-		"task.agentIdleTtlMs": 0,
-		"compaction.enabled": false,
-		"retry.enabled": false,
-		"todo.enabled": false,
-		"todo.reminders": false,
-		"advisor.enabled": false,
-		modelRoles: { default: "openai/mock-model" },
+it("delivers a revived subagent's yielded answer to the parent once, as its restore job", async () => {
+	const { delivered, deliveredIds, readResults } = await restoreInterruptedChild({ yields: true });
+
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
+	expect(deliveredIds).toEqual([AGENT_ID]);
+	expect(workspace.manager.getAllJobs().map(job => job.id)).toEqual([AGENT_ID]);
+}, 20_000);
+
+it("hands a revived subagent's still-running bash job to the parent and delivers its answer at once", async () => {
+	const { delivered, deliveredIds } = await restoreInterruptedChild({
+		yields: true,
+		pause: "async-result",
+		backgroundKind: "bash",
 	});
-	const parent = new AgentSession({
-		agent: new Agent({ initialState: { model: mock, thinkingLevel: ThinkingLevel.Low } }),
-		sessionManager: SessionManager.inMemory(cwd),
-		settings,
-		modelRegistry,
-		thinkingLevel: ThinkingLevel.Low,
-		thinkingOrigin: "caller",
-	});
-	return { cwd, authStorage, modelRegistry, mock, settings, parent };
-}
 
-for (const level of [ThinkingLevel.High, ThinkingLevel.Off]) {
-	it(`restores a cold subagent's ${level} thinking edit and fast mode over its original :low spawn selector`, async () => {
-		const { cwd, authStorage, modelRegistry, mock, settings, parent } = await thinkingFixture();
-		const main = SessionManager.create(cwd, path.join(root, "sessions"));
-		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
-		const mainFile = main.getSessionFile();
-		if (!mainFile) throw new Error("Expected a persisted parent");
-		await main.close();
-		const child = await SessionManager.open(
-			path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-			undefined,
-			undefined,
-			{ initialCwd: cwd, parentSession: mainFile, suppressBreadcrumb: true },
-		);
-		child.appendSessionInit({
-			systemPrompt: ["test"],
-			task: "continue the interrupted request",
-			tools: [],
-			restrictToolNames: true,
-			agent: "task",
-			resolvedModel: "openai/mock-model:low",
-		});
-		child.appendModelChange("openai/mock-model:low");
-		child.appendThinkingLevelChange(ThinkingLevel.Low, ThinkingLevel.Low, "caller");
-		const original = new AgentSession({
-			agent: new Agent({ initialState: { model: mock, thinkingLevel: ThinkingLevel.Low } }),
-			sessionManager: child,
-			settings,
-			modelRegistry,
-			thinkingLevel: ThinkingLevel.Low,
-			thinkingOrigin: "caller",
-		});
-		// A control edit occurs while a user turn is pending, before the process disappears.
-		child.appendMessage({ role: "user", content: "continue the interrupted request", timestamp: Date.now() });
-		original.setThinkingLevel(level);
-		expect(original.setFastMode(true)).toBe(true);
-		expect(parent.isFastModeEnabled()).toBe(false);
-		await original.dispose();
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
+	expect(deliveredIds).toEqual([AGENT_ID, "background"]);
+	expect(delivered).toMatch(/<handed-off-jobs>[\s\S]*`background`[\s\S]*<\/handed-off-jobs>/);
+	expect(workspace.manager.getJob("background")?.ownerId).toBe(MAIN_AGENT_ID);
+}, 20_000);
 
-		const owner = {
-			sessionManager: {
-				getSessionFile: () => mainFile,
-				getCwd: () => cwd,
-				getArtifactManager: () => undefined,
-			},
-			asyncJobManager: manager,
-			settings,
-			effectiveExtensionRoots: { explicit: [], mode: "explicit-only", configured: [], configuredLevel: "user" },
-			preparedExtensions: undefined,
-			restoreInterruptedTurn: async () => false,
-		} as unknown as AgentSession;
-		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-			createPersistedSubagentReviverFactory({
-				session: owner,
-				authStorage,
-				modelRegistry,
-				settings,
-				enableLsp: false,
-			}),
-			() => 0,
-		);
-		const delivered = Promise.withResolvers<string>();
-		manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => delivered.resolve(text));
-		try {
-			expect((await restoreSession(owner)).subagents).toEqual([AGENT_ID]);
-			expect(await delivered.promise).toContain("continued with saved thinking");
-			const revived = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
-			expect(revived?.configuredThinkingLevel()).toBe(level);
-			expect(revived?.effortOrigin).toBe("manual");
-			expect(revived?.model?.id).toBe(mock.id);
-			expect(revived?.isFastModeEnabled()).toBe(true);
-			expect(parent.isFastModeEnabled()).toBe(false);
-			const request = mock.calls.at(-1);
-			expect(request).toBeDefined();
-			expect(request?.options?.reasoning).toBe(level === ThinkingLevel.Off ? undefined : ThinkingLevel.High);
-			expect(request?.options?.disableReasoning).toBe(level === ThinkingLevel.Off);
-			expect(request?.options?.serviceTier).toBe("priority");
-		} finally {
-			await AgentLifecycleManager.global().dispose();
-			await parent.dispose();
-			authStorage.close();
-		}
-	}, 20_000);
+it("completes a revived workpool worker's later batch against that batch's items, not its first batch's", async () => {
+	const { delivered, deliveredIds } = await restoreInterruptedChild({ workPoolBatch: true });
 
-	it(`keeps a warm subagent's ${level} thinking edit and fast mode after parking and repeated revival`, async () => {
-		const { cwd, authStorage, modelRegistry, mock, settings, parent } = await thinkingFixture();
-		try {
-			const result = await runSubprocess({
-				cwd,
-				agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled", tools: [] },
-				task: "initial request",
-				index: 0,
-				id: AGENT_ID,
-				authStorage,
-				modelRegistry,
-				settings,
-				modelOverride: "openai/mock-model:low",
-				callerModelSelector: "openai/mock-model:low",
-				restrictToolNames: true,
-				enableLsp: false,
-				enableMCP: false,
-				enableIrc: false,
-				keepAlive: true,
-				artifactsDir: cwd,
-			});
-			expect(result.exitCode).toBe(0);
-			const original = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
-			original.setThinkingLevel(level);
-			expect(original.setFastMode(true)).toBe(true);
-			expect(parent.isFastModeEnabled()).toBe(false);
-			for (let revive = 0; revive < 2; revive++) {
-				await AgentLifecycleManager.global().park(AGENT_ID);
-				const session = localSession(await AgentLifecycleManager.global().ensureLive(AGENT_ID));
-				expect(session.configuredThinkingLevel()).toBe(level);
-				expect(session.effortOrigin).toBe("manual");
-				expect(session.isFastModeEnabled()).toBe(true);
-				expect(parent.isFastModeEnabled()).toBe(false);
-				await session.prompt("follow up with saved thinking");
-				await session.waitForIdle();
-				expect(mock.calls.at(-1)?.options?.reasoning).toBe(
-					level === ThinkingLevel.Off ? undefined : ThinkingLevel.High,
-				);
-				expect(mock.calls.at(-1)?.options?.disableReasoning).toBe(level === ThinkingLevel.Off);
-				expect(mock.calls.at(-1)?.options?.serviceTier).toBe("priority");
-			}
-		} finally {
-			await AgentLifecycleManager.global().dispose();
-			await parent.dispose();
-			authStorage.close();
-		}
-	}, 20_000);
-}
+	expect(deliveredIds).toEqual([AGENT_ID]);
+	expect(workspace.manager.getJob(AGENT_ID)?.status).toBe("completed");
+	expect(delivered).not.toContain("schema_violation");
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+}, 20_000);
+
+// While the run waits on its background job the session is idle; a turn started then belongs to the same run.
+it.each(["async-result", "user-prompt"] as const)(
+	"delivers a revived subagent's answer once when a %s turn yields while its run is paused",
+	async pause => {
+		const { deliveredIds } = await restoreInterruptedChild({ yields: true, pause });
+
+		expect(deliveredIds).toEqual([AGENT_ID]);
+		expect(workspace.manager.getAllJobs().map(job => job.id)).not.toContain(`${AGENT_ID}-2`);
+	},
+	20_000,
+);

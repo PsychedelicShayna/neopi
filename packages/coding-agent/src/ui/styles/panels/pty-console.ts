@@ -1,16 +1,11 @@
-/**
- * `omp.overlay.console`: the interactive console in the terminal. One rounded
- * box at the screen's width: the status glyph, `Console`, the command and
- * the run's state; the PTY screen on the tool-output color; then what Escape
- * does while the program runs, or that the session finished.
- */
-import { t } from "@oh-my-pi/pi-utils/i18n";
+/** `omp.overlay.console`: the interactive console, a box with the status head, the PTY screen and the Escape hint. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { keyLabel } from "../../keys/hints";
 import type { PtyConsoleState } from "../../overlays/panels/pty-console";
 import { styleReplayedRow } from "../../transcript/pty-replay";
 import { termOf } from "./common";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** What the console's box draws. */
 export type PtyConsoleTerm = {

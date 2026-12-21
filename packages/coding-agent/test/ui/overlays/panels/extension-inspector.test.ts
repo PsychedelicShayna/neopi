@@ -478,6 +478,7 @@ describe("tool inspector", () => {
 			raw: { name: "read", description: "read custom tool", path: "/tmp/read.ts" },
 		};
 		const lives = liveToolsFor(ext, {
+			canonicalPath: (file: string) => file,
 			getLiveTool: name =>
 				name === "read"
 					? {
@@ -534,6 +535,7 @@ describe("tool inspector", () => {
 			raw: { name: "systemd", description: "systemd custom tool", path: filePath },
 		};
 		const lives = liveToolsFor(ext, {
+			canonicalPath: (file: string) => file,
 			getLiveTool: name => tools.find(tool => tool.name === name),
 			listLiveTools: () => tools,
 		});
@@ -571,6 +573,7 @@ describe("tool inspector", () => {
 			},
 		];
 		const source = {
+			canonicalPath: (file: string) => file,
 			getLiveTool: (name: string) => tools.find(tool => tool.name === name),
 			listLiveTools: () => tools,
 		};
@@ -633,6 +636,7 @@ describe("tool inspector", () => {
 		};
 		expect(
 			liveToolsFor(gitExt, {
+				canonicalPath: (file: string) => file,
 				getLiveTool: name => tools.find(tool => tool.name === name),
 				listLiveTools: () => tools,
 			}).map(tool => tool.name),

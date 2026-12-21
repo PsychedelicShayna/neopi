@@ -6,7 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMixtureSource, MixtureAuthoringError, saveMixtureSources } from "@oh-my-pi/pi-coding-agent/moa/authoring";
 import { ABSENT, type MixtureSource, mixtureSources } from "@oh-my-pi/pi-coding-agent/moa/authoring-files";
 import type { MixtureRegistrationContext } from "@oh-my-pi/pi-coding-agent/moa/registration";
-import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixturesConfigDoc } from "../src/modes/view-model/overlays/mixture-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createMoaFixture, DRAFT_THEN_EDIT_TOML, type MoaFixture } from "./helpers/moa-setup";
 

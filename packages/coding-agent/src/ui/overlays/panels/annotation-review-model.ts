@@ -14,6 +14,7 @@
 import type { Accessor, KeyEvent, TextEdit } from "@oh-my-pi/pi-tui";
 import type { TspScrollBy } from "@oh-my-pi/pi-wire";
 import { signal } from "@oh-my-pi/pi-tui";
+import type { HighlightedLine } from "@oh-my-pi/pi-tui/text/highlight";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type {
 	AnnotationOverlayDraft,
@@ -26,12 +27,13 @@ import type {
 	TextReviewOverlayResult,
 	TextReviewSource,
 } from "../../../extensibility/custom-commands/bundled/annotate/annotation-types";
-import { type AnnotationFrame, annotationFrame, canShowRail } from "./annotation-review-frame";
+import { type AnnotationFrame, annotationFrame, canShowRail, viewportSource } from "./annotation-review-frame";
 import { getKeybindings, type KeybindingsManager } from "../../../config/keybindings/keybindings";
 import { splitTextLines } from "../../../modes/view-model/overlays/annotation-overlay";
 import { UndoHistory } from "../../composer/vim-editor";
 import { applyEdit } from "./common";
 import { MenuKeyReader, menuScrollBy, type MenuNavAction } from "../../keys/menu-navigation";
+import { highlightReviewDiff, highlightReviewText } from "./annotation-review-syntax";
 
 export const CONTINUE_CODE_REVIEW_ACTION = "Continue with LLM review";
 export const PASTE_CODE_REVIEW_ACTION = "Paste annotations into prompt";
@@ -127,6 +129,8 @@ export class AnnotationReviewModel {
 	viewportDriven = false;
 	viewportTowardEnd = false;
 	#textEdited = false;
+	#sourceSyntaxKey: readonly string[] | ReviewDiffFile | undefined;
+	#sourceSyntaxRows: readonly (HighlightedLine | undefined)[] | undefined;
 	#external = false;
 	#rev = 0;
 	/** Moves since the last draw: the view follows the cursor (or the cursor the view) once drawn. */
@@ -201,19 +205,9 @@ export class AnnotationReviewModel {
 
 	/** The source line the view rests on: its top line, or its last after paging to the end. */
 	#viewportSource(frame: AnnotationFrame, rows: number): number {
-		const rowBySource = frame.rowBySource;
-		if (rowBySource.length === 0) return this.sourceIndex;
+		if (frame.rowBySource.length === 0) return this.sourceIndex;
 		const top = Math.max(0, Math.min(this.offset, frame.maxOffset));
-		const bottom = top + Math.max(0, rows - 1);
-		let topSource = 0;
-		let lastVisible = 0;
-		for (let index = 1; index < rowBySource.length; index++) {
-			const row = rowBySource[index];
-			if (row === undefined || row > bottom) break;
-			lastVisible = index;
-			if (row <= top) topSource = index;
-		}
-		return this.viewportTowardEnd && top >= frame.maxOffset ? lastVisible : topSource;
+		return viewportSource(frame.rowBySource, top, rows, this.viewportTowardEnd, frame.maxOffset);
 	}
 
 	/** Whether the file rail is shown (diffs, wide enough). */
@@ -352,6 +346,20 @@ export class AnnotationReviewModel {
 
 	currentSourceRows(): ReviewSourceRow[] {
 		return this.currentFile()?.rows.filter(isSourceRow) ?? [];
+	}
+
+	/** Syntax spans for the current snapshot, independent of width, theme and note edits. */
+	sourceSyntax(): readonly (HighlightedLine | undefined)[] | undefined {
+		const source = this.textSource;
+		const file = this.currentFile();
+		const key = source ? this.textLines : file;
+		if (this.#sourceSyntaxKey !== key) {
+			this.#sourceSyntaxKey = key;
+			this.#sourceSyntaxRows = source
+				? highlightReviewText(source, this.textLines)
+				: file && highlightReviewDiff(file);
+		}
+		return this.#sourceSyntaxRows;
 	}
 
 	#rowCount(): number {

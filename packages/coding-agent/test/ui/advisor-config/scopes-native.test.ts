@@ -24,6 +24,7 @@ test("Tern pins a nested project draft, saves only to that file, then applies on
 				files,
 				focus() {},
 				deps: {
+					resolveModel: () => undefined,
 					getAvailableModels: () => [],
 					scopedModels: [],
 					defaultToolNames: new Set(),
@@ -101,6 +102,7 @@ test("scope history restores the selected file's draft owner and blocks navigati
 					},
 					focus() {},
 					deps: {
+						resolveModel: () => undefined,
 						getAvailableModels: () => [],
 						scopedModels: [],
 						defaultToolNames: new Set(),

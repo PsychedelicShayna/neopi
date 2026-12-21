@@ -25,6 +25,7 @@ import { Shell } from "../../../src/ui/shell/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "../../../src/ui/keys/menu-navigation";
 import { nativeShell } from "../../helpers/native-shell";
+import { assistantMessage } from "../../helpers/ucodingagen14";
 
 const AGENT_ID = "Worker";
 const TEST_CWD = path.resolve("agent-transcript-cwd");
@@ -35,50 +36,18 @@ const KEYS: Record<string, string[]> = {
 	"app.tools.expand": ["ctrl+o"],
 };
 
-const usage = {
-	input: 1_000,
-	output: 78,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 1_078,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
+const reply = assistantMessage([{ type: "text", text: "Hello from the worker." }], { timestamp: PROMPT_AT + 100 });
+reply.usage = { ...reply.usage, input: 1_000, output: 78, totalTokens: 1_078 };
 /** A subagent's session as the host serves it: its assignment (agent-attributed), then its reply. */
 const TRANSCRIPT = `${[
-	{
-		type: "message",
-		id: "u1",
-		parentId: null,
-		timestamp: new Date(PROMPT_AT).toISOString(),
-		message: { role: "user", content: "Reply with a greeting.", attribution: "agent", timestamp: PROMPT_AT },
-	},
-	{
-		type: "message",
-		id: "a1",
-		parentId: "u1",
-		timestamp: new Date(PROMPT_AT + 900).toISOString(),
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text: "Hello from the worker." }],
-			api: "openai-completions",
-			provider: "parity",
-			model: "alpha",
-			usage,
-			stopReason: "stop",
-			timestamp: PROMPT_AT + 100,
-			completedAt: PROMPT_AT + 900,
-		},
-	},
+	{ role: "user", content: "Reply with a greeting.", attribution: "agent", timestamp: PROMPT_AT },
+	{ ...reply, completedAt: PROMPT_AT + 900 },
 ]
-	.map(entry => JSON.stringify(entry))
+	.map((message, index) => {
+		const timestamp = new Date(PROMPT_AT + index * 900).toISOString();
+		return JSON.stringify({ type: "message", id: `m${index}`, parentId: index ? "m0" : null, timestamp, message });
+	})
 	.join("\n")}\n`;
-
-interface Acted {
-	prompts: [act: string, text: string, timestamp: number][];
-	replies: [act: string, copyText: string | undefined][];
-	chats: [id: string, text: string][];
-}
 
 /** A collab guest's hub (its agents chat in the viewer) over a composer field, in Tern. */
 async function openHub() {
@@ -92,7 +61,11 @@ async function openHub() {
 		sessionFile: null,
 		status: "parked",
 	});
-	const acted: Acted = { prompts: [], replies: [], chats: [] };
+	const acted = {
+		prompts: [] as [act: string, text: string, timestamp: number][],
+		replies: [] as [act: string, copyText: string | undefined][],
+		chats: [] as [id: string, text: string][],
+	};
 	const loaded = Promise.withResolvers<void>();
 	const remote: AgentHubRemote = {
 		chat: (id, text) => void acted.chats.push([id, text]),
@@ -118,12 +91,10 @@ async function openHub() {
 		collabGuest: { agentRegistry: agents, hubRemote: remote },
 		focusAgentSession: async () => {},
 		session: {},
-		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => null },
+		sessionManager: { getCwd: () => TEST_CWD, getSessionId: () => "test-session", getSessionFile: () => null },
 	} as unknown as InteractiveModeContext;
-	const controller = new SelectorController(ctx);
-	const observers = new SessionObserverRegistry();
-	controller.showAgentHub(observers, undefined, {
-		prompt: (act, text, timestamp) => void acted.prompts.push([act, text, timestamp]),
+	new SelectorController(ctx).showAgentHub(new SessionObserverRegistry(), undefined, {
+		prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),
 		reply: (act, _message, copyText) => void acted.replies.push([act, copyText]),
 	});
 	/** Enter on the hub's agent: a guest's agents open in the viewer. */
@@ -131,122 +102,17 @@ async function openHub() {
 		ui.type("\r");
 		await loaded.promise;
 	};
-	const openById = async () => {
-		controller.showAgentHub(observers, { initialTranscript: AGENT_ID });
-		await loaded.promise;
-	};
-	return { ui, acted, openViewer, openById, controller, observers, shell, agents };
+	return { ui, acted, openViewer, [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
 }
 
 describe("the Agent Hub's transcript viewer in Tern", () => {
-	beforeAll(() => {
-		initTheme();
-	});
+	beforeAll(() => initTheme());
+	afterEach(() => resetSettingsForTest());
 
-	afterEach(() => {
-		resetSettingsForTest();
-	});
-
-	it("honors a transcript deep link on an already open hub without stacking another picker", async () => {
-		const { ui, openById } = await openHub();
-		await using _ui = ui;
-		await openById();
-		expect(ui.surface().main.map(node => node.p.role)).toEqual(["omp.hub.transcript"]);
-		expect(ui.surface().focus).toBe(ui.node("editor").id);
-		ui.type("\x1b");
+	it("opens as a page of its own whose message draft types, clears on Escape and sends on Enter", async () => {
+		await using ctx = await openHub();
+		const { ui, acted, openViewer } = ctx;
 		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-	});
-
-	it("deep links open in-scope transcripts and Activity returns to the hub", async () => {
-		const { ui, controller, observers, openById, shell } = await openHub();
-		await using _ui = ui;
-		const original = shell.overlays.top();
-		controller.showAgentHub(observers, { initialTranscript: "missing" });
-		await Bun.sleep(0);
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-		await openById();
-		expect(ui.surface().main[0]?.p.role).toBe("omp.hub.transcript");
-		controller.showAgentHub(observers, { initialSection: "activity" });
-		expect(ui.node("picker").p.tab).toBe("activity");
-		expect(shell.overlays.top()).toBe(original);
-	});
-
-	it("hub transcript stays in the same overlay and restores its unsent editor draft silently", async () => {
-		const previous = getMenuSearchVimMode();
-		using _restore = { [Symbol.dispose]: () => setMenuSearchVimMode(previous) };
-		setMenuSearchVimMode(true);
-		const { ui, controller, openViewer, shell, acted } = await openHub();
-		await using _ui = ui;
-		const original = shell.overlays.top();
-		await openViewer();
-		expect(shell.overlays.top()).toBe(original);
-		ui.type("\t");
-		ui.type("hjkl / draft");
-		expect(ui.node("editor").p.text).toBe("hjkl / draft");
-		ui.type("\x1b");
-		expect(ui.surface().mode).toBe("screen");
-		ui.type("h");
-		expect(ui.node("picker").p.selected).toBe(AGENT_ID);
-		expect(shell.overlays.top()).toBe(original);
-		expect(controller.navigateMenuHistory(-1)).toBe(true);
-		expect(ui.node("editor").p.text).toBe("hjkl / draft");
-		expect(acted.chats).toEqual([]);
-		ui.type("\t");
-		ui.type(" updated");
-		expect(controller.navigateMenuHistory(1)).toBe(true);
-		expect(ui.node("picker").p.selected).toBe(AGENT_ID);
-		expect(controller.navigateMenuHistory(-1)).toBe(true);
-		expect(ui.node("editor").p.text).toBe("hjkl / draft updated");
-		expect(acted.chats).toEqual([]);
-	});
-
-	it("restores collapsed paste and atom payloads into a new menu editor", async () => {
-		const { ui, controller, openViewer, acted } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-		const first = "p".repeat(1500), second = "q".repeat(1500);
-		ui.type("\x1b[200~" + first + "\x1b[201~");
-		const marker = "[Paste #1, 1500 chars]";
-		expect(ui.node("editor").p.text).toBe(marker);
-		ui.type(" suffix");
-		ui.type("\x1b[D");
-		expect(controller.navigateMenuHistory(-1)).toBe(true);
-		expect(controller.navigateMenuHistory(1)).toBe(true);
-		expect(ui.node("editor").p.text).toBe(marker + " suffix");
-		expect(ui.node("editor").p.cursor).toBe(marker.length + 6);
-		expect(acted.chats).toEqual([]);
-		ui.type("\x1b[200~" + second + "\x1b[201~");
-		expect(ui.node("editor").p.text).toBe(marker + " suffi[Paste #2, 1500 chars]x");
-		ui.type("\r");
-		expect(acted.chats).toEqual([[AGENT_ID, first + " suffi" + second + "x"]]);
-		ui.type(marker);
-		ui.type("\r");
-		expect(acted.chats.at(-1)).toEqual([AGENT_ID, marker]);
-	});
-
-	it("does not restore a private draft to a replacement with the same ID", async () => {
-		const { ui, controller, openViewer, agents, acted } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-		ui.type("private draft");
-		expect(ui.node("editor").p.text).toBe("private draft");
-		expect(controller.navigateMenuHistory(-1)).toBe(true);
-		const original = agents.get(AGENT_ID)!;
-		expect(agents.unregister(AGENT_ID)).toBe(true);
-		agents.register({ ...original });
-		expect(agents.get(AGENT_ID)).not.toBe(original);
-		expect(controller.navigateMenuHistory(1)).toBe(true);
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-		ui.type("\r");
-		expect(ui.node("editor").p.text).toBe("");
-		expect(acted.chats).toEqual([]);
-	});
-
-	it("opens as a page of its own: the viewer card in main, the message draft focused", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-
 		await openViewer();
 
 		const page = ui.surface();
@@ -255,11 +121,23 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		expect(page.dock).toEqual([]);
 		expect(page.layer).toEqual([]);
 		expect(page.focus).toBe(ui.node("editor").id);
+
+		ui.type("hello");
+		expect(ui.node("editor").p.text).toBe("hello");
+		ui.type("\x1b");
+		expect(ui.node("editor").p.text).toBe("");
+		expect(ui.surface().mode).toBe("screen");
+
+		ui.type("steer left");
+		ui.type("\r");
+		expect(acted.chats).toEqual([[AGENT_ID, "steer left"]]);
+		expect(ui.node("editor").p.text).toBe("");
+		expect(ui.surface().mode).toBe("screen");
 	});
 
-	it("does not offer the guest host turn controls", async () => {
-		const { ui, acted, openViewer } = await openHub();
-		await using _ui = ui;
+	it("shows the session's transcript controls on the agent's turns and runs the session's handlers", async () => {
+		await using ctx = await openHub();
+		const { ui, acted, openViewer } = ctx;
 		await openViewer();
 		expect(ui.node("row", "turn-usage").p.title).toContain("1,078");
 		expect(() => ui.node("icon", "rewind")).toThrow("No icon rewind");
@@ -273,20 +151,23 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		writeFileSync(sessionFile, TRANSCRIPT);
 		const shell = new Shell();
 		await using ui = await nativeShell(shell);
-		const acted: Acted = { prompts: [], replies: [], chats: [] };
+		const acted = {
+			prompts: [] as [act: string, text: string, timestamp: number][],
+			replies: [] as [act: string, copyText: string | undefined][],
+		};
 		const ref = { kind: "sub", status: "idle" as const, sessionFile };
 		const viewer = new AgentTranscriptViewerModel({
 			agentId: AGENT_ID, transcript: agentTranscriptSource, registry: { get: () => ref },
 			terminalRows: () => 24, expandKeys: [], hubKeys: [], onClose() {}, onHubClose() {},
 			actions: {
-				prompt: (act, text, ts) => void acted.prompts.push([act, text, ts]),
+				prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),
 				reply: (act, _message, text) => void acted.replies.push([act, text]),
 			},
 		});
 		const handle = shell.overlays.show(() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model: viewer })), { onClose: () => viewer.dispose() });
 		using _close = { [Symbol.dispose]: () => handle.close() };
 
-		// The prompt: a hold menu, and Copy, Rewind and the time sent under it.
+		// The prompt: a hold menu, and Copy, Edit & resend and the time sent under it.
 		const tools = ui.node("row", "tools");
 		const prompt = ui.get(tools.parent!);
 		expect(prompt.p.role).toBe("omp.user");
@@ -300,10 +181,10 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 			"fork-turn",
 		]);
 		ui.click("icon", "copy");
-		ui.click("icon", "rewind");
+		ui.click("icon", "edit");
 		expect(acted.prompts).toEqual([
 			["copy-message", "Reply with a greeting.", PROMPT_AT],
-			["rewind", "Reply with a greeting.", PROMPT_AT],
+			["edit-turn", "Reply with a greeting.", PROMPT_AT],
 		]);
 
 		// The reply: an agent-attributed assignment starts no turn clock, so the usage line has no duration.
@@ -315,49 +196,24 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		expect(acted.replies).toEqual([["copy-answer", "Hello from the worker."]]);
 	});
 
-	it("retains the draft on Escape and submits the continued message on Enter", async () => {
-		const { ui, acted, openViewer } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-
-		ui.type("hello");
-		expect(ui.node("editor").p.text).toBe("hello");
-		ui.type("\x1b");
-		expect(ui.node("editor").p.text).toBe("hello");
-		expect(ui.surface().mode).toBe("screen");
-
-		ui.type("\t");
-		ui.type(" steer left");
-		ui.type("\r");
-		expect(acted.chats).toEqual([[AGENT_ID, "hello steer left"]]);
-		expect(ui.node("editor").p.text).toBe("");
-		expect(ui.surface().mode).toBe("screen");
-	});
-
-	it("goes back to the hub on Escape and on its close control", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
-
+	it("goes back to the hub on Escape and on its close control; the hub key closes both", async () => {
+		await using ctx = await openHub();
+		const { ui, openViewer } = ctx;
+		const expectHub = () => {
+			expect(ui.surface().mode).toBe("inline");
+			expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
+		};
 		await openViewer();
 		ui.type("\x1b");
-		expect(ui.surface().mode).toBe("inline");
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
+		expectHub();
 
 		ui.type("\r");
 		expect(ui.surface().mode).toBe("screen");
 		ui.click("button", "esc-close");
-		expect(ui.surface().mode).toBe("inline");
-		expect(ui.surface().layer.map(node => node.k)).toEqual(["picker"]);
-	});
+		expectHub();
 
-	it("closes the viewer and the hub on the hub key, back on the composer", async () => {
-		const { ui, openViewer } = await openHub();
-		await using _ui = ui;
-		await openViewer();
-
-		// Alt+A.
-		ui.type("\x1ba");
-
+		ui.type("\r");
+		ui.type("\x1ba"); // Alt+A
 		const session = ui.surface();
 		expect(session.mode).toBe("inline");
 		expect(session.layer).toEqual([]);

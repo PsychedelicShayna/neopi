@@ -44,8 +44,9 @@ export function buildSelector(
 		() =>
 			(
 				<PluginSelector
-					mode="install"
-					catalogue={() => ({ marketplaceCount: spec.count, plugins: spec.list, installedIds: spec.installed })}
+					marketplaceCount={spec.count}
+					plugins={spec.list}
+					installedIds={spec.installed}
 					callbacks={{ onSelect: () => {}, onCancel: () => {} }}
 				/>
 			) as UiNode,

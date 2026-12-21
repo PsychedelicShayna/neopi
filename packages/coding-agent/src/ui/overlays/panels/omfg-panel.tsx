@@ -1,14 +1,11 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The `/omfg` sheet: a complaint turned into a TTSR rule. The head names the
- * complaint (a spinner while work runs), then the current status, the
- * candidate rule as it streams in (or the error), and a state-specific footer.
- * Interrupt cancels active work; dismiss closes a settled result.
- *
- * {@link OmfgPanelState} holds what the controller drives.
+ * The `/omfg` sheet: a complaint turned into a TTSR rule. Head (spinner while working), status, the candidate
+ * rule as it streams (or the error), and the footer: escape cancels while working, dismisses once ended.
  */
 import { type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import "../../styles/panels/omfg";
 import { Hints } from "./common";
@@ -17,12 +14,11 @@ import { interruptKbd, kbdOf } from "../../keys/hints";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 
-/** What the controller is doing. */
 export type OmfgWork = "generating" | "validating" | "confirming" | "saving";
 
-/** How the run ended. */
 export type OmfgEnd = "rejected" | "aborted" | "error";
 
+/** What the omfg controller drives; frozen once closed. */
 export class OmfgPanelState {
 	readonly work = signal<OmfgWork>("generating");
 	readonly message = signal(t("overlays.omfg_panel.generating_rule"));
@@ -44,18 +40,13 @@ export class OmfgPanelState {
 		this.message.set(message);
 		this.end.set(undefined);
 	}
-	markRejected(): void {
-		this.#finish("rejected", t("overlays.omfg_panel.rule_not_saved"));
-	}
-	markAborted(): void {
-		this.#finish("aborted", t("overlays.omfg_panel.cancelled"));
-	}
+	markRejected = (): void => this.#finish("rejected", "Rule was not saved.");
+	markAborted = (): void => this.#finish("aborted", "Cancelled.");
 	markError(error: string): void {
 		if (this.#closed) return;
 		this.error.set(error);
 		this.#finish("error", t("overlays.omfg_panel.rule_create_failed"));
 	}
-	/** Freeze the sheet: later updates are ignored. */
 	close(): void {
 		this.#closed = true;
 	}
@@ -66,10 +57,10 @@ export class OmfgPanelState {
 	}
 }
 
-const ENDINGS: Readonly<Record<OmfgEnd, { readonly tone: TspTone; readonly status: TspSpan }>> = {
-	rejected: { tone: "warning", get status() { return { s: "warning", t: t("overlays.omfg_panel.not_saved", { warning: "⚠" }) }; } },
-	aborted: { tone: "warning", get status() { return { s: "warning", t: t("overlays.omfg_panel.cancelled_status", { warning: "⚠" }) }; } },
-	error: { tone: "error", get status() { return { s: "error", t: t("overlays.omfg_panel.error_status", { error: "✘" }) }; } },
+const ENDINGS: Readonly<Record<OmfgEnd, { readonly tone: TspTone; readonly label: string }>> = {
+	rejected: { tone: "warning", label: "Not saved" },
+	aborted: { tone: "warning", label: "Cancelled" },
+	error: { tone: "error", label: "Error" },
 };
 
 export interface OmfgPanelProps {
@@ -88,6 +79,7 @@ export function OmfgPanel(props: OmfgPanelProps): JSXNode {
 		const end = state.end();
 		return end ? ENDINGS[end] : undefined;
 	};
+	const status = (name: string) => currentTheme().symbols.symbol(name);
 	return (
 		<col
 			role="omp.overlay.omfg"
@@ -116,7 +108,8 @@ export function OmfgPanel(props: OmfgPanelProps): JSXNode {
 					return <text wrap="word" spans={[{ s: "error", t: sanitizeDisplayText(state.error()).trim() }]} />;
 				}
 				const candidate = sanitizeDisplayText(state.candidate()).trim();
-				if (!candidate) return <text spans={[{ s: "dim", t: t("overlays.omfg_panel.waiting_candidate", { pending: "…" }) }]} />;
+				if (!candidate)
+					return <text spans={[{ s: "dim", t: `${status("status.pending")} Waiting for candidate rule…` }]} />;
 				return <md text={candidate} stream={!state.end() && state.work() === "generating"} />;
 			}}
 			{() => {
@@ -125,8 +118,8 @@ export function OmfgPanel(props: OmfgPanelProps): JSXNode {
 				const [dismiss] = getKeybindings().keysFor("app.navigation.dismiss");
 				return (
 					<row align="center" gap="md" wrap>
-						<text spans={[end.status]} />
-						{dismiss && <Hints hints={[{ keys: kbdOf(dismiss), label: t("overlays.omfg_panel.dismiss") }]} />}
+						<text spans={[{ s: end.tone, t: `${status(`status.${end.tone}`)} ${end.label}` }]} />
+						<Hints hints={[{ keys: interruptKbd(), label: "dismiss" }]} />
 					</row>
 				);
 			}}

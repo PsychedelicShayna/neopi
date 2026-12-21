@@ -1,3 +1,3 @@
 <system-notice>
-{{{text}}}
+{{ text }}
 </system-notice>

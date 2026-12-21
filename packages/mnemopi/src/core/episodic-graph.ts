@@ -98,16 +98,54 @@ interface EdgeRow {
 	readonly timestamp: string | null;
 }
 
-interface MemoryLivenessRow {
-	readonly id: string;
-	readonly live: number;
+interface LinkRow {
+	readonly id: number;
+	readonly target: string;
+	readonly edge_type: string;
+	readonly weight: number;
 }
 
 const EXTRACT_FACTS_MAX_CONTENT_LEN = 4096;
 const MAX_FACTS_PER_MEMORY = 5;
 const FACT_LOOKUP_BATCH_SIZE = 500;
 const DEFAULT_LINK_THRESHOLD = 0.35;
-const LIVE_MEMORY_SQL = "superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)";
+/**
+ * Links a memory keeps per link type (`related_to`, `references`, and `ctx` to another memory). Uncapped, each
+ * memory linked to every similar one and the edge table grew quadratically with the bank (#22061).
+ */
+export const MAX_LINKS_PER_TYPE = 8;
+/** Candidates each lookup (lexical, shared entity) contributes when a memory is linked. */
+const LINK_CANDIDATE_LIMIT = 128;
+/** Content tokens the lexical candidate lookup searches for. */
+const LINK_QUERY_TOKENS = 64;
+/** Edges {@link EpisodicGraph.findRelatedMemories} follows per node and hop, strongest first. */
+const RELATED_EDGES_PER_NODE = 64;
+/** `graph_meta` key holding the last source {@link EpisodicGraph.compactLinks} trimmed. */
+const LINK_COMPACTION_CURSOR = "link_compaction_cursor";
+/** `graph_meta` key set once {@link EpisodicGraph.compactLinks} has visited every source. */
+const LINK_COMPACTION_DONE = "link_compaction_done";
+
+/** SQL predicate: the row of table `alias` is neither superseded nor expired at the bound time. */
+function liveSql(alias: string): string {
+	return `${alias}.superseded_by IS NULL AND (${alias}.valid_until IS NULL OR ${alias}.valid_until > ?)`;
+}
+
+/** FTS5 query matching any of the first `limit` searchable `tokens`, each as a quoted phrase. */
+function ftsAnyOf(tokens: Iterable<string>, limit: number): string {
+	const phrases: string[] = [];
+	for (const token of tokens) {
+		// A token of only `-`/`_` is an empty phrase to FTS5's tokenizer, which rejects it.
+		if (!/[\p{L}\p{N}]/u.test(token)) continue;
+		phrases.push(`"${token}"`);
+		if (phrases.length >= limit) break;
+	}
+	return phrases.join(" OR ");
+}
+
+/** Link order: strongest first, ties by target id so ingest and compaction keep the same links. */
+function byLinkStrength(left: { weight: number; target: string }, right: { weight: number; target: string }): number {
+	return right.weight - left.weight || (left.target < right.target ? -1 : left.target > right.target ? 1 : 0);
+}
 
 /** Clause connector that ends a fact object, so the next clause is never swallowed into it. */
 const CLAUSE_BREAK = String.raw`(?:and|but|or|nor|yet|then|because|so|while|which|that|who|whom|whose|when|where|if|since|although|though|unless|until|whereas)\b`;
@@ -355,7 +393,10 @@ export class EpisodicGraph {
 		`);
 		this.db.run("CREATE INDEX IF NOT EXISTS idx_edges_source ON graph_edges(source)");
 		this.db.run("CREATE INDEX IF NOT EXISTS idx_edges_target ON graph_edges(target)");
-		this.db.run("CREATE INDEX IF NOT EXISTS idx_edges_type ON graph_edges(edge_type)");
+		// Every edge read filters by endpoint. Given an `edge_type` index, SQLite searched every edge of the type
+		// and sorted them instead of using the endpoint indexes: one recall read the whole `ctx` table (#22061).
+		this.db.run("DROP INDEX IF EXISTS idx_edges_type");
+		this.db.run("CREATE TABLE IF NOT EXISTS graph_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
 	}
 
 	extractGist(content: string, memoryId: string): Gist {
@@ -411,10 +452,6 @@ export class EpisodicGraph {
 			],
 		);
 	}
-	getGist(id: string): Gist | null {
-		const row = this.db.query("SELECT * FROM gists WHERE id = ?").get(id) as GistRow | null;
-		return row === null ? null : rowToGist(row);
-	}
 	storeFact(fact: Fact, memoryId: string, sessionId = "default"): void {
 		this.db.run(
 			`INSERT OR REPLACE INTO facts
@@ -437,19 +474,6 @@ export class EpisodicGraph {
 			[edge.source, edge.target, edge.edgeType, clampWeight(edge.weight), edge.timestamp],
 		);
 	}
-	getEdges(source: string | null = null): GraphEdge[] {
-		const rows =
-			source === null
-				? (this.db
-						.query("SELECT source, target, edge_type, weight, timestamp FROM graph_edges ORDER BY id")
-						.all() as EdgeRow[])
-				: (this.db
-						.query(
-							"SELECT source, target, edge_type, weight, timestamp FROM graph_edges WHERE source = ? OR target = ? ORDER BY id",
-						)
-						.all(source, source) as EdgeRow[]);
-		return rows.map(edgeFromRow);
-	}
 	findRelatedMemories(memoryId: string, depth = 2, edgeType = "", minWeight = 0): RelatedMemory[] {
 		const results: RelatedMemory[] = [];
 		let currentLevel = new Set([memoryId]);
@@ -466,16 +490,18 @@ export class EpisodicGraph {
 								.query(
 									`SELECT source, target, edge_type, weight FROM graph_edges
 								 WHERE (source = ? OR target = ?) AND edge_type = ? AND weight >= ?
-								 ORDER BY weight DESC, id`,
+								 ORDER BY weight DESC, id
+								 LIMIT ?`,
 								)
-								.all(mem, mem, edgeType, threshold) as EdgeRow[])
+								.all(mem, mem, edgeType, threshold, RELATED_EDGES_PER_NODE) as EdgeRow[])
 						: (this.db
 								.query(
 									`SELECT source, target, edge_type, weight FROM graph_edges
 								 WHERE (source = ? OR target = ?) AND weight >= ?
-								 ORDER BY weight DESC, id`,
+								 ORDER BY weight DESC, id
+								 LIMIT ?`,
 								)
-								.all(mem, mem, threshold) as EdgeRow[]);
+								.all(mem, mem, threshold, RELATED_EDGES_PER_NODE) as EdgeRow[]);
 				for (const row of rows) {
 					const neighbor = row.source === mem ? row.target : row.source;
 					if (seen.has(neighbor)) continue;
@@ -524,11 +550,6 @@ export class EpisodicGraph {
 			.all(`%"${participant}"%`) as GistRow[];
 		return rows.map(rowToGist);
 	}
-	scoreMemoryLink(sourceMemoryId: string, targetMemoryId: string): number {
-		const left = this.memoryFeatures(sourceMemoryId);
-		const right = this.memoryFeatures(targetMemoryId);
-		return this.scoreFeatures(left, right);
-	}
 	ingestMemory(content: string, memoryId: string, options: IngestOptions = {}): IngestResult {
 		const sessionId = options.sessionId ?? "default";
 		const linkExisting = options.linkExisting ?? true;
@@ -543,7 +564,6 @@ export class EpisodicGraph {
 			const edges: GraphEdge[] = [];
 			const timestamp = nowIso();
 
-			const candidates = linkExisting ? this.#linkCandidates(memoryId, contentTokenSet(content), timestamp) : null;
 			this.storeGist(gist, memoryId);
 			const gistEdge = { source: memoryId, target: gist.id, edgeType: "ctx", weight: 1, timestamp };
 			this.addEdge(gistEdge);
@@ -562,55 +582,13 @@ export class EpisodicGraph {
 				edges.push(edge);
 			}
 
-			if (candidates !== null && candidates.size > 0) {
-				const entityScores = this.#entityOverlapScores(memoryId, candidates);
-				for (const [otherId, lexicalScore] of candidates) {
-					let wroteCtxEdge = false;
-					if (lexicalScore >= minLinkScore) {
-						const edge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "related_to",
-							weight: lexicalScore,
-							timestamp,
-						};
-						this.addEdge(edge);
-						edges.push(edge);
-						const ctxEdge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "ctx",
-							weight: lexicalScore,
-							timestamp,
-						};
-						this.addEdge(ctxEdge);
-						edges.push(ctxEdge);
-						wroteCtxEdge = true;
-					}
-					const entityScore = entityScores.get(otherId) ?? 0;
-					if (entityScore > 0) {
-						const edge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "references",
-							weight: entityScore,
-							timestamp,
-						};
-						this.addEdge(edge);
-						edges.push(edge);
-					}
-					if (!wroteCtxEdge && entityScore >= minLinkScore) {
-						const ctxEdge = {
-							source: memoryId,
-							target: otherId,
-							edgeType: "ctx",
-							weight: entityScore,
-							timestamp,
-						};
-						this.addEdge(ctxEdge);
-						edges.push(ctxEdge);
-					}
+			if (linkExisting) {
+				for (const edge of this.#selectLinks(memoryId, content, minLinkScore, timestamp)) {
+					this.addEdge(edge);
+					edges.push(edge);
 				}
+				// A re-ingested memory keeps its earlier links too; hold it to the cap across both.
+				this.#trimLinks(memoryId);
 			}
 
 			return { memoryId, gist, facts, edges };
@@ -685,112 +663,219 @@ export class EpisodicGraph {
 	}
 
 	/**
-	 * Live memories other than `exclude`, in link order (gist owners first, then live Beam
-	 * rows), each mapped to its rounded lexical Jaccard score against `sourceTokens`. The
-	 * scored text is the live working row, else the live episodic row, else the first gist.
-	 * Rows stream through three queries and only scores are retained, never the corpus.
+	 * Applies the per-source link cap ({@link MAX_LINKS_PER_TYPE}) to edges written before ingest enforced it
+	 * (#22061), resuming where the previous call stopped. Visits sources in key order, one transaction each,
+	 * until `budgetMs` has elapsed, so a caller on a latency-sensitive path bounds its stall.
+	 *
+	 * @returns true once every source has been visited; later calls then return true at once.
 	 */
-	#linkCandidates(exclude: string, sourceTokens: Set<string>, now: string): Map<string, number> {
-		const score = (text: string): number => Math.round(jaccard(sourceTokens, contentTokenSet(text)) * 1000) / 1000;
-		const ids = new Set<string>();
-		const live = new Set<string>();
-		const retired = new Set<string>();
-		const gistScores = new Map<string, number>();
-		const liveScores = new Map<string, number>();
-		const gistRows = this.db
-			.query("SELECT memory_id, text FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
-			.iterate(exclude) as IterableIterator<{ memory_id: string; text: string }>;
-		for (const row of gistRows) {
-			ids.add(row.memory_id);
-			if (!gistScores.has(row.memory_id)) gistScores.set(row.memory_id, score(row.text));
-		}
-		for (const table of ["working_memory", "episodic_memory"] as const) {
-			try {
-				// Retired rows only report liveness; their content is never materialized.
-				const rows = this.db
-					.query(
-						`SELECT id, ${LIVE_MEMORY_SQL} AS live, CASE WHEN ${LIVE_MEMORY_SQL} THEN content END AS content FROM ${table} WHERE id != ?`,
-					)
-					.iterate(now, now, exclude) as IterableIterator<MemoryLivenessRow & { content: string | null }>;
-				for (const row of rows) {
-					if (row.live !== 1) {
-						retired.add(row.id);
-						continue;
-					}
-					live.add(row.id);
-					if (!liveScores.has(row.id)) liveScores.set(row.id, score(row.content ?? ""));
-				}
-			} catch {
-				// Standalone graph stores do not have Beam memory tables.
+	compactLinks(budgetMs: number): boolean {
+		if (this.#meta(LINK_COMPACTION_DONE) !== null) return true;
+		const deadline = performance.now() + budgetMs;
+		let cursor = this.#meta(LINK_COMPACTION_CURSOR);
+		for (;;) {
+			const next = (
+				cursor === null
+					? this.db.query("SELECT source FROM graph_edges ORDER BY source LIMIT 1").get()
+					: this.db.query("SELECT source FROM graph_edges WHERE source > ? ORDER BY source LIMIT 1").get(cursor)
+			) as { source: string } | null;
+			if (next === null) {
+				this.#setMeta(LINK_COMPACTION_DONE, "1");
+				return true;
 			}
+			const source = next.source;
+			transaction(this.db, () => {
+				this.#trimLinks(source);
+				this.#setMeta(LINK_COMPACTION_CURSOR, source);
+			});
+			cursor = source;
+			if (performance.now() >= deadline) return false;
 		}
-		for (const id of live) ids.add(id);
-		for (const id of retired) if (!live.has(id)) ids.delete(id);
-		const candidates = new Map<string, number>();
-		for (const id of ids) candidates.set(id, liveScores.get(id) ?? gistScores.get(id) ?? 0);
-		return candidates;
 	}
 
 	/**
-	 * Rounded entity-overlap score of each candidate sharing an entity with `sourceMemoryId`.
-	 * Probe the source_msg_id index in bounded batches so retired and unrelated facts
-	 * never cross into JS. Grouping by memory keeps just one candidate's entities at a time.
+	 * Link edges from `memoryId` to the memories most like it: the strongest {@link MAX_LINKS_PER_TYPE} each of
+	 * `related_to` (lexical Jaccard ≥ `minLinkScore`), `references` (shared fact entities) and `ctx` (the lexical
+	 * score, else the entity score, ≥ `minLinkScore`). Candidates come from bounded lexical and shared-entity
+	 * lookups rather than a scan of the bank, so linking costs the same on a large bank as on a small one.
 	 */
-	#entityOverlapScores(sourceMemoryId: string, candidates: ReadonlyMap<string, number>): Map<string, number> {
-		const scores = new Map<string, number>();
-		const leftRows = this.db
+	#selectLinks(memoryId: string, content: string, minLinkScore: number, timestamp: string): GraphEdge[] {
+		const sourceTokens = contentTokenSet(content);
+		const sourceFacts = this.db
 			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
-			.all(sourceMemoryId) as FactRow[];
-		const left = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
-		if (left.size === 0) return scores;
-		let groupId: string | null = null;
-		const group: string[] = [];
-		const flush = (): void => {
-			if (groupId === null) return;
-			const entityScore = Math.round(overlapScore(left, lowerSet(group)) * 1000) / 1000;
-			if (entityScore > 0) scores.set(groupId, entityScore);
-		};
-		const ids: string[] = [];
-		let remaining = candidates.size;
-		for (const id of candidates.keys()) {
-			ids.push(id);
-			if (--remaining > 0 && ids.length < FACT_LOOKUP_BATCH_SIZE) continue;
-			const placeholders = "?,".repeat(ids.length - 1) + "?";
-			const rows = this.db
-				.query<{ source_msg_id: string; subject: string; object: string }, string[]>(
-					`SELECT source_msg_id, subject, object FROM facts
-					 WHERE source_msg_id IN (${placeholders}) ORDER BY source_msg_id`,
-				)
-				.iterate(...ids);
-			for (const row of rows) {
-				if (row.source_msg_id !== groupId) {
-					flush();
-					groupId = row.source_msg_id;
-					group.length = 0;
-				}
-				group.push(row.subject, row.object);
+			.all(memoryId) as FactRow[];
+		const candidates = this.#linkCandidates(memoryId, sourceTokens, sourceFacts, timestamp);
+		if (candidates.size === 0) return [];
+		const sourceEntities = lowerSet(sourceFacts.flatMap(row => [row.subject, row.object]));
+		const targetEntities = this.#factEntities([...candidates.keys()]);
+		const related: GraphEdge[] = [];
+		const references: GraphEdge[] = [];
+		const ctx: GraphEdge[] = [];
+		const link = (target: string, edgeType: string, weight: number): GraphEdge => ({
+			source: memoryId,
+			target,
+			edgeType,
+			weight,
+			timestamp,
+		});
+		for (const [target, targetContent] of candidates) {
+			const lexical = Math.round(jaccard(sourceTokens, contentTokenSet(targetContent)) * 1000) / 1000;
+			const entity = Math.round(overlapScore(sourceEntities, targetEntities.get(target) ?? new Set()) * 1000) / 1000;
+			if (lexical >= minLinkScore) related.push(link(target, "related_to", lexical));
+			if (entity > 0) references.push(link(target, "references", entity));
+			const ctxWeight = lexical >= minLinkScore ? lexical : entity >= minLinkScore ? entity : null;
+			if (ctxWeight !== null) ctx.push(link(target, "ctx", ctxWeight));
+		}
+		return [related, references, ctx].flatMap(links => links.sort(byLinkStrength).slice(0, MAX_LINKS_PER_TYPE));
+	}
+
+	/**
+	 * Memories `memoryId` may link to, with the text linking scores. Lexical candidates are the best full-text
+	 * matches for its tokens in a Beam store (the most recent gists in a graph-only store); entity candidates are
+	 * memories whose facts name one of its fact subjects or objects. Each lookup is capped at
+	 * {@link LINK_CANDIDATE_LIMIT}, and only memories live in some tier qualify.
+	 */
+	#linkCandidates(
+		memoryId: string,
+		tokens: ReadonlySet<string>,
+		facts: readonly FactRow[],
+		now: string,
+	): Map<string, string> {
+		const ids = new Set<string>();
+		const beam = this.#isBeamStore();
+		if (beam) {
+			const match = ftsAnyOf(tokens, LINK_QUERY_TOKENS);
+			if (match.length > 0) {
+				const working = this.db
+					.query(
+						`SELECT f.id AS id FROM fts_working f
+						 WHERE f.fts_working MATCH ? AND f.id != ?
+						   AND EXISTS (SELECT 1 FROM working_memory w WHERE w.id = f.id AND ${liveSql("w")})
+						 ORDER BY f.rank LIMIT ?`,
+					)
+					.all(match, memoryId, now, LINK_CANDIDATE_LIMIT) as { id: string }[];
+				const episodic = this.db
+					.query(
+						`SELECT e.id AS id FROM fts_episodes f JOIN episodic_memory e ON e.rowid = f.rowid
+						 WHERE f.fts_episodes MATCH ? AND e.id != ? AND ${liveSql("e")}
+						 ORDER BY f.rank LIMIT ?`,
+					)
+					.all(match, memoryId, now, LINK_CANDIDATE_LIMIT) as { id: string }[];
+				for (const row of working) ids.add(row.id);
+				for (const row of episodic) ids.add(row.id);
 			}
-			ids.length = 0;
+		} else {
+			const recent = this.db
+				.query(
+					"SELECT memory_id FROM gists WHERE memory_id IS NOT NULL AND memory_id != ? ORDER BY rowid DESC LIMIT ?",
+				)
+				.all(memoryId, LINK_CANDIDATE_LIMIT) as { memory_id: string }[];
+			for (const row of recent) ids.add(row.memory_id);
 		}
-		flush();
-		return scores;
+		const entities = [...new Set(facts.flatMap(row => [row.subject, row.object]))];
+		if (entities.length > 0) {
+			const placeholders = entities.map(() => "?").join(", ");
+			const sharing = this.db
+				.query(
+					`SELECT DISTINCT source_msg_id FROM facts
+					 WHERE (subject IN (${placeholders}) OR object IN (${placeholders}))
+					   AND source_msg_id IS NOT NULL AND source_msg_id != ?
+					 LIMIT ?`,
+				)
+				.all(...entities, ...entities, memoryId, LINK_CANDIDATE_LIMIT) as { source_msg_id: string }[];
+			for (const row of sharing) ids.add(row.source_msg_id);
+		}
+		const candidates = new Map<string, string>();
+		for (const id of ids) {
+			const text = beam ? this.#liveContent(id, now) : this.#gistText(id);
+			if (text !== null) candidates.set(id, text);
+		}
+		return candidates;
 	}
 
-	private memoryFeatures(memoryId: string): Set<string> {
-		const gistRows = this.db.query("SELECT * FROM gists WHERE memory_id = ?").all(memoryId) as GistRow[];
-		const factRows = this.db.query("SELECT * FROM facts WHERE source_msg_id = ?").all(memoryId) as FactRow[];
-		const features: (string | null)[] = [];
-		for (const row of gistRows) {
-			const gist = rowToGist(row);
-			features.push(...gist.participants, gist.location, gist.emotion, gist.timeScope);
-		}
-		for (const row of factRows) {
-			features.push(row.subject, row.predicate, row.object);
-		}
-		return lowerSet(features);
+	/** A memory's live working row text, else its live episodic row text; `null` when neither tier holds it live. */
+	#liveContent(memoryId: string, now: string): string | null {
+		const working = this.db
+			.query(`SELECT content FROM working_memory w WHERE w.id = ? AND ${liveSql("w")}`)
+			.get(memoryId, now) as { content: string } | null;
+		if (working !== null) return working.content;
+		const episodic = this.db
+			.query(`SELECT content FROM episodic_memory e WHERE e.id = ? AND ${liveSql("e")}`)
+			.get(memoryId, now) as { content: string } | null;
+		return episodic?.content ?? null;
 	}
 
-	private scoreFeatures(left: Set<string>, right: Set<string>): number {
-		return Math.round(overlapScore(left, right) * 1000) / 1000;
+	#gistText(memoryId: string): string | null {
+		const gist = this.db.query("SELECT text FROM gists WHERE memory_id = ?").get(memoryId) as {
+			text: string;
+		} | null;
+		return gist?.text ?? null;
+	}
+
+	/** Lowercased fact subjects and objects of each memory in `memoryIds`, read in one query. */
+	#factEntities(memoryIds: readonly string[]): Map<string, Set<string>> {
+		const entities = new Map<string, Set<string>>();
+		if (memoryIds.length === 0) return entities;
+		const placeholders = memoryIds.map(() => "?").join(", ");
+		const rows = this.db
+			.query(`SELECT source_msg_id, subject, object FROM facts WHERE source_msg_id IN (${placeholders})`)
+			.all(...memoryIds) as FactRow[];
+		for (const row of rows) {
+			if (row.source_msg_id === null) continue;
+			let set = entities.get(row.source_msg_id);
+			if (set === undefined) {
+				set = new Set();
+				entities.set(row.source_msg_id, set);
+			}
+			for (const value of lowerSet([row.subject, row.object])) set.add(value);
+		}
+		return entities;
+	}
+
+	/**
+	 * Deletes `source`'s links past the strongest {@link MAX_LINKS_PER_TYPE} per link type. A memory's `ctx` edge
+	 * to its own gist is structure, not a link, and always stays.
+	 */
+	#trimLinks(source: string): void {
+		const rows = this.db
+			.query(
+				"SELECT id, target, edge_type, weight FROM graph_edges WHERE source = ? AND edge_type IN ('related_to', 'references', 'ctx')",
+			)
+			.all(source) as LinkRow[];
+		if (rows.length <= MAX_LINKS_PER_TYPE) return;
+		const byType = new Map<string, LinkRow[]>();
+		for (const row of rows) {
+			if (row.edge_type === "ctx" && row.target.startsWith("gist_")) continue;
+			const links = byType.get(row.edge_type);
+			if (links === undefined) byType.set(row.edge_type, [row]);
+			else links.push(row);
+		}
+		const remove = this.db.query("DELETE FROM graph_edges WHERE id = ?");
+		for (const links of byType.values()) {
+			if (links.length <= MAX_LINKS_PER_TYPE) continue;
+			for (const row of links.sort(byLinkStrength).slice(MAX_LINKS_PER_TYPE)) remove.run(row.id);
+		}
+	}
+
+	/** Whether this graph shares its database with a Beam store, whose memory tables and FTS mirrors it reads. */
+	#isBeamStore(): boolean {
+		const row = this.db
+			.query(
+				"SELECT COUNT(*) AS count FROM sqlite_master WHERE name IN ('working_memory', 'episodic_memory', 'fts_working', 'fts_episodes')",
+			)
+			.get() as CountRow;
+		return row.count === 4;
+	}
+
+	#meta(key: string): string | null {
+		const row = this.db.query("SELECT value FROM graph_meta WHERE key = ?").get(key) as { value: string } | null;
+		return row?.value ?? null;
+	}
+
+	#setMeta(key: string, value: string): void {
+		this.db.run(
+			"INSERT INTO graph_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+			[key, value],
+		);
 	}
 }

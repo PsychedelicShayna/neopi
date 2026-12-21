@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.1.1",
+	"version": "19.8.6",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -15,7 +15,10 @@
 		"url": "https://github.com/can1357/oh-my-pi/issues"
 	},
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"contributors": [
 		"Mario Zechner"
 	],
@@ -36,6 +39,7 @@
 		"!src/export/html/template.js",
 		"!src/export/html/share-loader.js",
 		"dist/cli.js",
+		"dist/tool-views.js",
 		"dist/docs-index.generated.txt",
 		"dist/CHANGELOG-*.md",
 		"dist/viewer.generated-*.js",
@@ -43,7 +47,6 @@
 		"dist/highlight.min-*.js",
 		"dist/*.node",
 		"dist/*.json-*.zst",
-		"dist/perturbation-pool.json-*.txt",
 		"scripts",
 		"examples",
 		"README.md",
@@ -69,6 +72,10 @@
 		"./async/*": {
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
+		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
 		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",
@@ -338,6 +345,22 @@
 			"types": "./src/if-bench/*.ts",
 			"import": "./src/if-bench/*.ts"
 		},
+		"./wm-bench": {
+			"types": "./src/wm-bench/index.ts",
+			"import": "./src/wm-bench/index.ts"
+		},
+		"./wm-bench/*": {
+			"types": "./src/wm-bench/*.ts",
+			"import": "./src/wm-bench/*.ts"
+		},
+		"./size-bench": {
+			"types": "./src/size-bench/index.ts",
+			"import": "./src/size-bench/index.ts"
+		},
+		"./size-bench/*": {
+			"types": "./src/size-bench/*.ts",
+			"import": "./src/size-bench/*.ts"
+		},
 		"./eval/js/*": {
 			"types": "./src/eval/js/*.ts",
 			"import": "./src/eval/js/*.ts"
@@ -454,6 +477,14 @@
 			"types": "./src/registry/*.ts",
 			"import": "./src/registry/*.ts"
 		},
+		"./atoms": {
+			"types": "./src/atoms/index.ts",
+			"import": "./src/atoms/index.ts"
+		},
+		"./cli-commands": {
+			"types": "./src/cli-commands.ts",
+			"import": "./src/cli-commands.ts"
+		},
 		"./secrets": {
 			"types": "./src/secrets/index.ts",
 			"import": "./src/secrets/index.ts"
@@ -514,10 +545,6 @@
 			"types": "./src/web/*.ts",
 			"import": "./src/web/*.ts"
 		},
-		"./web/scrapers": {
-			"types": "./src/web/scrapers/index.ts",
-			"import": "./src/web/scrapers/index.ts"
-		},
 		"./web/scrapers/*": {
 			"types": "./src/web/scrapers/*.ts",
 			"import": "./src/web/scrapers/*.ts"
@@ -548,8 +575,9 @@
 		"format-prompts": "bun scripts/format-prompts.ts",
 		"gen:export-viewer": "bun --cwd=../collab-web run gen:export-viewer",
 		"gen:bundle": "bun scripts/bundle-dist.ts",
+		"gen:tool-views": "bun --cwd=../collab-web run gen:tool-views",
 		"gen:rpc": "bun scripts/gen-rpc/index.ts",
-		"prepack": "bun run gen:export-viewer && bun run gen:bundle",
+		"prepack": "bun run gen:export-viewer && bun run gen:bundle && bun run gen:tool-views",
 		"bench:guard": "bun scripts/bench-guard.ts"
 	},
 	"dependencies": {
@@ -566,7 +594,6 @@
 		"@oh-my-pi/pi-wire": "catalog:",
 		"@oh-my-pi/snapcompact": "catalog:",
 		"@opentelemetry/api": "catalog:",
-		"@opentelemetry/api-logs": "catalog:",
 		"@opentelemetry/context-async-hooks": "catalog:",
 		"@opentelemetry/exporter-logs-otlp-proto": "catalog:",
 		"@opentelemetry/exporter-metrics-otlp-proto": "catalog:",
@@ -574,14 +601,14 @@
 		"@opentelemetry/resources": "catalog:",
 		"@opentelemetry/sdk-logs": "catalog:",
 		"@opentelemetry/sdk-metrics": "catalog:",
-		"@opentelemetry/sdk-trace-base": "catalog:",
-		"@opentelemetry/sdk-trace-node": "catalog:",
-		"axe-core": "4.13.0",
+		"@opentelemetry/sdk-trace": "catalog:",
+		"axe-core": "4.14.1",
 		"puppeteer-core": "catalog:",
 		"yaml": "catalog:"
 	},
 	"devDependencies": {
-		"@types/bun": "catalog:"
+		"@types/bun": "catalog:",
+		"resedit": "3.1.1"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

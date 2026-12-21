@@ -15,7 +15,6 @@ import {
 	type SubagentProgressPayload,
 } from "../task/types";
 import { activeSubagentRuns, type EventBus } from "../utils/event-bus";
-import type { LiveSessionController } from "./controller";
 import type { LiveIngestPersonaSettings, LiveIngestSettingsSource } from "./ingest-settings";
 import { utf8PrefixEnd, utf8SuffixStart } from "./protocol";
 import { cfgLiveModelCatalogPath } from "./settings";
@@ -57,10 +56,20 @@ export interface LiveIngestDeps {
 	registry: AgentRegistryApi;
 	subagentEventBus: EventBus | undefined;
 	settings: LiveIngestSettingsSource;
-	sink: Pick<
-		LiveSessionController,
-		"appendSpeakableContext" | "appendCommentaryContext" | "appendOverflowAlertContext"
-	>;
+	sink: {
+		appendSpeakableContext(
+			text: string,
+			kind: "report" | "thinking" | "progress",
+			canDeliver: () => boolean,
+			onSettled?: () => void,
+		): boolean;
+		appendCommentaryContext(text: string): void;
+		appendOverflowAlertContext(
+			render: () => { text: string; receiptId: number },
+			canDeliver: () => boolean,
+			onReceipt: (receiptId: number, accepted: boolean) => void,
+		): boolean;
+	};
 	extractAssistantText: (message: AssistantMessage) => string;
 	classify?: SubagentImportanceClassifier;
 	now?: () => number;

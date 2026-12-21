@@ -326,7 +326,7 @@ function buildAssistantMessage(
  */
 export function adoptReplayedGeminiSignatures(context: Context, model: Model): void {
 	const nativeGemini =
-		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-gemini-cli";
+		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
 		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
@@ -477,6 +477,7 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 		object: "chat.completion",
 		created: Math.floor(Date.now() / 1000),
 		model: requestedModelId,
+		service_tier: message.provider === "stencil" ? message.serviceTier : undefined,
 		// Real OpenAI always emits this key, even when the value is null. Mirror
 		// the contract so probing SDKs do not throw on a missing field.
 		system_fingerprint: null,
@@ -532,6 +533,11 @@ function flattenAssistant(message: AssistantMessage): {
 				break;
 			case "thinking":
 				reasoning += part.thinking;
+				break;
+			case "redactedThinking":
+				// Opaque blob — surface verbatim on the reasoning channel so the
+				// concatenation round-trips through clients that just echo it.
+				reasoning += part.data;
 				break;
 			case "toolCall":
 				toolCalls.push(part);
@@ -602,22 +608,14 @@ export function encodeStream(
 		}
 	};
 
-	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, terminal?: AssistantMessage) => ({
+	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, message?: AssistantMessage) => ({
 		id,
 		object: "chat.completion.chunk",
 		created,
 		model: requestedModelId,
 		system_fingerprint: null,
-		choices: [
-			{
-				index: 0,
-				delta,
-				finish_reason: finishReason,
-				logprobs: null,
-				...(terminal && safetyStop(terminal) ? { stop_details: publicStopDetails(terminal) } : {}),
-				...(terminal?.stopSequence !== undefined ? { stop_sequence: terminal.stopSequence } : {}),
-			},
-		],
+		choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+		service_tier: message?.provider === "stencil" ? message.serviceTier : undefined,
 		...(includeUsage ? { usage: null } : {}),
 	});
 
@@ -833,25 +831,24 @@ export function encodeStream(
 							break;
 						}
 
-						case "error":
-						case "done": {
-							const message = event.type === "done" ? event.message : event.error;
-							const blocked = safetyStop(message);
-							if (event.type === "error" && !blocked) {
-								const msg = message.errorMessage ?? "stream error";
-								writeSse(controller, { error: { message: msg, type: "upstream_error" } });
-								controller.close();
-								return;
-							}
-							for (let index = 0; index < message.content.length; index++)
-								reconcileRefusal(index, message.content[index]);
-							const refusal = terminalRefusalText(message);
-							if (refusal !== undefined)
-								writeSse(controller, baseChunk({ refusal, refusal_terminal: true }, null));
-							finishReason = blocked ? "content_filter" : mapFinishReason(message.stopReason, hasToolCalls);
-							writeSse(controller, baseChunk({}, finishReason, message));
-							if (includeUsage) writeUsage(controller, message);
+						case "done":
+							finishReason =
+								event.reason === "toolUse"
+									? "tool_calls"
+									: event.reason === "length"
+										? "length"
+										: hasToolCalls
+											? "tool_calls"
+											: "stop";
+							writeSse(controller, baseChunk({}, finishReason, event.message));
+							if (includeUsage) writeUsage(controller, event.message);
 							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+							controller.close();
+							return;
+
+						case "error": {
+							const msg = event.error.errorMessage ?? "stream error";
+							writeSse(controller, { error: { message: msg, type: "upstream_error" } });
 							controller.close();
 							return;
 						}

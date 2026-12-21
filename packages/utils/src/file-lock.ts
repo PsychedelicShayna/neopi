@@ -300,7 +300,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	);
 }
 
-function acquireLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
+/** Acquire an exclusive lease, sleeping the thread between attempts; throws once `retries` attempts fail. */
+export function acquireFileLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
 	if (!Number.isInteger(opts.retries) || opts.retries < 1)
 		throw new RangeError("Lock retries must be a positive integer");
@@ -331,7 +332,7 @@ export async function withFileLock<T>(
 
 /** Run synchronous `fn` while holding an OS-backed exclusive lock for `filePath`. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options: FileLockOptions = {}): T {
-	const lock = acquireLockSync(filePath, options);
+	const lock = acquireFileLockSync(filePath, options);
 	try {
 		return fn();
 	} finally {

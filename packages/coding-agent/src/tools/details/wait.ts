@@ -1,15 +1,27 @@
+import type { AsyncJobType } from "../../async/job-manager";
 import { type OutputMeta } from "../output-meta-format";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import type { JobTileType, JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
 
-/** Whether a wait snapshot contains only running jobs and no cancellations. */
+/** A replaceable progress snapshot, not an elapsed wait that delivered previously unseen output. */
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length || d.status === "idle") return false;
+	if (d.hasNewOutput || d.cancelled?.length) return false;
 	return d.jobs.every(job => job?.status === "running");
+}
+
+/**
+ * A wait result whose card stays open for what follows: a waiting poll ({@link isWaitingPollDetails}),
+ * a wait cut short by news that lands next, such as the job output that woke it, or a wait that ran
+ * out with nothing to show (`expired`), which the next wait takes over.
+ */
+export function isOpenWaitDetails(details: unknown): boolean {
+	if (isWaitingPollDetails(details)) return true;
+	const d = details as CoordinationDetails | undefined;
+	return d?.interrupted === true || d?.expired === true;
 }
 
 /** Coordination details retained by wait and background job operations. */
@@ -18,12 +30,16 @@ export type CoordinationOp = "send" | "wait" | "cancel" | "jobs";
 /** Background-job row surfaced by `wait`/`cancel` results and `proc://` listings. */
 export interface JobSnapshot {
 	id: string;
-	type: JobTileType;
+	type: AsyncJobType;
 	status: "running" | "completed" | "failed" | "cancelled";
 	label: string;
+	/** The shell step executing when sampled, or the final step of a settled command. */
+	step?: string;
 	/** What the job is for, in the model's words (a process job's `label` is its command line). */
 	intent?: string;
 	durationMs: number;
+	/** Epoch ms for the visible elapsed clock; only a running job in a live wait update carries it. */
+	startedAtMs?: number;
 	/**
 	 * When the run settled (epoch ms); absent while it is still running. Lets a
 	 * snapshot tell a result that finished during the call from one recovered
@@ -54,6 +70,11 @@ export interface JobSnapshot {
 	contextTokens?: number;
 	/** Running task only: the model's context window; see `AgentProgress.contextWindow`. */
 	contextWindow?: number;
+	/**
+	 * Running task only: the automatic retry the agent is waiting on, with the
+	 * wait left when the snapshot was taken; see `AgentProgress.retryState`.
+	 */
+	retry?: { attempt: number; maxAttempts: number; remainingMs: number };
 	/** The job's live widget, while one is being drawn; frozen at its last state once the job settles. */
 	widget?: JobWidgetView;
 	resultText?: string;
@@ -128,6 +149,8 @@ export interface CoordinationDetails {
 	status?: "idle" | "timeout";
 	from?: string;
 	to?: string;
+	/** Session title of a recipient in another omp instance, shown in place of its pid `to`. */
+	toLabel?: string;
 	receipts?: IrcDeliveryReceipt[];
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];
@@ -135,4 +158,11 @@ export interface CoordinationDetails {
 	agents?: AgentActivitySnapshot[];
 	/** `wait` was cut short by steering, a peer message, or a completion notice that injects next. */
 	interrupted?: boolean;
+	/**
+	 * `wait` ran out its idle window with nothing to report (a reply, parent or service wait that
+	 * timed out). Display only: its card shows no body and strikes its icon through.
+	 */
+	expired?: boolean;
+	/** This elapsed result delivered complete lines that the reader will not receive again. */
+	hasNewOutput?: boolean;
 }

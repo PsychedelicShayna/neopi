@@ -13,6 +13,7 @@ import type { ContextLineMode } from "../../config/status-line-schema";
 export type GaugeLook = Pick<StatusFacts, "context" | "autoCompact" | "compaction"> & {
 	readonly contextLine?: ContextLineMode;
 	readonly accent?: string;
+	readonly shrink?: { readonly targetTokens?: number };
 };
 
 /** Text in a style, linked when `href` is set and the terminal links. */

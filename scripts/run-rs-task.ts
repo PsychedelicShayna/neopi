@@ -26,7 +26,7 @@ const TRUNKS = ["origin/nightly", "upstream/main", "origin/main"] as const satis
 // warnings like everything else.
 const VENDORED_FORK_EXCLUDES = [
 	"--exclude",
-	"cfg_aliases",
+	"candle-metal-kernels",
 	"--exclude",
 	"jaq-core",
 	"--exclude",
