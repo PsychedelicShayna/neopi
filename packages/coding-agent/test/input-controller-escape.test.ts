@@ -3,6 +3,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import type { FileSlashCommand } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgDoubleEscapeAction } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -21,7 +22,9 @@ function setup(options: InputContextOptions = {}) {
 		...t,
 		controller,
 		onInput,
+		/** The interrupt key (Ctrl+C in NeoPi); `dismiss` is Escape in the composer. */
 		esc: () => controller.handleInterrupt(),
+		dismiss: () => controller.handleDismiss(),
 		submit: (text: string) => submitDraft(t.editor, text),
 	};
 }
@@ -295,7 +298,26 @@ describe("InputController escape behavior", () => {
 		expect(t.session.abort).toHaveBeenCalledWith(INTERRUPT);
 	});
 
-	it("dismisses an active /btw panel before the stream, pending submission, bash, loop and maintenance", () => {
+	it("Escape dismisses an active /btw panel; the interrupt cancels only its running answer", () => {
+		const t = setup({
+			ctx: { working: "turn", loopModeEnabled: true },
+			session: { isStreaming: true, isBashRunning: true, isCompacting: true },
+		});
+		t.fn.hasActiveBtw.mockReturnValue(true);
+		t.fn.handleBtwCancel.mockReturnValue(true);
+		t.dismiss();
+		expect(t.fn.handleBtwEscape).toHaveBeenCalledTimes(1);
+		expect(t.fn.handleBtwCancel).not.toHaveBeenCalled();
+		t.esc();
+		expect(t.fn.handleBtwCancel).toHaveBeenCalledTimes(1);
+		expect(t.fn.handleBtwEscape).toHaveBeenCalledTimes(1);
+		expect(t.fn.cancelPendingSubmission).not.toHaveBeenCalled();
+		for (const abort of ["clearQueue", "abort", "abortBash", "abortCompaction"] as const)
+			expect(t.session[abort]).not.toHaveBeenCalled();
+	});
+
+	// In NeoPi the interrupt key cancels work and Escape dismisses panels; the case above covers it.
+	it.skip("dismisses an active /btw panel before the stream, pending submission, bash, loop and maintenance", () => {
 		const t = setup({
 			ctx: { working: "turn", loopModeEnabled: true },
 			session: { isStreaming: true, isBashRunning: true, isCompacting: true },
@@ -328,7 +350,42 @@ describe("InputController escape behavior", () => {
 		}
 	});
 
-	it("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", () => {
+	it("Escape returns a focused subagent view to main; neither key aborts it or its maintenance (#2819)", () => {
+		const t = setup({ ctx: { focusedAgentId: "Worker" }, session: { isCompacting: true, isRetrying: true } });
+		t.esc();
+		expect(t.ctx.unfocusSession).not.toHaveBeenCalled();
+		t.dismiss();
+		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
+		for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
+			expect(t.session[abort]).not.toHaveBeenCalled();
+	});
+
+	it("Escape never cancels work: a turn, bash, a pending prompt or a waiting ask", () => {
+		const cancelAsk = vi.fn(() => true);
+		const t = setup({ ctx: { working: "turn", cancelAsk }, session: { isStreaming: true, isBashRunning: true } });
+		t.dismiss();
+		t.dismiss();
+		expect(cancelAsk).not.toHaveBeenCalled();
+		expect(t.fn.cancelPendingSubmission).not.toHaveBeenCalled();
+		for (const abort of ["clearQueue", "abort", "abortBash"] as const)
+			expect(t.session[abort]).not.toHaveBeenCalled();
+		expect(t.ctx.showUserMessageSelector).not.toHaveBeenCalled();
+	});
+
+	it("asks the collab host to interrupt its agent", () => {
+		const sendAbort = vi.fn();
+		const collabGuest = {
+			state: { isStreaming: true },
+			sendAbort,
+		} as unknown as InteractiveModeContext["collabGuest"];
+		const t = setup({ ctx: { collabGuest } });
+		t.esc();
+		expect(sendAbort).toHaveBeenCalledTimes(1);
+		expect(t.session.abort).not.toHaveBeenCalled();
+	});
+
+	// In NeoPi the interrupt key leaves the view alone and Escape returns to main; the case above covers it.
+	it.skip("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", () => {
 		const t = setup({ ctx: { focusedAgentId: "Worker" }, session: { isCompacting: true, isRetrying: true } });
 		t.esc();
 		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
@@ -359,6 +416,25 @@ describe("InputController escape behavior", () => {
 		[undefined, "showUserMessageSelector"],
 		["none", undefined],
 		["tree", "showTreeSelector"],
+	] as const)("Escape twice with action %p opens %p; the interrupt key never does", (action, selector) => {
+		if (action) cfgDoubleEscapeAction.set(Settings.instance, action);
+		const t = setup();
+		t.esc();
+		t.esc();
+		expect(t.fn.showUserMessageSelector).not.toHaveBeenCalled();
+		expect(t.fn.showTreeSelector).not.toHaveBeenCalled();
+		t.dismiss();
+		t.dismiss();
+		for (const name of ["showUserMessageSelector", "showTreeSelector"] as const)
+			expect(t.fn[name]).toHaveBeenCalledTimes(name === selector ? 1 : 0);
+		expect(t.fn.shell.host.replayHistory).not.toHaveBeenCalled();
+	});
+
+	// The gesture is Escape's in NeoPi, not the interrupt key's; the cases above cover it.
+	it.skip.each([
+		[undefined, "showUserMessageSelector"],
+		["none", undefined],
+		["tree", "showTreeSelector"],
 	] as const)("double-Esc with action %p opens %p without replaying scrollback", (action, selector) => {
 		if (action) cfgDoubleEscapeAction.override(Settings.instance, action);
 		const t = setup();
@@ -370,7 +446,33 @@ describe("InputController escape behavior", () => {
 		expect(t.fn.shell.host.replayHistory).not.toHaveBeenCalled();
 	});
 
-	it("ends a wait on background jobs on the first Esc instead of arming the rewind selector", () => {
+	it("ends a wait on background jobs on the interrupt key, leaving the rewind gesture to Escape", () => {
+		const t = setup();
+		const { isAwaitingAsyncWork, stopAwaitingAsyncWork } = t.fn.eventController;
+		isAwaitingAsyncWork.mockReturnValue(true);
+		t.esc();
+		expect(stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+		isAwaitingAsyncWork.mockReturnValue(false);
+		t.dismiss();
+		expect(t.ctx.showUserMessageSelector).not.toHaveBeenCalled();
+		t.dismiss();
+		expect(t.ctx.showUserMessageSelector).toHaveBeenCalledTimes(1);
+		expect(stopAwaitingAsyncWork).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not count the Escape after a text-preserving Escape as a second one", () => {
+		const t = setup();
+		t.dismiss();
+		t.editor.setText("draft message");
+		t.dismiss();
+		expect(t.editor.expandedText()).toBe("draft message");
+		t.editor.setText("");
+		t.dismiss();
+		expect(t.ctx.showUserMessageSelector).not.toHaveBeenCalled();
+	});
+
+	// The rewind gesture is Escape's in NeoPi; the case above covers it.
+	it.skip("ends a wait on background jobs on the first Esc instead of arming the rewind selector", () => {
 		const t = setup();
 		const { isAwaitingAsyncWork, stopAwaitingAsyncWork } = t.fn.eventController;
 		isAwaitingAsyncWork.mockReturnValue(true);
@@ -434,7 +536,29 @@ describe("InputController escape behavior", () => {
 });
 
 describe("InputController Ctrl+C behavior", () => {
-	it("sync-flushes the session JSONL on the first (editor clear) and second (shutdown) Ctrl+C", () => {
+	it.each([false, true])("keeps the draft and never quits on repeated Ctrl+C (Vim: %p)", vim => {
+		const t = setup();
+		t.editor.setVim(vim);
+		t.editor.setText("draft");
+		for (let i = 0; i < 4; i++) t.press("ctrl+c");
+		expect(t.editor.expandedText()).toBe("draft");
+		expect(t.ctx.clearEditor).not.toHaveBeenCalled();
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+	});
+
+	it("flushes the session log and shuts down only when the Agent Menu confirms it", () => {
+		const t = setup();
+		t.press("ctrl+d");
+		expect(t.fn.showAgentMenu).toHaveBeenCalledTimes(1);
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.fn.sessionManager.flushSync).not.toHaveBeenCalled();
+		t.fn.showAgentMenu.mock.calls[0]![0]();
+		expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
+		expect(t.fn.sessionManager.flushSync).toHaveBeenCalledTimes(1);
+	});
+
+	// In NeoPi Ctrl+C neither clears the draft nor quits; the cases above cover it.
+	it.skip("sync-flushes the session JSONL on the first (editor clear) and second (shutdown) Ctrl+C", () => {
 		const t = setup();
 		t.controller.handleCtrlC();
 		expect(t.ctx.clearEditor).toHaveBeenCalledTimes(1);

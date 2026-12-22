@@ -28,7 +28,10 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 	let showErrorSpy: Mock<InteractiveMode["showError"]>;
 
 	beforeEach(async () => {
-		h = await createModeHarness({ sessionManager: dir => SessionManager.create(dir, path.join(dir, "sessions")) });
+		h = await createModeHarness({
+			startTerminal: true,
+			sessionManager: dir => SessionManager.create(dir, path.join(dir, "sessions")),
+		});
 		mode = h.mode;
 		const manager = h.session.sessionManager;
 		manager.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
@@ -88,6 +91,28 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 	});
 
 	it.each([
+		["shutdown", (m: InteractiveMode) => m.shutdown()],
+		["restart", (m: InteractiveMode) => m.restart()],
+	] as const)(
+		"after a failed %s Force Shutdown exits and Ctrl+C does not, as the message says",
+		async (_name, fail) => {
+			await fail(mode);
+			quitSpy.mockClear();
+			expect(showErrorSpy.mock.calls.map(call => String(call[0])).join("\n")).toContain("choose Force Shutdown");
+
+			mode.handleCtrlC();
+			expect(quitSpy).not.toHaveBeenCalled();
+			mode.handleCtrlD();
+			h.term.press("down");
+			h.term.press("down");
+			h.term.press("enter");
+			await quitCalled.promise;
+			await expectEscaped();
+		},
+	);
+
+	// In NeoPi Ctrl+C never quits; the case above covers it.
+	it.skip.each([
 		["shutdown", (m: InteractiveMode) => m.shutdown()],
 		["restart", (m: InteractiveMode) => m.restart()],
 	] as const)("a failed %s arms a single-Ctrl+C escape hatch", async (_name, fail) => {

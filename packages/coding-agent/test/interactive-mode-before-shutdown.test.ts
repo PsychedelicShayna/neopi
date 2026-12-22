@@ -157,7 +157,8 @@ describe("InteractiveMode pre-quit extension gate", () => {
 	});
 
 	it.each([
-		["a further Ctrl+D", (m: InteractiveMode): void => m.handleCtrlD()],
+		// Ctrl+D opens the Agent Menu in NeoPi, so the further request is another /exit.
+		["a further /exit", (m: InteractiveMode): void => void m.shutdown()],
 		["a fatal close", (m: InteractiveMode): void => void m.shutdown({ cancellable: false })],
 	] as const)("skips a pending prompt on %s, ignores its late cancel, and tears down once", async (_name, request) => {
 		const entered = Promise.withResolvers<AbortSignal>();

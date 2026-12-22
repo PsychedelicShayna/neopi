@@ -112,8 +112,6 @@ import { parseReplEvalInput } from "./repl-input";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
-	cfgConfirmClear,
-	cfgConfirmExit,
 	cfgConfirmInterrupt,
 	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
@@ -175,6 +173,11 @@ const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
 
 const REMOTE_CLIPBOARD_STATUS =
 	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
+
+/** `/defer cancel`, which acts at once instead of waiting behind held input. */
+function cancelsDeferredInput(command: ReturnType<typeof parseSlashCommand>): boolean {
+	return command?.name === "defer" && /^cancel(?:\s|$)/.test(command.args);
+}
 
 /**
  * Slash commands that may carry secrets in their arguments should never be
@@ -484,7 +487,6 @@ export class InputController {
 	/** Arms the `input.confirmExit: double` gate; the tap window matches the Ctrl+C double-press. */
 	#lastExitTapTime = 0;
 	/** Arms the `input.confirmClear: double` gate on a non-empty draft; same window as the exit double-press. */
-	#lastClearTapTime = 0;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -1062,10 +1064,9 @@ export class InputController {
 			return true;
 		}
 		// An open completion popup takes Esc first (#1655), and Vim takes it to leave Insert or
-		// Visual mode; only then is Esc the interrupt.
-		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
-			// A draft addressed to an agent drops its address first; the next Esc interrupts.
-			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
+		// Visual mode; only then does Escape dismiss the current view.
+		if (km.matches(key, "app.navigation.dismiss") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
+			this.handleDismiss();
 			return true;
 		}
 		if (km.matches(key, "app.interrupt")) {
@@ -1180,6 +1181,10 @@ export class InputController {
 		if (act === "btw.dismiss") {
 			// A late chip click must never interrupt a turn or dismiss a different view.
 			if (this.ctx.isBtwFocused) this.ctx.handleBtwEscape();
+			return true;
+		}
+		if (act === "tangent.dismiss") {
+			this.ctx.handleTangentEscape();
 			return true;
 		}
 		if (act === "interrupt") {
@@ -1492,56 +1497,29 @@ export class InputController {
 		);
 	}
 
-	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
+	/**
+	 * The interrupt key and the working row's stop control: cancels one piece of active work, the most
+	 * specific first. It never clears a draft and never quits.
+	 */
 	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
+		if (this.ctx.isTeardownCommitted || this.ctx.teardownFailed) return;
 		const confirmed = options?.confirmed === true;
-		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
-		// Cancel every overlapping test before any main-turn or side-channel action.
+		if (this.ctx.cancelAsk()) return;
+		// `/mcp test` advertises its cancel key until each owner's post-settlement grace expires. One press
+		// cancels every overlapping test and consumes the ownership; the next reaches the actions below.
 		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
-			// One Esc cancels every advertised /mcp test and consumes the ownership;
-			// the next Esc must reach the actions below instead of being swallowed
-			// by a stale registration or grace timer.
 			const handlers = [...this.ctx.mcpTestEscapeHandlers];
 			this.ctx.mcpTestEscapeHandlers.clear();
 			for (const handler of handlers) handler();
 			return;
 		}
+		if (this.ctx.handleBtwCancel()) return;
+		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgCancel()) return;
+		if (this.ctx.handleCleanseCancel()) return;
 
-		// Side-channel panels own Esc for cancellation or closing before
-		// loop mode, maintenance, or the underlying main turn.
-		// Active context maintenance owns Esc: compaction and retry backoff advertise
-		// "(esc to cancel)". Dispatch on live session state instead of
-		// swapping Esc handlers — interleaved start/end events used
-		// to clobber the single saved-handler slot (auto-compaction start
-		// → /compact → auto end → manual finally), leaving Esc wired to a
-		// stale no-op closure until restart.
-		//
-		// While a subagent is focused, Esc honors the advertised view action
-		// ("Esc returns to main") instead of cancelling maintenance —
-		// accidentally killing a focused subagent's compaction on the way out
-		// was #2819. The auto-maintenance loaders relabel their hint to match
-		// (see EventController). Main-session maintenance still owns Esc and
-		// stays cancellable from the main view (manual compaction is main-only).
-		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) {
-			return;
-		}
-		if (this.ctx.handleTangentEscape()) {
-			return;
-		}
-		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgCancel()) {
-			return;
-		}
-		if (this.ctx.hasActiveCleanse() && this.ctx.handleCleanseEscape()) {
-			return;
-		}
-		if (this.ctx.dismissCommandReport()) {
-			return;
-		}
-		// Command output queued mid-turn is hidden, not dropped: it still enters the transcript at the settle.
-		if (this.ctx.dismissDeferredCommandOutput()) {
-			return;
-		}
-
+		// Dispatch on live session state instead of swapping handlers: interleaved start/end events used
+		// to leave the key wired to a stale closure. A focused subagent's maintenance is not the user's to
+		// cancel from here (#2819).
 		if (!this.ctx.focusedAgentId) {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
@@ -1563,15 +1541,12 @@ export class InputController {
 			// Playback from the completed response can overlap the next agent
 			// turn. Silence it before interrupting any ongoing main-turn work.
 			vocalizer.clear();
-			this.ctx.lastEscapeTime = 0;
 			return;
 		}
 
 		if (this.ctx.loopModeEnabled) {
-			// Esc suspends the loop even mid-iteration: abort the live turn,
-			// then drop the captured prompt so the 800ms auto-resubmit never
-			// fires. Loop stays enabled (paused) — the next manual prompt
-			// resumes with a new body.
+			// Abort the live turn, then drop the captured prompt so the 800ms auto-resubmit never
+			// fires. Loop stays enabled (paused); the next manual prompt resumes with a new body.
 			const pause = (): void => {
 				if (this.ctx.session.isStreaming) {
 					this.#abortStreamingTurn();
@@ -1585,8 +1560,14 @@ export class InputController {
 			else pause();
 			return;
 		}
-		if (this.ctx.focusedAgentId) {
-			void this.ctx.unfocusSession();
+		if (this.ctx.focusedAgentId) return;
+		if (this.ctx.collabGuest) {
+			// The local replica never streams: ask the host to interrupt its agent.
+			if (this.ctx.collabGuest.state?.isStreaming || this.ctx.working === "turn") this.ctx.collabGuest.sendAbort();
+			return;
+		}
+		if (this.ctx.working === "turn" && this.ctx.cancelPendingSubmission()) {
+			this.#restoreYieldCompactionOnStop();
 			return;
 		}
 		// The run is paused and only outside work (background jobs, child agents,
@@ -1605,20 +1586,8 @@ export class InputController {
 			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
-		} else if (this.ctx.isBashMode) {
-			this.ctx.composer.setText("");
-			this.ctx.isBashMode = false;
-			this.ctx.updateEditorBorderColor();
 		} else if (this.ctx.session.isEvalRunning) {
 			this.ctx.session.abortEval();
-		} else if (this.ctx.isPythonMode) {
-			this.ctx.composer.setText("");
-			this.ctx.isPythonMode = false;
-			this.ctx.updateEditorBorderColor();
-		} else if (this.ctx.isBtwMode) {
-			this.ctx.composer.setText("");
-			this.ctx.isBtwMode = false;
-			this.ctx.updateEditorBorderColor();
 		} else if (awaitingAsyncWork) {
 			// End the wait: the run ends now. The jobs keep running; their results
 			// land in context for the next prompt instead of starting a turn.
@@ -1627,30 +1596,47 @@ export class InputController {
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
 			});
-		} else if (this.ctx.cancelAsk()) {
-			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
-			this.ctx.lastEscapeTime = 0;
-		} else if (this.ctx.composer.text().trim()) {
-			// Esc must not destroy an in-progress draft.
-			this.ctx.lastEscapeTime = 0;
-		} else {
-			// Double-Escape with an empty editor runs the configured action:
-			// the transcript rewind selector (default) or the session tree.
-			const doubleEscapeAction = cfgDoubleEscapeAction.get(settings);
-			if (doubleEscapeAction !== "none") {
-				const now = Date.now();
-				if (now - this.ctx.lastEscapeTime < ESCAPE_GESTURE_MS) {
-					if (doubleEscapeAction === "tree") {
-						void this.ctx.showTreeSelector();
-					} else {
-						void this.ctx.showUserMessageSelector({ ignoreEscapeUntil: now + ESCAPE_GESTURE_MS });
-					}
-					this.ctx.lastEscapeTime = 0;
-				} else {
-					this.ctx.lastEscapeTime = now;
-				}
-			}
 		}
+	}
+
+	/** Escape in the composer leaves a view. Only the interrupt binding or an explicit Stop cancels work. */
+	handleDismiss(): void {
+		// A draft addressed to an agent drops its address first.
+		if (this.ctx.composer.clearAddress()) return;
+		if (this.ctx.hasActiveBtw() && this.ctx.handleBtwEscape()) return;
+		if (this.ctx.handleTangentEscape()) return;
+		if (this.ctx.hasActiveOmfg() && this.ctx.handleOmfgDismiss()) return;
+		if (this.ctx.hasActiveCleanse() && this.ctx.handleCleanseEscape()) return;
+		if (this.ctx.dismissCommandReport()) return;
+		// Command output queued mid-turn is hidden, not dropped: it still enters the transcript at the settle.
+		if (this.ctx.dismissDeferredCommandOutput()) return;
+
+		if (this.ctx.focusedAgentId) {
+			void this.ctx.unfocusSession();
+			return;
+		}
+		if (
+			this.ctx.composer.text().trim() ||
+			this.ctx.session.isStreaming ||
+			this.ctx.working ||
+			this.ctx.session.isBashRunning ||
+			this.ctx.session.isEvalRunning
+		) {
+			this.ctx.lastEscapeTime = 0;
+			return;
+		}
+		// Double-Escape with an empty editor runs the configured action:
+		// the transcript rewind selector (default) or the session tree.
+		const doubleEscapeAction = cfgDoubleEscapeAction.get(settings);
+		if (doubleEscapeAction === "none") return;
+		const now = Date.now();
+		if (now - this.ctx.lastEscapeTime >= ESCAPE_GESTURE_MS) {
+			this.ctx.lastEscapeTime = now;
+			return;
+		}
+		this.ctx.lastEscapeTime = 0;
+		if (doubleEscapeAction === "tree") void this.ctx.showTreeSelector();
+		else void this.ctx.showUserMessageSelector({ ignoreEscapeUntil: now + ESCAPE_GESTURE_MS });
 	}
 
 	/** The double-← gesture on an empty composer. */
@@ -1709,7 +1695,7 @@ export class InputController {
 				this.handleCtrlC();
 				return true;
 			case "app.navigation.dismiss":
-				if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
+				this.handleDismiss();
 				return true;
 			case "app.agent.menu":
 				if (!this.ctx.isTeardownCommitted && (!this.#composerFocused() || this.#chainLock)) return false;
@@ -2487,30 +2473,37 @@ export class InputController {
 
 			// Input hooks pass in submission order with the follow-up key's (see `#submissionHookOrder`):
 			// `/queue` placement behind a queued `/compact` must follow the order the user sent them.
-			const earlier = this.#submissionHookOrder;
-			const hooksDone = Promise.withResolvers<void>();
-			this.#submissionHookOrder = hooksDone.promise;
-			try {
-				await earlier;
-				// A startup-deferred extension's input hook must see the first submission.
-				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
-				if (!literalInput && runner?.hasHandlers("input")) {
-					// A hook may consume the draft before any command is dispatched.
-					// Only the command itself can open a dialog for the submitting client.
-					const runHooks = () => this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
-					const input = await (detached ? this.ctx.session.agent.runWithUnattributedTurn(runHooks) : runHooks());
-					if (!input) {
-						// The handler consumed the submission. The editor text was reset
-						// before this callback ran, so anything in it now is a newer draft;
-						// only the submitted attachments are dropped, and only while they
-						// are still the live prefix.
-						return;
+			// `/defer cancel` must not wait: it has to reach the scheduler while an earlier hook is held.
+			if (!cancelsDeferredInput(parseSlashCommand(text))) {
+				const session = this.ctx.session;
+				const isCurrent = session.captureSubmissionGuard();
+				// Input held here is dropped once the turn was aborted or the session replaced.
+				const isStale = () => this.ctx.session !== session || !isCurrent() || !isDeferredSubmissionActive();
+				const earlier = this.#submissionHookOrder;
+				const hooksDone = Promise.withResolvers<void>();
+				this.#submissionHookOrder = hooksDone.promise;
+				try {
+					await earlier;
+					if (isStale()) return;
+					// A startup-deferred extension's input hook must see the first submission.
+					if (session.hasPendingDeferredExtensions) {
+						await session.loadDeferredExtensions();
+						if (isStale()) return;
 					}
-					({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
-					hasInputImages = (inputImages?.length ?? 0) > 0;
+					if (!literalInput && runner?.hasHandlers("input")) {
+						// A hook may consume the draft before any command is dispatched.
+						// Only the command itself can open a dialog for the submitting client.
+						const runHooks = () => this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
+						const input = await (detached ? session.agent.runWithUnattributedTurn(runHooks) : runHooks());
+						// The handler consumed the submission. The editor text was reset before this callback
+						// ran, so anything in it now is a newer draft.
+						if (!input || isStale()) return;
+						({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
+						hasInputImages = (inputImages?.length ?? 0) > 0;
+					}
+				} finally {
+					hooksDone.resolve();
 				}
-			} finally {
-				hooksDone.resolve();
 			}
 			const submittedMode = parseSlashCommand(text)?.name;
 			const draftDetached = submittedMode !== undefined && DETACHED_DRAFT_COMMANDS.has(submittedMode);
@@ -3222,130 +3215,22 @@ export class InputController {
 	}
 
 	handleCtrlC(): void {
-		// Sync-flush the session JSONL so in-flight writes survive a hard exit.
-		// The terminal driver consumes Ctrl+C as a key event in raw mode, so postmortem's
-		// process-level SIGINT handler never fires. shutdown() awaits its own
-		// async flush — this sync pass is a superset that also covers the
-		// first-press case and the hard-abort path below.
-		try {
-			this.ctx.sessionManager.flushSync();
-		} catch (err) {
-			logger.warn("session-manager sync flush on Ctrl+C failed", {
-				error: err instanceof Error ? err.message : String(err),
-			});
-		}
-
-		// Hard-abort: a Ctrl+C arriving while shutdown() is already running
-		// means the user has waited long enough for whatever teardown step is
-		// stuck (typically an extension's session_shutdown handler hanging on
-		// IPC). The 2s session_shutdown cap (see runner.ts) already bounds the
-		// common case; this is the defense-in-depth ladder for everything
-		// else. See issue #2600.
-		if (this.ctx.isShuttingDown) {
-			// Route through postmortem: this hard-abort can fire while an
-			// extension-load guard window is open, where raw process.exit is a
-			// throwing ExtensionExitError stub (#11789). exitProcess skips the
-			// postmortem cleanups, so hand the terminal back first: shutdown() has
-			// not stopped the terminal driver yet, and a kitty keyboard frame left pushed
-			// makes the parent shell receive Ctrl+C as `CSI 99;5u` (prints `9;5u`).
-			emergencyTerminalRestore();
-			postmortem.exitProcess(130); // 128 + SIGINT
-		}
-
-		// A graceful close already failed at the memoized dispose stage (#12238),
-		// so re-running it can only re-fail. The user was told one more Ctrl+C
-		// exits; honour that with a single press — skip the double-tap gate below
-		// and let shutdown() take its force-quit escape hatch.
-		if (this.ctx.teardownFailed) {
-			void this.ctx.shutdown();
-			return;
-		}
-
-		const now = Date.now();
-		if (now - this.ctx.lastSigintTime < 500) {
-			void this.ctx.shutdown();
-			return;
-		}
-		if (this.#gateClear(now)) return;
-		this.ctx.clearEditor();
-		this.ctx.lastSigintTime = now;
-	}
-
-	/**
-	 * The opt-in `input.confirmClear` gate for clearing a non-empty draft. `double` hints on the
-	 * first press and clears on a second inside the 500ms window; `confirm` clears only on an
-	 * explicit yes. A gated clear never arms the double-press exit, so a burst of presses on a
-	 * full draft cannot clear it and quit in one go. An empty draft keeps the plain
-	 * clear-then-exit ladder.
-	 */
-	#gateClear(now: number): boolean {
-		const mode = cfgConfirmClear.get(this.ctx.settings);
-		if (mode === "off") return false;
-		const composer = this.ctx.composer;
-		if (!composer.text().trim() && composer.pendingImages.length === 0) return false;
-		if (mode === "double") {
-			if (now - this.#lastClearTapTime < 500) {
-				this.#lastClearTapTime = 0;
-				this.ctx.clearEditor();
-			} else {
-				this.#lastClearTapTime = now;
-				this.ctx.showStatus(
-					`Press ${actionKey("app.interrupt", this.ctx.keybindings)} again to clear the prompt`,
-					feedback.hint,
-				);
-			}
-			return true;
-		}
-		this.ctx
-			.showHookConfirm("Clear the prompt?", "This discards the current draft.", undefined, { kind: "user" })
-			.then(
-				yes => {
-					if (yes) this.ctx.clearEditor();
-				},
-				error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
-			);
-		return true;
+		this.handleInterrupt();
 	}
 
 	handleCtrlD(): void {
-		// Editor text (if any) is snapshotted at the start of shutdown() and
-		// persisted as a draft for the next resume. Empty text is also fine —
-		// shutdown clears any stale sidecar in that case.
-		if (this.#gateExit()) return;
-		void this.ctx.shutdown();
-	}
-
-	/**
-	 * The opt-in `input.confirmExit` gate for the exit chord on an empty editor.
-	 * `double` reuses the Ctrl+C double-press pattern (a hint on the first press,
-	 * quit on a second one inside the 500ms window); `confirm` asks before
-	 * quitting and any answer but an explicit yes keeps the session. Both are
-	 * skipped once shutdown is already running or teardown has failed — the same
-	 * force-quit ladder as Ctrl+C must stay reachable (#12238).
-	 */
-	#gateExit(): boolean {
-		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
-		const mode = cfgConfirmExit.get(this.ctx.settings);
-		if (mode === "off") return false;
-		if (mode === "double") {
-			const now = Date.now();
-			if (now - this.#lastExitTapTime < 500) {
-				this.#lastExitTapTime = 0;
-				return false;
-			}
-			this.#lastExitTapTime = now;
-			this.ctx.showStatus(`Press ${actionKey("app.agent.menu", this.ctx.keybindings)} again to exit`, feedback.hint);
-			return true;
+		if (this.ctx.isTeardownCommitted) {
+			this.#forceShutdown();
+			return;
 		}
-		this.ctx
-			.showHookConfirm("Exit NeoPi?", "This ends the session and its running work.", undefined, { kind: "user" })
-			.then(
-				confirmed => {
-					if (confirmed) void this.ctx.shutdown();
-				},
-				error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
-			);
-		return true;
+		this.ctx.showAgentMenu(
+			() => {
+				this.#flushBeforeClose();
+				void this.ctx.shutdown();
+			},
+			() => void this.ctx.restart(),
+			() => this.#forceShutdown(),
+		);
 	}
 
 	handleCtrlZ(): void {

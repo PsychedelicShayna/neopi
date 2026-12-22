@@ -3451,7 +3451,7 @@ export class Composer {
 			}
 			const tangent = this.#state().tangent;
 			if (!s && tangent !== undefined) {
-				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+				const key = formatTooltipKey(getKeybindings().keysFor("app.navigation.dismiss")[0] ?? "escape");
 				return (
 					<row
 						key="mode"
@@ -3460,7 +3460,7 @@ export class Composer {
 						align="center"
 						gap="xs"
 						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
-						actions={{ click: "interrupt" }}
+						actions={{ click: "tangent.dismiss" }}
 					>
 						<icon key="icon" name="branch" />
 						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
@@ -3486,13 +3486,13 @@ export class Composer {
 		};
 		// The viewing header while a subagent is focused: an eye, the agent's ancestors as links
 		// (`omp.composer.crumb`), the agent itself (`omp.composer.agent`), then the way back to the
-		// main session (`omp.composer.exit`, the interrupt key's keycap: Esc on an empty draft). Tern's
+		// main session (`omp.composer.exit`, the dismiss key's keycap: Esc on an empty draft). Tern's
 		// tray reads it: the named agent's card is marked as viewed, and its MAIN bar runs the exit's click.
 		const viewingHeader = (): JSXNode => {
 			const viewing = this.#state().viewing;
 			const agent = viewing?.at(-1);
 			if (viewing === undefined || agent === undefined) return null;
-			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+			const back = formatTooltipKey(getKeybindings().keysFor("app.navigation.dismiss")[0] ?? "escape");
 			return (
 				<row
 					key="focus"
@@ -3522,7 +3522,7 @@ export class Composer {
 						title={`Back to the main session  ${back}`}
 						actions={{ click: `${FOCUS_ACTION}${MAIN_AGENT_ID}` }}
 					>
-						<kbd key="key" keys={actionKbd("app.interrupt", "escape")} />
+						<kbd key="key" keys={actionKbd("app.navigation.dismiss", "escape")} />
 						<text key="label" text="main" wrap="none" />
 					</row>
 				</row>
@@ -3533,7 +3533,7 @@ export class Composer {
 		const addressPart = (): JSXNode => {
 			const to = this.address();
 			if (!to) return null;
-			const back = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+			const back = formatTooltipKey(getKeybindings().keysFor("app.navigation.dismiss")[0] ?? "escape");
 			return (
 				<row
 					key="to"
@@ -3553,7 +3553,7 @@ export class Composer {
 						text="Main"
 						size="sm"
 						variant="quiet"
-						keys={actionKbd("app.interrupt", "escape")}
+						keys={actionKbd("app.navigation.dismiss", "escape")}
 						title={`Back to the main session: clear the address  ${back}`}
 						actions={{ click: "composer.to.clear" }}
 					/>

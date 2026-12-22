@@ -140,7 +140,59 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("interactive native input ingress", () => {
 	for (const invalidation of ["abort", "new session"] as const) {
-		it(`Enter drops input held by deferred extensions after ${invalidation} before hooks or dispatch`, async () => {
+		it(`Enter drops input held for a loading extension after ${invalidation} before hooks or dispatch`, async () => {
+			const seen: string[] = [];
+			const h = await createHarness(pi => {
+				pi.on("input", event => {
+					seen.push(event.text);
+				});
+			});
+			const authStorage = await AuthStorage.create(":memory:");
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: mock.model, systemPrompt: ["Test"], tools: [] },
+					streamFn: mock.stream,
+				}),
+				sessionManager: h.ctx.sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+				modelRegistry: new ModelRegistry(authStorage),
+				extensionRunner: h.runner,
+			});
+			h.ctx.session = session;
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			const release = Promise.withResolvers<void>();
+			session.setDeferredExtensionLoader(() => release.promise);
+			try {
+				h.editor.setText("cancel me");
+				const pending = h.pressSubmit(ENTER);
+				try {
+					if (invalidation === "abort") await session.abort({ reason: USER_INTERRUPT_LABEL });
+					else expect(await session.newSession()).toBe(true);
+				} finally {
+					release.resolve();
+				}
+				await pending;
+				expect(seen).toEqual([]);
+				expect(prompt).not.toHaveBeenCalled();
+
+				h.editor.setText("fresh prompt");
+				await h.pressSubmit(ENTER);
+				expect(seen).toEqual(["fresh prompt"]);
+				expect(prompt).toHaveBeenCalledWith(
+					"fresh prompt",
+					expect.objectContaining({ streamingBehavior: "steer", richText: ["fresh prompt"] }),
+				);
+			} finally {
+				release.resolve();
+				await session.dispose();
+				authStorage.close();
+			}
+		});
+	}
+	// The prompt call also carries the rich text since v19.8.6; the cases above cover it.
+	for (const invalidation of ["abort", "new session"] as const) {
+		it.skip(`Enter drops input held by deferred extensions after ${invalidation} before hooks or dispatch`, async () => {
 			const seen: string[] = [];
 			const h = await createHarness(pi => {
 				pi.on("input", event => {
@@ -823,7 +875,32 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.pendingImages).toEqual([]);
 	});
 
-	it("a delayed Ctrl+Enter handler leaves display, abort and shutdown keys responsive and retains generated work", async () => {
+	it("a delayed Ctrl+Enter handler leaves the display, interrupt and menu keys responsive and retains generated work", async () => {
+		const g = gate();
+		const downstream = vi.fn();
+		const h = await createHarness(pi => {
+			pi.on("input", async () => {
+				await g.hold();
+				pi.sendUserMessage("handler-generated work");
+				return { handled: true };
+			});
+			pi.on("input", downstream);
+		});
+		h.editor.setText("local action");
+		await h.submitDuring(FOLLOW_UP, g, () => {
+			for (const key of ["alt+l", "escape", "ctrl+c", "ctrl+d"]) h.press(key);
+			expect(h.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalled();
+			expect(h.session.abort).toHaveBeenCalledTimes(1);
+			expect(h.ctx.showAgentMenu).toHaveBeenCalledTimes(1);
+			expect(h.ctx.shutdown).not.toHaveBeenCalled();
+			expect(h.prompt).not.toHaveBeenCalled();
+		});
+		expect(h.generatedMessages).toEqual(["handler-generated work"]);
+		expect(downstream).not.toHaveBeenCalled();
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+	// In NeoPi Escape does not interrupt and Ctrl+C never quits; the case above covers it.
+	it.skip("a delayed Ctrl+Enter handler leaves display, abort and shutdown keys responsive and retains generated work", async () => {
 		const g = gate();
 		const downstream = vi.fn();
 		const h = await createHarness(pi => {

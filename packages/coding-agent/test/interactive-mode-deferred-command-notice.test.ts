@@ -3,8 +3,10 @@ import type { UsageReport } from "@oh-my-pi/pi-ai";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type JSXNode, jsx } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { showCommandMessage } from "../src/modes/controllers/command-controller-shared";
 import { DeferredCommand } from "../src/ui/dock/deferred";
+import { keyLabel } from "../src/ui/keys/hints";
 import { renderRows, transcriptText } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -79,7 +81,34 @@ describe("InteractiveMode deferred command preview", () => {
 		expect(transcript().match(/Deferred Output/g)).toHaveLength(1);
 	});
 
-	it("hides the preview on Esc without interrupting the turn and still mounts the output in order at the settle", async () => {
+	it("names Escape, which hides the preview without interrupting the turn and still mounts the output in order at the settle", async () => {
+		const { mode, session } = h;
+		const abort = vi.spyOn(session, "abort").mockResolvedValue(undefined);
+		showCommandMessage(mode, "Reloading MCP servers and runtime tools...");
+		showCommandMessage(mode, "MCP reload complete");
+		expect(notice()).toContain("2 command outputs");
+		expect(notice()).toContain(`${keyLabel(currentTheme(), "escape")} to hide`);
+
+		mode.runAppAction("app.navigation.dismiss");
+		expect(notice()).toBe("");
+		expect(abort).not.toHaveBeenCalled();
+		expect(transcript()).not.toContain("MCP reload complete");
+
+		// Output queued after the dismissal previews on its own.
+		mode.presentCommandOutput(panel("usage panel"));
+		expect(notice()).toContain("1 command output");
+		expect(notice()).not.toContain("MCP reload complete");
+
+		await endTurn();
+		const text = transcript();
+		const reloading = text.indexOf("Reloading MCP servers");
+		expect(reloading).toBeGreaterThanOrEqual(0);
+		expect(text.indexOf("MCP reload complete")).toBeGreaterThan(reloading);
+		expect(text.indexOf("usage panel")).toBeGreaterThan(text.indexOf("MCP reload complete"));
+		expect(notice()).toBe("");
+	});
+	// In NeoPi the interrupt stops the turn and Escape hides the preview; the case above covers it.
+	it.skip("hides the preview on Esc without interrupting the turn and still mounts the output in order at the settle", async () => {
 		const { mode, session } = h;
 		const abort = vi.spyOn(session, "abort").mockResolvedValue(undefined);
 		showCommandMessage(mode, "Reloading MCP servers and runtime tools...");

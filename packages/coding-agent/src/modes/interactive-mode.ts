@@ -27,7 +27,12 @@ import { preemptEventAudio } from "../event-audio/activity";
 import { trackMountedDialog } from "../control/dialogs";
 import { controlHostFor } from "../control/host";
 import { SpeechEnhancer } from "../tts/speech-enhancer";
-import { type IrcClientOpenRequest, OperatorIrcClient, operatorIrcLogSource, registerIrcOperator } from "../irc/operator";
+import {
+	type IrcClientOpenRequest,
+	OperatorIrcClient,
+	operatorIrcLogSource,
+	registerIrcOperator,
+} from "../irc/operator";
 import { bindIrcUnreadStatus } from "../irc/client-model";
 import { cfgIrcOperatorHandle, DEFAULT_IRC_OPERATOR_HANDLE } from "../irc/settings";
 import { executeSend } from "../irc/messaging";
@@ -126,7 +131,13 @@ import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
-import { type AgentHubRegistry, type AgentRecordLike, canReviveAgent, isAgentTranscriptReadOnly, isHubRosterRef } from "../registry/agent-hub-types";
+import {
+	type AgentHubRegistry,
+	type AgentRecordLike,
+	canReviveAgent,
+	isAgentTranscriptReadOnly,
+	isHubRosterRef,
+} from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
@@ -902,11 +913,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#frame.hud;
 	}
 	setChainProgress(progress: ChainProgress | undefined): void {
-		this.hud.progress.chain.set(progress && {
-			progress,
-			skip: this.keybindings.keysFor("app.chain.skipStep")[0],
-			cancel: this.keybindings.keysFor("app.interrupt")[0],
-		});
+		this.hud.progress.chain.set(
+			progress && {
+				progress,
+				skip: this.keybindings.keysFor("app.chain.skipStep")[0],
+				cancel: this.keybindings.keysFor("app.interrupt")[0],
+			},
+		);
 	}
 	statusLinePreviewRow(columns: number): string | undefined {
 		return this.#frame.statusPreviewRow(columns);
@@ -1530,7 +1543,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#recorderStarting = false;
 
 	/** Command output held while a turn streams (also previewed in the `deferredCommand` slot). */
-	#pendingCommandOutput: { factory: () => JSXNode; options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean } }[] = [];
+	#pendingCommandOutput: {
+		factory: () => JSXNode;
+		options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean };
+	}[] = [];
 	#pendingCommandOutputSessionId: string | undefined;
 	/** Commands (not components) shown in the preview, for the deferral hint. */
 	#pendingCommandOutputCommands = 0;
@@ -2303,7 +2319,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Reads the viewed session through the focus controller: after every controller exists.
 		this.#attachStatusLine();
 		const syncDictation = (enabled: boolean): void =>
-			this.#frame.dictation.set(enabled ? (this.#xaiComposerMicState !== "idle" ? this.#xaiComposerMicState : (this.#sttController?.state ?? "idle")) : undefined);
+			this.#frame.dictation.set(
+				enabled
+					? this.#xaiComposerMicState !== "idle"
+						? this.#xaiComposerMicState
+						: (this.#sttController?.state ?? "idle")
+					: undefined,
+			);
 		syncDictation(cfgSttEnabled.get(settings));
 		this.#eventBusUnsubscribers.push(cfgSttEnabled.listen(settings, syncDictation));
 	}
@@ -2816,6 +2838,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
+	showAgentMenu(shutdown: () => void, restart: () => void, forceShutdown: () => void): void {
+		this.#selectorController.showAgentMenu(shutdown, restart, forceShutdown);
+	}
+
 	showIrcViewer(request?: IrcClientOpenRequest): void {
 		this.#selectorController.showIrcViewer(request);
 	}
@@ -2842,7 +2868,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			const client = new OperatorIrcClient(root, session, {
 				operatorName: handle,
 				operatorId: this.#ircOperatorId,
-				requestRender: () => {invalidate();this.#selectorController.refreshIrcViewer()},
+				requestRender: () => {
+					invalidate();
+					this.#selectorController.refreshIrcViewer();
+				},
 				reconcileOverlay: invalidate,
 			});
 			this.#ircClient.set(client);
@@ -4624,9 +4653,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		const sessionId = view.sessionManager.getSessionId();
 		const columns = this.shell.size().columns;
 		const miss = scan ? this.#linkBrowserMiss : undefined;
-		const checked = miss?.sessionId === sessionId && miss.columns === columns &&
-			miss.renderers.length === renderers.length && miss.renderers.every((ref, i) => ref.deref() === renderers[i]) &&
-			branch[miss.checked - 1]?.id === miss.lastId ? miss.checked : 0;
+		const checked =
+			miss?.sessionId === sessionId &&
+			miss.columns === columns &&
+			miss.renderers.length === renderers.length &&
+			miss.renderers.every((ref, i) => ref.deref() === renderers[i]) &&
+			branch[miss.checked - 1]?.id === miss.lastId
+				? miss.checked
+				: 0;
 		for (let i = checked; i < branch.length; i++) {
 			const entry = branch[i]!;
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -4644,7 +4678,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			while (settled > checked && !isUserRequestEntry(branch[settled]!)) settled--;
 			if (settled > checked) {
 				this.#linkBrowserMiss = {
-					sessionId, columns, checked: settled, lastId: branch[settled - 1]!.id,
+					sessionId,
+					columns,
+					checked: settled,
+					lastId: branch[settled - 1]!.id,
 					renderers: renderers.map(renderer => new WeakRef(renderer)),
 				};
 			}
@@ -4684,25 +4721,37 @@ export class InteractiveMode implements InteractiveModeContext {
 		const view = this.viewSession;
 		const entries: TranscriptEntryLike[] = view.sessionManager.getBranch().filter(isTranscriptEntry);
 		const streaming = view.isStreaming ? this.streamingMessage : undefined;
-		if (streaming) entries.push({
-			type: "message", id: "omp:copy-mode-streaming-reply", parentId: null,
-			timestamp: new Date(streaming.timestamp).toISOString(), message: structuredClone(streaming),
-		});
-		this.#copyMode = this.shell.overlays.show(() => TranscriptCopyMode({
-			entries,
-			provenance: uiProvenanceSuffix("features", "transcript-copy-mode", true),
-			replay: branch => this.createTranscriptReplica(branch, false),
-			kind: block => {
-				const entry = this.transcriptEntry(block);
-				if (entry?.kind === "assistant") return "assistant";
-				if (entry?.kind === "tool" || entry?.kind === "exec") return "tool";
-				if (entry?.kind === "message" && entry.message.role === "user") return "user";
-				return "other";
+		if (streaming)
+			entries.push({
+				type: "message",
+				id: "omp:copy-mode-streaming-reply",
+				parentId: null,
+				timestamp: new Date(streaming.timestamp).toISOString(),
+				message: structuredClone(streaming),
+			});
+		this.#copyMode = this.shell.overlays.show(
+			() =>
+				TranscriptCopyMode({
+					entries,
+					provenance: uiProvenanceSuffix("features", "transcript-copy-mode", true),
+					replay: branch => this.createTranscriptReplica(branch, false),
+					kind: block => {
+						const entry = this.transcriptEntry(block);
+						if (entry?.kind === "assistant") return "assistant";
+						if (entry?.kind === "tool" || entry?.kind === "exec") return "tool";
+						if (entry?.kind === "message" && entry.message.role === "user") return "user";
+						return "other";
+					},
+					size: () => this.shell.size(),
+					onYank: text => void copyToClipboard(text).catch(error => this.showError(String(error))),
+					onClose: () => this.closeTranscriptCopyMode(),
+				}),
+			{
+				onClose: () => {
+					this.#copyMode = undefined;
+				},
 			},
-			size: () => this.shell.size(),
-			onYank: text => void copyToClipboard(text).catch(error => this.showError(String(error))),
-			onClose: () => this.closeTranscriptCopyMode(),
-		}), { onClose: () => { this.#copyMode = undefined; } });
+		);
 		return true;
 	}
 
@@ -7503,7 +7552,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#teardownFailed = this.session.isDisposed;
 		this.showError(
 			this.#teardownFailed
-				? `Could not ${action} session: ${detail}\nPress ${actionKey("app.interrupt", this.keybindings)} again to exit without saving the session log.`
+				? `Could not ${action} session: ${detail}\nPress ${actionKey("app.agent.menu", this.keybindings)} and choose Force Shutdown to exit without saving the session log.`
 				: `Could not ${action} session: ${detail}`,
 		);
 	}
@@ -7891,7 +7940,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Defer command panels while the agent streams (previewed above the editor), mounting them at the next settle.
 	 * Tern has no append-only scrollback, so there they mount at once.
 	 */
-	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean }): void {
+	presentCommandOutput(
+		factory: () => JSXNode,
+		options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean },
+	): void {
 		if (!this.session.isStreaming || this.shell.native()) {
 			this.flushPendingCommandOutput();
 			this.present(factory, options);
@@ -7919,7 +7971,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.#pendingCommandOutput.slice(this.#pendingCommandOutputPreviewFrom).map(item => item.factory),
 			);
 			deferred.commands.set(this.#pendingCommandOutputCommands);
-			deferred.dismissKey.set(appInterruptKeys(this.keybindings)[0] ?? "escape");
+			deferred.dismissKey.set(this.keybindings.keysFor("app.navigation.dismiss")[0] ?? "escape");
 		});
 	}
 
@@ -8504,7 +8556,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#terminalDictationBusy(): boolean {
 		return (
 			this.#dictationStarting ||
-			(this.#sttController !== undefined && (this.#sttController.starting || this.#sttController.state !== "idle")) ||
+			(this.#sttController !== undefined &&
+				(this.#sttController.starting || this.#sttController.state !== "idle")) ||
 			(this.#xaiSttController !== undefined && this.#xaiSttController.state !== "idle")
 		);
 	}
@@ -8602,8 +8655,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			hosted: () => this.shell.host?.feature("hold") === true,
 			onStart: () => void this.#readySTTController()?.holdStart(target, this.#dictationCallbacks(target)),
 			onEnd: () => void this.#sttController?.holdEnd(),
-			onLatch: () =>
-				this.showStatus(translate("overlays.interactive_mode.dictation_latched"), { key: "dictation" }),
+			onLatch: () => this.showStatus(translate("overlays.interactive_mode.dictation_latched"), { key: "dictation" }),
 		};
 	}
 

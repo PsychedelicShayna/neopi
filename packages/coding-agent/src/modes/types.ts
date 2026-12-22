@@ -59,7 +59,11 @@ import type { SessionContext } from "../session/session-context";
 import type { SessionContinuation } from "../session/session-listing";
 import type { SessionManager } from "../session/session-manager";
 import type { CacheInvalidation } from "../session/transcript/cache-invalidation-marker";
-import type { BashExecutionMessage, EvalExecutionMessage, PythonExecutionMessage } from "../session/transcript/messages";
+import type {
+	BashExecutionMessage,
+	EvalExecutionMessage,
+	PythonExecutionMessage,
+} from "../session/transcript/messages";
 import type { ServedModelMismatch, ServedModelTracker } from "../session/transcript/served-model-marker";
 import type { TranscriptEntryLike } from "../session/transcript/transcript-entry";
 import type { DictationTarget } from "../stt";
@@ -848,7 +852,10 @@ export interface InteractiveModeContext {
 	 * push duplicate rows into terminal scrollback. The block is settled when mounted unless `live`
 	 * (output that still changes: settle it with `shell.transcript.settle` once final).
 	 */
-	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean }): void;
+	presentCommandOutput(
+		factory: () => JSXNode,
+		options?: BlockOptions & { readonly live?: boolean; readonly preview?: boolean },
+	): void;
 	/**
 	 * Mount an assistant reply wired to the view's display flags (thinking visibility, images,
 	 * charts, expansion, extension text/thinking renderers). `message` is omitted for the streaming
@@ -1223,6 +1230,7 @@ export interface InteractiveModeContext {
 	showAgentHub(options?: AgentHubOpenOptions): void;
 	showSpawn(launcher: AgentLauncher): Promise<SpawnDraft | undefined>;
 	showSpawnAssignment(): Promise<string | undefined>;
+	showAgentMenu(shutdown: () => void, restart: () => void, forceShutdown: () => void): void;
 	showIrcViewer(request?: IrcClientOpenRequest): void;
 	resetObserverRegistry(): void;
 

@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Merged upstream v19.8.6. Until they are restored, Ctrl+D on an empty composer ends the session instead of opening the Agent Menu, `/live` is upstream's version (NeoPi's own is `/neolive`), and hosting NeoProxy does not record per-member account drain.
+- Merged upstream v19.8.6. `/live` is upstream's version (NeoPi's own is `/neolive`), and until it is restored, hosting NeoProxy does not record per-member account drain.
 - Persona and live persona definitions migrate once to their owning scopes, including recovered sessions. Broken Markdown references remain editable and colliding Default ingest settings become named variants. Updates and rollback refuse builds that cannot read the new layout across profiles ([#1051](https://github.com/PsychedelicShayna/neopi/issues/1051)).
 - Ctrl+C cancels active work without clearing drafts or quitting (including pending asks, [#303](https://github.com/PsychedelicShayna/neopi/issues/303)); Esc navigates, Ctrl+D opens the Agent Menu from an empty startup or main composer, forward-deletes in a draft, or force-exits during committed teardown (including final process cleanup). Delete forward-deletes, and Alt+U redoes in Vim Normal mode ([#629](https://github.com/PsychedelicShayna/neopi/issues/629)). Ctrl+D still moves half a page down in Vim menus and pickers and forward-deletes in ordinary text fields.
 - Renamed the fork to NeoPi and its executable to `npi`; existing `.omp` configuration and provider compatibility remain unchanged.
