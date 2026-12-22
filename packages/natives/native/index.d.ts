@@ -652,6 +652,17 @@ export declare class LiveWebRtcPeer {
    */
   setMuted(muted: boolean): void
   /**
+   * Queue 16 kHz mono floating-point PCM for a `hostAudio` peer; false when
+   * muted or when the queue dropped it.
+   */
+  pushAudio(samples: Float32Array): boolean
+  /** Silence the speaker without muting the microphone. */
+  setOutputSuppressed(suppressed: boolean): void
+  /** Send one client event as `oai-events` data-channel text. */
+  sendEvent(payload: string): Promise<void>
+  /** Queued speaker backlog and queued audio skipped to cut latency. */
+  playbackQueueStats(): PlaybackQueueStats
+  /**
    * Audio diagnostics for this call. Safe before start, during the call,
    * and after close, where counters hold their final values.
    */
@@ -4176,6 +4187,11 @@ export interface LiveWebRtcPeerOptions {
    * Default true.
    */
   autoGain?: boolean
+  /**
+   * Take microphone audio from `pushAudio` instead of opening a microphone.
+   * Default false.
+   */
+  hostAudio?: boolean
 }
 
 /**
@@ -4684,6 +4700,17 @@ export interface PipeStreamLines {
   partial: boolean
   open: boolean
   binary: boolean
+}
+
+/**
+ * Speaker backlog still waiting to play, and queued audio already skipped to
+ * cut latency.
+ */
+export interface PlaybackQueueStats {
+  /** Milliseconds of audio still queued for the speaker. */
+  queuedMs: number
+  /** Milliseconds of queued audio skipped so playback could catch up. */
+  droppedMs: number
 }
 
 export interface PointerOptions {

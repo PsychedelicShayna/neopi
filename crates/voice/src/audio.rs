@@ -111,6 +111,11 @@ impl PlaybackState {
 		self.trimmed.load(Ordering::Relaxed)
 	}
 
+	/// Samples written but not yet taken by the renderer.
+	pub fn queued_samples(&self) -> usize {
+		self.queued.load(Ordering::Relaxed)
+	}
+
 	/// Peak number of samples queued ahead of the renderer.
 	pub fn max_queued_samples(&self) -> usize {
 		self.max_queued.load(Ordering::Relaxed)

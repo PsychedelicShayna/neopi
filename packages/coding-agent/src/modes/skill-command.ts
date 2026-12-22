@@ -55,6 +55,10 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: DroppedPrompt["followUps"];
+	/** Reserved session entry id for the skill's message (see `PromptOptions.entryId`). */
+	entryId?: string;
+	/** Without `queueOnly`: called once the session admits the skill prompt. */
+	onPromptAdmitted?: () => void;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -195,6 +199,8 @@ export async function invokeSkillCommandFromText(
 			: {
 					...built.options,
 					followUps: options?.followUps,
+					entryId: options?.entryId,
+					onPromptAdmitted: options?.onPromptAdmitted,
 				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {

@@ -13823,8 +13823,9 @@ func (c Commands) SetSubagentModel(ctx context.Context, p SetSubagentModelComman
 
 // LiveStartCommand holds the parameters of "live_start".
 type LiveStartCommand struct {
-	Voice        *string `json:"voice,omitempty"`
-	Instructions *string `json:"instructions,omitempty"`
+	Engine       *LiveStartCommandEngine `json:"engine,omitempty"`
+	Voice        *string                 `json:"voice,omitempty"`
+	Instructions *string                 `json:"instructions,omitempty"`
 }
 
 // LiveStart sends "live_start": Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.
@@ -13834,11 +13835,32 @@ func (c Commands) LiveStart(ctx context.Context, p LiveStartCommand) (*string, e
 	return out.Voice, err
 }
 
+type LiveStartCommandEngine string
+
+const (
+	LiveStartCommandEngineLive    LiveStartCommandEngine = "live"
+	LiveStartCommandEngineNeolive LiveStartCommandEngine = "neolive"
+)
+
+func (v *LiveStartCommandEngine) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LiveStartCommandEngine")
+	if err != nil {
+		return err
+	}
+	switch value := LiveStartCommandEngine(s); value {
+	case LiveStartCommandEngineLive, LiveStartCommandEngineNeolive:
+		*v = value
+		return nil
+	}
+	return unknownValue("LiveStartCommandEngine", s)
+}
+
 // LiveConnectCommand holds the parameters of "live_connect".
 type LiveConnectCommand struct {
-	SdpOffer     string  `json:"sdpOffer"`
-	Voice        *string `json:"voice,omitempty"`
-	Instructions *string `json:"instructions,omitempty"`
+	SdpOffer     string                    `json:"sdpOffer"`
+	Engine       *LiveConnectCommandEngine `json:"engine,omitempty"`
+	Voice        *string                   `json:"voice,omitempty"`
+	Instructions *string                   `json:"instructions,omitempty"`
 }
 
 // LiveConnect sends "live_connect": Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.
@@ -13846,6 +13868,26 @@ func (c Commands) LiveConnect(ctx context.Context, p LiveConnectCommand) (LiveCo
 	var out LiveConnectResult
 	err := c.call(ctx, "live_connect", p, 0, &out)
 	return out, err
+}
+
+type LiveConnectCommandEngine string
+
+const (
+	LiveConnectCommandEngineLive    LiveConnectCommandEngine = "live"
+	LiveConnectCommandEngineNeolive LiveConnectCommandEngine = "neolive"
+)
+
+func (v *LiveConnectCommandEngine) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LiveConnectCommandEngine")
+	if err != nil {
+		return err
+	}
+	switch value := LiveConnectCommandEngine(s); value {
+	case LiveConnectCommandEngineLive, LiveConnectCommandEngineNeolive:
+		*v = value
+		return nil
+	}
+	return unknownValue("LiveConnectCommandEngine", s)
 }
 
 // LiveStop sends "live_stop": Stop the live voice session, if any.

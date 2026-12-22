@@ -278,9 +278,13 @@ import { SidePanelController } from "./controllers/side-panel-controller";
 import { AgentsSection } from "./side-panel/agents-section";
 import { IrcSection } from "./side-panel/irc-section";
 import { TodoSection } from "./side-panel/todo-section";
+import { LiveCommandController } from "./controllers/live-command-controller";
 import {
-	LiveCommandController,
-} from "./controllers/live-command-controller";
+	type LiveInputDestination,
+	type LiveSubmitRoute,
+	NeoLiveCommandController,
+} from "./controllers/neolive-command-controller";
+import type { LiveEngine, RpcLiveControl } from "./rpc/rpc-live";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { type MenuHost, type MenuKind, SelectorController } from "./controllers/selector-controller";
@@ -723,6 +727,17 @@ export function computeFigureMaxRows(terminalRows: number): number {
 	return figureMaxRows(terminalRows - EDITOR_MIN_RENDERED_ROWS);
 }
 
+const LIVE_DESTINATION_LABELS: Record<LiveInputDestination, string> = {
+	get primary() {
+		return translate("overlays.interactive_mode.main_agent");
+	},
+	get voice() {
+		return translate("overlays.interactive_mode.voice_agent");
+	},
+	get both() {
+		return translate("overlays.interactive_mode.main_voice_agents");
+	},
+};
 const CLOSE_CANCELLED = Symbol("operator cancelled close");
 
 type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
@@ -1598,6 +1613,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #commandController: CommandController;
 	readonly #todoCommandController: TodoCommandController;
 	readonly #liveCommandController: LiveCommandController;
+	readonly #neoLiveCommandController: NeoLiveCommandController;
 	readonly #issueCommandController: IssueCommandController;
 	readonly #chroniclerConsent = new Map<string, Promise<boolean>>();
 	readonly replMode = new ReplMode();
@@ -2204,6 +2220,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#commandController = new CommandController(this);
 		this.#todoCommandController = new TodoCommandController(this);
 		this.#liveCommandController = new LiveCommandController(this);
+		this.#neoLiveCommandController = new NeoLiveCommandController(this);
 		this.#issueCommandController = new IssueCommandController(this);
 		this.#selectorController = new SelectorController(this);
 		this.#focusController = new SessionFocusController(this);
@@ -3094,7 +3111,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
 			await this.#eventAudio?.command("off");
-			await this.#liveCommandController.stop();
+			await this.#stopLiveCalls();
 			await this.#quiesceVibeForSessionSwitch();
 		});
 		this.session.setSessionSwitchReconciler?.(() => this.#reconcileModeFromSession({ preserveActiveGoal: true }));
@@ -3295,6 +3312,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.composer.setDisableSubmit(false);
 		const controlHost = controlHostFor(this.session);
 		if (controlHost) {
+			const bridge = this.#liveControl();
+			controlHost.liveBridge = bridge;
+			this.#eventBusUnsubscribers.push(() => {
+				if (controlHost.liveBridge === bridge) controlHost.liveBridge = undefined;
+			});
 			this.#eventBusUnsubscribers.push(
 				attachTuiPresenter(controlHost, {
 					session: this.session,
@@ -4148,6 +4170,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
+			entryId?: string;
 			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
@@ -4162,6 +4185,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
+			entryId: input.entryId,
 			followUps: input.followUps,
 			cancelled: false,
 			started: false,
@@ -4196,6 +4220,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const preserveDraft = this.#pendingSubmissionPreservesDraft;
 
 		submission.cancelled = true;
+		this.sessionManager.releaseEntryId(submission.entryId);
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
@@ -7327,6 +7352,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#localVoice = undefined;
 		this.#syncWakeListener = undefined;
 		this.#liveCommandController.dispose();
+		this.#neoLiveCommandController.dispose();
 		this.#clearJudgmentBatchProgress();
 		this.hud.progress.downloads.dispose();
 		this.hud.modelCycle.clear();
@@ -7500,7 +7526,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		try {
 			await this.session.abort();
-			await this.#liveCommandController.stop();
+			await this.#stopLiveCalls();
 		} catch (err) {
 			this.showWarning(errorMessage(err));
 		}
@@ -7630,7 +7656,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#recorder?.stop();
 			this.#recorder = undefined;
 			await this.collabController.shutdown("host exited");
-			await this.#liveCommandController.stop();
+			await this.#stopLiveCalls();
 			await this.#disposeSideRequests();
 			this.#focusController.dispose();
 
@@ -8701,31 +8727,111 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	/** Why live mode cannot start right now, or `undefined` when it can. */
-	#liveStartBlocker(): string | undefined {
-		return this.#dictationStarting || (this.#sttController && this.#sttController.state !== "idle")
-			? "Finish the current speech-to-text capture before starting live mode."
-			: undefined;
+	/** Why `engine` cannot start a call right now, or `undefined` when it can. One call runs at a time. */
+	#liveStartBlocker(engine: LiveEngine): string | undefined {
+		if (engine === "live" ? this.#neoLiveCommandController.active : this.#liveCommandController.active)
+			return translate("overlays.interactive_mode.other_live_running", {
+				running: engine === "live" ? "/neolive" : "/live",
+				requested: `/${engine}`,
+			});
+		if (this.localVoiceActive) return translate("overlays.interactive_mode.disable_voice_for_live");
+		if (this.#terminalDictationBusy()) return translate("overlays.interactive_mode.finish_stt_for_live");
+		if (controlHostFor(this.session)?.dictationActive)
+			return translate("overlays.interactive_mode.client_recording_period");
+		return undefined;
 	}
 
-	/** Start or stop the realtime voice surface. */
-	async handleLiveCommand(): Promise<void> {
-		if (this.liveCallActive) return this.#liveCommandController.stop();
-		const blocker = this.#liveStartBlocker();
+	#liveController(engine: LiveEngine): LiveCommandController | NeoLiveCommandController {
+		return engine === "live" ? this.#liveCommandController : this.#neoLiveCommandController;
+	}
+
+	/** The controller of the running call; `/live`'s when none runs. */
+	#runningLiveController(): LiveCommandController | NeoLiveCommandController {
+		return this.#liveController(this.neoLiveActive ? "neolive" : "live");
+	}
+
+	async #stopLiveCalls(): Promise<void> {
+		await this.#liveCommandController.stop();
+		await this.#neoLiveCommandController.stop();
+	}
+
+	/** Remote control of this terminal's calls: `live_*` commands drive the same call the user sees. */
+	#liveControl(): RpcLiveControl {
+		const running = () => this.#runningLiveController();
+		return {
+			get active() {
+				return running().active;
+			},
+			start: async options => {
+				const engine = options?.engine ?? "live";
+				const blocker = this.#liveStartBlocker(engine);
+				if (blocker) throw new Error(blocker);
+				return this.#liveController(engine).start(options);
+			},
+			stop: () => running().stop(),
+			setMuted: muted => running().setMuted(muted),
+		};
+	}
+
+	async #toggleLiveCall(engine: LiveEngine): Promise<void> {
+		const controller = this.#liveController(engine);
+		if (controller.active) return controller.stop();
+		const blocker = this.#liveStartBlocker(engine);
 		if (blocker) {
 			this.showWarning(blocker);
 			return;
 		}
-		await this.#liveCommandController.handleCommand();
+		await controller.handleCommand();
+	}
+
+	/** Start or stop the realtime voice surface. */
+	handleLiveCommand(): Promise<void> {
+		return this.#toggleLiveCall("live");
+	}
+
+	handleNeoLiveCommand(): Promise<void> {
+		return this.#toggleLiveCall("neolive");
+	}
+
+	async handleLiveMute(): Promise<void> {
+		await this.#runningLiveController().toggleMute();
+	}
+
+	handleLiveDestinationCycle(): void {
+		const destination = this.#neoLiveCommandController.cycleDestination();
+		if (destination)
+			this.showStatus(
+				translate("overlays.interactive_mode.live_input", { value: LIVE_DESTINATION_LABELS[destination] }),
+			);
 	}
 
 	get liveCallActive(): boolean {
-		return this.#liveCommandController.active;
+		return this.#liveCommandController.active || this.#neoLiveCommandController.active;
+	}
+
+	get neoLiveActive(): boolean {
+		return this.#neoLiveCommandController.active;
+	}
+
+	routeLiveSubmit(text: string, options: { hasImages: boolean }): LiveSubmitRoute {
+		return this.#neoLiveCommandController.routeSubmit(text, options);
+	}
+
+	discardLiveSpeech(): boolean {
+		return this.#neoLiveCommandController.discardSpeech();
+	}
+
+	shareLiveSubmit(entryId: string): void {
+		this.#neoLiveCommandController.shareSubmit(entryId);
+	}
+
+	noteLiveComposerActivity(): void {
+		this.#neoLiveCommandController.noteComposerActivity();
 	}
 
 	/** Start a live session whose audio runs on an extension's own WebRTC peer. */
 	async startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession> {
-		const blocker = this.#liveStartBlocker();
+		const blocker = this.#liveStartBlocker("live");
 		if (blocker) throw new Error(blocker);
 		return await this.#liveCommandController.startRemote(options);
 	}

@@ -3105,6 +3105,7 @@ export interface SetSubagentModelResult {
 }
 
 export interface LiveStartParams {
+	engine?: "live" | "neolive";
 	voice?: string;
 	instructions?: string;
 }
@@ -3115,6 +3116,7 @@ export interface LiveStartResult {
 
 export interface LiveConnectParams {
 	sdpOffer: string;
+	engine?: "live" | "neolive";
 	voice?: string;
 	instructions?: string;
 }

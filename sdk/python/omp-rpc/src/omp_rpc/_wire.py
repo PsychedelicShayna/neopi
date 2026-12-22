@@ -6464,19 +6464,23 @@ class WireClient:
             params["modelId"] = model_id
         return parse_set_subagent_model_result(self._command("set_subagent_model", params), "set_subagent_model")
 
-    def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
+    def live_start(self, *, engine: Literal["live", "neolive"] | None = None, voice: str | None = None, instructions: str | None = None) -> str:
         """Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used."""
         params: dict[str, object] = {}
+        if engine is not None:
+            params["engine"] = engine
         if voice is not None:
             params["voice"] = voice
         if instructions is not None:
             params["instructions"] = instructions
         return required(expect_object(self._command("live_start", params), "live_start"), "voice", decode_str, "live_start")
 
-    def live_connect(self, sdp_offer: str, *, voice: str | None = None, instructions: str | None = None) -> LiveConnectResult:
+    def live_connect(self, sdp_offer: str, *, engine: Literal["live", "neolive"] | None = None, voice: str | None = None, instructions: str | None = None) -> LiveConnectResult:
         """Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer."""
         params: dict[str, object] = {}
         params["sdpOffer"] = sdp_offer
+        if engine is not None:
+            params["engine"] = engine
         if voice is not None:
             params["voice"] = voice
         if instructions is not None:

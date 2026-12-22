@@ -137,6 +137,7 @@ import {
 } from "./autocomplete";
 import type { VimMode } from "./vim";
 import { type Addressee, type DraftAddress, draftAddress } from "./address";
+import { SpeechDraft, type SpeechSpan } from "./speech-draft";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
@@ -492,7 +493,8 @@ export class Composer {
 	readonly #cursor: Signal<number>;
 	#revision = 0;
 
-	readonly #history = new UndoHistory();
+	readonly #speech = new SpeechDraft();
+	readonly #history = new UndoHistory(current => this.#undoSpeechPreview(current));
 	#typingAt = -1;
 	#typedBlank = false;
 	/** The space a Tab word accept just added, ending at `at` in draft `revision`; the next typed grapheme settles it ({@link #settleSpace}). */
@@ -511,7 +513,9 @@ export class Composer {
 	readonly #vimEdits = new Map<number, DraftState>();
 	#persistHistory: ((text: string) => void) | undefined;
 	/** The last submission handed to the app's {@link onSubmit}: its recall entry waits for {@link addToHistory}. */
-	#submitted: { readonly entry: HistoryEntry; readonly sent: string } | undefined;
+	#submitted:
+		| { readonly entry: HistoryEntry; readonly sent: string; readonly speech: readonly SpeechSpan[] | undefined }
+		| undefined;
 	#linkResolver: ImageLinkResolver | undefined;
 	/** The draft's atoms and attachments came from a recalled entry: recalling a plain entry clears them. */
 	#recalledState = false;
@@ -810,8 +814,8 @@ export class Composer {
 	}
 
 	#stepHistory(direction: "undo" | "redo"): void {
-		// A speech preview must never become an undo or redo snapshot.
-		if (this.#volatile.peek()) return;
+		// Undo discards a speech preview; redo must not save one as a step to return to.
+		if (direction === "redo" && this.#speech.previewing) return;
 		const snapshot = this.#history[direction](this.#snapshot());
 		if (!snapshot) return;
 		this.field.fieldSelection!.anchor = null;
@@ -862,8 +866,9 @@ export class Composer {
 
 	#change(from: number, to: number, insert: string, cursor: number, kind: EditKind): void {
 		const before = this.#snapshot();
-		const result = this.#document.peek().applyEdit(from, to, insert, cursor);
-		this.#commitEdit(result.document, result.cursor, kind, before, insert, from);
+		const document = this.#document.peek();
+		const result = document.applyEdit(from, to, insert, cursor);
+		this.#commitEdit(result.document, result.cursor, kind, before, insert, from, document.snapRange(from, to));
 	}
 
 	/** Replace only the text the string-based caller changed, leaving unrelated atoms alone. */
@@ -884,9 +889,12 @@ export class Composer {
 		before = this.#snapshot(),
 		insert = "",
 		from = before.cursor,
+		/** The range of the old text this edit replaced, when the caller knows it. */
+		replaced = { from: 0, to: before.text.length },
 	): void {
 		const changed = document !== before.document;
 		cursor = document.clampCursor(cursor, before.cursor);
+		this.#speech.edit(before.text, document.text, replaced.from, replaced.to, cursor);
 		if (kind === "type" || kind === "edit") {
 			// Each blank is its own undo step; adjacent nonblank graphemes form a word.
 			const blank = /^\s+$/.test(insert);
@@ -1809,35 +1817,99 @@ export class Composer {
 
 	// ─── Dictation target ───────────────────────────────────────────────────
 
-	readonly #volatile = signal<{ from: number; text: string } | undefined>(undefined);
 	readonly #chainLocked = signal(false);
 	get chainLocked(): boolean { return this.#chainLocked(); }
 	set chainLocked(value: boolean) { this.#chainLocked.set(value); }
 	readonly #caretGlyph = signal<string | undefined>(undefined);
 
-	/** Show not-yet-final dictated `text` at the caret (replacing the previous volatile text). */
+	/** Show not-yet-final speech `text` at the caret; replaceable until the user edits around or deletes it. */
 	setVolatileText(text: string): void {
-		const current = this.#volatile.peek();
-		const from = current?.from ?? this.#cursor();
-		const to = current ? current.from + current.text.length : from;
-		this.#change(from, to, text, from + text.length, "history");
-		this.#volatile.set({ from, text });
+		this.#writeSpeech(text, false);
 	}
 
 	clearVolatileText(): void {
-		const current = this.#volatile.peek();
-		if (!current) return;
-		this.#change(current.from, current.from + current.text.length, "", current.from, "history");
-		this.#volatile.set(undefined);
+		if (this.chainLocked) return;
+		const preview = this.#speech.clear(this.#text(), this.#cursor());
+		if (preview) this.#change(preview.start, preview.end, "", preview.start, "history");
 	}
 
-	/** Replace the volatile text with final `text` (one undo step). */
-	commitVolatileText(text: string): void {
-		const current = this.#volatile.peek();
-		const from = current?.from ?? this.#cursor();
-		if (current) this.#change(from, from + current.text.length, "", from, "history");
-		this.#volatile.set(undefined);
-		this.#change(from, from, text, from + text.length, "edit");
+	/** Replace the preview with final `text` (one undo step). Returns the utterance's id for {@link removeUtterances}. */
+	commitVolatileText(text: string): number | undefined {
+		return this.#writeSpeech(text, true);
+	}
+
+	#writeSpeech(text: string, final: boolean): number | undefined {
+		if (this.chainLocked) return undefined;
+		let cursor = this.#cursor();
+		if (this.#historyIndex !== -1) {
+			// Speech makes a recalled prompt the draft. Up leaves the caret at a tall one's top: speak at its end.
+			this.#historyIndex = -1;
+			this.#historyDraft = null;
+			if (cursor === 0) cursor = this.#text().length;
+		}
+		return batch(() =>
+			this.#speech.write(text, final, this.#text(), cursor, (edit, undo) => {
+				this.#change(edit.from, edit.to, edit.text, edit.cursor, undo ? "edit" : "history");
+			}),
+		);
+	}
+
+	#undoSpeechPreview(current: VimSnapshot): VimSnapshot | undefined {
+		const undone = this.#speech.undoPreview(current.text);
+		if (!undone) return undefined;
+		const { cursor } = undone;
+		const document = (current.document ?? new AtomDocument(current.text)).applyEdit(
+			cursor,
+			cursor + current.text.length - undone.text.length,
+			"",
+			cursor,
+		).document;
+		return { ...current, text: document.text, cursor, document };
+	}
+
+	/**
+	 * The draft without spoken utterances `ids` and media chips, as a voice handoff may send it.
+	 * Its `receipt` names the captured text for {@link removeUtterances} once the handoff is accepted.
+	 */
+	captureTextWithoutUtterances(ids: readonly number[]): { text: string; receipt: number; excludedIds: number[] } {
+		const text = this.#text();
+		const media = this.chips().filter(chip => chip.data.type !== "paste");
+		return this.#speech.capture(text, ids, media.map(chip => text.slice(chip.from, chip.to)));
+	}
+
+	/** `text` captured from this draft, with its chips replaced by what they stand for. */
+	expandText(text: string): string {
+		const document = this.#document();
+		let out = "";
+		let from = 0;
+		for (const atom of document.atoms) {
+			const label = document.text.slice(atom.from, atom.to);
+			const at = text.indexOf(label, from);
+			if (at === -1) continue;
+			out += text.slice(from, at) + richTextToLlmText([atom.data]);
+			from = at + label.length;
+		}
+		return out + text.slice(from);
+	}
+
+	/** Remove unchanged utterances or captured text `ids` (one undo step); returns how many were still there. */
+	removeUtterances(ids: readonly number[]): number {
+		const result = this.#speech.remove(this.#text(), this.#cursor(), ids);
+		if (!result) return 0;
+		const before = this.#snapshot();
+		let document = this.#document.peek();
+		for (const { start, end } of result.removed) document = document.applyEdit(start, end, "", start).document;
+		// Not `#commitEdit`: `remove` already moved the surviving utterances by the exact ranges.
+		this.#history.push(before);
+		this.#typingAt = this.#historyIndex = -1;
+		this.#closeCompletion();
+		this.#revision++;
+		batch(() => {
+			this.#document.set(document);
+			this.#cursor.set(result.cursor);
+		});
+		this.#vim?.edited(before);
+		return result.count;
 	}
 
 	/** Delete `count` UTF-16 units before the caret. */
@@ -2098,6 +2170,7 @@ export class Composer {
 	}
 
 	#resetDraft(): void {
+		this.#speech.reset();
 		this.#jump = undefined;
 		this.#history.clear();
 		this.#typingAt = -1;
@@ -2121,6 +2194,21 @@ export class Composer {
 		});
 		// Every prompt starts in Vim's start mode.
 		this.#vim?.begin();
+	}
+
+	/**
+	 * Put the last submitted draft back as it was, chips and spoken ranges included. False when
+	 * nothing submitted is left to restore.
+	 */
+	restoreSubmittedDraft(): boolean {
+		const state = this.#submitted?.entry.state;
+		if (currentDetachedDraft() || !state) return false;
+		const speech = this.#submitted?.speech;
+		batch(() => {
+			this.#restoreState(state, state.document.text.length);
+			this.#speech.restore(speech);
+		});
+		return true;
 	}
 
 	/** Load history entry `index` (−1: the draft browsing started from). Up opens a tall entry at its top. */
@@ -2675,6 +2763,7 @@ export class Composer {
 
 	/** Apply an edit from the field; false when the draft did not take it. */
 	#onEdit(event: TextEdit): boolean {
+		if (this.chainLocked) return true;
 		this.#jump = undefined;
 		const text = this.#text();
 		if (event.len !== text.length) return false;
@@ -3027,6 +3116,8 @@ export class Composer {
 			this.onSubmit?.(draft.text, this.richText());
 			return;
 		}
+		// A chain owns the draft until its rewrite lands.
+		if (this.chainLocked) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -3044,7 +3135,7 @@ export class Composer {
 		}
 		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
-		if (this.onSubmit) this.#submitted = { entry, sent: text };
+		if (this.onSubmit) this.#submitted = { entry, sent: text, speech: this.#speech.snapshot() };
 		else {
 			const plain = richTextToPlainCopy(richText).trim();
 			if (plain) this.#persistHistory?.(plain);

@@ -139,6 +139,27 @@ impl MicPipeline {
 		self.levels.output_samples += samples.len();
 	}
 
+	/// Report the speaker level once a window of it has played, without waiting
+	/// for captured audio. For host-fed calls: the host gates its own echo on
+	/// this level, and sends nothing while it does.
+	pub(super) fn report_speaker(&mut self, levels: impl FnOnce(f64, f64)) {
+		if self.levels.output_samples < LEVEL_SAMPLES {
+			return;
+		}
+		let rms = |sum: f64, count: usize| {
+			if count == 0 {
+				0.0
+			} else {
+				(sum / count as f64).sqrt()
+			}
+		};
+		levels(
+			rms(self.levels.input_square_sum, self.levels.input_samples),
+			rms(self.levels.output_square_sum, self.levels.output_samples),
+		);
+		self.levels = LevelWindow::default();
+	}
+
 	/// The capture stream broke (gap, overflow, device change): restart
 	/// adaptation and drop the partial frame.
 	pub(super) fn reset(&mut self) {
@@ -227,6 +248,8 @@ pub(super) struct MicWorker {
 	pub(super) reference:       SampleSource,
 	/// Echo path delay hint: speaker plus microphone device buffering.
 	pub(super) delay_ms:        i32,
+	/// Report speaker levels independently of capture (host-fed calls).
+	pub(super) report_speaker:  bool,
 	pub(super) packets:         flume::Sender<Bytes>,
 	pub(super) core:            Weak<LivePeerCore>,
 	pub(super) stats:           Arc<LiveStatsShared>,
@@ -240,6 +263,13 @@ impl MicWorker {
 		while !self.stop.load(Ordering::Acquire) {
 			let pipeline = &mut self.pipeline;
 			self.reference.drain(|samples| pipeline.render(samples));
+			if self.report_speaker {
+				pipeline.report_speaker(|input, output| {
+					if let Some(core) = self.core.upgrade() {
+						core.report_levels(input, output);
+					}
+				});
+			}
 			let mut failure = None;
 			let received = self.capture.recv_timeout(WORKER_POLL, |samples| {
 				let now = Instant::now();
@@ -287,6 +317,25 @@ mod tests {
 	use opus::Decoder;
 
 	use super::*;
+
+	#[test]
+	fn speaker_level_is_reported_without_captured_audio() {
+		let mut pipeline = MicPipeline::new(
+			AudioProcessing::default(),
+			Arc::new(AtomicBool::new(false)),
+			MicDumps::default(),
+		)
+		.expect("pipeline builds");
+		let mut reports = Vec::new();
+		pipeline.render(&vec![0.5; LEVEL_SAMPLES / 2]);
+		pipeline.report_speaker(|input, output| reports.push((input, output)));
+		assert!(reports.is_empty(), "half a window is not a report");
+		pipeline.render(&vec![0.5; LEVEL_SAMPLES / 2]);
+		pipeline.report_speaker(|input, output| reports.push((input, output)));
+		assert_eq!(reports, [(0.0, 0.5)]);
+		pipeline.report_speaker(|input, output| reports.push((input, output)));
+		assert_eq!(reports.len(), 1, "a reported window is not repeated");
+	}
 
 	#[test]
 	fn muted_microphone_sends_silence() {

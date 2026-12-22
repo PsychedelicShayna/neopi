@@ -750,18 +750,55 @@ export class InputController {
 		onForwarded: (forwarded: boolean) => void,
 		onError?: () => void,
 		audios?: AudioContent[],
+		entryId?: string,
 	): Promise<void> {
+		const live = this.#liveDispatch(entryId);
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, commandActor: controlOperationActor(undefined) }),
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, commandActor: controlOperationActor(undefined), ...live.options }),
 				{ imageCount: images?.length ?? 0, richText },
 			);
+			live.settle(forwarded);
 			onForwarded(forwarded);
 		} catch (error) {
+			live.settle(false);
 			this.#restoreFailedSubmission(richText ?? text, images, imageLinks, error);
 			onError?.();
 		}
+	}
+
+	/**
+	 * Reserve the session entry id of a message about to reach the main agent and share it with the
+	 * `/neolive` voice agent, which speaks that message's answer when the destination is `both`.
+	 */
+	#reserveLiveEntryId(): string {
+		const entryId = this.ctx.sessionManager.reserveEntryId();
+		this.ctx.shareLiveSubmit(entryId);
+		return entryId;
+	}
+
+	/**
+	 * Prompt options carrying a reserved entry id, and its settlement: the id is released unless the
+	 * session admitted the message and forwarded it. Empty without an id.
+	 */
+	#liveDispatch(entryId: string | undefined): {
+		options: { entryId?: string; onPromptAdmitted?: () => void };
+		settle(forwarded: boolean): void;
+	} {
+		if (entryId === undefined) return { options: {}, settle: () => {} };
+		let admitted = false;
+		return {
+			options: {
+				entryId,
+				onPromptAdmitted: () => {
+					admitted = true;
+				},
+			},
+			settle: forwarded => {
+				if (!admitted || !forwarded) this.ctx.sessionManager.releaseEntryId(entryId);
+			},
+		};
 	}
 
 	/**
@@ -1067,7 +1104,10 @@ export class InputController {
 			["app.ask.hide", () => { if (!this.ctx.toggleAskHidden()) this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting")); }],
 			["app.ask.cancel", () => { if (!this.ctx.cancelAsk()) this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting")); }],
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
-			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
+			["app.live.toggle", () => this.#toggleLiveCall()],
+			["app.neolive.toggle", () => void this.ctx.handleNeoLiveCommand()],
+			["app.live.mute", () => void this.ctx.handleLiveMute()],
+			["app.live.destination.cycle", () => this.ctx.handleLiveDestinationCycle()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
@@ -1076,6 +1116,11 @@ export class InputController {
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
 		return key.kind === "release" ? undefined : this.#extensionShortcuts.get(key.id);
+	}
+
+	/** The live key ends whichever call is running, else starts `/live`. */
+	#toggleLiveCall(): void {
+		void (this.ctx.neoLiveActive ? this.ctx.handleNeoLiveCommand() : this.ctx.handleLiveCommand());
 	}
 
 	/** Vim keeps Esc while it means "leave Insert/Visual mode"; a quiet Normal mode gives it back. */
@@ -1557,6 +1602,7 @@ export class InputController {
 		const wasComposing = (this.#draftText ?? "").trim() !== "";
 		const wasExcluded = excludedShellRun(this.#draftText ?? "");
 		this.#draftText = text;
+		if (this.ctx.neoLiveActive) this.ctx.noteLiveComposerActivity();
 		// Typing signals an imminent turn; refresh the API connection now so
 		// the handshake overlaps composition instead of delaying the send.
 		if (text) this.ctx.session.prewarmModelConnection();
@@ -1700,7 +1746,16 @@ export class InputController {
 				void this.ctx.handleDictationToggle();
 				return true;
 			case "app.live.toggle":
-				void this.ctx.handleLiveCommand();
+				this.#toggleLiveCall();
+				return true;
+			case "app.neolive.toggle":
+				void this.ctx.handleNeoLiveCommand();
+				return true;
+			case "app.live.mute":
+				void this.ctx.handleLiveMute();
+				return true;
+			case "app.live.destination.cycle":
+				this.ctx.handleLiveDestinationCycle();
 				return true;
 			case "app.sidebar.toggle":
 				this.ctx.sidePanel.toggleFocus();
@@ -2188,7 +2243,24 @@ export class InputController {
 				return;
 			}
 			const inputAudios = captured.audios;
+			const audioLinks = [...this.ctx.composer.pendingAudioLinks];
 			this.#dropSubmittedPending(submittedImages, submittedAudios);
+			// Sending the draft is the user's own handoff of the speech in it. A voice handoff that took
+			// that speech at this very moment holds the submit, or the request would go out twice.
+			const neoLive = !detached && this.ctx.neoLiveActive;
+			const holdDraft = () => {
+				const composer = this.ctx.composer;
+				if (!composer.restoreSubmittedDraft())
+					restoreDetachedDraft(composer, captured.richText ?? captured.text, submittedImages, captured.imageLinks);
+				composer.pendingAudios.push(...submittedAudios);
+				composer.pendingAudioLinks.push(...audioLinks);
+				this.ctx.showStatus(translate("overlays.input_controller.voice_handoff_hold"));
+			};
+			const claimSpeech = (): boolean => {
+				if (!neoLive || this.ctx.discardLiveSpeech()) return true;
+				holdDraft();
+				return false;
+			};
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
@@ -2217,6 +2289,7 @@ export class InputController {
 			// A `/btw` note the composer talks to takes plain drafts as its follow-ups (an empty
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
+				if (!claimSpeech()) return;
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -2231,6 +2304,7 @@ export class InputController {
 			// Enter does nothing); commands and shell drafts run as usual.
 			if (this.ctx.tangentFocus !== undefined && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (!text && !hasPendingImages && !richText?.length) return;
+				if (!claimSpeech()) return;
 				this.#clearDraft(text, richText);
 				try {
 					await this.ctx.submitTangentMessage(text, inputImages, richText);
@@ -2251,6 +2325,7 @@ export class InputController {
 					this.ctx.composer.addressTo(address.id);
 					return;
 				}
+				if (!claimSpeech()) return;
 				this.#clearDraft(text, richText);
 				try {
 					const first = richText?.[0];
@@ -2271,6 +2346,7 @@ export class InputController {
 			// compaction queueing) is main-session-only. A tool-approval dialog
 			// owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
+				if (!claimSpeech()) return;
 				await this.#submitToFocusedSession(text, "steer", richText, inputImages, inputImageLinks);
 				return;
 			}
@@ -2309,6 +2385,24 @@ export class InputController {
 					}
 				}
 				return;
+			}
+
+			// A `/neolive` call: Enter may address the voice agent instead of, or alongside, the main agent.
+			// Commands stay with the harness, and attachments always reach the main agent.
+			if (neoLive) {
+				if (text.startsWith("/") || isCommandDraft(text, richText)) {
+					if (!claimSpeech()) return;
+				} else {
+					const route = this.ctx.routeLiveSubmit(text, { hasImages: hasPendingImages });
+					if (route === "held") {
+						holdDraft();
+						return;
+					}
+					if (route === "voice") {
+						this.#clearDraft(text, richText);
+						return;
+					}
+				}
 			}
 
 			const runner = this.ctx.session.extensionRunner;
@@ -2482,7 +2576,10 @@ export class InputController {
 					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, { richText })) {
+				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
+						richText,
+						entryId: neoLive ? this.#reserveLiveEntryId() : undefined,
+					})) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -2633,6 +2730,7 @@ export class InputController {
 					},
 					undefined,
 					inputAudios,
+					neoLive ? this.#reserveLiveEntryId() : undefined,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -2660,7 +2758,7 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer" },
+					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer", entryId: neoLive ? this.#reserveLiveEntryId() : undefined },
 					{ clearEditor: false },
 				);
 				submission.commandActor = controlOperationActor(undefined);
@@ -2689,6 +2787,7 @@ export class InputController {
 					},
 					parkLoop,
 					inputAudios,
+					neoLive ? this.#reserveLiveEntryId() : undefined,
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
@@ -3296,11 +3395,15 @@ export class InputController {
 		streamingBehavior: "steer" | "followUp",
 		images?: ImageContent[],
 		imageLinks?: (string | undefined)[],
-		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean },
+		options?: { richText?: readonly RichTextPart[]; preserveDraft?: boolean; entryId?: string },
 	): Promise<boolean> {
 		const richText = options?.richText;
 		const preserveDraft = options?.preserveDraft;
-		if (!isKnownSkillCommand(this.ctx, text, richText)) return false;
+		const live = this.#liveDispatch(options?.entryId);
+		if (!isKnownSkillCommand(this.ctx, text, richText)) {
+			live.settle(false);
+			return false;
+		}
 		const draftImages = images && images.length > 0 ? [...images] : undefined;
 		const draftImageLinks = draftImages && imageLinks && imageLinks.length > 0 ? [...imageLinks] : undefined;
 		const restoreDraft = () => {
@@ -3320,10 +3423,13 @@ export class InputController {
 				richText,
 				optimistic: true,
 				propagateErrors: true,
+				...live.options,
 			});
+			live.settle(dispatched);
 			if (!dispatched) restoreDraft();
 			return dispatched;
 		} catch (error) {
+			live.settle(false);
 			restoreDraft();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return true;
@@ -3542,6 +3648,11 @@ export class InputController {
 		let { text, richText, images, imageLinks } = captured;
 		const audios = captured.audios;
 		if (!text && !images && !audios && !richText?.length) return;
+		// The draft is still in the composer here, so holding it needs only the notice.
+		if (this.ctx.neoLiveActive && !this.ctx.discardLiveSpeech()) {
+			this.ctx.showStatus(translate("overlays.input_controller.voice_handoff_hold"));
+			return;
+		}
 
 		// Focused Enter and Ctrl+Enter share command dispatch and confirmation.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {

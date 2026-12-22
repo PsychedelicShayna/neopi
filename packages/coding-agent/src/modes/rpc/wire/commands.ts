@@ -471,14 +471,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "live_start",
 		doc: "Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used.",
-		params: { "voice?": "string", "instructions?": "string" },
+		params: { "engine?": "'live' | 'neolive'", "voice?": "string", "instructions?": "string" },
 		result: { "voice?": "string" },
 		unwrap: "voice",
 	},
 	{
 		name: "live_connect",
 		doc: "Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
-		params: { sdpOffer: "string", "voice?": "string", "instructions?": "string" },
+		params: { sdpOffer: "string", "engine?": "'live' | 'neolive'", "voice?": "string", "instructions?": "string" },
 		result: { "voice?": "string", sdpAnswer: "string" },
 	},
 	{ name: "live_stop", doc: "Stop the live voice session, if any." },

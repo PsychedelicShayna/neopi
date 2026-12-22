@@ -18,7 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { classifyRelaySettle } from "../src/live/controller";
+import { classifyRelaySettle } from "../src/neolive/controller";
 
 describe("live relay settle classification", () => {
 	it("relays and closes on a terminal settle", () => {

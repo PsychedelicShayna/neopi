@@ -1,3 +1,5 @@
+import type { LiveSubmitRoute } from "./controllers/neolive-command-controller";
+import type { SegmentContext } from "./view-model/status-line/types";
 import type { SidePanelController } from "./controllers/side-panel-controller";
 import type { MenuHost, MenuKind } from "./controllers/selector-controller";
 import type { AgentLauncher, SpawnDraft } from "../neopi/agent-launcher";
@@ -173,6 +175,8 @@ export type SubmittedUserInput = {
 	 *  it). Normal user Enter carries "steer" to match the streaming-branch Enter;
 	 *  background/continuation submits omit it and default to "followUp". */
 	streamingBehavior?: "steer" | "followUp";
+	/** Session entry id reserved for this prompt when a `/neolive` call shared it (see `shareLiveSubmit`). */
+	entryId?: string;
 	/** Prompts sent after this one, in order, as the session prompt's `followUps`. */
 	followUps?: PromptFollowUp[];
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
@@ -235,6 +239,10 @@ export interface StatusLineView {
  * draw, recomputed from the viewed session, settings, git and quota reads.
  */
 export interface StatusLineModel extends StatusLineView {
+	/** Show the `/neolive` call's phase and input destination, or hide them with `null`. */
+	setLiveStatus(status: SegmentContext["live"]): void;
+	/** Update the live audio meter; true when a visible cell changed. */
+	setLiveLevels(input: number, output: number): boolean;
 	/** Re-read session-derived facts now (usage, model, context, modes). Replaces `statusLine.invalidate()`. */
 	refresh(): void;
 	/** Re-read the git/jj facts too: a user `!`/`$` command may have moved HEAD or edited the tree. */
@@ -956,6 +964,7 @@ export interface InteractiveModeContext {
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
+			entryId?: string;
 			followUps?: PromptFollowUp[];
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
@@ -1130,10 +1139,28 @@ export interface InteractiveModeContext {
 	 *  it. Gated on `stt.enabled` and {@link sttIdle}, so a disabled STT leaves the space bar typing
 	 *  normally and a hold never engages on top of a chord-started capture. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
-	/** Start or stop the realtime voice session. */
+	/** A local composer dictation (Ctrl+Space or configured) is recording right now; not starting or transcribing. */
+	readonly composerDictationRecording: boolean;
+	/** Start or stop the realtime voice session (`/live`). */
 	handleLiveCommand(): Promise<void>;
-	/** Whether a live voice call is connected, connecting, or closing. */
+	/** Start or stop NeoPi's own live voice engine (`/neolive`). */
+	handleNeoLiveCommand(): Promise<void>;
+	/** Mute or unmute the running call's microphone; no-op without a call. */
+	handleLiveMute(): Promise<void>;
+	/** Cycle where Enter sends composer text during a `/neolive` call (primary / voice / both). */
+	handleLiveDestinationCycle(): void;
+	/** Whether a live voice call of either engine is connected, connecting, or closing. */
 	readonly liveCallActive: boolean;
+	/** Whether that call is `/neolive`, which types speech into the composer and routes its submits. */
+	readonly neoLiveActive: boolean;
+	/** Route submitted text by the `/neolive` input destination. */
+	routeLiveSubmit(text: string, options: { hasImages: boolean }): LiveSubmitRoute;
+	/** The draft's speech is being sent or cleared elsewhere; false when a voice handoff just took it. */
+	discardLiveSpeech(): boolean;
+	/** The main agent is about to receive the message reserved as `entryId`; its answer is spoken when the destination is `both`. */
+	shareLiveSubmit(entryId: string): void;
+	/** Report a composer edit, so voice-triggering context waits for it to settle. */
+	noteLiveComposerActivity(): void;
 	/** Start a live session whose audio runs on an extension's own WebRTC peer (`ctx.startLive`). */
 	startRemoteLive(options: ExtensionLiveStartOptions): Promise<ExtensionLiveSession>;
 	/** Start a `/record` screen capture, or stop the running one. */

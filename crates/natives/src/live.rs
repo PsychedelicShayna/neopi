@@ -8,7 +8,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use napi::{
-	bindgen_prelude::Result,
+	bindgen_prelude::{Float32Array, Result},
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
@@ -63,6 +63,19 @@ pub struct LiveWebRtcPeerOptions {
 	/// Adapt the microphone's digital gain toward a speech target (AGC2).
 	/// Default true.
 	pub auto_gain:         Option<bool>,
+	/// Take microphone audio from `pushAudio` instead of opening a microphone.
+	/// Default false.
+	pub host_audio:        Option<bool>,
+}
+
+/// Speaker backlog still waiting to play, and queued audio already skipped to
+/// cut latency.
+#[napi(object)]
+pub struct PlaybackQueueStats {
+	/// Milliseconds of audio still queued for the speaker.
+	pub queued_ms:  u32,
+	/// Milliseconds of queued audio skipped so playback could catch up.
+	pub dropped_ms: u32,
 }
 
 /// Remote Opus packets per coding mode (RFC 6716 §3.1 TOC config).
@@ -299,6 +312,7 @@ impl LiveWebRtcPeer {
 						.unwrap_or(defaults.noise_suppression),
 					auto_gain:         options.auto_gain.unwrap_or(defaults.auto_gain),
 				},
+				host_audio:     options.host_audio.unwrap_or(false),
 			}
 		});
 		Self {
@@ -355,6 +369,42 @@ impl LiveWebRtcPeer {
 	#[napi]
 	pub fn set_muted(&self, muted: bool) {
 		self.inner.set_muted(muted);
+	}
+
+	/// Queue 16 kHz mono floating-point PCM for a `hostAudio` peer; false when
+	/// muted or when the queue dropped it.
+	#[napi]
+	pub fn push_audio(&self, samples: Float32Array) -> Result<bool> {
+		self
+			.inner
+			.push_audio(&samples)
+			.map_err(napi::Error::from_reason)
+	}
+
+	/// Silence the speaker without muting the microphone.
+	#[napi]
+	pub fn set_output_suppressed(&self, suppressed: bool) -> Result<()> {
+		self
+			.inner
+			.set_output_suppressed(suppressed)
+			.map_err(napi::Error::from_reason)
+	}
+
+	/// Send one client event as `oai-events` data-channel text.
+	#[napi]
+	pub async fn send_event(&self, payload: String) -> Result<()> {
+		self
+			.inner
+			.send_event(payload)
+			.await
+			.map_err(napi::Error::from_reason)
+	}
+
+	/// Queued speaker backlog and queued audio skipped to cut latency.
+	#[napi]
+	pub fn playback_queue_stats(&self) -> PlaybackQueueStats {
+		let stats = self.inner.playback_queue_stats();
+		PlaybackQueueStats { queued_ms: stats.queued_ms, dropped_ms: stats.dropped_ms }
 	}
 
 	/// Audio diagnostics for this call. Safe before start, during the call,

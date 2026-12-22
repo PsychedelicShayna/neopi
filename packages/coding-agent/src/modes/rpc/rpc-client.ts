@@ -5,6 +5,7 @@
  */
 
 import { isPromise } from "node:util/types";
+import type { LiveEngine } from "./rpc-live";
 import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -1162,12 +1163,14 @@ export class RpcClient {
 
 	/**
 	 * Start a GPT live voice session bound to this session; resolves once it is connected
-	 * and recording. `instructions` replaces the bundled live prompt (template:
+	 * and recording. `engine: "neolive"` runs NeoPi's own engine, which takes its instructions
+	 * from the live persona. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { voice?: string; instructions?: string }): Promise<{ voice?: string }> {
+	async liveStart(options?: { engine?: LiveEngine; voice?: string; instructions?: string }): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
+			engine: options?.engine,
 			voice: options?.voice,
 			instructions: options?.instructions,
 		});
@@ -1182,10 +1185,11 @@ export class RpcClient {
 	 */
 	async liveConnect(
 		sdpOffer: string,
-		options?: { voice?: string; instructions?: string },
+		options?: { engine?: LiveEngine; voice?: string; instructions?: string },
 	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({
 			type: "live_connect",
+			engine: options?.engine,
 			sdpOffer,
 			voice: options?.voice,
 			instructions: options?.instructions,

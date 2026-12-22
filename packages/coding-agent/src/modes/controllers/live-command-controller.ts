@@ -7,6 +7,7 @@ import type { AssistantView, InteractiveModeContext } from "../types";
 import type { OverlayHandle } from "../../ui/shell";
 import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../ui/apps/live-visualizer";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
+import type { RpcLiveStartOptions, RpcLiveStartResult } from "../rpc/rpc-live";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
 import {
@@ -121,6 +122,28 @@ export class LiveCommandController {
 		return { sdpAnswer, voice, stop };
 	}
 
+	/** Start for remote control, without toggling a running call off. */
+	async start(options: RpcLiveStartOptions = {}): Promise<RpcLiveStartResult> {
+		if (this.active) throw new Error("A live session is already active");
+		const voice = resolveLiveVoice(this.#ctx.settings, options.voice);
+		const outcome = await this.#start(voice, { instructions: options.instructions, sdpOffer: options.sdpOffer });
+		if ("error" in outcome) throw outcome.error;
+		return { voice, sdpAnswer: outcome.session.sdpAnswer };
+	}
+
+	/** Mute or unmute the microphone; no-op without a call. */
+	toggleMute(): void {
+		this.#session?.toggleMute();
+	}
+
+	/** Set (or toggle, when omitted) the microphone the live bar's mute key controls. */
+	setMuted(muted?: boolean): { muted: boolean } {
+		const session = this.#session;
+		if (!session) throw new Error("No live session is active");
+		if (muted === undefined || muted !== session.muted) session.toggleMute();
+		return { muted: session.muted };
+	}
+
 	/** Stop the active live session and restore the editor. */
 	async stop(): Promise<void> {
 		const session = this.#session;
@@ -154,7 +177,7 @@ export class LiveCommandController {
 	 * Starts a session. A connect failure is shown, cleaned up and returned; the slot check and
 	 * claim (`#session = session`) run synchronously, so concurrent starts cannot both win.
 	 */
-	async #start(voice: string | undefined, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
+	async #start(voice: string | undefined, remote?: Partial<ExtensionLiveStartOptions>): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;

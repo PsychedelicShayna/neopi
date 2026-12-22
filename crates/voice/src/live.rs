@@ -62,8 +62,10 @@ use crate::{
 	processing::PROCESSING_SAMPLE_RATE,
 };
 
+mod host_input;
 mod microphone;
 
+use host_input::HostInput;
 use microphone::{MicDumps, MicPipeline, MicStats, MicWorker};
 
 pub use crate::processing::AudioProcessing;
@@ -226,6 +228,19 @@ pub struct LiveOptions {
 	pub output_device:  Option<String>,
 	/// Microphone processing stages; all on by default.
 	pub processing:     AudioProcessing,
+	/// The host supplies microphone audio through [`LivePeerCore::push_audio`]
+	/// and the peer opens no microphone. Speaker levels are then reported on
+	/// their own, whether or not the host is sending.
+	pub host_audio:     bool,
+}
+
+/// Speaker backlog from [`LivePeerCore::playback_queue_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlaybackQueueStats {
+	/// Audio still queued for the speaker.
+	pub queued_ms:  u32,
+	/// Queued audio skipped to cut latency.
+	pub dropped_ms: u32,
 }
 
 /// Per-packet Opus TOC histograms (RFC 6716 §3.1) of the remote stream.
@@ -390,9 +405,12 @@ struct LiveResources {
 	peer:              Arc<dyn PeerConnection>,
 	input_tx:          flume::Sender<InputCommand>,
 	input_task:        JoinHandle<()>,
+	data_channel:      Arc<dyn DataChannel>,
 	data_channel_task: JoinHandle<()>,
 	playback:          PlaybackStream,
-	microphone:        CaptureStream,
+	/// `None` when the host supplies the audio.
+	microphone:        Option<CaptureStream>,
+	host_input:        Option<HostInput>,
 	mic_thread:        std::thread::JoinHandle<()>,
 	mic_stop:          Arc<AtomicBool>,
 	dumps:             Vec<WavDump>,
@@ -448,15 +466,16 @@ impl CallDumps {
 /// against the speaker's echo. Owned as an `Arc` by the N-API
 /// `LiveWebRtcPeer` wrapper and by hosts such as Tern.
 pub struct LivePeerCore {
-	callbacks:        LiveCallbacks,
-	resources:        Mutex<Option<LiveResources>>,
-	signal_tx:        watch::Sender<PeerSignal>,
-	started:          AtomicBool,
-	closing:          AtomicBool,
-	muted:            Arc<AtomicBool>,
-	failure_reported: AtomicBool,
-	stats:            Arc<LiveStatsShared>,
-	options:          LiveOptions,
+	callbacks:         LiveCallbacks,
+	resources:         Mutex<Option<LiveResources>>,
+	signal_tx:         watch::Sender<PeerSignal>,
+	started:           AtomicBool,
+	closing:           AtomicBool,
+	muted:             Arc<AtomicBool>,
+	output_suppressed: AtomicBool,
+	failure_reported:  AtomicBool,
+	stats:             Arc<LiveStatsShared>,
+	options:           LiveOptions,
 }
 
 impl LivePeerCore {
@@ -470,6 +489,7 @@ impl LivePeerCore {
 			started: AtomicBool::new(false),
 			closing: AtomicBool::new(false),
 			muted: Arc::new(AtomicBool::new(false)),
+			output_suppressed: AtomicBool::new(false),
 			failure_reported: AtomicBool::new(false),
 			stats: Arc::new(LiveStatsShared {
 				target: DepthTarget::new(
@@ -562,7 +582,11 @@ impl LivePeerCore {
 		};
 		let capture_dropped = Arc::new(AtomicU64::new(0));
 		let (capture_tap, capture_source) = sample_channel(Arc::clone(&capture_dropped));
-		let microphone = open_microphone(self.options.input_device.clone(), capture_tap);
+		let (microphone, host_input) = if self.options.host_audio {
+			(None, Some(HostInput::new(capture_tap, Arc::clone(&capture_dropped))))
+		} else {
+			(Some(open_microphone(self.options.input_device.clone(), capture_tap)), None)
+		};
 		let (reference_tap, reference_source) =
 			sample_channel(Arc::clone(&self.stats.reference_dropped));
 		speaker_taps.push(reference_tap);
@@ -660,12 +684,15 @@ impl LivePeerCore {
 			let _ = peer.close().await;
 			return Err(format!("Failed to install the live SDP offer: {error}"));
 		}
-		let microphone = match self.await_microphone(microphone).await {
-			Ok(microphone) => microphone,
-			Err(error) => {
-				let _ = peer.close().await;
-				return Err(error);
+		let microphone = match microphone {
+			Some(opening) => match self.await_microphone(opening).await {
+				Ok(microphone) => Some(microphone),
+				Err(error) => {
+					let _ = peer.close().await;
+					return Err(error);
+				},
 			},
+			None => None,
 		};
 		let (packet_tx, packet_rx) = flume::unbounded();
 		let mic_stop = Arc::new(AtomicBool::new(false));
@@ -674,7 +701,12 @@ impl LivePeerCore {
 			capture: capture_source,
 			capture_dropped,
 			reference: reference_source,
-			delay_ms: (playback.device_latency_ms() + microphone.device_latency_ms()) as i32,
+			delay_ms: (playback.device_latency_ms()
+				+ microphone
+					.as_ref()
+					.map_or_else(Default::default, CaptureStream::device_latency_ms))
+				as i32,
+			report_speaker: self.options.host_audio,
 			packets: packet_tx,
 			core: Arc::downgrade(self),
 			stats: Arc::clone(&self.stats),
@@ -706,14 +738,20 @@ impl LivePeerCore {
 			Arc::downgrade(self),
 			Arc::clone(&self.stats),
 		));
-		let data_channel_task = tokio::spawn(run_data_channel(data_channel, Arc::downgrade(self)));
+		if self.output_suppressed.load(Ordering::Acquire) {
+			let _ = playback.set_gain(0.0);
+		}
+		let data_channel_task =
+			tokio::spawn(run_data_channel(Arc::clone(&data_channel), Arc::downgrade(self)));
 		let resources = LiveResources {
 			peer,
 			input_tx,
 			input_task,
+			data_channel,
 			data_channel_task,
 			playback,
 			microphone,
+			host_input,
 			mic_thread,
 			mic_stop,
 			dumps: dump_writers,
@@ -791,6 +829,74 @@ impl LivePeerCore {
 		self.muted.store(muted, Ordering::Release);
 	}
 
+	/// Queue 16 kHz mono microphone PCM from the host; `Ok(false)` when muted
+	/// or when the queue is full.
+	///
+	/// # Errors
+	/// The peer has not started, is closed, or captures its own microphone.
+	pub fn push_audio(&self, samples: &[f32]) -> VoiceResult<bool> {
+		if samples.is_empty() || self.muted.load(Ordering::Acquire) {
+			return Ok(false);
+		}
+		let mut resources = self.resources.lock();
+		let resources = resources
+			.as_mut()
+			.ok_or_else(|| "Native live WebRTC peer has not started".to_owned())?;
+		resources
+			.host_input
+			.as_mut()
+			.map(|input| input.push(samples))
+			.ok_or_else(|| "Native live WebRTC peer captures its own microphone".to_owned())
+	}
+
+	/// Silence the speaker while `suppressed`, without muting the microphone.
+	/// Remote audio keeps playing out silently, so none is heard late.
+	///
+	/// # Errors
+	/// The speaker stream has stopped.
+	pub fn set_output_suppressed(&self, suppressed: bool) -> VoiceResult<()> {
+		// Under the lock, so a call that is just starting cannot miss it.
+		let resources = self.resources.lock();
+		self.output_suppressed.store(suppressed, Ordering::Release);
+		match resources.as_ref() {
+			Some(resources) => resources
+				.playback
+				.set_gain(if suppressed { 0.0 } else { 1.0 }),
+			None => Ok(()),
+		}
+	}
+
+	/// Send one client event as `oai-events` data-channel text.
+	///
+	/// # Errors
+	/// The peer has not started or the data channel refuses the event.
+	pub async fn send_event(&self, payload: String) -> VoiceResult<()> {
+		let data_channel = self
+			.resources
+			.lock()
+			.as_ref()
+			.map(|resources| Arc::clone(&resources.data_channel))
+			.ok_or_else(|| "Native live WebRTC peer has not started".to_owned())?;
+		data_channel
+			.send_text(&payload)
+			.await
+			.map(|_| ())
+			.map_err(|error| format!("Failed to send a live data-channel event: {error}"))
+	}
+
+	/// Speaker backlog; zero before the peer has started.
+	pub fn playback_queue_stats(&self) -> PlaybackQueueStats {
+		let to_ms = |samples: u64| (samples * 1000 / u64::from(OUTPUT_SAMPLE_RATE)) as u32;
+		self
+			.stats
+			.playback
+			.get()
+			.map_or_else(PlaybackQueueStats::default, |state| PlaybackQueueStats {
+				queued_ms:  to_ms(state.queued_samples() as u64),
+				dropped_ms: to_ms(state.trimmed_samples()),
+			})
+	}
+
 	/// Whether close has begun; lets the adapter's `Drop` skip spawning a
 	/// redundant close task.
 	pub fn is_closing(&self) -> bool {
@@ -839,7 +945,9 @@ impl LivePeerCore {
 		if let Some(mut resources) = resources {
 			let _ = resources.input_tx.send(InputCommand::Close);
 			let _ = resources.peer.close().await;
-			let _ = resources.microphone.stop();
+			if let Some(microphone) = &mut resources.microphone {
+				let _ = microphone.stop();
+			}
 			let _ = resources.playback.stop();
 			resources.mic_stop.store(true, Ordering::Release);
 			let mic_thread = resources.mic_thread;

@@ -8178,6 +8178,8 @@ pub struct SetSubagentModelResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStartParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub engine: Option<LiveStartParamsEngine>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
@@ -8193,6 +8195,8 @@ pub struct LiveStartResult {
 pub struct LiveConnectParams {
 	#[serde(rename = "sdpOffer")]
 	pub sdp_offer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub engine: Option<LiveConnectParamsEngine>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10160,6 +10164,42 @@ impl SetSubagentPriorityTierParamsTier {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiveStartParamsEngine {
+	#[serde(rename = "live")]
+	Live,
+	#[serde(rename = "neolive")]
+	Neolive,
+}
+
+impl LiveStartParamsEngine {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Live => "live",
+			Self::Neolive => "neolive",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LiveConnectParamsEngine {
+	#[serde(rename = "live")]
+	Live,
+	#[serde(rename = "neolive")]
+	Neolive,
+}
+
+impl LiveConnectParamsEngine {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Live => "live",
+			Self::Neolive => "neolive",
+		}
+	}
+}
+
 fn default_roles_result_cycle_order() -> Vec<String> {
 	serde_json::from_str("[]").expect("valid wire default")
 }
@@ -11535,6 +11575,8 @@ impl Command for SetSubagentModelCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub engine: Option<LiveStartParamsEngine>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub instructions: Option<String>,
@@ -11555,6 +11597,8 @@ impl Command for LiveStartCommand {
 pub struct LiveConnectCommand {
 	#[serde(rename = "sdpOffer")]
 	pub sdp_offer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub engine: Option<LiveConnectParamsEngine>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub voice: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

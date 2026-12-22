@@ -137,21 +137,23 @@ Scheduling reports an ID. `/defer cancel <id>` cancels that submission, includin
 
 ## Iris live voice
 
+Iris runs on NeoPi's own engine, started with `/neolive`. `/live` is upstream's separate voice mode. One call runs at a time, and `Ctrl+L` ends whichever is running. The `/live configure` persona editor is not available since the v19.8.6 merge; edit `live.personaDefinitions` and `live.persona` in configuration.
+
 Landed from 22–26 Aug 2026.
 
 The voice model is Iris, separate from the coding agent. Relays stay silent unless addressed. Live handoffs steer without cancelling active work by default; spoken responses may continue while background jobs keep the session awake. Crew IRC and provisional reasoning use a speakable channel, live personas resolve transport instructions, and speakable chunks truncate on Unicode code points.
 
-Use `/live model` to show the requested realtime model slug, or `/live model <slug>` to save a new one for the next call. Settings > Providers > Services > Live Model edits the same `live.model` setting and offers GPT Live 1.1 (`gpt-live-1.1-codex`, the default) and GPT Live 1 (`gpt-live-1-codex`). The slug is a request: in testing the service accepted an unknown slug, and its session events did not name the model that answered. Selecting a different model does not interrupt an active call. RPC live calls use the same setting.
+Use `/neolive model` to show the requested realtime model slug, or `/neolive model <slug>` to save a new one for the next call. Settings > Providers > Services > Live Model edits the same `live.model` setting and offers GPT Live 1.1 (`gpt-live-1.1-codex`, the default) and GPT Live 1 (`gpt-live-1-codex`). The slug is a request: in testing the service accepted an unknown slug, and its session events did not name the model that answered. Selecting a different model does not interrupt an active call. RPC live calls use the same setting.
 
 Provenance: `c7bb908557`, `7a87cfe115`, `3b4dd762b6`, `6fa90d9a09`, `14c6e4406f`, `21b0e7cf7e`, `6983ee1a60`, `990964437a`, `4eb5e2594f`, `a991cf58d0`.
 
 ### Transcript-aware live calls (issue #816)
 
-`/live` hands the conversation so far to the main agent when Iris delegates. Brief replies from Iris don't discard earlier speech unless it was addressed to Iris. Ending the call queues the remaining transcript as context for the next turn without starting one. The selected live persona drives the call; the Codex persona's prompt, model, and voice apply only when Codex is selected. See the [design notes](specs/live-transcript.md) and [audio meter settings](settings.md#live-audio-meter).
+`/neolive` hands the conversation so far to the main agent when Iris delegates. Brief replies from Iris don't discard earlier speech unless it was addressed to Iris. Ending the call queues the remaining transcript as context for the next turn without starting one. The selected live persona drives the call; the Codex persona's prompt, model, and voice apply only when Codex is selected. See the [design notes](specs/live-transcript.md) and [audio meter settings](settings.md#live-audio-meter).
 
 ### Live composer (issue #41)
 
-`/live` leaves the ordinary composer mounted and focused. Speech appears as a volatile preview while speaking, then the final transcript replaces it. A sent speech batch clears the entire draft and saves the exact delivered text in composer history; Up recalls it even when Iris answered without delegating.
+`/neolive` leaves the ordinary composer mounted and focused. Speech appears as a volatile preview while speaking, then the final transcript replaces it. A sent speech batch clears the entire draft and saves the exact delivered text in composer history; Up recalls it even when Iris answered without delegating.
 
 Iris's in-flight reply appears in a single-row **Voice:** caption above the status line, rather than extending a transcript block below an active primary-agent turn. Finalized replies are written in full to the transcript when the primary turn settles; while it is still streaming, operator-run command output shows a bounded preview with older rows hidden, not discarded. Enter still steers the main agent between tool calls, whereas Ctrl+Enter queues for the next yield.
 

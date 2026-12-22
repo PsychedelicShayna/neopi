@@ -12193,6 +12193,13 @@
 		"LiveStartParams": {
 			"type": "object",
 			"properties": {
+				"engine": {
+					"enum": [
+						"live",
+						"neolive"
+					],
+					"type": "string"
+				},
 				"voice": {
 					"type": "string"
 				},
@@ -12213,6 +12220,13 @@
 			"type": "object",
 			"properties": {
 				"sdpOffer": {
+					"type": "string"
+				},
+				"engine": {
+					"enum": [
+						"live",
+						"neolive"
+					],
 					"type": "string"
 				},
 				"voice": {

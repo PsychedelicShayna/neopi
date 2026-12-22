@@ -73,6 +73,7 @@ interface AppKeybindings {
 	"app.stt.pushToTalk": true;
 	"app.stt.toggle": true;
 	"app.live.toggle": true;
+	"app.neolive.toggle": true;
 	"app.navigation.dismiss": true;
 	"app.agent.menu": true;
 	"app.settings.open": true;
@@ -401,7 +402,11 @@ export const KEYBINDINGS = {
 	},
 	"app.live.toggle": {
 		defaultKeys: "ctrl+l",
-		description: "Start or stop live voice mode (/live)",
+		description: "End the running live call, or start live voice mode (/live)",
+	},
+	"app.neolive.toggle": {
+		defaultKeys: [],
+		description: "Start or stop NeoPi live voice mode (/neolive)",
 	},
 	"app.navigation.dismiss": {
 		defaultKeys: "escape",

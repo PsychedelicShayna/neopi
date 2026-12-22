@@ -50,6 +50,7 @@ import * as ttsSettings from "../tts/settings";
 import * as eventAudioSettings from "../event-audio/settings";
 import * as sttSettings from "../stt/settings";
 import * as liveSettings from "../live/settings";
+import * as neoliveSettings from "../neolive/settings";
 import * as collabSettings from "../collab/settings";
 import * as controlSettings from "../control/settings";
 import * as monitorSettings from "../monitor/settings";
@@ -129,6 +130,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 /** Domains listed immediately before `before` (a setting of a DOMAINS entry) instead of in DOMAINS order. */
 const PLACED_DOMAINS: readonly { domain: Readonly<Record<string, unknown>>; before: AnySetting }[] = [
 	{ domain: liveSettings, before: sessionSettings.cfgProvidersFetch },
+	{ domain: neoliveSettings, before: sessionSettings.cfgProvidersFetch },
 	{ domain: ttsSettings, before: sessionSettings.cfgProvidersFetch },
 ];
 

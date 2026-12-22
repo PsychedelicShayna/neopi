@@ -278,6 +278,8 @@ monitorUsage = "Usage: /monitor [on|off|status|configure]"
 noActiveTools = "Force: no active tools"
 noPanes = "no agent panes"
 quitDescription = "Quit the application"
+neoliveDescription = "Start NeoPi's own live voice mode, or choose the model it requests"
+neoliveUsage = "Usage: /neolive [model [slug]]"
 recordDescription = "Start or stop recording this screen to a replayable file ({app} play)"
 toolForced = "Next turn forced to use {tool}."
 

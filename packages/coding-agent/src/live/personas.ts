@@ -5,7 +5,7 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { Settings, SettingsScope } from "../config/settings";
 import { codexLiveIngest, type LiveIngestPersonaSettings, normalizeLiveIngestSettings } from "./ingest-settings";
 import codexInstructionsTemplate from "./prompts/codex-backend.md" with { type: "text" };
-import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
+import liveInstructionsTemplate from "../neolive/prompts/live-instructions.md" with { type: "text" };
 import { LIVE_MODEL } from "./protocol";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "./settings";
 

@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Merged upstream v19.8.6. Until they are restored, Ctrl+D on an empty composer ends the session instead of opening the Agent Menu, `/live` is upstream's version, and hosting NeoProxy does not record per-member account drain.
+- Merged upstream v19.8.6. Until they are restored, Ctrl+D on an empty composer ends the session instead of opening the Agent Menu, `/live` is upstream's version (NeoPi's own is `/neolive`), and hosting NeoProxy does not record per-member account drain.
 - Persona and live persona definitions migrate once to their owning scopes, including recovered sessions. Broken Markdown references remain editable and colliding Default ingest settings become named variants. Updates and rollback refuse builds that cannot read the new layout across profiles ([#1051](https://github.com/PsychedelicShayna/neopi/issues/1051)).
 - Ctrl+C cancels active work without clearing drafts or quitting (including pending asks, [#303](https://github.com/PsychedelicShayna/neopi/issues/303)); Esc navigates, Ctrl+D opens the Agent Menu from an empty startup or main composer, forward-deletes in a draft, or force-exits during committed teardown (including final process cleanup). Delete forward-deletes, and Alt+U redoes in Vim Normal mode ([#629](https://github.com/PsychedelicShayna/neopi/issues/629)). Ctrl+D still moves half a page down in Vim menus and pickers and forward-deletes in ordinary text fields.
 - Renamed the fork to NeoPi and its executable to `npi`; existing `.omp` configuration and provider compatibility remain unchanged.
@@ -20,6 +20,9 @@
 
 ### Added
 
+- `/neolive` starts NeoPi's own live voice engine beside upstream's `/live`: speech types into the composer, Enter goes to the main agent, the voice agent or both (`Ctrl+Alt+L`), and the live persona, hold, keyword and delegation settings apply. One live call runs at a time; `Ctrl+L` ends whichever is running.
+- `/neolive model [slug]` shows or sets the model for the next `/neolive` call. `app.neolive.toggle` can be bound to start or stop one.
+- RPC and control clients can start NeoPi's live engine with `engine: "neolive"` on `live_start` and `live_connect`, and control the call running in a terminal session.
 - `/login` accepts API-key provider IDs regardless of case or spaces, including `/login Eleven Labs`.
 
 - Auto effort can use native decision models such as JEV and Luna Decisions in the `effort` role and its fallback chain, independently of `judge` ([#1074](https://github.com/PsychedelicShayna/neopi/issues/1074)).

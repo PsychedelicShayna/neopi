@@ -107,6 +107,11 @@ export class SpeechDraft {
 		this.#utteranceId++;
 	}
 
+	/** Whether a partial is showing: text that is not yet part of the draft's history. */
+	get previewing(): boolean {
+		return this.#preview !== undefined;
+	}
+
 	/** Undo a partial without consuming history. Its delayed final belongs to the discarded turn. */
 	undoPreview(text: string): { text: string; cursor: number } | undefined {
 		const preview = this.#preview;
@@ -178,7 +183,12 @@ export class SpeechDraft {
 			.sort((a, b) => b.start - a.start);
 	}
 
-	remove(full: string, cursor: number, ids: readonly number[]): { text: string; cursor: number; count: number } | undefined {
+	/** Take utterances `ids` out of the draft. `removed` lists the ranges of `full` to delete, last first. */
+	remove(
+		full: string,
+		cursor: number,
+		ids: readonly number[],
+	): { removed: readonly { start: number; end: number }[]; cursor: number; count: number } | undefined {
 		this.edit(full, full, cursor, cursor, cursor);
 		const targets = this.#removableSpeechSpans(ids, full);
 		if (!targets.length) return undefined;
@@ -197,7 +207,6 @@ export class SpeechDraft {
 				next.start += 1;
 				next.text = next.text.slice(1);
 			}
-			full = full.slice(0, start) + full.slice(end);
 			removed.push({ start, end });
 			if (cursor >= end) cursor -= end - start;
 			else if (cursor > start) cursor = start;
@@ -222,6 +231,6 @@ export class SpeechDraft {
 			}
 			if (this.#preview) this.#preview = { ...preview, start: preview.start - shift, end: preview.end - shift };
 		}
-		return { text: full, cursor, count: targets.length };
+		return { removed, cursor, count: targets.length };
 	}
 }

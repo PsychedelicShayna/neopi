@@ -461,7 +461,21 @@ export async function submitInteractiveInput(
 			// Always pass a queue intent: `isStreaming` is not atomic with `agent.prompt()`, so a background
 			// turn could otherwise turn this submit into an AgentBusyError. Idle sessions ignore it.
 			const streamingBehavior = input.streamingBehavior ?? ("followUp" as const);
-			if (!input.started && !mode.markPendingSubmissionStarted(input)) return;
+			if (!input.started && !mode.markPendingSubmissionStarted(input)) {
+				session.sessionManager?.releaseEntryId(input.entryId);
+				return;
+			}
+			let admitted = false;
+			const live = input.entryId !== undefined && {
+				entryId: input.entryId,
+				onPromptAdmitted: () => {
+					admitted = true;
+				},
+			};
+			/** Free the id a `/neolive` call shared for a message the session never took. */
+			const settleLive = (forwarded: boolean) => {
+				if (!admitted || !forwarded) session.sessionManager?.releaseEntryId(input.entryId);
+			};
 			const skillHost = {
 				skillCommands: mode.skillCommands,
 				session,
@@ -497,14 +511,20 @@ export async function submitInteractiveInput(
 				});
 			} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 				// Otherwise the model receives a literal `/skill:` token.
-				await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
-					...(input.richText && { richText: input.richText }),
-					images: input.images,
-					imageLinks: input.imageLinks,
-					optimistic: true,
-					propagateErrors: true,
-					followUps: input.followUps,
-				});
+				let invoked = false;
+				try {
+					invoked = await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+						...(input.richText && { richText: input.richText }),
+						images: input.images,
+						imageLinks: input.imageLinks,
+						optimistic: true,
+						propagateErrors: true,
+						followUps: input.followUps,
+						...live,
+					});
+				} finally {
+					settleLive(invoked);
+				}
 			} else {
 				let forwarded = false;
 				try {
@@ -516,9 +536,12 @@ export async function submitInteractiveInput(
 						streamingBehavior,
 						...(input.commandActor && { commandActor: input.commandActor }),
 						followUps: input.followUps,
+						...live,
 					});
 				} catch (error: unknown) {
 					mode.showError(unknownErrorMessage(error));
+				} finally {
+					settleLive(forwarded);
 				}
 				// An armed loop body that failed or was consumed locally parks the loop instead of re-looping.
 				if (!forwarded && mode.loopPrompt === input.text) mode.pauseLoop?.();

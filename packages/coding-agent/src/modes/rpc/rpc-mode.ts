@@ -125,7 +125,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControl, type RpcDictationControllerFactory } from "./rpc-dictation";
-import { RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory } from "./rpc-live";
+import { LIVE_ENGINES, RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
@@ -2641,13 +2641,15 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				const liveBridge = ctx.liveBridge;
 				if (!liveBridge) return error(id, command.type, "Live voice is unavailable on this transport");
 				const sdpOffer = command.type === "live_connect" ? command.sdpOffer : undefined;
+				if (command.engine !== undefined && !LIVE_ENGINES.includes(command.engine))
+					return error(id, command.type, `Unknown live engine; expected one of: ${LIVE_ENGINES.join(", ")}`);
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim()))
 					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
 				if (ctx.dictationBridge?.active) return error(id, command.type, "End dictation before starting live voice");
 				if (ctx.sessionChangesInProgress?.() || ctx.isShutdownRequested?.())
 					return error(id, command.type, "Session is changing or shutting down");
 				try {
-					return success(id, command.type, await liveBridge.start({ voice: command.voice, instructions: command.instructions, sdpOffer }));
+					return success(id, command.type, await liveBridge.start({ engine: command.engine, voice: command.voice, instructions: command.instructions, sdpOffer }));
 				} catch (err) {
 					return error(id, command.type, err instanceof Error ? err.message : String(err));
 				}

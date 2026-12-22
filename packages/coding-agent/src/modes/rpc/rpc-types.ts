@@ -4,6 +4,7 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
+import type { LiveEngine } from "./rpc-live";
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode, ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
@@ -155,8 +156,8 @@ export type RpcCommand =
 			modelId?: string;
 	  }
 	// Live voice (GPT live bound to this session)
-	| { id?: string; type: "live_start"; voice?: string; instructions?: string }
-	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string; instructions?: string }
+	| { id?: string; type: "live_start"; engine?: LiveEngine; voice?: string; instructions?: string }
+	| { id?: string; type: "live_connect"; engine?: LiveEngine; sdpOffer: string; voice?: string; instructions?: string }
 	| { id?: string; type: "live_stop" }
 	| { id?: string; type: "live_mute"; muted?: boolean }
 

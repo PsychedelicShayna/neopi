@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { LiveSessionController } from "../src/live/controller";
+import { LiveSessionController } from "../src/neolive/controller";
 import * as personas from "../src/live/personas";
 import * as ingest from "../src/live/ingest-settings";
 import { Settings } from "../src/config/settings";

@@ -7,6 +7,7 @@ import type { HostDeviceChoice } from "./routes";
 import { LIVE_VOICE_OPTIONS } from "./voices";
 import { type LivePersonaState, validateLivePersonaState } from "./personas";
 import { LIVE_MODEL } from "./protocol";
+import { LIVE_MODEL_OPTIONS } from "../neolive/protocol";
 
 /** Values of `live.provider`: which service runs live calls when `live.endpoint` is unset. */
 export const LIVE_PROVIDER_CHOICES = ["auto", "codex", "stencil"] as const;
@@ -48,6 +49,13 @@ export const cfgLiveModel = register({
 		if (typeof value !== "string" || !value || /\s/.test(value)) {
 			throw new Error("Live model must be a nonempty model slug without whitespace");
 		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Model",
+		description: "Model requested for the next /neolive call; the service does not report which model answers",
+		options: LIVE_MODEL_OPTIONS,
 	},
 });
 

@@ -242,7 +242,8 @@ test("redo: keeps the caret within the draft after redoing a deletion", () => {
 	expect([composer.text(), composer.cursor()]).toEqual(["ab", 2]);
 });
 
-test("undo and redo keep live dictation out of history", () => {
+// Upstream keeps a speech preview through undo; NeoPi's undo takes it back ("speech in the draft" below).
+test.skip("undo and redo keep live dictation out of history", () => {
 	const { composer, type } = make();
 	type("one two", "\x1f");
 	composer.setVolatileText("preview");
@@ -840,5 +841,105 @@ describe("push-to-talk where Tern reports holds", () => {
 		expect(listed()).toBeUndefined();
 		const off = hosted({}, []);
 		expect(off.listed()).toBeUndefined();
+	});
+});
+
+describe("speech in the draft", () => {
+	test("editing inside speech adopts the text; undo and a late final keep the user's draft", () => {
+		const { composer, type } = make();
+		type("operator");
+		composer.setVolatileText(" voice");
+		composer.setCursor(11);
+		type("X");
+		expect(composer.text()).toBe("operator voXice");
+		type("\x1f");
+		expect(composer.text()).toBe("operator voice");
+		composer.commitVolatileText(" voice");
+		expect(composer.text()).toBe("operator voice");
+	});
+	test("final speech is one undo unit, distinct from the preceding typed word", () => {
+		const { composer, type } = make();
+		type("operator");
+		composer.setVolatileText(" vo");
+		composer.commitVolatileText(" voice");
+		expect(composer.text()).toBe("operator voice");
+		type("\x1f");
+		expect(composer.text()).toBe("operator");
+		type("\x1f");
+		expect(composer.text()).toBe("");
+	});
+	test("undo discards only provisional speech, including a late final, before undoing typing", () => {
+		const { composer, type } = make();
+		type("operator");
+		composer.setVolatileText(" v");
+		composer.setVolatileText(" voice");
+		type("\x1f");
+		expect(composer.cursor()).toBe(8);
+		expect(composer.text()).toBe("operator");
+		expect(composer.commitVolatileText(" voice")).toBeUndefined();
+		expect(composer.text()).toBe("operator");
+		type("\x1f");
+		expect(composer.text()).toBe("");
+	});
+	test("Normal undo retracts speech before the preceding Insert session", () => {
+		const { composer, type } = make({ vim: true });
+		type("operator", "\x1b");
+		composer.setVolatileText(" voice");
+		type("u");
+		expect(composer.text()).toBe("operator");
+		composer.commitVolatileText(" voice");
+		expect(composer.text()).toBe("operator");
+		type("u");
+		expect(composer.text()).toBe("");
+		type("\x12");
+		expect(composer.text()).toBe("operator");
+	});
+	test("late dictation, deletion and submit cannot replace the chain's draft", () => {
+		const sent: string[] = [];
+		const { composer } = make({ onSubmit: text => sent.push(text) });
+		composer.setText("draft");
+		composer.chainLocked = true;
+		composer.setVolatileText(" spoken");
+		expect(composer.commitVolatileText(" spoken")).toBeUndefined();
+		composer.insertText(" typed");
+		composer.deleteBeforeCursor(2);
+		composer.submit();
+		expect(composer.text()).toBe("draft");
+		expect(sent).toEqual([]);
+	});
+	test("typing, Escape, paste, native edits and sends leave the preview intact until unlock", () => {
+		const sent: string[] = [];
+		const { composer, type } = make({ onSubmit: text => sent.push(text) });
+		composer.setText("draft");
+		composer.chainLocked = true;
+		expect(composer.field.props()).toMatchObject({ readonly: true, sendable: false });
+		type("abc", "\x1b", "\r");
+		sendPaste(composer.node, composer.field, "changed");
+		const path = pathTo([composer.node], composer.field);
+		bubbleEvent(path, { type: "edit", key: "composer", from: 0, to: 5, text: "other", len: 5, cursor: 5 });
+		bubbleEvent(path, { type: "send", key: "composer", text: "optimistic" });
+		expect(composer.text()).toBe("draft");
+		expect(sent).toEqual([]);
+		composer.chainLocked = false;
+		type("x");
+		expect(composer.text()).toBe("draftx");
+	});
+	test("removing handed-off speech keeps chips and other text; a held submit restores both", () => {
+		const { composer } = make();
+		composer.onSubmit = () => {};
+		sendPaste(composer.node, composer.field, lines(12));
+		const id = composer.commitVolatileText("spoken ");
+		composer.insertText("typed");
+		expect(id).toBeDefined();
+		const captured = composer.captureTextWithoutUtterances([id!]);
+		expect(captured.excludedIds).toEqual([id!]);
+		expect(composer.expandText(captured.text)).toBe(`${lines(12)} typed`);
+		composer.submit();
+		expect(composer.text()).toBe("");
+		expect(composer.restoreSubmittedDraft()).toBe(true);
+		expect(composer.text()).toBe(`${PASTE_LABEL} spoken typed`);
+		expect(composer.removeUtterances([id!])).toBe(1);
+		expect(composer.text()).toBe(`${PASTE_LABEL} typed`);
+		expect(composer.expandedText()).toBe(`${lines(12)} typed`);
 	});
 });

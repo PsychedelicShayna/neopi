@@ -163,7 +163,7 @@ import asset153 from "../issues/prompts/tool-view.md" with { type: "text" };
 import asset154 from "./launch-profile.md" with { type: "text" };
 import asset155 from "../live/prompts/agent-final-message.md" with { type: "text" };
 import asset156 from "../live/prompts/live-client-protocol.md" with { type: "text" };
-import asset157 from "../live/prompts/live-instructions.md" with { type: "text" };
+import asset157 from "../neolive/prompts/live-instructions.md" with { type: "text" };
 import asset158 from "../live/prompts/operator-shared-message.md" with { type: "text" };
 import asset159 from "../live/prompts/operator-typed-message.md" with { type: "text" };
 import asset160 from "../live/prompts/subagent-importance.md" with { type: "text" };
@@ -3557,7 +3557,7 @@ export const promptAssets: readonly PromptAsset[] = [
 		})),
 		fixture: livePromptContextFixture,
 		consumerHints: [
-			"packages/coding-agent/src/live/prompts/live-instructions.md",
+			"packages/coding-agent/src/neolive/prompts/live-instructions.md",
 			"packages/coding-agent/src/live/personas.ts",
 		],
 	},

@@ -4,9 +4,10 @@ import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
 import { VibeSessionRegistry } from "../vibe/runtime";
+import { cfgLiveModel } from "../live/settings";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
-import { commandConsumed, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -203,6 +204,47 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: async (_command, runtime) => {
 			clearSubmittedText(runtime);
 			await runtime.ctx.handleLiveCommand();
+		},
+	},
+	{
+		name: "neolive",
+		icon: "voice",
+		get description() {
+			return t("commands.control.neoliveDescription");
+		},
+		allowArgs: true,
+		inlineHint: "[model [slug]]",
+		subcommands: [
+			{
+				name: "model",
+				get description() {
+					return t("commands.control.liveModelDescription");
+				},
+				usage: "[slug]",
+			},
+		],
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const { verb, rest } = parseSubcommand(command.args);
+			if (verb === "model") {
+				try {
+					if (rest) cfgLiveModel.set(runtime.ctx.settings, rest);
+					runtime.ctx.showStatus(
+						t("commands.control.liveModel", {
+							model: cfgLiveModel.get(runtime.ctx.settings),
+							detail: rest ? t("commands.control.liveModelNext") : t("commands.control.liveModelUnknown"),
+						}),
+					);
+				} catch (error) {
+					runtime.ctx.showError(errorMessage(error));
+				}
+				return;
+			}
+			if (verb) {
+				runtime.ctx.showError(t("commands.control.neoliveUsage"));
+				return;
+			}
+			await runtime.ctx.handleNeoLiveCommand();
 		},
 	},
 	{

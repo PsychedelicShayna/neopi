@@ -9,7 +9,7 @@ import {
 	cfgLiveForceDelegateKeyword,
 	cfgLiveSubmitKeyword,
 	cfgLiveSubmitSilenceMs,
-} from "../src/live/settings";
+} from "../src/neolive/settings";
 import { stripLiveKeyword } from "../src/live/keywords";
 
 describe("live keyword normalization", () => {

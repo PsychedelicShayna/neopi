@@ -107,7 +107,7 @@ class FakeLiveSession implements RpcLiveSession {
 
 	stop(): Promise<void> {
 		this.#stopped ??= (async () => {
-			await Bun.write(path.join(cwd, "live-stopped.json"), JSON.stringify({ voice: this.options.voice }));
+			await Bun.write(path.join(cwd, "live-stopped.json"), JSON.stringify({ voice: this.options.voice, instructions: this.options.instructions }));
 			this.options.callbacks.onTerminal();
 		})();
 		return this.#stopped;
