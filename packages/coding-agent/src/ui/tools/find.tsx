@@ -156,7 +156,9 @@ function Hit(props: { readonly hit: FindHit; readonly cwd?: string; readonly ran
 						{ s: tone, t: score },
 						{
 							s: "muted",
-							t: t(hit.truncated ? "tools.find.judged_inline_partial" : "tools.find.judged_inline", { count: hit.linesSeen }),
+							t: t(hit.truncated ? "tools.find.judged_inline_partial" : "tools.find.judged_inline", {
+								count: hit.linesSeen,
+							}),
 						},
 					]}
 					truncate="end"
@@ -205,7 +207,9 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		if (stats && stats.failed > 0) warnings.push(`${stats.failed}/${stats.requests} requests failed`);
 		if (stats?.expired) warnings.push(`${stats.expired}/${stats.requests} requests ran out of time`);
 		if (details.timeout)
-			warnings.push(t("tools.find.timeout_passages", { verified: details.timeout.verified, total: details.timeout.passages }));
+			warnings.push(
+				t("tools.find.timeout_passages", { verified: details.timeout.verified, total: details.timeout.passages }),
+			);
 		const warningMeta = warnings.map((text): TspText => [{ s: "warning", t: text }]);
 		const reason = result.isError ? resultText(result).split("\n", 1)[0] : undefined;
 		const errors = stats?.failures ?? [];
@@ -215,7 +219,9 @@ export const findPresenter: ToolPresenter<FindArgs, FindDetails> = {
 		));
 		const cost = stats ? `$${stats.cost.toFixed(4)}` : undefined;
 		const took = details.elapsedMs !== undefined ? `${(details.elapsedMs / 1000).toFixed(1)}s` : undefined;
-		const keywords = details.keywords?.length ? t("tools.find.keywords", { keywords: details.keywords.join(", ") }) : undefined;
+		const keywords = details.keywords?.length
+			? t("tools.find.keywords", { keywords: details.keywords.join(", ") })
+			: undefined;
 		const scope = details.scopePath === undefined ? undefined : t("tools.common.scope", { path: details.scopePath });
 		const base = {
 			look: "find" as const,

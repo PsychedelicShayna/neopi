@@ -439,10 +439,12 @@ function rosterWindow(
 	if (view.viewport.manual !== undefined) {
 		const above = Math.min(view.viewport.manual, view.viewport.max);
 		view.viewport.manual = above;
-		let low = 0, high = entries.length;
+		let low = 0,
+			high = entries.length;
 		while (low + 1 < high) {
 			const mid = (low + high) >>> 1;
-			if (entries.lineOffsets[mid]! <= above) low = mid; else high = mid;
+			if (entries.lineOffsets[mid]! <= above) low = mid;
+			else high = mid;
 		}
 		for (let i = low; i < entries.length && lines.length < room; i++) {
 			const from = Math.max(0, above - entries.lineOffsets[i]!);
@@ -471,9 +473,16 @@ function rosterWindow(
 	}
 	if (overflow) {
 		const above = view.viewport.manual ?? view.viewport.start;
-		lines.push(pen.theme.fg("dim", t("overlays.agent_hub.scroll_counts", {
-			rowOffset: String(above), dot: pen.sep, max: String(Math.max(0, total - above - lines.length)),
-		})));
+		lines.push(
+			pen.theme.fg(
+				"dim",
+				t("overlays.agent_hub.scroll_counts", {
+					rowOffset: String(above),
+					dot: pen.sep,
+					max: String(Math.max(0, total - above - lines.length)),
+				}),
+			),
+		);
 		items.push(undefined);
 	}
 	return { lines, items };
@@ -645,7 +654,11 @@ function keyHints(pen: Pen, view: HubAgentsView, narrowDetails: boolean, inner: 
 			"dim",
 			`${filter}1:agents  2:activity  ${tab}:roster  ${pages}:scroll  ${ok}:open  t:${next}  ${esc}:roster`,
 		);
-	if (view.canRestart) return pen.theme.fg("dim", `${filter}Shift+R:${t("overlays.agent_hub.hint_restart_advisor")}  ${ok}:open  ?:help  ${esc}:close`);
+	if (view.canRestart)
+		return pen.theme.fg(
+			"dim",
+			`${filter}Shift+R:${t("overlays.agent_hub.hint_restart_advisor")}  ${ok}:open  ?:help  ${esc}:close`,
+		);
 	if (inner < FULL_HINTS_WIDTH)
 		return pen.theme.fg(
 			"dim",

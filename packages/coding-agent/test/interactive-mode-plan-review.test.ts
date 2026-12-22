@@ -273,7 +273,9 @@ describe("InteractiveMode plan review rendering", () => {
 			term.press("enter");
 			term.type("e");
 		}
-		await term.waitFor(screen => screen.some(row => row.includes(child === "chooser" ? "Edit annotation" : "first note")));
+		await term.waitFor(screen =>
+			screen.some(row => row.includes(child === "chooser" ? "Edit annotation" : "first note")),
+		);
 		expect(review.current?.canDecide).toBe(false);
 		return { model: review.current!, focus: mode.shell.focused() };
 	}
@@ -716,7 +718,10 @@ describe("InteractiveMode plan review rendering", () => {
 		setDialogRegistry(registry);
 		try {
 			const review = catchReview();
-			const choices = [{ id: "execute", label: "Execute" }, { id: "keep", label: "Keep" }];
+			const choices = [
+				{ id: "execute", label: "Execute" },
+				{ id: "keep", label: "Keep" },
+			];
 			const a = mode.showPlanReview(ANNOTATION_PLAN, "Plan A", choices);
 			await term.settle();
 			const id = registry.list().find(item => item.family === "plan_review")!.dialogId;
@@ -785,9 +790,7 @@ describe("InteractiveMode plan review rendering", () => {
 					error: "dialog rejected that answer",
 				});
 				expect(mode.shell.focused()).toBe(focus);
-				expect(term.screen().join("\n")).toContain(
-					child === "chooser" ? "Edit annotation" : "first note",
-				);
+				expect(term.screen().join("\n")).toContain(child === "chooser" ? "Edit annotation" : "first note");
 				expect(registry.list()).toEqual([{ ...dialog, answerable: false }]); // No generic app entry can bypass the guard.
 
 				term.press("escape");

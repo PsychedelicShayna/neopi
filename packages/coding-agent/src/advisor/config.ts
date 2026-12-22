@@ -34,11 +34,7 @@ export {
 	ADVISOR_SYNC_BACKLOG_MODES,
 	slugifyAdvisorName,
 } from "./advisor-config-types";
-export type {
-	AdvisorReviewMode,
-	AdvisorSessionScope,
-	AdvisorSyncBacklog,
-} from "./advisor-config-types";
+export type { AdvisorReviewMode, AdvisorSessionScope, AdvisorSyncBacklog } from "./advisor-config-types";
 
 const WATCHDOG_ADVISOR_KEYS = [
 	"id",

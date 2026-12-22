@@ -29,9 +29,7 @@ function openCapture(sampleRate: number, callback: AudioSink): CaptureHandle {
 /** One 16 kHz microphone stream for live voice and both composer dictation paths.
  * Subscribers receive the same frames; stopping one never closes another's mic.
  */
-export function createSharedAudioCapture(
-	open: CaptureFactory = openCapture,
-): CaptureFactory {
+export function createSharedAudioCapture(open: CaptureFactory = openCapture): CaptureFactory {
 	const subscribers = new Set<AudioSink>();
 	let capture: CaptureHandle | undefined;
 	let rate: number | undefined;

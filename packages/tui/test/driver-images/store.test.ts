@@ -93,7 +93,9 @@ describe("TerminalImages: kitty", () => {
 			const result = frame(images, [block]);
 			expect(result.rows[0]!.rows.join("")).toContain("\u{10EEEE}");
 			expect(result.sequences).toContain("U=1");
-		} finally { block.dispose(); }
+		} finally {
+			block.dispose();
+		}
 	});
 	it("transmits once by id and draws rows of per-row placements", () => {
 		const { images } = rig();

@@ -159,13 +159,20 @@ describe("command reports in Tern", () => {
 		});
 		const rows = navigation.p.rows as TspTableProps["rows"];
 		// Key ids travel as `key` spans (Tern draws the keycaps); prose and code keep their own tokens.
-		for (const [direction, chord] of [["left", "alt+left"], ["right", "alt+right"]]) {
+		for (const [direction, chord] of [
+			["left", "alt+left"],
+			["right", "alt+right"],
+		]) {
 			const word = rows.find(row => JSON.stringify(row.cells.action).includes(`Move cursor word ${direction}`));
 			expect(word?.cells.keys).toContainEqual({ t: chord, s: "key" });
 		}
 		const other = (ui.get(groups[2]!.c[0]!).p.rows as TspTableProps["rows"]).map(row => row.cells);
 		const copy = other.find(cells => JSON.stringify(cells.action).includes("Copy mode over the whole transcript"));
-		expect(copy?.keys).toEqual([{ t: "ctrl+\\", s: "key" }, { t: " ", s: "dim" }, { t: "ctrl+n", s: "key" }]);
+		expect(copy?.keys).toEqual([
+			{ t: "ctrl+\\", s: "key" },
+			{ t: " ", s: "dim" },
+			{ t: "ctrl+n", s: "key" },
+		]);
 		expect(other).toContainEqual({
 			keys: [{ t: "!!", s: "code" }],
 			action: [{ t: "Run bash command (excluded from context)" }],

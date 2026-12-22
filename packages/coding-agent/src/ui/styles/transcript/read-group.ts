@@ -61,7 +61,8 @@ function readPath(cx: PaintContext, row: ReadTermRow): string {
 function notes(cx: PaintContext, row: ReadTermRow): string {
 	const theme = cx.theme;
 	let out = "";
-	if (row.correctedFrom) out += theme.fg("dim", t("overlays.read_tool_group.corrected_from_paren", { correctedFrom: row.correctedFrom }));
+	if (row.correctedFrom)
+		out += theme.fg("dim", t("overlays.read_tool_group.corrected_from_paren", { correctedFrom: row.correctedFrom }));
 	if (row.conflicts)
 		out += ` ${theme.fg("warning", `(${theme.symbols.symbol("status.warning")} ${row.conflicts} conflict${row.conflicts === 1 ? "" : "s"})`)}`;
 	return out;

@@ -3880,7 +3880,6 @@ export class SessionManager {
 		let loaded: SessionLoadResult;
 		let sourceSize: number | null;
 		try {
-
 			loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 			sourceSize =
 				loaded.sourceSize !== undefined
@@ -4456,7 +4455,13 @@ export class SessionManager {
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 			if (movedFrom && this.#sessionFile) {
-				await this.#rebaseMovedTranscripts(registry, movedFrom, this.#sessionFile, movedArtifactsByRename, placement);
+				await this.#rebaseMovedTranscripts(
+					registry,
+					movedFrom,
+					this.#sessionFile,
+					movedArtifactsByRename,
+					placement,
+				);
 			}
 		} catch (error) {
 			try {
@@ -6668,10 +6673,12 @@ export class SessionManager {
 		const loaded = options?.throwIfMissing
 			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
 			: probed;
-		await manager.#releaseLeaseOnFailure(() => manager.#setSessionFile(filePath, loaded, {
-			throwIfMissing: options?.throwIfMissing,
-			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
-		}));
+		await manager.#releaseLeaseOnFailure(() =>
+			manager.#setSessionFile(filePath, loaded, {
+				throwIfMissing: options?.throwIfMissing,
+				newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
+			}),
+		);
 		return manager;
 	}
 

@@ -72,7 +72,9 @@ function createHarness(factory?: (options: LiveSessionControllerOptions) => Live
 		session: { settings, prewarmModelConnection: vi.fn() },
 		statusLine: {
 			setLiveLevels: vi.fn(() => false),
-			setLiveStatus: vi.fn((status: unknown) => { liveStatus = status; }),
+			setLiveStatus: vi.fn((status: unknown) => {
+				liveStatus = status;
+			}),
 		},
 	});
 	const editor = ctx.composer;
@@ -661,7 +663,10 @@ describe("NeoLiveCommandController", () => {
 		cfgLiveSubmitSilenceMs.set(h.ctx.settings, 20);
 		await h.controller.handleCommand();
 		try {
-			h.editor.attachImage({ type: "image", data: "img", mimeType: "image/png" }, { link: "file:///tmp/future.png" });
+			h.editor.attachImage(
+				{ type: "image", data: "img", mimeType: "image/png" },
+				{ link: "file:///tmp/future.png" },
+			);
 			speak(h, 1, "delivered speech", true);
 			speak(h, 2, "next request send off", true);
 			h.callbacks().onSpeechSent?.("delivered speech", [1]);
@@ -680,7 +685,10 @@ describe("NeoLiveCommandController", () => {
 		cfgLiveSubmitSilenceMs.set(h.ctx.settings, 20);
 		await h.controller.handleCommand();
 		try {
-			h.editor.attachImage({ type: "image", data: "img", mimeType: "image/png" }, { link: "file:///tmp/future.png" });
+			h.editor.attachImage(
+				{ type: "image", data: "img", mimeType: "image/png" },
+				{ link: "file:///tmp/future.png" },
+			);
 			speak(h, 1, "delivered speech", true);
 			speak(h, 2, "next request send off", true);
 			h.callbacks().onSpeechSent?.("delivered speech", [1]);
@@ -879,7 +887,10 @@ describe("NeoLiveCommandController", () => {
 			await h.controller.handleCommand();
 			try {
 				h.editor.insertText("Review: ");
-				const content = attachment === "collapsed paste" ? `${"payload\n".repeat(10)}full attachment payload` : "full attachment payload";
+				const content =
+					attachment === "collapsed paste"
+						? `${"payload\n".repeat(10)}full attachment payload`
+						: "full attachment payload";
 				if (attachment === "collapsed paste") h.ctx.shell.paste(content);
 				else h.editor.insertTextAttachment(content);
 				h.speech("Iris, tell me a joke");
@@ -973,7 +984,9 @@ describe("NeoLiveCommandController", () => {
 				cfgLiveSubmitSilenceMs.set(h.ctx.settings, 10);
 				await h.controller.handleCommand();
 				try {
-					const content = (attachment === "collapsed paste" ? "payload\n".repeat(10) : "") + "const value = 1;\n\n// send it now\n// thanks";
+					const content =
+						(attachment === "collapsed paste" ? "payload\n".repeat(10) : "") +
+						"const value = 1;\n\n// send it now\n// thanks";
 					h.editor.insertText("Review:\n");
 					if (attachment === "collapsed paste") h.ctx.shell.paste(content);
 					else h.editor.insertTextAttachment(content);

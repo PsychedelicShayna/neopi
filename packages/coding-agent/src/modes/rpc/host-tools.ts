@@ -196,7 +196,8 @@ export class RpcHostToolBridge {
 		let error: Error | undefined;
 		for (const [id, pending] of this.#pendingCalls) {
 			if (retained?.has(pending.toolName)) continue;
-			if (!this.#closedError) this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId: id });
+			if (!this.#closedError)
+				this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId: id });
 			pending.reject((error ??= new Error(message)));
 		}
 	}

@@ -7282,7 +7282,9 @@ function diffDiscovery(
 	const replacedCacheProviders = sameItems(before.replacedCacheProviders, after.replacedCacheProviders)
 		? undefined
 		: after.replacedCacheProviders;
-	const modelFactSources = sameItems(before.modelFactSources, after.modelFactSources) ? undefined : after.modelFactSources;
+	const modelFactSources = sameItems(before.modelFactSources, after.modelFactSources)
+		? undefined
+		: after.modelFactSources;
 	return models || metricRows || states || authoritativeProviders || replacedCacheProviders || modelFactSources
 		? { models, metricRows, states, authoritativeProviders, replacedCacheProviders, modelFactSources }
 		: undefined;
@@ -7298,7 +7300,11 @@ function applyDiscoveryDelta(
 	return {
 		states: delta.states ?? previous.states,
 		catalog:
-			delta.models || delta.metricRows || delta.authoritativeProviders || delta.replacedCacheProviders || delta.modelFactSources
+			delta.models ||
+			delta.metricRows ||
+			delta.authoritativeProviders ||
+			delta.replacedCacheProviders ||
+			delta.modelFactSources
 				? {
 						models: applyMirrorRows(before.models, delta.models),
 						metricRows: applyMirrorRows(before.metricRows, delta.metricRows),

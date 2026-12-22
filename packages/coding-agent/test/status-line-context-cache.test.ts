@@ -212,30 +212,49 @@ describe("status line context usage", () => {
 });
 
 const annotated: StatusLineSettings = {
-	preset: "custom", leftSegments: ["pi"], rightSegments: ["session_name"],
-	separator: "none", sessionAccent: false, contextLine: "annotated",
+	preset: "custom",
+	leftSegments: ["pi"],
+	rightSegments: ["session_name"],
+	separator: "none",
+	sessionAccent: false,
+	contextLine: "annotated",
 };
 const embedded: StatusLineSettings = {
-	...annotated, leftSegments: ["pi", "context_pct"], rightSegments: ["context_total", "session_name"], contextLine: "embedded",
+	...annotated,
+	leftSegments: ["pi", "context_pct"],
+	rightSegments: ["context_total", "session_name"],
+	contextLine: "embedded",
 };
 function contextFacts(patch: Partial<StatusFacts> = {}): StatusFacts {
 	return statusFacts({
-		model: { id: "test-model", thinking: false }, sessionName: "test", autoCompact: true,
+		model: { id: "test-model", thinking: false },
+		sessionName: "test",
+		autoCompact: true,
 		context: { tokens: 50_000, window: 100_000, percent: 50 },
-		compaction: { speculationPercent: 65, thresholdPercent: 80 }, ...patch,
+		compaction: { speculationPercent: 65, thresholdPercent: 80 },
+		...patch,
 	});
 }
 
 /** Both actual status surfaces for this shape: the attachment and the standalone panel. */
-function paintStatus(settings: StatusLineSettings, facts: StatusFacts, width: number, shapeId = "box", completing = false) {
+function paintStatus(
+	settings: StatusLineSettings,
+	facts: StatusFacts,
+	width: number,
+	shapeId = "box",
+	completing = false,
+) {
 	const shape = composerShape(shapeId);
 	const props = { settings: () => settings, facts: () => facts, placement: () => shapePlacement(shape, completing) };
-	const top = shape.statusAttachment ? printRows(() => createStatusLine(props).preview(shape.statusAttachment), width) : [];
+	const top = shape.statusAttachment
+		? printRows(() => createStatusLine(props).preview(shape.statusAttachment), width)
+		: [];
 	const bottom = printRows(() => createStatusLine(props).panel, width);
 	return { top, bottom };
 }
 
-const border = (settings = annotated, facts = contextFacts(), width = 80) => paintStatus(settings, facts, width).top[0]!;
+const border = (settings = annotated, facts = contextFacts(), width = 80) =>
+	paintStatus(settings, facts, width).top[0]!;
 
 describe("status line context and placement", () => {
 	it("splits the gap gauge into used (accent) and unused (border) portions", () => {
@@ -252,9 +271,14 @@ describe("status line context and placement", () => {
 	});
 
 	it("keeps embedded context on the gauge while the session is unnamed", () => {
-		const row = border({ ...embedded, rightSegments: ["session_name"] }, contextFacts({
-			sessionName: undefined, context: { tokens: 80_000, window: 1_000_000, percent: 8 },
-		}), 120);
+		const row = border(
+			{ ...embedded, rightSegments: ["session_name"] },
+			contextFacts({
+				sessionName: undefined,
+				context: { tokens: 80_000, window: 1_000_000, percent: 8 },
+			}),
+			120,
+		);
 		expect(visibleWidth(row)).toBe(120);
 		const text = Bun.stripANSI(row);
 		expect(text).not.toContain("8.0%/1M");
@@ -263,9 +287,19 @@ describe("status line context and placement", () => {
 	});
 
 	it("reserves embedded context labels when a long session title consumes the status line", () => {
-		const row = border({ ...embedded, leftSegments: ["pi", "model", "path", "context_pct"], rightSegments: ["session_name"], separator: "powerline-thin" }, contextFacts({
-			sessionName: "28大学生AI赋能司法行政创新挑战 law agent", context: { tokens: 50_000, window: 200_000, percent: 25 },
-		}), 48);
+		const row = border(
+			{
+				...embedded,
+				leftSegments: ["pi", "model", "path", "context_pct"],
+				rightSegments: ["session_name"],
+				separator: "powerline-thin",
+			},
+			contextFacts({
+				sessionName: "28大学生AI赋能司法行政创新挑战 law agent",
+				context: { tokens: 50_000, window: 200_000, percent: 25 },
+			}),
+			48,
+		);
 		expect(visibleWidth(row)).toBe(48);
 		expect(Bun.stripANSI(row)).toContain("25%");
 		expect(Bun.stripANSI(row)).toContain("200K");
@@ -288,12 +322,19 @@ describe("status line context and placement", () => {
 	});
 
 	it.each(["box", "band", "claude", "rule", "pi", "borderless", "rail", "field"])(
-		"fills the available width with one context_bar in either group of %s", shape => {
+		"fills the available width with one context_bar in either group of %s",
+		shape => {
 			for (const group of ["left", "right"]) {
-				const { top, bottom } = paintStatus({ ...annotated,
-					leftSegments: group === "left" ? ["model", "context_bar"] : ["model"],
-					rightSegments: group === "right" ? ["context_bar"] : [],
-				}, contextFacts(), 80, shape);
+				const { top, bottom } = paintStatus(
+					{
+						...annotated,
+						leftSegments: group === "left" ? ["model", "context_bar"] : ["model"],
+						rightSegments: group === "right" ? ["context_bar"] : [],
+					},
+					contextFacts(),
+					80,
+					shape,
+				);
 				const lines = [...top, ...bottom].map(row => Bun.stripANSI(row));
 				const gauge = lines.find(row => row.includes("┃"));
 				expect(gauge).toBeDefined();
@@ -306,8 +347,12 @@ describe("status line context and placement", () => {
 
 	it("keeps a context_bar between its neighbors and hides it below eight cells", () => {
 		for (const side of ["leftSegments", "rightSegments"]) {
-			const { bottom } = paintStatus({ ...annotated, leftSegments: [], rightSegments: [],
-				[side]: ["model", "context_bar", "context_pct"] }, contextFacts(), 100, "pi");
+			const { bottom } = paintStatus(
+				{ ...annotated, leftSegments: [], rightSegments: [], [side]: ["model", "context_bar", "context_pct"] },
+				contextFacts(),
+				100,
+				"pi",
+			);
 			const line = Bun.stripANSI(bottom.at(-1)!);
 			expect(visibleWidth(line)).toBe(100);
 			expect(line).toContain("test-model");
@@ -373,19 +418,32 @@ describe("viewed session context changes", () => {
 		const state = { messages, model };
 		let calls = 0;
 		const session = statusSession({
-			model, state, messages,
+			model,
+			state,
+			messages,
 			subscribe(listener: NonNullable<typeof notify>) {
 				notify = listener;
-				return () => { notify = undefined; };
+				return () => {
+					notify = undefined;
+				};
 			},
-			getContextUsage: () => ({ tokens: JSON.stringify(state.messages).length, contextWindow: model.contextWindow, percent: ++calls }),
+			getContextUsage: () => ({
+				tokens: JSON.stringify(state.messages).length,
+				contextWindow: model.contextWindow,
+				percent: ++calls,
+			}),
 		});
 		const line = statusLine(session);
-		return { line, state, calls: () => calls, async emit(type: "message_end" | "model_changed" | "message_update") {
-			notify?.({ type } as Parameters<NonNullable<typeof notify>>[0]);
-			if (type === "message_update") vi.advanceTimersByTime(100);
-			await flushStatus();
-		} };
+		return {
+			line,
+			state,
+			calls: () => calls,
+			async emit(type: "message_end" | "model_changed" | "message_update") {
+				notify?.({ type } as Parameters<NonNullable<typeof notify>>[0]);
+				if (type === "message_update") vi.advanceTimersByTime(100);
+				await flushStatus();
+			},
+		};
 	}
 
 	it("updates appended messages, rebuilt branches and model windows without re-querying on repaint", async () => {
@@ -398,7 +456,10 @@ describe("viewed session context changes", () => {
 		await view.emit("message_end");
 		const appended = view.line.facts().context.tokens;
 		expect(appended).toBeGreaterThan(first);
-		view.state.messages = [{ role: "user", content: "new branch" }, { role: "assistant", content: "other answer" }];
+		view.state.messages = [
+			{ role: "user", content: "new branch" },
+			{ role: "assistant", content: "other answer" },
+		];
 		view.line.refresh();
 		expect(view.line.facts().context.tokens).toBeGreaterThan(appended);
 		view.state.model.contextWindow = 400_000;
@@ -412,9 +473,23 @@ describe("viewed session context changes", () => {
 		try {
 			const text = { type: "text", text: "partial" };
 			const args = { content: "", payload: { text: "x" } };
-			const view = observed([{ role: "assistant", content: [text, { type: "toolCall", name: "write", arguments: args }] }]);
-			for (const grow of [() => { text.text += " response"; }, () => { args.content = "body"; },
-				() => { args.content += " and more"; }, () => { args.payload.text = "x".repeat(40); }]) {
+			const view = observed([
+				{ role: "assistant", content: [text, { type: "toolCall", name: "write", arguments: args }] },
+			]);
+			for (const grow of [
+				() => {
+					text.text += " response";
+				},
+				() => {
+					args.content = "body";
+				},
+				() => {
+					args.content += " and more";
+				},
+				() => {
+					args.payload.text = "x".repeat(40);
+				},
+			]) {
 				const before = view.line.facts().context.tokens;
 				grow();
 				await view.emit("message_update");
@@ -440,9 +515,15 @@ describe("viewed session context changes", () => {
 	it("uses the viewed session's tokenizer and settings after a host refresh", () => {
 		const policy = Settings.isolated();
 		const agent = { tokenizer: { count: () => 70 } };
-		const session = statusSession({ settings: policy, agent, getContextUsage: () => ({
-			tokens: agent.tokenizer.count(), contextWindow: 100_000, percent: 0.07,
-		}) });
+		const session = statusSession({
+			settings: policy,
+			agent,
+			getContextUsage: () => ({
+				tokens: agent.tokenizer.count(),
+				contextWindow: 100_000,
+				percent: 0.07,
+			}),
+		});
 		const line = statusLine(session);
 		expect(line.facts().context.tokens).toBe(70);
 		agent.tokenizer = { count: () => 90 };
@@ -455,14 +536,22 @@ describe("viewed session context changes", () => {
 
 	function policyLine(policy: Settings, input = ["text"]) {
 		const model = { id: "test-model", provider: "test", contextWindow: 100_000, input };
-		return statusLine(statusSession({ settings: policy, model, state: { messages: [], model },
-			getContextUsage: () => ({ tokens: 10_000, contextWindow: 100_000, percent: 10 }),
-		}), annotated);
+		return statusLine(
+			statusSession({
+				settings: policy,
+				model,
+				state: { messages: [], model },
+				getContextUsage: () => ({ tokens: 10_000, contextWindow: 100_000, percent: 10 }),
+			}),
+			annotated,
+		);
 	}
 
 	it("hides only the speculation tick for instant vision snapcompact or disabled async compaction", () => {
-		for (const line of [policyLine(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }), ["text", "image"]),
-			policyLine(Settings.isolated({ "compaction.asyncEnabled": false }))]) {
+		for (const line of [
+			policyLine(Settings.isolated({ "compaction.methodOrder": ["snapcompact", "soft"] }), ["text", "image"]),
+			policyLine(Settings.isolated({ "compaction.asyncEnabled": false })),
+		]) {
 			const text = Bun.stripANSI(border(annotated, line.facts()));
 			expect(text).toContain("┃");
 			expect(text).not.toContain("╎");
@@ -489,7 +578,9 @@ describe("viewed session context changes", () => {
 		cfgStatusLineRightSegments.override(settings, ["context_total", "session_name"]);
 		cfgStatusLineContextLine.override(settings, "embedded");
 		try {
-			const line = statusLine(usageSession(() => ({ tokens: 80_000, contextWindow: 1_000_000, percent: 8 }), 1_000_000));
+			const line = statusLine(
+				usageSession(() => ({ tokens: 80_000, contextWindow: 1_000_000, percent: 8 }), 1_000_000),
+			);
 			const text = Bun.stripANSI(border(line.settings(), line.facts(), 120));
 			expect(visibleWidth(text)).toBe(120);
 			expect(text).not.toContain("8.0%/1M");

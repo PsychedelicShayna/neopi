@@ -96,13 +96,18 @@ describe("AskTool timeout", () => {
 		const select = vi.fn<AskSelect>(
 			(title, options, dialogOptions) =>
 				new Promise(resolve => {
-					selector = mountLayer(() => HookSelector({
-						title, options, onSelect: resolve, onCancel: () => resolve(undefined),
-						timeout: dialogOptions?.timeout,
-						onTimeout: dialogOptions?.onTimeout,
-						onTimeoutStart: dialogOptions?.onTimeoutStart,
-						onTimeoutReset: dialogOptions?.onTimeoutReset,
-					}));
+					selector = mountLayer(() =>
+						HookSelector({
+							title,
+							options,
+							onSelect: resolve,
+							onCancel: () => resolve(undefined),
+							timeout: dialogOptions?.timeout,
+							onTimeout: dialogOptions?.onTimeout,
+							onTimeoutStart: dialogOptions?.onTimeoutStart,
+							onTimeoutReset: dialogOptions?.onTimeoutReset,
+						}),
+					);
 				}),
 		);
 		const { context, abort } = selectContext(select);

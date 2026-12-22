@@ -32,7 +32,9 @@ export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection)
 	};
 	return detection.kind === "unresolved_tool_call"
 		? prompt.render(unresolvedToolCallLoopRedirectTemplate, context)
-		: renderPromptAsset("system/tool-call-loop-redirect.md", toolCallLoopRedirectTemplate, context, { kind: "notice" });
+		: renderPromptAsset("system/tool-call-loop-redirect.md", toolCallLoopRedirectTemplate, context, {
+				kind: "notice",
+			});
 }
 
 export function toolCallLoopRedirectDetails(detection: RepeatedToolCallDetection): ToolCallLoopRedirectDetails {

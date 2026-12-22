@@ -171,38 +171,41 @@ function Preview(props: { readonly model: LogViewerModel }): JSXNode {
 export function LogViewer(props: { readonly model: LogViewerModel }): JSXNode {
 	const model = props.model;
 	const p = computed(() => pickerProps(model));
-	return () => model.help ? (
-		<col role="omp.menu.vim-help" onKey={key => model.key(key)}>
-			{menuHelpLines(undefined, t("cli.commands.debug.logs.expand_help")).map(line => <text text={line} />)}
-		</col>
-	) : (
-		<picker
-			title={() => p().title}
-			subtitle={() => p().subtitle}
-			noun={() => p().noun}
-			size={() => p().size}
-			layout={() => p().layout}
-			preview={() => p().preview}
-			query={() => p().query}
-			cursor={() => p().cursor}
-			placeholder={() => p().placeholder}
-			columns={() => p().columns}
-			items={() => p().items}
-			order={() => p().order}
-			hits={() => p().hits}
-			selected={() => p().selected}
-			current={() => p().current}
-			total={() => p().total}
-			empty={() => p().empty}
-			message={() => p().message}
-			actions={() => p().actions}
-			term={{ role: "omp.app.logs", viewer: model }}
-			onKey={key => model.key(key)}
-			onSelect={item => model.select(item, false)}
-			onActivate={item => model.select(item, true)}
-			onAction={act => model.action(act)}
-		>
-			<Preview model={model} />
-		</picker>
-	);
+	return () =>
+		model.help ? (
+			<col role="omp.menu.vim-help" onKey={key => model.key(key)}>
+				{menuHelpLines(undefined, t("cli.commands.debug.logs.expand_help")).map(line => (
+					<text text={line} />
+				))}
+			</col>
+		) : (
+			<picker
+				title={() => p().title}
+				subtitle={() => p().subtitle}
+				noun={() => p().noun}
+				size={() => p().size}
+				layout={() => p().layout}
+				preview={() => p().preview}
+				query={() => p().query}
+				cursor={() => p().cursor}
+				placeholder={() => p().placeholder}
+				columns={() => p().columns}
+				items={() => p().items}
+				order={() => p().order}
+				hits={() => p().hits}
+				selected={() => p().selected}
+				current={() => p().current}
+				total={() => p().total}
+				empty={() => p().empty}
+				message={() => p().message}
+				actions={() => p().actions}
+				term={{ role: "omp.app.logs", viewer: model }}
+				onKey={key => model.key(key)}
+				onSelect={item => model.select(item, false)}
+				onActivate={item => model.select(item, true)}
+				onAction={act => model.action(act)}
+			>
+				<Preview model={model} />
+			</picker>
+		);
 }

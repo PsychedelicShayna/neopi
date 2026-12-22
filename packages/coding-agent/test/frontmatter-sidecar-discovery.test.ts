@@ -96,14 +96,26 @@ describe("frontmatter TOML sidecars through discovery and writers", () => {
 	});
 
 	test("managed skill update writes the sidecar and leaves the YAML fence untouched", async () => {
-		await writeManagedSkill({ origin: { generator: "manage_skill" }, action: "create", name: "demo", description: "Old.", body: "Old body" });
+		await writeManagedSkill({
+			origin: { generator: "manage_skill" },
+			action: "create",
+			name: "demo",
+			description: "Old.",
+			body: "Old body",
+		});
 		const dir = path.join(getManagedSkillsDir(), "demo");
 		const md = path.join(dir, "SKILL.md");
 		const toml = path.join(dir, "SKILL.toml");
 		const fence = (await Bun.file(md).text()).split("\n\n")[0];
 		await fs.writeFile(toml, '# operator\nname = "demo"\ndescription = "Old."\nextra = 1\n');
 
-		await writeManagedSkill({ origin: { generator: "manage_skill" }, action: "update", name: "demo", description: "New.", body: "New body" });
+		await writeManagedSkill({
+			origin: { generator: "manage_skill" },
+			action: "update",
+			name: "demo",
+			description: "New.",
+			body: "New body",
+		});
 
 		const markdown = await Bun.file(md).text();
 		expect(markdown.startsWith(fence)).toBe(true);
@@ -116,8 +128,20 @@ describe("frontmatter TOML sidecars through discovery and writers", () => {
 	});
 
 	test("managed skill without a sidecar is written as YAML and gains no TOML", async () => {
-		await writeManagedSkill({ origin: { generator: "manage_skill" }, action: "create", name: "plain", description: "D.", body: "Body" });
-		await writeManagedSkill({ origin: { generator: "manage_skill" }, action: "update", name: "plain", description: "E.", body: "Body 2" });
+		await writeManagedSkill({
+			origin: { generator: "manage_skill" },
+			action: "create",
+			name: "plain",
+			description: "D.",
+			body: "Body",
+		});
+		await writeManagedSkill({
+			origin: { generator: "manage_skill" },
+			action: "update",
+			name: "plain",
+			description: "E.",
+			body: "Body 2",
+		});
 		const dir = path.join(getManagedSkillsDir(), "plain");
 		expect(await Bun.file(path.join(dir, "SKILL.md")).text()).toContain("description: E.");
 		expect(await Bun.file(path.join(dir, "SKILL.toml")).exists()).toBe(false);

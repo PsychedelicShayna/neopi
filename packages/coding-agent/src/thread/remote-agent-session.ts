@@ -36,7 +36,15 @@
  * with an error naming the worker, and treats `dispose` as already done.
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { Effort, ImageContent, Model, ServiceTier, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTier,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import { heldTranscriptPaths } from "../registry/agent-registry";
 import { AUTO_THINKING } from "../thinking/levels";
@@ -1057,7 +1065,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * session) stops holding the home worker: their answer may never come.
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
-		const disposing = this.#closed === undefined ? this.#command("dispose", options, heldTranscriptPaths()) : undefined;
+		const disposing =
+			this.#closed === undefined ? this.#command("dispose", options, heldTranscriptPaths()) : undefined;
 		if (wait) this.#abandonHoldsOn(wait);
 		if (!disposing) return;
 		try {

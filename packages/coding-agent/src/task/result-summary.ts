@@ -76,31 +76,36 @@ export function formatTaskResultSummary(
 		!result.isolated &&
 		["idle", "parked"].includes(AgentRegistry.global().get(result.id)?.status ?? "");
 	const render = (truncated: boolean): string =>
-		renderPromptAsset("tools/task-summary.md", taskSummaryTemplate, {
-			agentName: result.agent,
-			id: result.id,
-			status,
-			model: result.resolvedModel,
-			fallback: result.resolvedModelIsFallback === true,
-			duration: formatDuration(options.totalDurationMs),
-			abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
-			error: error === undefined ? undefined : escapeHarnessTags(error),
-			resumable,
-			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
-			truncated,
-			meta: result.outputMeta
-				? {
-						lineCount: result.outputMeta.lineCount,
-						charSize: formatBytes(result.outputMeta.charCount),
-					}
-				: undefined,
-			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
-			handedOffJobs: result.handedOffJobs?.map(job => ({
-				...job,
-				label: escapeHarnessTags(job.label),
-				deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
-			})),
-		}, { cwd: options.cwd, kind: "notice" });
+		renderPromptAsset(
+			"tools/task-summary.md",
+			taskSummaryTemplate,
+			{
+				agentName: result.agent,
+				id: result.id,
+				status,
+				model: result.resolvedModel,
+				fallback: result.resolvedModelIsFallback === true,
+				duration: formatDuration(options.totalDurationMs),
+				abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
+				error: error === undefined ? undefined : escapeHarnessTags(error),
+				resumable,
+				preview: escapeHarnessTags(truncated ? previewHead(output) : output),
+				truncated,
+				meta: result.outputMeta
+					? {
+							lineCount: result.outputMeta.lineCount,
+							charSize: formatBytes(result.outputMeta.charCount),
+						}
+					: undefined,
+				mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+				handedOffJobs: result.handedOffJobs?.map(job => ({
+					...job,
+					label: escapeHarnessTags(job.label),
+					deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
+				})),
+			},
+			{ cwd: options.cwd, kind: "notice" },
+		);
 	if (result.outputPath === undefined) return render(false);
 	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);
 	const whole = render(false);

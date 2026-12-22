@@ -130,7 +130,8 @@ function paintCopy(node: UiNode, cx: PaintContext): Block {
 	const ranges: [number, number][] = [];
 	const body = laneRows(cx, items, width - 1, "success", (start, end) => {
 		const index = ranges.length;
-		if (!descended || (index >= descended.at && index < descended.at + descended.blocks.length)) ranges.push([start, end]);
+		if (!descended || (index >= descended.at && index < descended.at + descended.blocks.length))
+			ranges.push([start, end]);
 		else ranges.push([0, 0]);
 	});
 	const screen = transcriptScreen(node, cx, {

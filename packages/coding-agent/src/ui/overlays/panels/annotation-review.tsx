@@ -492,7 +492,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 				else if (event.type === "select" || event.type === "activate")
 					model.pick(leaf, event.item, event.type === "activate");
 				else if (event.type === "edit") model.editDraft(event);
-    else if (event.type === "undo") model.undoDraft();
+				else if (event.type === "undo") model.undoDraft();
 			}}
 		>
 			{model.textSource ? (

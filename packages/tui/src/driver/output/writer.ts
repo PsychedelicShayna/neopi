@@ -400,7 +400,7 @@ export class FrameWriter {
 	/** The normal screen's known text, never a queued frame, alternate screen or guessed reflow. */
 	visibleRows(): readonly string[] {
 		if (this.#alt || this.#resize || this.#anchoring || this.#stale || !this.#started) return [];
-		return [...this.#visibleHistory, ...this.#shown].map(row => row === UNKNOWN_ROW ? "" : row);
+		return [...this.#visibleHistory, ...this.#shown].map(row => (row === UNKNOWN_ROW ? "" : row));
 	}
 
 	/**
@@ -808,7 +808,11 @@ export class FrameWriter {
 			this.#fill = undefined;
 		}
 		if (history?.kind === "replay") {
-			if (this.#replayAppends || (frame.reflow && this.#options.resizeScrollback === "append" && !this.#options.hostOwnsGrid?.())) this.#replayAppends = false;
+			if (
+				this.#replayAppends ||
+				(frame.reflow && this.#options.resizeScrollback === "append" && !this.#options.hostOwnsGrid?.())
+			)
+				this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}
 		const clearing = this.#pendingClear;
@@ -1508,7 +1512,8 @@ export class FrameWriter {
 				: Math.max(0, Math.min(row - above, height - total));
 			this.#cursorRow = row - top;
 			this.#topLo = this.#topHi = top;
-			if (this.#visibleHistory.length > top) this.#visibleHistory = this.#visibleHistory.slice(this.#visibleHistory.length - top);
+			if (this.#visibleHistory.length > top)
+				this.#visibleHistory = this.#visibleHistory.slice(this.#visibleHistory.length - top);
 		} else {
 			this.#visibleHistory = [];
 			this.#cursorRow = Math.min(above, height - 1);

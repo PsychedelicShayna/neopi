@@ -97,7 +97,8 @@ export const goalPresenter: ToolPresenter<GoalArgs, GoalDetails> = {
 	call(args) {
 		const op = opLabel(args?.op);
 		const objective = args?.objective ? replaceTabs(args.objective.trim()) : undefined;
-		const budget = args?.token_budget !== undefined ? t("tools.goal.budget", { tokens: tokens(args.token_budget) }) : undefined;
+		const budget =
+			args?.token_budget !== undefined ? t("tools.goal.budget", { tokens: tokens(args.token_budget) }) : undefined;
 		return {
 			label: head(
 				op,
@@ -143,7 +144,11 @@ export const goalPresenter: ToolPresenter<GoalArgs, GoalDetails> = {
 		const used = tokens(goal.tokensUsed ?? 0);
 		let usage =
 			goal.tokenBudget !== undefined
-				? t("tools.goal.usage", { used, total: tokens(goal.tokenBudget), left: tokens(Math.max(0, goal.tokenBudget - (goal.tokensUsed ?? 0))) })
+				? t("tools.goal.usage", {
+						used,
+						total: tokens(goal.tokenBudget),
+						left: tokens(Math.max(0, goal.tokenBudget - (goal.tokensUsed ?? 0))),
+					})
 				: `${used} tokens`;
 		if (goal.timeUsedSeconds) usage += ` · ${t("tools.goal.elapsed", { time: duration(goal.timeUsedSeconds) })}`;
 		const report = result.details?.completionBudgetReport;

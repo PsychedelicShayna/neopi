@@ -80,11 +80,7 @@ export function captureRpcSessionControlState(
 		fastModeSupported: session.isFastModeSupported(),
 		extendedContextEnabled: cfgExtendedContext.get(session.settings),
 		computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
-		dictationAvailable: isDictationAvailable(
-			session.settings,
-			session.modelRegistry,
-			session.model?.provider,
-		),
+		dictationAvailable: isDictationAvailable(session.settings, session.modelRegistry, session.model?.provider),
 		advisorEnabled: advisorOverview.configured,
 		// Stopping the runtime keeps the last statuses for the status line; a disabled advisor reports no roster.
 		advisors: advisorOverview.configured

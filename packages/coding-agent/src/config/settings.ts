@@ -38,11 +38,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { pollFile } from "@oh-my-pi/pi-natives/file-poll";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import {
-	SETTINGS_FILE_SCOPES,
-	type SettingsFileScope,
-	type SettingsResolution,
-} from "./settings-defs";
+import { SETTINGS_FILE_SCOPES, type SettingsFileScope, type SettingsResolution } from "./settings-defs";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./model-selector";
 import { JSONC, YAML } from "bun";
@@ -5185,7 +5181,10 @@ export class Settings {
 			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
 			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = source.path;
 		}
-		if (sources.length > 1 && sources.some(source => hasLegacyClassifier(source.path === writablePath ? global : source.settings))) {
+		if (
+			sources.length > 1 &&
+			sources.some(source => hasLegacyClassifier(source.path === writablePath ? global : source.settings))
+		) {
 			this.#configOverlaySources.set(
 				settings,
 				sources.map(source => (source.path === writablePath ? global : source.settings)),

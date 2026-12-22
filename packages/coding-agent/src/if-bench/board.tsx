@@ -156,7 +156,13 @@ function IfBenchLive(props: {
 				label={[
 					{ s: "strong", t: "if-bench" },
 					dot,
-					{ t: t("cli.commands.if_bench.board.live_counts", { live: rows.length, actions: deepest, separator: "·" }) },
+					{
+						t: t("cli.commands.if_bench.board.live_counts", {
+							live: rows.length,
+							actions: deepest,
+							separator: "·",
+						}),
+					},
 					{ s: "dim", t: `L=${meta.arrayLength} nya{1,${meta.nyaMax}}` },
 					dot,
 					{ t: formatDuration(now - props.startedAt) },
@@ -170,7 +176,8 @@ function IfBenchLive(props: {
 					dot,
 					{ t: formatDuration(now - row.startedAt) },
 				];
-				if (row.placement) parts.push(dot, { s: "dim", t: t("cli.commands.if_bench.board.cat_at", { position: row.placement }) });
+				if (row.placement)
+					parts.push(dot, { s: "dim", t: t("cli.commands.if_bench.board.cat_at", { position: row.placement }) });
 				return (
 					<row key={`model-${label}`} gap="sm">
 						<text text=" " />
@@ -226,7 +233,10 @@ function verdictSpans(report: IfBenchModelReport, meta: IfBenchBoardMeta): TspSp
 			{ s: "dim", t: " · " },
 			{
 				s: "error",
-				t: t("cli.commands.if_bench.board.failed_turn", { turn: report.failure.turn, failure: t(FAILURE_KEYS[report.failure.kind]) }),
+				t: t("cli.commands.if_bench.board.failed_turn", {
+					turn: report.failure.turn,
+					failure: t(FAILURE_KEYS[report.failure.kind]),
+				}),
 			},
 		);
 	}
@@ -240,7 +250,13 @@ function failureDetail(report: IfBenchModelReport): TspSpan[][] {
 	const oneLine = (text: string): string =>
 		truncateToWidth(replaceTabs(text).replace(/\s+/g, " ").trim(), DETAIL_WIDTH);
 	if (failed.failure === "provider") {
-		return [[{ t: "    " }, { s: "dim", t: t("cli.commands.if_bench.board.provider") + " " }, { s: "error", t: oneLine(failed.response) }]];
+		return [
+			[
+				{ t: "    " },
+				{ s: "dim", t: t("cli.commands.if_bench.board.provider") + " " },
+				{ s: "error", t: oneLine(failed.response) },
+			],
+		];
 	}
 	return [
 		[{ t: "    " }, { s: "dim", t: t("cli.commands.if_bench.board.expected") + " " }, { t: `<${failed.expected}>` }],
@@ -280,7 +296,12 @@ export function formatIfBenchScoreboard(summary: IfBenchSummary, width = PLAIN_W
 				turns: cell(`${report.turnsPassed}/${summary.maxTurns}`),
 				actions: cell(String(report.actionsPassed)),
 				broke: cell(
-					report.failure ? t("cli.commands.if_bench.board.failure_cell", { turn: report.failure.turn, failure: t(FAILURE_KEYS[report.failure.kind]) }) : t("cli.commands.if_bench.board.survived"),
+					report.failure
+						? t("cli.commands.if_bench.board.failure_cell", {
+								turn: report.failure.turn,
+								failure: t(FAILURE_KEYS[report.failure.kind]),
+							})
+						: t("cli.commands.if_bench.board.survived"),
 				),
 				turn: cell(formatDuration(Math.round(meanTurnMs(report)))),
 				tokens: cell(report.outputTokens > 0 ? formatNumber(report.outputTokens) : "-"),

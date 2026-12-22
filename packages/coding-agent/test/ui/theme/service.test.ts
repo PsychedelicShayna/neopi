@@ -57,7 +57,13 @@ afterEach(async () => {
 
 afterAll(() => {
 	// Preferences outlive a restart; leave the defaults for later test files.
-	initTheme({ dark: "dark", light: "light", symbolPreset: undefined, symbolCyclers: undefined, colorBlindMode: false });
+	initTheme({
+		dark: "dark",
+		light: "light",
+		symbolPreset: undefined,
+		symbolCyclers: undefined,
+		colorBlindMode: false,
+	});
 });
 
 describe("theme service", () => {
@@ -129,7 +135,6 @@ describe("theme service", () => {
 		expect(currentTheme().name).toBe("dark");
 		expect(changes.at(-1)).toEqual({ cause: "preview", ephemeral: true });
 	});
-
 
 	it("keeps both glyph choices across a preset change and restores the file independently", async () => {
 		await setTheme("dark-poimandres");

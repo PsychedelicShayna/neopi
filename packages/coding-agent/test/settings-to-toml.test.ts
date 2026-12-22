@@ -15,7 +15,12 @@ import { writeFileAtomically } from "../src/utils/atomic-file";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 function runConfig(...args: string[]) {
-	return run({ bin: "npi", version: "test", argv: ["config", ...args], commands: [{ name: "config", load: async () => Config }] });
+	return run({
+		bin: "npi",
+		version: "test",
+		argv: ["config", ...args],
+		commands: [{ name: "config", load: async () => Config }],
+	});
 }
 
 let root = "";

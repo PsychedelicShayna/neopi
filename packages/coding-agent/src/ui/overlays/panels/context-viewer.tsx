@@ -302,8 +302,18 @@ function buildOverviewRows(
 		}
 	}
 	rows.push(
-		{ key: "buffer", id: "buffer", label: t("overlays.context_viewer_overview.auto_compact_buffer"), tokens: data.breakdown.autoCompactBufferTokens },
-		{ key: "free", id: "free", label: t("overlays.context_viewer_overview.free_space"), tokens: data.breakdown.freeTokens },
+		{
+			key: "buffer",
+			id: "buffer",
+			label: t("overlays.context_viewer_overview.auto_compact_buffer"),
+			tokens: data.breakdown.autoCompactBufferTokens,
+		},
+		{
+			key: "free",
+			id: "free",
+			label: t("overlays.context_viewer_overview.free_space"),
+			tokens: data.breakdown.freeTokens,
+		},
 	);
 	const window = data.breakdown.contextWindow;
 	const tokenWidth = Math.max(...rows.map(row => (row.tokens === undefined ? 1 : formatNumber(row.tokens).length)));
@@ -451,9 +461,7 @@ export class ContextViewerModel {
 		this.drawable = window > 0 && Number.isFinite(window) ? this.allocation : undefined;
 		this.notes = [
 			...(data.notices ?? []),
-			...(this.allocation
-				? [t("overlays.context_viewer.category_allocation_note")]
-				: []),
+			...(this.allocation ? [t("overlays.context_viewer.category_allocation_note")] : []),
 			...snapcompactLines(data),
 		];
 		this.rows = buildOverviewRows(data, this.allocation);
@@ -477,7 +485,10 @@ export class ContextViewerModel {
 	summary(): string[] {
 		if (this.state !== "overview") return [];
 		const labels = contextUsageSummary(this.data);
-		return [t("overlays.context_viewer.used_tokens", { used: labels.used, detail: labels.detail }), labels.room].slice(0, Math.max(0, this.terminalRows() - 5));
+		return [
+			t("overlays.context_viewer.used_tokens", { used: labels.used, detail: labels.detail }),
+			labels.room,
+		].slice(0, Math.max(0, this.terminalRows() - 5));
 	}
 
 	/** Body rows for the current terminal height. */
@@ -612,20 +623,30 @@ function Overview(props: { readonly model: ContextViewerModel }): JSXNode {
 			parts.push({
 				value: tokens / window,
 				token: CONTEXT_PRESENTATION[category.id].color,
-				label: t("overlays.context_viewer_overview.category_tokens", { label, tokens: formatNumber(tokens), percentString: percentString(tokens, window) }),
+				label: t("overlays.context_viewer_overview.category_tokens", {
+					label,
+					tokens: formatNumber(tokens),
+					percentString: percentString(tokens, window),
+				}),
 			});
 		}
 		parts.push({
 			value: breakdown.freeTokens / window,
 			token: "track",
-			label: t("overlays.context_viewer_overview.free_space_tokens", { freeTokens: formatNumber(breakdown.freeTokens), percentString: percentString(breakdown.freeTokens, window) }),
+			label: t("overlays.context_viewer_overview.free_space_tokens", {
+				freeTokens: formatNumber(breakdown.freeTokens),
+				percentString: percentString(breakdown.freeTokens, window),
+			}),
 		});
 		if (breakdown.autoCompactBufferTokens > 0) {
 			parts.push({
 				value: breakdown.autoCompactBufferTokens / window,
 				token: "warning",
 				hatch: true,
-				label: t("overlays.context_viewer_overview.buffer_tokens", { autoCompactBufferTokens: formatNumber(breakdown.autoCompactBufferTokens), percentString: percentString(breakdown.autoCompactBufferTokens, window) }),
+				label: t("overlays.context_viewer_overview.buffer_tokens", {
+					autoCompactBufferTokens: formatNumber(breakdown.autoCompactBufferTokens),
+					percentString: percentString(breakdown.autoCompactBufferTokens, window),
+				}),
 			});
 		}
 		const threshold = breakdown.thresholdTokens;
@@ -654,7 +675,10 @@ function Overview(props: { readonly model: ContextViewerModel }): JSXNode {
 								{
 									at: threshold / window,
 									tone: "warning",
-									title: t("overlays.context_viewer_overview.compaction_threshold", { percentString: percentString(threshold, window, 0), thresholdTokens: formatNumber(threshold) }),
+									title: t("overlays.context_viewer_overview.compaction_threshold", {
+										percentString: percentString(threshold, window, 0),
+										thresholdTokens: formatNumber(threshold),
+									}),
 								},
 							]
 						: undefined
@@ -820,7 +844,10 @@ export function contextHead(model: ContextViewerModel): TspSpan[] {
 	const category = model.state === "overview" ? undefined : model.category;
 	return [
 		{ t: t("settings.tab.context.label"), s: "strong" },
-		{ t: uiProvenanceSuffix("features", "context-viewer"), s: provenanceColor(uiProvenance("features", "context-viewer")) },
+		{
+			t: uiProvenanceSuffix("features", "context-viewer"),
+			s: provenanceColor(uiProvenance("features", "context-viewer")),
+		},
 		{ t: ` · ${category ? safeText(category.label) : model.modelLabel}`, s: "muted" },
 	];
 }
@@ -874,7 +901,13 @@ export function ContextViewer(props: ContextViewerProps): JSXNode {
 					{children}
 					<row key="actions" role="omp.actions" align="center" gap="sm">
 						<spacer grow={1} />
-						{state !== "overview" && <ActionButton id="back" label={t("overlays.context_viewer.back_button")} title={t("overlays.context_viewer.back_button")} />}
+						{state !== "overview" && (
+							<ActionButton
+								id="back"
+								label={t("overlays.context_viewer.back_button")}
+								title={t("overlays.context_viewer.back_button")}
+							/>
+						)}
 						<ActionButton id="close" label={t("tui.picker.close")} title={t("tui.picker.close")} />
 					</row>
 				</col>

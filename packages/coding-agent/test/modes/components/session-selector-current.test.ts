@@ -170,8 +170,12 @@ describe("session selector current session", () => {
 	});
 
 	describe("delete keys", () => {
-		beforeEach(() => { vi.useFakeTimers(); });
-		afterEach(() => { vi.useRealTimers(); });
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
 
 		it("never deletes a session with Backspace, even on an empty filter", () => {
 			const picker = mountSessionSelector({ sessions: [newer, older], onDelete: async () => true });
@@ -186,7 +190,9 @@ describe("session selector current session", () => {
 				expect(picker.screen()).not.toContain("Delete session?");
 				picker.press("escape", "backspace");
 				expect(picker.screen()).not.toContain("Delete session?");
-			} finally { picker.term.dispose(); }
+			} finally {
+				picker.term.dispose();
+			}
 		});
 
 		it("does not roll a held Delete that empties the filter into a session delete", () => {
@@ -211,7 +217,9 @@ describe("session selector current session", () => {
 				vi.advanceTimersByTime(SESSION_DELETE_REARM_MS);
 				picker.press("delete");
 				expect(picker.screen()).toContain("Delete session?");
-			} finally { picker.term.dispose(); }
+			} finally {
+				picker.term.dispose();
+			}
 		});
 	});
 });

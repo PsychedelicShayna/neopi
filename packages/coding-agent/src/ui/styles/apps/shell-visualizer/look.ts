@@ -71,7 +71,9 @@ export function inspectorRows(model: ShellVisualizerModel, theme: Theme, width: 
 	const header = [
 		theme.style("strong", inspectorTitle()) + uiProvenanceSuffix("features", "shell-visualizer", true),
 		`v  ${raw} ↔ ${pseudo}  ·  ${prefs.view === "pseudo" ? pseudo : raw}`,
-		SHELL_VIZ_LAYERS.map(layer => t(`cli.commands.shell_visualizer.layer.${layer}`) + ":" + (prefs.layers[layer] ? on : off)).join("  "),
+		SHELL_VIZ_LAYERS.map(
+			layer => t(`cli.commands.shell_visualizer.layer.${layer}`) + ":" + (prefs.layers[layer] ? on : off),
+		).join("  "),
 		t("cli.commands.shell_visualizer.controls", { split: prefs.split ? on : off }),
 		t("cli.commands.shell_visualizer.playback", {
 			action: t(prefs.playing ? "cli.commands.shell_visualizer.pause" : "cli.commands.shell_visualizer.play"),
@@ -91,7 +93,14 @@ export function inspectorRows(model: ShellVisualizerModel, theme: Theme, width: 
 	if (detailHeight > 0) {
 		const from = model.detailScroll;
 		rows.push(
-			theme.fg("dim", t("cli.commands.shell_visualizer.details", { start: from + 1, end: from + detailHeight, total: detail.length })),
+			theme.fg(
+				"dim",
+				t("cli.commands.shell_visualizer.details", {
+					start: from + 1,
+					end: from + detailHeight,
+					total: detail.length,
+				}),
+			),
 			...detail.slice(from, from + detailHeight),
 		);
 	}

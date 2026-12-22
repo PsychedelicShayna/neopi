@@ -224,11 +224,16 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 		].filter(Boolean);
 		const notice: TspText | undefined = truncated
 			? truncation?.artifactId
-				? t("tools.fetch.truncated_with_link", { reference: formatFullOutputReference(truncation.artifactId, undefined, getLocale()) })
+				? t("tools.fetch.truncated_with_link", {
+						reference: formatFullOutputReference(truncation.artifactId, undefined, getLocale()),
+					})
 				: t("tools.common.output_truncated")
 			: undefined;
 		return {
-			head: urlHead(details.finalUrl, redirected ? [t("tools.fetch.domain", { site: plain(urlDomain(details.url)) })] : []),
+			head: urlHead(
+				details.finalUrl,
+				redirected ? [t("tools.fetch.domain", { site: plain(urlDomain(details.url)) })] : [],
+			),
 			...(truncated ? { tone: "warning" as const } : {}),
 			body: [
 				shown.length > 0 ? (

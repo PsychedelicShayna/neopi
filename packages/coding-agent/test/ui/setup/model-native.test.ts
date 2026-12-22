@@ -20,18 +20,28 @@ afterEach(() => {
 	setNativeRenderingForTest(false);
 });
 
-function mount(models: Model[], selectModel: SetupHost["selectModel"], refreshModels: SetupHost["refreshModels"] = async () => {}) {
+function mount(
+	models: Model[],
+	selectModel: SetupHost["selectModel"],
+	refreshModels: SetupHost["refreshModels"] = async () => {},
+) {
 	setNativeRenderingForTest(true);
 	return createRoot(dispose => {
 		const results: SceneResult[] = [];
 		const finished = Promise.withResolvers<SceneResult>();
 		const host = fakeHost({ models });
 		Object.assign(host, { selectModel, refreshModels });
-		const view = modelScene.mount({ ...sceneContext(host, 18), finish: result => {
-			results.push(result);
-			finished.resolve(result);
-		} });
-		cleanups.push(() => { view.dispose?.(); dispose(); });
+		const view = modelScene.mount({
+			...sceneContext(host, 18),
+			finish: result => {
+				results.push(result);
+				finished.resolve(result);
+			},
+		});
+		cleanups.push(() => {
+			view.dispose?.();
+			dispose();
+		});
 		const root = resolveChildren(view.body)()[0]!;
 		const scene = {
 			root,
@@ -50,7 +60,6 @@ function sheet(scene: { root: UiNode }): TspPickerProps {
 	expect(picker).toBeDefined();
 	return picker!.props() as TspPickerProps;
 }
-
 
 function rowIds(props: TspPickerProps): string[] {
 	return (props.order ?? []).filter((entry): entry is string => typeof entry === "string");

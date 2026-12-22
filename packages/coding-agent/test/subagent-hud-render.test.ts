@@ -266,7 +266,11 @@ describe("subagent HUD lines", () => {
 		it("shortens the model with display.shortModelSlugs and keeps the provider on rows that would read the same", () => {
 			const prefixes: Record<string, string> = { anthropic: "claude-", "openai-codex": "gpt-" };
 			const worker = (id: string, model: string) =>
-				agent(id, { resolvedModelIdentity: model, resolvedThinkingLevel: ThinkingLevel.High }, { description: "Inspect rendering" });
+				agent(
+					id,
+					{ resolvedModelIdentity: model, resolvedThinkingLevel: ThinkingLevel.High },
+					{ description: "Inspect rendering" },
+				);
 			const sessions = [
 				worker("Fable", "anthropic/claude-fable-5-2"),
 				worker("Astra", "openai-codex/gpt-6.2-astra"),
@@ -288,7 +292,6 @@ describe("subagent HUD lines", () => {
 				setModelIdPrefixSource(undefined);
 			}
 		});
-
 
 		it("keeps metadata hidden when disabled or settings have not initialized", () => {
 			const sessions = [agent("HiddenBadge", badged, { description: "Inspect rendering" })];

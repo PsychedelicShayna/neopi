@@ -373,7 +373,13 @@ function footFacts(details: BashDetails | undefined, artifactId: string | undefi
 	const service = details?.service;
 	if (service) {
 		facts.push(t("tools.bash.service_bare", { name: service.name }), service.state);
-		facts.push(service.ready ? t("tools.bash.ready") : service.timedOut ? t("tools.bash.ready_timeout") : t("tools.bash.not_ready"));
+		facts.push(
+			service.ready
+				? t("tools.bash.ready")
+				: service.timedOut
+					? t("tools.bash.ready_timeout")
+					: t("tools.bash.not_ready"),
+		);
 		if (service.pid !== undefined) facts.push(t("tools.bash.pid_bare", { pid: service.pid }));
 	}
 	if (artifactId) facts.push(`Artifact ${artifactId}`);

@@ -78,7 +78,10 @@ async function readSource(src: string, cwd: string): Promise<Uint8Array> {
 	return new Uint8Array(await handle.arrayBuffer());
 }
 
-async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array; mime: string; w?: number; h?: number }> {
+async function loadImage(
+	src: string,
+	cwd: string,
+): Promise<{ bytes: Uint8Array; mime: string; w?: number; h?: number }> {
 	const bytes = await readSource(src, cwd);
 	if (bytes.byteLength > MAX_MEDIA_BYTES) throw new Error(`larger than ${MAX_MEDIA_BYTES >> 20} MiB`);
 	const raster = parseImageMetadata(bytes);
@@ -171,7 +174,11 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 				loadImage(block.src, cwd).then(
 					({ bytes, mime, w, h }) => {
 						if (mime === "image/svg+xml") {
-							load(key, { kind: "svg", markup: new TextDecoder().decode(bytes), alt: block.alt, last: false }, { pixels });
+							load(
+								key,
+								{ kind: "svg", markup: new TextDecoder().decode(bytes), alt: block.alt, last: false },
+								{ pixels },
+							);
 							return;
 						}
 						const ready: ReadyMedia = {

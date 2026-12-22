@@ -15,7 +15,15 @@
  * The terminal draws the list and the selected job's facts as plain rows
  * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
-import { type Accessor, computed, onCleanup, type JSXNode, type KeyEvent, type ScrollRequest, signal } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	computed,
+	onCleanup,
+	type JSXNode,
+	type KeyEvent,
+	type ScrollRequest,
+	signal,
+} from "@oh-my-pi/pi-tui";
 import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
@@ -282,7 +290,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const outputTop = signal<number | undefined>(props.initial?.outputTop);
 	const listScroll = signal<ScrollRequest | undefined>(undefined);
 	const outputScroll = signal<ScrollRequest | undefined>(undefined);
-	const sameJob = (a: JobsPanelJob, b: JobsPanelJob) => a.id === b.id && a.startTime === b.startTime && a.ownerId === b.ownerId;
+	const sameJob = (a: JobsPanelJob, b: JobsPanelJob) =>
+		a.id === b.id && a.startTime === b.startTime && a.ownerId === b.ownerId;
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 
 	const snapshot = computed(() => {
@@ -296,7 +305,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const listed = [...jobs.running, ...jobs.recent];
 		let running = jobs.running.length;
 		const current = listed.find(job => job.id === selected);
-		if (current && current !== held?.job) held = { job: current, detail: held && sameJob(current, held.job) ? held.detail : undefined };
+		if (current && current !== held?.job)
+			held = { job: current, detail: held && sameJob(current, held.job) ? held.detail : undefined };
 		else if (!current && held && held.job.id === selected) {
 			listed.push(held.job);
 			if (held.job.status === "running") running++;
@@ -304,7 +314,11 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const text = query();
 		const pattern = compileMenuRegex(text)?.regex;
 		const label = (job: JobsPanelJob) => `${job.label} ${job.id} ${job.type} ${job.status}`;
-		const filtered = pattern ? listed.filter(job => pattern.test(label(job))) : text.trim() ? fuzzyFilter(listed, text, label) : listed;
+		const filtered = pattern
+			? listed.filter(job => pattern.test(label(job)))
+			: text.trim()
+				? fuzzyFilter(listed, text, label)
+				: listed;
 		const rows = buildJobTree(filtered, jobs.agents ?? [], jobs.rootId);
 		const selectable: JobsPanelJob[] = [];
 		for (const row of rows) if (row.kind === "job") selectable.push(row.job);
@@ -368,7 +382,16 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	};
 
 	const listRows = () => Math.max(1, Math.min(12, Math.floor(((process.stdout.rows || 24) - 6) / 2)));
-	const currentTop = () => Math.max(0, Math.min(view().rows.length - listRows(), listTop() ?? view().rows.findIndex(row => row.kind === "job" && row.job === selectedJob()) - Math.floor(listRows() / 2)));
+	const currentTop = () =>
+		Math.max(
+			0,
+			Math.min(
+				view().rows.length - listRows(),
+				listTop() ??
+					view().rows.findIndex(row => row.kind === "job" && row.job === selectedJob()) -
+						Math.floor(listRows() / 2),
+			),
+		);
 	const syncSearch = () => {
 		search.set(field.navigationSnapshot());
 		if (query() === field.query) return;
@@ -380,7 +403,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const status = () => {
 		const state = search();
 		if (state.focused || state.value) return compileMenuRegex(state.value)?.error ?? `/ ${state.value}`;
-		if (help()) return t("overlays.jobs_panel.jobs_panel_controls", { value: source.cancel ? t("overlays.jobs_panel.jobs_panel_cancel_hint") : "" });
+		if (help())
+			return t("overlays.jobs_panel.jobs_panel_controls", {
+				value: source.cancel ? t("overlays.jobs_panel.jobs_panel_cancel_hint") : "",
+			});
 		return outputFocus() ? "Output · Tab list · ? help" : "List · / search · ? help";
 	};
 	const onKey = (key: KeyEvent): boolean => {
@@ -422,7 +448,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			if (by) listScroll.set({ by, n: (listScroll()?.n ?? 0) + 1 });
 			listTop.set(Math.max(0, Math.min(view().rows.length - listRows(), currentTop() + action.delta)));
 		} else if (action.kind === "boundary") select(view().jobs.at(action.edge === "first" ? 0 : -1)?.id);
-		else move(action.delta * (action.kind === "page" ? listRows() : action.kind === "halfPage" ? Math.max(1, Math.floor(listRows() / 2)) : 1));
+		else
+			move(
+				action.delta *
+					(action.kind === "page"
+						? listRows()
+						: action.kind === "halfPage"
+							? Math.max(1, Math.floor(listRows() / 2))
+							: 1),
+			);
 		return true;
 	};
 
@@ -445,7 +479,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		});
 		return {
 			role: "omp.jobs.sheet",
-			status: status(), listTop: currentTop(), listRows: listRows(), outputTop: outputTop(),
+			status: status(),
+			listTop: currentTop(),
+			listRows: listRows(),
+			outputTop: outputTop(),
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
@@ -465,10 +502,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (!job) return undefined;
 		return shownOutput(outputSources(detail(), job.status === "running"), pin(), snapshot().now);
 	});
-	onCleanup(() => props.onLeave?.({
-		selected: held?.job.id ?? selectedId.peek(), search: field.navigationSnapshot(),
-		outputFocus: outputFocus.peek(), listTop: listTop.peek(), outputTop: outputTop.peek(),
-	}));
+	onCleanup(() =>
+		props.onLeave?.({
+			selected: held?.job.id ?? selectedId.peek(),
+			search: field.navigationSnapshot(),
+			outputFocus: outputFocus.peek(),
+			listTop: listTop.peek(),
+			outputTop: outputTop.peek(),
+		}),
+	);
 
 	return (
 		<col
@@ -484,12 +526,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				view().jobs.length === 0 ? (
 					<col key="empty" role="omp.jobs.empty" align="center">
 						<icon name="jobs" />
-						<text role="omp.jobs.empty.title" text={query() ? t("overlays.jobs_panel.jobs_panel_no_matches") : t("overlays.jobs_panel.jobs_panel_empty")} />
 						<text
-							role="omp.jobs.empty.note"
-							text={t("overlays.jobs_panel.jobs_panel_empty_note")}
-							wrap="word"
+							role="omp.jobs.empty.title"
+							text={
+								query()
+									? t("overlays.jobs_panel.jobs_panel_no_matches")
+									: t("overlays.jobs_panel.jobs_panel_empty")
+							}
 						/>
+						<text role="omp.jobs.empty.note" text={t("overlays.jobs_panel.jobs_panel_empty_note")} wrap="word" />
 					</col>
 				) : (
 					<row key="bar" role="omp.jobs.bar" align="center">
@@ -503,7 +548,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				const output = shown();
 				if (!job || !output) return null;
 				return (
-					<JobDetail job={job} detail={detail()} now={snapshot().now} shown={output} scroll={outputScroll()} follow={outputTop() === undefined} preferences={preferences()} />
+					<JobDetail
+						job={job}
+						detail={detail()}
+						now={snapshot().now}
+						shown={output}
+						scroll={outputScroll()}
+						follow={outputTop() === undefined}
+						preferences={preferences()}
+					/>
 				);
 			}}
 		</col>
@@ -638,7 +691,13 @@ function JobDetail(props: {
 	);
 }
 
-function JobOutput(props: { shown: ShownOutput; now: number; running: boolean; scroll?: ScrollRequest; follow: boolean }): JSXNode {
+function JobOutput(props: {
+	shown: ShownOutput;
+	now: number;
+	running: boolean;
+	scroll?: ScrollRequest;
+	follow: boolean;
+}): JSXNode {
 	const { shown, running } = props;
 	const { source } = shown;
 	const flowing = source.modified !== undefined && props.now - source.modified < FLOW_WINDOW_MS;
@@ -716,7 +775,8 @@ function JobOutput(props: { shown: ShownOutput; now: number; running: boolean; s
 					key={`text-${stableKey(source.id)}`}
 					role="omp.jobs.output"
 					text={shown.text ?? ""}
-					follow={source.open && props.follow} scroll={props.scroll}
+					follow={source.open && props.follow}
+					scroll={props.scroll}
 					max={{ h: "16lines" }}
 				/>
 			)}

@@ -26,7 +26,9 @@ function ref(id: string, overrides: Partial<AgentRecordLike> = {}): AgentRecordL
 }
 
 const cleanup: (() => void)[] = [];
-afterEach(() => { for (const stop of cleanup.splice(0)) stop(); });
+afterEach(() => {
+	for (const stop of cleanup.splice(0)) stop();
+});
 
 /** A real shell and controller with a deterministic terminal size. */
 function harness(
@@ -69,20 +71,39 @@ function harness(
 	cfgSidebarSide.override(settings, "left");
 	cfgSidebarWidthColumns.override(settings, 40);
 	const panel = new SidePanelController({ shell, settings, keybindings: KeybindingsManager.inMemory() });
-	cleanup.push(() => { panel.dispose(); shell.surface.dispose(); });
+	cleanup.push(() => {
+		panel.dispose();
+		shell.surface.dispose();
+	});
 	panel.registerView("agents", section);
 	panel.applySettings();
-	const setHeight = (height: number) => { rows = height; };
-	const pointer = (action: "move" | "press", row: number, col: number) => panel.routeInlineMouse({
-		action, row, col, button: action === "move" ? "none" : "left", mods: [],
-	});
+	const setHeight = (height: number) => {
+		rows = height;
+	};
+	const pointer = (action: "move" | "press", row: number, col: number) =>
+		panel.routeInlineMouse({
+			action,
+			row,
+			col,
+			button: action === "move" ? "none" : "left",
+			mods: [],
+		});
 	const render = () => panel.render(40).map(line => Bun.stripANSI(line));
 	render();
 	return { panel, setHeight, pointer, calls, render, section, settings, renders: () => renders };
 }
 
 beforeAll(() => {
-	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true, emoji: CONSERVATIVE_EMOJI, styledUnderlines: true, italics: true } });
+	initTheme({
+		capabilities: {
+			truecolor: true,
+			colors: 16_777_216,
+			dark: true,
+			emoji: CONSERVATIVE_EMOJI,
+			styledUnderlines: true,
+			italics: true,
+		},
+	});
 });
 
 describe("AgentsSection", () => {

@@ -44,13 +44,18 @@ function paintReadUrl(node: UiNode, cx: PaintContext): Block {
 	const muted = (text: string): string => theme.fg("muted", text);
 	const metadata = [`${muted("Content-Type:")} ${term.contentType}`, `${muted("Method:")} ${term.method}`];
 	if (term.redirected)
-		metadata.push(`${muted(t("tools.fetch.final_url"))} ${webLink(cx, theme.fg("mdLinkUrl", term.finalUrl ?? ""), term.finalUrl)}`);
+		metadata.push(
+			`${muted(t("tools.fetch.final_url"))} ${webLink(cx, theme.fg("mdLinkUrl", term.finalUrl ?? ""), term.finalUrl)}`,
+		);
 	const lineCount = term.lineCount ?? 0;
-	metadata.push(`${muted("Lines:")} ${t(lineCount === 1 ? "tools.fetch.lines.one" : "tools.fetch.lines.many", { count: lineCount })}`);
+	metadata.push(
+		`${muted("Lines:")} ${t(lineCount === 1 ? "tools.fetch.lines.one" : "tools.fetch.lines.many", { count: lineCount })}`,
+	);
 	metadata.push(`${muted("Chars:")} ${term.charCount ?? 0}`);
 	if (truncated) {
 		metadata.push(`${statusIcon(cx, "warning")} ${theme.fg("warning", t("tools.common.output_truncated"))}`);
-		if (term.artifactId) metadata.push(theme.fg("warning", formatFullOutputReference(term.artifactId, undefined, getLocale())));
+		if (term.artifactId)
+			metadata.push(theme.fg("warning", formatFullOutputReference(term.artifactId, undefined, getLocale())));
 	}
 	if (term.notes && term.notes.length > 0) metadata.push(`${muted("Notes:")} ${term.notes.join("; ")}`);
 	const expanded = isExpanded(props);
@@ -60,9 +65,13 @@ function paintReadUrl(node: UiNode, cx: PaintContext): Block {
 		.slice(0, limit)
 		.flatMap(displayLines)
 		.map(line => line.trimEnd());
-	const preview = shown.length > 0 ? shown.map(line => theme.fg("dim", line)) : [theme.fg("dim", t("tools.common.no_content"))];
+	const preview =
+		shown.length > 0 ? shown.map(line => theme.fg("dim", line)) : [theme.fg("dim", t("tools.common.no_content"))];
 	const remaining = Math.max(0, lines.length - Math.min(lines.length, limit));
-	if (remaining > 0) preview.push(muted(`${t("tools.fetch.more_lines", { count: remaining })}${expanded ? "" : ` ${expandHint(theme)}`}`));
+	if (remaining > 0)
+		preview.push(
+			muted(`${t("tools.fetch.more_lines", { count: remaining })}${expanded ? "" : ` ${expandHint(theme)}`}`),
+		);
 	return {
 		rows: frameRows(theme, width, {
 			head: statusLine(theme, {

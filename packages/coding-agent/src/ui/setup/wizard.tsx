@@ -40,13 +40,7 @@ import { ActionButton } from "../overlays/panels/common";
 import { keyTitle } from "../styles/panels/common";
 
 /** Every onboarding scene, in order. */
-export const ALL_SCENES: readonly SetupScene[] = [
-	signInScene,
-	modelScene,
-	glyphScene,
-	composerScene,
-	themeScene,
-];
+export const ALL_SCENES: readonly SetupScene[] = [signInScene, modelScene, glyphScene, composerScene, themeScene];
 
 /** How long the splash takes to dissolve into the first scene (terminal). */
 export const DISSOLVE_MS = 420;
@@ -398,7 +392,12 @@ function Outro(props: { readonly model: SetupWizardModel; readonly host: SetupHo
 					]}
 				/>
 			) : null}
-			<text key="status" role="omp.setup.outro.status" wrap="none" spans={[{ s: "muted", t: `Starting ${PRODUCT_NAME}…` }]} />
+			<text
+				key="status"
+				role="omp.setup.outro.status"
+				wrap="none"
+				spans={[{ s: "muted", t: `Starting ${PRODUCT_NAME}…` }]}
+			/>
 			<progress key="progress" role="omp.setup.outro.progress" value={null} />
 			<spacer key="bottom" grow={1} />
 		</col>

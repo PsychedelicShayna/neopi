@@ -527,9 +527,7 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		if (has(base, "fetchUsageReports")) this.fetchUsageReports = (...args) => base.fetchUsageReports(...args);
 		if (has(base, "observeMeterHeaders")) {
 			this.observeMeterHeaders = (binding, ...args) =>
-				isLentId(binding.credentialId)
-					? Promise.resolve(undefined)
-					: base.observeMeterHeaders(binding, ...args);
+				isLentId(binding.credentialId) ? Promise.resolve(undefined) : base.observeMeterHeaders(binding, ...args);
 		}
 		if (has(base, "localUsageProviders")) this.localUsageProviders = () => base.localUsageProviders();
 

@@ -12,7 +12,10 @@
 import type * as fs from "node:fs";
 import type { KeyEvent, Signal, JSXNode } from "@oh-my-pi/pi-tui";
 import type { AgentTranscriptLiveFeed, TranscriptLiveState } from "../../../session/transcript/live-state";
-import { assistantHasVisibleContent, splitAssistantMessageToolTimeline } from "../../../session/transcript/transcript-render-helpers";
+import {
+	assistantHasVisibleContent,
+	splitAssistantMessageToolTimeline,
+} from "../../../session/transcript/transcript-render-helpers";
 import { ExecRun } from "../../transcript/exec-run";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { isAgentTranscriptReadOnly } from "../../../registry/agent-hub-types";
@@ -73,7 +76,8 @@ interface ViewerDraft extends LineValue {
 
 function expandedDraft(draft: ViewerDraft): string {
 	if (!draft.pastes?.length) return draft.text;
-	let at = 0, text = "";
+	let at = 0,
+		text = "";
 	for (const paste of draft.pastes) {
 		text += draft.text.slice(at, paste.start) + paste.payload;
 		at = paste.end;
@@ -121,7 +125,10 @@ export interface ViewerProgress {
 export interface AgentTranscriptViewerDeps {
 	readonly agentId: string;
 	readonly transcript: AgentTranscriptSource;
-	readonly renderCustom?: (message: Extract<SessionMessageEntryLike["message"], { role: "custom" | "hookMessage" }>, expanded: Accessor<boolean>) => JSXNode;
+	readonly renderCustom?: (
+		message: Extract<SessionMessageEntryLike["message"], { role: "custom" | "hookMessage" }>,
+		expanded: Accessor<boolean>,
+	) => JSXNode;
 	readonly showImages?: Accessor<boolean>;
 	readonly activityVisible?: Accessor<boolean>;
 	readonly live?: AgentTranscriptLiveFeed;
@@ -182,7 +189,11 @@ export interface AgentTranscriptViewerDeps {
 export type ViewerBlock =
 	| { readonly kind: "stream"; readonly id: string; readonly message: Signal<AssistantMessage> }
 	| { readonly kind: "exec"; readonly id: string; readonly run: ExecRun }
-	| { readonly kind: "custom"; readonly id: string; readonly message: Extract<SessionMessageEntryLike["message"], { role: "custom" | "hookMessage" }> }
+	| {
+			readonly kind: "custom";
+			readonly id: string;
+			readonly message: Extract<SessionMessageEntryLike["message"], { role: "custom" | "hookMessage" }>;
+	  }
 	| (SentPrompt & {
 			readonly kind: "user";
 			readonly id: string;
@@ -651,7 +662,13 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#newTool(id: string, name: string, args: unknown): Extract<ViewerBlock, { kind: "tool" }> {
-		const call = new ToolCall({ obfuscator: this.deps.obfuscator, id, name, args, inspectShell: this.deps.inspectShell });
+		const call = new ToolCall({
+			obfuscator: this.deps.obfuscator,
+			id,
+			name,
+			args,
+			inspectShell: this.deps.inspectShell,
+		});
 		call.setExpanded(untrack(this.expanded));
 		call.setActivityVisible(this.deps.activityVisible?.() ?? true);
 		call.setShowImages(this.deps.showImages?.() ?? true);
@@ -670,7 +687,11 @@ export class AgentTranscriptViewerModel {
 		const tools = new Map<string, Extract<ViewerBlock, { kind: "tool" }>>();
 		const segments = new Map<string, Extract<ViewerBlock, { kind: "stream" }>>();
 		const segment = (id: string, message: AssistantMessage) => {
-			const block = this.#segments.get(id) ?? { kind: "stream" as const, id, message: signal(message, { equals: false }) };
+			const block = this.#segments.get(id) ?? {
+				kind: "stream" as const,
+				id,
+				message: signal(message, { equals: false }),
+			};
 			if (this.#segments.has(id)) block.message.set(message);
 			segments.set(id, block);
 			tail.push(block);
@@ -717,9 +738,13 @@ export class AgentTranscriptViewerModel {
 		this.#liveTools = tools;
 		const current = this.blocks.peek();
 		if (!tail.length) this.blocks.set(this.#saved);
-		else if (current.length !== this.#saved.length + tail.length || current[0] !== (this.#saved[0] ?? tail[0]) ||
+		else if (
+			current.length !== this.#saved.length + tail.length ||
+			current[0] !== (this.#saved[0] ?? tail[0]) ||
 			current[this.#saved.length - 1] !== this.#saved.at(-1) ||
-			tail.some((block, i) => current[this.#saved.length + i] !== block)) this.blocks.set([...this.#saved, ...tail]);
+			tail.some((block, i) => current[this.#saved.length + i] !== block)
+		)
+			this.blocks.set([...this.#saved, ...tail]);
 		this.touch();
 	}
 
@@ -786,8 +811,12 @@ export class AgentTranscriptViewerModel {
 					run.setExpanded(this.expanded.peek());
 					run.setComplete(message.exitCode, message.cancelled ?? false, {
 						showImages: this.deps.showImages?.(),
-						output: message.output, truncation: message.meta?.truncation, artifactError: message.meta?.artifactError,
-						...(message.role === "bashExecution" ? { images: message.images, minimized: message.meta?.minimized } : {}),
+						output: message.output,
+						truncation: message.meta?.truncation,
+						artifactError: message.meta?.artifactError,
+						...(message.role === "bashExecution"
+							? { images: message.images, minimized: message.meta?.minimized }
+							: {}),
 					});
 					added.push({ kind: "exec", id: entry.id, run });
 					break;
@@ -800,7 +829,8 @@ export class AgentTranscriptViewerModel {
 					for (const part of message.content) {
 						if (part.type !== "toolCall" || this.#tools.has(part.id)) continue;
 						const prior = this.#liveTools.get(part.id);
-						const block = prior?.call.name === part.name ? prior : this.#newTool(part.id, part.name, part.arguments);
+						const block =
+							prior?.call.name === part.name ? prior : this.#newTool(part.id, part.name, part.arguments);
 						block.call.updateArgs(part.arguments);
 						const settings = this.deps.settings;
 						if (settings && part.name === "edit") {
@@ -814,7 +844,13 @@ export class AgentTranscriptViewerModel {
 						added.push(block);
 						const after = timeline.afterToolCalls.get(part.id);
 						if (after && assistantHasVisibleContent(after)) {
-							added.push({ kind: "assistant", id: `${entry.id}:${part.id}`, message: after, original: message, usage: undefined });
+							added.push({
+								kind: "assistant",
+								id: `${entry.id}:${part.id}`,
+								message: after,
+								original: message,
+								usage: undefined,
+							});
 						}
 					}
 					break;
@@ -982,7 +1018,12 @@ export class AgentTranscriptViewerModel {
 		}
 		if (this.editing && this.sendable) {
 			this.#keys.reset();
-			if (kb.matches(key, "tui.select.cancel") || kb.matches(key, "tui.select.nextContext") || kb.matches(key, "tui.select.prevContext")) this.escape();
+			if (
+				kb.matches(key, "tui.select.cancel") ||
+				kb.matches(key, "tui.select.nextContext") ||
+				kb.matches(key, "tui.select.prevContext")
+			)
+				this.escape();
 			else if (kb.matches(key, "tui.input.submit")) this.submit();
 			else return false;
 			return true;
@@ -996,17 +1037,33 @@ export class AgentTranscriptViewerModel {
 		if (!action) return false;
 		if (action === "pending") return true;
 		switch (action.kind) {
-			case "cancel": this.escape(); break;
-			case "horizontal": if (action.delta < 0) this.deps.onClose(); break;
-			case "context":
-				if (this.sendable) { this.editing = true; this.touch(); }
+			case "cancel":
+				this.escape();
 				break;
-			case "toggle": this.toggleExpanded(); break;
-			case "boundary": this.scrollBy(action.edge === "first" ? -Infinity : Infinity); break;
-			case "confirm": case "search": return false;
+			case "horizontal":
+				if (action.delta < 0) this.deps.onClose();
+				break;
+			case "context":
+				if (this.sendable) {
+					this.editing = true;
+					this.touch();
+				}
+				break;
+			case "toggle":
+				this.toggleExpanded();
+				break;
+			case "boundary":
+				this.scrollBy(action.edge === "first" ? -Infinity : Infinity);
+				break;
+			case "confirm":
+			case "search":
+				return false;
 			default: {
 				const page = Math.max(1, this.bodyHeight);
-				this.scrollBy(action.delta * (action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1));
+				this.scrollBy(
+					action.delta *
+						(action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1),
+				);
 			}
 		}
 		return true;

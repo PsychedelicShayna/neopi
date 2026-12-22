@@ -11096,7 +11096,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.promptSkills;
 	}
 
-
 	/** Preview a personality without selecting it or publishing a new system prompt. */
 	previewPersonalityPrompt(personality: string): Promise<string[]> {
 		return this.#tools.previewPersonalityPrompt(personality);
@@ -13173,7 +13172,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop" | "entryId" | "runOwner"
+					| "streamingBehavior"
+					| "toolChoice"
+					| "onPromptAdmitted"
+					| "followUps"
+					| "throwOnDrop"
+					| "entryId"
+					| "runOwner"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
@@ -13511,7 +13516,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The session persona (`/persona`) shapes the base prompt before extensions see it.
 			const personaSystemPrompt = await personaFeature().apply(basePreparation.systemPrompt, this.#personaHost());
 			if (!isCurrent()) return cancelled;
-			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, personaSystemPrompt ?? basePreparation.systemPrompt);
+			const result = await this.#extensionRunner?.emitBeforeAgentStart(
+				prompt,
+				images,
+				personaSystemPrompt ?? basePreparation.systemPrompt,
+			);
 			laps.lap("hooksMs");
 			if (!isCurrent()) return cancelled;
 			const systemPromptOverride = result?.systemPrompt ?? personaSystemPrompt;
@@ -15257,7 +15266,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		deliverAs: "steer" | "followUp" | "aside",
 		options?: {
 			queueChipText?: string;
-			entryId?: string,
+			entryId?: string;
 			/** Content already normalized by the caller; skips re-normalizing. */
 			preprocessed?: { content: CustomMessage<T>["content"] };
 			/** Hidden notices published immediately before this message, in the same synchronous group. */

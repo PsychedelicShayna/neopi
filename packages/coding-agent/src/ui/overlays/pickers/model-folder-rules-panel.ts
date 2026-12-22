@@ -34,7 +34,10 @@ type View = "rules" | "condition" | "attribute" | "operator" | "value";
 
 /** Build new conditions step by step; edit saved rows without replaying the wizard. */
 export class ModelFolderRulesPanel implements ModelConfigPanel {
-	readonly list = new ModelConfigList(value => this.#activate(value), () => this.#back());
+	readonly list = new ModelConfigList(
+		value => this.#activate(value),
+		() => this.#back(),
+	);
 	#labelsLocale = getLocale();
 	#clauses: ModelFolderCondition[][];
 	#ingest: boolean;
@@ -314,7 +317,11 @@ export class ModelFolderRulesPanel implements ModelConfigPanel {
 	#heading(): string {
 		switch (this.#view) {
 			case "rules":
-				return t("overlaysModel.folderRules.title") + " · " + t("overlaysModel.folderRules.panelDescription", { name: sanitizeDisplayWarning(this.name) });
+				return (
+					t("overlaysModel.folderRules.title") +
+					" · " +
+					t("overlaysModel.folderRules.panelDescription", { name: sanitizeDisplayWarning(this.name) })
+				);
 			case "condition":
 				return t("overlaysModel.folderRules.editCondition");
 			case "attribute":
@@ -339,9 +346,19 @@ export class ModelFolderRulesPanel implements ModelConfigPanel {
 	}
 	readonly busy = true;
 	readonly pending = false;
-	get field() { return this.#view === "value" ? this.#input : undefined; }
-	get heading() { return this.#heading(); }
-	get error() { return this.#error ?? this.list.error; }
-	get notice() { return this.#notice; }
-	reload() { if (this.#labelsLocale !== getLocale()) this.#rebuild(); }
+	get field() {
+		return this.#view === "value" ? this.#input : undefined;
+	}
+	get heading() {
+		return this.#heading();
+	}
+	get error() {
+		return this.#error ?? this.list.error;
+	}
+	get notice() {
+		return this.#notice;
+	}
+	reload() {
+		if (this.#labelsLocale !== getLocale()) this.#rebuild();
+	}
 }

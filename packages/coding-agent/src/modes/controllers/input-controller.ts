@@ -3065,9 +3065,9 @@ export class InputController {
 		const target = this.ctx.viewSession;
 		const focusedId = this.ctx.focusedAgentId;
 		const main = this.ctx.session;
-		let promptTarget = target;
-		let commandPrompt = false;
-		let draftDetached = false;
+		const promptTarget = target;
+		const commandPrompt = false;
+		const draftDetached = false;
 		const draftText = this.ctx.composer.text();
 		if (!text && !images?.length && !richText?.length) {
 			if (target.isStreaming && target.hasInterruptibleInput) {

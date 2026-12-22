@@ -53,7 +53,12 @@ export function ErrorBanner(props: ErrorBannerProps): JSXNode {
 					<text grow={1} lines={1} truncate="end" title={plain} spans={[{ s: "error", t: headline }]} />
 				)
 			}
-			{expandable && <ActionButton id="details" label={() => (expanded() ? t("tui.approval.less") : t("tools.common.details"))} />}
+			{expandable && (
+				<ActionButton
+					id="details"
+					label={() => (expanded() ? t("tui.approval.less") : t("tools.common.details"))}
+				/>
+			)}
 			{props.onDismiss && <ActionButton id="dismiss" label={() => t("overlays.error_banner.dismiss_button")} />}
 		</row>
 	);

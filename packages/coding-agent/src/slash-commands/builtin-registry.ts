@@ -331,7 +331,9 @@ export async function executeBuiltinSlashCommand(
 	target: "main" | "focused" = "main",
 ): Promise<string | boolean> {
 	const parsed = parseSlashCommand(text);
-	return parsed ? runAsControlCommand(currentControlActor(), () => dispatchBuiltinSlashCommand(parsed, runtime, target)) : false;
+	return parsed
+		? runAsControlCommand(currentControlActor(), () => dispatchBuiltinSlashCommand(parsed, runtime, target))
+		: false;
 }
 
 /** Dispatch a picked command without interpreting an editor string as an invocation. */

@@ -40,8 +40,11 @@ function keyHint(theme: Theme, keys: string, label: string): string {
 function focusLabel(theme: Theme, model: BtwHistoryModel, pane: BtwPane, width: number): string {
 	if (pane === "list" && (model.search.focused || model.search.query)) {
 		const { value, cursor, focused } = model.search;
-		return model.searchError ? theme.fg("error", model.searchError) : focused
-			? composerLine(theme, value, cursor, width, undefined, "/ ") : `/ ${value}`;
+		return model.searchError
+			? theme.fg("error", model.searchError)
+			: focused
+				? composerLine(theme, value, cursor, width, undefined, "/ ")
+				: `/ ${value}`;
 	}
 	const label = pane === "list" ? `History (${model.records.length})` : "Details";
 	return model.focus === pane
@@ -83,13 +86,19 @@ function listRows(theme: Theme, model: BtwHistoryModel, width: number, height: n
 	model.listHeight = Math.max(1, Math.floor(height / span));
 	const records = model.records;
 	if (records.length === 0) {
-		return wrap(theme.fg("muted", model.search.query ? t("overlays.btw_history_panel.no_matching_questions_full") : "No side questions yet.\n\nUse /btw QUESTION to start one."), width).slice(
-			0,
-			height,
-		);
+		return wrap(
+			theme.fg(
+				"muted",
+				model.search.query
+					? t("overlays.btw_history_panel.no_matching_questions_full")
+					: "No side questions yet.\n\nUse /btw QUESTION to start one.",
+			),
+			width,
+		).slice(0, height);
 	}
 	const selected = model.selectedIndex();
-	model.listScroll = model.listDetached ? Math.max(0, Math.min(model.listScroll, records.length - model.listHeight))
+	model.listScroll = model.listDetached
+		? Math.max(0, Math.min(model.listScroll, records.length - model.listHeight))
 		: revealRow(model.listScroll, selected, records.length, model.listHeight);
 	const total = records.length * span;
 	const content = Math.max(0, width - (total > height ? 1 : 0));
@@ -122,7 +131,16 @@ function listRows(theme: Theme, model: BtwHistoryModel, width: number, height: n
 function readerLines(cx: PaintContext, model: BtwHistoryModel, sheet: UiNode, inner: number): string[] {
 	const theme = cx.theme;
 	const record = model.selected();
-	if (!record) return wrap(theme.fg("muted", model.search.query ? t("overlays.btw_history_panel.no_matching_questions_full") : "No side questions yet. Use /btw QUESTION to start one."), inner);
+	if (!record)
+		return wrap(
+			theme.fg(
+				"muted",
+				model.search.query
+					? t("overlays.btw_history_panel.no_matching_questions_full")
+					: "No side questions yet. Use /btw QUESTION to start one.",
+			),
+			inner,
+		);
 	const lines: string[] = [];
 	if (model.isCopied(record)) lines.push(...wrap(theme.fg("success", "✓ Copied to clipboard"), inner), "");
 	const thread = findNode(sheet, node => roleOf(node) === "omp.btw.thread");
@@ -171,7 +189,14 @@ function readerWindow(theme: Theme, model: BtwHistoryModel, lines: readonly stri
  * The follow-up line: the accent prompt, the draft (scrolled to keep the caret in view) and an inverse caret;
  * `caretGlyph` (push-to-talk's mic) takes the caret's cell at the end of the draft.
  */
-function composerLine(theme: Theme, text: string, cursor: number, width: number, caretGlyph?: string, prompt = "Follow up: "): string {
+function composerLine(
+	theme: Theme,
+	text: string,
+	cursor: number,
+	width: number,
+	caretGlyph?: string,
+	prompt = "Follow up: ",
+): string {
 	const room = Math.max(1, width - visibleWidth(prompt));
 	const before = text.slice(0, cursor);
 	const glyph = cursor >= text.length ? caretGlyph : undefined;

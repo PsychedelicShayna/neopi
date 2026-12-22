@@ -310,7 +310,11 @@ export class ModelControls {
 					)
 				: resolveThinkingLevelForModel(
 						this.#model,
-						clampThinkingLevelToCeiling(this.#model, decision?.level ?? level, this.thinkingLevelCeilingFor(this.#model)),
+						clampThinkingLevelToCeiling(
+							this.#model,
+							decision?.level ?? level,
+							this.thinkingLevelCeilingFor(this.#model),
+						),
 					);
 		if (decision?.disclosure) this.#host.emitNotice("warning", decision.disclosure, "effort-policy");
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);

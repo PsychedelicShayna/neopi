@@ -153,7 +153,8 @@ function customMessageSignature(message: CustomMessage | HookMessage): string {
 		const details = isRecord(message.details) ? message.details : undefined;
 		// Inbound records have the IRC bus id even when persistence gave the entry a new timestamp.
 		if (typeof details?.id === "string") return `${role}:${customType}:id:${details.id}`;
-		if (customType === "irc:relay" && typeof details?.messageId === "string") return `${role}:${customType}:id:${details.messageId}`;
+		if (customType === "irc:relay" && typeof details?.messageId === "string")
+			return `${role}:${customType}:id:${details.messageId}`;
 		// Display-only relays have no id. Two senders may report in the same millisecond.
 		const body = details?.body ?? details?.message ?? message.content;
 		const hash = Bun.hash(typeof body === "string" ? body : JSON.stringify(body));

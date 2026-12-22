@@ -34,7 +34,9 @@ function paintDebug(node: UiNode, cx: PaintContext): Block {
 		sections.push({
 			label: t("tools.debug.session"),
 			lines: term.session.map(fact =>
-				fact.label === t("tools.debug.session") ? t("tools.debug.session_line", { value: fact.value }) : `${fact.label}: ${fact.value}`,
+				fact.label === t("tools.debug.session")
+					? t("tools.debug.session_line", { value: fact.value })
+					: `${fact.label}: ${fact.value}`,
 			),
 		});
 	}

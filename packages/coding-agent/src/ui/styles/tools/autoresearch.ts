@@ -40,7 +40,9 @@ function paintAutoresearch(node: UiNode, cx: PaintContext): Block {
 		return { rows };
 	}
 	if (term?.running) {
-		rows.push(...wrap(theme.fg("warning", t("tools.autoresearch.running", { elapsed: term.running.elapsed })), cx.width));
+		rows.push(
+			...wrap(theme.fg("warning", t("tools.autoresearch.running", { elapsed: term.running.elapsed })), cx.width),
+		);
 		if (term.running.output) rows.push(...outputRows(cx, term.running.output));
 		return { rows };
 	}

@@ -1,7 +1,13 @@
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { truncateToWidth } from "../../../utils/text-width";
-import { isIrcUnreadSegmentId, isStatusLineSegmentId, parseUsageBarSegmentId, type IrcUnreadSegmentId, type StatusLineSegmentId } from "../../../config/status-line-schema";
+import {
+	isIrcUnreadSegmentId,
+	isStatusLineSegmentId,
+	parseUsageBarSegmentId,
+	type IrcUnreadSegmentId,
+	type StatusLineSegmentId,
+} from "../../../config/status-line-schema";
 
 export const DEFAULT_LIVE_METER_TEMPLATE = "Mic {mic}  Out {output}";
 export const DEFAULT_IRC_UNREAD_TEMPLATES: Record<IrcUnreadSegmentId, string> = {

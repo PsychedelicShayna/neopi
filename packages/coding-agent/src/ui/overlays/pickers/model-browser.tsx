@@ -94,7 +94,9 @@ function ModelItem(props: { browser: ModelBrowserState; item: ModelBrowserItem }
 			detail={() => {
 				const { unavailable, overContext } = row();
 				if (unavailable) return [{ s: "error", t: unavailable }];
-				return overContext ? [{ s: "warning", t: `${glyph("status.disabled")} context>${overContext}` }] : undefined;
+				return overContext
+					? [{ s: "warning", t: `${glyph("status.disabled")} context>${overContext}` }]
+					: undefined;
 			}}
 			tone={() => (row().overContext ? "muted" : undefined)}
 		/>

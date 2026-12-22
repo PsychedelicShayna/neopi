@@ -44,7 +44,15 @@ import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
 import { completeSimple, streamSimple } from "../stream";
 import type { ResolvedApiKey } from "../auth-retry";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions, Usage } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Model,
+	SimpleStreamOptions,
+	Usage,
+} from "../types";
 import type { ClientUsageIdentity } from "../usage";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { parseBind } from "../utils/parse-bind";
@@ -359,11 +367,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 	// but NEVER widened into `options.extra` — every consumer would have to
 	// re-implement the typed parse to read them back out.
 	// TODO(pi-ai): land first-class fields and replace these blocks.
-	if (
-		options.seed !== undefined ||
-		options.logitBias !== undefined ||
-		options.user !== undefined
-	) {
+	if (options.seed !== undefined || options.logitBias !== undefined || options.user !== undefined) {
 		logger.debug("auth-gateway dropped unsupported typed options", {
 			api: model.api,
 			seed: options.seed,
@@ -537,7 +541,21 @@ interface GatewayTurn {
  * hold) until the turn settles. Records observed usage either way.
  */
 async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
-	const { bootOpts, model, usage, replay, trackSettlement, context, streamOpts, lease, controller, requestId, startedAt, peer, wire } = turn;
+	const {
+		bootOpts,
+		model,
+		usage,
+		replay,
+		trackSettlement,
+		context,
+		streamOpts,
+		lease,
+		controller,
+		requestId,
+		startedAt,
+		peer,
+		wire,
+	} = turn;
 	const aborted = (): Response => wire.errorResponse(499, "request_aborted", "client closed request");
 
 	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider);

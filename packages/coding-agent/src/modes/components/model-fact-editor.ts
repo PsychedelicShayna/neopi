@@ -110,28 +110,51 @@ export class ModelFactEditorComponent {
 		this.#refreshPreview();
 	}
 
-	get filterFocused(): boolean { return this.#field?.kind === "text" || !!this.#field?.search.focused; }
-	get blocksMenuHistory(): boolean { return this.#saving; }
-	get target(): string { return (this.#provider || "Choose provider") + "/" + (this.#modelId || "Choose model"); }
-	get field() { return this.#field; }
-	get error() { return this.#field ? this.#fieldError : this.#saveError; }
-	get preview() { return this.#previewLines(); }
+	get filterFocused(): boolean {
+		return this.#field?.kind === "text" || !!this.#field?.search.focused;
+	}
+	get blocksMenuHistory(): boolean {
+		return this.#saving;
+	}
+	get target(): string {
+		return (this.#provider || "Choose provider") + "/" + (this.#modelId || "Choose model");
+	}
+	get field() {
+		return this.#field;
+	}
+	get error() {
+		return this.#field ? this.#fieldError : this.#saveError;
+	}
+	get preview() {
+		return this.#previewLines();
+	}
 	get rows(): readonly EditorRow[] {
 		const field = this.#field;
 		if (!field) return this.#rows;
 		if (field.kind === "text") return [];
 		const query = field.search.query;
 		const pattern = compileMenuRegex(query);
-		const choices = pattern ? field.items.filter(item => pattern.regex?.test(item.label))
-			: query ? fuzzyRank(field.items, query, item => item.label).map(result => result.item) : field.items;
-		return choices.map(item => ({ id: "choice:" + item.value, label: item.label, activate: () => field.submit(item.value) }));
+		const choices = pattern
+			? field.items.filter(item => pattern.regex?.test(item.label))
+			: query
+				? fuzzyRank(field.items, query, item => item.label).map(result => result.item)
+				: field.items;
+		return choices.map(item => ({
+			id: "choice:" + item.value,
+			label: item.label,
+			activate: () => field.submit(item.value),
+		}));
 	}
-	get index(): number { return this.#field?.kind === "choice" ? this.#field.index : this.#index; }
+	get index(): number {
+		return this.#field?.kind === "choice" ? this.#field.index : this.#index;
+	}
 	#select(index: number): void {
 		if (this.#field?.kind === "choice") this.#field.index = index;
 		else this.#index = index;
 	}
-	#changed(): void { this.revision.update(n => n + 1); }
+	#changed(): void {
+		this.revision.update(n => n + 1);
+	}
 
 	dispose(): void {
 		this.#disposed = true;
@@ -146,13 +169,33 @@ export class ModelFactEditorComponent {
 
 	#text(label: string, initialValue: string, description: string, submit: (value: string) => void): void {
 		this.#back();
-		this.#field = { kind: "text", label, description, line: { text: initialValue, cursor: initialValue.length }, submit };
+		this.#field = {
+			kind: "text",
+			label,
+			description,
+			line: { text: initialValue, cursor: initialValue.length },
+			submit,
+		};
 	}
 
-	#choose(label: string, items: readonly Choice[], current: string | undefined, submit: (value: string) => void): void {
+	#choose(
+		label: string,
+		items: readonly Choice[],
+		current: string | undefined,
+		submit: (value: string) => void,
+	): void {
 		this.#back();
-		this.#field = { kind: "choice", label, items, submit, search: new MenuSearchField(),
-			index: Math.max(0, items.findIndex(item => item.value === current)) };
+		this.#field = {
+			kind: "choice",
+			label,
+			items,
+			submit,
+			search: new MenuSearchField(),
+			index: Math.max(
+				0,
+				items.findIndex(item => item.value === current),
+			),
+		};
 	}
 
 	edit(line: LineState): void {
@@ -179,8 +222,11 @@ export class ModelFactEditorComponent {
 			if (field) this.#back();
 			else this.#options.onClose();
 		} else if (id === "submit-field" && field?.kind === "text") {
-			try { field.submit(field.line.text); }
-			catch (error) { this.#fieldError = error instanceof Error ? error.message : String(error); }
+			try {
+				field.submit(field.line.text);
+			} catch (error) {
+				this.#fieldError = error instanceof Error ? error.message : String(error);
+			}
 		} else if (!field) return this.pick(id, true);
 		this.#changed();
 	}

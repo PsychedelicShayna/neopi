@@ -81,7 +81,6 @@ async function openReloadSession(
 	};
 }
 
-
 const promptText = (session: AgentSession) => session.systemPrompt.join("\n");
 
 /** Edits AGENTS.md, runs `reset`, and expects both the prompt and its attribution to show the new file. */

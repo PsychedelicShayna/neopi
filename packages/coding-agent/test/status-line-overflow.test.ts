@@ -112,11 +112,24 @@ describe("status line segments under pressure", () => {
 });
 
 describe("box status chrome", () => {
-	const settings: StatusLineSettings = { preset: "custom", leftSegments: ["pi"], rightSegments: ["session_name"],
-		separator: "powerline-thin", contextLine: "percentage", transparent: false };
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["pi"],
+		rightSegments: ["session_name"],
+		separator: "powerline-thin",
+		contextLine: "percentage",
+		transparent: false,
+	};
 	function box(facts: StatusFacts, sessionAccent = false) {
-		return printRows(() => createStatusLine({ settings: () => ({ ...settings, sessionAccent }), facts: () => facts,
-			placement: () => shapePlacement(composerShape("box"), false) }).preview("top-border"), 80)[0]!;
+		return printRows(
+			() =>
+				createStatusLine({
+					settings: () => ({ ...settings, sessionAccent }),
+					facts: () => facts,
+					placement: () => shapePlacement(composerShape("box"), false),
+				}).preview("top-border"),
+			80,
+		)[0]!;
 	}
 	it("paints the gap and title in the session accent only when enabled", () => {
 		const facts = statusFacts({ sessionName: "Named session", context: { tokens: 50, window: 100, percent: 50 } });

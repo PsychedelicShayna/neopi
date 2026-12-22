@@ -27,15 +27,34 @@ function visit(entries = users(), siblingPaths?: RewindSelectorProps["siblingPat
 	let navigation: RewindSelectorProps["navigation"];
 	const selected = vi.fn();
 	const cancelled = vi.fn();
-	const mount = () => mountLayer(() => RewindSelector({ entries, siblingPaths, navigation,
-		onLeave: state => { navigation = state; }, onSelect: selected, onCancel: cancelled,
-	}), { columns: 80, rows: 24, fullscreen: true });
+	const mount = () =>
+		mountLayer(
+			() =>
+				RewindSelector({
+					entries,
+					siblingPaths,
+					navigation,
+					onLeave: state => {
+						navigation = state;
+					},
+					onSelect: selected,
+					onCancel: cancelled,
+				}),
+			{ columns: 80, rows: 24, fullscreen: true },
+		);
 	let term = mount();
 	return {
-		selected, cancelled,
-		input(...keys: string[]) { for (const key of keys) term.handleInput(key); },
+		selected,
+		cancelled,
+		input(...keys: string[]) {
+			for (const key of keys) term.handleInput(key);
+		},
 		paint: () => term.text(80),
-		reopen() { term.dispose(); term = mount(); return navigation!; },
+		reopen() {
+			term.dispose();
+			term = mount();
+			return navigation!;
+		},
 		close: () => term.dispose(),
 	};
 }
@@ -53,36 +72,53 @@ describe("rewind shared menu navigation and safe history", () => {
 			expect(Number(view.reopen().selected!.slice(1))).toBeGreaterThanOrEqual(half);
 			view.input("G", "\x1b[6~");
 			expect(view.reopen().selected).toBe("u39");
-			view.input("g", "g"); view.paint();
+			view.input("g", "g");
+			view.paint();
 			const before = view.reopen().top;
-			view.paint(); view.input("\x05");
+			view.paint();
+			view.input("\x05");
 			const painted = view.paint();
 			expect(view.reopen()).toMatchObject({ selected: "u0", top: before + 1 });
 			expect(view.paint()).toBe(painted);
-			view.input(" "); expect(view.selected).not.toHaveBeenCalled();
-		} finally { view.close(); }
+			view.input(" ");
+			expect(view.selected).not.toHaveBeenCalled();
+		} finally {
+			view.close();
+		}
 	});
 	it("leaves Vim Insert before discarding a literal filter, then closes from the list", () => {
 		const view = visit();
 		try {
-			view.input("i"); expect(view.reopen().editing).toBe(false);
+			view.input("i");
+			expect(view.reopen().editing).toBe(false);
 			view.input("/", "jkgG/ ", "\x1b[H");
 			expect(view.reopen()).toMatchObject({ filter: { text: "jkgG/ ", cursor: 0 }, editing: true });
-			view.input("\x1b"); expect(view.paint()).toContain("jkgG/ ");
-			view.input("\x1b"); expect(view.reopen().filter).toBeUndefined();
+			view.input("\x1b");
+			expect(view.paint()).toContain("jkgG/ ");
+			view.input("\x1b");
+			expect(view.reopen().filter).toBeUndefined();
 			expect(view.cancelled).not.toHaveBeenCalled();
-			view.input("\x1b"); expect(view.cancelled).toHaveBeenCalledTimes(1);
-		} finally { view.close(); }
+			view.input("\x1b");
+			expect(view.cancelled).toHaveBeenCalledTimes(1);
+		} finally {
+			view.close();
+		}
 	});
 	it("restores a filtered entry, caret and independent viewport without rewinding", () => {
 		const view = visit();
 		try {
-			view.input("f", "turn", "\x1b[D", "\r", "g", "g", "j"); view.paint(); view.input("\x05"); view.paint();
-			const saved = view.reopen(); view.paint();
+			view.input("f", "turn", "\x1b[D", "\r", "g", "g", "j");
+			view.paint();
+			view.input("\x05");
+			view.paint();
+			const saved = view.reopen();
+			view.paint();
 			expect(view.reopen()).toEqual(saved);
 			expect(saved).toMatchObject({ selected: "u1", filter: { text: "turn", cursor: 3 }, editing: false });
 			expect(view.selected).not.toHaveBeenCalled();
-		} finally { view.close(); }
+		} finally {
+			view.close();
+		}
 	});
 	it("restores a stable sibling/root after disposal without scheduling a rewind", () => {
 		const entries = [entry("u0", null, "root"), entry("u1", "u0", "fork"), entry("u2", "u1", "later")];
@@ -93,13 +129,22 @@ describe("rewind shared menu navigation and safe history", () => {
 		const view = visit(entries, siblings);
 		vi.useFakeTimers();
 		try {
-			view.paint(); view.input("h", "l", "j"); view.paint();
+			view.paint();
+			view.input("h", "l", "j");
+			view.paint();
 			const saved = view.reopen();
 			expect(saved).toMatchObject({ selected: "u1", variant: "s0", sibling: "s1" });
-			const painted = view.paint(); vi.advanceTimersByTime(500); expect(view.paint()).toBe(painted);
+			const painted = view.paint();
+			vi.advanceTimersByTime(500);
+			expect(view.paint()).toBe(painted);
 			expect(view.reopen()).toMatchObject({ selected: "u1", variant: "s0", sibling: "s1" });
-			view.input(" "); expect(view.selected).not.toHaveBeenCalled();
-			view.input("\r"); expect(view.selected).toHaveBeenCalledWith("s1");
-		} finally { view.close(); vi.useRealTimers(); }
+			view.input(" ");
+			expect(view.selected).not.toHaveBeenCalled();
+			view.input("\r");
+			expect(view.selected).toHaveBeenCalledWith("s1");
+		} finally {
+			view.close();
+			vi.useRealTimers();
+		}
 	});
 });

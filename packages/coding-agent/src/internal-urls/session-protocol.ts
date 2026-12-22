@@ -188,7 +188,8 @@ export class SessionProtocolHandler implements ProtocolHandler {
 		let found = matchSession(local, targetId);
 		if (!found) {
 			const allListing = await listAllSessionsForPicker(new FileSessionStorage(), new Set(), getSessionsDir());
-			found = matchSession(allListing.sessions, targetId) ?? matchSession((await allListing.complete).sessions, targetId);
+			found =
+				matchSession(allListing.sessions, targetId) ?? matchSession((await allListing.complete).sessions, targetId);
 		}
 		if (!found) {
 			throw new Error(`Session not found: ${targetId}. List recent project sessions with session://`);

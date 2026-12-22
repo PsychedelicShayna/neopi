@@ -42,7 +42,11 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 	const editing = signal(props.initial?.editing ?? true);
 	const search = (query: string): MoveDirectoryEntry[] => props.source.search(query, props.cwd, MAX_RESULTS + 5);
 	const results = signal<readonly MoveDirectoryEntry[]>(search(line.peek().text));
-	const selected = signal<string | null>(untrack(results).find(entry => entry.value === props.initial?.selected)?.value ?? untrack(results)[0]?.value ?? null);
+	const selected = signal<string | null>(
+		untrack(results).find(entry => entry.value === props.initial?.selected)?.value ??
+			untrack(results)[0]?.value ??
+			null,
+	);
 	const top = signal(Math.min(props.initial?.top ?? 0, Math.max(0, untrack(results).length - MAX_RESULTS)));
 	const keys = new MenuKeyReader();
 	onCleanup(() => props.onLeave?.({ ...line.peek(), editing: editing(), selected: selected(), top: top() }));
@@ -78,37 +82,72 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 	};
 	const accept = () => {
 		const value = untrack(selected);
-		if (value !== null) { keys.reset(); editing.set(true); setText(value, value.length); }
+		if (value !== null) {
+			keys.reset();
+			editing.set(true);
+			setText(value, value.length);
+		}
 	};
 	const confirm = () => {
 		const directory = untrack(selected) ?? untrack(line).text.trim();
 		props.onDone(directory ? { directory } : undefined);
 	};
-	const editingKeys: Record<string, () => void> = { up: () => move(-1), down: () => move(1), tab: accept, enter: confirm };
+	const editingKeys: Record<string, () => void> = {
+		up: () => move(-1),
+		down: () => move(1),
+		tab: accept,
+		enter: confirm,
+	};
 	return (
 		<card
 			role="omp.dialog.move"
 			head={t("overlays.move_overlay.move_title")}
 			onKey={key => {
 				if (key.kind === "release") return true;
-				if (key.id === "ctrl+c" || key.id === "ctrl+g") { props.onDone(undefined); return true; }
+				if (key.id === "ctrl+c" || key.id === "ctrl+g") {
+					props.onDone(undefined);
+					return true;
+				}
 				if (!untrack(editing)) {
-					if (key.id === "tab") { accept(); return true; }
+					if (key.id === "tab") {
+						accept();
+						return true;
+					}
 					const action = keys.read(key);
 					if (!action || action === "pending") return true;
 					switch (action.kind) {
-						case "cancel": props.onDone(undefined); break;
-						case "context": case "search": editing.set(true); break;
-						case "confirm": if (key.id !== "space") confirm(); break;
-						case "boundary": move((action.edge === "first" ? -1 : 1) * untrack(results).length); break;
-						case "scroll": top.set(Math.max(0, Math.min(untrack(results).length - MAX_RESULTS, untrack(top) + action.delta))); break;
-						case "move": move(action.delta); break;
-						case "page": move(action.delta * MAX_RESULTS); break;
-						case "halfPage": move(action.delta * Math.floor(MAX_RESULTS / 2)); break;
+						case "cancel":
+							props.onDone(undefined);
+							break;
+						case "context":
+						case "search":
+							editing.set(true);
+							break;
+						case "confirm":
+							if (key.id !== "space") confirm();
+							break;
+						case "boundary":
+							move((action.edge === "first" ? -1 : 1) * untrack(results).length);
+							break;
+						case "scroll":
+							top.set(Math.max(0, Math.min(untrack(results).length - MAX_RESULTS, untrack(top) + action.delta)));
+							break;
+						case "move":
+							move(action.delta);
+							break;
+						case "page":
+							move(action.delta * MAX_RESULTS);
+							break;
+						case "halfPage":
+							move(action.delta * Math.floor(MAX_RESULTS / 2));
+							break;
 					}
 					return true;
 				}
-				if (matchesSelectCancel(key)) { editing.set(false); return true; }
+				if (matchesSelectCancel(key)) {
+					editing.set(false);
+					return true;
+				}
 				const run = editingKeys[selectKeyId(key)];
 				if (run) {
 					run();
@@ -125,8 +164,10 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 			onAction={act => {
 				if (act === "accept") accept();
 				else if (act === "confirm") confirm();
-				else if (act === "back") { keys.reset(); editing.set(false); }
-				else if (act === "cancel" || act === "close") props.onDone(undefined);
+				else if (act === "back") {
+					keys.reset();
+					editing.set(false);
+				} else if (act === "cancel" || act === "close") props.onDone(undefined);
 			}}
 		>
 			<col role="omp.form.field" gap="sm">
@@ -151,13 +192,21 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 				empty={() => (line().text === "" ? undefined : [{ s: "dim", t: "No matching directories" }])}
 			>
 				{() =>
-					results().slice(top(), top() + MAX_RESULTS).map(entry => (
-						<item key={entry.value} label={entry.label} detail={[{ s: "path", t: entry.value }]} />
-					))
+					results()
+						.slice(top(), top() + MAX_RESULTS)
+						.map(entry => <item key={entry.value} label={entry.label} detail={[{ s: "path", t: entry.value }]} />)
 				}
 			</list>
 			<row align="center" gap="md" wrap>
-				<text key="focus" spans={() => [{ s: "dim", t: editing() ? "Type to filter" : keyTitle(actionKeyId("tui.select.search", "/")) + " edit path" }]} />
+				<text
+					key="focus"
+					spans={() => [
+						{
+							s: "dim",
+							t: editing() ? "Type to filter" : keyTitle(actionKeyId("tui.select.search", "/")) + " edit path",
+						},
+					]}
+				/>
 				<row key="hints" role="omp.overlay.hints" gap="md" wrap>
 					<row align="center" gap="xs">
 						<kbd keys={actionKbd("tui.select.up", "up")} />

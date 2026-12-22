@@ -97,8 +97,12 @@ export class OmfgController {
 			OmfgPanel({
 				complaint: trimmedComplaint,
 				state: request.panel,
-				onCancel: () => { if (this.#isActiveRequest(request)) this.handleCancel(); },
-				onDismiss: () => { if (this.#isActiveRequest(request)) this.handleDismiss(); },
+				onCancel: () => {
+					if (this.#isActiveRequest(request)) this.handleCancel();
+				},
+				onDismiss: () => {
+					if (this.#isActiveRequest(request)) this.handleDismiss();
+				},
 			}),
 		);
 		this.#activeRequest = request;
@@ -293,10 +297,7 @@ export class OmfgController {
 				}
 			}
 
-			request.panel.setStatus(
-				"saving",
-				t("overlays.omfg_controller.saving", { part1: `${candidate.rule.name}` }),
-			);
+			request.panel.setStatus("saving", t("overlays.omfg_controller.saving", { part1: `${candidate.rule.name}` }));
 			await Bun.write(target.filePath, candidate.fileContent);
 			// Drop the cached directory snapshot the discovery layer reads, so the next
 			// session-scoped rebuild's rule rediscovery observes this new file instead of

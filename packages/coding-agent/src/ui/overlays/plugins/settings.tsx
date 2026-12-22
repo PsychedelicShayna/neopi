@@ -48,7 +48,13 @@ import { getMenuSearchVimMode } from "../../keys/menu-navigation";
 
 const ROLE = "omp.overlay.plugin-settings";
 const FIELD_ROLE = `${ROLE}.field`;
-const CONFIGURE: TspPrefsControl = { k: "action", get label() { return t("overlays.plugin_settings.configure"); }, act: "open" };
+const CONFIGURE: TspPrefsControl = {
+	k: "action",
+	get label() {
+		return t("overlays.plugin_settings.configure");
+	},
+	act: "open",
+};
 /** The confirm and cancel keys as hints show them (`⏎`, `⎋`). */
 const confirmGlyph = (): string => bindingGlyph("tui.select.confirm", "enter");
 const cancelGlyph = (): string => bindingGlyph("tui.select.cancel", "escape");
@@ -353,7 +359,10 @@ function ListPanel(props: { entries: readonly PluginListEntry[]; selected: numbe
 				<text spans={[{ s: "muted", t: t("overlays.plugin_settings.no_plugins") }]} />
 				<kv
 					items={[
-						{ k: t("overlays.plugin_settings.install_npm"), v: [{ s: "code", t: `${APP_NAME} plugin install <package>` }] },
+						{
+							k: t("overlays.plugin_settings.install_npm"),
+							v: [{ s: "code", t: `${APP_NAME} plugin install <package>` }],
+						},
 						{
 							k: t("overlays.plugin_settings.install_marketplace"),
 							v: [{ s: "code", t: `${APP_NAME} plugin install <name>@<marketplace>` }],
@@ -376,7 +385,9 @@ function ListPanel(props: { entries: readonly PluginListEntry[]; selected: numbe
 			column: { min: 24, max: 64 },
 		},
 		{ k: "gap" },
-		...(props.query !== undefined ? [{ k: "text" as const, spans: [{ s: "dim", t: "Search: " + props.query }] }] : []),
+		...(props.query !== undefined
+			? [{ k: "text" as const, spans: [{ s: "dim", t: "Search: " + props.query }] }]
+			: []),
 		{ k: "text", spans: [{ s: "dim", t: `${confirmGlyph()} to configure · ${cancelGlyph()} to go back` }] },
 	];
 	return (
@@ -482,7 +493,9 @@ export function createPluginSettings(
 			await persist();
 			await callbacks.onPluginChanged();
 		} catch (error) {
-			logger.error("Settings → Plugins: failed to update plugin", { error: error instanceof Error ? error.message : String(error) });
+			logger.error("Settings → Plugins: failed to update plugin", {
+				error: error instanceof Error ? error.message : String(error),
+			});
 			if (!disposed) await showList();
 		} finally {
 			pendingWrites--;
@@ -497,18 +510,34 @@ export function createPluginSettings(
 	let parent = callbacks.initial?.selected;
 	let restoring = callbacks.initial;
 	const listView = (): Extract<View, { kind: "list" }> => {
-		const text = (entry: PluginListEntry) => entry.kind === "npm" ? entry.plugin.name : entry.plugin.id;
+		const text = (entry: PluginListEntry) => (entry.kind === "npm" ? entry.plugin.name : entry.plugin.id);
 		const pattern = compileMenuRegex(field.query)?.regex;
-		const entries = pattern ? registry.filter(entry => pattern.test(text(entry))) : field.query ? fuzzyFilter([...registry], field.query, text) : registry;
-		return { kind: "list", entries, selected: Math.max(0, entries.findIndex(entry => entryValue(entry) === parent)) };
+		const entries = pattern
+			? registry.filter(entry => pattern.test(text(entry)))
+			: field.query
+				? fuzzyFilter([...registry], field.query, text)
+				: registry;
+		return {
+			kind: "list",
+			entries,
+			selected: Math.max(
+				0,
+				entries.findIndex(entry => entryValue(entry) === parent),
+			),
+		};
 	};
 	const snapshot = (): PluginSettingsNavigation => {
 		if (restoring) return restoring;
 		const current = view();
 		const entry = current.kind === "list" ? current.entries[current.selected] : undefined;
 		const detail = detailOf();
-		return { search: field.navigationSnapshot(), selected: entry ? entryValue(entry) : parent,
-			detail: detail ? parent : undefined, query: detail?.query, row: detail?.selected };
+		return {
+			search: field.navigationSnapshot(),
+			selected: entry ? entryValue(entry) : parent,
+			detail: detail ? parent : undefined,
+			query: detail?.query,
+			row: detail?.selected,
+		};
 	};
 
 	const showList = async (): Promise<void> => {
@@ -542,7 +571,11 @@ export function createPluginSettings(
 		if (disposed || generation !== run + 1) return;
 		restoring = undefined;
 		const detail = detailOf();
-		if (detail) setDetail({ query: saved.query ?? "", selected: saved.row && detail.items.some(item => item.id === saved.row) ? saved.row : detail.selected });
+		if (detail)
+			setDetail({
+				query: saved.query ?? "",
+				selected: saved.row && detail.items.some(item => item.id === saved.row) ? saved.row : detail.selected,
+			});
 	};
 
 	const detailOf = (): (Detail & { view: "detail" }) | undefined => {
@@ -579,7 +612,8 @@ export function createPluginSettings(
 				items.push({
 					id: `feature:${name}`,
 					label: `  ${name}`,
-					description: features[name]?.description || t("overlays.plugin_settings.enable_feature", { featName: name }),
+					description:
+						features[name]?.description || t("overlays.plugin_settings.enable_feature", { featName: name }),
 					value: enabled.has(name) ? "true" : "false",
 					toggle: true,
 				});
@@ -729,7 +763,9 @@ export function createPluginSettings(
 	/** A config value picked or typed: stored, shown, the editor closed. */
 	const applyConfig = (detail: Detail, item: DetailItem, value: string): void => {
 		const schema = item.schema!;
-		const items = detail.items.map(candidate => candidate.id === item.id ? { ...candidate, value: schema.secret ? "••••••••" : value } : candidate);
+		const items = detail.items.map(candidate =>
+			candidate.id === item.id ? { ...candidate, value: schema.secret ? "••••••••" : value } : candidate,
+		);
 		setDetail({ items, editor: null, selected: item.id });
 		const parsed = schema.type === "number" ? Number(value) : value;
 		const name = detail.kind === "npm" ? npmPlugin?.name : runtimePlugin?.name;
@@ -802,7 +838,11 @@ export function createPluginSettings(
 		if (id === "escape" || (!detail.query && key.id === "h" && getMenuSearchVimMode())) {
 			if (detail.query) setQuery(detail, "");
 			else if (start) callbacks.onBack?.();
-			else { restoring = undefined; callbacks.onVisit?.(""); void showList(); }
+			else {
+				restoring = undefined;
+				callbacks.onVisit?.("");
+				void showList();
+			}
 			return;
 		}
 		if (detail.items.length === 0) return;
@@ -862,17 +902,29 @@ export function createPluginSettings(
 			return true;
 		}
 		if (current.kind === "list") {
-			if (field.handle(key)) { keys.reset(); view.set(listView()); return true; }
+			if (field.handle(key)) {
+				keys.reset();
+				view.set(listView());
+				return true;
+			}
 			const action = keys.read(key);
 			if (!action || action === "pending") return true;
-			if (action.kind === "search") { field.focus(); view.set(listView()); return true; }
-			if (action.kind === "cancel") { callbacks.onClose(); return true; }
+			if (action.kind === "search") {
+				field.focus();
+				view.set(listView());
+				return true;
+			}
+			if (action.kind === "cancel") {
+				callbacks.onClose();
+				return true;
+			}
 			const count = current.entries.length;
 			if (!count) return true;
 			let selected = current.selected;
 			if (action.kind === "move") selected = (selected + action.delta + count) % count;
 			else if (action.kind === "boundary") selected = action.edge === "first" ? 0 : count - 1;
-			else if (action.kind === "page" || action.kind === "halfPage") selected = Math.max(0, Math.min(count - 1, selected + action.delta * (action.kind === "page" ? 8 : 4)));
+			else if (action.kind === "page" || action.kind === "halfPage")
+				selected = Math.max(0, Math.min(count - 1, selected + action.delta * (action.kind === "page" ? 8 : 4)));
 			else if (action.kind === "confirm" || (action.kind === "horizontal" && action.delta > 0)) {
 				if (!compileMenuRegex(field.value)?.error) open(current.entries[selected]!);
 				return true;
@@ -938,7 +990,14 @@ export function createPluginSettings(
 			{() => {
 				const current = view();
 				if (current.kind === "loading") return null;
-				if (current.kind === "list") return <ListPanel entries={current.entries} selected={current.selected} query={field.focused || field.value ? field.value : undefined} />;
+				if (current.kind === "list")
+					return (
+						<ListPanel
+							entries={current.entries}
+							selected={current.selected}
+							query={field.focused || field.value ? field.value : undefined}
+						/>
+					);
 				return <DetailPanel detail={current} visible={visibleOf(current)} />;
 			}}
 		</col>
@@ -955,7 +1014,11 @@ export function createPluginSettings(
 				if (entry.kind === "npm") {
 					const p = entry.plugin;
 					const features = p.manifest.features ? Object.keys(p.manifest.features).length : 0;
-					const parts = [p.enabled ? t("overlays.plugin_settings.enabled") : t("settings.option.ask.timeout.0.label"), "npm", `v${p.version}`];
+					const parts = [
+						p.enabled ? t("overlays.plugin_settings.enabled") : t("settings.option.ask.timeout.0.label"),
+						"npm",
+						`v${p.version}`,
+					];
 					if (features > 0) parts.push(`${p.enabledFeatures?.length ?? features}/${features} features`);
 					return { id, label: p.name, hint: parts.join(" · "), control: CONFIGURE };
 				}
@@ -980,7 +1043,8 @@ export function createPluginSettings(
 						? t("overlays.plugin_settings.plugins_description")
 						: t("overlays.plugin_settings.no_plugins_hint", { APP_NAME }),
 				sections: rows.length > 0 ? [{ id: "installed", title: "Installed", rows }] : [],
-				query: field.focused || field.value ? field.value : undefined, cursor: field.cursor,
+				query: field.focused || field.value ? field.value : undefined,
+				cursor: field.cursor,
 				focus: current.entries[current.selected] ? entryValue(current.entries[current.selected]!) : null,
 				editing: null,
 			};
@@ -1004,13 +1068,17 @@ export function createPluginSettings(
 	});
 
 	if (!start) void showList();
-	else if (start.kind === "list") { registry = start.entries; view.set(listView()); }
-	else if (start.kind === "npm") void showNpm(start.plugin);
+	else if (start.kind === "list") {
+		registry = start.entries;
+		view.set(listView());
+	} else if (start.kind === "npm") void showNpm(start.plugin);
 	else void showMarketplace(start.plugin);
 	return {
 		view: root,
 		navigationSnapshot: snapshot,
-		get blocksMenuHistory() { return pendingWrites > 0 || !!detailOf()?.editor; },
+		get blocksMenuHistory() {
+			return pendingWrites > 0 || !!detailOf()?.editor;
+		},
 		prefs,
 		key,
 		event: e => batch(() => event(e)),
@@ -1026,5 +1094,11 @@ export function createPluginSettingsPage(
 	host: PluginSettingsHost,
 	options: Parameters<SettingsPluginsPageFactory>[1],
 ): SettingsPluginsPage {
-	return createPluginSettings(host, { onClose: options.onClose, onPluginChanged: options.onChanged, onPendingWrite: options.onPendingWrite, initial: options.initial, onVisit: options.onVisit });
+	return createPluginSettings(host, {
+		onClose: options.onClose,
+		onPluginChanged: options.onChanged,
+		onPendingWrite: options.onPendingWrite,
+		initial: options.initial,
+		onVisit: options.onVisit,
+	});
 }

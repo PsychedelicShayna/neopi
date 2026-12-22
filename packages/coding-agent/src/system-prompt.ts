@@ -1041,9 +1041,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			: logger.time("resolveActiveRepoContext", () => resolveActiveRepoContext(resolvedCwd));
 	// "none" (explicit off — and every subagent and print run) omits the block and skips the file lookup.
 	const personalityPromise: Promise<string | null> =
-		personality === "none"
-			? Promise.resolve("")
-			: logger.time("loadPersonalityOverride", loadPersonalityOverride);
+		personality === "none" ? Promise.resolve("") : logger.time("loadPersonalityOverride", loadPersonalityOverride);
 
 	const [
 		resolvedCustomPrompt,
@@ -1306,15 +1304,19 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	let rendered: prompt.TrackedRender;
 	try {
 		// A user-authored template renders missing values as nothing; bundled ones are strict.
-		rendered = resolvedSystemPromptTemplate !== undefined && !resolvedCustomPrompt
-			? prompt.renderTracked(resolvedSystemPromptTemplate, data, sourceItems, { lenient: true, name: templateFile })
-			: renderPromptAssetTracked(
-					resolvedCustomPrompt ? "system/custom-system-prompt.md" : "system/system-prompt.md",
-					resolvedCustomPrompt ? customSystemPromptTemplate : systemPromptTemplate,
-					data,
-					sourceItems,
-					{ cwd: resolvedCwd },
-				);
+		rendered =
+			resolvedSystemPromptTemplate !== undefined && !resolvedCustomPrompt
+				? prompt.renderTracked(resolvedSystemPromptTemplate, data, sourceItems, {
+						lenient: true,
+						name: templateFile,
+					})
+				: renderPromptAssetTracked(
+						resolvedCustomPrompt ? "system/custom-system-prompt.md" : "system/system-prompt.md",
+						resolvedCustomPrompt ? customSystemPromptTemplate : systemPromptTemplate,
+						data,
+						sourceItems,
+						{ cwd: resolvedCwd },
+					);
 	} catch (error) {
 		if (resolvedSystemPromptTemplate === undefined) throw error;
 		if (options.systemPromptTemplate !== undefined) {

@@ -235,7 +235,10 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				},
 			];
 		case "branch_summary":
-			return [{ t: t("overlays.tree_selector.branch_summary"), s: "warning" }, { t: normalize(String(record.summary)) }];
+			return [
+				{ t: t("overlays.tree_selector.branch_summary"), s: "warning" },
+				{ t: normalize(String(record.summary)) },
+			];
 		case "model_change":
 			return [{ t: t("overlays.tree_selector.model_entry", { model: String(record.model) }), s: "dim" }];
 		case "model_usage":
@@ -255,9 +258,13 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				: [{ t: `[custom: ${String(record.customType)}]`, s: "dim" }];
 		}
 		case "label":
-			return [{ t: t("overlays.tree_selector.label_entry", { label: String(record.label ?? "(cleared)") }), s: "dim" }];
+			return [
+				{ t: t("overlays.tree_selector.label_entry", { label: String(record.label ?? "(cleared)") }), s: "dim" },
+			];
 		case "title_change":
-			return [{ t: t("overlays.tree_selector.title_entry", { normalize: normalize(String(record.title)) }), s: "dim" }];
+			return [
+				{ t: t("overlays.tree_selector.title_entry", { normalize: normalize(String(record.title)) }), s: "dim" },
+			];
 		case "mode_change":
 			return [{ t: t("overlays.tree_selector.mode_entry", { mode: String(record.mode) }), s: "dim" }];
 		case "service_tier_change":
@@ -504,7 +511,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		if (!tokens().length) return true;
 		const text = `${row.branch!.label} ${row.branch!.detail ?? ""} ${labels().get(row.node.entry.id) ?? ""}`;
 		const regex = pattern();
-		return regex ? regex.regex?.test(text) ?? false : tokens().every(token => fuzzyMatch(token, text.toLowerCase()).matches);
+		return regex
+			? (regex.regex?.test(text) ?? false)
+			: tokens().every(token => fuzzyMatch(token, text.toLowerCase()).matches);
 	};
 	/** The entry list as filtered: rows that pass, laid out over the branches that still show anything. */
 	const entryLayout = computed(() => {
@@ -542,16 +551,24 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	if (restored?.label && restored.label.entryId === selected()) labelEditor.set(restored.label);
 	const initialTop = restored?.topId ? visible().findIndex(row => row.node.entry.id === restored.topId) : -1;
 	const top = signal(initialTop >= 0 ? initialTop : undefined);
-	const start = () => Math.max(0, Math.min(visible().length - maxVisible,
-		top() ?? scrollWindow(visible().length, index(), maxVisible).start));
+	const start = () =>
+		Math.max(
+			0,
+			Math.min(visible().length - maxVisible, top() ?? scrollWindow(visible().length, index(), maxVisible).start),
+		);
 	const choose = (id: string | null) => {
 		const from = start();
 		anchor.set(id);
 		top.set(scrollWindow(visible().length, index(), maxVisible, from).start);
 	};
 	const snapshot = (): TreeNavigation => ({
-		selected: selected(), topId: visible()[start()]?.node.entry.id, collapsed: [...collapsed()],
-		search: editing() ? original : search(), filter: filter(), label: labelEditor(), drafts: new Map(drafts),
+		selected: selected(),
+		topId: visible()[start()]?.node.entry.id,
+		collapsed: [...collapsed()],
+		search: editing() ? original : search(),
+		filter: filter(),
+		label: labelEditor(),
+		drafts: new Map(drafts),
 	});
 	onCleanup(() => props.onLeave?.(snapshot()));
 	const fold = (direction: "left" | "right" | "toggle"): void => {
@@ -795,11 +812,21 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 					if (by) request.set({ by, n: (request.peek()?.n ?? 0) + 1 });
 					return true;
 				}
-				case "halfPage": move(motion.delta * Math.max(1, Math.floor(maxVisible / 2)), false); return true;
-				case "boundary": selectAt(motion.edge === "first" ? 0 : visible().length - 1); return true;
-				case "horizontal": fold(motion.delta < 0 ? "left" : "right"); return true;
-				case "move": move(motion.delta, true); return true;
-				case "context": cycleFilter(motion.delta); return true;
+				case "halfPage":
+					move(motion.delta * Math.max(1, Math.floor(maxVisible / 2)), false);
+					return true;
+				case "boundary":
+					selectAt(motion.edge === "first" ? 0 : visible().length - 1);
+					return true;
+				case "horizontal":
+					fold(motion.delta < 0 ? "left" : "right");
+					return true;
+				case "move":
+					move(motion.delta, true);
+					return true;
+				case "context":
+					cycleFilter(motion.delta);
+					return true;
 			}
 		}
 		switch (id) {
@@ -883,7 +910,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			return true;
 		}
 		if (props.onToolAction && !key.text) {
-			if (keybindings.matches(key, "app.tools.toggleVisibility")) return props.onToolAction("app.tools.toggleVisibility");
+			if (keybindings.matches(key, "app.tools.toggleVisibility"))
+				return props.onToolAction("app.tools.toggleVisibility");
 			if (keybindings.matches(key, "app.tools.expand")) return props.onToolAction("app.tools.expand");
 		}
 		return true;
@@ -938,31 +966,49 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const empty = (): TspText => {
 		if (rows.length === 0) return [{ t: t("overlays.tree_selector.no_entries"), s: "muted" }];
 		const query = search().text;
-		return [{ s: "muted", t: query.length
-			? t("overlays.tree_selector.search_no_matches_help", { query })
-			: t("overlays.tree_selector.hidden_entries", { totalCount: String(rows.length), filterLabel: FILTER_LABELS[filter()] }) }];
+		return [
+			{
+				s: "muted",
+				t: query.length
+					? t("overlays.tree_selector.search_no_matches_help", { query })
+					: t("overlays.tree_selector.hidden_entries", {
+							totalCount: String(rows.length),
+							filterLabel: FILTER_LABELS[filter()],
+						}),
+			},
+		];
 	};
-	const actions = (): TspPickerAction[] => help() ? [closeAction(t("tui.picker.close"))] :
-		labelEditor()
-			? [pickerAction("label-save", t("overlays.tree_selector.save_label"), confirmKbd(), { primary: true }), closeAction(t("overlays.tree_selector.back_keep_draft_title"))]
-			: [
-					pickerAction("switch", t("overlays.tree_selector.switch"), confirmKbd(), { primary: true }),
-					pickerAction("summarize", t("overlays.tree_selector.summarize_switch"), ["shift", "enter"]),
-					pickerAction("label", t("overlays.tree_selector.label_action"), "e"),
-					pickerAction("expand", t("overlays.tree_selector.expand_collapse_action"), "space"),
-					pickerAction("filter", t("overlays.tree_selector.next_filter"), ["tab"]),
-					closeAction(),
-				];
+	const actions = (): TspPickerAction[] =>
+		help()
+			? [closeAction(t("tui.picker.close"))]
+			: labelEditor()
+				? [
+						pickerAction("label-save", t("overlays.tree_selector.save_label"), confirmKbd(), { primary: true }),
+						closeAction(t("overlays.tree_selector.back_keep_draft_title")),
+					]
+				: [
+						pickerAction("switch", t("overlays.tree_selector.switch"), confirmKbd(), { primary: true }),
+						pickerAction("summarize", t("overlays.tree_selector.summarize_switch"), ["shift", "enter"]),
+						pickerAction("label", t("overlays.tree_selector.label_action"), "e"),
+						pickerAction("expand", t("overlays.tree_selector.expand_collapse_action"), "space"),
+						pickerAction("filter", t("overlays.tree_selector.next_filter"), ["tab"]),
+						closeAction(),
+					];
 	const onAction = (act: string, value?: string): void => {
-		if (help()) { help.set(false); return; }
+		if (help()) {
+			help.set(false);
+			return;
+		}
 		if (labelEditor()) {
 			if (act === "label-save") saveLabel();
 			else if (act === "close") cancelLabel();
 			return;
 		}
 		if (editing() && act !== "clear") {
-			if (act === "close") { setSearch(original); editing.set(false); }
-			else if (act === "switch" && !pattern()?.error) editing.set(false);
+			if (act === "close") {
+				setSearch(original);
+				editing.set(false);
+			} else if (act === "switch" && !pattern()?.error) editing.set(false);
 			return;
 		}
 		switch (act) {
@@ -1030,7 +1076,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		<col>
 			<picker
 				key={PICKER_KEY}
-				title={() => { displayLocale(); return t("overlays.tree_selector.session_tree_title_2"); }}
+				title={() => {
+					displayLocale();
+					return t("overlays.tree_selector.session_tree_title_2");
+				}}
 				scroll={request}
 				subtitle={props.sessionName}
 				icon="git-branch"
@@ -1048,15 +1097,16 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				selected={selected}
 				current={leafId === null ? [] : [leafId]}
 				total={rows.length}
-				state={() => pattern()?.error ? "error" : "ready"}
-				message={() => pattern()?.error ? "Invalid regex: " + pattern()?.error : undefined}
+				state={() => (pattern()?.error ? "error" : "ready")}
+				message={() => (pattern()?.error ? "Invalid regex: " + pattern()?.error : undefined)}
 				empty={empty}
 				focus={() => (help() || labelEditor() ? "preview" : "list")}
 				actions={actions}
 				term={term}
 				onKey={onKey}
 				onSelect={id => {
-					if (!help() && !editing() && !labelEditor() && visible().some(row => row.node.entry.id === id)) choose(id);
+					if (!help() && !editing() && !labelEditor() && visible().some(row => row.node.entry.id === id))
+						choose(id);
 				}}
 				onActivate={id => {
 					if (help() || editing() || labelEditor() || !visible().some(row => row.node.entry.id === id)) return;

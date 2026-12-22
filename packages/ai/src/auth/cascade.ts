@@ -623,7 +623,9 @@ export class KeyCascade implements KeysApi {
 			apiKey,
 			credentialId,
 			...(selection.credential.tlsTrust !== undefined ? { tlsTrust: selection.credential.tlsTrust } : {}),
-			...(selection.credential.requestOrigin !== undefined ? { requestOrigin: selection.credential.requestOrigin } : {}),
+			...(selection.credential.requestOrigin !== undefined
+				? { requestOrigin: selection.credential.requestOrigin }
+				: {}),
 			...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
 		};
 	}

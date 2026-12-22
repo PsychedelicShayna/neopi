@@ -10,21 +10,39 @@ const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 
 function mount(firstId = "Worker") {
 	const model = new SubagentHudModel();
-	const focus = vi.fn(), toggle = vi.fn();
+	const focus = vi.fn(),
+		toggle = vi.fn();
 	model.onFocus = focus;
 	model.onToggle = toggle;
-	model.entries.set(subagentEntries([firstId, "Beta", "Gamma", "Delta"].map(id => ({
-		kind: "subagent", id, label: id, status: "active", detached: true, lastUpdate: Date.now(),
-	}))));
-	const term = createTestTerminal(() => ({ main: SubagentHud({ model }) }), { columns: 120, rows: 30, theme: currentTheme() });
+	model.entries.set(
+		subagentEntries(
+			[firstId, "Beta", "Gamma", "Delta"].map(id => ({
+				kind: "subagent",
+				id,
+				label: id,
+				status: "active",
+				detached: true,
+				lastUpdate: Date.now(),
+			})),
+		),
+	);
+	const term = createTestTerminal(() => ({ main: SubagentHud({ model }) }), {
+		columns: 120,
+		rows: 30,
+		theme: currentTheme(),
+	});
 	return {
-		term, focus, toggle,
+		term,
+		focus,
+		toggle,
 		press(label: string, button: "left" | "wheel-up" | "wheel-down" = "left") {
 			const row = term.screen().findIndex(text => text.includes(label));
 			if (row < 0) throw new Error("Missing HUD row: " + label + "\n" + term.screen().join("\n"));
 			term.mouse({ row, col: 2, button, action: "press", mods: [] });
 		},
-		[Symbol.dispose]() { term.dispose(); },
+		[Symbol.dispose]() {
+			term.dispose();
+		},
 	};
 }
 

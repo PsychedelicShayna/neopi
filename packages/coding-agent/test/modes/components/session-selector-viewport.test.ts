@@ -39,12 +39,17 @@ describe("session selector viewport", () => {
 				expect(lines.some(row => row.includes("Resume Session"))).toBe(true);
 				expect(lines.some(row => row.includes(currentTheme().symbols.box.bottomRight))).toBe(true);
 				expect(picker.term.history()).toEqual([]);
-			} finally { picker.term.dispose(); }
+			} finally {
+				picker.term.dispose();
+			}
 		}
 	});
 
 	it("defaults to a viewport-safe window when no row getter is provided", () => {
-		const picker = mountSessionSelector({ sessions: makeTitledSessions(50), terminalRows: undefined }, { columns: 80, rows: 60 });
+		const picker = mountSessionSelector(
+			{ sessions: makeTitledSessions(50), terminalRows: undefined },
+			{ columns: 80, rows: 60 },
+		);
 		try {
 			const lines = picker.screen().split("\n");
 			const first = lines.findIndex(row => row.includes("Resume Session"));
@@ -53,7 +58,9 @@ describe("session selector viewport", () => {
 			expect(last).toBeGreaterThan(first);
 			expect(last - first + 1).toBeLessThanOrEqual(24);
 			expect(visibleTitles(picker).length).toBeGreaterThanOrEqual(2);
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("shows at least two entries and grows the window with the viewport", () => {

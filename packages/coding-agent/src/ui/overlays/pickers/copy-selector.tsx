@@ -37,11 +37,7 @@ import "../../styles/pickers/copy";
 import type { CopyLookTerm } from "../../styles/pickers/copy";
 import { closeAction, pickerAction } from "./select-sheet";
 import { TurnViews } from "./transcript-turns";
-import {
-	appToolsExpandKeys,
-	matchesAnyKey,
-	selectKeyId,
-} from "../../../config/keybindings/matchers";
+import { appToolsExpandKeys, matchesAnyKey, selectKeyId } from "../../../config/keybindings/matchers";
 import { MenuKeyReader } from "../../keys/menu-navigation";
 
 export interface CopyPosition {
@@ -518,21 +514,44 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		const nav = keys.read(key);
 		if (nav === "pending") return true;
 		switch (nav?.kind) {
-			case "cancel": escape(); break;
-			case "confirm": case "toggle": pick(); break;
-			case "move": move(nav.delta); break;
-			case "horizontal": nav.delta > 0 ? descend() : setDepth(undefined); break;
-			case "context": blockAt() === undefined ? descend(false) : setDepth(undefined, false); break;
-			case "halfPage": case "page":
+			case "cancel":
+				escape();
+				break;
+			case "confirm":
+			case "toggle":
+				pick();
+				break;
+			case "move":
+				move(nav.delta);
+				break;
+			case "horizontal":
+				nav.delta > 0 ? descend() : setDepth(undefined);
+				break;
+			case "context":
+				blockAt() === undefined ? descend(false) : setDepth(undefined, false);
+				break;
+			case "halfPage":
+			case "page":
 				move(nav.delta * Math.max(1, Math.floor(pageSize / (nav.kind === "page" ? 1 : 2))));
 				break;
-			case "boundary": move(nav.edge === "first" ? -Infinity : Infinity); break;
-			case "scroll": offset.set(offset() + nav.delta); break;
+			case "boundary":
+				move(nav.edge === "first" ? -Infinity : Infinity);
+				break;
+			case "scroll":
+				offset.set(offset() + nav.delta);
+				break;
 			default:
 				switch (selectKeyId(key)) {
-					case "a": case "shift+a": if (blockAt() === undefined) loadEarlier(); break;
-					case "o": case "shift+o": openLink(); break;
-					default: return false;
+					case "a":
+					case "shift+a":
+						if (blockAt() === undefined) loadEarlier();
+						break;
+					case "o":
+					case "shift+o":
+						openLink();
+						break;
+					default:
+						return false;
 				}
 		}
 		props.onPosition?.(snapshot());
@@ -624,9 +643,13 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			look: "omp.copy",
 			role: "omp.copy",
 			heading: props.title,
-			expandHint: appToolsExpandKeys().map(key => key + " expand").join(" / "),
+			expandHint: appToolsExpandKeys()
+				.map(key => key + " expand")
+				.join(" / "),
 			offset: offset(),
-			pageSize: count => { pageSize = count; },
+			pageSize: count => {
+				pageSize = count;
+			},
 			turns: targets().map((t, index) => ({
 				blocks: views.blocks(t.turnId, messagesOf(t)),
 				outlined: index === selected() && at === undefined,

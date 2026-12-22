@@ -16,7 +16,10 @@ type Editor = ModelFactEditorComponent & { layer: LayerTerminal; handleInput: La
 const editors: Editor[] = [];
 
 afterEach(() => {
-	for (const editor of editors.splice(0)) { editor.layer.dispose(); editor.dispose(); }
+	for (const editor of editors.splice(0)) {
+		editor.layer.dispose();
+		editor.dispose();
+	}
 });
 
 function config(): ModelFactConfig {
@@ -339,7 +342,9 @@ describe("model fact editor", () => {
 			},
 		});
 		const root = editor.layer.term.surface.layer()[0]!;
-		const action = (act: string): void => { bubbleEvent([root], { type: "action", key: "", act, mods: [] }); };
+		const action = (act: string): void => {
+			bubbleEvent([root], { type: "action", key: "", act, mods: [] });
+		};
 		bubbleEvent([root], { type: "activate", key: "facts", item: "sources" });
 		const before = "first, second";
 		const after = "extension-only";

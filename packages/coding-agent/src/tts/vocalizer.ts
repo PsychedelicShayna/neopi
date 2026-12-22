@@ -541,11 +541,12 @@ export class Vocalizer {
 		const voice = cfgSpeechVoice.get(sessionSettings) || DEFAULT_TTS_VOICE;
 		const speed = cfgSpeechSpeed.get(sessionSettings);
 		const now = Date.now();
-		const chain = source && localModelKey === undefined
-			? resolveVocalizerSpeechChain(source).filter(
-					model => (this.#cloudCooldowns.get(`${model.provider}/${model.id}`) ?? 0) <= now,
-				)
-			: [];
+		const chain =
+			source && localModelKey === undefined
+				? resolveVocalizerSpeechChain(source).filter(
+						model => (this.#cloudCooldowns.get(`${model.provider}/${model.id}`) ?? 0) <= now,
+					)
+				: [];
 		const first = chain[0];
 		const modelKey = localModelKey ?? first?.id ?? TTS_LOCAL_MODELS[0].key;
 		const threads = speechPacingThreads(sessionSettings);
@@ -562,14 +563,14 @@ export class Vocalizer {
 						signal: abort.signal,
 					})
 				: modelKey === "kokoro-paced"
-						? createPacedSpeechStream({
-								synthesize: text =>
-									ttsClient.synthesize(modelKey, text, { voice, speed, threads, signal: abort.signal }),
-								pacer: new SpeechPacer(speechTimingEstimate, speechPacingMargin(sessionSettings)),
-								enabled: cfgTtsPacing.get(sessionSettings),
-								signal: abort.signal,
-							})
-						: ttsClient.synthesizeStream(modelKey, { voice, speed, signal: abort.signal });
+					? createPacedSpeechStream({
+							synthesize: text =>
+								ttsClient.synthesize(modelKey, text, { voice, speed, threads, signal: abort.signal }),
+							pacer: new SpeechPacer(speechTimingEstimate, speechPacingMargin(sessionSettings)),
+							enabled: cfgTtsPacing.get(sessionSettings),
+							signal: abort.signal,
+						})
+					: ttsClient.synthesizeStream(modelKey, { voice, speed, signal: abort.signal });
 		this.#queuePlayback(handle.chunks, abort);
 		return handle;
 	}

@@ -86,7 +86,13 @@ function statusEventLines(theme: Theme, event: EvalStatusEvent, expanded: boolea
 }
 
 /** Status events as a tree: the newest (3 collapsed, a window expanded) under `… N earlier`. */
-function statusRows(theme: Theme, events: readonly EvalStatusEvent[], expanded: boolean, previewWindow: number, elided = 0): string[] {
+function statusRows(
+	theme: Theme,
+	events: readonly EvalStatusEvent[],
+	expanded: boolean,
+	previewWindow: number,
+	elided = 0,
+): string[] {
 	if (events.length === 0 && elided === 0) return [];
 	const max = expanded ? Math.max(10, previewWindow) : COLLAPSED_STATUS;
 	const from = Math.max(0, events.length - max);
@@ -266,7 +272,8 @@ function imagePlaceholderRows(node: UiNode, cx: PaintContext): string[] {
 /** Call-level notes: timeout, notice, files changed without a card, background job, truncation warning. */
 function callNotes(theme: Theme, term: EvalTerm): string[] {
 	const notes: string[] = [];
-	if (typeof term.timeout === "number") notes.push(theme.fg("dim", bracketed(theme, t("tools.eval.timeout", { timeoutSeconds: term.timeout }))));
+	if (typeof term.timeout === "number")
+		notes.push(theme.fg("dim", bracketed(theme, t("tools.eval.timeout", { timeoutSeconds: term.timeout }))));
 	if (term.notice) notes.push(theme.fg("dim", bracketed(theme, term.notice)));
 	if (term.changesOmitted) notes.push(theme.fg("dim", formatChangesOmitted(term.changesOmitted)));
 	if (term.jobId) notes.push(theme.fg("dim", bracketed(theme, `Backgrounded: ${term.jobId}`)));

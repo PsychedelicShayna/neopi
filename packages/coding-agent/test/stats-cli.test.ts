@@ -4,7 +4,11 @@ import { parseStatsDashboardArgs } from "../src/slash-commands/helpers/stats-das
 
 describe("stats dashboard host arguments", () => {
 	it("honors an explicit IPv6 bind and port without selecting managed headless mode", async () => {
-		const command = new Stats(["--host", "::", "--port", "3850"], { bin: "npi", version: "test", commands: new Map() });
+		const command = new Stats(["--host", "::", "--port", "3850"], {
+			bin: "npi",
+			version: "test",
+			commands: new Map(),
+		});
 		const { flags } = await command.parse(Stats);
 		expect(flags).toMatchObject({ host: "::", port: 3850, headless: false, json: false, summary: false });
 	});

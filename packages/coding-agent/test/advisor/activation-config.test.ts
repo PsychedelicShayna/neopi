@@ -69,18 +69,40 @@ describe("advisor role activation editor", () => {
 		let applies = 0;
 		const ui = await nativeShell();
 		const errors: string[] = [];
-		ui.shell.overlays.show(() => fullscreenMenuView("advisor-config", AdvisorScopes({ deps, files, focus() {}, callbacks: {
-			activationSets: source, loadFile: loadWatchdogConfigFile, saveFile: saveWatchdogConfigFile,
-			apply: async () => { applies++; }, close: () => ui.shell.overlays.closeAll(), notify() {}, assertTarget() {},
-			warn: message => { if (!message.includes("WATCHDOG")) errors.push(message); },
-			author: { models: () => [], preview: () => undefined, memory: new AuthorOverrideMemory() },
-			generateAdvisor: async () => { throw new Error("Unexpected generation"); },
-		} })));
+		ui.shell.overlays.show(() =>
+			fullscreenMenuView(
+				"advisor-config",
+				AdvisorScopes({
+					deps,
+					files,
+					focus() {},
+					callbacks: {
+						activationSets: source,
+						loadFile: loadWatchdogConfigFile,
+						saveFile: saveWatchdogConfigFile,
+						apply: async () => {
+							applies++;
+						},
+						close: () => ui.shell.overlays.closeAll(),
+						notify() {},
+						assertTarget() {},
+						warn: message => {
+							if (!message.includes("WATCHDOG")) errors.push(message);
+						},
+						author: { models: () => [], preview: () => undefined, memory: new AuthorOverrideMemory() },
+						generateAdvisor: async () => {
+							throw new Error("Unexpected generation");
+						},
+					},
+				}),
+			),
+		);
 		const sf = ui.sf;
 		const waitFor = async (ready: () => boolean) => {
 			const deadline = Date.now() + 2500;
 			while (!ready()) {
-				if (errors.length || Date.now() >= deadline) throw new Error(errors.join("; ") || JSON.stringify(ui.page()));
+				if (errors.length || Date.now() >= deadline)
+					throw new Error(errors.join("; ") || JSON.stringify(ui.page()));
 				await Bun.sleep(5);
 			}
 		};
@@ -94,16 +116,26 @@ describe("advisor role activation editor", () => {
 		};
 		const activate = async (item: string) => {
 			ui.send({ ev: "activate", sf, id: ui.node("picker").id, item });
-			await waitFor(() => active()?.k === "prefs" || active()?.k === "picker" && ui.node("picker").p.subtitle !== "Working…");
+			await waitFor(
+				() => active()?.k === "prefs" || (active()?.k === "picker" && ui.node("picker").p.subtitle !== "Working…"),
+			);
 		};
 		const action = async (act: string, value?: string) => {
 			const node = active()!;
 			ui.send({ ev: "action", sf, id: node.id, act, value });
-			if (value === "activationSet" || node.k === "picker" && act === "save")
+			if (value === "activationSet" || (node.k === "picker" && act === "save"))
 				await waitFor(() => active()?.k === "picker" && ui.node("picker").p.subtitle !== "Working…");
 			if (node.k === "prefs" && act === "save") await waitFor(() => applies === 1);
 		};
-		return { ui, source, files, activate, action, applies: () => applies, [Symbol.asyncDispose]: () => ui[Symbol.asyncDispose]() };
+		return {
+			ui,
+			source,
+			files,
+			activate,
+			action,
+			applies: () => applies,
+			[Symbol.asyncDispose]: () => ui[Symbol.asyncDispose](),
+		};
 	}
 
 	it("exposes orphan roles and removes missing/out-of-scope IDs without touching other layers or file gates", async () => {
@@ -155,7 +187,11 @@ describe("advisor role activation editor", () => {
 		await f.action("close");
 		expect(f.ui.node("prefs").p.title).toContain("unsaved");
 		expect(f.ui.node("prefs").p.pages).toContainEqual(expect.objectContaining({ label: "Draft rename" }));
-		expect((await loadWatchdogConfigFile(legacy.path)).advisors[1]).toMatchObject({ id, name: "Legacy", instructions: "keep" });
+		expect((await loadWatchdogConfigFile(legacy.path)).advisors[1]).toMatchObject({
+			id,
+			name: "Legacy",
+			instructions: "keep",
+		});
 		await f.action("save");
 		expect((await loadWatchdogConfigFile(legacy.path)).advisors[1]).toMatchObject({ id, name: "Draft rename" });
 		expect(f.applies()).toBe(1);

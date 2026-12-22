@@ -198,8 +198,8 @@ import {
 	cfgStartupSetupWizard,
 	cfgStartupShowSplash,
 	cfgSymbolPreset,
-		cfgSymbolBrandGlyph,
-		cfgSymbolEffortGlyphs,
+	cfgSymbolBrandGlyph,
+	cfgSymbolEffortGlyphs,
 	cfgThemeDark,
 	cfgThemeLight,
 	cfgTuiImeSafeCursor,
@@ -1648,7 +1648,8 @@ function applyStartupScopedModels(
 		if (options.thinkingOrigin === "caller") options.autoSelection = undefined;
 	}
 
-	if (first) options.scopedModels = toSessionScopedModels(scopedModels, activeSettings, Boolean(parsed.models?.length));
+	if (first)
+		options.scopedModels = toSessionScopedModels(scopedModels, activeSettings, Boolean(parsed.models?.length));
 }
 
 /**
@@ -2316,24 +2317,25 @@ export async function runRootCommand(
 			}
 		};
 		const foreignSource = await exitOnSessionResolutionError(() => resolveForeignSessionSource(parsedArgs));
-		let sessionManager = await exitOnSessionResolutionError(() =>
-			foreignSource
-				? importForeignSession(foreignSource)
-				: logger.time(
-						"createSessionManager",
-						createSessionManager,
-						parsedArgs,
-						cwd,
-						settingsInstance,
-						isProtocolMode
-							? keepSessionInPlace
-							: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
-						{
-							nativeFlagOwnership: "preliminary",
-							onSessionInUse: isInteractive ? promptSessionInUse : undefined,
-							onSessionContinuation: continuation => resumedContinuations.push(continuation),
-						},
-					),
+		let sessionManager = await exitOnSessionResolutionError(
+			() =>
+				foreignSource
+					? importForeignSession(foreignSource)
+					: logger.time(
+							"createSessionManager",
+							createSessionManager,
+							parsedArgs,
+							cwd,
+							settingsInstance,
+							isProtocolMode
+								? keepSessionInPlace
+								: session => promptMoveSession(session, startupNoticeStream(parsedArgs)),
+							{
+								nativeFlagOwnership: "preliminary",
+								onSessionInUse: isInteractive ? promptSessionInUse : undefined,
+								onSessionContinuation: continuation => resumedContinuations.push(continuation),
+							},
+						),
 			parsedArgs.mode,
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;

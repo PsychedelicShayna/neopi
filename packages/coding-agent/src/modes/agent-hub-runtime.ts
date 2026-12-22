@@ -87,7 +87,14 @@ export function createAgentHubRuntime(
 	} = {},
 ): Pick<
 	AgentHubProps<AgentRef>,
-	"registry" | "inSession" | "advisorRestart" | "irc" | "activity" | "manageActivityLive" | "loadPersisted" | "getRoleInfo"
+	| "registry"
+	| "inSession"
+	| "advisorRestart"
+	| "irc"
+	| "activity"
+	| "manageActivityLive"
+	| "loadPersisted"
+	| "getRoleInfo"
 > & { transcript: AgentTranscriptSource; lifecycle: () => Pick<AgentLifecycleApi, "ensureLive" | "release"> } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const owns = (id: string): boolean => registry.isInRootTree(id, options.root?.());

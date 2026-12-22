@@ -256,21 +256,25 @@ function RepairHead(props: { readonly repair: RepairState; readonly now: number 
 	if (tokens > 0) facts.push(tokenCount(tokens));
 	if (cost > 0) facts.push(`$${cost.toFixed(cost >= 0.095 ? 2 : 3)}`);
 	const progress = `${repair.finished}/${total}`;
- const label=t("cli.commands.cleanse.lanes",{progress});
- const value=total>0?repair.finished/total:0;
+	const label = t("cli.commands.cleanse.lanes", { progress });
+	const value = total > 0 ? repair.finished / total : 0;
 	return (
 		<row key="repair" role="omp.cleanse.head" align="center" gap="sm">
 			<spinner tone="accent" label={t("cli.commands.cleanse.repairing")} />
-			{nativeRendering() && !nativeSupports("meter") ? <progress value={value} label={label} /> : <meter
-				role="omp.cleanse.meter"
-				style="bar"
-				size="md"
-				value={value}
-				term={{ progress }}
-				label={label}
-				title={t("cli.commands.cleanse.lanes_finished", { done: repair.finished, total })}
-			/>}
-   {facts.length > 0 && <text spans={[{ s: "muted", t: facts.join(" · ") }]} />}
+			{nativeRendering() && !nativeSupports("meter") ? (
+				<progress value={value} label={label} />
+			) : (
+				<meter
+					role="omp.cleanse.meter"
+					style="bar"
+					size="md"
+					value={value}
+					term={{ progress }}
+					label={label}
+					title={t("cli.commands.cleanse.lanes_finished", { done: repair.finished, total })}
+				/>
+			)}
+			{facts.length > 0 && <text spans={[{ s: "muted", t: facts.join(" · ") }]} />}
 			<elapsed format="short" age={props.now - repair.startedAt} />
 		</row>
 	);
@@ -287,15 +291,26 @@ export function CleanseLogLine(props: { readonly entry: CleanseLogEntry }): JSXN
 }
 
 function repairLane(lane: Lane, now: number): JSXNode {
-	const name=lane.name.replace(/^Cleanse/, "")||lane.name;
- const task=assignmentLabel(lane.assignment);
- const progress = lane.progress;
+	const name = lane.name.replace(/^Cleanse/, "") || lane.name;
+	const task = assignmentLabel(lane.assignment);
+	const progress = lane.progress;
 	const retry = progress?.retryState;
-	const intent = sanitizeDisplaySingleLine(toolIntentLabel(progress?.lastIntent ?? "")).replace(/\s+/g, " ").trim();
-	const args = sanitizeDisplaySingleLine(progress?.currentToolArgs ?? "").replace(/\s+/g, " ").trim();
-	if(nativeRendering()&&!nativeSupports("agent"))return <text key={`agent-${stableKey(lane.name)}`} text={[name,task,progress?.currentTool,intent || args].filter(Boolean).join(" · ")} wrap="word" />;
- return (
-  <agent
+	const intent = sanitizeDisplaySingleLine(toolIntentLabel(progress?.lastIntent ?? ""))
+		.replace(/\s+/g, " ")
+		.trim();
+	const args = sanitizeDisplaySingleLine(progress?.currentToolArgs ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (nativeRendering() && !nativeSupports("agent"))
+		return (
+			<text
+				key={`agent-${stableKey(lane.name)}`}
+				text={[name, task, progress?.currentTool, intent || args].filter(Boolean).join(" · ")}
+				wrap="word"
+			/>
+		);
+	return (
+		<agent
 			key={`agent-${stableKey(lane.name)}`}
 			role="omp.cleanse.lane"
 			name={name}
@@ -303,17 +318,32 @@ function repairLane(lane: Lane, now: number): JSXNode {
 			model={progress?.resolvedModel}
 			task={[{ s: "path", t: task }]}
 			term={{ started: !!progress, intent, args }}
-			tool={progress?.currentTool ? {
-				name: progress.currentTool,
-				intent: (progress.lastIntent === undefined ? args : intent) || undefined,
-				age: progress.currentToolStartMs ? Math.max(0, now - progress.currentToolStartMs) : undefined,
-			} : null}
-			retry={retry ? {
-				attempt: retry.attempt, max: retry.maxAttempts, age: Math.max(0, now - retry.startedAtMs),
-				delay: retry.delayMs, error: retry.errorMessage,
-			} : null}
-			stats={{ tools: progress?.toolCount || undefined, tokens: lane.tokens || undefined,
-				cost: lane.cost > 0 ? lane.cost : undefined, age: now - lane.startedAt }}
+			tool={
+				progress?.currentTool
+					? {
+							name: progress.currentTool,
+							intent: (progress.lastIntent === undefined ? args : intent) || undefined,
+							age: progress.currentToolStartMs ? Math.max(0, now - progress.currentToolStartMs) : undefined,
+						}
+					: null
+			}
+			retry={
+				retry
+					? {
+							attempt: retry.attempt,
+							max: retry.maxAttempts,
+							age: Math.max(0, now - retry.startedAtMs),
+							delay: retry.delayMs,
+							error: retry.errorMessage,
+						}
+					: null
+			}
+			stats={{
+				tools: progress?.toolCount || undefined,
+				tokens: lane.tokens || undefined,
+				cost: lane.cost > 0 ? lane.cost : undefined,
+				age: now - lane.startedAt,
+			}}
 		/>
 	);
 }
@@ -401,7 +431,13 @@ export function CleansePanel(props: CleansePanelProps): JSXNode {
 			{() => run.ending$() === "error" && <text key="error" wrap="word" spans={[{ s: "error", t: run.error$() }]} />}
 			{() => {
 				const end = ending();
-				if (!end) return <Hints nodeKey="footer" hints={[{ keys: interruptKbd(), label: t("overlays.cleanse_panel.cancel_cleanse") }]} />;
+				if (!end)
+					return (
+						<Hints
+							nodeKey="footer"
+							hints={[{ keys: interruptKbd(), label: t("overlays.cleanse_panel.cancel_cleanse") }]}
+						/>
+					);
 				const [dismiss] = getKeybindings().keysFor("app.navigation.dismiss");
 				return (
 					<row key="footer" align="center" gap="md" wrap>

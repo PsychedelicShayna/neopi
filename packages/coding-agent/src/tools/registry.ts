@@ -7,7 +7,15 @@ import type { ToolUnavailableReason } from "./tool-availability";
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ToolConversationState } from "./tool-state";
-import type { FetchImpl, TextContent, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+import type {
+	FetchImpl,
+	TextContent,
+	ImageContent,
+	Message,
+	Model,
+	ServiceTierByFamily,
+	ToolChoice,
+} from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -771,7 +779,11 @@ export function isBuiltinTaskPlanned(
  * settings. Shared by {@link createTools} and the live settings reconcile so both
  * honor explicit lists, `restrictToolNames`, and task depth identically.
  */
-export function resolveBuiltinToolPlan(session: ToolSession, toolNames?: string[], reasons?: Map<string, ToolUnavailableReason>): Promise<BuiltinToolPlan> {
+export function resolveBuiltinToolPlan(
+	session: ToolSession,
+	toolNames?: string[],
+	reasons?: Map<string, ToolUnavailableReason>,
+): Promise<BuiltinToolPlan> {
 	return buildBuiltinToolPlan(session, toolNames, undefined, reasons);
 }
 
@@ -922,7 +934,11 @@ async function buildBuiltinToolPlan(
 		}
 		if (name === "glob") return switchGate(cfgGlobEnabled.get(session.settings));
 		if (name === "grep") return switchGate(cfgGrepEnabled.get(session.settings));
-		if (name === "find") return isFindEnabled(session) || (cfgFindEnabled.get(session.settings) === "auto" ? "no-usable-judge" : "switch-off");
+		if (name === "find")
+			return (
+				isFindEnabled(session) ||
+				(cfgFindEnabled.get(session.settings) === "auto" ? "no-usable-judge" : "switch-off")
+			);
 		if (name === "gitlab") return switchGate(cfgGitlabEnabled.get(session.settings));
 		if (name === "github") return switchGate(cfgGithubEnabled.get(session.settings));
 		if (name === "ast_grep") return switchGate(cfgAstGrepEnabled.get(session.settings));
@@ -1044,7 +1060,12 @@ export async function createTools(
 ): Promise<Tool[]> {
 	const restrictToolNames = session.restrictToolNames === true;
 	session.toolUnavailableReasons?.clear();
-	const { requestedTools, names } = await buildBuiltinToolPlan(session, toolNames, options?.resolveAutoFind, session.toolUnavailableReasons);
+	const { requestedTools, names } = await buildBuiltinToolPlan(
+		session,
+		toolNames,
+		options?.resolveAutoFind,
+		session.toolUnavailableReasons,
+	);
 	const allTools: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
 	const baseEntries = names.map(name => [name, allTools[name]] as const);
 

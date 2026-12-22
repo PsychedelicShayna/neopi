@@ -67,7 +67,9 @@ function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): strin
 			const footer = wrap(
 				theme.fg(
 					"muted",
-					model.help ? menuHelpLines("jk gg/G C-u d e y").join(" · ") : `${selectNavGlyphs()} ${t("overlays.mcp_add_wizard.choice_hint", { value: bindingGlyph("tui.select.confirm", "enter"), dismissKey: cancel, escapeAction: view.escape })}`,
+					model.help
+						? menuHelpLines("jk gg/G C-u d e y").join(" · ")
+						: `${selectNavGlyphs()} ${t("overlays.mcp_add_wizard.choice_hint", { value: bindingGlyph("tui.select.confirm", "enter"), dismissKey: cancel, escapeAction: view.escape })}`,
 				),
 				width,
 			);
@@ -77,7 +79,10 @@ function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): strin
 			const summary = model
 				.summary()
 				.flatMap(row =>
-					wrap(`${row.key}: ${row.key === t("overlays.mcp_add_wizard.summary_name") ? theme.fg("accent", row.value) : row.value}`, width),
+					wrap(
+						`${row.key}: ${row.key === t("overlays.mcp_add_wizard.summary_name") ? theme.fg("accent", row.value) : row.value}`,
+						width,
+					),
 				);
 			summary.push("", t("overlays.mcp_add_wizard.save_confirmation"));
 			return [
@@ -101,9 +106,7 @@ function stepParts(model: MCPAddWizardModel, theme: Theme, width: number): strin
 					wrap(theme.fg("muted", `[Press ${bindingGlyph("tui.select.cancel", "escape")} to go back]`), width),
 				);
 			else if (view.footer === "cancel")
-				parts.push(
-					wrap(theme.fg("muted", `(Press ${bindingGlyph("app.interrupt", "ctrl+c")} to cancel)`), width),
-				);
+				parts.push(wrap(theme.fg("muted", `(Press ${bindingGlyph("app.interrupt", "ctrl+c")} to cancel)`), width));
 			return parts;
 		}
 	}

@@ -158,7 +158,14 @@ export type WizardStepId =
 	| "confirm";
 
 /** The phases the progress strip shows. */
-export const PHASES = ["phase_name", "phase_transport", "phase_connection", "phase_auth", "phase_scope", "phase_review"] as const;
+export const PHASES = [
+	"phase_name",
+	"phase_transport",
+	"phase_connection",
+	"phase_auth",
+	"phase_scope",
+	"phase_review",
+] as const;
 export const PHASE_AUTH = 3;
 
 const STEP_PHASE: Readonly<Record<WizardStepId, number>> = {
@@ -185,12 +192,28 @@ const STEP_PHASE: Readonly<Record<WizardStepId, number>> = {
 const TRANSPORTS: readonly TransportType[] = ["stdio", "http", "sse"];
 function transportChoice(transport: TransportType) {
 	switch (transport) {
-		case "stdio": return { icon: "terminal", label: t("overlays.mcp_add_wizard.transport_local"), description: t("overlays.mcp_add_wizard.transport_local_description") };
-		case "http": return { icon: "globe", label: t("overlays.mcp_add_wizard.transport_remote"), description: t("overlays.mcp_add_wizard.transport_http_description") };
-		case "sse": return { icon: "broadcast", label: t("overlays.mcp_add_wizard.transport_sse"), description: t("overlays.mcp_add_wizard.transport_sse_description") };
+		case "stdio":
+			return {
+				icon: "terminal",
+				label: t("overlays.mcp_add_wizard.transport_local"),
+				description: t("overlays.mcp_add_wizard.transport_local_description"),
+			};
+		case "http":
+			return {
+				icon: "globe",
+				label: t("overlays.mcp_add_wizard.transport_remote"),
+				description: t("overlays.mcp_add_wizard.transport_http_description"),
+			};
+		case "sse":
+			return {
+				icon: "broadcast",
+				label: t("overlays.mcp_add_wizard.transport_sse"),
+				description: t("overlays.mcp_add_wizard.transport_sse_description"),
+			};
 	}
 }
-const scopeLabel = (scope: MCPAddScope) => t(scope === "user" ? "overlays.mcp_add_wizard.scope_user" : "overlays.mcp_add_wizard.scope_project");
+const scopeLabel = (scope: MCPAddScope) =>
+	t(scope === "user" ? "overlays.mcp_add_wizard.scope_user" : "overlays.mcp_add_wizard.scope_project");
 
 /** A span of terminal-face text in a theme color (undefined: default). */
 export type Tone = "accent" | "success" | "warning" | "error" | "muted";
@@ -477,8 +500,16 @@ export class MCPAddWizardModel {
 					title: t("overlays.mcp_add_wizard.auth_method_title"),
 					lead: t("overlays.mcp_add_wizard.auth_method_description", { name: s.name }),
 					choices: [
-						{ icon: "log-in", label: t("overlays.mcp_add_wizard.oauth_sign_in"), description: t("overlays.mcp_add_wizard.oauth_browser") },
-						{ icon: "key", label: t("overlays.mcp_add_wizard.api_key_or_token"), description: t("overlays.mcp_add_wizard.api_key_option_description") },
+						{
+							icon: "log-in",
+							label: t("overlays.mcp_add_wizard.oauth_sign_in"),
+							description: t("overlays.mcp_add_wizard.oauth_browser"),
+						},
+						{
+							icon: "key",
+							label: t("overlays.mcp_add_wizard.api_key_or_token"),
+							description: t("overlays.mcp_add_wizard.api_key_option_description"),
+						},
 					],
 					escape: "go back",
 				});
@@ -492,7 +523,9 @@ export class MCPAddWizardModel {
 				}
 				intro.push({ text: t("overlays.mcp_add_wizard.choose_next_action") });
 				return this.#choice({
-					title: cancelled ? t("overlays.mcp_add_wizard.sign_in_cancelled") : t("overlays.mcp_add_wizard.sign_in_failed"),
+					title: cancelled
+						? t("overlays.mcp_add_wizard.sign_in_cancelled")
+						: t("overlays.mcp_add_wizard.sign_in_failed"),
 					tone: cancelled ? "muted" : "error",
 					lead: cancelled
 						? t("overlays.mcp_add_wizard.sign_in_stopped")
@@ -500,8 +533,16 @@ export class MCPAddWizardModel {
 					intro,
 					failure: failure ? { message: failure.message, tip: failure.tip, cancelled } : undefined,
 					choices: [
-						{ icon: "repeat", label: t("overlays.mcp_add_wizard.retry"), description: t("overlays.mcp_add_wizard.retry_description") },
-						{ icon: "sliders", label: t("overlays.mcp_add_wizard.edit_oauth_settings"), description: t("overlays.mcp_add_wizard.oauth_settings_description") },
+						{
+							icon: "repeat",
+							label: t("overlays.mcp_add_wizard.retry"),
+							description: t("overlays.mcp_add_wizard.retry_description"),
+						},
+						{
+							icon: "sliders",
+							label: t("overlays.mcp_add_wizard.edit_oauth_settings"),
+							description: t("overlays.mcp_add_wizard.oauth_settings_description"),
+						},
 					],
 					escape: "go back",
 				});
@@ -565,8 +606,16 @@ export class MCPAddWizardModel {
 					title: t("overlays.mcp_add_wizard.key_location_title"),
 					lead: t("overlays.mcp_add_wizard.key_location_description"),
 					choices: [
-						{ icon: "terminal", label: t("overlays.mcp_add_wizard.environment_variable"), description: t("overlays.mcp_add_wizard.environment_variable_description") },
-						{ icon: "globe", label: t("overlays.mcp_add_wizard.http_header"), description: t("overlays.mcp_add_wizard.http_header_description") },
+						{
+							icon: "terminal",
+							label: t("overlays.mcp_add_wizard.environment_variable"),
+							description: t("overlays.mcp_add_wizard.environment_variable_description"),
+						},
+						{
+							icon: "globe",
+							label: t("overlays.mcp_add_wizard.http_header"),
+							description: t("overlays.mcp_add_wizard.http_header_description"),
+						},
 					],
 					escape: "go back",
 				});
@@ -620,21 +669,47 @@ export class MCPAddWizardModel {
 			},
 		];
 		if (transport === "stdio") {
-			rows.push({ key: t("overlays.mcp_add_wizard.summary_command"), value: s.command, native: [{ s: "mono", t: s.command }] });
-			if (s.args) rows.push({ key: t("overlays.mcp_add_wizard.summary_arguments"), value: s.args, native: [{ s: "mono", t: s.args }] });
+			rows.push({
+				key: t("overlays.mcp_add_wizard.summary_command"),
+				value: s.command,
+				native: [{ s: "mono", t: s.command }],
+			});
+			if (s.args)
+				rows.push({
+					key: t("overlays.mcp_add_wizard.summary_arguments"),
+					value: s.args,
+					native: [{ s: "mono", t: s.args }],
+				});
 		} else {
 			rows.push({ key: "URL", value: displayText(s.url), native: [{ s: "mono", t: replaceTabs(s.url) }] });
 		}
 		if (s.authMethod === "oauth")
-			rows.push({ key: t("overlays.mcp_add_wizard.summary_auth"), value: t("overlays.mcp_add_wizard.oauth_authenticated"), native: t("overlays.mcp_add_wizard.oauth_signed_in") });
+			rows.push({
+				key: t("overlays.mcp_add_wizard.summary_auth"),
+				value: t("overlays.mcp_add_wizard.oauth_authenticated"),
+				native: t("overlays.mcp_add_wizard.oauth_signed_in"),
+			});
 		else if (s.authMethod === "manual") {
 			const [where, name] = s.authLocation === "env" ? ["env", s.envVarName] : ["header", s.headerName];
 			rows.push({
 				key: t("overlays.mcp_add_wizard.summary_auth"),
 				value: t("overlays.mcp_add_wizard.api_key_via", { where, name }),
-				native: [{ t: where === "env" ? t("overlays.mcp_add_wizard.api_key_in") : t("overlays.mcp_add_wizard.api_key_in_header") }, { s: "mono", t: name }],
+				native: [
+					{
+						t:
+							where === "env"
+								? t("overlays.mcp_add_wizard.api_key_in")
+								: t("overlays.mcp_add_wizard.api_key_in_header"),
+					},
+					{ s: "mono", t: name },
+				],
 			});
-		} else rows.push({ key: t("overlays.mcp_add_wizard.summary_auth"), value: t("overlays.mcp_add_wizard.auth_none"), native: [{ s: "muted", t: t("overlays.mcp_add_wizard.auth_none") }] });
+		} else
+			rows.push({
+				key: t("overlays.mcp_add_wizard.summary_auth"),
+				value: t("overlays.mcp_add_wizard.auth_none"),
+				native: [{ s: "muted", t: t("overlays.mcp_add_wizard.auth_none") }],
+			});
 		rows.push({
 			key: t("overlays.mcp_add_wizard.summary_saved_in"),
 			value: `${scopeLabel(scope)} (${scopePath})`,
@@ -668,7 +743,8 @@ export class MCPAddWizardModel {
 		if (this.#oauthAbort) return true;
 		if (this.view.kind === "input") {
 			if (key.id === "enter" || getKeybindings().matches(key, "tui.input.submit")) this.#submitField();
-			else if (key.id === this.cancelKey || getKeybindings().matches(key, "app.navigation.dismiss")) this.#cancelInput();
+			else if (key.id === this.cancelKey || getKeybindings().matches(key, "app.navigation.dismiss"))
+				this.#cancelInput();
 			else return key.id === "tab";
 			return true;
 		}
@@ -718,7 +794,11 @@ export class MCPAddWizardModel {
 	/** A footer button: Cancel, Back or Next. */
 	action(act: string): void {
 		if (this.#settled) return;
-		if (this.help) { this.help = false; this.touch(); return; }
+		if (this.help) {
+			this.help = false;
+			this.touch();
+			return;
+		}
 		switch (act) {
 			case "cancel":
 				this.#settled = true;
@@ -1009,7 +1089,13 @@ export class MCPAddWizardModel {
 			tone: "accent",
 			lead: t("overlays.mcp_add_wizard.connection_testing_description"),
 			lines: [{ text: `Connecting to ${displayText(target)}…`, tone: "muted" }],
-			statuses: [{ key: "status", state: "busy", label: [t("overlays.mcp_add_wizard.connecting_prefix"), replaceTabs(target)] }],
+			statuses: [
+				{
+					key: "status",
+					state: "busy",
+					label: [t("overlays.mcp_add_wizard.connecting_prefix"), replaceTabs(target)],
+				},
+			],
 		});
 		const continueToScope = async (ms: number) => {
 			await this.#clock.delay(ms);
@@ -1098,9 +1184,7 @@ export class MCPAddWizardModel {
 				title: t("overlays.mcp_add_wizard.sign_in_unavailable"),
 				tone: "error",
 				lines: [{ text: t("overlays.mcp_add_wizard.oauth_handler_missing") }],
-				statuses: [
-					{ key: "status", state: "error", label: t("overlays.mcp_add_wizard.oauth_handler_missing") },
-				],
+				statuses: [{ key: "status", state: "error", label: t("overlays.mcp_add_wizard.oauth_handler_missing") }],
 			});
 			return;
 		}
@@ -1132,7 +1216,9 @@ export class MCPAddWizardModel {
 				{
 					key: "status",
 					state: "busy",
-					label: host ? [t("overlays.mcp_add_wizard.waiting_for_prefix"), host, "…"] : t("overlays.mcp_add_wizard.waiting_for_browser"),
+					label: host
+						? [t("overlays.mcp_add_wizard.waiting_for_prefix"), host, "…"]
+						: t("overlays.mcp_add_wizard.waiting_for_browser"),
 				},
 			],
 			back: t("overlays.mcp_add_wizard.stop_waiting"),
@@ -1262,7 +1348,10 @@ export class MCPAddWizardModel {
 							{ text: t("overlays.mcp_add_wizard.health_check_running"), tone: "muted" },
 							{ text: t("overlays.mcp_add_wizard.health_check_passed"), tone: "success" },
 						],
-						statuses: [signedIn, { key: "health", state: "ok", label: t("overlays.mcp_add_wizard.server_answers") }],
+						statuses: [
+							signedIn,
+							{ key: "health", state: "ok", label: t("overlays.mcp_add_wizard.server_answers") },
+						],
 					},
 		);
 		await this.#clock.delay(failed ? 2000 : 1000);

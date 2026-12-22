@@ -169,7 +169,8 @@ function ScopeStats(props: { readonly details: AstEditDetails | undefined }): JS
 	const { details } = props;
 	const parts: string[] = [];
 	if (details?.scopePath) parts.push(t("tools.common.scope", { path: details.scopePath }));
-	if (details?.filesSearched) parts.push(t("tools.ast_edit.searched_files", { files: countText(details.filesSearched, "file") }));
+	if (details?.filesSearched)
+		parts.push(t("tools.ast_edit.searched_files", { files: countText(details.filesSearched, "file") }));
 	if (details?.limitReached) parts.push(t("tools.common.limit_narrow_path"));
 	if (parts.length === 0) return undefined;
 	return <text spans={[{ s: "muted", t: parts.join(" · ") }]} wrap="word" role="omp.tool.stats" />;

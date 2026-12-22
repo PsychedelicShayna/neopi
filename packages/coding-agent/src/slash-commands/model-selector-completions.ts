@@ -1,9 +1,6 @@
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
-import {
-	createModelMentionSource,
-	type ModelMentionCandidateSource,
-} from "../autocomplete/model-mention";
+import { createModelMentionSource, type ModelMentionCandidateSource } from "../autocomplete/model-mention";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { formatModelRoleAlias, getKnownRoleIds } from "../config/model-roles";
 import { cfgCycleOrder } from "../config/model-settings";

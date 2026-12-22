@@ -124,7 +124,7 @@ export function validatePrompt(
 				column: loc?.column ?? 1,
 				endLine: loc?.line ?? 1,
 				endColumn: loc?.column ?? 1,
-				expression: loc ? text.split("\n")[loc.line - 1]?.trim() ?? "" : "",
+				expression: loc ? (text.split("\n")[loc.line - 1]?.trim() ?? "") : "",
 				scope: asset.scope,
 				message: error instanceof Error ? error.message : String(error),
 				candidates: [],

@@ -1,7 +1,16 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { type AdvisorConfig, fileViewScope, slugifyAdvisorName, type WatchdogConfigDoc } from "../../../advisor/advisor-config-types";
+import {
+	type AdvisorConfig,
+	fileViewScope,
+	slugifyAdvisorName,
+	type WatchdogConfigDoc,
+} from "../../../advisor/advisor-config-types";
 import { scopeCopyName, type SettingsFileScope } from "../../../config/settings-defs";
-import type { AdvisorActivationIdentity, AdvisorActivationSetEntry, AdvisorActivationSetState } from "../../../modes/view-model/overlays/advisor-activation-sets";
+import type {
+	AdvisorActivationIdentity,
+	AdvisorActivationSetEntry,
+	AdvisorActivationSetState,
+} from "../../../modes/view-model/overlays/advisor-activation-sets";
 import type { AdvisorConfigFile, AdvisorScopeCallbacks } from "../../../modes/view-model/overlays/advisor-scopes";
 
 /** A duplicate owns its tools, persistent identity and transcript name. */
@@ -10,7 +19,11 @@ export function cloneAdvisorConfig(advisor: AdvisorConfig, existing: readonly Ad
 	copy.id = crypto.randomUUID();
 	delete copy.sourceScope;
 	delete copy.suppressImplicitDefault;
-	copy.name = scopeCopyName(copy.name, existing.map(entry => entry.name), slugifyAdvisorName);
+	copy.name = scopeCopyName(
+		copy.name,
+		existing.map(entry => entry.name),
+		slugifyAdvisorName,
+	);
 	return copy;
 }
 
@@ -18,7 +31,10 @@ export function cloneAdvisorConfig(advisor: AdvisorConfig, existing: readonly Ad
  * Never edit the saved preview or spread a draft into a new object before saving it. */
 export class AdvisorWorkspace {
 	pendingApply = false;
-	constructor(readonly files: readonly AdvisorConfigFile[], readonly host: Pick<AdvisorScopeCallbacks, "loadFile" | "saveFile" | "apply">) {}
+	constructor(
+		readonly files: readonly AdvisorConfigFile[],
+		readonly host: Pick<AdvisorScopeCallbacks, "loadFile" | "saveFile" | "apply">,
+	) {}
 
 	inScope(scope: SettingsFileScope) {
 		return this.files.filter(file => fileViewScope(file.scope) === scope);
@@ -127,6 +143,9 @@ export class ActivationDraft {
 		this.discardArmed = false;
 	}
 	selection() {
-		return { ids: this.ids === null ? null : [...this.ids], legacy: this.state.entries.filter(entry => this.legacy.has(entry.key)) };
+		return {
+			ids: this.ids === null ? null : [...this.ids],
+			legacy: this.state.entries.filter(entry => this.legacy.has(entry.key)),
+		};
 	}
 }

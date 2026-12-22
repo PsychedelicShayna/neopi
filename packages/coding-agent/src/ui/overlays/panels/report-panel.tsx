@@ -3,7 +3,15 @@
  * A titled report (changelog, stats, diagnostics): a scrolling body and Close. Scroll keys move the body (natively
  * forwarded to its scroller); natively the surrounding sheet frames it and carries the title, so no role is sent.
  */
-import { type Accessor, type JSXNode, type KeyEvent, nativeRendering, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	type JSXNode,
+	type KeyEvent,
+	nativeRendering,
+	type ScrollRequest,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import "../../styles/panels/report-panel";
 import type { ReportGeometry } from "../../styles/panels/report-panel";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
@@ -29,7 +37,10 @@ export interface ReportPanelProps {
 /** Rows of the panel's chrome around its body (borders, blank rows, the hint). */
 const REPORT_CHROME_ROWS = 5;
 
-export function reportNavigation(props: Pick<ReportPanelProps, "viewport" | "maxRows" | "focused" | "onClose">, chrome: number) {
+export function reportNavigation(
+	props: Pick<ReportPanelProps, "viewport" | "maxRows" | "focused" | "onClose">,
+	chrome: number,
+) {
 	const request = signal<ScrollRequest | undefined>(undefined);
 	/** First body row shown (the terminal clamps it to the body). */
 	const navigation = hotkeyNavigation(getKeybindings(), props.onClose);
@@ -52,15 +63,20 @@ export function reportNavigation(props: Pick<ReportPanelProps, "viewport" | "max
 		request.set({ by, n: (untrack(request)?.n ?? 0) + 1 });
 	};
 	return {
-		navigation, request,
+		navigation,
+		request,
 		position: () => ({
-				offset: navigation.help() ? 0 : offset(),
-				geometry,
+			offset: navigation.help() ? 0 : offset(),
+			geometry,
 		}),
-		key: (key: KeyEvent) => navigation.key(key, scroll, delta => {
+		key: (key: KeyEvent) =>
+			navigation.key(key, scroll, delta => {
 				const rows = untrack(viewport);
-				if (Number.isFinite(rows)) offset.set(Math.max(0, Math.min(offset.peek(), geometry.maxOffset) + delta * Math.max(1, Math.floor(rows / 2))));
-		}),
+				if (Number.isFinite(rows))
+					offset.set(
+						Math.max(0, Math.min(offset.peek(), geometry.maxOffset) + delta * Math.max(1, Math.floor(rows / 2))),
+					);
+			}),
 	};
 }
 
@@ -84,7 +100,7 @@ export function ReportPanel(props: ReportPanelProps): JSXNode {
 			}}
 		>
 			<col key="body" role="omp.report.body" scroll={request}>
-				{() => navigation.help() ? <text text={navigation.lines().join("\n")} wrap="word" /> : props.body}
+				{() => (navigation.help() ? <text text={navigation.lines().join("\n")} wrap="word" /> : props.body)}
 			</col>
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />

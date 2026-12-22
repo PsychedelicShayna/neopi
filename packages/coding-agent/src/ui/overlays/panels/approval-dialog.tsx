@@ -136,7 +136,11 @@ function approvalDetails(lines: readonly string[]) {
 		const match = allowed ?? PROMPTED_SEGMENT_RE.exec(text);
 		if (!match) return { text };
 		const [, indent, space, command, suffix] = match;
-		const spans: TspSpan[] = [{ t: indent! }, { s: allowed ? "success" : "warning", t: allowed ? "✓" : "?" }, { t: space! }];
+		const spans: TspSpan[] = [
+			{ t: indent! },
+			{ s: allowed ? "success" : "warning", t: allowed ? "✓" : "?" },
+			{ t: space! },
+		];
 		if (allowed) spans.push({ s: "dim", t: command! + suffix! });
 		else {
 			if (prompted < 0) prompted = index;

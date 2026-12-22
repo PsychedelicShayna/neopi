@@ -339,11 +339,7 @@ export function shouldSendServiceTier(
 			target.serviceTiers?.includes(serviceTier) === true
 		);
 	}
-	if (
-		typeof target !== "string" &&
-		target?.api === "openai-codex-responses" &&
-		serviceTier !== "default"
-	) {
+	if (typeof target !== "string" && target?.api === "openai-codex-responses" && serviceTier !== "default") {
 		const advertised = target.serviceTiers;
 		// flex/ultrafast: discovery must explicitly list them (missing/empty → omit).
 		if (serviceTier === "ultrafast" || serviceTier === "flex") {

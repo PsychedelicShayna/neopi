@@ -903,13 +903,25 @@ function FileRow(props: { readonly row: SummaryRow }): JSXNode {
 		error !== undefined
 			? [{ s: "error", t: `— ${error.split("\n", 1)[0]}` }]
 			: corrected
-				? [{ s: "muted", t: t("overlays.read_tool_group.corrected_from", { correctedFrom: shortenPath(corrected) }) }]
+				? [
+						{
+							s: "muted",
+							t: t("overlays.read_tool_group.corrected_from", { correctedFrom: shortenPath(corrected) }),
+						},
+					]
 				: undefined;
 	return (
 		<row key={row.targetPath} role="omp.tool.file" tone={tone} hovercard={rowPeek(row)}>
 			<icon name={status === "error" ? "x-circle" : filePath.endsWith("/") ? "folder" : "file"} tone={tone} />
 			<text spans={spans} lines={1} truncate="middle" shrink={1} title={error ?? filePath} />
-			{conflicts ? <badge text={t("overlays.read_tool_group.conflict_count", { conflicts: String(conflicts), plural: conflicts === 1 ? "" : "s" })} /> : undefined}
+			{conflicts ? (
+				<badge
+					text={t("overlays.read_tool_group.conflict_count", {
+						conflicts: String(conflicts),
+						plural: conflicts === 1 ? "" : "s",
+					})}
+				/>
+			) : undefined}
 			{detail ? <text spans={detail} lines={1} truncate="end" shrink={1} /> : undefined}
 		</row>
 	);
@@ -1083,7 +1095,10 @@ function groupView(
 					? {
 							badges: [
 								{
-									text: t("overlays.read_tool_group.conflict_count", { conflicts: String(conflicts), plural: conflicts === 1 ? "" : "s" }),
+									text: t("overlays.read_tool_group.conflict_count", {
+										conflicts: String(conflicts),
+										plural: conflicts === 1 ? "" : "s",
+									}),
 									tone: "warning",
 								},
 							],

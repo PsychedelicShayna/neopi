@@ -56,7 +56,9 @@ describe("libkitty end-to-end", () => {
 		expect(mode.shell.focused()).toBe(mode.composer.field);
 
 		term.feed("\x1bs");
-		await term.waitFor(screen => screen.some(row => /Settings/i.test(row)) && mode.shell.focused() !== mode.composer.field);
+		await term.waitFor(
+			screen => screen.some(row => /Settings/i.test(row)) && mode.shell.focused() !== mode.composer.field,
+		);
 		expect(mode.shell.overlays.open()).toBe(true);
 		expect(mode.composer.text()).toBe(draft);
 
@@ -87,7 +89,9 @@ describe("libkitty end-to-end", () => {
 		expect(mode.shell.focused()).toBe(mode.composer.field);
 
 		term.feed("\x1bj");
-		await term.waitFor(screen => screen.some(row => /Settings/i.test(row)) && mode.shell.focused() !== mode.composer.field);
+		await term.waitFor(
+			screen => screen.some(row => /Settings/i.test(row)) && mode.shell.focused() !== mode.composer.field,
+		);
 		expect(mode.shell.overlays.open()).toBe(true);
 		term.press("escape");
 		await term.settle();

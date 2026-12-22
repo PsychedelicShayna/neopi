@@ -91,7 +91,8 @@ describe("settings layout", () => {
 			const longest = SETTING_TABS.flatMap(tab => getSettingsForTab(host.entries, tab))
 				.filter(def => def.condition?.() !== false)
 				.map(def => ({ def, help: wrap(def.description, 72) }))
-				.sort((a, b) => b.help.length - a.help.length).slice(0, 3);
+				.sort((a, b) => b.help.length - a.help.length)
+				.slice(0, 3);
 			expect(longest[0]!.help.length).toBeGreaterThan(3);
 			const term = mountSettingsWindow({ context: { settings: host } }, { columns: 80, rows: 40 });
 			try {
@@ -103,8 +104,12 @@ describe("settings layout", () => {
 					expect(lines[0]).not.toContain("Ctrl+");
 					for (const line of help) expect(lines.some(rendered => rendered.includes(line.trim()))).toBe(true);
 				}
-			} finally { term.dispose(); }
-		} finally { setLocale(previous); }
+			} finally {
+				term.dispose();
+			}
+		} finally {
+			setLocale(previous);
+		}
 	});
 
 	it.each([14, 40])("keeps the Tool Calling Mode choice visible at 80×14 after starting at 80×%i", initialHeight => {
@@ -134,27 +139,37 @@ describe("settings layout", () => {
 			expect(host.scope).toBe("session");
 			term.press("enter");
 			expect(cfgToolsFormat.get(settings)).toBe("xml");
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 
-	it.each(["/<live>|<voice>", "re:<live>|<voice>"])("searches settings with Vim alternation and boundaries using %s", query => {
-		let changes = 0;
-		let cancellations = 0;
-		const term = mountSettingsWindow({ callbacks: { onChange: () => changes++, onCancel: () => cancellations++ } }, { columns: 160 });
-		try {
-			term.type("/" + query);
-			expect(settingsScreen(term)).toContain("Live Voice");
-			expect(settingsScreen(term)).not.toContain("Composer Shape");
-			for (const key of ["down", "up", "pageUp", "pageDown", "tab", "enter"]) term.press(key);
-			expect(changes).toBe(0);
-			expect(cancellations).toBe(0);
-			expect(settingsScreen(term)).toContain("Live Voice");
-			term.type("/");
-			term.press("escape");
-			expect(cancellations).toBe(0);
-			expect(term.surface.layer()[0]!.props()).toMatchObject({ query });
-		} finally { term.dispose(); }
-	});
+	it.each(["/<live>|<voice>", "re:<live>|<voice>"])(
+		"searches settings with Vim alternation and boundaries using %s",
+		query => {
+			let changes = 0;
+			let cancellations = 0;
+			const term = mountSettingsWindow(
+				{ callbacks: { onChange: () => changes++, onCancel: () => cancellations++ } },
+				{ columns: 160 },
+			);
+			try {
+				term.type("/" + query);
+				expect(settingsScreen(term)).toContain("Live Voice");
+				expect(settingsScreen(term)).not.toContain("Composer Shape");
+				for (const key of ["down", "up", "pageUp", "pageDown", "tab", "enter"]) term.press(key);
+				expect(changes).toBe(0);
+				expect(cancellations).toBe(0);
+				expect(settingsScreen(term)).toContain("Live Voice");
+				term.type("/");
+				term.press("escape");
+				expect(cancellations).toBe(0);
+				expect(term.surface.layer()[0]!.props()).toMatchObject({ query });
+			} finally {
+				term.dispose();
+			}
+		},
+	);
 
 	it.each(["/(", "re:("])("shows invalid settings regex %s without activating rows", query => {
 		let changes = 0;
@@ -165,6 +180,8 @@ describe("settings layout", () => {
 			term.press("enter");
 			term.press("enter");
 			expect(changes).toBe(0);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 });

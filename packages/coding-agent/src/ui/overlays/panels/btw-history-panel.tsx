@@ -244,7 +244,9 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 	const copied = record !== undefined && model.isCopied(record);
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
-			{running && <Button label="Stop answer" act="stop" shortcut={hides ? "x" : actionKeyId("app.interrupt", "ctrl+c")} />}
+			{running && (
+				<Button label="Stop answer" act="stop" shortcut={hides ? "x" : actionKeyId("app.interrupt", "ctrl+c")} />
+			)}
 			{model.canInject(record) && <Button label="Inject into main" act="inject" shortcut={model.injectKey} />}
 			{model.canBranch(record) && <Button label="Branch to chat" act="branch" shortcut="b" />}
 			{model.canCopy(record) && [
@@ -281,11 +283,19 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 					onActivate={item => model.pick(item, true)}
 				>
 					{model.help && <text wrap="word" text={model.helpText()} />}
-					{model.search.focused && <input key="filter" prompt="/ " text={model.search.value} cursor={model.search.cursor}
-						sendable={false} onEdit={event => {
-							const next = applyEdit({ text: model.search.value, cursor: model.search.cursor }, event);
-							if (next) model.editSearch(next);
-						}} />}
+					{model.search.focused && (
+						<input
+							key="filter"
+							prompt="/ "
+							text={model.search.value}
+							cursor={model.search.cursor}
+							sendable={false}
+							onEdit={event => {
+								const next = applyEdit({ text: model.search.value, cursor: model.search.cursor }, event);
+								if (next) model.editSearch(next);
+							}}
+						/>
+					)}
 					{!model.search.focused && model.search.query && <text text={`/ ${model.search.query}`} />}
 					{model.searchError && <text tone="error" text={model.searchError} />}
 					{record ? (
@@ -304,16 +314,25 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 						</row>
 					) : (
 						<col key="empty" role="omp.btw.empty" align="center" gap="sm">
-							<text role="omp.btw.empty.title" text={model.search.query ? t("overlays.btw_history_panel.no_matching_questions") : "No side questions yet"} />
-							{!model.search.query && <text
-								role="omp.btw.empty.hint"
-								spans={[
-									{ t: "Ask one with " },
-									{ s: "code", t: "/btw <question>" },
-									{ t: ". The answer stays out of the main conversation." },
-								]}
-								wrap="word"
-							/>}
+							<text
+								role="omp.btw.empty.title"
+								text={
+									model.search.query
+										? t("overlays.btw_history_panel.no_matching_questions")
+										: "No side questions yet"
+								}
+							/>
+							{!model.search.query && (
+								<text
+									role="omp.btw.empty.hint"
+									spans={[
+										{ t: "Ask one with " },
+										{ s: "code", t: "/btw <question>" },
+										{ t: ". The answer stays out of the main conversation." },
+									]}
+									wrap="word"
+								/>
+							)}
 						</col>
 					)}
 					<Actions model={model} record={record} />

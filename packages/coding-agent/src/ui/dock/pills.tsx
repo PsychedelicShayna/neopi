@@ -122,7 +122,9 @@ function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefi
 					<text
 						spans={[
 							{
-								t: t(rest === 1 ? "tools.job-widget.extra_jobs.one" : "tools.job-widget.extra_jobs.many", { count: rest }),
+								t: t(rest === 1 ? "tools.job-widget.extra_jobs.one" : "tools.job-widget.extra_jobs.many", {
+									count: rest,
+								}),
 								s: "dim",
 							},
 						]}

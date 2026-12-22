@@ -33,7 +33,11 @@ import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import { FleetReceipt, receiptLine } from "../../fleet/thread";
 import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
-import { type IrcMessageDetails as PeerDetails, ircMessageView, isOperatorIrcNotice } from "../../../session/transcript/irc-message";
+import {
+	type IrcMessageDetails as PeerDetails,
+	ircMessageView,
+	isOperatorIrcNotice,
+} from "../../../session/transcript/irc-message";
 import { formatMinimized } from "../../tools/run";
 import { notifySourceLabel } from "../../tools/wait";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
@@ -276,8 +280,13 @@ export function launchCompletionRows(details: LaunchCompletionDetails | undefine
 		const name = "key" in daemon ? daemon.key : daemon.name;
 		const { exitCode, startedAt, exitedAt } = daemon;
 		const failed = daemon.state === "failed" || (exitCode !== undefined && exitCode !== 0);
-		const label = failed ? t("overlays.transcript_render_helpers.process_failed") : t("overlays.transcript_render_helpers.process_completed");
-		const exit = exitCode !== undefined ? t("overlays.transcript_render_helpers.exit_code", { exitCode: String(exitCode) }) : undefined;
+		const label = failed
+			? t("overlays.transcript_render_helpers.process_failed")
+			: t("overlays.transcript_render_helpers.process_completed");
+		const exit =
+			exitCode !== undefined
+				? t("overlays.transcript_render_helpers.exit_code", { exitCode: String(exitCode) })
+				: undefined;
 		const duration =
 			exitedAt !== undefined && startedAt !== undefined ? formatDuration(exitedAt - startedAt) : undefined;
 		rows.push({
@@ -357,7 +366,10 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 				},
 			});
 		}
-		if (total > shown.length) rows.push(detail(t("overlays.transcript_render_helpers.more_rows", { value: String(total - shown.length) }), "info"));
+		if (total > shown.length)
+			rows.push(
+				detail(t("overlays.transcript_render_helpers.more_rows", { value: String(total - shown.length) }), "info"),
+			);
 		if (report.stopped) rows.push(detail(t("overlays.transcript_render_helpers.notify_disabled"), "warning"));
 	}
 	return rows;

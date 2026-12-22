@@ -22,11 +22,18 @@ export type MentionedFile = FileMentionMessage["files"][number];
 /** What the row says about a file after its path. */
 function mentionDetail(file: MentionedFile): string {
 	if (file.skippedReason === "tooLarge" || file.skippedReason === "binary") {
-		const size = typeof file.byteSize === "number" ? formatBytes(file.byteSize) : t("overlays.transcript_render_helpers.unknown_size");
-		return file.skippedReason === "binary" ? t("overlays.transcript_render_helpers.skipped_binary", { size }) : t("overlays.transcript_render_helpers.skipped", { size });
+		const size =
+			typeof file.byteSize === "number"
+				? formatBytes(file.byteSize)
+				: t("overlays.transcript_render_helpers.unknown_size");
+		return file.skippedReason === "binary"
+			? t("overlays.transcript_render_helpers.skipped_binary", { size })
+			: t("overlays.transcript_render_helpers.skipped", { size });
 	}
 	if (file.image) return "image";
-	return file.lineCount === undefined ? t("overlays.transcript_render_helpers.unknown_lines") : formatCount("line", file.lineCount);
+	return file.lineCount === undefined
+		? t("overlays.transcript_render_helpers.unknown_lines")
+		: formatCount("line", file.lineCount);
 }
 
 /** Rows of a `fileMention` message; `indent` pads them. */
@@ -45,7 +52,12 @@ export function fileMentionRows(files: readonly MentionedFile[], indent: number)
 			native: {
 				tone: "info",
 				icon: "read",
-				message: [{ t: t("overlays.transcript_render_helpers.read") }, { t: " " }, { t: file.path, s: "path" }, ...statusFacts([detail])],
+				message: [
+					{ t: t("overlays.transcript_render_helpers.read") },
+					{ t: " " },
+					{ t: file.path, s: "path" },
+					...statusFacts([detail]),
+				],
 			},
 		};
 	});

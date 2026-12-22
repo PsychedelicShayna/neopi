@@ -156,28 +156,35 @@ export interface AskQuestionView {
 
 /** Match before cleaning: distinct persisted choices can collapse to identical display text. */
 function questionView(row: Record<string, unknown>, grouped: boolean, pending: boolean): AskQuestionView {
-	const selected = new Set(Array.isArray(row.selectedOptions) ? row.selectedOptions.filter(x => typeof x === "string") : []);
+	const selected = new Set(
+		Array.isArray(row.selectedOptions) ? row.selectedOptions.filter(x => typeof x === "string") : [],
+	);
 	const custom = typeof row.customInput === "string" ? clean(row.customInput) : undefined;
 	const notes = new Map<string | undefined, string[]>();
-	if (Array.isArray(row.notes)) for (const item of row.notes) {
-		if (!isRecord(item) || typeof item.note !== "string") continue;
-		const key = typeof item.option === "string" ? item.option : undefined;
-		const list = notes.get(key) ?? [];
-		list.push(clean(item.note));
-		notes.set(key, list);
-	}
+	if (Array.isArray(row.notes))
+		for (const item of row.notes) {
+			if (!isRecord(item) || typeof item.note !== "string") continue;
+			const key = typeof item.option === "string" ? item.option : undefined;
+			const list = notes.get(key) ?? [];
+			list.push(clean(item.note));
+			notes.set(key, list);
+		}
 	const choices: Choice[] = [];
 	const offered = Array.isArray(row.options) && row.options.length ? row.options : [...selected];
 	for (const option of offered) {
 		const label = typeof option === "string" ? option : isRecord(option) ? option.label : undefined;
 		if (typeof label !== "string") continue;
-		const description = isRecord(option) && typeof option.description === "string" ? clean(option.description.trim()) : undefined;
+		const description =
+			isRecord(option) && typeof option.description === "string" ? clean(option.description.trim()) : undefined;
 		choices.push({ label: clean(label), description, selected: selected.has(label), notes: notes.get(label) ?? [] });
 	}
 	return {
 		id: grouped ? oneLine(typeof row.id === "string" ? row.id : "?") : undefined,
 		question: typeof row.question === "string" ? clean(row.question) : "",
-		multi: row.multi === true, choices, custom, otherNotes: notes.get(undefined) ?? [],
+		multi: row.multi === true,
+		choices,
+		custom,
+		otherNotes: notes.get(undefined) ?? [],
 		timedOut: row.timedOut === true,
 		cancelled: !pending && !selected.size && custom === undefined && !notes.size,
 	};
@@ -186,28 +193,49 @@ function questionView(row: Record<string, unknown>, grouped: boolean, pending: b
 function callQuestions(args: AskArgs | undefined): AskQuestionView[] {
 	let raw = args?.questions;
 	if (typeof raw === "string") {
-		try { raw = JSON.parse(raw); } catch { raw = undefined; }
+		try {
+			raw = JSON.parse(raw);
+		} catch {
+			raw = undefined;
+		}
 	}
 	if (Array.isArray(raw)) return raw.filter(isRecord).map(row => questionView(row, true, true));
 	return args && typeof args.question === "string" ? [questionView({ ...args }, false, true)] : [];
 }
 
 function TypedSection({ row }: { row: AskQuestionView }): JSXNode {
-	return <section>
-		<md text={row.question} />
-		{row.cancelled ? <text text={t("tools.ask.cancelled")} tone="warning" /> : <>
-			{row.choices.map(choice => <col>
-				<row role={choice.selected ? "omp.tool.answer" : "omp.tool.answer.off"}>
-					{choice.selected && <icon name="check" tone="success" />}
-					<text spans={[{ t: choice.label, s: choice.selected ? "toolOutput" : "muted" }]} wrap="word" />
-				</row>
-				{choice.notes.map(note => <text text={choice.label + ": " + note} role="omp.tool.answer.note" wrap="word" />)}
-			</col>)}
-			{row.custom !== undefined && <row role="omp.tool.answer"><icon name="check" tone="success" /><text text={row.custom} wrap="word" /></row>}
-			{row.otherNotes.map(note => <text text={t("tools.ask.other") + ": " + note} role="omp.tool.answer.note" wrap="word" />)}
-		</>}
-		{row.timedOut && <text text={t("tools.ask.auto_selected")} role="omp.tool.notice" />}
-	</section>;
+	return (
+		<section>
+			<md text={row.question} />
+			{row.cancelled ? (
+				<text text={t("tools.ask.cancelled")} tone="warning" />
+			) : (
+				<>
+					{row.choices.map(choice => (
+						<col>
+							<row role={choice.selected ? "omp.tool.answer" : "omp.tool.answer.off"}>
+								{choice.selected && <icon name="check" tone="success" />}
+								<text spans={[{ t: choice.label, s: choice.selected ? "toolOutput" : "muted" }]} wrap="word" />
+							</row>
+							{choice.notes.map(note => (
+								<text text={choice.label + ": " + note} role="omp.tool.answer.note" wrap="word" />
+							))}
+						</col>
+					))}
+					{row.custom !== undefined && (
+						<row role="omp.tool.answer">
+							<icon name="check" tone="success" />
+							<text text={row.custom} wrap="word" />
+						</row>
+					)}
+					{row.otherNotes.map(note => (
+						<text text={t("tools.ask.other") + ": " + note} role="omp.tool.answer.note" wrap="word" />
+					))}
+				</>
+			)}
+			{row.timedOut && <text text={t("tools.ask.auto_selected")} role="omp.tool.notice" />}
+		</section>
+	);
 }
 
 function AnswerSection(props: {
@@ -229,10 +257,14 @@ function AnswerSection(props: {
 			)}
 			{props.notes.map(note => (
 				<text
-					spans={typeof note === "string" ? [{ t: note, s: "em" }] : [
-						{ t: "✎ ", s: "dim" },
-						{ t: `${oneLine(note.option)}: ${clean(note.text)}`, s: "em" },
-					]}
+					spans={
+						typeof note === "string"
+							? [{ t: note, s: "em" }]
+							: [
+									{ t: "✎ ", s: "dim" },
+									{ t: `${oneLine(note.option)}: ${clean(note.text)}`, s: "em" },
+								]
+					}
 					wrap="word"
 					role="omp.tool.answer.note"
 				/>
@@ -257,22 +289,28 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		const details = result.details;
 		if (args?.html === undefined && details && details.answers === undefined) {
 			if (details.chatRedirect) {
-				const redirect = Array.isArray(details.questions) ? details.questions.filter(x => typeof x === "string").map(clean) : [];
+				const redirect = Array.isArray(details.questions)
+					? details.questions.filter(x => typeof x === "string").map(clean)
+					: [];
 				return {
 					head: askHead(redirect[0] ?? callQuestions(args)[0]?.question, t("tools.ask.chat_redirect")),
-					tone: "info", body: redirect.map(question => <md text={question} />),
+					tone: "info",
+					body: redirect.map(question => <md text={question} />),
 					term: { look: "ask", redirect } satisfies AskTerm,
 				};
 			}
 			const grouped = Array.isArray(details.results) && details.results.length > 0;
 			const raw = grouped && Array.isArray(details.results) ? details.results : [details];
-			const rows = raw.flatMap(row => isRecord(row) && typeof row.question === "string" ? [questionView(row, grouped, false)] : []);
-			if (rows.length) return {
-				head: askHead(rows[0]?.question, rows.length > 1 ? formatCount("question", rows.length) : undefined),
-				...(rows.every(row => row.cancelled) ? { tone: "warning" as const } : {}),
-				body: rows.map(row => <TypedSection row={row} />),
-				term: { look: "ask", questions: rows } satisfies AskTerm,
-			};
+			const rows = raw.flatMap(row =>
+				isRecord(row) && typeof row.question === "string" ? [questionView(row, grouped, false)] : [],
+			);
+			if (rows.length)
+				return {
+					head: askHead(rows[0]?.question, rows.length > 1 ? formatCount("question", rows.length) : undefined),
+					...(rows.every(row => row.cancelled) ? { tone: "warning" as const } : {}),
+					body: rows.map(row => <TypedSection row={row} />),
+					term: { look: "ask", questions: rows } satisfies AskTerm,
+				};
 		}
 		const answers = detailsAnswers(result.details);
 		const form = argsForm(args);

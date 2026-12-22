@@ -125,7 +125,9 @@ describe("RPC fork and tree navigation", () => {
 		await startStreamingTurn();
 		expect((await client.getState()).isStreaming).toBe(true);
 		expect(await rejectionOf(client.fork(firstReply))).toMatchObject({ command: "fork", code: "session_busy" });
-		expect(await rejectionOf(client.navigateTree({ targetId: firstReply!, ...(await navigationIdentity()) }))).toMatchObject({
+		expect(
+			await rejectionOf(client.navigateTree({ targetId: firstReply!, ...(await navigationIdentity()) })),
+		).toMatchObject({
 			command: "navigate_tree",
 			code: "session_busy",
 		});

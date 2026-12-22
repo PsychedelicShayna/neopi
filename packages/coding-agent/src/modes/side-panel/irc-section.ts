@@ -64,7 +64,10 @@ class IrcContent {
 		const body = sanitizeDisplaySingleLine(message.body);
 		return [
 			truncateToWidth(head, width, ""),
-			truncateToWidth(` ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} ${theme.fg("toolOutput", body)}`, width),
+			truncateToWidth(
+				` ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} ${theme.fg("toolOutput", body)}`,
+				width,
+			),
 		];
 	}
 

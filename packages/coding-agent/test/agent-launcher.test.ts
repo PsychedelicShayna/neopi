@@ -412,9 +412,13 @@ it("delivers a spawned worker's reply into the launching session without opening
 		.messages.find(message => message.role === "custom" && message.customType === "async-result");
 	expect(result).toMatchObject({ display: true, content: expect.stringMatching(/^73$/m) });
 	if (result?.role !== "custom") throw new Error("Expected a delivered async-result");
-	const terminal = createTestTerminal(() => ({ main: [AsyncResult({ message: result, expanded: false, visible: true })] }), {
-		columns: 100, theme: currentTheme(),
-	});
+	const terminal = createTestTerminal(
+		() => ({ main: [AsyncResult({ message: result, expanded: false, visible: true })] }),
+		{
+			columns: 100,
+			theme: currentTheme(),
+		},
+	);
 	try {
 		terminal.render();
 		expect(terminal.rows().map(line => Bun.stripANSI(line).trim())).toContain("73");

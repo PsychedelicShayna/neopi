@@ -22,7 +22,8 @@ export function hotkeyNavigation(bindings: KeybindingsManager, close: () => void
 			if (help.peek() || key.text === "?") {
 				reader.reset();
 				if (key.text === "?") help.set(!help.peek());
-				else if (bindings.matches(key, "tui.select.cancel") || bindings.matches(key, "tui.select.confirm")) help.set(false);
+				else if (bindings.matches(key, "tui.select.cancel") || bindings.matches(key, "tui.select.confirm"))
+					help.set(false);
 				return true;
 			}
 			const action = reader.read(key);
@@ -40,7 +41,10 @@ export function hotkeyNavigation(bindings: KeybindingsManager, close: () => void
 	};
 }
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
-export type HotkeyPart = { readonly keys: readonly string[]; readonly action?: Keybinding } | { readonly token: string } | { readonly text: string };
+export type HotkeyPart =
+	| { readonly keys: readonly string[]; readonly action?: Keybinding }
+	| { readonly token: string }
+	| { readonly text: string };
 
 /** One shortcut: its cell parts and what it does (backticks mark code). */
 export interface HotkeyRow {
@@ -74,8 +78,14 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("tui.editor.cursorLeft")], action: KEYBINDINGS["tui.editor.cursorLeft"].description },
 				{ keys: [act("tui.editor.cursorRight")], action: KEYBINDINGS["tui.editor.cursorRight"].description },
 				{ keys: [act("tui.editor.cursorWordLeft")], action: KEYBINDINGS["tui.editor.cursorWordLeft"].description },
-				{ keys: [act("tui.editor.cursorWordRight")], action: KEYBINDINGS["tui.editor.cursorWordRight"].description },
-				{ keys: [act("tui.editor.cursorLineStart")], action: KEYBINDINGS["tui.editor.cursorLineStart"].description },
+				{
+					keys: [act("tui.editor.cursorWordRight")],
+					action: KEYBINDINGS["tui.editor.cursorWordRight"].description,
+				},
+				{
+					keys: [act("tui.editor.cursorLineStart")],
+					action: KEYBINDINGS["tui.editor.cursorLineStart"].description,
+				},
 				{ keys: [act("tui.editor.cursorLineEnd")], action: KEYBINDINGS["tui.editor.cursorLineEnd"].description },
 			],
 		},
@@ -84,10 +94,22 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 			rows: [
 				{ keys: [act("tui.input.submit")], action: KEYBINDINGS["tui.input.submit"].description },
 				{ keys: [act("tui.input.newLine")], action: KEYBINDINGS["tui.input.newLine"].description },
-				{ keys: [act("tui.editor.deleteWordBackward")], action: KEYBINDINGS["tui.editor.deleteWordBackward"].description },
-				{ keys: [act("tui.editor.deleteToLineStart")], action: KEYBINDINGS["tui.editor.deleteToLineStart"].description },
-				{ keys: [act("tui.editor.deleteToLineEnd")], action: KEYBINDINGS["tui.editor.deleteToLineEnd"].description },
-				{ keys: [act("tui.editor.deleteCharForward")], action: KEYBINDINGS["tui.editor.deleteCharForward"].description },
+				{
+					keys: [act("tui.editor.deleteWordBackward")],
+					action: KEYBINDINGS["tui.editor.deleteWordBackward"].description,
+				},
+				{
+					keys: [act("tui.editor.deleteToLineStart")],
+					action: KEYBINDINGS["tui.editor.deleteToLineStart"].description,
+				},
+				{
+					keys: [act("tui.editor.deleteToLineEnd")],
+					action: KEYBINDINGS["tui.editor.deleteToLineEnd"].description,
+				},
+				{
+					keys: [act("tui.editor.deleteCharForward")],
+					action: KEYBINDINGS["tui.editor.deleteCharForward"].description,
+				},
 				{ keys: [act("app.clipboard.copyLine")], action: "Copy current line" },
 				{ keys: [act("app.clipboard.copyPrompt")], action: "Copy whole prompt" },
 			],
@@ -98,8 +120,14 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("tui.input.tab")], action: "Path completion / accept autocomplete" },
 				{ keys: [act("app.navigation.dismiss")], action: "Leave the current view / dismiss autocomplete" },
 				{ keys: [act("app.interrupt")], action: "Cancel active work without clearing the draft or quitting" },
-				{ keys: [act("app.agent.menu")], action: "Open the Agent Menu (Ctrl+D: empty composer only) / force exit during teardown" },
-				{ keys: [act("app.transcript.copyMode")], action: "Copy mode over the whole transcript (composer in Vim Normal mode; `q` leaves)" },
+				{
+					keys: [act("app.agent.menu")],
+					action: "Open the Agent Menu (Ctrl+D: empty composer only) / force exit during teardown",
+				},
+				{
+					keys: [act("app.transcript.copyMode")],
+					action: "Copy mode over the whole transcript (composer in Vim Normal mode; `q` leaves)",
+				},
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
 				{
@@ -201,7 +229,9 @@ export function buildHotkeysMarkdown(keybindings: KeybindingsManager, colored = 
 		if (index > 0) lines.push("");
 		lines.push(`**${group.title}**`, "| Key | Action |", "|-----|--------|");
 		for (const row of group.rows) {
-			const marks = [...hotkeyMarks(row.keys).values()].map(id => uiProvenanceSuffix("keybindings", id, colored)).join("");
+			const marks = [...hotkeyMarks(row.keys).values()]
+				.map(id => uiProvenanceSuffix("keybindings", id, colored))
+				.join("");
 			lines.push(`| ${row.keys.map(cell).join("")} | ${row.action}${marks} |`);
 		}
 	}

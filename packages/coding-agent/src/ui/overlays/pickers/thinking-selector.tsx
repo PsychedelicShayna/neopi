@@ -33,14 +33,22 @@ export function ThinkingSelector(props: ThinkingSelectorProps): JSXNode {
 	});
 	return (
 		<SelectSheet
-			searchable navigation={props.navigation} onLeave={props.onLeave}
-			title={() => { displayLocale(); return t("overlaysModel.thinkingSelector.title.picker"); }}
+			searchable
+			navigation={props.navigation}
+			onLeave={props.onLeave}
+			title={() => {
+				displayLocale();
+				return t("overlaysModel.thinkingSelector.title.picker");
+			}}
 			icon="brain"
 			noun={() => t("overlaysModel.thinkingSelector.noun")}
 			items={items}
 			current={props.current ? [props.current] : []}
 			columns={[{ id: "depth", format: "bar" }]}
-			term={() => { displayLocale(); return { title: t("overlaysModel.thinkingSelector.title.terminal"), hint: null }; }}
+			term={() => {
+				displayLocale();
+				return { title: t("overlaysModel.thinkingSelector.title.terminal"), hint: null };
+			}}
 			onPick={id => props.onSelect(id as ConfiguredThinkingLevel)}
 			onCancel={props.onCancel}
 		/>

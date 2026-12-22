@@ -352,13 +352,10 @@ describe("Chrome native host install", () => {
 });
 
 // merge-quarantine: NeoPi deliberately removed the updater and its post-update relay sync.
-it.skip(
-	"invokes the verified new executable to sync and does not fail the update on a nonzero sync exit",
-	async () => {
-		const launcher = home.join("new omp launcher");
-		await Bun.write(launcher, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 7\n');
-		await fs.chmod(launcher, 0o700);
-		// Removed with update-cli: await syncRelayAfterVerifiedUpdate(launcher);
-		expect(await Bun.file(`${launcher}.args`).text()).toBe("browser-relay\nsync\n");
-	},
-);
+it.skip("invokes the verified new executable to sync and does not fail the update on a nonzero sync exit", async () => {
+	const launcher = home.join("new omp launcher");
+	await Bun.write(launcher, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 7\n');
+	await fs.chmod(launcher, 0o700);
+	// Removed with update-cli: await syncRelayAfterVerifiedUpdate(launcher);
+	expect(await Bun.file(`${launcher}.args`).text()).toBe("browser-relay\nsync\n");
+});

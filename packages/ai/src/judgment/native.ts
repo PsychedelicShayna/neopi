@@ -534,13 +534,17 @@ export class NativeJudge implements Judge {
 				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
 				const chunkAssets = imageAssets === undefined ? undefined : referencedImageAssets(chunk, imageAssets);
 				try {
-					results[index] = await this.#judgeOnce(chunk, {
-						...options,
-						signal,
-						imageAssets: chunkAssets,
-						priceUsage: options?.priceUsage,
-						onPartialUsage: usage => rejected.push(usage),
-					}, partial);
+					results[index] = await this.#judgeOnce(
+						chunk,
+						{
+							...options,
+							signal,
+							imageAssets: chunkAssets,
+							priceUsage: options?.priceUsage,
+							onPartialUsage: usage => rejected.push(usage),
+						},
+						partial,
+					);
 				} catch (error) {
 					if (partial && !signal.aborted) {
 						if (options?.stopPartialOnError?.(error)) {

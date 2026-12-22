@@ -24,11 +24,13 @@ describe("session selector complete listing", () => {
 		try {
 			picker.press("down");
 			// The full scan adds an untitled session above the cursor.
-			complete.resolve({ sessions: [
-				sessionEntry("fresh", undefined, "2024-01-04T00:00:00Z"),
-				sessionEntry("alpha", "Alpha", "2024-01-03T00:00:00Z"),
-				sessionEntry("beta", "Beta", "2024-01-02T00:00:00Z"),
-			] });
+			complete.resolve({
+				sessions: [
+					sessionEntry("fresh", undefined, "2024-01-04T00:00:00Z"),
+					sessionEntry("alpha", "Alpha", "2024-01-03T00:00:00Z"),
+					sessionEntry("beta", "Beta", "2024-01-02T00:00:00Z"),
+				],
+			});
 			// The picker subscribed first, so its swap has run once this await resumes.
 			await complete.promise;
 
@@ -61,10 +63,12 @@ describe("session selector complete listing", () => {
 			await Promise.resolve();
 
 			// Scanned before the delete, so the listing still holds the session.
-			complete.resolve({ sessions: [
-				sessionEntry("alpha", "Alpha", "2024-01-03T00:00:00Z"),
-				sessionEntry("beta", "Beta", "2024-01-02T00:00:00Z"),
-			] });
+			complete.resolve({
+				sessions: [
+					sessionEntry("alpha", "Alpha", "2024-01-03T00:00:00Z"),
+					sessionEntry("beta", "Beta", "2024-01-02T00:00:00Z"),
+				],
+			});
 			await complete.promise;
 
 			const rendered = picker.screen();

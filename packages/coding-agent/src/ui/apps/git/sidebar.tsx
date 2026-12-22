@@ -148,9 +148,16 @@ function Section(props: {
 			align="center"
 			role={() => (on() ? "omp.app.git.sechead.on" : "omp.app.git.sechead")}
 		>
-			<row gap="xs" align="center" actions={{ click: `fold-${area}` }} title={() => (folded() ? t("cli.commands.git.section.show") : t("cli.commands.git.section.hide"))}>
+			<row
+				gap="xs"
+				align="center"
+				actions={{ click: `fold-${area}` }}
+				title={() => (folded() ? t("cli.commands.git.section.show") : t("cli.commands.git.section.hide"))}
+			>
 				<icon name={() => (folded() ? "chev-r" : "chev")} />
-				<text text={area === "unstaged" ? t("cli.commands.git.area.unstaged") : t("cli.commands.git.area.staged")} />
+				<text
+					text={area === "unstaged" ? t("cli.commands.git.area.unstaged") : t("cli.commands.git.area.staged")}
+				/>
 				<text role="omp.app.git.count" spans={() => [{ s: "num", t: String(files().length) }]} />
 			</row>
 			<row gap="xs" align="center" role="omp.app.git.acts">
@@ -215,7 +222,11 @@ function Section(props: {
 					listKey={area}
 					files={files}
 					section={area}
-					empty={area === "unstaged" ? t("cli.commands.git.section.nothingStage") : t("cli.commands.git.section.nothingStaged")}
+					empty={
+						area === "unstaged"
+							? t("cli.commands.git.section.nothingStage")
+							: t("cli.commands.git.section.nothingStaged")
+					}
 					onInteract={props.onInteract}
 				/>
 			),
@@ -244,7 +255,13 @@ function CommitForm(props: { readonly model: SidebarModel }): JSXNode {
 				const left = SUMMARY_LIMIT - summary.text.length;
 				return (
 					<row key="summary" gap="sm" align="center" role="omp.app.git.summary.on">
-						<input text={summary.text} cursor={summary.cursor} sendable={false} placeholder={t("cli.commands.git.composer.summary")} grow={1} />
+						<input
+							text={summary.text}
+							cursor={summary.cursor}
+							sendable={false}
+							placeholder={t("cli.commands.git.composer.summary")}
+							grow={1}
+						/>
 						<text role="omp.app.git.count" spans={[{ s: left < 0 ? "warning num" : "num", t: String(left) }]} />
 					</row>
 				);
@@ -318,7 +335,11 @@ function commitButton(model: SidebarModel, on: boolean): JSXNode {
 		<ActionButton
 			id="commit"
 			label={label}
-			title={state.staged.length > 0 ? t("cli.commands.git.composer.commitHint") : t("cli.commands.git.composer.stageCommitHint")}
+			title={
+				state.staged.length > 0
+					? t("cli.commands.git.composer.commitHint")
+					: t("cli.commands.git.composer.stageCommitHint")
+			}
 			tone={on ? "accent" : undefined}
 			busy={generating}
 			disabled={blocked}
@@ -327,8 +348,11 @@ function commitButton(model: SidebarModel, on: boolean): JSXNode {
 }
 
 function plural(count: number, noun: "file" | "change"): string {
-	if (noun === "file") return count === 1 ? t("cli.commands.git.countFile", { count }) : t("cli.commands.git.countFiles", { count });
-	return count === 1 ? t("cli.commands.git.countChanges", { count }) : t("cli.commands.git.countChangesPlural", { count });
+	if (noun === "file")
+		return count === 1 ? t("cli.commands.git.countFile", { count }) : t("cli.commands.git.countFiles", { count });
+	return count === 1
+		? t("cli.commands.git.countChanges", { count })
+		: t("cli.commands.git.countChangesPlural", { count });
 }
 
 function HeadView(props: {
@@ -337,7 +361,8 @@ function HeadView(props: {
 	readonly onInteract?: Interact;
 }): JSXNode {
 	const head = props.head;
-	if (!head) return <text key="empty" spans={[{ s: "muted", t: t("cli.commands.git.noCommits") }]} role="omp.app.git.empty" />;
+	if (!head)
+		return <text key="empty" spans={[{ s: "muted", t: t("cli.commands.git.noCommits") }]} role="omp.app.git.empty" />;
 	const when = head.authorDate ? new Date(head.authorDate) : null;
 	const initials = head.authorName
 		.split(/\s+/)
@@ -346,7 +371,8 @@ function HeadView(props: {
 		.map(word => word[0]!.toUpperCase())
 		.join("");
 	const facts: { k: string; v: string | TspSpan[] }[] = [];
-	if (when && !Number.isNaN(when.getTime())) facts.push({ k: t("cli.commands.git.head.authored"), v: when.toLocaleString() });
+	if (when && !Number.isNaN(when.getTime()))
+		facts.push({ k: t("cli.commands.git.head.authored"), v: when.toLocaleString() });
 	if (head.parents.length > 0) {
 		facts.push({
 			k: head.parents.length === 1 ? t("cli.commands.git.head.parent") : t("cli.commands.git.head.parents"),
@@ -460,10 +486,26 @@ export function GitSidebar(props: GitSidebarProps): JSXNode {
 				const search = model.search();
 				const placeholder = t("cli.commands.git.searchFiles");
 				return search.focused ? (
-					<input key="search" text={search.text} cursor={search.cursor} sendable={false} placeholder={placeholder} role="omp.app.git.field.on" />
-				) : <FieldText nodeKey="search" value={search.text} placeholder={placeholder} act="edit-search" role="omp.app.git.field" on={false} />;
+					<input
+						key="search"
+						text={search.text}
+						cursor={search.cursor}
+						sendable={false}
+						placeholder={placeholder}
+						role="omp.app.git.field.on"
+					/>
+				) : (
+					<FieldText
+						nodeKey="search"
+						value={search.text}
+						placeholder={placeholder}
+						act="edit-search"
+						role="omp.app.git.field"
+						on={false}
+					/>
+				);
 			}}
-			{() => model.search().error ? <text spans={[{ s: "error", t: model.search().error! }]} /> : null}
+			{() => (model.search().error ? <text spans={[{ s: "error", t: model.search().error! }]} /> : null)}
 			{() =>
 				model.state.clean ? (
 					<HeadView model={model} head={model.state.headCommit} onInteract={interact} />

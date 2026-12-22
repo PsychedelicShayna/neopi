@@ -6,9 +6,16 @@ import { mountLayer, type LayerTerminal } from "../../helpers/layer-terminal";
 
 const previous = getKeybindings();
 let layer: LayerTerminal | undefined;
-afterEach(() => { layer?.dispose(); setKeybindings(previous); });
+afterEach(() => {
+	layer?.dispose();
+	setKeybindings(previous);
+});
 function mount() {
-	const state = new LoginDialogState("test", () => {}, () => {});
+	const state = new LoginDialogState(
+		"test",
+		() => {},
+		() => {},
+	);
 	layer = mountLayer(() => LoginDialog({ state }));
 	return { state, dialog: layer };
 }
@@ -33,7 +40,13 @@ test("manual callback retry replaces the field and an old abort cannot settle th
 });
 
 test("printable remaps, Kitty text and Escape do not answer or cancel a masked prompt", async () => {
-	setKeybindings(KeybindingsManager.inMemory({ "app.interrupt": ["j", "ctrl+c"], "tui.input.submit": "s", "tui.editor.undo": "ctrl+z" }));
+	setKeybindings(
+		KeybindingsManager.inMemory({
+			"app.interrupt": ["j", "ctrl+c"],
+			"tui.input.submit": "s",
+			"tui.editor.undo": "ctrl+z",
+		}),
+	);
 	const { state, dialog } = mount();
 	const first = state.showPrompt({ message: "Secret:", secret: true });
 	dialog.term.type("j-secret-s");

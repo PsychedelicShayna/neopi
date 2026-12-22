@@ -96,7 +96,6 @@ function completeSkillTargets(install: boolean): NonNullable<SubcommandDef["getA
 		});
 }
 
-
 const USAGE = [
 	"Skill registry (skills.omp.sh) commands:",
 	"  /skills search <query>                        Search the registry",

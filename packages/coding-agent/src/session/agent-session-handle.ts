@@ -10,7 +10,15 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { RpcSessionControlState } from "../modes/rpc/rpc-types";
-import type { Effort, ImageContent, Model, ServiceTier, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type {
+	Effort,
+	ImageContent,
+	Model,
+	ServiceTier,
+	ServiceTierByFamily,
+	ToolResultMessage,
+	UsageReport,
+} from "@oh-my-pi/pi-ai";
 import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";

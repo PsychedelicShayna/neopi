@@ -927,7 +927,11 @@ export class UsageService implements UsageApi {
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
-		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, refreshNotBefore: priorEntry?.refreshNotBefore }, strict);
+		this.#deps.cache.set(
+			cacheKey,
+			{ value: merged, expiresAt, refreshNotBefore: priorEntry?.refreshNotBefore },
+			strict,
+		);
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return { status: "applied" };
 	}

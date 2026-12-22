@@ -51,7 +51,12 @@ export function CodexResetFireworks(props: CodexResetFireworksProps): JSXNode {
 			<text spans={[{ s: "mdLink", t: line }]} />
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />
-				<ActionButton id="close" label={t("tui.picker.close")} title={`${t("tui.picker.close")}  esc`} keys={["escape"]} />
+				<ActionButton
+					id="close"
+					label={t("tui.picker.close")}
+					title={`${t("tui.picker.close")}  esc`}
+					keys={["escape"]}
+				/>
 			</row>
 		</col>
 	);

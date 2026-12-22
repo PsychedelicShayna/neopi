@@ -86,7 +86,13 @@ class NativeHostPort {
  */
 type StorageListener = (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, area: string) => void;
 
-function runExtensionWorker(script: string, port: number, manifest: object, id: string, listeners: StorageListener[] = []): () => void {
+function runExtensionWorker(
+	script: string,
+	port: number,
+	manifest: object,
+	id: string,
+	listeners: StorageListener[] = [],
+): () => void {
 	const hosts: NativeHostPort[] = [];
 	const event = { addListener() {}, removeListener() {} };
 	// Only storage defaults and the runtime's identity/native link need real behavior; `inert` covers the rest.
@@ -256,7 +262,13 @@ describe("NeoPi browser-relay install", () => {
 		});
 		const listeners: StorageListener[] = [];
 		const files = await relayExtensionFiles(VERSION);
-		stopWorker = runExtensionWorker(files["background.js"], port, JSON.parse(files["manifest.json"]), extensionIdForPath(dir.join("extension")), listeners);
+		stopWorker = runExtensionWorker(
+			files["background.js"],
+			port,
+			JSON.parse(files["manifest.json"]),
+			extensionIdForPath(dir.join("extension")),
+			listeners,
+		);
 		await hello.promise;
 		const close = spyOn(NativeHostPort.prototype, "close");
 		for (const listener of listeners) {

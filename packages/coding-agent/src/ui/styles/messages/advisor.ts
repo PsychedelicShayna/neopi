@@ -57,9 +57,19 @@ function paintAdvisor(node: UiNode, cx: PaintContext): Block {
 	const inner = Math.max(1, cx.width - 2);
 	const blockers = notes.filter(note => note.severity === "blocker").length;
 	const meta = [`${notes.length} ${notes.length === 1 ? "note" : "notes"}`];
-	if (blockers > 0) meta.push(theme.fg("error", t("overlays.advisor_message.blocker_count", { blockers, plural: blockers === 1 ? "" : "s" })));
-	const color = severityColor(blockers > 0 ? "blocker" : notes.some(note => note.severity === "concern") ? "concern" : undefined);
-	const info = theme.symbols.symbol(color === "error" ? "status.error" : color === "warning" ? "status.warning" : "status.info");
+	if (blockers > 0)
+		meta.push(
+			theme.fg(
+				"error",
+				t("overlays.advisor_message.blocker_count", { blockers, plural: blockers === 1 ? "" : "s" }),
+			),
+		);
+	const color = severityColor(
+		blockers > 0 ? "blocker" : notes.some(note => note.severity === "concern") ? "concern" : undefined,
+	);
+	const info = theme.symbols.symbol(
+		color === "error" ? "status.error" : color === "warning" ? "status.warning" : "status.info",
+	);
 	const tag = theme.fg(color, theme.style("strong", t("overlays.advisor_message.advisor_tag", { info })));
 	const rows = [truncate(`${tag} ${theme.fg("dim", meta.join(" · "))}`, inner)];
 	const shown = term.expanded ? notes : notes.slice(0, COLLAPSED_ADVISOR_NOTES);
@@ -78,11 +88,13 @@ function paintAdvisor(node: UiNode, cx: PaintContext): Block {
 	const box = theme.symbols.box;
 	const rail = theme.fg(color, box.vertical);
 	const rule = box.horizontal.repeat(inner);
-	return { rows: [
-		theme.fg(color, box.topLeft + rule + box.topRight),
-		...rows.map(row => rail + padTo(row, inner) + rail),
-		theme.fg(color, box.bottomLeft + rule + box.bottomRight),
-	] };
+	return {
+		rows: [
+			theme.fg(color, box.topLeft + rule + box.topRight),
+			...rows.map(row => rail + padTo(row, inner) + rail),
+			theme.fg(color, box.bottomLeft + rule + box.bottomRight),
+		],
+	};
 }
 
 defineRolePainter("card", "omp.advisor", paintAdvisor);

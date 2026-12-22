@@ -207,8 +207,12 @@ function rightCells(cx: ComposerRowContext): number {
 /** The classic frame: rounded box, status in the top border, the last row merged into the bottom border. */
 const box: ComposerShape = {
 	id: "box",
-	get label() { return t("overlays.composer_shape_registry.box_label"); },
-	get description() { return t("overlays.composer_shape_registry.box_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.box_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.box_description");
+	},
 	statusAttachment: "top-border",
 	bottomBar: "none",
 	sideBorders: true,
@@ -247,8 +251,12 @@ const box: ComposerShape = {
 /** The status as a band above the input, the prompt as a corner gutter. */
 const band: ComposerShape = {
 	id: "band",
-	get label() { return t("overlays.composer_shape_registry.band_label"); },
-	get description() { return t("overlays.composer_shape_registry.band_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.band_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.band_description");
+	},
 	statusAttachment: "top-band",
 	bottomBar: "none",
 	sideBorders: false,
@@ -267,7 +275,9 @@ const band: ComposerShape = {
 const claude: ComposerShape = {
 	id: "claude",
 	label: "Claude Code",
-	get description() { return t("overlays.composer_shape_registry.claude_description"); },
+	get description() {
+		return t("overlays.composer_shape_registry.claude_description");
+	},
 	statusAttachment: "top-rule-chip",
 	bottomBar: "left",
 	sideBorders: false,
@@ -283,7 +293,9 @@ const claude: ComposerShape = {
 const pi: ComposerShape = {
 	id: "pi",
 	label: "Pi",
-	get description() { return t("overlays.composer_shape_registry.pi_description"); },
+	get description() {
+		return t("overlays.composer_shape_registry.pi_description");
+	},
 	bottomBar: "full",
 	sideBorders: false,
 	paddingX: 1,
@@ -296,8 +308,12 @@ const pi: ComposerShape = {
 /** No chrome, a `❯` prompt. */
 const borderless: ComposerShape = {
 	id: "borderless",
-	get label() { return t("overlays.composer_shape_registry.borderless_label"); },
-	get description() { return t("overlays.composer_shape_registry.borderless_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.borderless_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.borderless_description");
+	},
 	bottomBar: "full",
 	sideBorders: false,
 	gutter: "❯ ",
@@ -309,8 +325,12 @@ const borderless: ComposerShape = {
 /** One rule above (status docked on it), a `❯` prompt. */
 const rule: ComposerShape = {
 	id: "rule",
-	get label() { return t("overlays.composer_shape_registry.rule_label"); },
-	get description() { return t("overlays.composer_shape_registry.rule_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.rule_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.rule_description");
+	},
 	statusAttachment: "top-rule-chip",
 	bottomBar: "left",
 	bottomBarGap: true,
@@ -325,8 +345,12 @@ const rule: ComposerShape = {
 /** A filled field between accent caps. */
 const field: ComposerShape = {
 	id: "field",
-	get label() { return t("overlays.composer_shape_registry.field_label"); },
-	get description() { return t("overlays.composer_shape_registry.field_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.field_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.field_description");
+	},
 	bottomBar: "full",
 	bottomBarGap: true,
 	filled: true,
@@ -344,8 +368,12 @@ const field: ComposerShape = {
 /** A filled surface behind an accent rail. */
 const rail: ComposerShape = {
 	id: "rail",
-	get label() { return t("overlays.composer_shape_registry.rail_label"); },
-	get description() { return t("overlays.composer_shape_registry.rail_description"); },
+	get label() {
+		return t("overlays.composer_shape_registry.rail_label");
+	},
+	get description() {
+		return t("overlays.composer_shape_registry.rail_description");
+	},
 	bottomBar: "full",
 	bottomBarGap: true,
 	filled: true,

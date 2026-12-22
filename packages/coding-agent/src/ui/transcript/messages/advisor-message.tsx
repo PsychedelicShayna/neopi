@@ -34,17 +34,35 @@ const RANK_LOOK: Readonly<Record<Rank, { tone: TspTone; icon: string; label: str
 	blocker: {
 		tone: "error",
 		icon: "octagon-alert",
-		get label() { return t("overlays.advisor_message.blocker"); },
+		get label() {
+			return t("overlays.advisor_message.blocker");
+		},
 		style: "error strong",
 	},
 	concern: {
 		tone: "warning",
 		icon: "warn",
-		get label() { return t("overlays.advisor_message.concern"); },
+		get label() {
+			return t("overlays.advisor_message.concern");
+		},
 		style: "warning strong",
 	},
-	nit: { tone: "neutral", icon: "lightbulb", get label() { return t("overlays.advisor_message.nit"); }, style: "strong" },
-	note: { tone: "neutral", icon: "info", get label() { return t("overlays.advisor_message.note"); }, style: "strong" },
+	nit: {
+		tone: "neutral",
+		icon: "lightbulb",
+		get label() {
+			return t("overlays.advisor_message.nit");
+		},
+		style: "strong",
+	},
+	note: {
+		tone: "neutral",
+		icon: "info",
+		get label() {
+			return t("overlays.advisor_message.note");
+		},
+		style: "strong",
+	},
 };
 
 const rankOf = (note: AdvisorNote): Rank => note.severity ?? "note";
@@ -107,7 +125,10 @@ export function AdvisorMessage(props: {
 			<row key="head" gap="sm" align="center" role="omp.advisor.head">
 				<icon name={look.icon} tone={look.tone} />
 				<text spans={tally(notes)} grow={1} />
-				<text role="omp.advisor.source" spans={[{ t: sources.size === 1 && sole ? sole : t("settings.group.advisor"), s: "dim" }]} />
+				<text
+					role="omp.advisor.source"
+					spans={[{ t: sources.size === 1 && sole ? sole : t("settings.group.advisor"), s: "dim" }]}
+				/>
 			</row>
 			{notes.map((note, index) => {
 				if (notes.length === 1) {

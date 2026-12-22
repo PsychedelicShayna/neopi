@@ -3393,7 +3393,13 @@ export class SessionTools {
 		if (!rebuild) return this.#baseSystemPrompt;
 		const candidate = this.#derivePromptSurface();
 		const built = await this.#promptSurfaceScope.run(candidate, () =>
-			rebuild(this.getActiveToolNames(), this.#toolRegistry, this.#toolCommands, candidate.hiddenSkillNames, personality),
+			rebuild(
+				this.getActiveToolNames(),
+				this.#toolRegistry,
+				this.#toolCommands,
+				candidate.hiddenSkillNames,
+				personality,
+			),
 		);
 		return built.systemPrompt;
 	}

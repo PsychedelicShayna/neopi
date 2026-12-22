@@ -79,9 +79,14 @@ function setupChainSubmit(ctx: InteractiveModeContext) {
 		shell: { focused: () => editor.field, overlays: { open: () => false } },
 		replMode: { active: false },
 		sidePanel: { docked: false, fullscreenActive: false },
-		setChainProgress: (progress: ChainProgress | undefined) => hud.chain.set(progress && {
-			progress, skip: bindings.keysFor("app.chain.skipStep")[0], cancel: bindings.keysFor("app.interrupt")[0],
-		}),
+		setChainProgress: (progress: ChainProgress | undefined) =>
+			hud.chain.set(
+				progress && {
+					progress,
+					skip: bindings.keysFor("app.chain.skipStep")[0],
+					cancel: bindings.keysFor("app.interrupt")[0],
+				},
+			),
 		cancelAsk: () => false,
 		dictationSpaceHold: () => undefined,
 		syncIdleMaintenanceView: vi.fn(),
@@ -105,7 +110,10 @@ function setupChainSubmit(ctx: InteractiveModeContext) {
 
 function chainView(hud: ProgressHudModel) {
 	const term = createTestTerminal(() => ({ main: ProgressHud({ model: hud }) }), {
-		columns: 120, rows: 6, theme: currentTheme(), now: performance.timeOrigin + performance.now(),
+		columns: 120,
+		rows: 6,
+		theme: currentTheme(),
+		now: performance.timeOrigin + performance.now(),
 	});
 	return {
 		ansi(width = 120) {
@@ -113,7 +121,10 @@ function chainView(hud: ProgressHudModel) {
 			return term.screen().join(" ").replace(/\s+/g, " ").trim();
 		},
 		native() {
-			const row = term.surface.main()[0]?.children().find(node => node.key() === "chain");
+			const row = term.surface
+				.main()[0]
+				?.children()
+				.find(node => node.key() === "chain");
 			if (!row) return undefined;
 			const wire = describeTree(row, staticEnvironment(currentTheme())) as {
 				c: { k: string; p: { spans?: { t: string }[]; age?: number; format?: string } }[];
@@ -122,7 +133,9 @@ function chainView(hud: ProgressHudModel) {
 			return wire.c[0]?.p.spans?.map(span => span.t).join("");
 		},
 		tick: (ms: number) => term.tick(ms),
-		[Symbol.dispose]() { term.dispose(); },
+		[Symbol.dispose]() {
+			term.dispose();
+		},
 	};
 }
 
@@ -298,7 +311,11 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
 	});
 	it("warns on an unknown slash command before allowing an intentional second submit", async () => {
-		const { ctx, editor, session: { prompt } } = makeCtx(true);
+		const {
+			ctx,
+			editor,
+			session: { prompt },
+		} = makeCtx(true);
 		editor.setText("/reename session");
 
 		await submitDraft(editor, "/reename session");
@@ -320,7 +337,12 @@ describe("input controller — slash command history (#3148)", () => {
 			const previous = getLocale();
 			setLocale("en");
 			try {
-				const { ctx, controller, editor, session: { prompt } } = makeCtx(true);
+				const {
+					ctx,
+					controller,
+					editor,
+					session: { prompt },
+				} = makeCtx(true);
 				if (key === "enter") {
 					await submitDraft(editor, "/idioma es");
 				} else {
@@ -339,7 +361,11 @@ describe("input controller — slash command history (#3148)", () => {
 		},
 	);
 	it("expires unknown-command confirmation after a handled built-in", async () => {
-		const { ctx, editor, session: { prompt } } = makeCtx(true);
+		const {
+			ctx,
+			editor,
+			session: { prompt },
+		} = makeCtx(true);
 
 		await submitDraft(editor, "/typo");
 		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
@@ -351,7 +377,12 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(editor.text()).toBe("/typo");
 	});
 	it("keeps a newer composer draft when an asynchronous input hook triggers the warning", async () => {
-		const { ctx, editor, addToHistory, session: { prompt } } = makeCtx();
+		const {
+			ctx,
+			editor,
+			addToHistory,
+			session: { prompt },
+		} = makeCtx();
 		const gate = Promise.withResolvers<{ handled: false }>();
 		Object.assign(ctx.session, {
 			extensionRunner: {
@@ -373,7 +404,11 @@ describe("input controller — slash command history (#3148)", () => {
 	it("keeps the Alt+C chain request when an unknown command needs confirmation", async () => {
 		const discovery = vi.spyOn(chainConfig, "discoverChains").mockResolvedValue({ chains: [], warnings: [] });
 		try {
-			const { ctx, editor, session: { prompt } } = makeCtx();
+			const {
+				ctx,
+				editor,
+				session: { prompt },
+			} = makeCtx();
 			const chain = setupChainSubmit(ctx);
 
 			await chain.submit("/typo");
@@ -517,7 +552,12 @@ describe("input controller — post-processing chain controls (#629)", () => {
 			await Settings.init({ inMemory: true });
 			cfgChainingActive.set(Settings.instance, "rewrite");
 			registerMockApi(source);
-			const { ctx, editor, onInput: onInputCallback, session: { prompt } } = makeCtx();
+			const {
+				ctx,
+				editor,
+				onInput: onInputCallback,
+				session: { prompt },
+			} = makeCtx();
 			Object.assign(ctx, { settings: Settings.instance });
 			Object.assign(ctx.session, {
 				modelRegistry: { getAvailable: () => stages.map(stage => stage.model), resolver: () => "test-key" },

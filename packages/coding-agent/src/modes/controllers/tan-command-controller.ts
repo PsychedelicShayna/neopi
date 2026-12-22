@@ -143,7 +143,15 @@ export class TanCommandController {
 	constructor(
 		private readonly ctx: Pick<
 			InteractiveModeContext,
-			"session" | "sessionManager" | "settings" | "mcpManager" | "showStatus" | "showError" | "eventBus" | "subagentEventBus" | "dispatchTangent"
+			| "session"
+			| "sessionManager"
+			| "settings"
+			| "mcpManager"
+			| "showStatus"
+			| "showError"
+			| "eventBus"
+			| "subagentEventBus"
+			| "dispatchTangent"
 		>,
 	) {}
 

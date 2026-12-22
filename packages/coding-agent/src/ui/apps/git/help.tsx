@@ -94,11 +94,21 @@ function shortcutGroups(): typeof GROUPS {
 }
 
 /** Keys that close the sheet. */
-const CLOSE_KEYS: Readonly<Record<string, true>> = { "ctrl+c": true, left: true, "?": true, "shift+/": true, escape: true, q: true };
+const CLOSE_KEYS: Readonly<Record<string, true>> = {
+	"ctrl+c": true,
+	left: true,
+	"?": true,
+	"shift+/": true,
+	escape: true,
+	q: true,
+};
 
 /** Whether `key` closes the help sheet (`?`, escape, `q`). */
 export function closesGitHelp(key: KeyEvent): boolean {
-	return key.kind !== "release" && (CLOSE_KEYS[key.id] === true || key.text === "?" || (getMenuSearchVimMode() && key.id === "h"));
+	return (
+		key.kind !== "release" &&
+		(CLOSE_KEYS[key.id] === true || key.text === "?" || (getMenuSearchVimMode() && key.id === "h"))
+	);
 }
 
 /**
@@ -107,7 +117,13 @@ export function closesGitHelp(key: KeyEvent): boolean {
  */
 export function gitHelpSheet(native: boolean, columns: Accessor<number>): SheetAttributes {
 	return native
-		? { anchor: "center", size: "lg", modal: true, role: "omp.overlay.hotkeys", head: t("cli.commands.git.shortcuts") }
+		? {
+				anchor: "center",
+				size: "lg",
+				modal: true,
+				role: "omp.overlay.hotkeys",
+				head: t("cli.commands.git.shortcuts"),
+			}
 		: {
 				anchor: "center",
 				modal: true,
@@ -150,38 +166,55 @@ export function GitHelp(props: GitHelpProps): JSXNode {
 				if (key.kind === "release") return false;
 				const action = keys.read(key);
 				if (action === "pending") return true;
-				if (closesGitHelp(key) || action?.kind === "cancel" || (action?.kind === "horizontal" && action.delta < 0)) {
+				if (
+					closesGitHelp(key) ||
+					action?.kind === "cancel" ||
+					(action?.kind === "horizontal" && action.delta < 0)
+				) {
 					props.onClose();
 					return true;
 				}
 				const by = action && menuScrollBy(action);
 				if (by) scroll.update(previous => ({ by, n: (previous?.n ?? 0) + 1 }));
 				if (action?.kind === "boundary") offset.set(action.edge === "first" ? 0 : limit);
-				else if (action?.kind === "move" || action?.kind === "scroll" || action?.kind === "page" || action?.kind === "halfPage") {
-					const step = action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1;
+				else if (
+					action?.kind === "move" ||
+					action?.kind === "scroll" ||
+					action?.kind === "page" ||
+					action?.kind === "halfPage"
+				) {
+					const step =
+						action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1;
 					offset.update(top => Math.max(0, Math.min(limit, Math.min(limit, top) + action.delta * step)));
 				}
 				return true;
 			}}
 		>
-			{() => shortcutGroups().map(group => (
-				<section key={group.title} head={t(group.title)} role="omp.hotkeys.group">
-					<table
-						role="omp.hotkeys.table"
-						cols={[
-							{ id: "keys", head: t("cli.commands.git.help.keys") },
-							{ id: "does", head: t("cli.commands.git.help.action"), grow: 1 },
-						]}
-						rows={group.rows.map((row, index) => ({
-							id: String(index),
-							cells: { keys: keySpans(row.keys), does: t(row.label) },
-						}))}
-					/>
-				</section>
-			))}
+			{() =>
+				shortcutGroups().map(group => (
+					<section key={group.title} head={t(group.title)} role="omp.hotkeys.group">
+						<table
+							role="omp.hotkeys.table"
+							cols={[
+								{ id: "keys", head: t("cli.commands.git.help.keys") },
+								{ id: "does", head: t("cli.commands.git.help.action"), grow: 1 },
+							]}
+							rows={group.rows.map((row, index) => ({
+								id: String(index),
+								cells: { keys: keySpans(row.keys), does: t(row.label) },
+							}))}
+						/>
+					</section>
+				))
+			}
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />
-				<ActionButton id="close" label={t("cli.commands.git.close")} title={t("cli.commands.git.tooltip.close", { key: formatKeyHint("escape") })} keys={["escape"]} />
+				<ActionButton
+					id="close"
+					label={t("cli.commands.git.close")}
+					title={t("cli.commands.git.tooltip.close", { key: formatKeyHint("escape") })}
+					keys={["escape"]}
+				/>
 			</row>
 		</col>
 	);

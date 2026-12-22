@@ -9,11 +9,19 @@ export interface AdvisorConfigFile {
 	doc: WatchdogConfigDoc;
 }
 
-export interface AdvisorScopeCallbacks extends Omit<AdvisorConfigCallbacks, "save" | "generate" | "copyAdvisor" | "editActivationSet" | "openConfigFile"> {
+export interface AdvisorScopeCallbacks extends Omit<
+	AdvisorConfigCallbacks,
+	"save" | "generate" | "copyAdvisor" | "editActivationSet" | "openConfigFile"
+> {
 	assertTarget(): void;
 	refreshRoster?(): Promise<void>;
 	author: Pick<AuthorGenerationDeps, "models" | "preview" | "memory" | "formatSelector">;
-	generateAdvisor(bases: readonly AdvisorConfig[], comment: string, signal: AbortSignal, target: AuthorTarget): Promise<AdvisorConfig>;
+	generateAdvisor(
+		bases: readonly AdvisorConfig[],
+		comment: string,
+		signal: AbortSignal,
+		target: AuthorTarget,
+	): Promise<AdvisorConfig>;
 	apply(): Promise<void>;
 	loadFile: (path: string) => Promise<WatchdogConfigDoc>;
 	saveFile: (path: string, doc: WatchdogConfigDoc, options?: { advisorField: "enabled" | "id" }) => Promise<void>;

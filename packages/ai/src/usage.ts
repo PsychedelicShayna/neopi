@@ -6,7 +6,16 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { FetchImpl, Provider, ServiceTier } from "./types";
-export type UsageUnit = "percent" | "tokens" | "images" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
+export type UsageUnit =
+	| "percent"
+	| "tokens"
+	| "images"
+	| "requests"
+	| "credits"
+	| "usd"
+	| "minutes"
+	| "bytes"
+	| "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 

@@ -219,7 +219,9 @@ export const CONSOLE_SHEET: SheetAttributes = {
 	role: "omp.overlay.console",
 	anchor: "bottom",
 	size: "full",
-	get head() { return t("tools.bash_interactive.console"); },
+	get head() {
+		return t("tools.bash_interactive.console");
+	},
 };
 
 /** The console view (its host keeps the model {@link PtyConsoleModel.fit fitted} to the terminal). */

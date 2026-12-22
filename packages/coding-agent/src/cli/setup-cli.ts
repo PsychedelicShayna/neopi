@@ -97,7 +97,9 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (!check.pythonPath) {
-		console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_not_found")}`));
+		console.error(
+			chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_not_found")}`),
+		);
 		console.error(chalk.dim(t("cli.commands.setup.python_install_hint")));
 		process.exit(1);
 	}
@@ -108,11 +110,17 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (check.available) {
-		console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.python_ready")}`));
+		console.log(
+			chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.python_ready")}`),
+		);
 		return;
 	}
 
-	console.error(chalk.red(`\n${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_interpreter_failed")}`));
+	console.error(
+		chalk.red(
+			`\n${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.setup.python_interpreter_failed")}`,
+		),
+	);
 	process.exit(1);
 }
 
@@ -253,7 +261,11 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		}
 		const model = t(component.labelKey);
 		if (await component.isReady()) {
-			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.component_ready", { model })}`));
+			console.log(
+				chalk.green(
+					`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.component_ready", { model })}`,
+				),
+			);
 			continue;
 		}
 		console.log(chalk.dim(t("cli.commands.setup.preparing_component", { model })));
@@ -271,6 +283,8 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		}
 	}
 
-	console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.speech_ready")}`));
+	console.log(
+		chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.speech_ready")}`),
+	);
 	console.log(chalk.dim(t("cli.commands.setup.speech_hint", { key: formatKeyHint("space") })));
 }

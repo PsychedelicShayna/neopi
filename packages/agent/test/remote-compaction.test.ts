@@ -2547,7 +2547,6 @@ describe("compact() remote compaction", () => {
 		},
 	);
 
-
 	test("retains custom turns the host marks as user-written in V2 replacement history", async () => {
 		const iso = (n: number) => new Date(n).toISOString();
 		const preparation = v2Preparation({

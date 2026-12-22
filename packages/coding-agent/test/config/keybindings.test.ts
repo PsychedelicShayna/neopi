@@ -13,7 +13,12 @@ import {
 	KeybindingsManager,
 	setKeybindings,
 } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
-import { appFollowUpKeys, appToolsExpandKeys, matchesAnyKey, matchesAppInterrupt } from "@oh-my-pi/pi-coding-agent/config/keybindings/matchers";
+import {
+	appFollowUpKeys,
+	appToolsExpandKeys,
+	matchesAnyKey,
+	matchesAppInterrupt,
+} from "@oh-my-pi/pi-coding-agent/config/keybindings/matchers";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import {

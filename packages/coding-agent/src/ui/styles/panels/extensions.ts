@@ -26,11 +26,7 @@ import type { MCPConnectionHealth } from "../../../extensibility/inventory/mcp-r
 import { snapshotMcpRuntime } from "../../../extensibility/inventory/mcp-runtime";
 import { type Extension, type ExtensionState, isShadowedExtension } from "../../../extensibility/inventory/types";
 import type { ExtensionDashboardModel } from "../../overlays/panels/extensions-dashboard-model";
-import {
-	clampOffset,
-	type ExtensionListModel,
-	type ListRow,
-} from "../../overlays/panels/extension-list-model";
+import { clampOffset, type ExtensionListModel, type ListRow } from "../../overlays/panels/extension-list-model";
 import type { ExtensionInspectorModel } from "../../overlays/panels/extension-inspector-model";
 import {
 	CATALOG_ITEMS,
@@ -304,7 +300,11 @@ function kindRows(
 	expandKey: string,
 	tools: ToolSnapshot | undefined,
 ): KindRows {
-	const more = (hidden: number) => theme.fg("dim", t("overlays.inspector_panel.more_expand_indented", { hidden: String(hidden), expandKeyHint: expandKey }));
+	const more = (hidden: number) =>
+		theme.fg(
+			"dim",
+			t("overlays.inspector_panel.more_expand_indented", { hidden: String(hidden), expandKeyHint: expandKey }),
+		);
 	const home = os.homedir();
 	switch (ext.kind) {
 		case "mcp": {
@@ -312,7 +312,14 @@ function kindRows(
 			if (shadowed) {
 				const config: string[] = [];
 				if (isDiscoveredMcpServer(ext.raw) && ext.raw.command)
-					labeled(config, theme, t("overlays.inspector_panel.command"), shortenPath(ext.raw.command, home), width, "success");
+					labeled(
+						config,
+						theme,
+						t("overlays.inspector_panel.command"),
+						shortenPath(ext.raw.command, home),
+						width,
+						"success",
+					);
 				if (config.length > 0) config.push("");
 				return { surface: [], contents: [], config };
 			}
@@ -337,7 +344,11 @@ function kindRows(
 				let collapsed = false;
 				for (const tool of shown) collapsed = catalogEntry(body, theme, inspector, tool, width) || collapsed;
 				if (hidden > 0) body.push(more(hidden), "");
-				else if (collapsed) body.push(theme.fg("dim", t("overlays.inspector_panel.args_expand_indented", { expandKeyHint: expandKey })), "");
+				else if (collapsed)
+					body.push(
+						theme.fg("dim", t("overlays.inspector_panel.args_expand_indented", { expandKeyHint: expandKey })),
+						"",
+					);
 				contents.push(...section(theme, t("settings.tab.tools.label"), body, width));
 			}
 			for (const [head, entries] of [
@@ -353,10 +364,26 @@ function kindRows(
 				contents.push(...section(theme, head, body, width));
 			}
 			const config: string[] = [];
-			if (snap?.command) labeled(config, theme, t("overlays.inspector_panel.command"), shortenPath(snap.command, home), width, "success");
+			if (snap?.command)
+				labeled(
+					config,
+					theme,
+					t("overlays.inspector_panel.command"),
+					shortenPath(snap.command, home),
+					width,
+					"success",
+				);
 			if (snap?.url) labeled(config, theme, "URL", snap.url, width, "success");
 			if (snap?.args?.length) labeled(config, theme, t("tools.common.args"), snap.args.join(" "), width, "dim");
-			if (snap && snap.envCount > 0) labeled(config, theme, t("overlays.inspector_panel.env_vars"), t("overlays.inspector_panel.defined_count", { envCount: String(snap.envCount) }), width, "dim");
+			if (snap && snap.envCount > 0)
+				labeled(
+					config,
+					theme,
+					t("overlays.inspector_panel.env_vars"),
+					t("overlays.inspector_panel.defined_count", { envCount: String(snap.envCount) }),
+					width,
+					"dim",
+				);
 			if (config.length > 0) config.push("");
 			return {
 				title: snap?.title,
@@ -384,7 +411,11 @@ function kindRows(
 							{ name: tool.name, title: tool.label, description: tool.description, parameters: tool.parameters },
 							width,
 						) || collapsed;
-				if (collapsed) body.push(theme.fg("dim", t("overlays.inspector_panel.args_expand_indented", { expandKeyHint: expandKey })), "");
+				if (collapsed)
+					body.push(
+						theme.fg("dim", t("overlays.inspector_panel.args_expand_indented", { expandKeyHint: expandKey })),
+						"",
+					);
 				return {
 					description: data.description,
 					surface: section(theme, t("settings.tab.tools.label"), body, width),
@@ -413,9 +444,25 @@ function kindRows(
 				const hidden = items.length - shown.length;
 				const indent = " ".repeat(13);
 				if (hidden > 0) {
-					labeled(body, theme, label, t("overlays.inspector_panel.pattern_count", { length: String(items.length) }), width, "dim");
+					labeled(
+						body,
+						theme,
+						label,
+						t("overlays.inspector_panel.pattern_count", { length: String(items.length) }),
+						width,
+						"dim",
+					);
 					for (const item of shown) wrapped(body, item, width, indent);
-					body.push(theme.fg("dim", t("overlays.inspector_panel.more_expand_indent", { indent, hidden: String(hidden), expandKeyHint: expandKey })));
+					body.push(
+						theme.fg(
+							"dim",
+							t("overlays.inspector_panel.more_expand_indent", {
+								indent,
+								hidden: String(hidden),
+								expandKeyHint: expandKey,
+							}),
+						),
+					);
 					return;
 				}
 				labeled(body, theme, label, shown[0] ?? "", width);
@@ -500,7 +547,13 @@ function kindRows(
 				description: ext.description,
 				surface: [],
 				contents: [],
-				preview: { heading: ext.kind === "prompt" ? t("settings.option.loop.mode.prompt.label") : t("overlays.inspector_panel.preview"), text: contentData(ext).content },
+				preview: {
+					heading:
+						ext.kind === "prompt"
+							? t("settings.option.loop.mode.prompt.label")
+							: t("overlays.inspector_panel.preview"),
+					text: contentData(ext).content,
+				},
 				config: [],
 			};
 		case "instruction": {
@@ -523,7 +576,14 @@ function kindRows(
 		default:
 			return {
 				description: ext.description,
-				surface: ext.trigger ? section(theme, t("overlays.inspector_panel.trigger"), [`  ${theme.fg("accent", ext.trigger)}`, ""], width) : [],
+				surface: ext.trigger
+					? section(
+							theme,
+							t("overlays.inspector_panel.trigger"),
+							[`  ${theme.fg("accent", ext.trigger)}`, ""],
+							width,
+						)
+					: [],
 				contents: [],
 				config: [],
 			};
@@ -540,7 +600,11 @@ export function inspectorRows(
 	tools = snapshotTools(inspector.toolSource),
 ): string[] {
 	const ext = inspector.extension;
-	if (!ext) return [theme.fg("muted", t("overlays.inspector_panel.select_extension")), theme.fg("dim", t("overlays.inspector_panel.view_details"))];
+	if (!ext)
+		return [
+			theme.fg("muted", t("overlays.inspector_panel.select_extension")),
+			theme.fg("dim", t("overlays.inspector_panel.view_details")),
+		];
 	const lines: string[] = [];
 	const kind = kindRows(inspector, ext, width, theme, expandKey, tools);
 	const name = sanitizeDisplayLine(ext.displayName);
@@ -565,13 +629,35 @@ export function inspectorRows(
 		else
 			lines.push(
 				...rows.slice(0, DESCRIPTION_LINES),
-				theme.fg("dim", t("overlays.inspector_panel.more_expand_indented", { hidden: String(rows.length - DESCRIPTION_LINES), expandKeyHint: expandKey })),
+				theme.fg(
+					"dim",
+					t("overlays.inspector_panel.more_expand_indented", {
+						hidden: String(rows.length - DESCRIPTION_LINES),
+						expandKeyHint: expandKey,
+					}),
+				),
 			);
 		lines.push("");
 	}
 	lines.push(theme.fg("muted", t("overlays.inspector_panel.origin_label")));
-	const level = ext.source.level === "user" ? t("overlays.inspector_panel.source_user") : ext.source.level === "project" ? t("overlays.inspector_panel.source_project") : t("overlays.inspector_panel.source_native");
-	wrapped(lines, theme.style("em", t("overlays.inspector_panel.origin_provider", { providerName: sanitizeDisplayText(ext.source.providerName), levelLabel: level })), width, "  ");
+	const level =
+		ext.source.level === "user"
+			? t("overlays.inspector_panel.source_user")
+			: ext.source.level === "project"
+				? t("overlays.inspector_panel.source_project")
+				: t("overlays.inspector_panel.source_native");
+	wrapped(
+		lines,
+		theme.style(
+			"em",
+			t("overlays.inspector_panel.origin_provider", {
+				providerName: sanitizeDisplayText(ext.source.providerName),
+				levelLabel: level,
+			}),
+		),
+		width,
+		"  ",
+	);
 	wrapped(lines, theme.fg("dim", sanitizeDisplayText(shortenPath(ext.path, os.homedir()))), width, "  ");
 	lines.push("", ...kind.surface, ...kind.contents);
 	if (kind.preview) {
@@ -589,7 +675,13 @@ export function inspectorRows(
 				const shown = Math.max(1, budget - 1);
 				body.push(
 					...rows.slice(0, shown),
-					theme.fg("dim", t("overlays.inspector_panel.more_expand_indented", { hidden: String(rows.length - shown), expandKeyHint: expandKey })),
+					theme.fg(
+						"dim",
+						t("overlays.inspector_panel.more_expand_indented", {
+							hidden: String(rows.length - shown),
+							expandKeyHint: expandKey,
+						}),
+					),
 				);
 			}
 		}
@@ -600,7 +692,6 @@ export function inspectorRows(
 }
 
 // ─── Dashboard ──────────────────────────────────────────────────────────────
-
 
 /** Where the dashboard's parts sit at a width. */
 export interface DashboardLayout {

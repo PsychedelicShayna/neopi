@@ -104,7 +104,7 @@ export interface SidePanelHost {
 }
 
 type SidePanelDock = Omit<SideDock, "node">;
-const layoutSize = (value: number) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+const layoutSize = (value: number) => (Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0);
 /** Content width reserved for the chat column while docked. */
 const CHAT_MIN_WIDTH = 60;
 /** Columns the composer's ` │ ` divider occupies. */
@@ -154,21 +154,37 @@ export class SidePanelController {
 				const docked = this.docked;
 				if (!docked && host.shell.focused() === this.#panel.node) untrack(() => this.#releaseDockFocus());
 			});
-			return () => { off(); dispose(); };
+			return () => {
+				off();
+				dispose();
+			};
 		});
 	}
 
-	get view(): SidePanelView { return cfgSidebarView.get(this.#host.settings); }
-	get dockedView(): SidePanelView | undefined { this.#revision(); return this.docked ? this.view : undefined; }
+	get view(): SidePanelView {
+		return cfgSidebarView.get(this.#host.settings);
+	}
+	get dockedView(): SidePanelView | undefined {
+		this.#revision();
+		return this.docked ? this.view : undefined;
+	}
 	get docked(): boolean {
 		const { shell } = this.#host;
 		const dock = shell.sideDock();
 		return !!dock && !shell.native() && !!measureSideDock(dock, shell.size().columns);
 	}
-	get visible(): boolean { return this.fullscreenOpen || this.docked; }
-	get active(): boolean { return this.fullscreenActive || this.#host.shell.focused() === this.#panel.node; }
-	get fullscreenOpen(): boolean { return !!this.#fullscreen; }
-	get fullscreenActive(): boolean { return !!this.#fullscreen && this.#host.shell.overlays.top() === this.#fullscreen; }
+	get visible(): boolean {
+		return this.fullscreenOpen || this.docked;
+	}
+	get active(): boolean {
+		return this.fullscreenActive || this.#host.shell.focused() === this.#panel.node;
+	}
+	get fullscreenOpen(): boolean {
+		return !!this.#fullscreen;
+	}
+	get fullscreenActive(): boolean {
+		return !!this.#fullscreen && this.#host.shell.overlays.top() === this.#fullscreen;
+	}
 
 	#shouldDock(): boolean {
 		const { shell } = this.#host;
@@ -178,11 +194,17 @@ export class SidePanelController {
 	applySettings(): void {
 		this.#mountActiveView();
 		const { shell, settings } = this.#host;
-		shell.sideDock.set(cfgSidebarEnabled.get(settings) && !this.fullscreenOpen ? { ...this.#resolveDock(), node: this.#panel.node } : undefined);
+		shell.sideDock.set(
+			cfgSidebarEnabled.get(settings) && !this.fullscreenOpen
+				? { ...this.#resolveDock(), node: this.#panel.node }
+				: undefined,
+		);
 		this.invalidate();
 	}
 
-	invalidate(): void { this.#revision.set(this.#revision.peek() + 1); }
+	invalidate(): void {
+		this.#revision.set(this.#revision.peek() + 1);
+	}
 
 	registerView(view: SidePanelView, section: SidePanelViewSection): void {
 		const previous = this.#views.get(view);
@@ -260,7 +282,9 @@ export class SidePanelController {
 		this.applySettings();
 	}
 
-	closeFullscreen(): void { this.#fullscreen?.close(); }
+	closeFullscreen(): void {
+		this.#fullscreen?.close();
+	}
 
 	/** `q`: close the panel (dock or fullscreen form) and return focus to the transcript. */
 	close(): void {
@@ -314,7 +338,6 @@ export class SidePanelController {
 		this.#mountActiveView();
 	}
 
-
 	scrollBy(delta: number): void {
 		this.#top = Math.max(0, Math.min(this.#max, this.#top + delta));
 		this.invalidate();
@@ -329,13 +352,18 @@ export class SidePanelController {
 		const view = this.#mounted;
 		if (this.#help || data.text === "?" || data.id === "?") {
 			const nav = this.#keys.read(data);
-			if (data.text === "?" || data.id === "?" || (nav && nav !== "pending" && (nav.kind === "cancel" || nav.kind === "confirm"))) {
+			if (
+				data.text === "?" ||
+				data.id === "?" ||
+				(nav && nav !== "pending" && (nav.kind === "cancel" || nav.kind === "confirm"))
+			) {
 				this.#help = !this.#help;
 				this.#helpTop = 0;
 			} else if (nav && nav !== "pending") {
 				if (nav.kind === "boundary") this.#helpTop = nav.edge === "first" ? 0 : this.#helpMax;
 				if (nav.kind === "move" || nav.kind === "scroll") this.#helpTop += nav.delta;
-				if (nav.kind === "page" || nav.kind === "halfPage") this.#helpTop += nav.delta * Math.max(1, Math.floor(this.#helpHeight / (nav.kind === "page" ? 1 : 2)));
+				if (nav.kind === "page" || nav.kind === "halfPage")
+					this.#helpTop += nav.delta * Math.max(1, Math.floor(this.#helpHeight / (nav.kind === "page" ? 1 : 2)));
 			}
 			this.invalidate();
 			return true;
@@ -348,31 +376,54 @@ export class SidePanelController {
 			if (first === undefined) this.#percentChord.start(digit);
 			else {
 				view?.clearSelection?.();
-				this.#top = Math.round(this.#max * (first * 10 + digit) / 100);
+				this.#top = Math.round((this.#max * (first * 10 + digit)) / 100);
 				this.invalidate();
 			}
 			return true;
 		}
-		if (data.id === "q") { this.close(); return true; }
+		if (data.id === "q") {
+			this.close();
+			return true;
+		}
 		const action = view?.actions?.().find(candidate => candidate.key === data.id);
-		if (action) { this.#keys.reset(); action.run(); return true; }
+		if (action) {
+			this.#keys.reset();
+			action.run();
+			return true;
+		}
 		const nav = this.#keys.read(data);
 		if (!nav || nav === "pending") return true;
 		switch (nav.kind) {
-			case "cancel": this.focusTranscript(); break;
-			case "move": if (!view?.moveSelection?.(nav.delta)) this.scrollBy(nav.delta); break;
-			case "boundary": if (!view?.selectEdge?.(nav.edge)) this.scrollBy(nav.edge === "first" ? -this.#max : this.#max); break;
-			case "scroll": this.scrollBy(nav.delta); break;
+			case "cancel":
+				this.focusTranscript();
+				break;
+			case "move":
+				if (!view?.moveSelection?.(nav.delta)) this.scrollBy(nav.delta);
+				break;
+			case "boundary":
+				if (!view?.selectEdge?.(nav.edge)) this.scrollBy(nav.edge === "first" ? -this.#max : this.#max);
+				break;
+			case "scroll":
+				this.scrollBy(nav.delta);
+				break;
 			case "page":
 			case "halfPage": {
 				const divisor = nav.kind === "page" ? 1 : 2;
 				const items = Math.max(1, Math.floor(this.#visibleItems / divisor));
-				if (!view?.moveSelection?.(nav.delta * items)) this.scrollBy(nav.delta * Math.max(1, Math.floor(this.#height / divisor)));
+				if (!view?.moveSelection?.(nav.delta * items))
+					this.scrollBy(nav.delta * Math.max(1, Math.floor(this.#height / divisor)));
 				break;
 			}
-			case "horizontal": if (nav.delta < 0) this.focusTranscript(); else view?.expand?.(); break;
-			case "confirm": view?.expand?.(); break;
-			case "context": this.cycleView(nav.delta); break;
+			case "horizontal":
+				if (nav.delta < 0) this.focusTranscript();
+				else view?.expand?.();
+				break;
+			case "confirm":
+				view?.expand?.();
+				break;
+			case "context":
+				this.cycleView(nav.delta);
+				break;
 		}
 		return true;
 	}
@@ -392,15 +443,21 @@ export class SidePanelController {
 			this.#popupStart = popup?.firstRow ?? 0;
 			this.#popupRows = popup?.rows.length ?? 0;
 			this.#popupWidth = width;
-			const lines = popup?.rows ?? menuHelpLines(undefined, t("overlays.side_panel.help")).flatMap(line => line ? wrap(line, inner) : [""]);
+			const lines =
+				popup?.rows ??
+				menuHelpLines(undefined, t("overlays.side_panel.help")).flatMap(line => (line ? wrap(line, inner) : [""]));
 			this.#helpHeight = budget;
 			this.#helpMax = Math.max(0, lines.length - budget);
 			this.#helpTop = Math.max(0, Math.min(this.#helpMax, this.#helpTop));
 			const label = truncate(" " + (popup?.title ?? t("overlays.side_panel.action.help")) + " ", width - 2);
 			const border = (text: string) => theme.fg("border", text);
-			return [border("┌" + label + "─".repeat(Math.max(0, width - 2 - visibleWidth(label))) + "┐"),
-				...lines.slice(this.#helpTop, this.#helpTop + budget).map(line => border("│ ") + truncate(line, inner, "…", true) + border(" │")),
-				border("└" + "─".repeat(width - 2) + "┘")];
+			return [
+				border("┌" + label + "─".repeat(Math.max(0, width - 2 - visibleWidth(label))) + "┐"),
+				...lines
+					.slice(this.#helpTop, this.#helpTop + budget)
+					.map(line => border("│ ") + truncate(line, inner, "…", true) + border(" │")),
+				border("└" + "─".repeat(width - 2) + "┘"),
+			];
 		}
 		this.#popupRows = 0;
 		this.#contentWidth = width = Math.max(0, width - 1);
@@ -440,12 +497,12 @@ export class SidePanelController {
 		const rows: string[] = [];
 		const ids = new Set<string>();
 		const thumb = this.#max ? Math.max(1, Math.round(this.#height ** 2 / length)) : 0;
-		const start = this.#max ? Math.round(this.#top / this.#max * (this.#height - thumb)) : 0;
+		const start = this.#max ? Math.round((this.#top / this.#max) * (this.#height - thumb)) : 0;
 		for (let i = 0; i < this.#height; i++) {
 			const index = this.#top + i - 1;
 			const id = index >= 0 && index < body.length ? section.itemIdAtRow?.(index) : undefined;
 			if (id !== undefined) ids.add(id);
-			const line = index < 0 ? header : body[index] ?? "";
+			const line = index < 0 ? header : (body[index] ?? "");
 			const gutter = i >= start && i < start + thumb ? theme.fg("border", "┃") : " ";
 			rows.push(truncate(line, width, "", true) + gutter);
 		}
@@ -460,7 +517,10 @@ export class SidePanelController {
 		const { columns, rows } = shell.size();
 		const dock = shell.sideDock();
 		const geometry = this.docked && dock ? measureSideDock(dock, columns) : undefined;
-		if (!geometry && !this.fullscreenActive) { this.#drag = undefined; return false; }
+		if (!geometry && !this.fullscreenActive) {
+			this.#drag = undefined;
+			return false;
+		}
 		const driver = shell.host?.driver;
 		const row = !this.fullscreenActive && driver?.viewportRow ? driver.viewportRow(event.row) : event.row;
 		if (row === null || row < 0 || row >= rows) return false;
@@ -474,17 +534,26 @@ export class SidePanelController {
 				if (event.action === "drag" && event.button === "left") {
 					const wanted = dock.side === "right" ? columns - col - 2 : col - 1;
 					const width = Math.max(DRAG_MIN_WIDTH, Math.min(columns - CHAT_MIN_WIDTH - DIVIDER_WIDTH, wanted));
-					if (width !== this.#drag.width) { this.#drag = { moved: true, width }; this.applySettings(); }
+					if (width !== this.#drag.width) {
+						this.#drag = { moved: true, width };
+						this.applySettings();
+					}
 					return true;
 				}
 				const drag = this.#drag;
 				this.#drag = undefined;
-				if (drag.moved) { cfgSidebarWidthColumns.set(settings, drag.width); this.applySettings(); }
+				if (drag.moved) {
+					cfgSidebarWidthColumns.set(settings, drag.width);
+					this.applySettings();
+				}
 				if (event.action === "release") return true;
 			}
 			if (col >= geometry.divider && col < geometry.divider + DIVIDER_WIDTH) {
 				if (leftClick) this.#drag = { width: geometry.panelWidth, moved: false };
-				if (rightClick) { cfgSidebarWidthColumns.set(settings, 0); this.applySettings(); }
+				if (rightClick) {
+					cfgSidebarWidthColumns.set(settings, 0);
+					this.applySettings();
+				}
 				content?.pointerLeave?.();
 				return true;
 			}
@@ -498,11 +567,13 @@ export class SidePanelController {
 		}
 		if (!view || this.#help) return true;
 		if (view.popup) {
-			if (leftClick && col > 0 && col < this.#popupWidth - 1 && row > 0 && row <= this.#popupRows) view.popup.activatePopupRow(this.#popupStart + row - 1);
+			if (leftClick && col > 0 && col < this.#popupWidth - 1 && row > 0 && row <= this.#popupRows)
+				view.popup.activatePopupRow(this.#popupStart + row - 1);
 			return true;
 		}
 		if (rightClick) this.cycleView(1);
-		else if (event.button === "wheel-up" || event.button === "wheel-down") this.scrollBy(event.button === "wheel-up" ? -3 : 3);
+		else if (event.button === "wheel-up" || event.button === "wheel-down")
+			this.scrollBy(event.button === "wheel-up" ? -3 : 3);
 		else if (col >= this.#contentWidth) content?.pointerLeave?.();
 		else if (row >= this.#footerTop) {
 			content?.pointerLeave?.();
@@ -512,7 +583,10 @@ export class SidePanelController {
 			const index = this.#top + row - 1;
 			if (index === -1 && (this.#bodyLength || view.collapsed)) {
 				content?.pointerLeave?.();
-				if (leftClick) { view.collapsed = !view.collapsed; this.invalidate(); }
+				if (leftClick) {
+					view.collapsed = !view.collapsed;
+					this.invalidate();
+				}
 			} else if (index < 0 || index >= this.#bodyLength) {
 				content?.pointerLeave?.();
 				if (leftClick) view.clickEmpty?.();

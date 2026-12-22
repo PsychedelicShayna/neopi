@@ -285,10 +285,14 @@ export class CommandController {
 	 * `onKey` on the sheet itself (for content that rebuilds its root). Callers
 	 * close any previous report first.
 	 */
-	#showSheet(content: JSXNode, dispose: () => void, options: ReportSheetOptions & {
-		focus?: UiNode;
-		history?: { kind: "report-panel" | "hotkeys"; reopen: () => void };
-	}): void {
+	#showSheet(
+		content: JSXNode,
+		dispose: () => void,
+		options: ReportSheetOptions & {
+			focus?: UiNode;
+			history?: { kind: "report-panel" | "hotkeys"; reopen: () => void };
+		},
+	): void {
 		const { focus, history, ...frame } = options;
 		const menu = history && this.ctx.openMenu(history.kind, history.reopen);
 		if (history && !menu) {
@@ -364,7 +368,11 @@ export class CommandController {
 		}).rows.length;
 		if (height > inline) {
 			placement.set("page");
-			this.#showSheet(node, dispose, { page: true, focus: node, history: { kind: "report-panel", reopen: () => this.#openReport(options, viewport) } });
+			this.#showSheet(node, dispose, {
+				page: true,
+				focus: node,
+				history: { kind: "report-panel", reopen: () => this.#openReport(options, viewport) },
+			});
 			return;
 		}
 		placement.set("inline");
@@ -961,7 +969,8 @@ export class CommandController {
 			if (stats.active) {
 				info += `\n${bold(t("commands.controller.totals"))}\n`;
 				info += `${currentTheme().fg("dim", t("commands.controller.tokensLabel"))} ${stats.tokens.total.toLocaleString()}\n`;
-				if (stats.cost > 0) info += `${currentTheme().fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
+				if (stats.cost > 0)
+					info += `${currentTheme().fg("dim", t("commands.controller.cost"))} $${stats.cost.toFixed(4)}\n`;
 			}
 			this.showCommandReport({
 				title: t("commands.controller.advisorsStatus", { count: stats.advisors.length }),
@@ -1741,7 +1750,11 @@ export class CommandController {
 		this.ctx.present(() =>
 			successLineView(
 				previousSessionId
-					? t("commands.controller.sessionForkedResume", { success: "", resume: resumeCommand(previousSessionId), id: previousSessionId }).trimStart()
+					? t("commands.controller.sessionForkedResume", {
+							success: "",
+							resume: resumeCommand(previousSessionId),
+							id: previousSessionId,
+						}).trimStart()
 					: t("commands.controller.sessionForked", { success: "" }).trimStart(),
 			),
 		);
@@ -1971,31 +1984,49 @@ export class CommandController {
 		const open = (): Promise<MoveOverlayResult | undefined> => {
 			const cwd = this.ctx.sessionManager.getCwd();
 			const menu = this.ctx.openMenu("move", () => {
-				if (this.ctx.session.isStreaming) { this.ctx.showWarning(t("commands.controller.moveWait")); return; }
-				void open().then(result => {
-					if (result) return this.handleMoveCommand(result.directory);
-				}).catch(error => this.ctx.showError(String(error)));
+				if (this.ctx.session.isStreaming) {
+					this.ctx.showWarning(t("commands.controller.moveWait"));
+					return;
+				}
+				void open()
+					.then(result => {
+						if (result) return this.handleMoveCommand(result.directory);
+					})
+					.catch(error => this.ctx.showError(String(error)));
 			});
 			if (!menu) return Promise.resolve(undefined);
 			const request = Promise.withResolvers<MoveOverlayResult | undefined>();
 			let choice: MoveOverlayResult | undefined;
 			try {
-				const handle = this.ctx.shell.overlays.show(() => extensionOverlay(singleNode(moveOverlayView({
-					cwd, source: moveDirectorySource,
-					initial: snapshot?.cwd === cwd ? snapshot.state : undefined,
-					onLeave: state => { snapshot = { cwd, state }; },
-					onDone: result => {
-						if (handle.closed) return;
-						choice = result;
-						handle.close();
+				const handle = this.ctx.shell.overlays.show(
+					() =>
+						extensionOverlay(
+							singleNode(
+								moveOverlayView({
+									cwd,
+									source: moveDirectorySource,
+									initial: snapshot?.cwd === cwd ? snapshot.state : undefined,
+									onLeave: state => {
+										snapshot = { cwd, state };
+									},
+									onDone: result => {
+										if (handle.closed) return;
+										choice = result;
+										handle.close();
+									},
+								}),
+							),
+							false,
+							this.ctx.shell.native(),
+						),
+					{
+						focus: root => root.children()[0] ?? root,
+						onClose: () => {
+							const current = menu.close();
+							request.resolve(current && this.ctx.sessionManager.getCwd() === cwd ? choice : undefined);
+						},
 					},
-				})), false, this.ctx.shell.native()), {
-					focus: root => root.children()[0] ?? root,
-					onClose: () => {
-						const current = menu.close();
-						request.resolve(current && this.ctx.sessionManager.getCwd() === cwd ? choice : undefined);
-					},
-				});
+				);
 				menu.attach(handle);
 			} catch (error) {
 				menu.close();
@@ -2033,7 +2064,10 @@ export class CommandController {
 				{ overlay: true },
 			);
 			if (!result) return; // cancelled
-			if (this.ctx.session.isStreaming) { this.ctx.showWarning(t("commands.controller.moveWait")); return; }
+			if (this.ctx.session.isStreaming) {
+				this.ctx.showWarning(t("commands.controller.moveWait"));
+				return;
+			}
 			input = result.directory;
 		}
 
@@ -2400,7 +2434,12 @@ export class CommandController {
 				return true;
 			}
 			if (event.type !== "key") return false;
-			if (this.ctx.keybindings.matches(event.key, "app.interrupt") || this.ctx.keybindings.matches(event.key, "app.navigation.dismiss") || this.ctx.keybindings.matches(event.key, "app.agent.menu")) return false;
+			if (
+				this.ctx.keybindings.matches(event.key, "app.interrupt") ||
+				this.ctx.keybindings.matches(event.key, "app.navigation.dismiss") ||
+				this.ctx.keybindings.matches(event.key, "app.agent.menu")
+			)
+				return false;
 			const bytes = run.ptyInput(event.key);
 			if (bytes) write(bytes);
 			return true;
@@ -2446,7 +2485,9 @@ export class CommandController {
 
 		try {
 			const result = await this.ctx.session.executeEval(language, code, chunk => run.appendOutput(chunk), {
-				excludeFromContext, reset, alias,
+				excludeFromContext,
+				reset,
+				alias,
 				onRecorded: message => presentation.record(message),
 			});
 			const meta = outputMeta().truncationFromSummary(result, { direction: "tail" }).get();

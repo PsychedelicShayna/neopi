@@ -1171,7 +1171,9 @@ describe("ModelHub", () => {
 
 		test("F5 before the scheduled refresh upgrades the pending catalog refresh", async () => {
 			const refreshProvider = vi.fn(async () => {});
-			const { hub } = createHub([PROV_A], { registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] } });
+			const { hub } = createHub([PROV_A], {
+				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
+			});
 			press(hub, DOWN, F5); // F5 before the scheduled refresh runs
 			await Bun.sleep(0);
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
@@ -1186,7 +1188,9 @@ describe("ModelHub", () => {
 		])("F5 while a catalog refresh is in flight %s", async (_name, after) => {
 			const gate = Promise.withResolvers<void>();
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(() => gate.promise);
-			const { hub } = createHub([PROV_A, PROV_B], { registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] } });
+			const { hub } = createHub([PROV_A, PROV_B], {
+				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
+			});
 			press(hub, DOWN); // All models → prov-a
 			await Bun.sleep(0);
 			expect(refreshProvider.mock.calls).toEqual([["prov-a", "online"]]);

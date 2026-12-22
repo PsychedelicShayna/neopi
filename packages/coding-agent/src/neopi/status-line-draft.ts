@@ -7,7 +7,10 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { isIrcUnreadSegmentId } from "../config/status-line-schema";
-import { parseStatusLineEditorDraft, type StatusLineEditorDraft } from "../modes/view-model/overlays/status-line-config";
+import {
+	parseStatusLineEditorDraft,
+	type StatusLineEditorDraft,
+} from "../modes/view-model/overlays/status-line-config";
 import type { StatusLineSegmentOptions } from "../modes/view-model/status-line/types";
 import { JsonStateStore } from "./json-state";
 

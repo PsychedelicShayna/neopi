@@ -1,6 +1,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { SessionForkTrigger } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { SessionListingResult, SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import type {
+	SessionListingResult,
+	SessionSelectorEntry,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { foldSessionFamilies } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-families";
 import type { ConversationNode } from "@oh-my-pi/pi-coding-agent/session/conversation-tree";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";

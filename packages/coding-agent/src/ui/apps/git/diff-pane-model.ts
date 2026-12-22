@@ -272,7 +272,6 @@ export class DiffPaneModel {
 		});
 	}
 
-
 	/** The width and height the pane was last painted at (navigation measures by them). */
 	measure(width: number, height: number): void {
 		this.#lastWidth = width;

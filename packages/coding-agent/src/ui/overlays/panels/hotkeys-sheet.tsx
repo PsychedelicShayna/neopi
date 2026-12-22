@@ -61,25 +61,40 @@ export function HotkeysSheet(props: HotkeysSheetProps): JSXNode {
 				if (act === "close") props.onClose();
 			}}
 		>
-			{() => nav.help() ? <text text={nav.lines().join("\n")} wrap="word" /> : groups.map((group, index) => (
-				<section key={`g${index}`} head={group.title} role="omp.hotkeys.group">
-					<table
-						role="omp.hotkeys.table"
-						cols={[
-							{ id: "keys", head: "Key" },
-							{ id: "action", head: "Action", grow: 1 },
-						]}
-						rows={group.rows.map((row, rowIndex) => ({
-							id: String(rowIndex),
-							cells: { keys: keySpans(row.keys), action: actionSpans(row) },
-						}))}
-					/>
-				</section>
-			))}
+			{() =>
+				nav.help() ? (
+					<text text={nav.lines().join("\n")} wrap="word" />
+				) : (
+					groups.map((group, index) => (
+						<section key={`g${index}`} head={group.title} role="omp.hotkeys.group">
+							<table
+								role="omp.hotkeys.table"
+								cols={[
+									{ id: "keys", head: "Key" },
+									{ id: "action", head: "Action", grow: 1 },
+								]}
+								rows={group.rows.map((row, rowIndex) => ({
+									id: String(rowIndex),
+									cells: { keys: keySpans(row.keys), action: actionSpans(row) },
+								}))}
+							/>
+						</section>
+					))
+				)
+			}
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />
-				<text text={() => getMenuSearchVimMode() ? "? help   jk gg/G C-u d e y PgUp/PgDn" : "? help   ↑/↓ Home/End PgUp/PgDn"} />
-				<ActionButton id="close" label="Close" title={`Close  ${actionKey("tui.select.cancel", props.keybindings)}`} keys={cancel ? kbdOf(cancel) : []} />
+				<text
+					text={() =>
+						getMenuSearchVimMode() ? "? help   jk gg/G C-u d e y PgUp/PgDn" : "? help   ↑/↓ Home/End PgUp/PgDn"
+					}
+				/>
+				<ActionButton
+					id="close"
+					label="Close"
+					title={`Close  ${actionKey("tui.select.cancel", props.keybindings)}`}
+					keys={cancel ? kbdOf(cancel) : []}
+				/>
 			</row>
 		</col>
 	);

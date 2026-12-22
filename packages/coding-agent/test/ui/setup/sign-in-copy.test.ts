@@ -9,10 +9,12 @@ import { fakeHost, sceneContext } from "./host";
 test("setup copies the complete authorization URL on arrival and again on Alt+C, not the launch shortcut", () => {
 	const url = `https://example.com/oauth/authorize?state=${"s".repeat(100)}&code_challenge_method=S256`;
 	const pending = Promise.withResolvers<void>();
-	const host = fakeHost({ login: async (_provider, callbacks) => {
-		(callbacks as OAuthLoginCallbacks).onAuth({ url, launchUrl: "https://example.com/local" });
-		await pending.promise;
-	} });
+	const host = fakeHost({
+		login: async (_provider, callbacks) => {
+			(callbacks as OAuthLoginCallbacks).onAuth({ url, launchUrl: "https://example.com/local" });
+			await pending.promise;
+		},
+	});
 	createRoot(dispose => {
 		const scene = signInScene.mount(sceneContext(host, 20));
 		try {

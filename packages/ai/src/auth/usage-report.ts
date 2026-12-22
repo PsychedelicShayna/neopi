@@ -78,10 +78,7 @@ export function normalizeMeterReport(report: UsageReport, provider: UsageReport[
 	}
 	if (limits.length === 0) return undefined;
 	const inactive = report.metadata?.inactiveSharedGates;
-	const inactiveSharedGates =
-		Array.isArray(inactive)
-			? ["5h", "7d"].filter(window => inactive.includes(window))
-			: [];
+	const inactiveSharedGates = Array.isArray(inactive) ? ["5h", "7d"].filter(window => inactive.includes(window)) : [];
 	return {
 		provider,
 		fetchedAt: report.fetchedAt,

@@ -536,7 +536,13 @@ export async function scanPersistedSubagents(
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
-		options.rootAgentId ?? registry.list().find(ref => ref.kind === "main" && ref.sessionFile === sessionFile && agentTranscriptStorage(ref) === storage)?.id ?? MAIN_AGENT_ID,
+		options.rootAgentId ??
+			registry
+				.list()
+				.find(
+					ref => ref.kind === "main" && ref.sessionFile === sessionFile && agentTranscriptStorage(ref) === storage,
+				)?.id ??
+			MAIN_AGENT_ID,
 		vibeOwned,
 		readRootSessionId,
 		transcripts,

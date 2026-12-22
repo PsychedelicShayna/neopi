@@ -107,7 +107,13 @@ test("pinned first send and provider transient retry retain CA-only verified TLS
 test("initial and recovery pin resolutions retain scope and refuse a changed final row", async () => {
 	const id = await seed(origin);
 	const signal = new AbortController().signal;
-	const initial = await resolveGatewayApiKey({ storage, credentialId: String(id) }, model, "scope-session", signal, "test");
+	const initial = await resolveGatewayApiKey(
+		{ storage, credentialId: String(id) },
+		model,
+		"scope-session",
+		signal,
+		"test",
+	);
 	if ("status" in initial) throw new Error("pin unexpectedly rejected");
 	expect(initial.requestOrigin).toBe(origin);
 	const resolver = buildGatewayApiKeyResolver({ storage }, model, "scope-session", initial, signal, "test", "test");

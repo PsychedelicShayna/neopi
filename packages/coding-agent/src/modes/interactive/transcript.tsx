@@ -819,7 +819,10 @@ export class TranscriptPresenter {
 			: !builtIn && registered
 				? defaultPresenter
 				: undefined;
-		const route = builtIn && spec.name === "task" ? (spec.tool as { routingPreview?: (args: unknown) => string[] | undefined } | undefined)?.routingPreview : undefined;
+		const route =
+			builtIn && spec.name === "task"
+				? (spec.tool as { routingPreview?: (args: unknown) => string[] | undefined } | undefined)?.routingPreview
+				: undefined;
 		const call = new ToolCall({
 			id: spec.id,
 			name: spec.name,
@@ -1390,11 +1393,7 @@ function toolCommandResolver(
 }
 
 /** Project exactly the output and completion notes an immutable session record restores. */
-function restoreExecRun(
-	run: ExecRun,
-	message: RecordedExecMessage,
-	showImages: boolean,
-): void {
+function restoreExecRun(run: ExecRun, message: RecordedExecMessage, showImages: boolean): void {
 	if (message.output) run.appendOutput(message.output);
 	run.setComplete(message.exitCode, message.cancelled ?? false, {
 		truncation: message.meta?.truncation,

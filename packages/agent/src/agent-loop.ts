@@ -2341,7 +2341,10 @@ function openLiveSteering(
 				const transformed = config.transformContext
 					? await config.transformContext(messages, conversionSignal)
 					: messages;
-				const converted = normalizeMessagesForProvider(await config.convertToLlm(transformed, prepared.model), prepared.model);
+				const converted = normalizeMessagesForProvider(
+					await config.convertToLlm(transformed, prepared.model),
+					prepared.model,
+				);
 				const userMessages: UserMessage[] = [];
 				for (const message of converted) {
 					if (message.role !== "user") return undefined;

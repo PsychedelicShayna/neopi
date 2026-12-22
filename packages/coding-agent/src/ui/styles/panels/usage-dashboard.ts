@@ -70,21 +70,36 @@ function cardLines(
 	geometry: RowGeometry,
 ): string[] {
 	const content = Math.max(1, width - 2);
-	const accounts = card.accounts > 1 ? theme.fg("dim", t("overlays.usage_dashboard.account_count_short", { accounts: String(card.accounts) })) : "";
+	const accounts =
+		card.accounts > 1
+			? theme.fg("dim", t("overlays.usage_dashboard.account_count_short", { accounts: String(card.accounts) }))
+			: "";
 	const nameBudget = width - 2 - visibleWidth(accounts) - (accounts ? 1 : 0);
 	const name = theme.style("strong", truncate(card.name, Math.max(4, nameBudget)));
 	const pad = Math.max(0, width - 2 - visibleWidth(name) - visibleWidth(accounts));
 	const lines = [`${statusIcon(theme, cardStatus(card))} ${name}${" ".repeat(pad)}${accounts}`];
 	const indented = (color: string, text: string) => `  ${theme.fg(color, truncate(text, width - 2))}`;
 	for (const account of card.daybreakAccounts ?? [])
-		lines.push(indented("success", t("overlays.usage_dashboard.daybreak_label", { label: sanitizeDisplayLine(account) })));
-	for (const account of card.inactiveSubscriptions ?? []) lines.push(indented("dim", `${account}: Subscription inactive`));
+		lines.push(
+			indented("success", t("overlays.usage_dashboard.daybreak_label", { label: sanitizeDisplayLine(account) })),
+		);
+	for (const account of card.inactiveSubscriptions ?? [])
+		lines.push(indented("dim", `${account}: Subscription inactive`));
 	const resets = card.resetCredits;
 	if (resets) {
-		let text = t("overlays.usage_dashboard.reset_count", { bankedCount: String(resets.bankedCount), plural: resets.bankedCount === 1 ? "" : "s" });
-		if (resets.redeemableCount !== resets.bankedCount) text += t("overlays.usage_dashboard.usable_suffix", { redeemableCount: String(resets.redeemableCount) });
+		let text = t("overlays.usage_dashboard.reset_count", {
+			bankedCount: String(resets.bankedCount),
+			plural: resets.bankedCount === 1 ? "" : "s",
+		});
+		if (resets.redeemableCount !== resets.bankedCount)
+			text += t("overlays.usage_dashboard.usable_suffix", { redeemableCount: String(resets.redeemableCount) });
 		if (resets.soonestExpiryMs !== undefined)
-			text += resets.soonestExpiryMs > 0 ? t("overlays.usage_dashboard.expires_suffix", { soonestExpiryMs: formatDuration(resets.soonestExpiryMs) }) : t("overlays.usage_dashboard.expired_suffix");
+			text +=
+				resets.soonestExpiryMs > 0
+					? t("overlays.usage_dashboard.expires_suffix", {
+							soonestExpiryMs: formatDuration(resets.soonestExpiryMs),
+						})
+					: t("overlays.usage_dashboard.expired_suffix");
 		lines.push(indented(resets.redeemableCount > 0 ? "success" : "warning", text));
 		if (resets.redeemableCount === 0 && resets.unavailableReasons.length > 0) {
 			const reason = resets.unavailableReasons.join(" • ").replace(/[\r\n\t]+/g, " ");
@@ -131,7 +146,8 @@ function cardLines(
 		}
 	}
 	const hidden = card.windows.length - CARD_MAX_WINDOWS;
-	if (hidden > 0) lines.push(`  ${theme.fg("dim", t("overlays.usage_dashboard.hidden_more", { hidden: String(hidden) }))}`);
+	if (hidden > 0)
+		lines.push(`  ${theme.fg("dim", t("overlays.usage_dashboard.hidden_more", { hidden: String(hidden) }))}`);
 	return lines;
 }
 
@@ -202,7 +218,12 @@ function cardsGrid(theme: Theme, model: UsageDashboardModel, inner: number): str
 	if (idle.length > 0) {
 		if (active.length > 0) lines.push("");
 		const names = idle.map(card => card.name).join(" · ");
-		lines.push(truncate(`${statusIcon(theme, "ok")} ${theme.fg("dim", t("overlays.usage_dashboard.untouched_names", { names }))}`, inner));
+		lines.push(
+			truncate(
+				`${statusIcon(theme, "ok")} ${theme.fg("dim", t("overlays.usage_dashboard.untouched_names", { names }))}`,
+				inner,
+			),
+		);
 	}
 	return lines;
 }
@@ -227,7 +248,14 @@ function heatRamp(theme: Theme): string[] {
 function calendarLines(theme: Theme, model: UsageDashboardModel, inner: number): string[] {
 	if (model.activityError) {
 		const detail = activityErrorDetail(model.activityError);
-		return [theme.fg("dim", detail ? t("overlays.usage_dashboard.history_unavailable_detail", { detail }) : t("overlays.usage_dashboard.history_unavailable_sentence"))];
+		return [
+			theme.fg(
+				"dim",
+				detail
+					? t("overlays.usage_dashboard.history_unavailable_detail", { detail })
+					: t("overlays.usage_dashboard.history_unavailable_sentence"),
+			),
+		];
 	}
 	const points = model.activity;
 	if (!points) return [theme.fg("dim", t("overlays.usage_dashboard.history_loading"))];
@@ -276,10 +304,13 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 	const body = detail
 		? model.detailLines(inner)
 		: [...cardsGrid(theme, model, inner), "", ...calendarLines(theme, model, inner)];
-	const hints = menuHintLines(t("overlays.usage_dashboard.navigation_hint", {
-		refreshHint: model.options.refresh ? t("overlays.usage_dashboard.refresh_hint") : "",
-		editorKey: bindingGlyph("tui.select.cancel", "escape"),
-	}), inner);
+	const hints = menuHintLines(
+		t("overlays.usage_dashboard.navigation_hint", {
+			refreshHint: model.options.refresh ? t("overlays.usage_dashboard.refresh_hint") : "",
+			editorKey: bindingGlyph("tui.select.cancel", "escape"),
+		}),
+		inner,
+	);
 	const bodyRows = Math.max(5, height - 4 - hints.length);
 	model.viewportRows = bodyRows;
 	const maxScroll = Math.max(0, body.length - bodyRows);
@@ -292,7 +323,12 @@ defineRolePainter("col", "omp.usage.dashboard", (node, cx): Block => {
 			: "";
 	const shown = model.help ? model.helpLines().slice(0, bodyRows) : body.slice(model.scroll, model.scroll + bodyRows);
 	while (shown.length < bodyRows) shown.push("");
-	const content = [checked && theme.fg("dim", checked), ...shown, DIVIDER, ...hints.map(line => theme.fg("dim", line))];
+	const content = [
+		checked && theme.fg("dim", checked),
+		...shown,
+		DIVIDER,
+		...hints.map(line => theme.fg("dim", line)),
+	];
 	const rows = boxRows(
 		theme,
 		detail ? t("overlays.usage_dashboard.details_title") : t("overlays.usage_dashboard.title"),

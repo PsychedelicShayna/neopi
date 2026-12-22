@@ -150,7 +150,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 	const queryError = () => compileMenuRegex(line().text)?.error;
 	let confirmed = props.initial?.confirmed ?? line();
 	let pendingG = false;
-	const currentQuery = () => compileMenuRegex(line().text) ? line().text : line().text.trim();
+	const currentQuery = () => (compileMenuRegex(line().text) ? line().text : line().text.trim());
 	const results = signal<Results>({ query: "", tokens: [], rows: [], prompts: {} });
 	const selected = signal<string | null>(null);
 	let running: Search | undefined;
@@ -231,14 +231,23 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 	const rowByKey = (key: string | null): ResultRow | undefined => results().rows.find(row => row.key === key);
 	const insert = (): void => {
 		if (queryError()) return;
-		if (editing()) { confirmed = line(); editing.set(false); flush(); return; }
+		if (editing()) {
+			confirmed = line();
+			editing.set(false);
+			flush();
+			return;
+		}
 		flush();
 		const row = rowByKey(selected());
 		if (row) props.onSelect(row.entry.prompt);
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return true;
-		if (help() || (!editing() && key.text === "?")) { help.set(!help()); pendingG = false; return true; }
+		if (help() || (!editing() && key.text === "?")) {
+			help.set(!help());
+			pendingG = false;
+			return true;
+		}
 		if (matchesAppInterrupt(key)) {
 			stop();
 			props.onCancel();
@@ -264,7 +273,11 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			}
 			return true;
 		}
-		if (getKeybindings().matches(key, "tui.select.search") || getKeybindings().matches(key, "tui.select.nextContext") || getKeybindings().matches(key, "tui.select.prevContext")) {
+		if (
+			getKeybindings().matches(key, "tui.select.search") ||
+			getKeybindings().matches(key, "tui.select.nextContext") ||
+			getKeybindings().matches(key, "tui.select.prevContext")
+		) {
 			editing.set(true);
 			pendingG = false;
 			return true;
@@ -280,7 +293,10 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			}
 			return true;
 		}
-		if (getKeybindings().matches(key, "tui.select.toggle")) { insert(); return true; }
+		if (getKeybindings().matches(key, "tui.select.toggle")) {
+			insert();
+			return true;
+		}
 		if (props.vim) {
 			const id = key.text || key.id;
 			const first = id === "g" && pendingG;
@@ -295,8 +311,19 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				return true;
 			}
 			const half = Math.max(1, Math.floor(PICKER_MAX_ROWS / 2));
-			const target = first ? 0 : id === "G" ? rows.length - 1 : id === "j" ? index + 1 : id === "k" ? index - 1
-				: id === "ctrl+d" ? index + half : id === "ctrl+u" ? index - half : undefined;
+			const target = first
+				? 0
+				: id === "G"
+					? rows.length - 1
+					: id === "j"
+						? index + 1
+						: id === "k"
+							? index - 1
+							: id === "ctrl+d"
+								? index + half
+								: id === "ctrl+u"
+									? index - half
+									: undefined;
 			if (target !== undefined) {
 				const entry = rows[Math.max(0, Math.min(rows.length - 1, target))];
 				if (entry) selected.set(entry.key);
@@ -359,7 +386,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				key={PICKER_KEY}
 				title={() => t("overlays.history_search.history_search_title")}
 				icon="history"
-				subtitle={() => help() ? menuHelpLines("jk gg/G C-u d e y").join(" · ") : queryError()}
+				subtitle={() => (help() ? menuHelpLines("jk gg/G C-u d e y").join(" · ") : queryError())}
 				noun="prompts"
 				size="md"
 				layout="rows"
@@ -370,7 +397,11 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				columns={[{ id: "when", format: "time" }]}
 				items={items}
 				selected={selected}
-				empty={() => results().query ? t("overlays.history_search.history_search_no_matches") : t("overlays.history_search.history_search_empty")}
+				empty={() =>
+					results().query
+						? t("overlays.history_search.history_search_no_matches")
+						: t("overlays.history_search.history_search_empty")
+				}
 				actions={actions}
 				term={term}
 				onKey={onKey}
@@ -381,7 +412,10 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				}}
 				onActivate={id => {
 					if (help()) return;
-					if (editing() || queryError()) { insert(); return; }
+					if (editing() || queryError()) {
+						insert();
+						return;
+					}
 					flush();
 					const row = rowByKey(id);
 					if (!row) return;
@@ -389,7 +423,10 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 					props.onSelect(row.entry.prompt);
 				}}
 				onAction={act => {
-					if (help()) { help.set(false); return; }
+					if (help()) {
+						help.set(false);
+						return;
+					}
 					if (act === "close") {
 						stop();
 						props.onCancel();

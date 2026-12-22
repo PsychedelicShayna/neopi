@@ -62,7 +62,10 @@ function createPicker(options: {
 
 describe("ModelPicker", () => {
 	let previousVim: boolean;
-	beforeEach(() => { previousVim = getMenuSearchVimMode(); setMenuSearchVimMode(true); });
+	beforeEach(() => {
+		previousVim = getMenuSearchVimMode();
+		setMenuSearchVimMode(true);
+	});
 	afterEach(() => {
 		setMenuSearchVimMode(previousVim);
 		for (const picker of openPickers.splice(0)) picker.dispose();

@@ -73,7 +73,17 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 		case "exec":
 			return <ExecRunBlock run={block.run} />;
 		case "stream":
-			return <AssistantMessageBlock model={{ message: block.message, transient: true, finalized: false, expandThinking: model.expanded, showImages: model.deps.showImages }} />;
+			return (
+				<AssistantMessageBlock
+					model={{
+						message: block.message,
+						transient: true,
+						finalized: false,
+						expandThinking: model.expanded,
+						showImages: model.deps.showImages,
+					}}
+				/>
+			);
 		case "assistant":
 			return (
 				<AssistantMessageBlock
@@ -178,9 +188,16 @@ export function AgentTranscriptViewer(props: { readonly model: AgentTranscriptVi
 				if (act === "close") model.escape();
 			}}
 		>
-			{part(() => model.deps.monitor && (
-				<text key="monitor" text={sanitizeErrorLine(model.deps.monitor.header(), NATIVE_LINE_WIDTH)} truncate="end" />
-			))}
+			{part(
+				() =>
+					model.deps.monitor && (
+						<text
+							key="monitor"
+							text={sanitizeErrorLine(model.deps.monitor.header(), NATIVE_LINE_WIDTH)}
+							truncate="end"
+						/>
+					),
+			)}
 			{part(() => {
 				const ref = model.ref();
 				return (

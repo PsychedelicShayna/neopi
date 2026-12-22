@@ -74,7 +74,12 @@ import { ModelFolderRulesPanel, type FolderRulesAction } from "./model-folder-ru
 import { FOLDER_ACTIONS, type FolderAction, ModelFolderEditor } from "./model-folder-editor";
 import { UndoHistory, VimEditor } from "../../composer/vim-editor";
 import { EffortToggle } from "../../../modes/view-model/overlays/effort-toggle";
-import { assertValidSelectorPattern, isGlobSelectorPattern, isRegexSelectorPattern, matchesSelectorPattern } from "../../../config/selector-pattern";
+import {
+	assertValidSelectorPattern,
+	isGlobSelectorPattern,
+	isRegexSelectorPattern,
+	matchesSelectorPattern,
+} from "../../../config/selector-pattern";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 
 /** A Roles-view row: a role, a model/wildcard chain header, a chain entry, or a "+ New …" row. */
@@ -95,7 +100,18 @@ type AssignTarget =
 /** A sidebar scope. */
 export interface SidebarEntry {
 	readonly id: string;
-	readonly kind: "folder" | "variants" | "overrides" | "recent" | "newModels" | "effort" | "context" | "roles" | "all" | "separator" | "provider";
+	readonly kind:
+		| "folder"
+		| "variants"
+		| "overrides"
+		| "recent"
+		| "newModels"
+		| "effort"
+		| "context"
+		| "roles"
+		| "all"
+		| "separator"
+		| "provider";
 	readonly label: string;
 	readonly annotation?: string;
 	readonly folder?: HubModelFolder;
@@ -119,7 +135,10 @@ export interface StripChip {
 function literalEdit(line: LineState, key: KeyEvent): LineState | undefined {
 	const typed = printable(key);
 	if (typed === undefined) return editLine(line, key);
-	return { text: line.text.slice(0, line.cursor) + typed + line.text.slice(line.cursor), cursor: line.cursor + typed.length };
+	return {
+		text: line.text.slice(0, line.cursor) + typed + line.text.slice(line.cursor),
+		cursor: line.cursor + typed.length,
+	};
 }
 
 type HubField = { field: LineState; error?: string; focused?: boolean; history?: UndoHistory; typing?: boolean };
@@ -127,7 +146,15 @@ type HubField = { field: LineState; error?: string; focused?: boolean; history?:
 /** The footer strip: chips to pick from, or a name field. */
 export type StripState =
 	| { kind: "selectorChoice"; target: AssignTarget; chips: StripChip[]; index: number; toggle?: never }
-	| { kind: "patternEffort"; selector: string; target: { role: string; index: number | null }; chips: StripChip[]; index: number; initialSelection?: HubEffortSelection; toggle?: EffortToggle }
+	| {
+			kind: "patternEffort";
+			selector: string;
+			target: { role: string; index: number | null };
+			chips: StripChip[];
+			index: number;
+			initialSelection?: HubEffortSelection;
+			toggle?: EffortToggle;
+	  }
 	| (HubField & { kind: "name"; purpose: "pattern"; target: AssignTarget; previousKey?: string })
 	| {
 			kind: "role" | "scope" | "thinking";
@@ -288,9 +315,14 @@ export class ModelHubState {
 	#pendingG = false;
 
 	get helpLines(): string[] {
-		return [t("tui.components.vim_help.title"), t("tui.components.vim_help.rows"),
-			t("tui.components.vim_help.horizontal"), t("tui.components.vim_help.boundaries"),
-			t("tui.components.vim_help.half_page"), t("tui.components.vim_help.return")];
+		return [
+			t("tui.components.vim_help.title"),
+			t("tui.components.vim_help.rows"),
+			t("tui.components.vim_help.horizontal"),
+			t("tui.components.vim_help.boundaries"),
+			t("tui.components.vim_help.half_page"),
+			t("tui.components.vim_help.return"),
+		];
 	}
 
 	#entries: SidebarEntry[] = [];
@@ -530,14 +562,28 @@ export class ModelHubState {
 	/** Whether `entry` shows the model list. */
 	isBrowserView(entry: SidebarEntry): boolean {
 		if (this.#assigning !== null) return true;
-		return entry.kind === "folder" || entry.kind === "newModels" || entry.kind === "recent" || entry.kind === "all" || (entry.kind === "provider" && !entry.locked);
+		return (
+			entry.kind === "folder" ||
+			entry.kind === "newModels" ||
+			entry.kind === "recent" ||
+			entry.kind === "all" ||
+			(entry.kind === "provider" && !entry.locked)
+		);
 	}
 
 	roleEffort(role: string): { level: ConfiguredThinkingLevel; label: string } | undefined {
 		const saved = this.source.getRoleEffortSelection(role);
-		const level = saved?.mode === "auto" ? AUTO_THINKING : saved?.mode === "fixed" ? saved.level : this.#roles[role]?.thinkingLevel;
+		const level =
+			saved?.mode === "auto"
+				? AUTO_THINKING
+				: saved?.mode === "fixed"
+					? saved.level
+					: this.#roles[role]?.thinkingLevel;
 		if (level === undefined || level === ThinkingLevel.Inherit) return undefined;
-		const label = saved?.mode === "auto" && saved.allowed ? `Auto [${saved.allowed.join(", ")}]` : getConfiguredThinkingLevelMetadata(level).label;
+		const label =
+			saved?.mode === "auto" && saved.allowed
+				? `Auto [${saved.allowed.join(", ")}]`
+				: getConfiguredThinkingLevelMetadata(level).label;
 		return { level, label };
 	}
 
@@ -648,8 +694,7 @@ export class ModelHubState {
 	roleThinkingTarget(role: string): { item: ModelBrowserItem; scope?: ModelRoleSelectionScope } | undefined {
 		const assignment = this.#roles[role];
 		if (!assignment) return undefined;
-		const source =
-			this.source.modelRoleStorage === "project" ? this.source.getModelRoleSource(role) : "default";
+		const source = this.source.modelRoleStorage === "project" ? this.source.getModelRoleSource(role) : "default";
 		const scope = this.source.editingScope ?? (source === "project" || source === "global" ? source : undefined);
 		const model = scope ? this.#roleForScope(role, scope).model : assignment.model;
 		if (!model || this.thinkingOptionsFor(model).length === 0) return undefined;
@@ -660,7 +705,9 @@ export class ModelHubState {
 					? this.source.getGlobalModelRole(role)
 					: this.source.getModelRole(role);
 		const selector =
-			storedSelector && (isGlobSelectorPattern(storedSelector) || isRegexSelectorPattern(storedSelector)) && !storedSelector.includes(",")
+			storedSelector &&
+			(isGlobSelectorPattern(storedSelector) || isRegexSelectorPattern(storedSelector)) &&
+			!storedSelector.includes(",")
 				? storedSelector
 				: `${model.provider}/${model.id}`;
 		return {
@@ -698,9 +745,10 @@ export class ModelHubState {
 		if (this.#configError) return `  ${this.#configError}`;
 		const entry = this.activeEntry();
 		if (entry.kind === "recent") return "  No recently used models yet";
-		if (entry.kind === "folder") return entry.folder?.models.length
-			? t("overlaysModel.hub.empty.folderUnavailable")
-			: t("overlaysModel.hub.empty.folder", { key: "Ctrl+Alt+A" });
+		if (entry.kind === "folder")
+			return entry.folder?.models.length
+				? t("overlaysModel.hub.empty.folderUnavailable")
+				: t("overlaysModel.hub.empty.folder", { key: "Ctrl+Alt+A" });
 		if (entry.kind === "newModels") return t("overlaysModel.hub.empty.new");
 		if (entry.kind !== "provider" || entry.locked) return undefined;
 		if (this.browser.query.trim()) {
@@ -874,9 +922,12 @@ export class ModelHubState {
 		this.#newModelItems.sort((a, b) => b.discovery!.timestamp - a.discovery!.timestamp);
 		const delay = next - now;
 		if (Number.isFinite(delay)) {
-			this.#newModelTimer = setTimeout(() => {
-				if (!this.#disposed) this.#sync();
-			}, Math.min(delay, 2_147_483_647)).unref();
+			this.#newModelTimer = setTimeout(
+				() => {
+					if (!this.#disposed) this.#sync();
+				},
+				Math.min(delay, 2_147_483_647),
+			).unref();
 		}
 	}
 
@@ -950,7 +1001,9 @@ export class ModelHubState {
 			this.#fixedEntries.push({
 				id: "newModels",
 				kind: "newModels",
-				get label() { return t("overlaysModel.hub.sidebar.newModels"); },
+				get label() {
+					return t("overlaysModel.hub.sidebar.newModels");
+				},
 				annotation: String(this.#newModelItems.length),
 			});
 		}
@@ -1027,8 +1080,13 @@ export class ModelHubState {
 	#applyScope(): void {
 		const entry = this.activeEntry();
 		switch (entry.kind) {
-			case "effort": case "context": return;
-			case "variants": case "overrides": this.configPanel?.reload(); return;
+			case "effort":
+			case "context":
+				return;
+			case "variants":
+			case "overrides":
+				this.configPanel?.reload();
+				return;
 			case "folder": {
 				const models = new Set(entry.folder?.models);
 				this.browser.setShowProvider(true);
@@ -1113,11 +1171,13 @@ export class ModelHubState {
 		const query = this.#roleSearch.text.trim();
 		const roles = this.visibleRoleIds();
 		const pattern = compileMenuRegex(query);
-		const visible = !query ? roles : roles.filter(role => {
-			const info = this.source.getRoleInfo(role);
-			const label = [role, info.name, info.tag, info.description].join(" ");
-			return pattern ? pattern.regex?.test(label) : label.toLowerCase().includes(query.toLowerCase());
-		});
+		const visible = !query
+			? roles
+			: roles.filter(role => {
+					const info = this.source.getRoleInfo(role);
+					const label = [role, info.name, info.tag, info.description].join(" ");
+					return pattern ? pattern.regex?.test(label) : label.toLowerCase().includes(query.toLowerCase());
+				});
 		if (this.#roleTab === "all") {
 			const chat = visible.filter(role => this.source.getRoleInfo(role).section === "chat");
 			const kinds = visible.filter(role => this.source.getRoleInfo(role).section === "kind");
@@ -1180,7 +1240,14 @@ export class ModelHubState {
 	/** Entries the scope hop skips: separators; while searching also an empty Recent, locked and matchless providers. */
 	#isHopSkipped(entry: SidebarEntry): boolean {
 		if (entry.kind === "separator") return true;
-		if (this.#assigning && (entry.kind === "variants" || entry.kind === "overrides" || entry.kind === "effort" || entry.kind === "context")) return true;
+		if (
+			this.#assigning &&
+			(entry.kind === "variants" ||
+				entry.kind === "overrides" ||
+				entry.kind === "effort" ||
+				entry.kind === "context")
+		)
+			return true;
 		const counts = this.#searchCounts;
 		if (!counts) return false;
 		if (entry.kind === "recent") return this.#recentSearchCount === 0;
@@ -1197,15 +1264,20 @@ export class ModelHubState {
 
 	#isProviderStale(providerId: string): boolean {
 		const fetchedAt = this.registry.getProviderDiscoveryState(providerId)?.fetchedAt;
-		return fetchedAt === undefined || Date.now() - fetchedAt >= (this.source.providerRefreshStalenessMs ?? DEFAULT_PROVIDER_REFRESH_STALENESS_MS);
+		return (
+			fetchedAt === undefined ||
+			Date.now() - fetchedAt >= (this.source.providerRefreshStalenessMs ?? DEFAULT_PROVIDER_REFRESH_STALENESS_MS)
+		);
 	}
 
 	#enterProvider(entry: SidebarEntry): void {
-		if (entry.kind === "provider" && !entry.locked && entry.providerId) this.#scheduleProviderRefresh(entry.providerId);
+		if (entry.kind === "provider" && !entry.locked && entry.providerId)
+			this.#scheduleProviderRefresh(entry.providerId);
 	}
 
 	#scheduleProviderRefresh(providerId: string, options?: { force?: boolean }): void {
-		if (this.#disposed || this.scoped || !providerId || this.#options.pinnedProviders?.some(p => p.id === providerId)) return;
+		if (this.#disposed || this.scoped || !providerId || this.#options.pinnedProviders?.some(p => p.id === providerId))
+			return;
 		const force = options?.force === true;
 		if (force) {
 			const pending = this.#scheduledRefreshes.get(providerId);
@@ -1216,8 +1288,13 @@ export class ModelHubState {
 				this.#pendingCredentialRefreshes.add(providerId);
 				return;
 			}
-		} else if (this.#catalogRefreshing || this.#refreshingProviders.has(providerId) ||
-			!this.registry.getDiscoverableProviders().includes(providerId) || !this.#isProviderStale(providerId)) return;
+		} else if (
+			this.#catalogRefreshing ||
+			this.#refreshingProviders.has(providerId) ||
+			!this.registry.getDiscoverableProviders().includes(providerId) ||
+			!this.#isProviderStale(providerId)
+		)
+			return;
 		this.#setProviderRefreshing(providerId, true);
 		const timer = setTimeout(() => {
 			this.#scheduledRefreshes.delete(providerId);
@@ -1277,7 +1354,8 @@ export class ModelHubState {
 			if (refreshCommandCredentials)
 				await this.registry.refreshProvider(providerId, "online", { refreshCommandCredentials: true });
 			else if (this.registry.refreshCatalogProvider) await this.registry.refreshCatalogProvider(providerId);
-			else if (this.registry.refreshDiscoverableProviders) await this.registry.refreshDiscoverableProviders([providerId], "online");
+			else if (this.registry.refreshDiscoverableProviders)
+				await this.registry.refreshDiscoverableProviders([providerId], "online");
 			else await this.registry.refreshProvider(providerId, "online");
 			await this.#afterRegistryRefresh(providerId);
 		} catch (error) {
@@ -1535,7 +1613,9 @@ export class ModelHubState {
 
 	#chooseSelector(target: AssignTarget): void {
 		this.#strip = {
-			kind: "selectorChoice", target, index: 0,
+			kind: "selectorChoice",
+			target,
+			index: 0,
 			chips: [
 				{ label: t("overlaysModel.hub.strip.pickModel"), action: "assign" },
 				{ label: t("overlaysModel.hub.strip.pattern"), action: "assign" },
@@ -1544,7 +1624,12 @@ export class ModelHubState {
 	}
 
 	#choosePattern(target: AssignTarget, previousKey?: string): void {
-		const text = previousKey ?? (target.kind === "fallback" && target.index !== null ? this.fallbackChains()[target.role]?.[target.index] : undefined) ?? "";
+		const text =
+			previousKey ??
+			(target.kind === "fallback" && target.index !== null
+				? this.fallbackChains()[target.role]?.[target.index]
+				: undefined) ??
+			"";
 		this.#strip = { kind: "name", purpose: "pattern", target, previousKey, field: { text, cursor: text.length } };
 		this.#configError = undefined;
 	}
@@ -1565,11 +1650,17 @@ export class ModelHubState {
 				this.#configError = t("overlaysModel.hub.error.selector");
 				return;
 			}
-			if (target.kind === "fallbackKey" && isGlobSelectorPattern(selector) && !/^([^/*?[\]{}]+\/)+\*$/.test(selector)) {
+			if (
+				target.kind === "fallbackKey" &&
+				isGlobSelectorPattern(selector) &&
+				!/^([^/*?[\]{}]+\/)+\*$/.test(selector)
+			) {
 				this.#configError = t("overlaysModel.hub.error.chainPattern");
 				return;
 			}
-			try { assertValidSelectorPattern(selector); } catch {
+			try {
+				assertValidSelectorPattern(selector);
+			} catch {
 				this.#configError = t("overlaysModel.hub.error.glob");
 				return;
 			}
@@ -1582,7 +1673,12 @@ export class ModelHubState {
 				return;
 			}
 			if (!previous) return this.#chooseSelector({ kind: "fallback", role: selector, index: null });
-			if (selector !== previous && (!this.callbacks.onFallbackChainKeyChange || this.callbacks.onFallbackChainKeyChange(previous, selector) === false)) return;
+			if (
+				selector !== previous &&
+				(!this.callbacks.onFallbackChainKeyChange ||
+					this.callbacks.onFallbackChainKeyChange(previous, selector) === false)
+			)
+				return;
 			this.#strip = null;
 			this.#sync();
 			const index = this.#rolesRows.findIndex(row => row.kind === "chainKey" && row.role === selector);
@@ -1708,9 +1804,12 @@ export class ModelHubState {
 		});
 	}
 
-	#acceptEffort(strip: Exclude<StripState, { kind: "name" | "selectorChoice" }>, level: ConfiguredThinkingLevel): void {
+	#acceptEffort(
+		strip: Exclude<StripState, { kind: "name" | "selectorChoice" }>,
+		level: ConfiguredThinkingLevel,
+	): void {
 		const pattern = strip.kind === "patternEffort";
-		const selector = pattern ? strip.selector : strip.fallbackSelector ?? strip.item.selector;
+		const selector = pattern ? strip.selector : (strip.fallbackSelector ?? strip.item.selector);
 		const fallback = pattern ? strip.target : strip.fallbackTarget;
 		let selection: HubEffortSelection;
 		if (level === AUTO_THINKING) {
@@ -1757,7 +1856,8 @@ export class ModelHubState {
 		if (!chip) return;
 		if (strip.kind === "selectorChoice") return this.#activateSelectorChoice(strip.target, strip.index);
 		if (strip.kind === "patternEffort") {
-			if (chip.thinkingLevel !== undefined) this.#acceptEffort(strip, strip.toggle ? AUTO_THINKING : chip.thinkingLevel);
+			if (chip.thinkingLevel !== undefined)
+				this.#acceptEffort(strip, strip.toggle ? AUTO_THINKING : chip.thinkingLevel);
 			return;
 		}
 		switch (chip.action) {
@@ -1776,7 +1876,8 @@ export class ModelHubState {
 					committed.role === chip.role &&
 					committed.scope === chip.scope;
 				if (chip.role && !repeat) {
-					if (this.source.editingScope || this.source.modelRoleStorage === "project") this.callbacks.onUnassign(chip.role, chip.scope);
+					if (this.source.editingScope || this.source.modelRoleStorage === "project")
+						this.callbacks.onUnassign(chip.role, chip.scope);
 					else this.callbacks.onUnassign(chip.role);
 					this.#sync();
 				}
@@ -1801,7 +1902,8 @@ export class ModelHubState {
 				}
 				break;
 			case "thinking": {
-				if (chip.thinkingLevel !== undefined) this.#acceptEffort(strip, strip.toggle ? AUTO_THINKING : chip.thinkingLevel);
+				if (chip.thinkingLevel !== undefined)
+					this.#acceptEffort(strip, strip.toggle ? AUTO_THINKING : chip.thinkingLevel);
 				break;
 			}
 		}
@@ -2019,7 +2121,6 @@ export class ModelHubState {
 	#overridesPanel?: ModelOverridesPanel;
 	#variantsPanel?: ModelVariantsPanel;
 
-
 	#variants(): ModelVariantsPanel {
 		return (this.#variantsPanel ??= new ModelVariantsPanel({
 			scope: () => this.source.editingScope,
@@ -2071,7 +2172,16 @@ export class ModelHubState {
 
 	#folderPanel?: ModelConfigPanel;
 	folderActions(): (typeof FOLDER_ACTIONS)[number][] {
-		if (!this.source.modelFolders || this.#strip || this.#filter || this.configPanel || this.ruleEditor?.editing || this.#assignmentPending || this.#externalEditPending) return [];
+		if (
+			!this.source.modelFolders ||
+			this.#strip ||
+			this.#filter ||
+			this.configPanel ||
+			this.ruleEditor?.editing ||
+			this.#assignmentPending ||
+			this.#externalEditPending
+		)
+			return [];
 		const entry = this.activeEntry();
 		const selected =
 			this.#focus === "list" && this.isBrowserView(entry) && !this.#pinnedFocused
@@ -2100,27 +2210,50 @@ export class ModelHubState {
 		if (!source) return;
 		const folder = this.activeEntry().folder;
 		const selector = this.browser.pickerSelected ?? undefined;
-		const close = () => { this.#folderPanel = undefined; this.#focus = "scope"; };
+		const close = () => {
+			this.#folderPanel = undefined;
+			this.#focus = "scope";
+		};
 		if (action === "folderRules") {
 			if (!folder) return;
-			this.#folderPanel = new ModelFolderRulesPanel(folder.name, folder.rules,
-				(rules, operation) => this.#applyFolderRules(folder.name, rules, operation), close);
+			this.#folderPanel = new ModelFolderRulesPanel(
+				folder.name,
+				folder.rules,
+				(rules, operation) => this.#applyFolderRules(folder.name, rules, operation),
+				close,
+			);
 		} else if (action === "folderRemove") {
 			if (!folder || !selector) return;
 			try {
-				source.save(source.entries.map(item => item.name === folder.name ? { ...item, models: item.models.filter(id => id !== selector) } : item));
+				source.save(
+					source.entries.map(item =>
+						item.name === folder.name ? { ...item, models: item.models.filter(id => id !== selector) } : item,
+					),
+				);
 				this.#sync();
-			} catch (error) { this.#configError = errorText(error); }
+			} catch (error) {
+				this.#configError = errorText(error);
+			}
 			return;
 		} else {
 			const previous = this.#focus;
-			const restore = () => { this.#folderPanel = undefined; this.#focus = previous; };
-			this.#folderPanel = new ModelFolderEditor(action, folder?.name, selector, () => source.entries, (folders, select) => {
-				source.save(folders);
-				restore();
-				this.#sync();
-				if (select !== undefined) this.#setActiveEntry("folder:" + select);
-			}, restore);
+			const restore = () => {
+				this.#folderPanel = undefined;
+				this.#focus = previous;
+			};
+			this.#folderPanel = new ModelFolderEditor(
+				action,
+				folder?.name,
+				selector,
+				() => source.entries,
+				(folders, select) => {
+					source.save(folders);
+					restore();
+					this.#sync();
+					if (select !== undefined) this.#setActiveEntry("folder:" + select);
+				},
+				restore,
+			);
 		}
 		this.#focus = "list";
 	}
@@ -2170,22 +2303,39 @@ export class ModelHubState {
 		return Math.max(0, (this.ruleEditor?.index ?? 0) - Math.max(1, this.contentRows() - 3) + 1);
 	}
 
-	get blocksMenuHistory(): boolean { return this.#externalEditPending || this.configLocked; }
+	get blocksMenuHistory(): boolean {
+		return this.#externalEditPending || this.configLocked;
+	}
 
 	get canOpenConfig(): boolean {
-		return !this.configLocked && !this.sessionOnly && this.source.editingScope !== "session" && !!this.callbacks.onOpenConfigFile &&
-			!this.#externalEditPending && !this.#assignmentPending && !this.#disposed;
+		return (
+			!this.configLocked &&
+			!this.sessionOnly &&
+			this.source.editingScope !== "session" &&
+			!!this.callbacks.onOpenConfigFile &&
+			!this.#externalEditPending &&
+			!this.#assignmentPending &&
+			!this.#disposed
+		);
 	}
 
 	async #openConfig(): Promise<void> {
 		if (!this.canOpenConfig) return;
 		const entry = this.activeEntry();
 		const compaction = this.#strip?.kind === "name" && this.#strip.purpose === "compaction";
-		const section = compaction ? "context" : this.ruleEditor?.section ?? (entry.kind === "roles" ? "roles" : "overrides");
+		const section = compaction
+			? "context"
+			: (this.ruleEditor?.section ?? (entry.kind === "roles" ? "roles" : "overrides"));
 		const row = this.#rolesRows[this.#roleIndex];
-		const stored = section === "roles" && this.#strip?.kind !== "name" && this.source.modelRoleStorage === "project" && row?.kind === "role"
-			? this.source.getModelRoleSource(row.role) : "global";
-		const scope = (section === "roles" ? this.source.editingScope : undefined) ?? (stored === "project" ? "project" : "global");
+		const stored =
+			section === "roles" &&
+			this.#strip?.kind !== "name" &&
+			this.source.modelRoleStorage === "project" &&
+			row?.kind === "role"
+				? this.source.getModelRoleSource(row.role)
+				: "global";
+		const scope =
+			(section === "roles" ? this.source.editingScope : undefined) ?? (stored === "project" ? "project" : "global");
 		this.#externalEditPending = true;
 		try {
 			await this.callbacks.onOpenConfigFile?.(section, scope);
@@ -2201,10 +2351,13 @@ export class ModelHubState {
 	get pinnedAction() {
 		const entry = this.activeEntry();
 		return entry.kind === "provider" && !this.#assigning && !this.sessionOnly
-			? this.#options.pinnedProviders?.find(provider => provider.id === entry.providerId)?.action : undefined;
+			? this.#options.pinnedProviders?.find(provider => provider.id === entry.providerId)?.action
+			: undefined;
 	}
 
-	get pinnedFocused(): boolean { return this.#pinnedFocused && !!this.pinnedAction; }
+	get pinnedFocused(): boolean {
+		return this.#pinnedFocused && !!this.pinnedAction;
+	}
 
 	#pinnedKey(id: string): boolean {
 		const action = this.pinnedAction;
@@ -2223,8 +2376,18 @@ export class ModelHubState {
 	}
 
 	get canCycleScope(): boolean {
-		return !this.configLocked && !this.sessionOnly && !!this.source.cycleScope && !this.ruleEditor?.editing && !this.#strip && !this.#filter &&
-			!this.#assignmentPending && !this.#assigning && !this.#externalEditPending && !this.#disposed;
+		return (
+			!this.configLocked &&
+			!this.sessionOnly &&
+			!!this.source.cycleScope &&
+			!this.ruleEditor?.editing &&
+			!this.#strip &&
+			!this.#filter &&
+			!this.#assignmentPending &&
+			!this.#assigning &&
+			!this.#externalEditPending &&
+			!this.#disposed
+		);
 	}
 
 	get scopeLabel(): string | undefined {
@@ -2239,14 +2402,28 @@ export class ModelHubState {
 	}
 
 	get canEditFacts(): boolean {
-		return !this.configPanel && !this.sessionOnly && !!this.callbacks.onEditFacts && !this.ruleEditor?.editing && !this.#strip && !this.#filter &&
-			!this.#assignmentPending && !this.#assigning && !this.#externalEditPending && !this.#disposed;
+		return (
+			!this.configPanel &&
+			!this.sessionOnly &&
+			!!this.callbacks.onEditFacts &&
+			!this.ruleEditor?.editing &&
+			!this.#strip &&
+			!this.#filter &&
+			!this.#assignmentPending &&
+			!this.#assigning &&
+			!this.#externalEditPending &&
+			!this.#disposed
+		);
 	}
 
 	#editFacts(): void {
 		if (!this.canEditFacts) return;
 		const entry = this.activeEntry();
-		const model = this.rolesView() ? this.roleRowModel() : this.#focus === "list" && !this.ruleEditor ? this.browser.selected()?.model : undefined;
+		const model = this.rolesView()
+			? this.roleRowModel()
+			: this.#focus === "list" && !this.ruleEditor
+				? this.browser.selected()?.model
+				: undefined;
 		this.callbacks.onEditFacts?.(model?.provider ?? entry.providerId, model);
 	}
 
@@ -2304,7 +2481,6 @@ export class ModelHubState {
 		}
 	}
 
-
 	/** A key, as the old hub took it: strips first, then cancel, pane keys, the Roles view, the list. */
 	handleKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
@@ -2328,11 +2504,15 @@ export class ModelHubState {
 			return;
 		}
 		const rules = this.ruleEditor;
-		const literal = this.#filter || this.#strip?.kind === "name" || this.configLocked || rules?.field || rules?.search.focused;
+		const literal =
+			this.#filter || this.#strip?.kind === "name" || this.configLocked || rules?.field || rules?.search.focused;
 		if (this.#options.vim && !literal) {
 			const previousG = this.#pendingG;
 			this.#pendingG = false;
-			if (key.id === "g" && !previousG) { this.#pendingG = true; return; }
+			if (key.id === "g" && !previousG) {
+				this.#pendingG = true;
+				return;
+			}
 			if (key.id === "shift+g" || key.text === "G" || (key.id === "g" && previousG)) {
 				id = key.id === "g" ? "home" : "end";
 				key = { ...key, id, text: undefined };
@@ -2357,7 +2537,10 @@ export class ModelHubState {
 		}
 		if (this.#filter) return this.#filterKey(key);
 		const folderAction = this.folderActions().find(action => action.key === key.id);
-		if (folderAction) { if (key.kind !== "repeat") this.#runFolderAction(folderAction.id); return; }
+		if (folderAction) {
+			if (key.kind !== "repeat") this.#runFolderAction(folderAction.id);
+			return;
+		}
 		const panel = this.configPanel;
 		if (panel) {
 			if (panel.pending) return;
@@ -2365,24 +2548,41 @@ export class ModelHubState {
 				panel.key(key, Math.max(1, this.contentRows() - 4));
 				return;
 			}
-			if (getKeybindings().matches(key, "tui.select.search")) { this.#focus = "list"; panel.list.search.focus(); return; }
-			if (id === "enter" || id === "right" || id === "space") { this.#focus = "list"; return; }
+			if (getKeybindings().matches(key, "tui.select.search")) {
+				this.#focus = "list";
+				panel.list.search.focus();
+				return;
+			}
+			if (id === "enter" || id === "right" || id === "space") {
+				this.#focus = "list";
+				return;
+			}
 		}
 		if (rules) {
-			if (rules.editing) { rules.key(key, this.contentRows() - 3); return; }
+			if (rules.editing) {
+				rules.key(key, this.contentRows() - 3);
+				return;
+			}
 			if (getKeybindings().matches(key, "tui.select.search")) {
 				this.#focus = "list";
 				rules.search.focus();
 				return;
 			}
-			if (this.#focus === "scope" && ["enter", "right", "space"].includes(id)) { this.#focus = "list"; return; }
+			if (this.#focus === "scope" && ["enter", "right", "space"].includes(id)) {
+				this.#focus = "list";
+				return;
+			}
 			if (this.#focus === "list" && rules.key(key, this.contentRows() - 3)) return;
 		}
 		if (cancelKey) {
 			this.cancel();
 			return;
 		}
-		if (this.sessionOnly && this.callbacks.onPickTask && this.#options.taskModeKeys?.some(chord => chord === key.id)) {
+		if (
+			this.sessionOnly &&
+			this.callbacks.onPickTask &&
+			this.#options.taskModeKeys?.some(chord => chord === key.id)
+		) {
 			this.#taskMode = !this.#taskMode;
 			const current = this.currentSelector;
 			this.browser.setCurrentSelector(current);
@@ -2475,7 +2675,10 @@ export class ModelHubState {
 
 	/** The cancel ladder: close a strip, leave assign mode, clear the query, close the hub. */
 	cancel(): void {
-		if (this.configPanel && (this.configLocked || this.#focus === "list")) { this.#panelKey(this.configPanel, "\x1b"); return; }
+		if (this.configPanel && (this.configLocked || this.#focus === "list")) {
+			this.#panelKey(this.configPanel, "\x1b");
+			return;
+		}
 		if (this.ruleEditor?.back()) return;
 		if (this.#assignmentPending) {
 			this.callbacks.onCancel();
@@ -2509,8 +2712,7 @@ export class ModelHubState {
 				if (key.id === "escape" || matchesSelectCancel(key)) {
 					if (strip.purpose === "pattern" && !strip.previousKey) this.#chooseSelector(strip.target);
 					else this.#closeStrip();
-				}
-				else if (getKeybindings().matches(key, "tui.select.search") || key.id === "enter") strip.focused = true;
+				} else if (getKeybindings().matches(key, "tui.select.search") || key.id === "enter") strip.focused = true;
 				return;
 			}
 			if (key.id === "ctrl+c") return this.#closeStrip();
@@ -2519,7 +2721,7 @@ export class ModelHubState {
 				return;
 			}
 			if (key.id === "enter" || (printable(key) === undefined && id === "enter")) return this.#submitNameStrip();
-			const history = strip.history ??= new UndoHistory();
+			const history = (strip.history ??= new UndoHistory());
 			if (printable(key) === undefined && getKeybindings().matches(key, "tui.editor.undo")) {
 				strip.field = history.undo(strip.field) ?? strip.field;
 				strip.typing = false;
@@ -2683,7 +2885,9 @@ export class ModelHubState {
 							selection =
 								resolved.thinkingLevel === AUTO_THINKING
 									? { mode: "auto" }
-									: resolved.thinkingLevel === ThinkingLevel.Inherit ? { mode: "inherit" } : { mode: "fixed", level: resolved.thinkingLevel };
+									: resolved.thinkingLevel === ThinkingLevel.Inherit
+										? { mode: "inherit" }
+										: { mode: "fixed", level: resolved.thinkingLevel };
 						}
 					}
 					this.#yankedFallback = [
@@ -2754,8 +2958,15 @@ export class ModelHubState {
 				if (!role) return;
 				const budget = action === "budget";
 				if (budget ? !this.callbacks.onRoleTokenBudgetChange : !this.callbacks.onRoleDescriptionChange) return;
-				const text = budget ? String(this.source.getRoleTokenBudget?.(role) ?? "") : (this.source.getRoleInfo(role).description ?? "");
-				this.#strip = { kind: "name", purpose: budget ? "roleBudget" : "description", role, field: { text, cursor: text.length } };
+				const text = budget
+					? String(this.source.getRoleTokenBudget?.(role) ?? "")
+					: (this.source.getRoleInfo(role).description ?? "");
+				this.#strip = {
+					kind: "name",
+					purpose: budget ? "roleBudget" : "description",
+					role,
+					field: { text, cursor: text.length },
+				};
 				return;
 			}
 			case "pick":
@@ -2863,10 +3074,24 @@ export class ModelHubState {
 
 	/** A click on a sidebar entry: pick the scope (Roles dives into its rows; a second click on a locked provider logs in). */
 	clickSidebarEntry(id: string | undefined): void {
-		if (this.configLocked || this.ruleEditor?.editing || this.#externalEditPending || this.#assignmentPending || this.#strip) return;
+		if (
+			this.configLocked ||
+			this.ruleEditor?.editing ||
+			this.#externalEditPending ||
+			this.#assignmentPending ||
+			this.#strip
+		)
+			return;
 		const clicked = this.#entries.find(entry => entry.id === id);
 		if (!clicked || clicked.kind === "separator") return;
-		if (this.#assigning && (clicked.kind === "variants" || clicked.kind === "overrides" || clicked.kind === "effort" || clicked.kind === "context")) return;
+		if (
+			this.#assigning &&
+			(clicked.kind === "variants" ||
+				clicked.kind === "overrides" ||
+				clicked.kind === "effort" ||
+				clicked.kind === "context")
+		)
+			return;
 		batch(() => {
 			const already = clicked.id === this.#activeEntryId;
 			if (clicked.kind === "roles") this.#assigning = null;
@@ -2943,7 +3168,10 @@ export class ModelHubState {
 					const panel = this.configPanel;
 					if (panel) {
 						const row = panel.list.rows[this.configStart(panel) + bodyLine - 3];
-						if (bodyLine >= 3 && row && !panel.field) { this.#focus = "list"; panel.list.select(row.value, panel.list.selected === row.value); }
+						if (bodyLine >= 3 && row && !panel.field) {
+							this.#focus = "list";
+							panel.list.select(row.value, panel.list.selected === row.value);
+						}
 					} else if (this.ruleEditor) {
 						const index = this.ruleStart() + bodyLine - 2;
 						const row = this.ruleEditor.rows[index];
@@ -3007,7 +3235,10 @@ export class ModelHubState {
 
 	#handleEvent(event: { type: "select" | "activate" | "action"; item?: string; act?: string; value?: string }): void {
 		if (this.#disposed || this.#externalEditPending) return;
-		if (this.helpOpen) { this.helpOpen = false; return; }
+		if (this.helpOpen) {
+			this.helpOpen = false;
+			return;
+		}
 		if (event.type === "action" && event.act === "close") {
 			this.cancel();
 			return;
@@ -3019,10 +3250,17 @@ export class ModelHubState {
 			if (this.#strip || event.item === undefined) return;
 			const panel = this.configPanel;
 			if (panel) {
-				if (!panel.pending && !panel.field) { this.#focus = "list"; panel.list.select(event.item, event.type === "activate"); }
+				if (!panel.pending && !panel.field) {
+					this.#focus = "list";
+					panel.list.select(event.item, event.type === "activate");
+				}
 				return;
 			}
-			if (this.ruleEditor) { this.#focus = "list"; this.ruleEditor.pick(event.item, event.type === "activate"); return; }
+			if (this.ruleEditor) {
+				this.#focus = "list";
+				this.ruleEditor.pick(event.item, event.type === "activate");
+				return;
+			}
 			if (rolesView) {
 				const index = this.#rolesRows.findIndex((row, i) => rolesRowKey(row, i) === event.item);
 				const row = this.#rolesRows[index];
@@ -3041,9 +3279,15 @@ export class ModelHubState {
 		if (folderAction) return this.#runFolderAction(folderAction.id);
 		if (act === "cycleScope") return this.#cycleScope();
 		if (act === "modelFacts") return this.#editFacts();
-		if (act === "openConfig") { void this.#openConfig(); return; }
+		if (act === "openConfig") {
+			void this.#openConfig();
+			return;
+		}
 		if (this.configPanel && act !== "scope") {
-			if (act === "configConfirm") { this.#focus = "list"; this.#panelKey(this.configPanel, "\r"); }
+			if (act === "configConfirm") {
+				this.#focus = "list";
+				this.#panelKey(this.configPanel, "\r");
+			}
 			return;
 		}
 		if (this.ruleEditor && act !== "scope") {

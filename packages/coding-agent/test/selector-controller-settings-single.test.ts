@@ -25,7 +25,11 @@ import { attachTerminal, createInteractiveModeContext } from "./helpers/interact
 
 /** A screen standing in for a menu's view: one `picker` node. */
 const screen = (): JSXNode => jsx("picker", {});
-const settingsSession = { getAvailableThinkingLevels: () => [], getAvailableModels: () => [], getToolInventory: () => [] };
+const settingsSession = {
+	getAvailableThinkingLevels: () => [],
+	getAvailableModels: () => [],
+	getToolInventory: () => [],
+};
 /** A session whose usage reports come from `fetchUsageReports` and whose stored credentials are `credentials`. */
 function usageSession(
 	fetchUsageReports: () => Promise<unknown>,
@@ -198,7 +202,10 @@ describe("single-instance menus", () => {
 		const unsubscribe = vi.fn();
 		const subscribeCatalogChanges = vi.fn((_listener: () => void) => unsubscribe);
 		const session = { ...pickerSession, modelRegistry: { ...pickerSession.modelRegistry, subscribeCatalogChanges } };
-		const ctx = createInteractiveModeContext({ settings: Settings.isolated({ "models.sessionPicker": "small" }), session });
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "models.sessionPicker": "small" }),
+			session,
+		});
 		const term = attachTerminal(ctx);
 		const controller = new SelectorController(ctx);
 		try {
@@ -267,7 +274,11 @@ describe("single-instance menus", () => {
 			pickers.push(props);
 			return screen();
 		});
-		const { ctx, overlays, focused } = shellContext({ settings: Settings.isolated({ "models.sessionPicker": "small" }), session: pickerSession, viewSession: pickerSession });
+		const { ctx, overlays, focused } = shellContext({
+			settings: Settings.isolated({ "models.sessionPicker": "small" }),
+			session: pickerSession,
+			viewSession: pickerSession,
+		});
 		const controller = new SelectorController(ctx);
 
 		controller.showModelSelector({ temporaryOnly: true });
@@ -283,7 +294,11 @@ describe("single-instance menus", () => {
 	});
 
 	it("mounts the searchable session picker directly in Tern's layer so its sheet can fit the composer", () => {
-		const { ctx, overlays, focused } = shellContext({ settings: Settings.isolated({ "models.sessionPicker": "small" }), session: pickerSession, viewSession: pickerSession });
+		const { ctx, overlays, focused } = shellContext({
+			settings: Settings.isolated({ "models.sessionPicker": "small" }),
+			session: pickerSession,
+			viewSession: pickerSession,
+		});
 		spyOn(ctx.shell, "native").mockReturnValue(true);
 		new SelectorController(ctx).showModelSelector({ temporaryOnly: true });
 
@@ -299,7 +314,11 @@ describe("single-instance menus", () => {
 
 	it("raises an open model picker another overlay covers instead of focusing it hidden", () => {
 		spyOn(modelPickerModule, "ModelPicker").mockImplementation(() => screen());
-		const { ctx, overlays } = shellContext({ settings: Settings.isolated({ "models.sessionPicker": "small" }), session: pickerSession, viewSession: pickerSession });
+		const { ctx, overlays } = shellContext({
+			settings: Settings.isolated({ "models.sessionPicker": "small" }),
+			session: pickerSession,
+			viewSession: pickerSession,
+		});
 		const controller = new SelectorController(ctx);
 		controller.showModelSelector({ temporaryOnly: true });
 		const picker = overlays.top();

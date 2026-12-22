@@ -1156,7 +1156,10 @@ export class BtwController {
 		}
 	}
 
-	#showHistory(store: BtwHistoryStore, history: { state?: ReturnType<BtwHistoryModel["navigationSnapshot"]> } = {}): BtwHistoryModel {
+	#showHistory(
+		store: BtwHistoryStore,
+		history: { state?: ReturnType<BtwHistoryModel["navigationSnapshot"]> } = {},
+	): BtwHistoryModel {
 		if (this.#historyOverlay && this.#historyPanel) {
 			this.ctx.openMenu("btw-history", () => this.#showHistory(store));
 			this.#refreshHistory();
@@ -1204,7 +1207,8 @@ export class BtwController {
 			escapeHides: this.ctx.shell.native(),
 		});
 		const menu = this.ctx.openMenu("btw-history", () => {
-			if (historySessionId === this.#sessionManager.getSessionId() && this.#store === store) this.#showHistory(store, history);
+			if (historySessionId === this.#sessionManager.getSessionId() && this.#store === store)
+				this.#showHistory(store, history);
 		});
 		if (!menu) return panel;
 		if (history.state) panel.restoreNavigation(history.state);

@@ -3,12 +3,7 @@ import { CHAT_INCLUDES } from "../chat/chat-mode";
 import { MAX_WEB_SEARCH_TIMEOUT_SECONDS } from "../web/search/types";
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import {
-	SETTING_TABS,
-	type SettingsDisplayEntry,
-	type SettingsHost,
-	type SettingsValueDetail,
-} from "./settings-defs";
+import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost, type SettingsValueDetail } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings, type SettingsScope } from "./settings";
 import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";

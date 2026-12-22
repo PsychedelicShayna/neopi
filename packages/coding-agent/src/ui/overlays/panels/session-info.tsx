@@ -356,11 +356,19 @@ export function SessionInfo(props: SessionInfoProps): JSXNode {
 			role={rowsRole("omp.info")}
 			gap="md"
 			// The terminal's box sits on the bottom rows, under what the transcript shows.
-			term={() => ({ report: navigation.help() ? navigation.lines().join("\n") : props.report, rows: props.rows(), ...position(), anchor: "bottom" })}
+			term={() => ({
+				report: navigation.help() ? navigation.lines().join("\n") : props.report,
+				rows: props.rows(),
+				...position(),
+				anchor: "bottom",
+			})}
 			scroll={request}
 			onKey={key}
 			onAction={(act, event) => {
-				if (navigation.help.peek()) { navigation.help.set(false); return; }
+				if (navigation.help.peek()) {
+					navigation.help.set(false);
+					return;
+				}
 				if (act === "close") props.onClose();
 				else if (act === "copy") {
 					const field = event.key.split("/").at(-2);
@@ -371,7 +379,13 @@ export function SessionInfo(props: SessionInfoProps): JSXNode {
 				}
 			}}
 		>
-			{() => navigation.help() ? <text text={navigation.lines().join("\n")} wrap="word" /> : reportGroups(report, props.context)}
+			{() =>
+				navigation.help() ? (
+					<text text={navigation.lines().join("\n")} wrap="word" />
+				) : (
+					reportGroups(report, props.context)
+				)
+			}
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				<spacer grow={1} />
 				<ActionButton

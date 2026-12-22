@@ -686,7 +686,8 @@ async function refreshGatewayApiKeyAfterAuthError(
 	return resolveAfterRotation(
 		rotation,
 		error,
-		resolveSibling ?? (() => storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal, serviceTier))),
+		resolveSibling ??
+			(() => storage.keys.getWithCredential(provider, sessionId, modelKeyOptions(model, signal, serviceTier))),
 	);
 }
 

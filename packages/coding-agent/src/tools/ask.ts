@@ -34,11 +34,7 @@ import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with 
 import { vocalizer } from "../tts/vocalizer";
 
 import type { ToolSession } from ".";
-import {
-	disambiguateDisplayLabels,
-	sanitizeCarriageReturns,
-	TRUNCATE_LENGTHS,
-} from "../utils/render-utils";
+import { disambiguateDisplayLabels, sanitizeCarriageReturns, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 import { ToolAbortError, ToolError } from "./tool-errors";

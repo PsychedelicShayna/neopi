@@ -242,7 +242,14 @@ function customFace(
 	}
 	if (isIrcMessageType(customType)) {
 		return {
-			face: () => <IrcMessageBlock message={message} operatorId={env.ircOperatorId?.()} expanded={env.expanded} visible={env.activityVisible} />,
+			face: () => (
+				<IrcMessageBlock
+					message={message}
+					operatorId={env.ircOperatorId?.()}
+					expanded={env.expanded}
+					visible={env.activityVisible}
+				/>
+			),
 		};
 	}
 	if (customType === "chronicler") {

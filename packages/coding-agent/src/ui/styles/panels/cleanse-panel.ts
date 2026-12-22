@@ -58,7 +58,7 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 			const [spinner, meter, ...rest] = child.children();
 			const value = meter ? (propsOf<TspMeterProps>(meter).value ?? 0) : 0;
 			const filled = Math.round(value * BAR_CELLS);
-			const label = meter ? propsOf<{ term?: { progress: string } }>(meter).term?.progress ?? "" : "";
+			const label = meter ? (propsOf<{ term?: { progress: string } }>(meter).term?.progress ?? "") : "";
 			const facts = rest
 				.filter(part => part.kind === "text")
 				.map(part => plainText(propsOf<TspTextProps>(part).spans));
@@ -81,12 +81,19 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 				const intent = truncate(facts?.intent ?? "", 96);
 				const args = truncate(facts?.args ?? "", 96);
 				const activity = props.retry
-					? theme.fg("warning", t("cli.commands.cleanse.retry", { attempt: props.retry.attempt, max: props.retry.max }))
+					? theme.fg(
+							"warning",
+							t("cli.commands.cleanse.retry", { attempt: props.retry.attempt, max: props.retry.max }),
+						)
 					: props.tool
 						? (intent ? intent + " " : "") + dim(args ? `${props.tool.name} ${args}` : props.tool.name)
-						: intent || dim(t(facts?.started ? "cli.commands.cleanse.thinking" : "cli.commands.cleanse.starting"));
+						: intent ||
+							dim(t(facts?.started ? "cli.commands.cleanse.thinking" : "cli.commands.cleanse.starting"));
 				const count = props.stats?.tools ?? 0;
-				const tools = count ? t(count === 1 ? "cli.commands.cleanse.tools.one" : "cli.commands.cleanse.tools.many", { count }) + " · " : "";
+				const tools = count
+					? t(count === 1 ? "cli.commands.cleanse.tools.one" : "cli.commands.cleanse.tools.many", { count }) +
+						" · "
+					: "";
 				rows.push(
 					`${theme.fg("warning", frame)} ${theme.style("strong", props.name)} ${task} ${dim("·")} ${activity} ${dim(`· ${tools}${age}`)}`,
 				);

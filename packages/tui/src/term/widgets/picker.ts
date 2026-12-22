@@ -102,7 +102,8 @@ defineWidget("picker", {
 			return select(node, pickerStep(node, 1, { wrap: false }), cx);
 		if (mouse.button === "left" && mouse.action === "press" && hit.item !== undefined) {
 			const props = node.props() as TspPickerProps;
-			if (hit.item === props.selected || pickerTerm(node).activateOnPress) cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
+			if (hit.item === props.selected || pickerTerm(node).activateOnPress)
+				cx.emit({ type: "activate", key: cx.keypath, item: hit.item });
 			else cx.emit({ type: "select", key: cx.keypath, item: hit.item });
 			return true;
 		}

@@ -82,15 +82,7 @@ test.skipIf(process.platform === "win32")(
 			asyncJobManager: manager,
 		});
 		const term = createModeTerminal({ columns: 120, rows: 36, settings });
-		const mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			term.frame,
-		);
+		const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		const host = new ControlHost({ session, role: "tui", dir: temp.join("ctl"), tmuxPane: null });
 		let client: ControlClient | undefined;
 		const promote = vi.spyOn(autoBackground, "resolveAutoBackgroundWaitMs").mockReturnValue(0);
@@ -149,9 +141,7 @@ test.skipIf(process.platform === "win32")(
 			// Nothing except the test can release the bash process. Both inputs must
 			// be answered without Esc and before the job can possibly resume the run.
 			await Bun.write(temp.join("release"), "");
-			await term.waitFor(
-				() => visible("Background result received") && !visible("Waiting for background job"),
-			);
+			await term.waitFor(() => visible("Background result received") && !visible("Waiting for background job"));
 			expect(visible("Background result received")).toBe(true);
 			expect(visible("Waiting for background job")).toBe(false);
 		} finally {

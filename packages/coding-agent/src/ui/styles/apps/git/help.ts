@@ -8,7 +8,10 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 
 defineRolePainter("col", "omp.app.git.help", (node, cx) => {
 	const theme = cx.theme;
-	const { groups: source = [], viewport } = termOf<{ groups: readonly GitShortcutGroup[]; viewport(total: number, height: number): number }>(node);
+	const { groups: source = [], viewport } = termOf<{
+		groups: readonly GitShortcutGroup[];
+		viewport(total: number, height: number): number;
+	}>(node);
 	const groups = source.map(group => ({
 		head: t(group.title),
 		rows: group.rows.map(row => ({ keys: row.keys.map(key => keyLabel(theme, key)).join(" "), does: t(row.label) })),

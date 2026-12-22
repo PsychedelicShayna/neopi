@@ -1975,13 +1975,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				if (disabled) {
 					targetId = disabled.id;
 					const { data, salt } = this.#seal(serialized.data);
-					this.#reactivateStmt.run(
-						serialized.credentialType,
-						data,
-						salt,
-						serialized.identityKey,
-						disabled.id,
-					);
+					this.#reactivateStmt.run(serialized.credentialType, data, salt, serialized.identityKey, disabled.id);
 				}
 			}
 

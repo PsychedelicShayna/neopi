@@ -103,7 +103,10 @@ describe("keys typed during an image paste", () => {
 			await (++reads === 1 ? first : second).promise;
 			return { data: new Uint8Array(PNG_1X1), mimeType: "image/png" };
 		});
-		ctx.composer.onSubmit = text => { submitted.push(text); sent.resolve(); };
+		ctx.composer.onSubmit = text => {
+			submitted.push(text);
+			sent.resolve();
+		};
 		term.paste("");
 		term.paste("");
 		term.paste("C");

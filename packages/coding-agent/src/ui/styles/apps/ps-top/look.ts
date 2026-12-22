@@ -113,23 +113,45 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 
 	const header = (title: string): string => {
 		const left = " " + pen.bold(APP_NAME + " ps") + " " + pen.dim("·") + " " + title;
-		const right = pen.dim(last ? t("cli.commands.ps.header.updated", { duration: formatDuration(now - last) }) : t("cli.commands.ps.header.updatingAnsi"));
+		const right = pen.dim(
+			last
+				? t("cli.commands.ps.header.updated", { duration: formatDuration(now - last) })
+				: t("cli.commands.ps.header.updatingAnsi"),
+		);
 		const pad = Math.max(1, width - visibleWidth(left) - visibleWidth(right) - 1);
 		return truncate(`${left}${" ".repeat(pad)}${right}`, width);
 	};
 	const status = model.status();
 	model.scrollRevision();
-	if (model.help()) return { rows: menuHelpLines(undefined, t("cli.commands.ps.help.views")).map(line => truncate(line, width)).slice(0, height) };
+	if (model.help())
+		return {
+			rows: menuHelpLines(undefined, t("cli.commands.ps.help.views"))
+				.map(line => truncate(line, width))
+				.slice(0, height),
+		};
 	const view = model.view();
-	const hints = view === "table" ? t("cli.commands.ps.footer.table") : view === "info" ? t("cli.commands.ps.footer.info") : t("cli.commands.ps.footer.logs");
-	const footer = [truncate(" " + (model.statusVisible() && status ? toneText(pen, status.tone, status.text) : ""), width)];
+	const hints =
+		view === "table"
+			? t("cli.commands.ps.footer.table")
+			: view === "info"
+				? t("cli.commands.ps.footer.info")
+				: t("cli.commands.ps.footer.logs");
+	const footer = [
+		truncate(" " + (model.statusVisible() && status ? toneText(pen, status.tone, status.text) : ""), width),
+	];
 	if (view === "table") {
 		const search = model.search();
 		const error = model.searchError();
-		const value = search.focused ? search.value.slice(0, search.cursor) + "▏" + search.value.slice(search.cursor) : search.value;
+		const value = search.focused
+			? search.value.slice(0, search.cursor) + "▏" + search.value.slice(search.cursor)
+			: search.value;
 		footer.unshift(truncate(" / " + value + (error ? " " + pen.color(RED, error) : ""), width));
 	}
-	footer.push(...menuHintLines(" " + hints, width).slice(0, height - footer.length - 2).map(line => pen.dim(line)));
+	footer.push(
+		...menuHintLines(" " + hints, width)
+			.slice(0, height - footer.length - 2)
+			.map(line => pen.dim(line)),
+	);
 	const bodyHeight = height - 1 - footer.length;
 
 	if (view === "info") {
@@ -146,59 +168,68 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 			if (command) fields.push([t("cli.commands.ps.info.commandAnsi"), collapseCommand(command)]);
 			const cwd = proc?.cwd ?? unit.cwd;
 			if (cwd) fields.push([t("cli.commands.ps.info.cwdAnsi"), cwd]);
-			if (!TERMINAL_STATES[unit.state]) fields.push([t("cli.commands.ps.info.uptimeAnsi"), formatDuration(now - unit.startedAt)]);
+			if (!TERMINAL_STATES[unit.state])
+				fields.push([t("cli.commands.ps.info.uptimeAnsi"), formatDuration(now - unit.startedAt)]);
 			if (unit.exitReason) fields.push([t("cli.commands.ps.info.exitAnsi"), unit.exitReason]);
-			fields.push([t("cli.commands.ps.info.restartsAnsi"), t("cli.commands.ps.info.restartPolicyAnsi", { count: unit.restartCount, policy: unit.policy.restart })]);
-			fields.push([t("cli.commands.ps.info.leasesAnsi"), t("cli.commands.ps.info.leasesIdle", { count: unit.leases, idle: idleCell(unit) })]);
+			fields.push([
+				t("cli.commands.ps.info.restartsAnsi"),
+				t("cli.commands.ps.info.restartPolicyAnsi", { count: unit.restartCount, policy: unit.policy.restart }),
+			]);
+			fields.push([
+				t("cli.commands.ps.info.leasesAnsi"),
+				t("cli.commands.ps.info.leasesIdle", { count: unit.leases, idle: idleCell(unit) }),
+			]);
 			fields.push([t("cli.commands.ps.info.ownerAnsi"), unit.owner ?? "-"]);
 			for (const [label, value] of fields) body.push(`   ${padTo(label, 9)} ${value}`);
-			body.push(t("cli.commands.ps.info.flagsAnsi", { pty: String(proc?.pty ?? false), hold: unit.policy.hold, survive: unit.policy.survive }));
+			body.push(
+				t("cli.commands.ps.info.flagsAnsi", {
+					pty: String(proc?.pty ?? false),
+					hold: unit.policy.hold,
+					survive: unit.policy.survive,
+				}),
+			);
 		} else {
 			body.push(pen.dim(t("cli.commands.ps.info.loadingAnsi")));
 		}
 		model.infoTop = clampTop(model.infoTop, body.length, bodyHeight);
 		return {
-			rows: [
-				header("unit info"),
-				...window(body, model.infoTop, bodyHeight, width),
-				...footer,
-			],
+			rows: [header("unit info"), ...window(body, model.infoTop, bodyHeight, width), ...footer],
 		};
 	}
 
 	if (view === "logs") {
 		const row = model.current();
 		const state = model.logsState();
-		const title = t("cli.commands.ps.logs.titleAnsi", { unit: pen.bold(row ? unitName(row.unit) : "?") }) + (state ? pen.dim(" · " + state) : "");
+		const title =
+			t("cli.commands.ps.logs.titleAnsi", { unit: pen.bold(row ? unitName(row.unit) : "?") }) +
+			(state ? pen.dim(" · " + state) : "");
 		const error = model.logsError();
 		const lines = model.logsLines().map(line => ` ${error ? pen.color(RED, line) : line}`);
-		model.logsTop = model.follow() ? Math.max(0, lines.length - bodyHeight) : clampTop(model.logsTop, lines.length, bodyHeight);
+		model.logsTop = model.follow()
+			? Math.max(0, lines.length - bodyHeight)
+			: clampTop(model.logsTop, lines.length, bodyHeight);
 		return {
-			rows: [
-				header(title),
-				...window(lines, model.logsTop, bodyHeight, width),
-				...footer,
-			],
+			rows: [header(title), ...window(lines, model.logsTop, bodyHeight, width), ...footer],
 		};
 	}
 
 	const rows = model.rows();
 	const reports = model.reports();
 	const all = model.all();
-		const scopeKind = all
-			? t("cli.commands.ps.scope.allAnsi")
-			: model.target.dir !== undefined
-				? t("cli.commands.ps.scope.targetAnsi")
-				: t("cli.commands.ps.scope.currentAnsi");
-		const units =
-			rows.length === 1
-				? t("cli.commands.ps.board.unitCount", { count: rows.length })
-				: t("cli.commands.ps.board.unitCountPlural", { count: rows.length });
-		const scopes =
-			reports.length === 1
-				? t("cli.commands.ps.board.scopeCount", { count: reports.length })
-				: t("cli.commands.ps.board.scopeCountPlural", { count: reports.length });
-		const title = t("cli.commands.ps.board.summary", { units, scopes, scopeKind: pen.dim(scopeKind) });
+	const scopeKind = all
+		? t("cli.commands.ps.scope.allAnsi")
+		: model.target.dir !== undefined
+			? t("cli.commands.ps.scope.targetAnsi")
+			: t("cli.commands.ps.scope.currentAnsi");
+	const units =
+		rows.length === 1
+			? t("cli.commands.ps.board.unitCount", { count: rows.length })
+			: t("cli.commands.ps.board.unitCountPlural", { count: rows.length });
+	const scopes =
+		reports.length === 1
+			? t("cli.commands.ps.board.scopeCount", { count: reports.length })
+			: t("cli.commands.ps.board.scopeCountPlural", { count: reports.length });
+	const title = t("cli.commands.ps.board.summary", { units, scopes, scopeKind: pen.dim(scopeKind) });
 	const cellsOf = (unit: UnitSnapshot): string[] => [
 		unit.kind,
 		unitName(unit),
@@ -254,10 +285,6 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 	}
 	model.tableTop = clampTop(top, lines.length, bodyHeight);
 	return {
-		rows: [
-			header(title),
-			...window(lines, model.tableTop, bodyHeight, width),
-			...footer,
-		],
+		rows: [header(title), ...window(lines, model.tableTop, bodyHeight, width), ...footer],
 	};
 });

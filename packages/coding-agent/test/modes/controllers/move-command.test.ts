@@ -146,10 +146,18 @@ describe("CommandController /wt", () => {
 		const { ctx, state } = createMoveContext(os.tmpdir());
 		let reopen!: () => void;
 		let leave!: () => void;
-		Object.assign(ctx, { shell: ui.shell, openMenu: (_kind: string, restore: () => void) => {
-			reopen = restore;
-			return { attach: (handle: { close(): void }) => { leave = () => handle.close(); }, close: () => true };
-		} });
+		Object.assign(ctx, {
+			shell: ui.shell,
+			openMenu: (_kind: string, restore: () => void) => {
+				reopen = restore;
+				return {
+					attach: (handle: { close(): void }) => {
+						leave = () => handle.close();
+					},
+					close: () => true,
+				};
+			},
+		});
 		const pending = new CommandController(ctx).handleMoveCommand();
 		ui.send({ ev: "edit", sf: ui.sf, id: ui.node("input").id, from: 0, to: 0, text: "draft", cursor: 3, len: 0 });
 		leave();

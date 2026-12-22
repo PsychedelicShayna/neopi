@@ -9,14 +9,25 @@ it("keeps exact-file gates, unknown fields and independent parked identities unt
 	const dir = await mkdtemp(join(tmpdir(), "advisor-workspace-"));
 	try {
 		const loadFile = loadWatchdogConfigFile;
-		const files = await Promise.all((["user", "project", "project-omp"] as const).map(async scope => {
-			const path = join(dir, scope + ".yml");
-			await writeFile(path, "enabled: false\nadvisors:\n  - name: Reviewer\n    id: " + scope + "\n    instructions: Keep me\n    future: retained\n");
-			return { path, scope, doc: await loadFile(path) };
-		}));
+		const files = await Promise.all(
+			(["user", "project", "project-omp"] as const).map(async scope => {
+				const path = join(dir, scope + ".yml");
+				await writeFile(
+					path,
+					"enabled: false\nadvisors:\n  - name: Reviewer\n    id: " +
+						scope +
+						"\n    instructions: Keep me\n    future: retained\n",
+				);
+				return { path, scope, doc: await loadFile(path) };
+			}),
+		);
 		let applies = 0;
 		const workspace = new AdvisorWorkspace(files, {
-			loadFile, saveFile: saveWatchdogConfigFile, apply: async () => { applies++; },
+			loadFile,
+			saveFile: saveWatchdogConfigFile,
+			apply: async () => {
+				applies++;
+			},
 		});
 		const [user, root, nested] = files;
 		await workspace.toggle(nested!);
@@ -28,7 +39,12 @@ it("keeps exact-file gates, unknown fields and independent parked identities unt
 		expect(user!.doc.advisors[0]!.enabled).not.toBe(false);
 		await expect(workspace.copy(root!, root!.doc.advisors[0]!, nested!.path)).rejects.toThrow();
 		const { draft, index } = await workspace.copy(user!, user!.doc.advisors[0]!, nested!.path);
-		expect(draft.advisors[index]).toMatchObject({ name: "Reviewer (copy)", enabled: false, parkedCopy: true, instructions: "Keep me" });
+		expect(draft.advisors[index]).toMatchObject({
+			name: "Reviewer (copy)",
+			enabled: false,
+			parkedCopy: true,
+			instructions: "Keep me",
+		});
 		expect(draft.advisors[index]!.id).not.toBe("user");
 		draft.advisors[index]!.name = "Unsaved";
 		expect(nested!.doc.advisors[index]!.name).toBe("Reviewer (copy)");

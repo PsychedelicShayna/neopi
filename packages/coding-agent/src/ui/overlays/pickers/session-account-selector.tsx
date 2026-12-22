@@ -27,7 +27,9 @@ export function SessionAccountSelector(props: SessionAccountSelectorProps): JSXN
 	const active = props.accounts.find(account => account.active);
 	return (
 		<SelectSheet
-			searchable navigation={props.navigation} onLeave={props.onLeave}
+			searchable
+			navigation={props.navigation}
+			onLeave={props.onLeave}
 			title={t("overlaysModel.sessionAccount.title.picker", { provider: props.provider })}
 			subtitle={t("overlaysModel.sessionAccount.subtitle")}
 			icon="key-round"
@@ -47,7 +49,10 @@ export function SessionAccountSelector(props: SessionAccountSelectorProps): JSXN
 				labels: Object.fromEntries(
 					props.accounts.map(account => [
 						String(account.credentialId),
-						{ label: account.label, detail: account.active ? t("overlaysModel.sessionAccount.active") : undefined },
+						{
+							label: account.label,
+							detail: account.active ? t("overlaysModel.sessionAccount.active") : undefined,
+						},
 					]),
 				),
 			}}

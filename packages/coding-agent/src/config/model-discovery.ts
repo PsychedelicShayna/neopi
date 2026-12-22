@@ -286,8 +286,11 @@ async function withBearerKey<T>(
 ): Promise<T> {
 	return apiKey
 		? await withAuth(apiKey, (key, resolved) =>
-			attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }, wrapFetchForCredentialScope(ctx.fetch, resolved)),
-		)
+				attempt(
+					{ ...baseHeaders, Authorization: `Bearer ${key}` },
+					wrapFetchForCredentialScope(ctx.fetch, resolved),
+				),
+			)
 		: await attempt(baseHeaders, ctx.fetch);
 }
 
@@ -1657,7 +1660,9 @@ export async function discoverProxyModels(
 		if (catalogs.length === 0) throw rejection;
 		return unionAccountCatalogs(catalogs);
 	}
-	return parse(await withBearerKey(ctx, await ctx.getBearerApiKeyResolver(providerConfig.provider), baseHeaders, attempt));
+	return parse(
+		await withBearerKey(ctx, await ctx.getBearerApiKeyResolver(providerConfig.provider), baseHeaders, attempt),
+	);
 }
 
 function nativeProxyModelsFromPayload(payload: unknown, baseUrl: string): Model<Api>[] {

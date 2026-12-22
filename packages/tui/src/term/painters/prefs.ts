@@ -730,16 +730,25 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const preview = previewNode && !searching && !editing ? cx.paint(previewNode, inner).rows : undefined;
 	const bannerRows = 1 + strip.rows.length + 1 + (searching ? 1 : 0) + (scope ? 1 : 0);
 	const available = Math.max(1, height - bannerRows - 3);
-	const previewRows = preview && available >= preview.length + 10 ? ["", theme.fg("muted", "Preview:"), ...preview] : [];
+	const previewRows =
+		preview && available >= preview.length + 10 ? ["", theme.fg("muted", "Preview:"), ...preview] : [];
 
 	const items = prefsItems(props, term, theme);
 	const runs = searching ? [] : prefsRuns(items, props);
 	const selectedId = selectedRow(props, term, items);
 	const inspected = items.find(item => !item.heading && item.id === (hover ?? selectedId))?.row;
 	const details = !editing && term?.inspect ? term.inspect(inspected?.id, Math.max(1, inner - 2)) : [];
-	const band = details.length ? [theme.fg("border", theme.symbols.box.horizontal.repeat(inner)), ...details.map(line => theme.fg("muted", " " + line))] : [];
+	const band = details.length
+		? [
+				theme.fg("border", theme.symbols.box.horizontal.repeat(inner)),
+				...details.map(line => theme.fg("muted", " " + line)),
+			]
+		: [];
 	const contentRows = Math.max(1, available - previewRows.length);
-	const help = !editing && inspected ? descriptionRows(theme, inspected, inner, term?.hints?.[inspected.id] ?? inspected.hint) : [];
+	const help =
+		!editing && inspected
+			? descriptionRows(theme, inspected, inner, term?.hints?.[inspected.id] ?? inspected.hint)
+			: [];
 	const helpRows = help.slice(0, Math.max(0, contentRows - band.length - 1));
 	const maxVisible = Math.max(1, contentRows - band.length - helpRows.length);
 	// The whole window first: pointer motion anywhere clears the hover highlights.
@@ -775,7 +784,10 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 		// Compact a long form to its label and a scrolling option window; move its hit map with it.
 		if (editor.optionsAt !== undefined && editor.rows.length > contentRows) {
 			const options = control.k === "multi" ? control.options : menuOptions(control);
-			const selected = Math.max(0, options.findIndex(option => option.value === editing.option));
+			const selected = Math.max(
+				0,
+				options.findIndex(option => option.value === editing.option),
+			);
 			const count = Math.min(editor.optionCount ?? 0, Math.max(1, contentRows - 1));
 			const relative = selected - (editor.firstOption ?? 0);
 			const start = Math.max(0, Math.min(relative - count + 1, (editor.optionCount ?? 0) - count));

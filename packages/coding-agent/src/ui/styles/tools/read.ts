@@ -81,7 +81,9 @@ function paintRead(node: UiNode, cx: PaintContext): Block {
 	}
 	let title = display ? `Read ${display}${correction}` : "Read";
 	if (term?.summarySpans !== undefined)
-		title += t(term.summarySpans === 1 ? "tools.read.summary_inline.one" : "tools.read.summary_inline.many", { count: term.summarySpans });
+		title += t(term.summarySpans === 1 ? "tools.read.summary_inline.one" : "tools.read.summary_inline.many", {
+			count: term.summarySpans,
+		});
 	if (term?.conflicts)
 		title += ` ${theme.fg("warning", `(${theme.symbols.symbol("status.warning")} ${term.conflicts} conflict${term.conflicts === 1 ? "" : "s"})`)}`;
 	const output = warnings.length > 0 ? warnings.join("\n") : undefined;

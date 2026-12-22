@@ -103,7 +103,10 @@ const lineNumber = (window: SpotlightWindow, i: number) => window.start + i - wi
 // ─── Head ───────────────────────────────────────────────────────────────────
 
 /** The sheet's overlay facts: role, head line, size, anchor. */
-export function spotlightOverlay(spotlight: SpotlightDetails, terminal = false): {
+export function spotlightOverlay(
+	spotlight: SpotlightDetails,
+	terminal = false,
+): {
 	role: string;
 	head: string;
 	size: "lg";
@@ -123,9 +126,14 @@ export function spotlightOverlay(spotlight: SpotlightDetails, terminal = false):
 			: "";
 	return {
 		role: "omp.overlay.spotlight",
-		head: translate("overlays.spotlight_sheet.heading", {
-			heldOut: kept, tool: spotlight.tool, inChars: formatNumber(spotlight.inChars), outChars: formatNumber(spotlight.outChars), saved,
-		}) + uiProvenanceSuffix("features", "spotlight-sheet", terminal),
+		head:
+			translate("overlays.spotlight_sheet.heading", {
+				heldOut: kept,
+				tool: spotlight.tool,
+				inChars: formatNumber(spotlight.inChars),
+				outChars: formatNumber(spotlight.outChars),
+				saved,
+			}) + uiProvenanceSuffix("features", "spotlight-sheet", terminal),
 		size: "lg",
 		anchor: "center",
 	};
@@ -147,7 +155,13 @@ function paramsOf(request: SpotlightRequestParams): Param[] {
 		{ name: "commands", values: request.commands, style: "mono" },
 		{ name: "source", values: [request.source], style: "mono" },
 		{ name: "probe", values: [request.probe], style: "mono" },
-		{ name: "model", values: [request.model, translate("overlays.spotlight_sheet.thinking", { thinking: String(request.thinking) })] },
+		{
+			name: "model",
+			values: [
+				request.model,
+				translate("overlays.spotlight_sheet.thinking", { thinking: String(request.thinking) }),
+			],
+		},
 	];
 	return all.filter(param => param.values.some(value => sanitizeText(value).trim() !== ""));
 }
@@ -180,7 +194,9 @@ function RequestParams(props: { readonly request: SpotlightRequestParams; readon
 			<text
 				role="omp.spotlight.more"
 				actions={{ click: "params" }}
-				text={props.expanded ? translate("overlays.spotlight_sheet.fewer") : `${rest.map(p => p.name).join(", ")} ▸`}
+				text={
+					props.expanded ? translate("overlays.spotlight_sheet.fewer") : `${rest.map(p => p.name).join(", ")} ▸`
+				}
 			/>
 		) : undefined;
 	return (
@@ -197,11 +213,35 @@ function RequestParams(props: { readonly request: SpotlightRequestParams; readon
 type LineClass = "a" | "s" | "n" | "c" | "hot" | "cut";
 
 const LEGEND: readonly { readonly cls: LineClass; readonly tone: TspTone; readonly label: string }[] = [
-	{ cls: "a", tone: "accent", get label() { return translate("overlays.spotlight_sheet.kept_score"); } },
-	{ cls: "s", tone: "neutral", get label() { return translate("overlays.spotlight_sheet.kept_structure"); } },
+	{
+		cls: "a",
+		tone: "accent",
+		get label() {
+			return translate("overlays.spotlight_sheet.kept_score");
+		},
+	},
+	{
+		cls: "s",
+		tone: "neutral",
+		get label() {
+			return translate("overlays.spotlight_sheet.kept_structure");
+		},
+	},
 	{ cls: "n", tone: "user", label: "named" },
-	{ cls: "c", tone: "info", get label() { return translate("overlays.spotlight_sheet.kept_context"); } },
-	{ cls: "hot", tone: "error", get label() { return translate("overlays.spotlight_sheet.cut_hot"); } },
+	{
+		cls: "c",
+		tone: "info",
+		get label() {
+			return translate("overlays.spotlight_sheet.kept_context");
+		},
+	},
+	{
+		cls: "hot",
+		tone: "error",
+		get label() {
+			return translate("overlays.spotlight_sheet.cut_hot");
+		},
+	},
 	{ cls: "cut", tone: "muted", label: "cut" },
 ];
 
@@ -224,7 +264,11 @@ function LegendKey(props: { readonly swatch: JSXNode; readonly label: string }):
 
 function rankFacts(rank: SpotlightRank): string {
 	return rank.budget !== undefined
-		? translate("overlays.spotlight_sheet.budget_cutoff", { count: thousands(rank.used ?? 0), count2: thousands(rank.budget), fixed: two(rank.cutoff) })
+		? translate("overlays.spotlight_sheet.budget_cutoff", {
+				count: thousands(rank.used ?? 0),
+				count2: thousands(rank.budget),
+				fixed: two(rank.cutoff),
+			})
 		: translate("overlays.spotlight_sheet.cutoff", { fixed: two(rank.cutoff) });
 }
 
@@ -256,7 +300,13 @@ function Summary(props: {
 	}
 	const facts: string[] = [];
 	if (props.rank) facts.push(rankFacts(props.rank));
-	if (props.shown < props.total) facts.push(translate("overlays.spotlight_sheet.first_lines", { count: thousands(props.shown), count2: thousands(props.total) }));
+	if (props.shown < props.total)
+		facts.push(
+			translate("overlays.spotlight_sheet.first_lines", {
+				count: thousands(props.shown),
+				count2: thousands(props.total),
+			}),
+		);
 	if (keys.length === 0 && facts.length === 0) return null;
 	return (
 		<row role="omp.spotlight.summary" gap="md" align="center" wrap>
@@ -302,8 +352,12 @@ function markOf(original: SpotlightOriginal, window: SpotlightWindow, i: number)
 }
 
 const CUT_WHY: Partial<Record<SpotlightReason, string>> = {
-	get b() { return translate("overlays.spotlight_sheet.cut_budget"); },
-	get r() { return translate("overlays.spotlight_sheet.seen_earlier"); },
+	get b() {
+		return translate("overlays.spotlight_sheet.cut_budget");
+	},
+	get r() {
+		return translate("overlays.spotlight_sheet.seen_earlier");
+	},
 	f: "folded",
 };
 
@@ -312,7 +366,11 @@ function cutReason(original: SpotlightOriginal, window: SpotlightWindow, i: numb
 	const last = window.rank?.last;
 	if (reason === "b" && window.rank && last) {
 		const score = sum(partsOf(window.rank, last.line - 1));
-		return translate("overlays.spotlight_sheet.budget_explanation", { value: String(window.start + last.line - 1), fixed: two(score), count: thousands(last.chars) });
+		return translate("overlays.spotlight_sheet.budget_explanation", {
+			value: String(window.start + last.line - 1),
+			fixed: two(score),
+			count: thousands(last.chars),
+		});
 	}
 	return reason === undefined ? undefined : CUT_WHY[reason];
 }
@@ -327,12 +385,19 @@ function hotCard(sheet: Sheet, window: SpotlightWindow, i: number): TspPropNode 
 	if (window.path !== undefined) codeProps.path = window.path;
 	if (mark) codeProps.marks = [mark];
 	const children: TspPropNode[] = [
-		{ k: "text", p: { spans: [{ s: "muted", t: translate("overlays.spotlight_sheet.hottest_line", { line: String(line) }) }] } },
+		{
+			k: "text",
+			p: { spans: [{ s: "muted", t: translate("overlays.spotlight_sheet.hottest_line", { line: String(line) }) }] },
+		},
 		{ k: "code", p: codeProps },
 	];
 	if (window.rank) {
 		const parts = partsOf(window.rank, i - window.at);
-		const t = translate("overlays.spotlight_sheet.score_cutoff", { join: parts.map(two).join(" + "), fixed: two(sum(parts)), fixed2: two(window.rank.cutoff) });
+		const t = translate("overlays.spotlight_sheet.score_cutoff", {
+			join: parts.map(two).join(" + "),
+			fixed: two(sum(parts)),
+			fixed2: two(window.rank.cutoff),
+		});
 		children.push({ k: "text", p: { spans: [{ s: "muted", t }] } });
 	}
 	if (why !== undefined) children.push({ k: "text", p: { spans: [{ s: "error", t: why }] } });
@@ -366,7 +431,13 @@ function foldOf(sheet: Sheet, window: SpotlightWindow, from: number, to: number)
 	const fold: TspCodeFold = { from: first, to: last, label: `↺ :${first}-${last}` };
 	if (hot < 0) return { ...fold, note };
 	const why = CUT_WHY[reasonOf(original.why, hot) ?? "-"];
-	note.push({ s: "error", t: translate("overlays.spotlight_sheet.line_note", { lineNumber: String(lineNumber(window, hot)), value: why ? ` ${why}` : "" }) });
+	note.push({
+		s: "error",
+		t: translate("overlays.spotlight_sheet.line_note", {
+			lineNumber: String(lineNumber(window, hot)),
+			value: why ? ` ${why}` : "",
+		}),
+	});
 	return { ...fold, note, tone: "error", hovercard: hotCard(sheet, window, hot) };
 }
 
@@ -430,7 +501,10 @@ function WindowSection(props: { readonly sheet: Sheet; readonly section: Section
 		shown === 0
 			? translate("overlays.spotlight_sheet.past_line_limit", { count: thousands(SPOTLIGHT_VIEW_LINES) })
 			: shown < section.lines
-				? translate("overlays.spotlight_sheet.shown_lines", { count: thousands(shown), count2: thousands(section.lines) })
+				? translate("overlays.spotlight_sheet.shown_lines", {
+						count: thousands(shown),
+						count2: thousands(section.lines),
+					})
 				: undefined;
 	const hasHead = path !== undefined || clip !== undefined || rank !== undefined;
 	return (
@@ -459,7 +533,16 @@ function ShapingNotes(props: { readonly sheet: Sheet; readonly heldOut: boolean 
 	if (notes.length === 0) return null;
 	return (
 		<col role="omp.spotlight.notes" gap="xs">
-			<text spans={[{ s: "muted", t: props.heldOut ? translate("overlays.spotlight_sheet.notes_would_see") : translate("overlays.spotlight_sheet.notes_seen") }]} />
+			<text
+				spans={[
+					{
+						s: "muted",
+						t: props.heldOut
+							? translate("overlays.spotlight_sheet.notes_would_see")
+							: translate("overlays.spotlight_sheet.notes_seen"),
+					},
+				]}
+			/>
 			{notes.map(note => (
 				<text spans={[{ s: "muted mono", t: note }]} />
 			))}
@@ -468,7 +551,9 @@ function ShapingNotes(props: { readonly sheet: Sheet; readonly heldOut: boolean 
 }
 
 function rankLabel(rank: SpotlightRank): string {
-	return rank.parts.length > 1 ? translate("overlays.spotlight_sheet.row_tint_order", { join: rank.parts.join(" → ") }) : translate("overlays.spotlight_sheet.row_tint", { value: String(rank.parts[0]) });
+	return rank.parts.length > 1
+		? translate("overlays.spotlight_sheet.row_tint_order", { join: rank.parts.join(" → ") })
+		: translate("overlays.spotlight_sheet.row_tint", { value: String(rank.parts[0]) });
 }
 
 // ─── Sheet ──────────────────────────────────────────────────────────────────
@@ -525,7 +610,12 @@ export function SpotlightSheet(props: SpotlightSheetProps): JSXNode {
 					</row>
 				))}
 				<spacer grow={1} />
-				<ActionButton id="close" label={translate("tui.picker.close")} title={`${translate("tui.picker.close")}  esc`} keys={["escape"]} />
+				<ActionButton
+					id="close"
+					label={translate("tui.picker.close")}
+					title={`${translate("tui.picker.close")}  esc`}
+					keys={["escape"]}
+				/>
 			</row>
 		</col>
 	);

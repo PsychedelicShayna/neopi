@@ -167,7 +167,14 @@ function ChainRow(props: { progress: ChainProgress; skip?: string; cancel?: stri
 	const stageLabel = t("status.hud.chain.label", { chain: statusText(progress.chain), transition });
 	const label = controls ? `${stageLabel} (${controls})` : stageLabel;
 	const startedAt = performance.timeOrigin + progress.startedAt;
-	return <HudRow nodeKey="chain" label={label} tail={{ since: startedAt }} term={{ label: stageLabel, run: { startedAt }, controls }} />;
+	return (
+		<HudRow
+			nodeKey="chain"
+			label={label}
+			tail={{ since: startedAt }}
+			term={{ label: stageLabel, run: { startedAt }, controls }}
+		/>
+	);
 }
 
 /** What the progress slot shows. */
@@ -325,9 +332,7 @@ export function ProgressHud(props: { readonly model: ProgressHudModel }): JSXNod
 				<For each={model.judgments.batches}>{batch => <JudgmentRow batch={batch} />}</For>
 			</col>
 			<col role="omp.hud.downloads">
-				<For each={model.downloads.rows}>
-					{row => <DownloadRowNode activity={row.activity} />}
-				</For>
+				<For each={model.downloads.rows}>{row => <DownloadRowNode activity={row.activity} />}</For>
 			</col>
 			<col role="omp.hud.compaction">
 				{() => {

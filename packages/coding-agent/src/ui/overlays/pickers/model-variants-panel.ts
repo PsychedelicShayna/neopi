@@ -5,7 +5,12 @@ import { sanitizeDisplayWarning } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { ModelConfigList, type ModelConfigPanel } from "./model-config-list";
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { HubModelVariant, HubModelVariantDraft, HubModelVariantField, ModelRoleSelectionScope } from "../../../modes/view-model/overlays/model-hub";
+import type {
+	HubModelVariant,
+	HubModelVariantDraft,
+	HubModelVariantField,
+	ModelRoleSelectionScope,
+} from "../../../modes/view-model/overlays/model-hub";
 
 export const MODEL_VARIANTS_FEATURE = "model-variants";
 
@@ -94,7 +99,10 @@ function displayedOverride(value: unknown): string {
 
 /** The Model Variants editor owns only draft/UI state; the hub source owns persistence and IDs. */
 export class ModelVariantsPanel implements ModelConfigPanel {
-	readonly list = new ModelConfigList(value => this.#activate(value), () => this.#back());
+	readonly list = new ModelConfigList(
+		value => this.#activate(value),
+		() => this.#back(),
+	);
 	#labelsLocale = getLocale();
 	#view: View = { kind: "list" };
 	#draft?: VariantDraft;
@@ -460,8 +468,17 @@ export class ModelVariantsPanel implements ModelConfigPanel {
 				return t("overlaysModel.variants.deleteQuestion");
 		}
 	}
-	get pending() { return this.#pending; }
-	get field() { return this.#view.kind === "text" ? this.#view.input : undefined; }
-	get heading() { if (this.#labelsLocale !== getLocale()) this.#rebuild(); return this.#heading(); }
-	get error() { return this.#error ?? this.list.error; }
+	get pending() {
+		return this.#pending;
+	}
+	get field() {
+		return this.#view.kind === "text" ? this.#view.input : undefined;
+	}
+	get heading() {
+		if (this.#labelsLocale !== getLocale()) this.#rebuild();
+		return this.#heading();
+	}
+	get error() {
+		return this.#error ?? this.list.error;
+	}
 }

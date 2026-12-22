@@ -333,7 +333,8 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	let overflow = layout.lines.length > bodyRows;
 	if (overflow) layout = column(theme, model, inner - 1);
 	overflow = layout.lines.length > bodyRows;
-	let { lines, starts, openStart } = layout;
+	const { openStart } = layout;
+	let { lines, starts } = layout;
 	// A long list or preview can otherwise scroll the question completely out of sight.
 	// With folded siblings the column itself must remain scrollable; an expanded
 	// question taller than the available head also stays in the scrolling body.

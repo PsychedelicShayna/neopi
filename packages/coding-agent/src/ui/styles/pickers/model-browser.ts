@@ -236,7 +236,8 @@ export function modelBrowserRows(theme: Theme, view: ModelBrowserView, width: nu
 	const symbols = theme.symbols;
 	const icon = symbols.symbol("icon.search");
 	const fieldWidth = Math.max(4, width - visibleWidth(icon) - 2);
-	const field = view.filterFocused ? caretField(theme, "> ", view.query, view.cursor, fieldWidth)
+	const field = view.filterFocused
+		? caretField(theme, "> ", view.query, view.cursor, fieldWidth)
 		: truncate("> " + view.query, fieldWidth, symbols.ellipsis);
 	const out = [` ${theme.style("accent", icon)} ${field}`, ""];
 	const heading = view.headings?.[-1];

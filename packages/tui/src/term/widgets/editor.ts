@@ -31,7 +31,16 @@
  */
 import type { KeyEvent, PasteEvent, TextEdit } from "../../events";
 import type { UiNode } from "../../node";
-import { caretCell, caretOf, type EditorProps, graphemes, lastLayout, lastWindowTop, offsetAt, rowOf } from "../painters/editor";
+import {
+	caretCell,
+	caretOf,
+	type EditorProps,
+	graphemes,
+	lastLayout,
+	lastWindowTop,
+	offsetAt,
+	rowOf,
+} from "../painters/editor";
 import { type WidgetAction, widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, type Widget, type WidgetContext } from "../widgets";
 import { stripControl } from "../../text/sanitize";
@@ -251,7 +260,10 @@ function vertical(field: Field, delta: -1 | 1, anchor: number | null, page = fal
 	// Retain the preferred column only while clamped. Once it fits, the caret's
 	// actual visual column should lead the next move, including after a reflow.
 	const row = rows[target];
-	field.state.column = row && (column > row.width || (column === row.width && !row.last && row.end === row.textEnd)) ? column : undefined;
+	field.state.column =
+		row && (column > row.width || (column === row.width && !row.last && row.end === row.textEnd))
+			? column
+			: undefined;
 }
 
 function isNewlineKey(key: KeyEvent): boolean {

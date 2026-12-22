@@ -103,8 +103,16 @@ function parseUi(
 	value: unknown,
 ): { readonly preferences: StartupPreferences; readonly theme: ComposerThemePreferences } | undefined {
 	if (!isRecord(value) || !isRecord(value.preferences) || !isRecord(value.theme)) return undefined;
-	const { quiet, startupBranding, composerShape, resizeScrollback, autocompleteMaxVisible, vim, imeSafeCursor, screen } =
-		value.preferences;
+	const {
+		quiet,
+		startupBranding,
+		composerShape,
+		resizeScrollback,
+		autocompleteMaxVisible,
+		vim,
+		imeSafeCursor,
+		screen,
+	} = value.preferences;
 	const scrollback = typeof resizeScrollback === "string" ? RESIZE_SCROLLBACK[resizeScrollback] : undefined;
 	if (
 		typeof quiet !== "boolean" ||

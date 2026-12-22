@@ -30,6 +30,8 @@ export function paintedWidget(id: StatusLineSegmentId, ctx: WidgetContext) {
 			const node = resolveChildren(jsx("seg", { role: "omp.status." + id, term: segment.look }))()[0]!;
 			const rows = paintNode(environment, node, 180).rows;
 			return { content: rows.join(""), visible: rows.length > 0 };
-		} finally { dispose(); }
+		} finally {
+			dispose();
+		}
 	});
 }

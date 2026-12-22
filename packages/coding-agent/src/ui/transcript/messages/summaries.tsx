@@ -79,7 +79,10 @@ function compactionDetail(message: CompactionSummary, frames: number): string {
 				: `${name} context`;
 	const frameNote = frames > 0 ? `\n\n_${frames} snapcompact frame${frames === 1 ? "" : "s"} attached_` : "";
 	const warning = message.warning
-		? t("overlays.compaction_summary_message.warning", { warning: currentTheme().symbols.icon("status.warning"), warning2: message.warning })
+		? t("overlays.compaction_summary_message.warning", {
+				warning: currentTheme().symbols.icon("status.warning"),
+				warning2: message.warning,
+			})
 		: "";
 	return `**${tokenLine}**${warning}\n\n${message.summary}${frameNote}`;
 }
@@ -201,7 +204,11 @@ export function BranchSummaryBlock(props: {
 			head={[{ t: t("overlays.compaction_summary_message.branch_summarized"), s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={{ glyph: "icon.branch", label: t("overlays.compaction_summary_message.branch_label", { branch: "" }).trim(), detail }}
+			term={{
+				glyph: "icon.branch",
+				label: t("overlays.compaction_summary_message.branch_label", { branch: "" }).trim(),
+				detail,
+			}}
 		>
 			<md text={detail} />
 		</SummaryDivider>

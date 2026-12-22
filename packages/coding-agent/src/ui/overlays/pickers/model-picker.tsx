@@ -241,7 +241,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const scopes = (): TspPickerScope[] => {
 		const counts = new Map<string, number>();
 		for (const item of modelItems()) counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
-		if (scope() !== ALL_SCOPE) { const active = scope().slice(PROVIDER_SCOPE.length); if (!counts.has(active)) counts.set(active, 0); }
+		if (scope() !== ALL_SCOPE) {
+			const active = scope().slice(PROVIDER_SCOPE.length);
+			if (!counts.has(active)) counts.set(active, 0);
+		}
 		return [...counts.keys()]
 			.sort((a, b) => a.localeCompare(b))
 			.map(provider => ({
@@ -387,7 +390,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		unsubscribe?.();
 	});
 
-	const statusError = () => !roleMode() && modelItems().length > 0 ? configError() : undefined;
+	const statusError = () => (!roleMode() && modelItems().length > 0 ? configError() : undefined);
 	const confirmFilter = () => {
 		const key = decodeKey("\r", { kitty: false, backspaceIsCtrl: false });
 		if (key) browser.handleKey(key);
@@ -403,7 +406,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		if (key.kind === "release") return false;
 		if (browser.filterFocused) return browser.handleKey(key);
 		const bindings = getKeybindings();
-		if (!roleMode() && callbacks.onPickTask && (taskKeys.has(key.id) || bindings.matches(key, "tui.select.prevContext") || bindings.matches(key, "tui.select.nextContext"))) {
+		if (
+			!roleMode() &&
+			callbacks.onPickTask &&
+			(taskKeys.has(key.id) ||
+				bindings.matches(key, "tui.select.prevContext") ||
+				bindings.matches(key, "tui.select.nextContext"))
+		) {
 			toggleTaskMode();
 			return true;
 		}
@@ -547,20 +556,31 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			message={() => rows().message}
 			empty={() => rows().empty}
 			actions={() =>
-				browser.filterFocused ? [pickerAction("searchConfirm", t("overlaysModel.modelPicker.action.search"), "enter", { primary: true })] : taskKey !== undefined && mode() !== "role"
+				browser.filterFocused
 					? [
-							pickerAction("task", "Task / Main", taskKey.split("+"), {
-								on: mode() === "task",
-								head: true,
-								icon: "users",
+							pickerAction("searchConfirm", t("overlaysModel.modelPicker.action.search"), "enter", {
+								primary: true,
 							}),
 						]
-					: []
+					: taskKey !== undefined && mode() !== "role"
+						? [
+								pickerAction("task", "Task / Main", taskKey.split("+"), {
+									on: mode() === "task",
+									head: true,
+									icon: "users",
+								}),
+							]
+						: []
 			}
 			term={term}
 			onKey={onKey}
-			onSelect={id => { if (!browser.filterFocused) browser.routePickerItem(id, false); }}
-			onActivate={id => { if (browser.filterFocused) confirmFilter(); else browser.routePickerItem(id, true); }}
+			onSelect={id => {
+				if (!browser.filterFocused) browser.routePickerItem(id, false);
+			}}
+			onActivate={id => {
+				if (browser.filterFocused) confirmFilter();
+				else browser.routePickerItem(id, true);
+			}}
 			onAction={(act, event) => {
 				if (browser.filterFocused) {
 					if (act === "close") browser.handleCancel();

@@ -492,7 +492,11 @@ export class LiveTransport {
 			headers,
 			body: JSON.stringify({
 				sdp: offer,
-				session: buildLiveSessionPayload(this.#options.instructions, codexLiveVoiceId(this.#options.voice), this.#options.model),
+				session: buildLiveSessionPayload(
+					this.#options.instructions,
+					codexLiveVoiceId(this.#options.voice),
+					this.#options.model,
+				),
 			}),
 			signal: this.#options.signal,
 		});
@@ -525,7 +529,11 @@ export class LiveTransport {
 		const body = scoped
 			? JSON.stringify({
 					sdp: offer,
-					session: buildLiveSessionPayload(this.#options.instructions, codexLiveVoiceId(this.#options.voice), this.#options.model),
+					session: buildLiveSessionPayload(
+						this.#options.instructions,
+						codexLiveVoiceId(this.#options.voice),
+						this.#options.model,
+					),
 				})
 			: offer;
 		let url = new URL(liveEndpointCallsUrl(endpoint.baseUrl));

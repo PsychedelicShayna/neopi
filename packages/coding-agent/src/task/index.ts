@@ -219,28 +219,33 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		};
 	});
 	const scoutAvailable = options.agents.some(agent => agent.name === "scout");
-	return renderPromptAsset("tools/task.md", taskDescriptionTemplate, {
-		agents: renderedAgents,
-		scoutAvailable,
-		spawningDisabled,
-		defaultAgent: spawnPolicy.defaultAgent,
-		isolationEnabled: options.isolationEnabled,
-		applyIsolatedChanges: options.applyIsolatedChanges,
-		batchEnabled: options.batchEnabled,
-		effortEnabled: options.effortEnabled,
-		perCallModelEnabled: options.perCallModelEnabled,
-		perCallModelAdvertisement: options.perCallModelAdvertisement,
-		evalToolsEnabled: options.evalToolsEnabled,
-		structured: options.structured,
-		steps: options.steps,
-		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
-		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
-		hasModelMentions: options.hasModelMentions,
-		legacyEffort: options.effortMode === "legacy",
-		ircEnabled: options.ircEnabled,
-		asyncGuidance: options.asyncGuidance,
-		strictSchemaDefault: options.strictSchemaDefault,
-	}, { cwd: options.cwd });
+	return renderPromptAsset(
+		"tools/task.md",
+		taskDescriptionTemplate,
+		{
+			agents: renderedAgents,
+			scoutAvailable,
+			spawningDisabled,
+			defaultAgent: spawnPolicy.defaultAgent,
+			isolationEnabled: options.isolationEnabled,
+			applyIsolatedChanges: options.applyIsolatedChanges,
+			batchEnabled: options.batchEnabled,
+			effortEnabled: options.effortEnabled,
+			perCallModelEnabled: options.perCallModelEnabled,
+			perCallModelAdvertisement: options.perCallModelAdvertisement,
+			evalToolsEnabled: options.evalToolsEnabled,
+			structured: options.structured,
+			steps: options.steps,
+			hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
+			hasStructuredAgents: renderedAgents.some(agent => agent.structured),
+			hasModelMentions: options.hasModelMentions,
+			legacyEffort: options.effortMode === "legacy",
+			ircEnabled: options.ircEnabled,
+			asyncGuidance: options.asyncGuidance,
+			strictSchemaDefault: options.strictSchemaDefault,
+		},
+		{ cwd: options.cwd },
+	);
 }
 
 /**
@@ -1164,10 +1169,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
-		return renderPromptAsset("tools/task-async-contract.md", taskAsyncContractTemplate, {
-			ircEnabled: isSessionIrcEnabled(this.session),
-			waitTool: hasWaitTool(this.session),
-		}, { cwd: this.session.cwd, kind: "notice" });
+		return renderPromptAsset(
+			"tools/task-async-contract.md",
+			taskAsyncContractTemplate,
+			{
+				ircEnabled: isSessionIrcEnabled(this.session),
+				waitTool: hasWaitTool(this.session),
+			},
+			{ cwd: this.session.cwd, kind: "notice" },
+		);
 	}
 
 	/** Dynamic description that reflects current task settings and the session's current discovery key. */
@@ -1385,10 +1395,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/** Start or reuse discovery of the agents a TaskTool will offer for this session scope. */
-	static async discoverAgents(
-		session: AgentDiscoveryConsumer,
-	): Promise<AgentDefinition[]> {
-		return (await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.(), sessionDefinitionsDir(session))).agents;
+	static async discoverAgents(session: AgentDiscoveryConsumer): Promise<AgentDefinition[]> {
+		return (
+			await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.(), sessionDefinitionsDir(session))
+		).agents;
 	}
 
 	/** Create a TaskTool synchronously once {@link TaskTool.discoverAgents} has published the session's agents. */
@@ -1907,14 +1917,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const candidate = AgentRegistry.global().get(agentId);
 			const ref =
 				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
-			return `\n\n${renderPromptAsset("tools/task-follow-up.md", taskFollowUpTemplate, {
-				agentId,
-				aborted,
-				isolated,
-				ircEnabled,
-				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
-				transcriptAvailable,
-			}, { cwd: this.session.cwd, kind: "notice" })}`;
+			return `\n\n${renderPromptAsset(
+				"tools/task-follow-up.md",
+				taskFollowUpTemplate,
+				{
+					agentId,
+					aborted,
+					isolated,
+					ircEnabled,
+					resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
+					transcriptAvailable,
+				},
+				{ cwd: this.session.cwd, kind: "notice" },
+			)}`;
 		};
 		const jobId = manager.register(
 			"task",

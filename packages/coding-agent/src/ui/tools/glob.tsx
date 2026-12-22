@@ -37,8 +37,8 @@ export interface GlobDetails {
 	readonly scopePath?: string;
 	readonly resultLimitReached?: number;
 	readonly timedOut?: boolean;
- readonly truncated?: boolean;
- readonly meta?: OutputMeta;
+	readonly truncated?: boolean;
+	readonly meta?: OutputMeta;
 	readonly missingPaths?: readonly string[];
 	readonly truncation?: {
 		readonly truncatedBy?: string;
@@ -185,14 +185,15 @@ function globHead(target: TspText, meta: readonly TspText[]): ToolHead {
 }
 
 function truncationNote(details: GlobDetails): string | undefined {
- const parts: string[] = [];
- const limit = details.resultLimitReached ?? details.meta?.limits?.resultLimit?.reached;
- const truncation = details.truncation ?? details.meta?.truncation;
- if (limit) parts.push(t("tools.glob.result_limit", { count: limit }));
- if (truncation) parts.push(t(truncation.truncatedBy === "lines" ? "tools.common.line_limit" : "tools.common.size_limit"));
- const id = truncation?.artifactId ?? details.meta?.truncation?.artifactId;
- if (id) parts.push(formatFullOutputReference(id, undefined, getLocale()));
- return parts.length ? t("tools.glob.truncated_reason", { reason: parts.join(", ") }) : undefined;
+	const parts: string[] = [];
+	const limit = details.resultLimitReached ?? details.meta?.limits?.resultLimit?.reached;
+	const truncation = details.truncation ?? details.meta?.truncation;
+	if (limit) parts.push(t("tools.glob.result_limit", { count: limit }));
+	if (truncation)
+		parts.push(t(truncation.truncatedBy === "lines" ? "tools.common.line_limit" : "tools.common.size_limit"));
+	const id = truncation?.artifactId ?? details.meta?.truncation?.artifactId;
+	if (id) parts.push(formatFullOutputReference(id, undefined, getLocale()));
+	return parts.length ? t("tools.glob.truncated_reason", { reason: parts.join(", ") }) : undefined;
 }
 
 function fileList(files: readonly string[], cwd?: string) {
@@ -275,11 +276,19 @@ export const globPresenter: ToolPresenter<GlobArgs, GlobDetails> = {
 		const rowNotes = notes.filter((note): note is string => note !== undefined);
 		const meta: TspText[] = [countText(details.fileCount, "file")];
 		if (details.scopePath) meta.push(t("tools.common.scope", { path: details.scopePath }));
-		const truncated = Boolean(details.truncated || details.resultLimitReached || details.truncation || details.meta?.truncation || details.meta?.limits?.resultLimit);
- const timedOut = details.timedOut || (details.fileCount === 0 && truncated);
+		const truncated = Boolean(
+			details.truncated ||
+			details.resultLimitReached ||
+			details.truncation ||
+			details.meta?.truncation ||
+			details.meta?.limits?.resultLimit,
+		);
+		const timedOut = details.timedOut || (details.fileCount === 0 && truncated);
 		const extra: Partial<ToolHead> = {
 			...(timedOut ? { note: t("tools.common.timed_out") } : {}),
-			...(truncated && !timedOut ? { badges: [{ text: t("tools.common.truncated"), tone: "warning" as const }] } : {}),
+			...(truncated && !timedOut
+				? { badges: [{ text: t("tools.common.truncated"), tone: "warning" as const }] }
+				: {}),
 		};
 		if (details.fileCount === 0) {
 			return {

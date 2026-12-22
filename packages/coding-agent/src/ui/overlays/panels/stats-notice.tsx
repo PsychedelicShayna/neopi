@@ -24,7 +24,12 @@ export function StatsNotice(props: StatsNoticeProps): JSXNode {
 			}}
 		>
 			<text role="omp.stats" grow={1} wrap="word" spans={[{ t: props.message }]} />
-			<ActionButton id="open" label={t("overlays.stats_notice.open_dashboard")} title={props.url} href={props.url || undefined} />
+			<ActionButton
+				id="open"
+				label={t("overlays.stats_notice.open_dashboard")}
+				title={props.url}
+				href={props.url || undefined}
+			/>
 		</row>
 	);
 }

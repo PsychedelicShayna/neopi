@@ -4,10 +4,7 @@ import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking"
 import type { ChecklistItem } from "@oh-my-pi/pi-tui/components/checklist";
 import { slugifyAdvisorName } from "../advisor/advisor-config-types";
 import { formatModelSelectorValue } from "../config/model-selector";
-import {
-	newSessionThinkingLevel,
-	resolveThinkingLevelForModel,
-} from "../thinking/levels";
+import { newSessionThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { truncateMiddle } from "../tools/streaming-output";

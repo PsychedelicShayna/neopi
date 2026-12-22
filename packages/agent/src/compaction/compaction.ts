@@ -2382,7 +2382,10 @@ export async function compact(
 						supportsOriginalDetail,
 					);
 			const systemPrompt = live?.systemPrompt ?? summaryOptions.remoteSystemPrompt;
-			return { history, instructions: systemPrompt?.join("\n\n") ?? getSummarizationSystemPrompt(summaryOptions.cwd) };
+			return {
+				history,
+				instructions: systemPrompt?.join("\n\n") ?? getSummarizationSystemPrompt(summaryOptions.cwd),
+			};
 		};
 		// The input build awaits the host's live context: a failure there falls back too.
 		try {

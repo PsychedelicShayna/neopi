@@ -78,11 +78,13 @@ function heatCard(original: SpotlightOriginal, heldBack: boolean): TspPropNode {
 	}
 	const kept = original.kept.reduce((sum, [from, to]) => sum + to - from + 1, 0);
 	const count = (n: number): string => n.toLocaleString("en-US");
-	const facts = [t("overlays.spotlight.kept_lines", {
-		value: heldBack ? t("overlays.spotlight.would_keep") : "kept",
-		toLocaleString: count(kept),
-		toLocaleString2: count(original.lines),
-	})];
+	const facts = [
+		t("overlays.spotlight.kept_lines", {
+			value: heldBack ? t("overlays.spotlight.would_keep") : "kept",
+			toLocaleString: count(kept),
+			toLocaleString2: count(original.lines),
+		}),
+	];
 	if (scored > 0) facts.push(t("overlays.spotlight.by_score", { toLocaleString: count(scored) }));
 	if (hot > 0) facts.push(t("overlays.spotlight.cut_hot", { toLocaleString: count(hot) }));
 	return {

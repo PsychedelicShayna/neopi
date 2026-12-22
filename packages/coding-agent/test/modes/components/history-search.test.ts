@@ -77,10 +77,7 @@ function manualSchedule(): { schedule: (run: () => void) => () => void; fire(): 
 	};
 }
 
-function mount(
-	source: HistorySource,
-	options: Partial<Omit<HistorySearchProps, "source">> = {},
-): TestTerminal {
+function mount(source: HistorySource, options: Partial<Omit<HistorySearchProps, "source">> = {}): TestTerminal {
 	return mountOverlay(
 		() =>
 			HistorySearch({
@@ -121,7 +118,9 @@ describe("history search", () => {
 			term.press("enter");
 			expect(sheet(term).props()).toMatchObject({ selected: null, term: { editing: true } });
 			expect(picked).toEqual([]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("keeps Delete a text edit in the query field and deletes the selected entry from list navigation", () => {

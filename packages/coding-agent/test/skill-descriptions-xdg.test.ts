@@ -191,10 +191,9 @@ describe("routing hint failure caching and shutdown", () => {
 			await hintsSettled(new RoutingHintCatalog({ store, compress: compressor }), [entry]);
 			expect(storedDescriptions(store.path)).toEqual([]);
 			const retry = vi.fn(async () => compressed);
-			await hintsSettled(
-				new RoutingHintCatalog({ store, compress: fast(retry, compressor.select()!.key) }),
-				[entry],
-			);
+			await hintsSettled(new RoutingHintCatalog({ store, compress: fast(retry, compressor.select()!.key) }), [
+				entry,
+			]);
 			expect(retry).toHaveBeenCalledTimes(1);
 			expect(storedDescriptions(store.path)).toEqual([compressed]);
 		},

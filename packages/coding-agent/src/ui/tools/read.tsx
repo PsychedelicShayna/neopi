@@ -202,7 +202,12 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 	const meta: string[] = [];
 	if (suffix) meta.push(t("tools.read.corrected", { path: shortenPath(suffix.from) }));
 	const summary = details?.summary;
-	if (summary) meta.push(t(summary.elidedSpans === 1 ? "tools.read.summary.one" : "tools.read.summary.many", { count: summary.elidedSpans }));
+	if (summary)
+		meta.push(
+			t(summary.elidedSpans === 1 ? "tools.read.summary.one" : "tools.read.summary.many", {
+				count: summary.elidedSpans,
+			}),
+		);
 	const conflicts = details?.conflictCount ?? 0;
 	const href = fileHref(readLinkPath(details));
 	return {
@@ -215,7 +220,9 @@ function readHead(rawPath: string, args: ReadArgs | undefined, details?: ReadToo
 			? {
 					badges: [
 						{
-							text: t(conflicts === 1 ? "tools.read.conflict.one" : "tools.read.conflict.many", { count: conflicts }),
+							text: t(conflicts === 1 ? "tools.read.conflict.one" : "tools.read.conflict.many", {
+								count: conflicts,
+							}),
 							tone: "warning" as const,
 						},
 					],
@@ -402,10 +409,9 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 				phase: "error",
 				display: displayPath(rawPath, args, details, ""),
 				...readTermLink(rawPath, args, details, ""),
-				error: (result.content.find(block => block.type === "text")?.text || t("tools.common.unknown_error")).replace(
-					/^Error:\s*/,
-					"",
-				),
+				error: (
+					result.content.find(block => block.type === "text")?.text || t("tools.common.unknown_error")
+				).replace(/^Error:\s*/, ""),
 			} satisfies ReadTerm,
 		};
 	}
@@ -416,7 +422,9 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	const foot = (
 		<StatsFoot
 			notes={[
-				details?.resolvedPath !== undefined ? t("tools.read.resolved", { path: shortenPath(details.resolvedPath) }) : "",
+				details?.resolvedPath !== undefined
+					? t("tools.read.resolved", { path: shortenPath(details.resolvedPath) })
+					: "",
 				firstLineTooLong
 					? `${t("tools.read.first_line_limit", { limit: formatBytes(fallback!.outputBytes ?? fallback!.totalBytes) })}${truncation!.artifactId ? `. ${formatFullOutputReference(truncation!.artifactId, undefined, getLocale())}` : ""}`
 					: "",
@@ -531,7 +539,7 @@ export type CfgReadTerm = {
 	readonly meta: string[];
 	readonly listing?: string;
 	readonly error?: string;
-}
+};
 
 function cfgReadView(args: ReadArgs | undefined, result?: ToolResult<ReadToolDetails>): ToolView {
 	const details = result?.details?.cfg;

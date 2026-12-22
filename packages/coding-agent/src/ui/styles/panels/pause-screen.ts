@@ -82,8 +82,16 @@ defineRolePainter("col", "omp.pause", (node, cx): Block => {
 		const settled = (term.work?.unsettledTurns ?? 0) === 0 && (term.work?.unfinishedJobs ?? 0) === 0;
 		lines.push(
 			center(
-				theme.fg(settled ? "success" : "warning", settled ? t("overlays.pause_screen.resume_short", { esc: interrupt })
-					: t("overlays.pause_screen.compact_counts_resume", { esc: interrupt, unsettledTurns: String(term.work?.unsettledTurns ?? 0), unfinishedJobs: String(term.work?.unfinishedJobs ?? 0) })),
+				theme.fg(
+					settled ? "success" : "warning",
+					settled
+						? t("overlays.pause_screen.resume_short", { esc: interrupt })
+						: t("overlays.pause_screen.compact_counts_resume", {
+								esc: interrupt,
+								unsettledTurns: String(term.work?.unsettledTurns ?? 0),
+								unfinishedJobs: String(term.work?.unfinishedJobs ?? 0),
+							}),
+				),
 				width,
 			),
 		);

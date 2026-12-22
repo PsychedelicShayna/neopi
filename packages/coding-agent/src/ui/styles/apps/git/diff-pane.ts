@@ -251,7 +251,8 @@ function hunkHeader(
 		target === "stage"
 			? pill(theme, t("cli.commands.git.stageHunkButton"), theme.hex("toolDiffAdded"))
 			: pill(theme, t("cli.commands.git.unstageHunkButton"), theme.hex("warning"));
-	const discard = target === "stage" ? pill(theme, t("cli.commands.git.discardHunkButton"), theme.hex("toolDiffRemoved")) : "";
+	const discard =
+		target === "stage" ? pill(theme, t("cli.commands.git.discardHunkButton"), theme.hex("toolDiffRemoved")) : "";
 	const total = visibleWidth(primary) + (discard ? visibleWidth(discard) + 1 : 0);
 	const from = width - MINIMAP_COLUMNS - total;
 	const pad = from - visibleWidth(hunk.header) - (selected ? 2 : 0);
@@ -504,7 +505,10 @@ function assetLines(
 			details = [t("cli.commands.git.media.textObject"), formatBytes(side.byteLength)];
 			break;
 		case "binary":
-			details = [t("cli.commands.git.media.binaryObject"), side.byteLength === undefined ? t("cli.commands.git.media.unknownSize") : formatBytes(side.byteLength)];
+			details = [
+				t("cli.commands.git.media.binaryObject"),
+				side.byteLength === undefined ? t("cli.commands.git.media.unknownSize") : formatBytes(side.byteLength),
+			];
 			break;
 		case "tooLarge":
 			details = [
@@ -513,7 +517,10 @@ function assetLines(
 			];
 			break;
 		case "lfsMissing":
-			details = [t("cli.commands.git.media.missingObject"), `sha256:${side.oid.slice(0, 12)}… · ${formatBytes(side.byteLength)}`];
+			details = [
+				t("cli.commands.git.media.missingObject"),
+				`sha256:${side.oid.slice(0, 12)}… · ${formatBytes(side.byteLength)}`,
+			];
 			break;
 	}
 	return details.map(detail => centered(dim(detail), width).trimEnd());
@@ -546,11 +553,17 @@ function assetRows(
 	return Array.from({ length: height }, (_, index) => {
 		const left =
 			index === 0
-				? centered(theme.style("strong", assetTitle(t("cli.commands.git.media.before"), asset.old)), leftWidth).trimEnd()
+				? centered(
+						theme.style("strong", assetTitle(t("cli.commands.git.media.before"), asset.old)),
+						leftWidth,
+					).trimEnd()
 				: oldLines[index - 1]!;
 		const right =
 			index === 0
-				? centered(theme.style("strong", assetTitle(t("cli.commands.git.media.after"), asset.new)), rightWidth).trimEnd()
+				? centered(
+						theme.style("strong", assetTitle(t("cli.commands.git.media.after"), asset.new)),
+						rightWidth,
+					).trimEnd()
 				: newLines[index - 1]!;
 		return `${fit(left, leftWidth)}${border}${fit(right, rightWidth)}`;
 	});
@@ -570,7 +583,12 @@ export function paintDiffPane(
 	if (state === "asset" && model.asset) return assetRows(model, theme, width, height, images);
 	const doc = model.doc;
 	if (!doc || state !== "ready") {
-		return messageRows(theme, state === "loading" ? t("cli.commands.git.loadingDiff") : model.emptyMessage, width, height);
+		return messageRows(
+			theme,
+			state === "loading" ? t("cli.commands.git.loadingDiff") : model.emptyMessage,
+			width,
+			height,
+		);
 	}
 	return documentRows(model, theme, doc, width, height);
 }

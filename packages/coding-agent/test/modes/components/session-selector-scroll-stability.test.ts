@@ -7,7 +7,10 @@ function sessions(count: number) {
 
 describe("issue #3283: /resume picker scrolls down after deleting a session", () => {
 	async function checkHeader(confirm: boolean) {
-		const picker = mountSessionSelector({ sessions: sessions(20), fillHeight: true, onDelete: async () => true }, { columns: 80, rows: 24 });
+		const picker = mountSessionSelector(
+			{ sessions: sessions(20), fillHeight: true, onDelete: async () => true },
+			{ columns: 80, rows: 24 },
+		);
 		try {
 			const before = picker.screen().split("\n");
 			const header = before.findIndex(row => row.includes("Resume Session"));
@@ -22,7 +25,9 @@ describe("issue #3283: /resume picker scrolls down after deleting a session", ()
 			expect(after).not.toContain("Delete session?");
 			expect(after.includes("SESSION_0")).toBe(!confirm);
 			expect(picker.term.history()).toEqual(history);
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	}
 
 	it("keeps the picker header pinned at the same viewport row before and after a delete", () => checkHeader(true));
@@ -30,7 +35,14 @@ describe("issue #3283: /resume picker scrolls down after deleting a session", ()
 
 	it("keeps the picker frame bounded on a narrow terminal where the dialog title wraps", () => {
 		const longName = "a-very-very-very-very-long-session-title-that-must-wrap-on-a-narrow-terminal";
-		const picker = mountSessionSelector({ sessions: [sessionEntry("long", longName, "2024-01-02T00:00:00Z"), ...sessions(10)], fillHeight: true, onDelete: async () => true }, { columns: 30, rows: 24 });
+		const picker = mountSessionSelector(
+			{
+				sessions: [sessionEntry("long", longName, "2024-01-02T00:00:00Z"), ...sessions(10)],
+				fillHeight: true,
+				onDelete: async () => true,
+			},
+			{ columns: 30, rows: 24 },
+		);
 		const bounded = () => {
 			const frame = picker.screen().split("\n");
 			expect(frame.length).toBeLessThanOrEqual(24);
@@ -45,6 +57,8 @@ describe("issue #3283: /resume picker scrolls down after deleting a session", ()
 			picker.press("escape", "end");
 			expect(bounded()).toContain("SESSION_9");
 			expect(picker.enter()?.id).toBe("id-9");
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

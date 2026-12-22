@@ -143,13 +143,13 @@ describe("built-in prompt runtime boundaries", () => {
 			let context: object | undefined;
 			// The system prompt renders through the source-tracked path (renderPromptAssetTracked).
 			const render = spyOn(prompt, "renderTracked").mockImplementation((template, data, items) => {
-				if (data && typeof data === "object" && "MAX_CONCURRENCY" in data)
-					context ??= data;
+				if (data && typeof data === "object" && "MAX_CONCURRENCY" in data) context ??= data;
 				return originalTracked(template, data, items);
 			});
 			try {
 				const result = await buildSystemPrompt(options(cwd));
-				if (!context || !("internalUrls" in context)) throw new Error("System prompt render context was not captured");
+				if (!context || !("internalUrls" in context))
+					throw new Error("System prompt render context was not captured");
 				expect(result.systemPrompt[0]).toBe(original(bundledSystem, context));
 			} finally {
 				render.mockRestore();

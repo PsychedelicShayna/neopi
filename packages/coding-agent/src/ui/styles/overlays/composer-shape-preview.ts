@@ -106,8 +106,10 @@ function paintPreview(node: UiNode, cx: PaintContext): Block {
 	const rows = look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [];
 	const id = look?.shape ?? "";
 	const shape = composerShape(id);
-	const label = sanitizeDisplaySingleLine(shape.id === id ? shape.label ?? id : id);
-	const caption = cx.theme.style("muted", `${t("tui.components.form.preview")} ${label}`) + uiProvenanceSuffix("composerShapes", id, true);
+	const label = sanitizeDisplaySingleLine(shape.id === id ? (shape.label ?? id) : id);
+	const caption =
+		cx.theme.style("muted", `${t("tui.components.form.preview")} ${label}`) +
+		uiProvenanceSuffix("composerShapes", id, true);
 	return { rows: ["", truncate(caption, cx.width, cx.theme.symbols.ellipsis), ...rows] };
 }
 

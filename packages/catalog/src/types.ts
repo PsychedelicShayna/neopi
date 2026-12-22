@@ -1848,7 +1848,6 @@ export interface ModelCatalogAvailability {
 	baseUrl?: string;
 }
 
-
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	/** Discovery supplied a text-only placeholder rather than reported input modalities. */

@@ -148,7 +148,9 @@ async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags
 			try {
 				await manager.addMarketplace(source);
 				console.log(
-					chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceAdded", { source })}`),
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceAdded", { source })}`,
+					),
 				);
 			} catch (err) {
 				console.error(
@@ -171,7 +173,9 @@ async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags
 			try {
 				await manager.removeMarketplace(name);
 				console.log(
-					chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceRemoved", { name })}`),
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceRemoved", { name })}`,
+					),
 				);
 			} catch (err) {
 				console.error(
@@ -190,7 +194,9 @@ async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags
 				if (name) {
 					await manager.updateMarketplace(name);
 					console.log(
-						chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceUpdated", { name })}`),
+						chalk.green(
+							`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.marketplaceUpdated", { name })}`,
+						),
 					);
 				} else {
 					const results = await manager.updateAllMarketplaces();
@@ -272,7 +278,9 @@ async function handleDiscover(args: string[], _flags: PluginCommandArgs["flags"]
 		}
 	} catch (err) {
 		console.error(
-			chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.discoverFailed", { error: String(err) })}`),
+			chalk.red(
+				`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.discoverFailed", { error: String(err) })}`,
+			),
 		);
 		process.exit(1);
 	}
@@ -650,7 +658,9 @@ async function handleInstall(
 			}
 		} catch (err) {
 			console.error(
-				chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.installFailed", { spec, error: String(err) })}`),
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.installFailed", { spec, error: String(err) })}`,
+				),
 			);
 			process.exit(1);
 		}
@@ -732,7 +742,11 @@ async function handleUninstall(
 			// Exact match against installed marketplace plugin IDs (name@marketplace)
 			try {
 				await mktMgr.uninstallPlugin(name, flags.scope);
-				console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.uninstalled", { name })}`));
+				console.log(
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.uninstalled", { name })}`,
+					),
+				);
 			} catch (err) {
 				console.error(
 					chalk.red(
@@ -748,7 +762,11 @@ async function handleUninstall(
 		// unknown name would otherwise print a success line having removed nothing.
 		const npmPlugins = await manager.list();
 		if (!npmPlugins.some(p => p.name === name)) {
-			console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.notInstalled", { name: rawName })}`));
+			console.error(
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.notInstalled", { name: rawName })}`,
+				),
+			);
 			process.exit(1);
 		}
 
@@ -757,7 +775,11 @@ async function handleUninstall(
 			if (flags.json) {
 				console.log(JSON.stringify({ uninstalled: name }));
 			} else {
-				console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.uninstalled", { name })}`));
+				console.log(
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.uninstalled", { name })}`,
+					),
+				);
 			}
 		} catch (err) {
 			console.error(
@@ -856,7 +878,11 @@ async function handleLink(
 			);
 		}
 	} catch (err) {
-		console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.linkFailed", { error: String(err) })}`));
+		console.error(
+			chalk.red(
+				`${currentTheme().symbols.symbol("status.error")} ${t("cli.commands.plugin.linkFailed", { error: String(err) })}`,
+			),
+		);
 		process.exit(1);
 	}
 }
@@ -957,7 +983,9 @@ async function handleFeatures(
 		refuseDryRun(flags, "features");
 		await manager.setEnabledFeatures(pluginName, [...currentFeatures]);
 		console.log(
-			chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.updatedFeatures", { name: pluginName })}`),
+			chalk.green(
+				`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.updatedFeatures", { name: pluginName })}`,
+			),
 		);
 	}
 
@@ -989,7 +1017,9 @@ async function handleFeatures(
 	const enabledSet = new Set(updatedFeatures ?? []);
 	for (const [name, feat] of Object.entries(plugin.manifest.features)) {
 		const enabled = enabledSet.has(name);
-		const icon = enabled ? chalk.green(currentTheme().symbols.symbol("status.enabled")) : chalk.dim(currentTheme().symbols.symbol("status.disabled"));
+		const icon = enabled
+			? chalk.green(currentTheme().symbols.symbol("status.enabled"))
+			: chalk.dim(currentTheme().symbols.symbol("status.disabled"));
 		const defaultLabel = feat.default ? chalk.dim(t("cli.commands.plugin.defaultFeature")) : "";
 		console.log(`${icon} ${name}${defaultLabel}`);
 		if (feat.description) {
@@ -1103,7 +1133,9 @@ async function handleConfig(
 
 			refuseDryRun(flags, "config set");
 			await manager.setPluginSetting(pluginName, key, value);
-			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.set", { key })}`));
+			console.log(
+				chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.set", { key })}`),
+			);
 			break;
 		}
 
@@ -1115,7 +1147,11 @@ async function handleConfig(
 
 			refuseDryRun(flags, "config delete");
 			await manager.deletePluginSetting(pluginName, key);
-			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.deleted", { key })}`));
+			console.log(
+				chalk.green(
+					`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.deleted", { key })}`,
+				),
+			);
 			break;
 		}
 
@@ -1175,7 +1211,9 @@ async function handleConfigValidate(manager: PluginManager, flags: { json?: bool
 	}
 
 	if (results.length === 0) {
-		console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.validSettings")}`));
+		console.log(
+			chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.plugin.validSettings")}`),
+		);
 	} else {
 		for (const { plugin, key, error } of results) {
 			console.log(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${plugin}.${key}: ${error}`));

@@ -16,12 +16,20 @@ test("classic welcome and latched tip change language on both surfaces without o
 			const env = corpusEnvironment("dark");
 			const model = new WelcomeModel("1.0.0");
 			model.branding.set("classic");
-			const nodes = resolveChildren(jsx(Welcome, {
-				version: model.version, branding: model.branding, update: model.update, introStart: model.introStart,
-				tip: () => welcomeTip({ nagRoll: 1, tipRoll: 0, preset: "unicode", tern: false }),
-				keys: () => ({ preset: "unicode", platform: "linux" }),
-			}));
-			for (const [locale, greeting, tip] of [["en", "Welcome back!", "Tired of typing"], ["es", "¡Te damos la bienvenida!", "¿Ya te cansaste"]] as const) {
+			const nodes = resolveChildren(
+				jsx(Welcome, {
+					version: model.version,
+					branding: model.branding,
+					update: model.update,
+					introStart: model.introStart,
+					tip: () => welcomeTip({ nagRoll: 1, tipRoll: 0, preset: "unicode", tern: false }),
+					keys: () => ({ preset: "unicode", platform: "linux" }),
+				}),
+			);
+			for (const [locale, greeting, tip] of [
+				["en", "Welcome back!", "Tired of typing"],
+				["es", "¡Te damos la bienvenida!", "¿Ya te cansaste"],
+			] as const) {
 				setDisplayLocale(locale);
 				const card = nodes()[0]!;
 				const rows = paintNode(env, card, 80).rows;

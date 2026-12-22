@@ -473,7 +473,10 @@ export class CfgProtocolHandler implements ProtocolHandler {
 				...(effective !== undefined ? { effective } : {}),
 				...(diverted ? { presetEdit: diverted.preset } : {}),
 			};
-			const text = renderPromptAsset("tools/cfg-write-result.md", cfgWriteResultTemplate, {
+			const text = renderPromptAsset(
+				"tools/cfg-write-result.md",
+				cfgWriteResultTemplate,
+				{
 					...request,
 					url: settingUrl,
 					saveUrl,

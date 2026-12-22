@@ -5,14 +5,22 @@ import { PlanReviewModel } from "../../../../src/ui/overlays/panels/plan-review-
 
 it("protects a note from stale option clicks, printable bindings and remote picks", () => {
 	const decisions: string[] = [];
-	const model = new PlanReviewModel("# Plan\n\nReview this text.", {
-		options: [{ id: "execute", label: "Execute" }, { id: "keep", label: "Keep" }],
-		externalEditorKey: "x",
-	}, {
-		onPick: id => decisions.push(id),
-		onCancel: () => decisions.push("cancel"),
-		onAnnotationExternalEditor: () => decisions.push("external"),
-	}, { theme: currentTheme, size: () => ({ columns: 100, rows: 40 }) });
+	const model = new PlanReviewModel(
+		"# Plan\n\nReview this text.",
+		{
+			options: [
+				{ id: "execute", label: "Execute" },
+				{ id: "keep", label: "Keep" },
+			],
+			externalEditorKey: "x",
+		},
+		{
+			onPick: id => decisions.push(id),
+			onCancel: () => decisions.push("cancel"),
+			onAnnotationExternalEditor: () => decisions.push("external"),
+		},
+		{ theme: currentTheme, size: () => ({ columns: 100, rows: 40 }) },
+	);
 	const vim = getMenuSearchVimMode();
 	try {
 		setMenuSearchVimMode(false);

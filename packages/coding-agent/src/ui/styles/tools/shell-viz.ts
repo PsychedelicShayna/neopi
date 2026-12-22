@@ -157,7 +157,11 @@ export function shellVizRows(
 				theme.fg("dim", t("tools.shell_viz_render.stacked")),
 				theme.fg("dim", t("tools.shell_viz_render.original")),
 			);
-			lines.push(...rowsOf(presentation.original, w), theme.fg("dim", t("tools.shell_viz_render.pseudo")), ...rowsOf(presentation.rows, w));
+			lines.push(
+				...rowsOf(presentation.original, w),
+				theme.fg("dim", t("tools.shell_viz_render.pseudo")),
+				...rowsOf(presentation.rows, w),
+			);
 		}
 	} else lines.push(...rowsOf(presentation.rows, w));
 	if (includeOutput && presentation.output) {
@@ -169,7 +173,6 @@ export function shellVizRows(
 				.flatMap(line => wrap(shellVizText(line), w)),
 		);
 	}
-	if (presentation.timeline.trimmed)
-		lines.push(theme.fg("warning", t("tools.shell_viz_render.retained_limits")));
+	if (presentation.timeline.trimmed) lines.push(theme.fg("warning", t("tools.shell_viz_render.retained_limits")));
 	return lines.map(line => truncate(line, w));
 }

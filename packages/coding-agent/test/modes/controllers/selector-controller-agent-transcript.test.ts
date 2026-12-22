@@ -157,14 +157,23 @@ describe("the Agent Hub's transcript viewer in Tern", () => {
 		};
 		const ref = { kind: "sub", status: "idle" as const, sessionFile };
 		const viewer = new AgentTranscriptViewerModel({
-			agentId: AGENT_ID, transcript: agentTranscriptSource, registry: { get: () => ref },
-			terminalRows: () => 24, expandKeys: [], hubKeys: [], onClose() {}, onHubClose() {},
+			agentId: AGENT_ID,
+			transcript: agentTranscriptSource,
+			registry: { get: () => ref },
+			terminalRows: () => 24,
+			expandKeys: [],
+			hubKeys: [],
+			onClose() {},
+			onHubClose() {},
 			actions: {
 				prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),
 				reply: (act, _message, text) => void acted.replies.push([act, text]),
 			},
 		});
-		const handle = shell.overlays.show(() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model: viewer })), { onClose: () => viewer.dispose() });
+		const handle = shell.overlays.show(
+			() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model: viewer })),
+			{ onClose: () => viewer.dispose() },
+		);
 		using _close = { [Symbol.dispose]: () => handle.close() };
 
 		// The prompt: a hold menu, and Copy, Edit & resend and the time sent under it.

@@ -12,7 +12,10 @@ function shown(value: unknown): string {
 
 /** A schema-driven config editor embedded in /models, not a second serializer. */
 export class ModelOverridesPanel implements ModelConfigPanel {
-	readonly list = new ModelConfigList(value => this.#activate(value), () => this.#back());
+	readonly list = new ModelConfigList(
+		value => this.#activate(value),
+		() => this.#back(),
+	);
 	#labelsLocale = getLocale();
 	#entries: HubModelConfigEntry[] = [];
 	#draft?: HubModelConfigEntry;
@@ -23,18 +26,20 @@ export class ModelOverridesPanel implements ModelConfigPanel {
 	#deleting?: HubModelConfigEntry;
 	#error?: string;
 
-	constructor(readonly host: ModelOverridesHost) { this.reload(); }
+	constructor(readonly host: ModelOverridesHost) {
+		this.reload();
+	}
 	#back(): void {
-			if (this.#deleting) {
-				this.#deleting = undefined;
-				this.#rebuild();
-			} else if (this.#fields?.back()) this.#rebuild();
-			else if (this.#draft) {
-				this.#draft = undefined;
-				this.#original = undefined;
-				this.#fields = undefined;
-				this.reload();
-			} else this.host.back();
+		if (this.#deleting) {
+			this.#deleting = undefined;
+			this.#rebuild();
+		} else if (this.#fields?.back()) this.#rebuild();
+		else if (this.#draft) {
+			this.#draft = undefined;
+			this.#original = undefined;
+			this.#fields = undefined;
+			this.reload();
+		} else this.host.back();
 	}
 	get editing(): boolean {
 		return !!this.#identity || !!this.#fields?.input || this.list.search.focused;
@@ -222,13 +227,26 @@ export class ModelOverridesPanel implements ModelConfigPanel {
 		}
 		this.list.key(key, height);
 	}
-	get busy() { return !!this.#draft || !!this.#deleting || this.#pending; }
-	get pending() { return this.#pending; }
-	get field() { return this.#identity?.input ?? this.#fields?.input?.input; }
+	get busy() {
+		return !!this.#draft || !!this.#deleting || this.#pending;
+	}
+	get pending() {
+		return this.#pending;
+	}
+	get field() {
+		return this.#identity?.input ?? this.#fields?.input?.input;
+	}
 	get heading() {
 		if (this.#labelsLocale !== getLocale()) this.#rebuild();
-		if (this.#identity) return t(this.#identity.key === "provider" ? "overlaysModel.overrides.providerField" : "overlaysModel.overrides.idField");
+		if (this.#identity)
+			return t(
+				this.#identity.key === "provider"
+					? "overlaysModel.overrides.providerField"
+					: "overlaysModel.overrides.idField",
+			);
 		return this.#fields?.input?.label ?? this.#fields?.heading ?? t("overlaysModel.overrides.description");
 	}
-	get error() { return this.#error ?? this.list.error; }
+	get error() {
+		return this.#error ?? this.list.error;
+	}
 }

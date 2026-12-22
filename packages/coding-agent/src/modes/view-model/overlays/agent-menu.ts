@@ -20,9 +20,15 @@ export function agentMenu(actions: { shutdown(): void; restart?(): void; forceSh
 		onSelect(action) {
 			if (!actions.close()) return;
 			switch (action) {
-				case "shutdown": actions.shutdown(); break;
-				case "restart": actions.restart?.(); break;
-				case "force": actions.forceShutdown(); break;
+				case "shutdown":
+					actions.shutdown();
+					break;
+				case "restart":
+					actions.restart?.();
+					break;
+				case "force":
+					actions.forceShutdown();
+					break;
 			}
 		},
 	});

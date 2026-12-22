@@ -1,9 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
-import { getMenuSearchVimMode, MenuKeyReader, setMenuSearchVimMode } from "../../coding-agent/src/ui/keys/menu-navigation";
+import {
+	getMenuSearchVimMode,
+	MenuKeyReader,
+	setMenuSearchVimMode,
+} from "../../coding-agent/src/ui/keys/menu-navigation";
 import { MenuSearchField } from "../../coding-agent/src/ui/keys/menu-search-field";
 import { MenuViewport } from "../../coding-agent/src/ui/keys/menu-selection";
-import { getKeybindings, KeybindingsManager, setKeybindings } from "../../coding-agent/src/config/keybindings/keybindings";
+import {
+	getKeybindings,
+	KeybindingsManager,
+	setKeybindings,
+} from "../../coding-agent/src/config/keybindings/keybindings";
 
 function press(raw: string, kitty = false) {
 	const key = decodeKey(raw, { kitty, backspaceIsCtrl: false });

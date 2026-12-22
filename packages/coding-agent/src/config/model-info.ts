@@ -3,11 +3,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { Effort, ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelIdentity } from "@oh-my-pi/pi-catalog/compat/types";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import {
-	AUTO_THINKING,
-	concreteThinkingLevel,
-	parseConfiguredThinkingLevel,
-} from "../thinking/levels";
+import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
 	findRetryFallbackCandidates,

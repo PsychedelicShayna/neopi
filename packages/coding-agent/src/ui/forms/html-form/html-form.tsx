@@ -568,10 +568,16 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			}}
 		>
 			<row key="head" motionKey="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[
-					{ s: "accent", t: "ask" },
-					{ s: provenanceColor(uiProvenance("features", "html-form")), t: uiProvenanceSuffix("features", "html-form") },
-				]} />
+				<text
+					role="omp.ask.card.tag"
+					spans={[
+						{ s: "accent", t: "ask" },
+						{
+							s: provenanceColor(uiProvenance("features", "html-form")),
+							t: uiProvenanceSuffix("features", "html-form"),
+						},
+					]}
+				/>
 				{() => {
 					const progress = model.progress();
 					return progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null;

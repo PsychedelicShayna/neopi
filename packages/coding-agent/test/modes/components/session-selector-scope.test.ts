@@ -1,5 +1,8 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import type { SessionListingResult, SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import type {
+	SessionListingResult,
+	SessionSelectorEntry,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 

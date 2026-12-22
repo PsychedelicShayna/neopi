@@ -33,14 +33,21 @@ function paintQueue(node: UiNode, cx: PaintContext): Block {
 			rows.push(` ${truncate(text, room)}`);
 		});
 	}
-	rows.push(line("dim", t("overlays.queued_messages.edit_hint", {
-		hook: theme.symbols.symbol("tree.hook"),
-		dequeueKey: keyLabel(theme, key ?? "alt+up"),
-	})));
+	rows.push(
+		line(
+			"dim",
+			t("overlays.queued_messages.edit_hint", {
+				hook: theme.symbols.symbol("tree.hook"),
+				dequeueKey: keyLabel(theme, key ?? "alt+up"),
+			}),
+		),
+	);
 	const tail = 3;
 	if (voiceCaption && rows.length > tail) {
 		const hidden = String(rows.length - tail);
-		return { rows: [line("dim", t("overlays.interactive_mode.operator_hidden_rows", { hidden })), ...rows.slice(-tail)] };
+		return {
+			rows: [line("dim", t("overlays.interactive_mode.operator_hidden_rows", { hidden })), ...rows.slice(-tail)],
+		};
 	}
 	return { rows };
 }

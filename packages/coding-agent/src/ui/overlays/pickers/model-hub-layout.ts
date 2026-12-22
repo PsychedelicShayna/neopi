@@ -8,8 +8,12 @@ export function pickerPreviewFor(columns: number): "side" | "below" | "none" {
 /** Drop whole optional buttons in priority order, never their keyboard handlers. */
 export function fitPickerActions(actions: readonly TspPickerAction[], columns: number): readonly TspPickerAction[] {
 	const cost = (action: TspPickerAction) => action.label.length + (action.keys?.join("").length ?? 0) + 4;
-	const pinned = (action: TspPickerAction) => action === actions[0] || action.primary || action.id === "close" ||
-		action.keys?.includes("esc") || action.keys?.includes("escape");
+	const pinned = (action: TspPickerAction) =>
+		action === actions[0] ||
+		action.primary ||
+		action.id === "close" ||
+		action.keys?.includes("esc") ||
+		action.keys?.includes("escape");
 	let budget = columns - 4;
 	for (const action of actions) if (pinned(action)) budget -= cost(action);
 	return actions.filter(action => {

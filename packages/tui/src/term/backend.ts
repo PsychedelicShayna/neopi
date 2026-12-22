@@ -622,10 +622,17 @@ export class TermBackend {
 			...(options.images ? { images: options.images } : {}),
 		};
 		const images = options.images;
-		this.#splitEnv = images ? { ...this.#env, images: {
-			textOnly: true, rows: (source, request) => images.rows(source, request), cell: () => images.cell(),
-			rasterCell: () => images.rasterCell(),
-		} } : this.#env;
+		this.#splitEnv = images
+			? {
+					...this.#env,
+					images: {
+						textOnly: true,
+						rows: (source, request) => images.rows(source, request),
+						cell: () => images.cell(),
+						rasterCell: () => images.rasterCell(),
+					},
+				}
+			: this.#env;
 	}
 
 	/** Start rendering and routing input on a started driver (the host owns the driver's lifecycle). */
@@ -1229,7 +1236,14 @@ export class TermBackend {
 		// Shutdown removes transient chrome, not the width at which the ledger was painted.
 		const split = flush ? undefined : geometry;
 		this.#splitPaint = !!geometry;
-		if (!flush && this.#pin && (split || this.#pin.split) && this.#pin.width !== width && !this.#replay && (this.#driver.replaysOnResize?.() ?? true)) {
+		if (
+			!flush &&
+			this.#pin &&
+			(split || this.#pin.split) &&
+			this.#pin.width !== width &&
+			!this.#replay &&
+			(this.#driver.replaysOnResize?.() ?? true)
+		) {
 			this.#reflow = true;
 			this.#requestReplay();
 		}
@@ -1642,11 +1656,18 @@ export class TermBackend {
 		this.#nextHeld = held;
 		if (held.length || (split && history)) {
 			const rows = held.length ? [...held, ...(history?.rows ?? [])] : history!.rows;
-			const keep = split && (history?.kind === "replay" || this.#pin?.width === width || !this.#pin) ? Math.min(room, rows.length) : 0;
+			const keep =
+				split && (history?.kind === "replay" || this.#pin?.width === width || !this.#pin)
+					? Math.min(room, rows.length)
+					: 0;
 			const release = rows.length - keep;
 			this.#nextHeld = rows.slice(release);
 			if (history || release) {
-				history = { id: history?.id ?? this.#nextHistoryId++, kind: history?.kind ?? "append", rows: rows.slice(0, release) };
+				history = {
+					id: history?.id ?? this.#nextHistoryId++,
+					kind: history?.kind ?? "append",
+					rows: rows.slice(0, release),
+				};
 			}
 		}
 		if (split && side) {
@@ -1658,7 +1679,8 @@ export class TermBackend {
 				entry.top += offset;
 				entry.left += split.chatLeft;
 			}
-			if (cursor) cursor = cursor.row + offset < 0 ? null : { row: cursor.row + offset, col: cursor.col + split.chatLeft };
+			if (cursor)
+				cursor = cursor.row + offset < 0 ? null : { row: cursor.row + offset, col: cursor.col + split.chatLeft };
 			if (panel.cursor) cursor = { row: panel.cursor.row, col: panel.cursor.col + split.panelLeft };
 			for (const hit of panel.hits ?? []) hits.push({ hit, top: 0, left: split.panelLeft });
 			for (let row = 0; row < height; row++) {
@@ -1666,7 +1688,16 @@ export class TermBackend {
 				const aside = padTo(panel.rows[row] ?? "", split.panelWidth);
 				viewport[row] = side.side === "left" ? aside + "\x1b[0m │ " + chat : chat + "\x1b[0m │ " + aside;
 			}
-			this.#nextPin = { width, height, below: 0, bottom: true, reachedBottom: true, rows: height, span: height, split: true };
+			this.#nextPin = {
+				width,
+				height,
+				below: 0,
+				bottom: true,
+				reachedBottom: true,
+				rows: height,
+				span: height,
+				split: true,
+			};
 		}
 		this.#splitPaint = false;
 

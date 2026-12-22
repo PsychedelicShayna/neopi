@@ -162,7 +162,16 @@ describe("copy selector", () => {
 	});
 
 	it("moves the outline by painted pages and crosses the replay cap at Home", () => {
-		const { picks } = pickWith(promptChain(700), ["home", "enter", "pageDown", "enter", "pageUp", "enter", "end", "enter"]);
+		const { picks } = pickWith(promptChain(700), [
+			"home",
+			"enter",
+			"pageDown",
+			"enter",
+			"pageUp",
+			"enter",
+			"end",
+			"enter",
+		]);
 		expect(picks[0]?.content).toBe("prompt 0");
 		const next = Number(picks[1]?.content.split(" ")[1]);
 		expect(next).toBeGreaterThan(1);

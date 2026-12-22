@@ -34,7 +34,10 @@ afterEach(() => {
 describe("action keys", () => {
 	it("distinguishes retry alternatives from an ordered sequence", () => {
 		setKeyHintPlatform("linux");
-		const bindings = KeybindingsManager.inMemory({ "app.retry": ["f5", "alt+r"], "app.transcript.copyMode": "ctrl+\\ ctrl+n" });
+		const bindings = KeybindingsManager.inMemory({
+			"app.retry": ["f5", "alt+r"],
+			"app.transcript.copyMode": "ctrl+\\ ctrl+n",
+		});
 		expect(actionKeys("app.retry", bindings)).toBe("F5/Alt+R");
 		expect(actionKey("app.retry", bindings)).toBe("F5");
 		expect(actionKeys("app.transcript.copyMode", bindings)).toBe("Ctrl+\\ Ctrl+N");
@@ -72,7 +75,9 @@ describe("action keys", () => {
 			{ t: "↑/↓", s: "dim" },
 			{ t: " navigate", s: "muted" },
 		]);
-		expect(actionHintSpans("app.tools.expand", "expand", KeybindingsManager.inMemory({ "app.tools.expand": "ctrl+o" }))).toEqual([
+		expect(
+			actionHintSpans("app.tools.expand", "expand", KeybindingsManager.inMemory({ "app.tools.expand": "ctrl+o" })),
+		).toEqual([
 			{ t: "⌃O", s: "dim" },
 			{ t: " expand", s: "muted" },
 		]);

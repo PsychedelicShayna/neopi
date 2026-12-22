@@ -608,7 +608,9 @@ async function executeCompletion(
 								model,
 								sessionId: session.getSessionId?.() ?? undefined,
 								signal,
-								allowedEfforts: decision.candidates.filter(level => level !== "off" && level !== Effort.Persistent),
+								allowedEfforts: decision.candidates.filter(
+									level => level !== "off" && level !== Effort.Persistent,
+								),
 								sessionManager: session.sessionManager,
 								onContextFallback: disclose,
 								onEffortDisclosure: disclose,
@@ -620,7 +622,8 @@ async function executeCompletion(
 					}
 					if (!classified || !decision.candidates.includes(classified)) {
 						classified = decision.candidates.find(level => level !== Effort.Persistent);
-						if (classified !== undefined) disclose(`Effort classification failed; using lowest permitted effort ${classified}.`);
+						if (classified !== undefined)
+							disclose(`Effort classification failed; using lowest permitted effort ${classified}.`);
 					}
 					reasoning = toReasoningEffort(classified);
 					disableReasoning = shouldDisableReasoning(classified);

@@ -27,11 +27,11 @@ import { activeShortModelSlugs } from "../../../utils/model-slug";
 
 /** One collision set per sibling list, including children still running. Never rewrite stored identity. */
 export function taskModelSlugs(details: TaskToolDetails) {
- function* identities() {
-  for (const row of details.results) yield row.resolvedModelIdentity ?? row.resolvedModel;
-  for (const row of details.progress ?? []) yield row.resolvedModelIdentity ?? row.resolvedModel;
- }
- return activeShortModelSlugs(identities());
+	function* identities() {
+		for (const row of details.results) yield row.resolvedModelIdentity ?? row.resolvedModel;
+		for (const row of details.progress ?? []) yield row.resolvedModelIdentity ?? row.resolvedModel;
+	}
+	return activeShortModelSlugs(identities());
 }
 
 /** Agent rows a collapsed list shows; the rest fold into one `… N more agents` row. */

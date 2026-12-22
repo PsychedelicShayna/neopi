@@ -3441,7 +3441,10 @@ export class TurnRecovery {
 				if (decision.disclosure) this.#host.emitNotice?.("warning", decision.disclosure);
 			} catch (error) {
 				if (!(error instanceof EffortPolicyError)) throw error;
-				this.#host.emitNotice?.("warning", `Cannot restore retry fallback primary ${originalSelector.raw}: ${error.message}`);
+				this.#host.emitNotice?.(
+					"warning",
+					`Cannot restore retry fallback primary ${originalSelector.raw}: ${error.message}`,
+				);
 				return false;
 			}
 		}

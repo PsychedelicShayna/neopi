@@ -11,11 +11,7 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { AuthorRoute, AuthorTarget } from "../modes/view-model/overlays/author-generation";
-import {
-	AUTO_THINKING,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "../thinking/levels";
+import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { classifyDifficulty } from "../auto-thinking/classifier";

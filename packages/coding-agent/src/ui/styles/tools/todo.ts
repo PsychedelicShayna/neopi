@@ -71,7 +71,9 @@ function collapsedSelection(items: readonly TspChecklistItem[]): {
 			const hidden = active.length - COLLAPSED_ITEMS;
 			return {
 				items: active.slice(0, COLLAPSED_ITEMS),
-				summary: t(hidden === 1 ? "tools.todo.hidden_active.one" : "tools.todo.hidden_active.many", { count: hidden }),
+				summary: t(hidden === 1 ? "tools.todo.hidden_active.one" : "tools.todo.hidden_active.many", {
+					count: hidden,
+				}),
 			};
 		}
 		const first = active.length > 0 ? base.indexOf(active[0]!) : 0;

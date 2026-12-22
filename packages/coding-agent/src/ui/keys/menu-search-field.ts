@@ -13,13 +13,31 @@ export class MenuSearchField {
 	#focused = false;
 	#vim?: VimEditor;
 
-	get value(): string { return this.#line.text; }
-	get cursor(): number { return this.#line.cursor; }
-	get focused(): boolean { return this.#focused; }
-	get vimMode() { return this.#vim?.mode() ?? "insert"; }
- #draftHistory?:UndoHistory;
- undoDraft():void{if(!this.#focused)return;if(this.#vim){this.#vim.undo();return}const prior=this.#draftHistory?.undo(this.#line);if(prior)this.#edit(prior.text,prior.cursor)}
- get query(): string { return this.#preview; }
+	get value(): string {
+		return this.#line.text;
+	}
+	get cursor(): number {
+		return this.#line.cursor;
+	}
+	get focused(): boolean {
+		return this.#focused;
+	}
+	get vimMode() {
+		return this.#vim?.mode() ?? "insert";
+	}
+	#draftHistory?: UndoHistory;
+	undoDraft(): void {
+		if (!this.#focused) return;
+		if (this.#vim) {
+			this.#vim.undo();
+			return;
+		}
+		const prior = this.#draftHistory?.undo(this.#line);
+		if (prior) this.#edit(prior.text, prior.cursor);
+	}
+	get query(): string {
+		return this.#preview;
+	}
 
 	#edit(text: string, cursor: number): void {
 		const value = text.replace(/[\r\n]/g, "");
@@ -32,12 +50,13 @@ export class MenuSearchField {
 		if (!this.#focused) return;
 		const before = this.#line;
 		this.#edit(line.text, snapLineCursor(line.text, line.cursor));
-		if(this.#vim)this.#vim.edited(before);else if(recordUndo && before.text !== this.value) (this.#draftHistory??=new UndoHistory()).push(before);
+		if (this.#vim) this.#vim.edited(before);
+		else if (recordUndo && before.text !== this.value) (this.#draftHistory ??= new UndoHistory()).push(before);
 	}
 
 	focus(): void {
-		this.#draftHistory=undefined;
- this.#focused = true;
+		this.#draftHistory = undefined;
+		this.#focused = true;
 		this.#vim = undefined;
 	}
 
@@ -70,7 +89,10 @@ export class MenuSearchField {
 			return true;
 		}
 		if (key.text && !/[\x00-\x1f\x7f]/.test(key.text)) {
-			this.#edit(this.value.slice(0, this.cursor) + key.text + this.value.slice(this.cursor), this.cursor + key.text.length);
+			this.#edit(
+				this.value.slice(0, this.cursor) + key.text + this.value.slice(this.cursor),
+				this.cursor + key.text.length,
+			);
 		} else if (key.id === "backspace" || key.id === "ctrl+w" || key.id === "ctrl+u") {
 			const next = editLine(this.#line, key);
 			if (!next) return false;
@@ -97,7 +119,7 @@ export class MenuSearchField {
 				text: () => this.value,
 				cursor: () => this.cursor,
 				set: (text, cursor) => this.#edit(text, cursor),
-				history: this.#draftHistory??=new UndoHistory(),
+				history: (this.#draftHistory ??= new UndoHistory()),
 			});
 			this.#vim.begin();
 		}
@@ -112,9 +134,13 @@ export class MenuSearchField {
 		} else if (cancel && (!this.#vim || this.#vim.mode() === "normal")) this.#leave();
 		else if (!this.#vim?.handle(key)) {
 			const before = this.#line;
-			const next = key.text && !/[\x00-\x1f\x7f]/.test(key.text)
-				? { text: this.value.slice(0, this.cursor) + key.text + this.value.slice(this.cursor), cursor: this.cursor + key.text.length }
-				: editLine(before, key);
+			const next =
+				key.text && !/[\x00-\x1f\x7f]/.test(key.text)
+					? {
+							text: this.value.slice(0, this.cursor) + key.text + this.value.slice(this.cursor),
+							cursor: this.cursor + key.text.length,
+						}
+					: editLine(before, key);
 			if (next) {
 				this.#edit(next.text, next.cursor);
 				this.#vim?.edited(before);

@@ -798,12 +798,9 @@ describe("advisor", () => {
 
 	describe("advice delivery policy", () => {
 		it("admits concerns and blockers at the concern threshold, but not plain nits", () => {
-			expect(([undefined, "nit", "concern", "blocker"] as const).map(s => meetsAdvisorSeverity(s, "concern"))).toEqual([
-				false,
-				false,
-				true,
-				true,
-			]);
+			expect(
+				([undefined, "nit", "concern", "blocker"] as const).map(s => meetsAdvisorSeverity(s, "concern")),
+			).toEqual([false, false, true, true]);
 		});
 
 		it.each([
@@ -916,7 +913,6 @@ describe("advisor", () => {
 				state: { messages: [] },
 			};
 		}
-
 
 		it("omits primary thinking only for a disabled advisor, including after a model switch", async () => {
 			const messages: AgentMessage[] = [

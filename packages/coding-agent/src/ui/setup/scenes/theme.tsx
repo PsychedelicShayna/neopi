@@ -322,8 +322,12 @@ export const themeScene: SetupScene = {
 							<col role="omp.select" term={{ pointer: pointer }}>
 								<list
 									key="list"
-									empty={() => (model.mode() === "curated" || model.query() ? "No matching items" : "No items")}
-									filter={() => (model.mode() === "curated" ? model.filter.query() : model.query()) || undefined}
+									empty={() =>
+										model.mode() === "curated" || model.query() ? "No matching items" : "No items"
+									}
+									filter={() =>
+										(model.mode() === "curated" ? model.filter.query() : model.query()) || undefined
+									}
 									max={() => ({ lines: listRows() })}
 									selected={model.selected}
 									onSelect={item => model.highlight(item)}

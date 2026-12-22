@@ -239,7 +239,7 @@ export async function visitEntriesFromFileStream(
 	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
 	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
 	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
-	let remainingBytes = Number.isFinite(maxBytes) ? Math.trunc(maxBytes) : Number.POSITIVE_INFINITY;
+	const remainingBytes = Number.isFinite(maxBytes) ? Math.trunc(maxBytes) : Number.POSITIVE_INFINITY;
 	// Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
 	// stays intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only
 	// the unconsumed remainder is held (≤ one record + a chunk), so the ≥8MiB
@@ -993,7 +993,11 @@ export async function loadSessionBranchReadOnly(
 	const header = entries.find((entry): entry is SessionHeader => entry.type === "session");
 	if ((header && (header.version ?? 1) < 2) || hasUnindexedSessionEntries(entries)) {
 		migrateToCurrentVersion(entries);
-		return { entries: null, leafId: null, messages: await buildReadOnlySessionMessages(readOnlySessionEntries(entries)) };
+		return {
+			entries: null,
+			leafId: null,
+			messages: await buildReadOnlySessionMessages(readOnlySessionEntries(entries)),
+		};
 	}
 	migrateToCurrentVersion(entries);
 	const byId = new Map<string, SessionEntry>();

@@ -33,7 +33,6 @@ export class ChoiceFilter {
 	}
 }
 
-
 /** One choice of a list scene. */
 export interface Choice<T extends string> {
 	readonly value: T;
@@ -171,14 +170,20 @@ export function ChoiceList<T extends string>(props: { readonly model: ChoiceMode
 			>
 				<For each={model.visible}>
 					{choice => (
-						<item key={choice.value} label={[
-							{ t: choice.label },
-							...(choice.provenance ? [{ t: ` ${provenanceGlyph(choice.provenance)}`, s: provenanceColor(choice.provenance) }] : []),
-						]} detail={[{ s: "muted", t: choice.detail }]} />
+						<item
+							key={choice.value}
+							label={[
+								{ t: choice.label },
+								...(choice.provenance
+									? [{ t: ` ${provenanceGlyph(choice.provenance)}`, s: provenanceColor(choice.provenance) }]
+									: []),
+							]}
+							detail={[{ s: "muted", t: choice.detail }]}
+						/>
 					)}
 				</For>
 			</list>
-			{() => model.filter.status() ? <text key="status" text={model.filter.status()} /> : null}
+			{() => (model.filter.status() ? <text key="status" text={model.filter.status()} /> : null)}
 		</col>
 	);
 }

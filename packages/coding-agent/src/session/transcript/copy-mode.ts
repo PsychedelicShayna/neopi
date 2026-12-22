@@ -31,7 +31,6 @@ import {
 	wordObject,
 } from "../../ui/composer/vim";
 
-
 export type CopyModeMode = "normal" | "visual" | "visual-line" | "visual-block";
 
 /** What a transcript block is, for the message/prompt/tool jumps and the message text object. */

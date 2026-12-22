@@ -54,16 +54,25 @@ export class SpeechDraft {
 	edit(before: string, after: string, from: number, to: number, cursor: number): void {
 		if (!this.#speechSpans.length && !this.#preview) return;
 		if (before === after && (!this.#preview || cursor === this.#preview.end)) return;
-		const region = from === 0 && to === before.length ? diffRegion(before, after) : {
-			start: from, oldEnd: to, newEnd: to + after.length - before.length,
-		};
+		const region =
+			from === 0 && to === before.length
+				? diffRegion(before, after)
+				: {
+						start: from,
+						oldEnd: to,
+						newEnd: to + after.length - before.length,
+					};
 		if (before !== after) this.#speechSpans = this.#speechSpans.flatMap(span => mapSpan(span, region) ?? []);
 		const preview = this.#preview;
 		if (!preview || (before === after && cursor === preview.end)) return;
 		this.#preview = undefined;
 		const kept = before === after ? preview : mapSpan(preview, region);
 		if (kept) this.#speechSpans.push(kept);
-		else if (region.start <= preview.start && region.oldEnd >= preview.end && !after.slice(region.start, region.newEnd).includes(preview.text)) {
+		else if (
+			region.start <= preview.start &&
+			region.oldEnd >= preview.end &&
+			!after.slice(region.start, region.newEnd).includes(preview.text)
+		) {
 			this.#dropped = true;
 			return;
 		}
@@ -71,7 +80,13 @@ export class SpeechDraft {
 	}
 
 	/** The caller applies each change synchronously. Partial text is not an undo step. */
-	write(raw: string, final: boolean, draft: string, cursor: number, apply: (edit: SpeechEdit, undo: boolean) => void): number | undefined {
+	write(
+		raw: string,
+		final: boolean,
+		draft: string,
+		cursor: number,
+		apply: (edit: SpeechEdit, undo: boolean) => void,
+	): number | undefined {
 		const text = sanitizeLoadedText(raw);
 		this.edit(draft, draft, cursor, cursor, cursor);
 		const id = this.#utteranceId;
@@ -89,7 +104,8 @@ export class SpeechDraft {
 		} else if (final && !this.#dropped && rest === undefined && this.#adopted) {
 			const span = this.#speechSpans.find(s => s.id === id && s.text === this.#adopted);
 			if (span) {
-				const at = from >= span.end ? from + text.length - span.text.length : Math.min(from, span.start + text.length);
+				const at =
+					from >= span.end ? from + text.length - span.text.length : Math.min(from, span.start + text.length);
 				this.#speechSpans = this.#speechSpans.filter(s => s !== span);
 				apply({ from: span.start, to: span.end, text, cursor: at }, true);
 				if (text) this.#speechSpans.push({ id, start: span.start, end: span.start + text.length, text });

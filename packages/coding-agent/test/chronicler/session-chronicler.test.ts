@@ -830,20 +830,20 @@ describe("SessionChronicler capture runtime", () => {
 		await manager.flush();
 		const open = ChroniclerStore.prototype.open;
 		let updated = false;
-		const openSpy = spyOn(ChroniclerStore.prototype, "open").mockImplementation(
-			async function (this: ChroniclerStore) {
-				// Binding has acquired the lease, after the startup metadata read.
-				// Emulate the last metadata publication observed at that lock boundary.
-				if (!updated) {
-					updated = true;
-					await writeChroniclerBlindMetadata(chroniclerRoot(manager), {
-						version: 1,
-						spans: [{ startAfter: before, endAt: hidden }],
-					});
-				}
-				await open.call(this);
-			},
-		);
+		const openSpy = spyOn(ChroniclerStore.prototype, "open").mockImplementation(async function (
+			this: ChroniclerStore,
+		) {
+			// Binding has acquired the lease, after the startup metadata read.
+			// Emulate the last metadata publication observed at that lock boundary.
+			if (!updated) {
+				updated = true;
+				await writeChroniclerBlindMetadata(chroniclerRoot(manager), {
+					version: 1,
+					spans: [{ startAfter: before, endAt: hidden }],
+				});
+			}
+			await open.call(this);
+		});
 		scripts.push(ackPass());
 		const harness = startChronicler(manager, newSettings());
 		try {
@@ -2076,16 +2076,16 @@ describe("SessionChronicler capture runtime", () => {
 		const release = Promise.withResolvers<void>();
 		const original = AdvisorTranscriptRecorder.prototype.close;
 		let held = false;
-		const closeSpy = spyOn(AdvisorTranscriptRecorder.prototype, "close").mockImplementation(
-			async function (this: AdvisorTranscriptRecorder) {
-				if (!held) {
-					held = true;
-					closing.resolve();
-					await release.promise;
-				}
-				return original.call(this);
-			},
-		);
+		const closeSpy = spyOn(AdvisorTranscriptRecorder.prototype, "close").mockImplementation(async function (
+			this: AdvisorTranscriptRecorder,
+		) {
+			if (!held) {
+				held = true;
+				closing.resolve();
+				await release.promise;
+			}
+			return original.call(this);
+		});
 		try {
 			await manager.newSession();
 			const middleRoot = chroniclerRoot(manager);

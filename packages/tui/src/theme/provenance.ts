@@ -14,7 +14,9 @@ const PROVENANCE_COLORS = {
 } as const satisfies Record<EntryProvenance, string>;
 
 /** Semantic color for native spans as well as terminal suffixes. */
-export function provenanceColor(provenance: EntryProvenance | undefined): (typeof PROVENANCE_COLORS)[EntryProvenance] | undefined {
+export function provenanceColor(
+	provenance: EntryProvenance | undefined,
+): (typeof PROVENANCE_COLORS)[EntryProvenance] | undefined {
 	return provenance ? PROVENANCE_COLORS[provenance] : undefined;
 }
 

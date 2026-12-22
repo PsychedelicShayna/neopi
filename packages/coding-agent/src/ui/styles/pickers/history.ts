@@ -64,7 +64,8 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 	const term = props.term;
 	const inner = Math.max(0, width - 4);
 	if (term.help) return { rows: term.help.map(line => truncate(line, width, "")) };
-	const field = term.editing ? caretField(theme, "> ", term.field.text, term.field.cursor, inner)
+	const field = term.editing
+		? caretField(theme, "> ", term.field.text, term.field.cursor, inner)
 		: truncate("> " + term.field.text, inner, "");
 	const body: string[] = ["", field, term.error ? theme.style("error", term.error) : ""];
 	const hits: Hit[] = [];
@@ -72,12 +73,18 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 	const listTop = body.length;
 	const visible = pickerPage(node);
 	if (entries.length === 0) {
-		const message = t(term.searched ? "overlays.history_search.history_search_no_matches" : "overlays.history_search.history_search_empty");
+		const message = t(
+			term.searched
+				? "overlays.history_search.history_search_no_matches"
+				: "overlays.history_search.history_search_empty",
+		);
 		body.push(theme.style("muted", `  ${theme.symbols.symbol("status.info")} ${message}`));
 	} else {
 		const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
-		const start = term.top === undefined ? scrollWindow(entries.length, selectedIndex, visible).start
-			: Math.min(term.top, Math.max(0, entries.length - visible));
+		const start =
+			term.top === undefined
+				? scrollWindow(entries.length, selectedIndex, visible).start
+				: Math.min(term.top, Math.max(0, entries.length - visible));
 		const end = Math.min(entries.length, start + visible);
 		const overflow = entries.length > visible;
 		const rowWidth = overflow ? inner - 1 : inner;

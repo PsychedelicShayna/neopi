@@ -11,7 +11,6 @@ import taskLabelSystemPrompt from "../prompts/system/task-label.md" with { type:
 import { generateSessionTitle, type TitleUsageReporter } from "../utils/title-generator";
 import { labelEchoesHandle } from "./task-details";
 
-
 /** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. `onUsage` receives every request that ran, for the spawning session's usage journal. */
 export async function generateTaskLabel(
 	assignment: string,

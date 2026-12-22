@@ -1257,11 +1257,7 @@ export class Agent {
 	 * Run the before-dequeue hooks, then take and prepare `queue`'s next batch. Logs at debug how
 	 * long each took: queued input shows nowhere new until its turn's request opens.
 	 */
-	async #dequeueAfterHooks(
-		queue: QueuedMessageQueue,
-		signal: AbortSignal,
-		liveOnly = false,
-	): Promise<AgentMessage[]> {
+	async #dequeueAfterHooks(queue: QueuedMessageQueue, signal: AbortSignal, liveOnly = false): Promise<AgentMessage[]> {
 		const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
 		if (signal.aborted || pending.length === 0) return [];
 		const laps = new Laps();
@@ -2259,10 +2255,11 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & AgentContinueOptions & {
-			skipInitialSteeringPoll?: boolean;
-			directTool?: { tool: AgentTool; message: AssistantMessage };
-		},
+		options?: AgentPromptOptions &
+			AgentContinueOptions & {
+				skipInitialSteeringPoll?: boolean;
+				directTool?: { tool: AgentTool; message: AssistantMessage };
+			},
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {

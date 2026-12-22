@@ -15,14 +15,33 @@ function make(mode: "install" | "uninstall", initial?: PluginNavigation, loading
 	const selected: string[] = [];
 	let saved: PluginNavigation | undefined;
 	const source = signal<PluginCatalogue | Error | undefined>(loading ? undefined : catalogue);
-	const term = mountOverlay(() => PluginSelector({ mode, initial, catalogue: source, onLeave: state => { saved = state; },
-		callbacks: { onSelect: (name, _marketplace, scope) => selected.push(name + ":" + scope), onCancel: () => term.dispose() },
-	}));
+	const term = mountOverlay(() =>
+		PluginSelector({
+			mode,
+			initial,
+			catalogue: source,
+			onLeave: state => {
+				saved = state;
+			},
+			callbacks: {
+				onSelect: (name, _marketplace, scope) => selected.push(name + ":" + scope),
+				onCancel: () => term.dispose(),
+			},
+		}),
+	);
 	const root = term.surface.layer()[0]!;
 	const picker = findKind(root, "picker")!;
-	return { term, selected, source, props: () => picker.props() as TspPickerProps,
-		confirm: (act = "uninstall:alpha@shop#user") => bubbleEvent([root, picker], { type: "action", key: "picker", act, mods: [] }),
-		leave: () => { term.dispose(); return saved!; },
+	return {
+		term,
+		selected,
+		source,
+		props: () => picker.props() as TspPickerProps,
+		confirm: (act = "uninstall:alpha@shop#user") =>
+			bubbleEvent([root, picker], { type: "action", key: "picker", act, mods: [] }),
+		leave: () => {
+			term.dispose();
+			return saved!;
+		},
 	};
 }
 
@@ -43,7 +62,9 @@ describe("plugin picker activation policy", () => {
 			expect(selected).toEqual([]);
 			term.press("enter");
 			expect(selected).toEqual(["alpha:user"]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	it("keeps Space literal in an uninstall filter", () => {
 		const { term, props, selected } = make("uninstall");
@@ -56,7 +77,9 @@ describe("plugin picker activation policy", () => {
 			expect(props().query).toBeNull();
 			term.press("space");
 			expect(selected).toEqual([]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	it("resets a pending g prefix on ignored Space", () => {
 		const { term, props, selected } = make("uninstall");
@@ -66,11 +89,18 @@ describe("plugin picker activation policy", () => {
 			term.type("g");
 			expect(props().selected).toBe("alpha@shop#user");
 			expect(selected).toEqual([]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	it("retains install Space", () => {
 		const { term, selected } = make("install");
-		try { term.press("space"); expect(selected).toEqual(["alpha:user"]); } finally { term.dispose(); }
+		try {
+			term.press("space");
+			expect(selected).toEqual(["alpha:user"]);
+		} finally {
+			term.dispose();
+		}
 	});
 	it("names native uninstall explicitly and requires confirmation", () => {
 		const { term, props, selected, confirm } = make("uninstall");
@@ -82,9 +112,12 @@ describe("plugin picker activation policy", () => {
 			confirm(old);
 			expect(selected).toEqual([]);
 			const current = props().actions![0]!.id;
-			confirm(current); confirm(current);
+			confirm(current);
+			confirm(current);
 			expect(selected).toEqual(["beta:user"]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	it("shows acquisition guidance without acting on empty or stale results", () => {
 		const { term, props, source, selected, confirm } = make("uninstall");
@@ -93,31 +126,40 @@ describe("plugin picker activation policy", () => {
 			term.render();
 			expect(term.screen().join("\n")).toContain("Press Esc to clear the search");
 			expect(props()).toMatchObject({ items: [], actions: [{ id: "close" }] });
-			confirm(); term.press("enter");
+			confirm();
+			term.press("enter");
 			expect(selected).toEqual([]);
 			source.set({ ...catalogue, plugins: [] });
 			term.render();
 			expect(term.screen().join("\n")).toContain("No plugins installed yet. Use /marketplace install");
 			expect(props().empty).toBe("No plugins installed yet. Use /marketplace install to browse and install one.");
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	it("separates loading, errors and missing marketplaces", () => {
 		const { term, props, source } = make("install", undefined, true);
 		try {
 			expect(props().state).toBe("loading");
 			expect(term.screen().join("\n")).toContain("Loading plugins");
-			source.set(new Error("catalog cannot be read")); term.render();
+			source.set(new Error("catalog cannot be read"));
+			term.render();
 			expect(props()).toMatchObject({ state: "error", message: "Error: catalog cannot be read" });
 			expect(term.screen().join("\n")).toContain("Error: catalog cannot be read");
-			source.set({ ...catalogue, plugins: [], marketplaceCount: 0 }); term.render();
+			source.set({ ...catalogue, plugins: [], marketplaceCount: 0 });
+			term.render();
 			expect(props().empty).toBe("Unavailable: Add a marketplace first: /marketplace add <source>");
 			expect(term.screen().join("\n")).toContain("Unavailable: Add a marketplace first");
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 	function rememberProject() {
 		const a = make("uninstall");
 		a.source.set(shared);
-		a.term.type("/shop"); a.term.press("enter"); a.term.press("down");
+		a.term.type("/shop");
+		a.term.press("enter");
+		a.term.press("down");
 		expect(a.props().selected).toBe("alpha@shop#project");
 		return a.leave();
 	}
@@ -131,17 +173,27 @@ describe("plugin picker activation policy", () => {
 			expect(restored.props().query).toBe("shop");
 			restored.term.press("enter");
 			expect(restored.selected).toEqual(["alpha:project"]);
-		} finally { restored.term.dispose(); }
+		} finally {
+			restored.term.dispose();
+		}
 	});
-	it.each([{ ...catalogue, plugins: [alpha] }, { ...shared, projectRegistryPath: "/b/plugins.json" }])("requires explicit selection after losing the project target %#", source => {
+	it.each([
+		{ ...catalogue, plugins: [alpha] },
+		{ ...shared, projectRegistryPath: "/b/plugins.json" },
+	])("requires explicit selection after losing the project target %#", source => {
 		const restored = make("uninstall", rememberProject(), true);
 		try {
 			restored.source.set(source);
 			expect(restored.props()).toMatchObject({ selected: null, actions: [{ id: "close" }] });
-			restored.term.press("escape"); restored.term.press("enter"); restored.confirm();
+			restored.term.press("escape");
+			restored.term.press("enter");
+			restored.confirm();
 			expect(restored.selected).toEqual([]);
-			restored.term.type("j"); restored.term.press("enter");
+			restored.term.type("j");
+			restored.term.press("enter");
 			expect(restored.selected).toEqual(["alpha:user"]);
-		} finally { restored.term.dispose(); }
+		} finally {
+			restored.term.dispose();
+		}
 	});
 });

@@ -95,7 +95,9 @@ export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXN
 					}}
 					title={() => (
 						rev(),
-						index === PHASE_AUTH && model.authSkipped(model.view.phase) ? t("overlays.mcp_add_wizard.auth_not_needed") : undefined
+						index === PHASE_AUTH && model.authSkipped(model.view.phase)
+							? t("overlays.mcp_add_wizard.auth_not_needed")
+							: undefined
 					)}
 				>
 					<text text={t(`overlays.mcp_add_wizard.${label}`)} />
@@ -166,7 +168,12 @@ export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXN
 		const view = model.view;
 		if (view.kind !== "choice") return undefined;
 		return (
-			<list key={`choices-${model.step}`} role="omp.mcpAdd.choices" scroll={() => (rev(), model.choiceScroll)} selected={() => (rev(), String(model.selected))}>
+			<list
+				key={`choices-${model.step}`}
+				role="omp.mcpAdd.choices"
+				scroll={() => (rev(), model.choiceScroll)}
+				selected={() => (rev(), String(model.selected))}
+			>
 				{view.choices.map((choice, index) => (
 					<item
 						key={String(index)}
@@ -198,9 +205,19 @@ export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXN
 					: undefined;
 		return (
 			<row key="actions" role="omp.actions" gap="sm" align="center">
-				<Button act="cancel" label={t("tui.components.loader.cancel")} keys={named ? backKey : appInterruptKeys()[0] ?? "ctrl+c"} />
+				<Button
+					act="cancel"
+					label={t("tui.components.loader.cancel")}
+					keys={named ? backKey : (appInterruptKeys()[0] ?? "ctrl+c")}
+				/>
 				<spacer grow={1} />
-				{!named && <Button act="back" label={view.kind === "async" ? view.back : t("overlays.mcp_add_wizard.back")} keys={backKey} />}
+				{!named && (
+					<Button
+						act="back"
+						label={view.kind === "async" ? view.back : t("overlays.mcp_add_wizard.back")}
+						keys={backKey}
+					/>
+				)}
 				{next && (
 					<Button
 						act="next"
@@ -225,7 +242,9 @@ export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXN
 			<col key="head" role="omp.mcpAdd.head" gap="xs">
 				<row gap="sm" align="center">
 					<text role="omp.mcpAdd.title" wrap="word" text={title} />
-					{view.kind === "input" && view.optional && <text role="omp.mcpAdd.tag" text={t("overlays.mcp_add_wizard.optional")} />}
+					{view.kind === "input" && view.optional && (
+						<text role="omp.mcpAdd.tag" text={t("overlays.mcp_add_wizard.optional")} />
+					)}
 				</row>
 				{lead && <text role="omp.mcpAdd.lead" wrap="word" text={lead} />}
 			</col>
@@ -251,17 +270,29 @@ export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXN
 			onEvent={event => {
 				const leaf = event.key.slice(event.key.lastIndexOf("/") + 1);
 				if (event.type === "action") model.action(event.act);
-				else if (event.type === "select" || event.type === "activate") model.pick(leaf, event.item, event.type === "activate");
+				else if (event.type === "select" || event.type === "activate")
+					model.pick(leaf, event.item, event.type === "activate");
 				else if (event.type === "edit") model.editField(event);
 			}}
 		>
-			<overlay key="sheet" role="omp.overlay.mcpAdd" head={t("overlays.mcp_add_wizard.wizard_title_2")} anchor="center" size="md" modal>
+			<overlay
+				key="sheet"
+				role="omp.overlay.mcpAdd"
+				head={t("overlays.mcp_add_wizard.wizard_title_2")}
+				anchor="center"
+				size="md"
+				modal
+			>
 				{() => {
 					shape();
 					return (
 						<col gap="lg">
 							{progress()}
-							{() => (rev(), model.help) ? <text text={menuHelpLines("jk gg/G C-u d e y").join(" · ")} wrap="word" /> : null}
+							{() =>
+								(rev(), model.help) ? (
+									<text text={menuHelpLines("jk gg/G C-u d e y").join(" · ")} wrap="word" />
+								) : null
+							}
 							{head()}
 							{body()}
 							{choices()}

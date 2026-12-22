@@ -17,7 +17,11 @@ import { computed, type JSXNode, type Reactive, read, resolveChildren, type UiNo
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspSpan, TspText, TspToolProps } from "@oh-my-pi/pi-wire";
 import type { LateDiagnosticsFile } from "../../../session/transcript/late-diagnostics-message";
-import { ASYNC_NOTIFY_MESSAGE_TYPE, type AsyncNotifyDetails, LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../../session/transcript/messages";
+import {
+	ASYNC_NOTIFY_MESSAGE_TYPE,
+	type AsyncNotifyDetails,
+	LAUNCH_COMPLETION_MESSAGE_TYPE,
+} from "../../../session/transcript/messages";
 import type { AsyncResultDetails, LaunchCompletionDetails } from "../messages/async-cards";
 import type { TranscriptBlock, TranscriptPresentation } from "../../../extensibility/extensions/render-types";
 
@@ -86,7 +90,8 @@ function runFacts(
 	const target = oneLine(code.split("\n")[0] ?? "");
 	const summary: TspSpan[] = [{ t: `${prompt} ${target}`, s: `${mode} strong` }];
 	if (cancelled) summary.push({ t: t("overlays.transcript_presentation.cancelled"), s: "muted" });
-	else if (exit !== undefined && exit !== 0) summary.push({ t: t("overlays.transcript_presentation.exit_code", { exitCode: String(exit) }), s: "error" });
+	else if (exit !== undefined && exit !== 0)
+		summary.push({ t: t("overlays.transcript_presentation.exit_code", { exitCode: String(exit) }), s: "error" });
 	return { name, title, target, summary, role: "omp.presented" };
 }
 
@@ -100,7 +105,11 @@ export function presentedFacts(block: TranscriptBlock): PresentedFacts | undefin
 			return { name: "ttsr", title, role: "omp.notice.ttsr", target, summary: titled(title, target) };
 		}
 		const open = event.todos.filter(todo => todo.status !== "completed").length;
-		const target = t("overlays.transcript_presentation.reminder", { countOf: plural(open, "incomplete todo"), attempt: String(event.attempt), maxAttempts: String(event.maxAttempts) });
+		const target = t("overlays.transcript_presentation.reminder", {
+			countOf: plural(open, "incomplete todo"),
+			attempt: String(event.attempt),
+			maxAttempts: String(event.maxAttempts),
+		});
 		const title = t("settings.group.todos");
 		return { name: "todo", title, role: "omp.notice.todo", target, summary: titled(title, target) };
 	}
@@ -138,17 +147,36 @@ export function presentedFacts(block: TranscriptBlock): PresentedFacts | undefin
 		case "lsp-late-diagnostic": {
 			const files = (message.details as { files?: LateDiagnosticsFile[] } | undefined)?.files ?? [];
 			const count = files.reduce((n, file) => n + (file.messages?.length ?? 0), 0);
-			const summary = files.flatMap(file => file.summary ? [oneLine(file.summary)] : []).join(", ");
-			const target = t(count === 1 ? "status.tool.diagnostics_one" : "status.tool.diagnostics_many", { count }) + (summary ? ` · ${summary}` : "");
+			const summary = files.flatMap(file => (file.summary ? [oneLine(file.summary)] : [])).join(", ");
+			const target =
+				t(count === 1 ? "status.tool.diagnostics_one" : "status.tool.diagnostics_many", { count }) +
+				(summary ? ` · ${summary}` : "");
 			const title = t("overlays.transcript_presentation.late_diagnostics");
-			return { name: "diagnostics", title, role: "omp.diagnostics.late", target, summary: titled(title, target), severity: files.some(file => file.errored) ? "error" : "warning" };
+			return {
+				name: "diagnostics",
+				title,
+				role: "omp.diagnostics.late",
+				target,
+				summary: titled(title, target),
+				severity: files.some(file => file.errored) ? "error" : "warning",
+			};
 		}
 		case "async-result": {
 			const result = details as AsyncResultDetails;
 			const jobs = result.jobs?.length ? result.jobs : [result];
 			const target = jobs.map(job => oneLine(job.jobId ?? "unknown")).join(", ");
-			const title = jobs.length === 1 ? t("overlays.transcript_presentation.job_completed") : t("overlays.transcript_presentation.jobs_completed", { length: String(jobs.length) });
-			return { name: "job", title, role: "omp.activity", target, summary: titled(title, target), severity: "success" };
+			const title =
+				jobs.length === 1
+					? t("overlays.transcript_presentation.job_completed")
+					: t("overlays.transcript_presentation.jobs_completed", { length: String(jobs.length) });
+			return {
+				name: "job",
+				title,
+				role: "omp.activity",
+				target,
+				summary: titled(title, target),
+				severity: "success",
+			};
 		}
 		case ASYNC_NOTIFY_MESSAGE_TYPE: {
 			const reports = (message.details as AsyncNotifyDetails | undefined)?.reports ?? [];
@@ -162,8 +190,19 @@ export function presentedFacts(block: TranscriptBlock): PresentedFacts | undefin
 			const failed = daemons.some(d => d.state === "failed" || (d.exitCode !== undefined && d.exitCode !== 0));
 			const names = daemons.map(d => oneLine("key" in d ? d.key : d.name)).join(", ");
 			const target = names || (typeof message.content === "string" ? oneLine(message.content) : undefined);
-			const title = t(failed ? "overlays.transcript_presentation.process_failed" : "overlays.transcript_presentation.process_completed");
-			return { name: "process", title, role: "omp.activity", target, summary: titled(title, target), severity: failed ? "error" : "success" };
+			const title = t(
+				failed
+					? "overlays.transcript_presentation.process_failed"
+					: "overlays.transcript_presentation.process_completed",
+			);
+			return {
+				name: "process",
+				title,
+				role: "omp.activity",
+				target,
+				summary: titled(title, target),
+				severity: failed ? "error" : "success",
+			};
 		}
 		default:
 			return {
@@ -260,7 +299,7 @@ function compactNode(
 		return {
 			name: own?.name ?? facts.name,
 			title: typeof own?.title === "string" ? own.title : facts.title,
-			status: own?.status ?? (facts.severity === "error" ? "error" as const : "done" as const),
+			status: own?.status ?? (facts.severity === "error" ? ("error" as const) : ("done" as const)),
 			...target,
 		};
 	});

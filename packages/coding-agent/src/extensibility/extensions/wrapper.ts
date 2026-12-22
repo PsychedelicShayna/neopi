@@ -653,24 +653,25 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						},
 						signal,
 					);
-				} else outcome = acpApprovals
-					? await acpApprovals.request(
-							{
-								tool: this.tool,
-								toolCallId,
-								args: observableArgs,
-								cwd: this.runner.cwd,
-								loopDispatched: loopDispatchedToolCall && !inheritedLoopDispatch,
-								replacedInput: replacementInputProvided,
-								sessionGrant: sessionScope !== undefined,
-								sanitizeText: secrets?.sanitizeText,
-								signal,
-								context,
-								onCardOpened,
-							},
-							askBroker,
-						)
-					: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
+				} else
+					outcome = acpApprovals
+						? await acpApprovals.request(
+								{
+									tool: this.tool,
+									toolCallId,
+									args: observableArgs,
+									cwd: this.runner.cwd,
+									loopDispatched: loopDispatchedToolCall && !inheritedLoopDispatch,
+									replacedInput: replacementInputProvided,
+									sessionGrant: sessionScope !== undefined,
+									sanitizeText: secrets?.sanitizeText,
+									signal,
+									context,
+									onCardOpened,
+								},
+								askBroker,
+							)
+						: await askBroker(hasUI ? this.runner.getUIContext() : undefined, signal);
 			} catch (err) {
 				cancelPreflight();
 				throw err;
@@ -707,7 +708,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			if (answer === "deny") {
 				cancelPreflight();
 				const reason = denialReason ? `\nReason: ${denialReason}` : "";
-				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}${reason}`);
+				throw new Error(
+					`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}${reason}`,
+				);
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {

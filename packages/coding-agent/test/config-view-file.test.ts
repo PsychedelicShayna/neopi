@@ -133,29 +133,36 @@ for (const scope of ["global", "project"] as const) {
 			const settings = await Settings.loadIsolated({ cwd, agentDir });
 			const edited = Promise.withResolvers<void>();
 			let selectedPath: string | undefined;
-			const view = mountOverlay(() => SettingsWindow({
-				context: {
-					settings: createSettingsHost(settings, scope),
-					plugins: createPluginSettingsHost(cwd),
-					availableThinkingLevels: [],
-					availableThemes: ["dark"],
-					providers: [],
-				},
-				callbacks: {
-					onChange: () => {},
-					onCancel: () => {},
-					onOpenConfigFile: async selectedScope => {
-						selectedPath = await resolveConfigViewFile({ kind: "settings", scope: selectedScope }, { ...files, settings });
-						if (!selectedPath) throw new Error("Missing settings file");
-						await Bun.write(
-							selectedPath,
-							selectedPath.endsWith(".toml") ? "colorBlindMode = true\n" : "colorBlindMode: true\n",
-						);
-						await settings.reloadFromDisk();
-						edited.resolve();
-					},
-				},
-			}), { focusKind: "prefs" });
+			const view = mountOverlay(
+				() =>
+					SettingsWindow({
+						context: {
+							settings: createSettingsHost(settings, scope),
+							plugins: createPluginSettingsHost(cwd),
+							availableThinkingLevels: [],
+							availableThemes: ["dark"],
+							providers: [],
+						},
+						callbacks: {
+							onChange: () => {},
+							onCancel: () => {},
+							onOpenConfigFile: async selectedScope => {
+								selectedPath = await resolveConfigViewFile(
+									{ kind: "settings", scope: selectedScope },
+									{ ...files, settings },
+								);
+								if (!selectedPath) throw new Error("Missing settings file");
+								await Bun.write(
+									selectedPath,
+									selectedPath.endsWith(".toml") ? "colorBlindMode = true\n" : "colorBlindMode: true\n",
+								);
+								await settings.reloadFromDisk();
+								edited.resolve();
+							},
+						},
+					}),
+				{ focusKind: "prefs" },
+			);
 			const displayedSwitch = () => {
 				const props = view.surface.layer()[0]!.props() as TspPrefsProps;
 				return props.sections.flatMap(section => section.rows).find(row => row.id === "colorBlindMode")?.control;

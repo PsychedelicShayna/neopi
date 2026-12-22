@@ -434,7 +434,11 @@ function tileVisual(block: JobWidgetBlock | undefined): JSXNode {
 						</row>
 					))}
 					{rest > 0 ? (
-						<text role="omp.job.tile.more" spans={[{ s: "dim", t: t("tools.job_widget.extra", { rest }) }]} wrap="none" />
+						<text
+							role="omp.job.tile.more"
+							spans={[{ s: "dim", t: t("tools.job_widget.extra", { rest }) }]}
+							wrap="none"
+						/>
 					) : undefined}
 				</col>
 			);
@@ -460,7 +464,8 @@ function tileVisual(block: JobWidgetBlock | undefined): JSXNode {
 /** A live widget's stats and text lines, and the stage (with a failed exit ahead of it): a quiet last line, or the body when nothing charts. */
 function tileNotes(tile: JobTile, view: JobWidgetView | undefined, lead: boolean): JSXNode[] {
 	const stage = plainLine(tile.widget?.stage ?? tile.stage ?? "");
-	const failed = tile.exitCode !== undefined && tile.exitCode !== 0 ? t("tools.job_widget.exit", { code: tile.exitCode }) : "";
+	const failed =
+		tile.exitCode !== undefined && tile.exitCode !== 0 ? t("tools.job_widget.exit", { code: tile.exitCode }) : "";
 	const notes: { role: string; spans: TspSpan[]; wrap: "none" | "word" }[] = [];
 	for (const block of view?.blocks ?? []) {
 		if (block.kind === "stat" && block.items.length > 0)

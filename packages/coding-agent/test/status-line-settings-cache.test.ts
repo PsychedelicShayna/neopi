@@ -146,8 +146,11 @@ describe("status-line live state", () => {
 type Line = ReturnType<typeof statusLine>;
 function paint(line: Line, width: number, hooks = false) {
 	return printRows(() => {
-		const status = createStatusLine({ settings: line.settings, facts: line.facts,
-			placement: () => shapePlacement(composerShape("box"), false) });
+		const status = createStatusLine({
+			settings: line.settings,
+			facts: line.facts,
+			placement: () => shapePlacement(composerShape("box"), false),
+		});
 		return hooks ? status.panel : status.preview("top-border");
 	}, width);
 }
@@ -159,9 +162,18 @@ describe("status refresh and extension paint", () => {
 		let calls = 0;
 		const model = { id: "test", name: "Test Model", provider: "test", input: ["text"], contextWindow: 100_000 };
 		const messages: unknown[] = [];
-		const line = statusLine(statusSession({ model, messages, state: { model, messages },
-			getContextUsage: () => { calls++; return undefined; } }),
-			{ preset: "custom", leftSegments: ["mode", "model"], rightSegments: [] });
+		const line = statusLine(
+			statusSession({
+				model,
+				messages,
+				state: { model, messages },
+				getContextUsage: () => {
+					calls++;
+					return undefined;
+				},
+			}),
+			{ preset: "custom", leftSegments: ["mode", "model"], rightSegments: [] },
+		);
 		const first = top(line);
 		expect(top(line)).toBe(first);
 		expect(calls).toBe(1);
@@ -185,10 +197,21 @@ describe("status refresh and extension paint", () => {
 		const line = makeLine({ preset: "custom", leftSegments: ["pi"], rightSegments: [], showHookStatus: false });
 		line.setHookStatus("lint", "lint running");
 		expect(below(line)).toEqual([]);
-		line.previewSettings({ preset: "custom", leftSegments: ["session_name"], rightSegments: [], separator: "slash",
-			showHookStatus: true, sessionAccent: false, segmentOptions: { path: { maxLength: 12 } } });
+		line.previewSettings({
+			preset: "custom",
+			leftSegments: ["session_name"],
+			rightSegments: [],
+			separator: "slash",
+			showHookStatus: true,
+			sessionAccent: false,
+			segmentOptions: { path: { maxLength: 12 } },
+		});
 		const saved = line.settings();
-		expect(saved).toMatchObject({ separator: "slash", sessionAccent: false, segmentOptions: { path: { maxLength: 12 } } });
+		expect(saved).toMatchObject({
+			separator: "slash",
+			sessionAccent: false,
+			segmentOptions: { path: { maxLength: 12 } },
+		});
 		expect(top(line)).toContain("Cache Session");
 		expect(below(line).map(row => Bun.stripANSI(row))).toEqual(["lint running"]);
 		line.setModes({ plan: true });
@@ -252,7 +275,12 @@ describe("status refresh and extension paint", () => {
 			sessionAccent: false,
 			segmentOptions: { model: { showThinkingLevel: false } },
 		});
-		component.setSession(statusSession({ model: { id: "test", name: "Test Model", provider: "test", input: ["text"], contextWindow: 100_000 } }), "worker");
+		component.setSession(
+			statusSession({
+				model: { id: "test", name: "Test Model", provider: "test", input: ["text"], contextWindow: 100_000 },
+			}),
+			"worker",
+		);
 		component.setHookStatus("a", "\x1b[1mbold\x1b[0m");
 		component.setHookStatus("b", "plain");
 

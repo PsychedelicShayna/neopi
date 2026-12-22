@@ -66,7 +66,10 @@ function paintOAuth(node: UiNode, cx: PaintContext): Block {
 	const unavailable = new Set(term.unavailable);
 	const hover = nodeState<string | null>(node, PICKER_HOVER, () => null)();
 	const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
-	const start = term.top === undefined ? scrollWindow(entries.length, selectedIndex, term.maxRows).start : Math.min(term.top, Math.max(0, entries.length - term.maxRows));
+	const start =
+		term.top === undefined
+			? scrollWindow(entries.length, selectedIndex, term.maxRows).start
+			: Math.min(term.top, Math.max(0, entries.length - term.maxRows));
 	const end = Math.min(entries.length, start + term.maxRows);
 	const overflow = entries.length > end - start;
 	const rowWidth = overflow ? inner - 1 : inner;

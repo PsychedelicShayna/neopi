@@ -39,7 +39,15 @@ import type { AutocompleteItem } from "../../composer/autocomplete";
 import { CompletionPopup } from "../../composer/completion-popup";
 import "../../styles/forms";
 import "../../styles/panels/hook-dialogs";
-import { ActionButton, applyEdit, applyMaskedEdit, feedField, maskSecret, maskedCursor, type LineValue } from "./common";
+import {
+	ActionButton,
+	applyEdit,
+	applyMaskedEdit,
+	feedField,
+	maskSecret,
+	maskedCursor,
+	type LineValue,
+} from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
 	appExternalEditorKeys,
@@ -160,7 +168,9 @@ export function HookInput(props: HookInputProps): JSXNode {
 			props.onSubmit(value);
 		} catch (reason) {
 			// A validator may quote its input. Never echo a secret back to either surface.
-			error.set(secret ? t("status.chrome.error") : stripEscapes(reason instanceof Error ? reason.message : String(reason)));
+			error.set(
+				secret ? t("status.chrome.error") : stripEscapes(reason instanceof Error ? reason.message : String(reason)),
+			);
 			restart();
 		}
 	};
@@ -175,7 +185,8 @@ export function HookInput(props: HookInputProps): JSXNode {
 			})}
 			onKey={key => {
 				if (key.kind === "release" || key.text) return false;
-				if (key.id === "escape" || matchesAppInterrupt(key) || getKeybindings().matches(key, "tui.select.cancel")) props.onCancel();
+				if (key.id === "escape" || matchesAppInterrupt(key) || getKeybindings().matches(key, "tui.select.cancel"))
+					props.onCancel();
 				else if (getKeybindings().matches(key, "tui.editor.undo")) undo();
 				else if (key.id === "enter" || getKeybindings().matches(key, "tui.input.submit")) submit();
 				else return false;
@@ -190,18 +201,14 @@ export function HookInput(props: HookInputProps): JSXNode {
 				<row key="line" align="baseline" gap="md">
 					<text key="title" role="omp.hook-input.title" grow={1} wrap="word" spans={[{ t: head }]} />
 					{timeout !== undefined && timeout > 0 && (
-						<row
-							key="timer"
-							role="omp.hook-input.timer"
-							title={t("overlays.hook_input.hook_input_timer_tip")}
-						>
+						<row key="timer" role="omp.hook-input.timer" title={t("overlays.hook_input.hook_input_timer_tip")}>
 							{() => <elapsed key={String(generation())} format="short" age={-timeout} />}
 						</row>
 					)}
 				</row>
 				{detail && <text key="detail" role="omp.hook-input.detail" wrap="word" spans={[{ t: detail }]} />}
 			</col>
-			<col key="field" role="omp.hook-input.field" tone={() => error() ? "error" : undefined}>
+			<col key="field" role="omp.hook-input.field" tone={() => (error() ? "error" : undefined)}>
 				<col role="omp.form" gap="md">
 					<col role="omp.form.field" gap="sm">
 						<input
@@ -209,9 +216,11 @@ export function HookInput(props: HookInputProps): JSXNode {
 							placeholder={placeholder}
 							sendable={false}
 							text={() => (secret ? maskSecret(line().text) : line().text)}
-							cursor={() => secret ? maskedCursor(line().text, line().cursor) : line().cursor}
+							cursor={() => (secret ? maskedCursor(line().text, line().cursor) : line().cursor)}
 							onUndo={undo}
-							ref={node => { input = node; }}
+							ref={node => {
+								input = node;
+							}}
 							onPaste={paste => {
 								// Wrapped keys must not acquire spaces at the line breaks.
 								if (!/[\r\n]/.test(paste.text)) return false;
@@ -220,7 +229,7 @@ export function HookInput(props: HookInputProps): JSXNode {
 							}}
 							onEdit={change}
 						/>
-						{() => error() ? <text key="error" wrap="word" spans={[{s:"error",t:error()}]} /> : null}
+						{() => (error() ? <text key="error" wrap="word" spans={[{ s: "error", t: error() }]} /> : null)}
 					</col>
 				</col>
 			</col>
@@ -283,8 +292,12 @@ function vimTerm(vim: VimEditor): EditorTerm {
 /** Editor rows when the caller sets no height. */
 const DEFAULT_MAX_LINES = 18;
 function typedWord(field: TextEdit): boolean {
-	return field.from === field.to && field.cursor === field.from + field.text.length && /^\S/u.test(field.text) &&
-		isSingleGrapheme(field.text);
+	return (
+		field.from === field.to &&
+		field.cursor === field.from + field.text.length &&
+		/^\S/u.test(field.text) &&
+		isSingleGrapheme(field.text)
+	);
 }
 
 /** `edit` with a deletion that reaches into an attached image's marker widened to the whole marker. */
@@ -487,12 +500,18 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		editingExternal = true;
 		try {
 			const edited = await options.externalEditor(before.text);
-			if (open && edited !== null && untrack(line).text === before.text) edit({ text: edited, cursor: edited.length });
+			if (open && edited !== null && untrack(line).text === before.text)
+				edit({ text: edited, cursor: edited.length });
 		} finally {
 			editingExternal = false;
 		}
 	};
-	const placeholder = () => t(prompt ? "overlays.hook_editor.hook_editor_answer_placeholder" : "overlays.hook_editor.hook_editor_placeholder");
+	const placeholder = () =>
+		t(
+			prompt
+				? "overlays.hook_editor.hook_editor_answer_placeholder"
+				: "overlays.hook_editor.hook_editor_placeholder",
+		);
 	const externalKey = appExternalEditorKeys()[0] ?? "ctrl+g";
 	// Ctrl+Q leads: Ctrl+Enter does not reach every terminal (#1903).
 	const followUpKeys = appFollowUpKeys();
@@ -578,8 +597,12 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 						jump = undefined;
 						if (direction && key.text) {
 							const { text, cursor } = untrack(line);
-							const at = direction === "forward" ? text.indexOf(key.text, cursor + 1)
-								: cursor > 0 ? text.lastIndexOf(key.text, cursor - 1) : -1;
+							const at =
+								direction === "forward"
+									? text.indexOf(key.text, cursor + 1)
+									: cursor > 0
+										? text.lastIndexOf(key.text, cursor - 1)
+										: -1;
 							if (at >= 0) edit({ text, cursor: at });
 							return true;
 						}
@@ -633,15 +656,21 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 				{options.escapeBack ? (
 					<ActionButton id="cancel" label={t("overlays.hook_editor.hook_editor_back")} keys={["escape"]} />
 				) : (
-					<ActionButton id="cancel" label={t("tui.components.loader.cancel")} keys={kbdOf(prompt && !saveOnEscape ? "escape" : appInterruptKeys()[0] ?? "ctrl+c")} />
+					<ActionButton
+						id="cancel"
+						label={t("tui.components.loader.cancel")}
+						keys={kbdOf(prompt && !saveOnEscape ? "escape" : (appInterruptKeys()[0] ?? "ctrl+c"))}
+					/>
 				)}
 				<ActionButton
 					id="submit"
 					label={saveOnEscape ? t("overlays.hook_editor.note_save") : t("tui.ask.submit")}
 					title={
-						saveOnEscape ? t("overlays.hook_editor.note_save") : prompt
-							? `${t("tui.ask.submit")}  ${keyTitle("enter")} · ${t("overlays.hook_editor.hook_editor_new_line")}  ${keyTitle("shift+enter")}`
-							: `${t("tui.ask.submit")}  ${keyTitle(followUpKey)} · ${t("overlays.hook_editor.hook_editor_new_line")}  ${keyTitle("enter")}`
+						saveOnEscape
+							? t("overlays.hook_editor.note_save")
+							: prompt
+								? `${t("tui.ask.submit")}  ${keyTitle("enter")} · ${t("overlays.hook_editor.hook_editor_new_line")}  ${keyTitle("shift+enter")}`
+								: `${t("tui.ask.submit")}  ${keyTitle(followUpKey)} · ${t("overlays.hook_editor.hook_editor_new_line")}  ${keyTitle("enter")}`
 					}
 					tone="accent"
 					keys={kbdOf(saveOnEscape ? "escape" : prompt ? "enter" : followUpKey)}

@@ -332,7 +332,9 @@ describe("runSubprocess soft request budget", () => {
 		await AgentLifecycleManager.global().park(id);
 		expect(AgentRegistry.global().get(id)?.status).toBe("parked");
 		// Persist a truncated transcript, not a missing transcript.
-		const parked = await SessionManager.open(`${tempDir.path()}/${id}.jsonl`, undefined, undefined, { suppressBreadcrumb: true });
+		const parked = await SessionManager.open(`${tempDir.path()}/${id}.jsonl`, undefined, undefined, {
+			suppressBreadcrumb: true,
+		});
 		parked.appendSessionInit({ systemPrompt: ["test"], task: "inventory the api surface", tools: ["read"] });
 		await parked.ensureOnDisk();
 		await parked.close();

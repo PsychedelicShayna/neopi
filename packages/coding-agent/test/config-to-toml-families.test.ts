@@ -255,7 +255,8 @@ describe("to-toml --all", () => {
 	});
 
 	it("parses --all, rejects --all with a file, and converts an explicit family file through the CLI", async () => {
-		const command = (...args: string[]) => new Config(["to-toml", ...args], { bin: "npi", version: "test", commands: new Map() });
+		const command = (...args: string[]) =>
+			new Config(["to-toml", ...args], { bin: "npi", version: "test", commands: new Map() });
 		const parsed = await command("--all", "--force").parse(Config);
 		expect(parsed.flags).toMatchObject({ all: true, force: true });
 		const previousExitCode = process.exitCode;

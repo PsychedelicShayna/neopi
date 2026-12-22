@@ -137,13 +137,17 @@ test("rejects a stale Kill when a reused board replaces a unit generation", asyn
 	const opts = { rows: 24 };
 	const snapshot = board(opts, false);
 	const killed: string[] = [];
-	const model = new PsTopModel({
-		...host(opts), collectBoard: async () => snapshot,
-		act: async (target, verb) => {
-			if (verb === "kill") killed.push(target.generation);
-			return target;
+	const model = new PsTopModel(
+		{
+			...host(opts),
+			collectBoard: async () => snapshot,
+			act: async (target, verb) => {
+				if (verb === "kill") killed.push(target.generation);
+				return target;
+			},
 		},
-	}, { all: false, rows: () => opts.rows, onQuit: () => {} });
+		{ all: false, rows: () => opts.rows, onQuit: () => {} },
+	);
 	try {
 		await model.refresh();
 		model.action("kill");

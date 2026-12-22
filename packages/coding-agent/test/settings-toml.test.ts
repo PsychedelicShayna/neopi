@@ -111,7 +111,11 @@ describe("settings.toml", () => {
 		}
 		await Bun.write(path.join(agentDir, "settings.toml"), text);
 		expect(await Settings.loadReadOnly({ agentDir, cwd })).toBeInstanceOf(Settings);
-		const command = new Config(["dump-toml"], { bin: "npi", version: "test", commands: new Map([["config", Config]]) });
+		const command = new Config(["dump-toml"], {
+			bin: "npi",
+			version: "test",
+			commands: new Map([["config", Config]]),
+		});
 		expect((await command.parse(Config)).args.action).toBe("dump-toml");
 	});
 });

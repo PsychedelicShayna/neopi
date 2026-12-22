@@ -45,7 +45,14 @@ defineRolePainter("col", "omp.overlay.hook-input", (node, cx): Block => {
  * own), `visible` of them around the caret's row. A line wider than the
  * field wraps without its indentation.
  */
-function editorRows(editor: UiNode | undefined, width: number, caret: boolean, visible: number, top: number, left: number): Block {
+function editorRows(
+	editor: UiNode | undefined,
+	width: number,
+	caret: boolean,
+	visible: number,
+	top: number,
+	left: number,
+): Block {
 	if (!editor) return { rows: [""] };
 	const props = propsOf<TspEditorProps>(editor);
 	const text = props.text ?? "";
@@ -66,10 +73,13 @@ function editorRows(editor: UiNode | undefined, width: number, caret: boolean, v
 	const marker = rows[at]!.indexOf("\u0000");
 	return {
 		rows: shown.map(row => row.replace("\u0000", caret ? "▏" : "")),
-		cursor: caret || marker < 0 ? undefined : {
-			row: top + at - start,
-			col: left + Math.min(width - 1, visibleWidth(rows[at]!.slice(0, marker))),
-		},
+		cursor:
+			caret || marker < 0
+				? undefined
+				: {
+						row: top + at - start,
+						col: left + Math.min(width - 1, visibleWidth(rows[at]!.slice(0, marker))),
+					},
 	};
 }
 
@@ -77,7 +87,14 @@ defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {
 	const theme = cx.theme;
 	if (cx.width < 8) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
-	const term = termOf<{ title: string; detail?: string; prompt: boolean; saveOnEscape: boolean; escapeBack?: boolean; caret: boolean }>(node);
+	const term = termOf<{
+		title: string;
+		detail?: string;
+		prompt: boolean;
+		saveOnEscape: boolean;
+		escapeBack?: boolean;
+		caret: boolean;
+	}>(node);
 	const editor = findNode(node, child => child.kind === "editor");
 	// The field's chrome takes two of its rows.
 	const maxLines = Math.max(1, (editor ? (propsOf<TspEditorProps>(editor).maxLines ?? 18) : 18) - 2);

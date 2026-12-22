@@ -108,7 +108,11 @@ export class LogViewerModel {
 	}
 
 	navigationSnapshot() {
-		return { model: this.entries.navigationSnapshot(), search: this.#search.navigationSnapshot(), viewport: this.frame.navigationSnapshot() };
+		return {
+			model: this.entries.navigationSnapshot(),
+			search: this.#search.navigationSnapshot(),
+			viewport: this.frame.navigationSnapshot(),
+		};
 	}
 
 	restoreNavigation(snapshot: unknown): void {
@@ -122,7 +126,9 @@ export class LogViewerModel {
 		this.#changed();
 	}
 
-	get filterCursor(): number { return this.#search.cursor; }
+	get filterCursor(): number {
+		return this.#search.cursor;
+	}
 
 	get help(): boolean {
 		this.#version();
@@ -134,7 +140,10 @@ export class LogViewerModel {
 		const entries = this.entries;
 		const id = key.id;
 		if (this.#help) {
-			if (id === "escape" || id === "enter" || key.text === "?") this.#act(() => { this.#help = false; });
+			if (id === "escape" || id === "enter" || key.text === "?")
+				this.#act(() => {
+					this.#help = false;
+				});
 			return true;
 		}
 		if (!this.#search.focused && id === "ctrl+c") {
@@ -148,13 +157,19 @@ export class LogViewerModel {
 		}
 		if (key.text === "?") {
 			this.#keys.reset();
-			return this.#act(() => { this.#help = true; });
+			return this.#act(() => {
+				this.#help = true;
+			});
 		}
 		switch (id) {
-			case "ctrl+p": return this.#act(() => entries.toggleProcessOnly());
-			case "ctrl+a": return this.#act(() => entries.selectAll());
-			case "shift+up": return this.#act(() => void this.#moveUp(true));
-			case "shift+down": return this.#act(() => entries.move(1, true));
+			case "ctrl+p":
+				return this.#act(() => entries.toggleProcessOnly());
+			case "ctrl+a":
+				return this.#act(() => entries.selectAll());
+			case "shift+up":
+				return this.#act(() => void this.#moveUp(true));
+			case "shift+down":
+				return this.#act(() => entries.move(1, true));
 		}
 		const action = this.#keys.read(key);
 		if (action === "pending") return true;
@@ -164,24 +179,34 @@ export class LogViewerModel {
 		}
 		return this.#act(() => {
 			switch (action.kind) {
-				case "cancel": return this.#options.onExit();
-				case "search": return this.#search.focus();
+				case "cancel":
+					return this.#options.onExit();
+				case "search":
+					return this.#search.focus();
 				case "move":
 					if (action.delta < 0) void this.#moveUp(false);
 					else entries.move(1, false);
 					return;
 				case "page":
 				case "halfPage":
-					return entries.move(action.delta * Math.max(1, Math.floor(this.frame.bodyHeight() / (action.kind === "page" ? 1 : 2))), false);
-				case "boundary": return entries.move((action.edge === "first" ? -1 : 1) * entries.rows.length, false);
-				case "scroll": return this.frame.scroll(action.delta);
-				case "horizontal": return action.delta < 0 ? entries.collapseSelected() : entries.expandSelected();
+					return entries.move(
+						action.delta * Math.max(1, Math.floor(this.frame.bodyHeight() / (action.kind === "page" ? 1 : 2))),
+						false,
+					);
+				case "boundary":
+					return entries.move((action.edge === "first" ? -1 : 1) * entries.rows.length, false);
+				case "scroll":
+					return this.frame.scroll(action.delta);
+				case "horizontal":
+					return action.delta < 0 ? entries.collapseSelected() : entries.expandSelected();
 				case "toggle": {
 					const index = entries.cursorLogIndex;
-					if (index !== undefined) entries.isExpanded(index) ? entries.collapseSelected() : entries.expandSelected();
+					if (index !== undefined)
+						entries.isExpanded(index) ? entries.collapseSelected() : entries.expandSelected();
 					return;
 				}
-				case "confirm": if (entries.cursorRow?.kind === "load-older") void this.loadOlder();
+				case "confirm":
+					if (entries.cursorRow?.kind === "load-older") void this.loadOlder();
 			}
 		});
 	}
@@ -240,7 +265,10 @@ export class LogViewerModel {
 		} else {
 			try {
 				this.#options.deps.copyToClipboard(payload);
-				this.#status = count === 1 ? t("cli.commands.debug.logs.copied_one", { count }) : t("cli.commands.debug.logs.copied_many", { count });
+				this.#status =
+					count === 1
+						? t("cli.commands.debug.logs.copied_one", { count })
+						: t("cli.commands.debug.logs.copied_many", { count });
 				this.#options.onStatus?.(this.#status);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -298,7 +326,10 @@ export class LogViewerModel {
 				lines.push(theme.fg("muted", truncate(t("cli.commands.debug.logs.session_boundary"), width)));
 			} else if (row.kind === "load-older") {
 				const prefix = `${cursorRow === rowIndex ? theme.fg("accent", "❯") : " "}  `;
-				const label = truncate(t("cli.commands.debug.logs.load_more_row"), Math.max(1, width - visibleWidth(prefix)));
+				const label = truncate(
+					t("cli.commands.debug.logs.load_more_row"),
+					Math.max(1, width - visibleWidth(prefix)),
+				);
 				lines.push(truncate(`${prefix}${theme.fg("muted", label)}`, width));
 			} else {
 				const isSelected = selected.has(row.logIndex);
@@ -336,23 +367,39 @@ export class LogViewerModel {
 		this.#bodyRows = owners;
 		const count = selected.size;
 		const expandedCount = entries.expandedCount;
-		const limit = entries.historyLimitReached ? `  ${theme.fg("warning", t("cli.commands.debug.logs.history_limit"))}` : "";
+		const limit = entries.historyLimitReached
+			? `  ${theme.fg("warning", t("cli.commands.debug.logs.history_limit"))}`
+			: "";
 		const summary = `${theme.fg("muted", t("cli.commands.debug.logs.showing"))} ${theme.fg("accent", `${entries.visibleCount}/${entries.count}`)}  ${theme.fg("muted", t("cli.commands.debug.logs.selected"))} ${theme.fg(count > 0 ? "accent" : "muted", String(count))}  ${theme.fg("muted", t("cli.commands.debug.logs.expanded"))} ${theme.fg(expandedCount > 0 ? "accent" : "muted", String(expandedCount))}${limit}`;
 		const field = this.#search;
 		const direct = !getMenuSearchVimMode() && !field.focused;
 		const caret = field.focused || direct ? theme.style("inverse", " ") : "";
-		const query = field.value || field.focused
-			? theme.fg("accent", field.value.slice(0, field.cursor) + caret + field.value.slice(field.cursor))
-			: theme.fg("muted", t(direct ? "cli.commands.debug.logs.filter" : "tui.components.search.placeholder"));
-		const pid = entries.processOnly ? theme.fg("success", t("cli.commands.debug.logs.pid_on")) : theme.fg("muted", t("cli.commands.debug.logs.pid_off"));
+		const query =
+			field.value || field.focused
+				? theme.fg("accent", field.value.slice(0, field.cursor) + caret + field.value.slice(field.cursor))
+				: theme.fg("muted", t(direct ? "cli.commands.debug.logs.filter" : "tui.components.search.placeholder"));
+		const pid = entries.processOnly
+			? theme.fg("success", t("cli.commands.debug.logs.pid_on"))
+			: theme.fg("muted", t("cli.commands.debug.logs.pid_off"));
 		const loading = this.#loading ? `  ${theme.fg("warning", t("cli.commands.debug.logs.loading_older"))}` : "";
 		const filter = `${query}  ${pid}${loading}`;
 		const error = compileMenuRegex(field.value)?.error;
-		const status = error ? theme.fg("error", error) : this.#status
-			? theme.fg("success", this.#status)
-			: theme.fg("dim", direct ? t("cli.commands.debug.logs.direct_status")
-				: field.focused ? t("cli.commands.debug.logs.back_to_list") : t("cli.commands.debug.logs.load_when_highlighted"));
-		const controls = menuHintLines(t(direct ? "cli.commands.debug.logs.direct_controls" : "cli.commands.debug.logs.controls"), width).map(line => theme.fg("dim", line));
+		const status = error
+			? theme.fg("error", error)
+			: this.#status
+				? theme.fg("success", this.#status)
+				: theme.fg(
+						"dim",
+						direct
+							? t("cli.commands.debug.logs.direct_status")
+							: field.focused
+								? t("cli.commands.debug.logs.back_to_list")
+								: t("cli.commands.debug.logs.load_when_highlighted"),
+					);
+		const controls = menuHintLines(
+			t(direct ? "cli.commands.debug.logs.direct_controls" : "cli.commands.debug.logs.controls"),
+			width,
+		).map(line => theme.fg("dim", line));
 		return {
 			header: [summary, filter],
 			body: anchor ? { lines, anchor } : { lines },

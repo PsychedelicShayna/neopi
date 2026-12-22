@@ -70,15 +70,26 @@ const storedOpencodeGo = {
 
 describe("OAuth selector", () => {
 	let previousVim: boolean;
-	beforeEach(() => { previousVim = getMenuSearchVimMode(); setMenuSearchVimMode(true); });
+	beforeEach(() => {
+		previousVim = getMenuSearchVimMode();
+		setMenuSearchVimMode(true);
+	});
 	afterEach(() => setMenuSearchVimMode(previousVim));
 	it("marks the built-in Proxy login without replacing its picker avatar or provider ID", () => {
 		const id = NATIVE_PROXY_PROVIDER_ID;
 		const original = getOAuthProvider(id);
 		const picked: string[] = [];
-		const makeSelector = () => mountOverlay(() => OAuthSelector({
-			mode: "login", auth: authStorage, onSelect: value => picked.push(value), onCancel: () => {},
-		}), { columns: 80 });
+		const makeSelector = () =>
+			mountOverlay(
+				() =>
+					OAuthSelector({
+						mode: "login",
+						auth: authStorage,
+						onSelect: value => picked.push(value),
+						onCancel: () => {},
+					}),
+				{ columns: 80 },
+			);
 		const moon = provenanceGlyph("nightly");
 		const label = [{ t: "NeoPi Proxy" }, { t: " " + moon, s: "provenancePurple" }];
 		const mark = { text: "NP", seed: id };
@@ -93,10 +104,16 @@ describe("OAuth selector", () => {
 				expect(term.screen().join("\n")).toContain("NeoPi Proxy " + moon);
 				expect(term.rows().join("\n")).toContain(currentTheme().style("provenancePurple", " " + moon));
 				const node = findKind(term.surface.layer()[0]!, "picker")!;
-				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({ id, label, mark });
+				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({
+					id,
+					label,
+					mark,
+				});
 				node.handlers.onActivate!(id, { type: "activate", key: "picker", item: id });
 				expect(picked).toEqual([id]);
-			} finally { term.dispose(); }
+			} finally {
+				term.dispose();
+			}
 			registerOAuthProvider({ id, name: "NeoPi Proxy", login: async () => "" });
 			const replacement = makeSelector();
 			try {
@@ -105,8 +122,14 @@ describe("OAuth selector", () => {
 				replacement.render();
 				expect(replacement.screen().join("\n")).not.toContain("NeoPi Proxy " + moon);
 				const node = findKind(replacement.surface.layer()[0]!, "picker")!;
-				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({ id, label: "NeoPi Proxy", mark });
-			} finally { replacement.dispose(); }
+				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({
+					id,
+					label: "NeoPi Proxy",
+					mark,
+				});
+			} finally {
+				replacement.dispose();
+			}
 		} finally {
 			if (original) registerOAuthProvider(original);
 			else unregisterOAuthProvider(id);
@@ -115,9 +138,16 @@ describe("OAuth selector", () => {
 
 	it("leaves Vim Insert before discarding the filter, then closes from the list", () => {
 		let cancelled = 0;
-		const term = mountOverlay(() => OAuthSelector({ mode: "login", auth: authStorage,
-			onSelect: () => { throw new Error("unexpected sign-in"); }, onCancel: () => cancelled++,
-		}));
+		const term = mountOverlay(() =>
+			OAuthSelector({
+				mode: "login",
+				auth: authStorage,
+				onSelect: () => {
+					throw new Error("unexpected sign-in");
+				},
+				onCancel: () => cancelled++,
+			}),
+		);
 		try {
 			const node = findKind(term.surface.layer()[0]!, "picker")!;
 			term.type("/hj");
@@ -129,7 +159,9 @@ describe("OAuth selector", () => {
 			expect(node.props()).toMatchObject({ query: "", term: { editing: false } });
 			term.press("escape");
 			expect(cancelled).toBe(1);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 
 	it("navigates and filters overflowing provider lists with modal keys", () => {

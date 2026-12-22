@@ -598,7 +598,11 @@ describe("persisted subagent revival", () => {
 			},
 			error: null,
 		};
-		const contract: InitContract = { tools: ["read", "write", "yield"], mountedTools: ["write"], modelRole: "default" };
+		const contract: InitContract = {
+			tools: ["read", "write", "yield"],
+			mountedTools: ["write"],
+			modelRole: "default",
+		};
 		const owner: ReviveOwnerOptions = { preparedExtensions: [policy] };
 
 		const readOnly = await (await realReviver(cwd, { ...contract, readOnly: true }, owner)).revive();

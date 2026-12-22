@@ -166,7 +166,9 @@ describe("live delegation provenance", () => {
 		const voice = "Should I check the tests too?";
 		const { content, details } = buildLiveDelegationMessage(operator, voice, true);
 		expect(content.startsWith(operator + "\n\n")).toBe(true);
-		expect(content.slice(operator.length + 2)).toBe(compilePromptAsset("live/voice-agent-note.md", voiceAgentNoteTemplate)({ voice }));
+		expect(content.slice(operator.length + 2)).toBe(
+			compilePromptAsset("live/voice-agent-note.md", voiceAgentNoteTemplate)({ voice }),
+		);
 		expect(voiceAgentNoteTemplate.endsWith("</voice-agent-note>\n")).toBe(true);
 		expect(details).toEqual({ operator, voice });
 	});

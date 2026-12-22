@@ -238,9 +238,10 @@ async function writeSetting(write: () => void): Promise<void> {
 
 async function handleSet(key: string | undefined, value: string | undefined, json: boolean | undefined): Promise<void> {
 	const setting = requireSetting(value === undefined ? undefined : key, "set <key> <value>");
-	const previousUpdateChannel = setting.id === "update.channel"
-		? (layerValue(settings.getGlobalSettings(), setting) ?? defaultUpdateChannel())
-		: undefined;
+	const previousUpdateChannel =
+		setting.id === "update.channel"
+			? (layerValue(settings.getGlobalSettings(), setting) ?? defaultUpdateChannel())
+			: undefined;
 	await writeSetting(() => setting.set(settings, setting.parse(value ?? "")));
 	await releaseHoldForChannelMutation(setting, previousUpdateChannel);
 
@@ -289,9 +290,10 @@ function shadowingSource(setting: AnySetting): { json: Record<string, string>; m
 async function handleReset(key: string | undefined, json: boolean | undefined): Promise<void> {
 	const setting = requireSetting(key, "reset <key>");
 	// Remove the key rather than writing the default, so later default changes still apply.
-	const previousUpdateChannel = setting.id === "update.channel"
-		? (layerValue(settings.getGlobalSettings(), setting) ?? defaultUpdateChannel())
-		: undefined;
+	const previousUpdateChannel =
+		setting.id === "update.channel"
+			? (layerValue(settings.getGlobalSettings(), setting) ?? defaultUpdateChannel())
+			: undefined;
 	await writeSetting(() => setting.unset(settings));
 	await releaseHoldForChannelMutation(setting, previousUpdateChannel);
 

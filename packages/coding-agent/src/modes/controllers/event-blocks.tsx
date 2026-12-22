@@ -15,8 +15,14 @@ export function createMixtureTraceCard(details: MixtureTraceDetails, expanded: (
 	const glyph = details.kind === "checkpoint" ? "⏸" : "◆";
 	return (
 		<col role="omp.mixture.trace">
-			<text spans={[{ t: glyph + " ", s: "customMessageLabel strong" }, { t: title, s: "dim" }]} truncate="end" />
-			{() => body && expanded() ? <text text={sanitizeDisplayText(body)} wrap="word" /> : undefined}
+			<text
+				spans={[
+					{ t: glyph + " ", s: "customMessageLabel strong" },
+					{ t: title, s: "dim" },
+				]}
+				truncate="end"
+			/>
+			{() => (body && expanded() ? <text text={sanitizeDisplayText(body)} wrap="word" /> : undefined)}
 		</col>
 	);
 }

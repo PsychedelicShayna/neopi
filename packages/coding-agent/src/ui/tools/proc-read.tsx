@@ -327,7 +327,9 @@ export const procReadPresenter: ToolPresenter<ReadArgs, { proc?: ProcReadDetails
 
 registerReadScheme("proc", {
 	label: "Process",
-	get rootDetail() { return t("tools.read.jobs_services"); },
+	get rootDetail() {
+		return t("tools.read.jobs_services");
+	},
 	detailsKey: "proc",
 	presenter: procReadPresenter as ToolPresenter,
 });

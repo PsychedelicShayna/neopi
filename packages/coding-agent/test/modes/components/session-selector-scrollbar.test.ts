@@ -12,7 +12,9 @@ describe("session selector scrollbar", () => {
 			const out = picker.screen();
 			expect(out).toContain("█");
 			expect(out).not.toContain("(1/50)");
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("omits the scrollbar when every session fits", () => {
@@ -21,6 +23,8 @@ describe("session selector scrollbar", () => {
 			const out = picker.screen();
 			expect(out).toContain("SESSION_1");
 			expect(out).not.toContain("█");
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

@@ -117,13 +117,14 @@ function startupStatusLine(leftSegments: StatusLineSegmentId[], rightSegments: S
 async function nextDraft(draftPath: string): Promise<StatusLineEditorDraft> {
 	const written = Promise.withResolvers<void>();
 	const write = StatusLineDraftStore.prototype.write;
-	const spy = spyOn(StatusLineDraftStore.prototype, "write").mockImplementation(
-		function (this: StatusLineDraftStore, draft) {
-			const writing = write.call(this, draft);
-			if (this.path === draftPath) written.resolve(writing);
-			return writing;
-		},
-	);
+	const spy = spyOn(StatusLineDraftStore.prototype, "write").mockImplementation(function (
+		this: StatusLineDraftStore,
+		draft,
+	) {
+		const writing = write.call(this, draft);
+		if (this.path === draftPath) written.resolve(writing);
+		return writing;
+	});
 	try {
 		await written.promise;
 	} finally {
@@ -1202,5 +1203,4 @@ describe("settings editors", () => {
 		expect(await callbacks?.onApply?.("global")).toBe("Applied to 2 sessions; 1 need restart/upgrade; 1 failed");
 		expect(broadcast).toHaveBeenCalledWith("global", ctx.sessionManager.getCwd());
 	});
-
 });

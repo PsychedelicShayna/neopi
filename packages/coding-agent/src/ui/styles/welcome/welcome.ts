@@ -46,9 +46,15 @@ function centered(lines: readonly string[], width: number): string[] {
 function updateForms(theme: Theme, update: VersionUpdate): string[] {
 	const head = theme.style(updateTone(update), `→ v${update.version}`);
 	if (update.phase === "ready")
-		return [`${head} ${theme.style("success", t("overlays.welcome.next_launch_status", { success: theme.symbols.symbol("status.success") }))}`, head];
+		return [
+			`${head} ${theme.style("success", t("overlays.welcome.next_launch_status", { success: theme.symbols.symbol("status.success") }))}`,
+			head,
+		];
 	if (update.phase === "failed") {
-		return [`${head} ${theme.style("warning", t("overlays.welcome.update_failed_status", { warning: theme.symbols.symbol("status.warning") }))}`, head];
+		return [
+			`${head} ${theme.style("warning", t("overlays.welcome.update_failed_status", { warning: theme.symbols.symbol("status.warning") }))}`,
+			head,
+		];
 	}
 	if (update.fraction === undefined) return [`${head} ${theme.style("muted", t("overlays.welcome.updating"))}`, head];
 	const fraction = Math.min(1, Math.max(0, update.fraction));
@@ -118,8 +124,15 @@ function paintWelcome(node: UiNode, cx: PaintContext): Block {
 	const logo = introLogo(Math.max(0, elapsed) / INTRO_MS, depth);
 	if (look.branding === "classic") {
 		const phase = look.isNew && look.introStart !== null ? cx.now() / NEW_GLOW_MS : 0;
-		return { rows: renderClassicWelcome(width, look.version, logo,
-			available => tipRows(look, available, cx, phase), look.update ? updateForms(theme, look.update) : undefined) };
+		return {
+			rows: renderClassicWelcome(
+				width,
+				look.version,
+				logo,
+				available => tipRows(look, available, cx, phase),
+				look.update ? updateForms(theme, look.update) : undefined,
+			),
+		};
 	}
 	const version = theme.style("dim", `v${look.version}`);
 	const hasLockup = room >= LOGO_WIDTH + LOCKUP_GAP + Math.max(WORDMARK_WIDTH, visibleWidth(version));

@@ -240,7 +240,11 @@ describe("auth-gateway transcription through an upload-and-poll provider", () =>
 			await clientGone.promise;
 			return Response.json({ id: "job-1", status: "completed", text: "done", audio_duration: 3600 });
 		};
-		await using gateway = await startGateway({ models: [model], keys: { assemblyai: "assembly-secret" }, fetch: fetchImpl });
+		await using gateway = await startGateway({
+			models: [model],
+			keys: { assemblyai: "assembly-secret" },
+			fetch: fetchImpl,
+		});
 		const { handle, storage } = gateway;
 		const observed: Array<{ costUsd?: number }> = [];
 		const recorded = Promise.withResolvers<void>();
@@ -307,7 +311,11 @@ describe("auth-gateway transcription through an upload-and-poll provider", () =>
 			if (route === "GET /transcriptions/job-1/transcript") return new Response("upstream broke", { status: 500 });
 			return new Response(null, { status: 204 });
 		};
-		await using gateway = await startGateway({ models: [model], keys: { soniox: "soniox-secret" }, fetch: fetchImpl });
+		await using gateway = await startGateway({
+			models: [model],
+			keys: { soniox: "soniox-secret" },
+			fetch: fetchImpl,
+		});
 		const { handle, storage } = gateway;
 		const observed: Array<{ costUsd?: number }> = [];
 		vi.spyOn(storage.usage, "observe").mockImplementation(entry => observed.push(entry));

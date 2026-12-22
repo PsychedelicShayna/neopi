@@ -141,7 +141,10 @@ test.each([
 	await using pane = await nativeShell(shell);
 	const askSlot = shell.dock.slot("ask");
 	const ui = new ExtensionUiController({
-		session, shell, composer, hud: frame.hud,
+		session,
+		shell,
+		composer,
+		hud: frame.hud,
 		settings: session.settings,
 		keybindings: KeybindingsManager.inMemory(),
 		dialogVim: () => undefined,

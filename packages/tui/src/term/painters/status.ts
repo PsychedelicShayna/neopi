@@ -122,7 +122,7 @@ export function fitStatus(cx: PaintContext, segs: readonly UiNode[], options: St
 		const props = node.props() as TspSegProps;
 		const side = props.side === "right" ? "right" : "left";
 		if (groups !== "both" && side !== groups) continue;
-		const text = node === options.fill ? "" : cx.paint(node, width).rows[0] ?? "";
+		const text = node === options.fill ? "" : (cx.paint(node, width).rows[0] ?? "");
 		if (!text && node !== options.fill) continue;
 		const list = side === "left" ? left : right;
 		list.push({

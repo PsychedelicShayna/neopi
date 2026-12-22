@@ -1926,7 +1926,11 @@ async function recoverWorkerTab(
 			throw new TabHeldOutError(undefined, withheld);
 		}
 		logger.warn("Failed to recycle browser tab worker; killing tab", { error: message });
-		return await killTab(typeof opts.failedReason === "function" ? opts.failedReason(message) : opts.failedReason ?? "Browser tab worker recovery failed; tab killed");
+		return await killTab(
+			typeof opts.failedReason === "function"
+				? opts.failedReason(message)
+				: (opts.failedReason ?? "Browser tab worker recovery failed; tab killed"),
+		);
 	}
 }
 

@@ -270,11 +270,19 @@ export const runExperimentPresenter: ToolPresenter<RunExperimentArgs, RunDetails
 		if (!details || details.runNumber === undefined) return textView(text);
 		const status = details.timedOut ? "TIMEOUT" : details.crashed ? "CRASH" : details.passed ? "PASS" : "FAIL";
 		const tone: TspTone = status === "PASS" ? "success" : "error";
-		const badge = t(({ TIMEOUT: "tools.autoresearch.timeout", CRASH: "tools.autoresearch.crashed", PASS: "tools.autoresearch.passed", FAIL: "tools.autoresearch.failed" })[status]);
+		const badge = t(
+			{
+				TIMEOUT: "tools.autoresearch.timeout",
+				CRASH: "tools.autoresearch.crashed",
+				PASS: "tools.autoresearch.passed",
+				FAIL: "tools.autoresearch.failed",
+			}[status],
+		);
 		const facts: string[] = [];
 		if (status === "FAIL" && details.exitCode !== undefined && details.exitCode !== null)
 			facts.push(t("tools.autoresearch.exit", { code: String(details.exitCode) }));
-		if (details.durationSeconds !== undefined) facts.push(t("tools.autoresearch.duration", { time: details.durationSeconds.toFixed(1) }));
+		if (details.durationSeconds !== undefined)
+			facts.push(t("tools.autoresearch.duration", { time: details.durationSeconds.toFixed(1) }));
 		if (status === "PASS" && details.parsedPrimary !== undefined && details.parsedPrimary !== null)
 			facts.push(`${details.metricName ?? "metric"}=${metricText(details.parsedPrimary, details.metricUnit, true)}`);
 		const output = details.tailOutput ?? "";

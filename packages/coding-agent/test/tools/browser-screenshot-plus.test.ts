@@ -117,7 +117,9 @@ button { margin: 80px; width: 180px; height: 60px; }
 		}
 	}, 30_000);
 	test("applies configured screenshot dimensions in the Chromium worker", async () => {
-		const { invoke } = browserHarness(browserSession({ "browser.screenshotMaxWidth": 600, "browser.screenshotMaxHeight": 500 }));
+		const { invoke } = browserHarness(
+			browserSession({ "browser.screenshotMaxWidth": 600, "browser.screenshotMaxHeight": 500 }),
+		);
 		const name = `screenshot-size-${crypto.randomUUID()}`;
 		await invoke({
 			action: "open",

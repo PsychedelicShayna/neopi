@@ -1167,7 +1167,11 @@ export class RpcClient {
 	 * from the live persona. `instructions` replaces the bundled live prompt (template:
 	 * `{{username}}`, `{{firstName}}`). Frames arrive through {@link onLive}.
 	 */
-	async liveStart(options?: { engine?: LiveEngine; voice?: string; instructions?: string }): Promise<{ voice?: string }> {
+	async liveStart(options?: {
+		engine?: LiveEngine;
+		voice?: string;
+		instructions?: string;
+	}): Promise<{ voice?: string }> {
 		const response = await this.#send({
 			type: "live_start",
 			engine: options?.engine,
@@ -1216,7 +1220,10 @@ export class RpcClient {
 	}
 
 	/** {@link liveConnect} on NeoPi's engine. */
-	async neoliveConnect(sdpOffer: string, options?: { voice?: string }): Promise<{ voice?: string; sdpAnswer: string }> {
+	async neoliveConnect(
+		sdpOffer: string,
+		options?: { voice?: string },
+	): Promise<{ voice?: string; sdpAnswer: string }> {
 		const response = await this.#send({ type: "neolive_connect", sdpOffer, voice: options?.voice });
 		return this.#getData(response);
 	}

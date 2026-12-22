@@ -57,7 +57,9 @@ const ROWS_ABOVE_HEADER = 1;
 
 /** The scroll state and layout of a viewer frame. */
 export class ViewerFrameModel {
-	get title(): string { return read(this.#options.title); }
+	get title(): string {
+		return read(this.#options.title);
+	}
 	readonly #options: ViewerFrameOptions;
 	readonly #following: Signal<boolean>;
 	/** Bumped by every scroll request (the frame repaints). */
@@ -155,7 +157,7 @@ export class ViewerFrameModel {
 		const restored = this.#restoreTop;
 		// A loading frame has no range against which to resolve a saved viewport.
 		if (lines.length > 0) this.#restoreTop = undefined;
-		let top = this.#following() ? lines.length - bodyHeight : restored ?? this.#top;
+		let top = this.#following() ? lines.length - bodyHeight : (restored ?? this.#top);
 		if (restored === undefined && anchor && (anchor.id !== this.#anchorId || bodyHeight !== this.#anchorBody)) {
 			const margin = anchor.margin ?? 0;
 			// A window too short for the whole anchor keeps its start.

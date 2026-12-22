@@ -181,8 +181,11 @@ describe("env:// session environment", () => {
 					shell,
 					async suspend(run: () => Promise<unknown>) {
 						handoffs.push("suspend");
-						try { return await run(); }
-						finally { handoffs.push("resume"); }
+						try {
+							return await run();
+						} finally {
+							handoffs.push("resume");
+						}
 					},
 					showWarning,
 				} as unknown as InteractiveModeContext;

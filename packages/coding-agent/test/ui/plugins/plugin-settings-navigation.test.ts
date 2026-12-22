@@ -2,7 +2,11 @@ import { expect, it, beforeEach, afterEach } from "bun:test";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "../../../src/ui/keys/menu-navigation";
 import { createPluginSettings, type PluginSettings } from "../../../src/ui/overlays/plugins/settings";
-import type { InstalledPlugin, InstalledPluginSummary, PluginSettingsHost } from "../../../src/modes/view-model/overlays/plugin-settings";
+import type {
+	InstalledPlugin,
+	InstalledPluginSummary,
+	PluginSettingsHost,
+} from "../../../src/modes/view-model/overlays/plugin-settings";
 
 const plugin: InstalledPlugin = {
 	name: "hjkl",
@@ -74,7 +78,14 @@ it("restores a delayed detail silently and backs out one layer at a time", async
 	host.manager.list = () => listed.promise;
 	const visits: string[] = [];
 	let closed = false;
-	const page = createPluginSettings(host, { ...callbacks, initial: { detail: "npm:hjkl", search: { value: "", query: "", focused: false, cursor: 0 } }, onVisit: id => visits.push(id), onClose: () => { closed = true; } });
+	const page = createPluginSettings(host, {
+		...callbacks,
+		initial: { detail: "npm:hjkl", search: { value: "", query: "", focused: false, cursor: 0 } },
+		onVisit: id => visits.push(id),
+		onClose: () => {
+			closed = true;
+		},
+	});
 	listed.resolve([plugin]);
 	await ready(page, "config:token");
 	expect(page.navigationSnapshot().detail).toBe("npm:hjkl");
@@ -89,7 +100,10 @@ it("restores a delayed detail silently and backs out one layer at a time", async
 
 it("clears a gg prefix on horizontal and context actions", async () => {
 	for (const key of ["h", "\t"]) {
-		const page = createPluginSettings(pluginHost(["alpha", "beta", "charlie"].map(name => ({ ...plugin, name }))), callbacks);
+		const page = createPluginSettings(
+			pluginHost(["alpha", "beta", "charlie"].map(name => ({ ...plugin, name }))),
+			callbacks,
+		);
 		await ready(page, "npm:alpha");
 		for (const raw of ["G", "g", key, "g"]) press(page, raw);
 		expect(page.prefs().focus).toBe("npm:charlie");
@@ -150,7 +164,11 @@ for (const transaction of [
 		});
 		expect(panel.blocksMenuHistory).toBe(false); // registry reads are not writes
 		await ready(panel, "npm:hjkl");
-		panel.event({ type: "activate", key: "", item: transaction.startsWith("npm") ? "npm:hjkl" : "mkt:user:hjkl@tests" });
+		panel.event({
+			type: "activate",
+			key: "",
+			item: transaction.startsWith("npm") ? "npm:hjkl" : "mkt:user:hjkl@tests",
+		});
 		expect(panel.blocksMenuHistory).toBe(false); // detail configuration reads are not writes
 		await ready(panel, "config:flag");
 		const item = transaction.endsWith("enabled")

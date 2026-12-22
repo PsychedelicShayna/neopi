@@ -107,8 +107,12 @@ export class ExtensionListModel {
 	/** The search field (its text filters once it changes). */
 	readonly field = new MenuSearchField();
 	readonly #keys = new MenuKeyReader();
-	get search() { return { text: this.field.value, cursor: this.field.cursor }; }
-	get editingSearch(): boolean { return this.field.focused; }
+	get search() {
+		return { text: this.field.value, cursor: this.field.cursor };
+	}
+	get editingSearch(): boolean {
+		return this.field.focused;
+	}
 	/** The query the rows are filtered by. */
 	query = "";
 	rows: ListRow[] = [];
@@ -325,15 +329,29 @@ export class ExtensionListModel {
 
 	navigate(action: MenuNavAction): void {
 		switch (action.kind) {
-			case "move": this.#move(action.delta); break;
-			case "page": case "halfPage":
+			case "move":
+				this.#move(action.delta);
+				break;
+			case "page":
+			case "halfPage":
 				this.#move(action.delta * Math.max(1, Math.floor(this.maxVisible / (action.kind === "page" ? 1 : 2))));
 				break;
-			case "boundary": this.#move(action.edge === "first" ? -Infinity : Infinity); break;
-			case "scroll": this.scrollOffset = clampOffset(this.scrollOffset + action.delta, this.rows.length, this.maxVisible); break;
-			case "search": this.field.focus(); break;
-			case "cancel": this.clearSearch(); break;
-			case "toggle": case "confirm": this.activateSelected(); break;
+			case "boundary":
+				this.#move(action.edge === "first" ? -Infinity : Infinity);
+				break;
+			case "scroll":
+				this.scrollOffset = clampOffset(this.scrollOffset + action.delta, this.rows.length, this.maxVisible);
+				break;
+			case "search":
+				this.field.focus();
+				break;
+			case "cancel":
+				this.clearSearch();
+				break;
+			case "toggle":
+			case "confirm":
+				this.activateSelected();
+				break;
 		}
 		this.touch();
 	}
@@ -427,7 +445,9 @@ export class ExtensionListModel {
 		if (row.type === "master") {
 			return {
 				id,
-				label: t("overlays.extension_list.enable_provider", { providerName: sanitizeDisplayLine(row.providerName) }),
+				label: t("overlays.extension_list.enable_provider", {
+					providerName: sanitizeDisplayLine(row.providerName),
+				}),
 				icon: "power",
 				dot: row.enabled ? "success" : "muted",
 				badges: [{ text: t("overlays.extension_list.master_switch"), tone: "warning" }],
@@ -458,7 +478,9 @@ export class ExtensionListModel {
 						{
 							text: "shadowed",
 							tone: "warning",
-							title: ext.shadowedBy ? t("overlays.extension_list.shadowed_by", { shadowedBy: sanitizeDisplayLine(ext.shadowedBy) }) : undefined,
+							title: ext.shadowedBy
+								? t("overlays.extension_list.shadowed_by", { shadowedBy: sanitizeDisplayLine(ext.shadowedBy) })
+								: undefined,
 						},
 					]
 				: undefined,
@@ -519,4 +541,3 @@ export function scrollToShow(offset: number, row: number, total: number, height:
 	const next = selected < current ? selected : selected >= current + height ? selected - height + 1 : current;
 	return clampOffset(next, total, height);
 }
-

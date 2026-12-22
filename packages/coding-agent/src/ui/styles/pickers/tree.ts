@@ -133,8 +133,10 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		);
 	} else if (term.entries.length === 0) {
 		const muted = (text: string): string => truncate(theme.style("muted", text), inner, theme.symbols.ellipsis);
-		if (props.state === "error" && props.message) body.push(truncate(theme.style("error", String(props.message)), inner));
-		else if (term.total === 0) body.push(muted(t("overlays.tree_selector.no_entries")), muted(`(0/0)${term.filterLabel}`));
+		if (props.state === "error" && props.message)
+			body.push(truncate(theme.style("error", String(props.message)), inner));
+		else if (term.total === 0)
+			body.push(muted(t("overlays.tree_selector.no_entries")), muted(`(0/0)${term.filterLabel}`));
 		else if (term.field.text.length > 0)
 			body.push(
 				muted(`No entries match search "${term.field.text}"`),

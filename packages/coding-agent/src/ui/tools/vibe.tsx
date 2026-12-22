@@ -300,7 +300,8 @@ function resultView(
 	const killedMeta: TspSpan | undefined =
 		hiddenKilled > 0 ? { s: "dim", t: ` · ${hiddenKilled} killed hidden` } : undefined;
 	if (screens.length === 0) {
-		const gist = hiddenKilled > 0 ? t("tools.vibe.no_live_sessions") : resultText(result).trim() || t("tools.vibe.no_sessions");
+		const gist =
+			hiddenKilled > 0 ? t("tools.vibe.no_live_sessions") : resultText(result).trim() || t("tools.vibe.no_sessions");
 		const head = vibeHead(op, gist);
 		if (killedMeta) head.push(killedMeta);
 		return {

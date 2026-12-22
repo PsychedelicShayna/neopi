@@ -54,8 +54,21 @@ import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
-import { argumentValues, buildArgumentCompletions, buildEffortArgumentCompletions, buildVerbCompletions } from "./builtin-completions";
-import type { ArgumentValueProvider, SubcommandDef, ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import {
+	argumentValues,
+	buildArgumentCompletions,
+	buildEffortArgumentCompletions,
+	buildVerbCompletions,
+} from "./builtin-completions";
+import type {
+	ArgumentValueProvider,
+	SubcommandDef,
+	ParsedSlashCommand,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+} from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkPlanner, cfgPrewalkExecution, cfgSkillful } from "../session/settings";

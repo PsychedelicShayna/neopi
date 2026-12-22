@@ -230,7 +230,9 @@ function hints(model: ContextViewerModel): string {
 	return [
 		`${selectNavGlyphs()} ${movement}`,
 		state === "entry" &&
-			t("overlays.context_viewer.page_hint", { paging: `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}` }),
+			t("overlays.context_viewer.page_hint", {
+				paging: `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}`,
+			}),
 		canOpen && t("overlays.context_viewer.open_hint", { confirm: bindingGlyph("tui.select.confirm", "enter") }),
 		`${bindingGlyph("tui.select.cancel", "escape")} ${state === "overview" ? t("settings.selector.close") : t("overlays.context_viewer.back_hint")}`,
 	]
@@ -253,7 +255,8 @@ defineRolePainter("col", "omp.context", (node, cx): Block => {
 				? categoryBody(theme, model, width, height)
 				: entryBody(theme, model, width, height);
 	const title =
-		(model.state === "overview" ? t("overlays.context_viewer.context_model_title", { modelLabel: model.modelLabel })
+		(model.state === "overview"
+			? t("overlays.context_viewer.context_model_title", { modelLabel: model.modelLabel })
 			: model.category!.label.replace(/\n/g, " ")) + uiProvenanceSuffix("features", "context-viewer", true);
 	const content = [
 		...summary.map(line => truncate(theme.fg("dim", line), width)),

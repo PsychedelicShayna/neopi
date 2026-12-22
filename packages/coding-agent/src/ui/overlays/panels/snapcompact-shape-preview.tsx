@@ -125,8 +125,10 @@ export function SnapcompactShapePreview(props: SnapcompactShapePreviewProps): JS
 			{() => {
 				const { label, sample } = view();
 				const entry = sample();
-				if (entry.state === "rendering") return <spinner label={[{ s: "dim", t: t("overlays.snapcompact_shape_preview.rendering_sample") }]} />;
-				if (entry.state === "failed") return <text spans={[{ s: "dim", t: t("overlays.snapcompact_shape_preview.sample_render_failed") }]} />;
+				if (entry.state === "rendering")
+					return <spinner label={[{ s: "dim", t: t("overlays.snapcompact_shape_preview.rendering_sample") }]} />;
+				if (entry.state === "failed")
+					return <text spans={[{ s: "dim", t: t("overlays.snapcompact_shape_preview.sample_render_failed") }]} />;
 				return (
 					<image
 						alt={t("overlays.snapcompact_shape_preview.sample_alt", { label })}

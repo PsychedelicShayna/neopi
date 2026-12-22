@@ -20,7 +20,8 @@
 import {
 	type Accessor,
 	computed,
-	nativeRendering, nativeSupports,
+	nativeRendering,
+	nativeSupports,
 	type JSXNode,
 	type KeyEvent,
 	onCleanup,
@@ -344,14 +345,18 @@ export function AgentHub<T extends AgentRecordLike>(
 	let spawnBatches = 0;
 	const initial = props.initial;
 	if (initial) {
-		({ section, viewMode, statusScope, activityFilter, activityScope, follow, narrowDetails, spawnBatches } = initial);
+		({ section, viewMode, statusScope, activityFilter, activityScope, follow, narrowDetails, spawnBatches } =
+			initial);
 		filter.restoreNavigation(initial.agentFilter);
 		search.restoreNavigation(initial.activitySearch);
 		viewport.manual = initial.viewport;
 		opened = true;
 		for (const ref of registry.list()) {
 			const rank = initial.ranks.get(ref);
-			if (rank) { frozenRank.set(ref, rank); seenIds.add(ref.id); }
+			if (rank) {
+				frozenRank.set(ref, rank);
+				seenIds.add(ref.id);
+			}
 		}
 	}
 	let activityRows: AgentActivityRow[] = [];
@@ -416,10 +421,11 @@ export function AgentHub<T extends AgentRecordLike>(
 			limit: ACTIVITY_LIMIT,
 		});
 		if (activityFilter === "errors") found = found.filter(row => row.status === "error");
-		if (props.inSession) found = found.filter(row => {
-			const ref = registry.get(row.agentId);
-			return ref && props.inSession!(ref);
-		});
+		if (props.inSession)
+			found = found.filter(row => {
+				const ref = registry.get(row.agentId);
+				return ref && props.inSession!(ref);
+			});
 		activityRows = found;
 		if (found.length === 0) selectedActivity = 0;
 		else if (follow) selectedActivity = found.length - 1;
@@ -604,7 +610,9 @@ export function AgentHub<T extends AgentRecordLike>(
 			return;
 		}
 		void focusAgent(ref.id).then(
-			() => { if (!disposed) props.onDone(); },
+			() => {
+				if (!disposed) props.onDone();
+			},
 			(error: unknown) => {
 				notice = error instanceof Error ? error.message : String(error);
 				touch();
@@ -614,9 +622,11 @@ export function AgentHub<T extends AgentRecordLike>(
 	};
 
 	const selectedAdvisorRestart = (): (() => boolean) | undefined => {
-		if (disposed || props.remote || section !== "agents" || filter.focused || (narrowDetails && !split())) return undefined;
+		if (disposed || props.remote || section !== "agents" || filter.focused || (narrowDetails && !split()))
+			return undefined;
 		const ref = rows[selectedRow];
-		if (ref?.kind !== "advisor" || !isCurrent(ref) || (ref.status !== "idle" && ref.status !== "running")) return undefined;
+		if (ref?.kind !== "advisor" || !isCurrent(ref) || (ref.status !== "idle" && ref.status !== "running"))
+			return undefined;
 		return props.advisorRestart?.(ref);
 	};
 
@@ -626,8 +636,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		if (!ref) return;
 		const restart = selectedAdvisorRestart();
 		const id = sanitizeDisplaySingleLine(ref.id);
-		notice = !restart ? t("overlays.agent_hub.select_advisor_restart")
-			: restart() ? t("overlays.agent_hub.restart_success", { id }) : t("overlays.agent_hub.restart_failed", { id });
+		notice = !restart
+			? t("overlays.agent_hub.select_advisor_restart")
+			: restart()
+				? t("overlays.agent_hub.restart_success", { id })
+				: t("overlays.agent_hub.restart_failed", { id });
 		touch();
 	};
 
@@ -728,31 +741,59 @@ export function AgentHub<T extends AgentRecordLike>(
 		lastLeftTap = 0;
 		const activity = section === "activity";
 		const input = activity ? search : filter;
-		if (help) { if (key.id === "escape" || key.id === "?") { help = false; touch(); } return true; }
-		if (!input.focused && key.id === "?" && !activity) { help = true; touch(); return true; }
+		if (help) {
+			if (key.id === "escape" || key.id === "?") {
+				help = false;
+				touch();
+			}
+			return true;
+		}
+		if (!input.focused && key.id === "?" && !activity) {
+			help = true;
+			touch();
+			return true;
+		}
 		const before = input.query;
 		if (input.handle(key)) {
 			keys.reset();
 			if (before !== input.query) {
 				viewport.manual = undefined;
-				if (activity) { follow = false; refreshActivityRows(); selectedActivity = 0; }
-				else { refreshRows(); selectedRow = 0; }
+				if (activity) {
+					follow = false;
+					refreshActivityRows();
+					selectedActivity = 0;
+				} else {
+					refreshRows();
+					selectedRow = 0;
+				}
 			}
 			touch();
 			return true;
 		}
-		if (props.hubKeys.includes(key.id)) { props.onDone(); return true; }
+		if (props.hubKeys.includes(key.id)) {
+			props.onDone();
+			return true;
+		}
 		const action = keys.read(key);
 		if (action === "pending") return true;
 		if (action) {
 			switch (action.kind) {
 				case "cancel":
-					if (!activity && narrowDetails) { narrowDetails = false; touch(); }
-					else props.onDone();
+					if (!activity && narrowDetails) {
+						narrowDetails = false;
+						touch();
+					} else props.onDone();
 					break;
-				case "context": switchSection(activity ? "agents" : "activity"); break;
-				case "search": input.focus(); touch(); break;
-				case "toggle": if (activity) toggleFollow(); break;
+				case "context":
+					switchSection(activity ? "agents" : "activity");
+					break;
+				case "search":
+					input.focus();
+					touch();
+					break;
+				case "toggle":
+					if (activity) toggleFollow();
+					break;
 				case "confirm": {
 					if (activity) {
 						const row = activityRows[selectedActivity];
@@ -764,29 +805,50 @@ export function AgentHub<T extends AgentRecordLike>(
 					break;
 				}
 				case "horizontal":
-					if (activity) { if (action.delta < 0) switchSection("agents"); break; }
+					if (activity) {
+						if (action.delta < 0) switchSection("agents");
+						break;
+					}
 					if (action.delta > 0) narrowDetails = rows.length > 0 && !split();
 					else if (narrowDetails) narrowDetails = false;
 					else if (armed > 0 && now() - armed < LEFT_TAP_WINDOW_MS) props.onDone();
 					else lastLeftTap = now();
-					touch(); break;
+					touch();
+					break;
 				default: {
 					const page = Math.max(1, props.rows() - 5);
-					const delta = action.kind === "boundary" ? (action.edge === "first" ? -Infinity : Infinity)
-						: action.delta * (action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1);
-					if (!activity && sheet && (narrowDetails || (split() && action.kind === "page"))) scrollHubDetail(sheet, delta);
+					const delta =
+						action.kind === "boundary"
+							? action.edge === "first"
+								? -Infinity
+								: Infinity
+							: action.delta *
+								(action.kind === "page"
+									? page
+									: action.kind === "halfPage"
+										? Math.max(1, Math.floor(page / 2))
+										: 1);
+					if (!activity && sheet && (narrowDetails || (split() && action.kind === "page")))
+						scrollHubDetail(sheet, delta);
 					else if (!activity && action.kind === "scroll") {
 						const offset = Math.max(0, Math.min(viewport.max, (viewport.manual ?? viewport.start) + delta));
 						viewport.manual = offset === viewport.start ? undefined : offset;
 						touchSelection();
-					} else { unhover(); if (activity) moveActivity(delta); else moveRow(delta); }
+					} else {
+						unhover();
+						if (activity) moveActivity(delta);
+						else moveRow(delta);
+					}
 				}
 			}
 			return true;
 		}
 		if (key.id === "1" || key.id === "2") switchSection(key.id === "1" ? "agents" : "activity");
 		else if (activity) {
-			if (key.id === "f") setActivityFilter(ACTIVITY_FILTERS[(ACTIVITY_FILTERS.indexOf(activityFilter) + 1) % ACTIVITY_FILTERS.length]!);
+			if (key.id === "f")
+				setActivityFilter(
+					ACTIVITY_FILTERS[(ACTIVITY_FILTERS.indexOf(activityFilter) + 1) % ACTIVITY_FILTERS.length]!,
+				);
 			else if (key.id === "s") cycleActivityScope();
 		} else if (key.id === "t") toggleView();
 		else if (getKeybindings().matches(key, "app.agents.revive")) revive();
@@ -848,7 +910,8 @@ export function AgentHub<T extends AgentRecordLike>(
 				const input = activity ? search : filter;
 				if (input.back()) {
 					keys.reset();
-					if (activity) refreshActivityRows(); else refreshRows();
+					if (activity) refreshActivityRows();
+					else refreshRows();
 					touch();
 				} else props.onDone();
 				return;
@@ -890,12 +953,26 @@ export function AgentHub<T extends AgentRecordLike>(
 
 	props.ref?.({
 		navigationSnapshot: () => ({
-			section, viewMode, statusScope, agentFilter: filter.navigationSnapshot(), activitySearch: search.navigationSnapshot(),
-			activityFilter, activityScope, follow, selectedAgentId: rows[selectedRow]?.id, selectedActivityId: activityRows[selectedActivity]?.id,
-			narrowDetails, viewport: viewport.manual, ranks: new WeakMap(frozenRank), spawnBatches,
+			section,
+			viewMode,
+			statusScope,
+			agentFilter: filter.navigationSnapshot(),
+			activitySearch: search.navigationSnapshot(),
+			activityFilter,
+			activityScope,
+			follow,
+			selectedAgentId: rows[selectedRow]?.id,
+			selectedActivityId: activityRows[selectedActivity]?.id,
+			narrowDetails,
+			viewport: viewport.manual,
+			ranks: new WeakMap(frozenRank),
+			spawnBatches,
 		}),
 		openChat,
-		showNotice(message) { notice = message; touch(); },
+		showNotice(message) {
+			notice = message;
+			touch();
+		},
 		showSection: switchSection,
 		armCloseTap: () => {
 			lastLeftTap = now();
@@ -916,7 +993,8 @@ export function AgentHub<T extends AgentRecordLike>(
 		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 		if (role && props.getRoleInfo)
 			badges.push({ text: roleBadge(role, props.getRoleInfo(role)).text, title: "Model role" });
-		if (isAgentTranscriptReadOnly(ref) || ref.status === "aborted") badges.push({ text: "read-only", tone: "warning" });
+		if (isAgentTranscriptReadOnly(ref) || ref.status === "aborted")
+			badges.push({ text: "read-only", tone: "warning" });
 		const unread = props.irc.unreadCount(ref.id);
 		if (unread > 0) badges.push({ text: `${unread} unread`, tone: "warning" });
 		if (viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID)
@@ -956,7 +1034,9 @@ export function AgentHub<T extends AgentRecordLike>(
 			cost: formatCost(metrics.cost),
 			time: clocked
 				? metrics.durationMs + (progressAt === undefined ? 0 : Math.max(0, at - progressAt))
-				: metrics.durationMs > 0 ? formatDuration(metrics.durationMs) : "0ms",
+				: metrics.durationMs > 0
+					? formatDuration(metrics.durationMs)
+					: "0ms",
 			req: metrics.requests,
 			tools: metrics.tools,
 			tok: metrics.tokens,
@@ -970,11 +1050,21 @@ export function AgentHub<T extends AgentRecordLike>(
 	};
 
 	/** The roster's picker items, kept across selection moves (a 10k roster rebuilds them only when it changes). */
-	let agentItems: { at: number; rows: readonly T[]; epoch: number; locale: string; items: TspPickerItem[] } | undefined;
+	let agentItems:
+		| { at: number; rows: readonly T[]; epoch: number; locale: string; items: TspPickerItem[] }
+		| undefined;
 	const rosterItems = (at: number): TspPickerItem[] => {
 		const locale = displayLocale();
-		if (slugRevision !== shortModelSlugsRevision()) { refreshSlugs(); agentItems = undefined; }
-		if (agentItems?.rows !== rows || agentItems.epoch !== rosterEpoch || agentItems.locale !== locale || at - agentItems.at >= AGE_TICK_MS)
+		if (slugRevision !== shortModelSlugsRevision()) {
+			refreshSlugs();
+			agentItems = undefined;
+		}
+		if (
+			agentItems?.rows !== rows ||
+			agentItems.epoch !== rosterEpoch ||
+			agentItems.locale !== locale ||
+			at - agentItems.at >= AGE_TICK_MS
+		)
 			agentItems = { at, rows, epoch: rosterEpoch, locale, items: rows.map(ref => agentItem(ref, at)) };
 		return agentItems.items;
 	};
@@ -1131,7 +1221,9 @@ export function AgentHub<T extends AgentRecordLike>(
 					: [
 							formatCost(aggregate.cost),
 							...(aggregate.durationMs > 0 ? [formatDuration(aggregate.durationMs)] : []),
-							t("overlays.agent_hub_renderer.requests_metric_compact", { requests: formatNumber(aggregate.requests) }),
+							t("overlays.agent_hub_renderer.requests_metric_compact", {
+								requests: formatNumber(aggregate.requests),
+							}),
 							t("overlays.agent_hub_renderer.tokens_metric_compact", { tokens: formatNumber(aggregate.tokens) }),
 						].join(SEP),
 			icon: "users",
@@ -1171,7 +1263,8 @@ export function AgentHub<T extends AgentRecordLike>(
 			};
 		}
 		const selected = rows[selectedRow];
-		const readOnly = selected && isAgentTranscriptReadOnly(selected) ? t("overlays.agent_hub.transcript_read_only") : undefined;
+		const readOnly =
+			selected && isAgentTranscriptReadOnly(selected) ? t("overlays.agent_hub.transcript_read_only") : undefined;
 		const refs = sessionRefs();
 		return {
 			...head,
@@ -1201,17 +1294,27 @@ export function AgentHub<T extends AgentRecordLike>(
 					primary: true,
 					disabled: selected ? undefined : true,
 				},
-				...(selected?.kind === "advisor" && !props.remote && props.advisorRestart ? [{
-					id: "restart-advisor",
-					label: t("overlays.agent_hub.restart_advisor"),
-					keys: ["shift+r"],
-					disabled: selectedAdvisorRestart() ? undefined : t("overlays.agent_hub.restart_advisor_disabled"),
-				}] : []),
+				...(selected?.kind === "advisor" && !props.remote && props.advisorRestart
+					? [
+							{
+								id: "restart-advisor",
+								label: t("overlays.agent_hub.restart_advisor"),
+								keys: ["shift+r"],
+								disabled: selectedAdvisorRestart()
+									? undefined
+									: t("overlays.agent_hub.restart_advisor_disabled"),
+							},
+						]
+					: []),
 				{
 					id: "revive",
 					label: t("overlays.agent_hub.revive"),
 					keys: actionKbd("app.agents.revive", "r"),
-					disabled: readOnly ?? (selected && canReviveAgent(selected) && !filter.focused ? undefined : t("overlays.agent_hub.revive_disabled")),
+					disabled:
+						readOnly ??
+						(selected && canReviveAgent(selected) && !filter.focused
+							? undefined
+							: t("overlays.agent_hub.revive_disabled")),
 				},
 				{
 					id: "kill",
@@ -1351,14 +1454,24 @@ export function AgentHub<T extends AgentRecordLike>(
 	});
 
 	if (nativeRendering() && !nativeSupports("picker")) {
-		return <col grow={1} onKey={onKey} onAction={onAction}>
-			<text text="Agents" />
-			<list key="agents" grow={1} selected={() => pickerProps().selected ?? null}
-				onSelect={item => pick(item, false)} onActivate={item => pick(item, true)}>
-				{() => pickerProps().items?.map(item => <item key={item.id} label={item.label} />)}
-			</list>
-			{() => { revision(); return section === "agents" ? preview(rows[selectedRow]) : []; }}
-		</col>;
+		return (
+			<col grow={1} onKey={onKey} onAction={onAction}>
+				<text text="Agents" />
+				<list
+					key="agents"
+					grow={1}
+					selected={() => pickerProps().selected ?? null}
+					onSelect={item => pick(item, false)}
+					onActivate={item => pick(item, true)}
+				>
+					{() => pickerProps().items?.map(item => <item key={item.id} label={item.label} />)}
+				</list>
+				{() => {
+					revision();
+					return section === "agents" ? preview(rows[selectedRow]) : [];
+				}}
+			</col>
+		);
 	}
 	return (
 		<picker

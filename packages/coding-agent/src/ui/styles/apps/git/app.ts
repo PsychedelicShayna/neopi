@@ -53,9 +53,9 @@ export function gitKeyHints(theme: Theme, clean: boolean, focus: GitFocus): stri
 	const edit = clean
 		? ""
 		: t("cli.commands.git.footer.edit", {
-				space: keyLabel(theme,"space"),
+				space: keyLabel(theme, "space"),
 				selection: focus === "diff" ? t("cli.commands.git.footer.selection") : "",
-				delete: keyLabel(theme,"delete"),
+				delete: keyLabel(theme, "delete"),
 			});
 	return t("cli.commands.git.footer.hints", {
 		tree: focus === "sidebar" ? t("cli.commands.git.footer.tree") : "",
@@ -107,10 +107,16 @@ function header(
 	const contents = app.contents();
 	const asset = contents?.kind === "asset" ? contents : null;
 	const kind =
-		asset && (asset.old.kind === "image" || asset.new.kind === "image") ? t("cli.commands.git.media.format") : asset ? t("cli.commands.git.media.binaryKind") : "UTF-8";
+		asset && (asset.old.kind === "image" || asset.new.kind === "image")
+			? t("cli.commands.git.media.format")
+			: asset
+				? t("cli.commands.git.media.binaryKind")
+				: "UTF-8";
 	right.add(theme.fg("dim", kind)).add("  ");
-	if (file?.area === "unstaged") right.button(pill(theme, t("cli.commands.git.stageFileButton"), theme.hex("toolDiffAdded")), "stage-file");
-	else if (file?.area === "staged") right.button(pill(theme, t("cli.commands.git.unstageFileButton"), theme.hex("warning")), "stage-file");
+	if (file?.area === "unstaged")
+		right.button(pill(theme, t("cli.commands.git.stageFileButton"), theme.hex("toolDiffAdded")), "stage-file");
+	else if (file?.area === "staged")
+		right.button(pill(theme, t("cli.commands.git.unstageFileButton"), theme.hex("warning")), "stage-file");
 	right.add(" ").button(softPill(theme, ` ${glyphs.close} `, false), "close");
 
 	const status = app.visibleStatus();
@@ -148,9 +154,19 @@ function toolbar(
 		file?.area === "staged"
 			? tintChip(theme, t("cli.commands.git.area.stagedChip"), theme.hex("success"))
 			: file?.area === "unstaged"
-				? tintChip(theme, file.kind === "untracked" ? t("cli.commands.git.area.untrackedChip") : t("cli.commands.git.area.unstagedChip"), theme.hex("warning"))
+				? tintChip(
+						theme,
+						file.kind === "untracked"
+							? t("cli.commands.git.area.untrackedChip")
+							: t("cli.commands.git.area.unstagedChip"),
+						theme.hex("warning"),
+					)
 				: file
-					? tintChip(theme, ` ${app.model.headCommit?.shortSha ?? t("cli.commands.git.area.commit")} `, theme.hex("accent"))
+					? tintChip(
+							theme,
+							` ${app.model.headCommit?.shortSha ?? t("cli.commands.git.area.commit")} `,
+							theme.hex("accent"),
+						)
 					: theme.fg("dim", ` ${app.model.branch ?? t("cli.commands.git.area.detached")} `),
 	);
 	const segments: [string, ViewMode][] = [
@@ -189,7 +205,10 @@ export function paintGitApp(
 	height: number,
 	images?: PaintImages,
 ): string[] {
-	const footer = menuHintLines(gitKeyHints(theme, app.model.clean, app.focus()), width).slice(0, Math.max(0, height - 3));
+	const footer = menuHintLines(gitKeyHints(theme, app.model.clean, app.focus()), width).slice(
+		0,
+		Math.max(0, height - 3),
+	);
 	const layout = { ...gitLayout(width, height), contentHeight: Math.max(0, height - 2 - footer.length) };
 	const glyphs = theme.symbols.preset === "nerd" ? NERD_GLYPHS : UNICODE_GLYPHS;
 	const top = header(app, theme, width, glyphs);

@@ -167,10 +167,18 @@ export class BtwHistoryModel implements DictationTarget {
 	help = false;
 
 	helpText(): string {
-		const key = (action: Parameters<ReturnType<typeof getKeybindings>["keysFor"]>[0]) => getKeybindings().keysFor(action).join("/");
-		return [`${key("tui.select.search")} filter`, `${key("tui.select.nextContext")} switch pane`,
-			`${key("tui.select.up")}/${key("tui.select.down")} select or scroll`, "f follow up", "c copy", "b branch",
-			`${key("app.interrupt")} stop answer`, "? close help"].join(" · ");
+		const key = (action: Parameters<ReturnType<typeof getKeybindings>["keysFor"]>[0]) =>
+			getKeybindings().keysFor(action).join("/");
+		return [
+			`${key("tui.select.search")} filter`,
+			`${key("tui.select.nextContext")} switch pane`,
+			`${key("tui.select.up")}/${key("tui.select.down")} select or scroll`,
+			"f follow up",
+			"c copy",
+			"b branch",
+			`${key("app.interrupt")} stop answer`,
+			"? close help",
+		].join(" · ");
 	}
 
 	get searchError(): string | undefined {
@@ -214,9 +222,18 @@ export class BtwHistoryModel implements DictationTarget {
 			const { recordId, draft, images } = this.composer;
 			drafts.set(recordId, { draft, images: [...images] });
 		}
-		return { drafts, editing: this.composer?.recordId, search: this.search.navigationSnapshot(),
-			selectedId: this.selectedId, focus: this.focus, listScroll: this.listScroll, listDetached: this.listDetached,
-			detailScroll: this.detailScroll, followLatest: this.followLatest, copied: this.#copied };
+		return {
+			drafts,
+			editing: this.composer?.recordId,
+			search: this.search.navigationSnapshot(),
+			selectedId: this.selectedId,
+			focus: this.focus,
+			listScroll: this.listScroll,
+			listDetached: this.listDetached,
+			detailScroll: this.detailScroll,
+			followLatest: this.followLatest,
+			copied: this.#copied,
+		};
 	}
 
 	restoreNavigation(state: ReturnType<BtwHistoryModel["navigationSnapshot"]>): void {
@@ -235,7 +252,8 @@ export class BtwHistoryModel implements DictationTarget {
 			this.followLatest = state.followLatest;
 		}
 		const copied = state.copied;
-		if (copied && this.#source.some(r => r.id === copied.id && getBtwCopyText(r) === copied.text)) this.#copied = copied;
+		if (copied && this.#source.some(r => r.id === copied.id && getBtwCopyText(r) === copied.text))
+			this.#copied = copied;
 		this.touch();
 	}
 
@@ -714,15 +732,26 @@ export class BtwHistoryModel implements DictationTarget {
 			if (action.kind === "boundary") this.#select(action.edge === "first" ? 0 : this.records.length - 1);
 			else if (action.kind === "scroll") {
 				this.listDetached = true;
-				this.listScroll = Math.max(0, Math.min(this.records.length - this.listHeight, this.listScroll + action.delta));
+				this.listScroll = Math.max(
+					0,
+					Math.min(this.records.length - this.listHeight, this.listScroll + action.delta),
+				);
 				this.listNativeScroll = { by: menuScrollBy(action)!, n: (this.listNativeScroll?.n ?? 0) + 1 };
 			} else if (action.kind === "move" || action.kind === "page" || action.kind === "halfPage") {
-				const step = action.kind === "move" ? 1 : action.kind === "page" ? this.listHeight : Math.max(1, Math.floor(this.listHeight / 2));
+				const step =
+					action.kind === "move"
+						? 1
+						: action.kind === "page"
+							? this.listHeight
+							: Math.max(1, Math.floor(this.listHeight / 2));
 				this.#select(this.selectedIndex() + action.delta * step);
 			}
 		} else if (action.kind === "halfPage") {
 			const step = Math.max(1, Math.floor(this.detailHeight / 2));
-			this.detailScroll = Math.max(0, Math.min(this.detailRows - this.detailHeight, this.detailScroll + action.delta * step));
+			this.detailScroll = Math.max(
+				0,
+				Math.min(this.detailRows - this.detailHeight, this.detailScroll + action.delta * step),
+			);
 			this.followLatest = false;
 		} else {
 			const by = menuScrollBy(action);
@@ -735,7 +764,11 @@ export class BtwHistoryModel implements DictationTarget {
 
 	/** Native footer buttons. */
 	action(act: string): void {
-		if (this.help) { this.help = false; this.touch(); return; }
+		if (this.help) {
+			this.help = false;
+			this.touch();
+			return;
+		}
 		this.#keys.reset();
 		const record = this.selected();
 		switch (act) {

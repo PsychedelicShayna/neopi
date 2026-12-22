@@ -96,7 +96,13 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 					id: entry.id,
 					icon: "folder",
 					count: Number(entry.annotation),
-					label: [{ t: entry.label }, { t: uiProvenanceSuffix("features", "new-models"), s: provenanceColor(uiProvenance("features", "new-models")) }],
+					label: [
+						{ t: entry.label },
+						{
+							t: uiProvenanceSuffix("features", "new-models"),
+							s: provenanceColor(uiProvenance("features", "new-models")),
+						},
+					],
 					group: t("overlaysModel.hub.sidebar.folders"),
 				});
 				break;
@@ -167,20 +173,42 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	if (hub.canOpenConfig) actions.push(pickerAction("openConfig", "Config file", "ctrl+g"));
 	if (hub.pinnedAction && !hub.strip && !hub.filterFocused && !hub.assignmentPending) {
 		actions.push(pickerAction("pinned", hub.pinnedAction.label, ""));
-		if (hub.browser.selected() && hub.callbacks.onDefineMixture) actions.push(pickerAction("editMixture", "Edit mixture", "e"));
+		if (hub.browser.selected() && hub.callbacks.onDefineMixture)
+			actions.push(pickerAction("editMixture", "Edit mixture", "e"));
 	}
-	if (hub.canEditFacts) actions.splice(Math.max(0, actions.length - 1), 0, pickerAction("modelFacts", t("overlaysModel.hub.action.modelFacts"), "alt+d"));
-	if (hub.canCycleScope && hub.scopeLabel) actions.unshift(pickerAction("cycleScope", t("overlaysModel.hub.action.scopeIs", { scope: hub.scopeLabel }), "ctrl+s"));
+	if (hub.canEditFacts)
+		actions.splice(
+			Math.max(0, actions.length - 1),
+			0,
+			pickerAction("modelFacts", t("overlaysModel.hub.action.modelFacts"), "alt+d"),
+		);
+	if (hub.canCycleScope && hub.scopeLabel)
+		actions.unshift(
+			pickerAction("cycleScope", t("overlaysModel.hub.action.scopeIs", { scope: hub.scopeLabel }), "ctrl+s"),
+		);
 	return actions;
 }
 
 function viewActions(hub: ModelHubState): TspPickerAction[] {
 	const strip = hub.strip;
 	if (hub.assignmentPending) return [closeAction()];
-	if (hub.configPanel) return hub.configPanel.pending ? [] : [pickerAction("configConfirm", hub.configPanel.list.confirmation ?? "Select", "enter", { primary: true }), closeAction("Back")];
+	if (hub.configPanel)
+		return hub.configPanel.pending
+			? []
+			: [
+					pickerAction("configConfirm", hub.configPanel.list.confirmation ?? "Select", "enter", { primary: true }),
+					closeAction("Back"),
+				];
 	if (hub.ruleEditor) {
-		const actions = [pickerAction("ruleConfirm", hub.ruleEditor.editing ? "Apply" : "Edit", "enter", { primary: true })];
-		if (!hub.ruleEditor.editing) actions.push(pickerAction("ruleDelete", "Delete", "x"), pickerAction("ruleUp", "Move up", "["), pickerAction("ruleDown", "Move down", "]"));
+		const actions = [
+			pickerAction("ruleConfirm", hub.ruleEditor.editing ? "Apply" : "Edit", "enter", { primary: true }),
+		];
+		if (!hub.ruleEditor.editing)
+			actions.push(
+				pickerAction("ruleDelete", "Delete", "x"),
+				pickerAction("ruleUp", "Move up", "["),
+				pickerAction("ruleDown", "Move down", "]"),
+			);
 		return [...actions, closeAction(hub.ruleEditor.editing ? "Back" : "Close")];
 	}
 	if (strip) {
@@ -318,7 +346,19 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 		const notice = strip.purpose === "role" || strip.purpose === "preset" ? nameNotice(strip) : undefined;
 		return {
 			label: [
-				{ s: "muted", t: strip.purpose === "pattern" ? "Selector " : strip.purpose === "roleBudget" ? `${strip.role} token budget ` : strip.purpose === "description" ? `${strip.role} description ` : strip.purpose === "preset" ? "Preset name " : "New role name " },
+				{
+					s: "muted",
+					t:
+						strip.purpose === "pattern"
+							? "Selector "
+							: strip.purpose === "roleBudget"
+								? `${strip.role} token budget `
+								: strip.purpose === "description"
+									? `${strip.role} description `
+									: strip.purpose === "preset"
+										? "Preset name "
+										: "New role name ",
+				},
 				{ s: "mono", t: strip.field.text },
 				{ s: "accent", t: "▏" },
 				...(notice ? [{ s: notice.style, t: `  ${notice.text}` }] : []),
@@ -363,7 +403,9 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 			const on = strip.toggle
 				? strip.toggle.selected.has(strip.toggle.options[index]!)
 				: chip.action === "unassign" ||
-					(strip.kind === "thinking" && chip.thinkingLevel !== undefined && chip.thinkingLevel === strip.initialThinkingLevel);
+					(strip.kind === "thinking" &&
+						chip.thinkingLevel !== undefined &&
+						chip.thinkingLevel === strip.initialThinkingLevel);
 			return { id: String(index), label: chip.label, ...(on ? { on: true } : {}), ...(dot ? { dot } : {}) };
 		}),
 		selected: String(strip.index),
@@ -545,11 +587,12 @@ function lockedPreview(hub: ModelHubState): JSXNode[] {
 /** The hub's native props for the current view. */
 function hubProps(hub: ModelHubState, columns: number): TspPickerProps {
 	hub.version();
-	if (hub.helpOpen) return {
-		title: t("tui.components.vim_help.title"),
-		items: hub.helpLines.slice(1).map((label, i) => ({ id: String(i), label })),
-		actions: [closeAction()],
-	};
+	if (hub.helpOpen)
+		return {
+			title: t("tui.components.vim_help.title"),
+			items: hub.helpLines.slice(1).map((label, i) => ({ id: String(i), label })),
+			actions: [closeAction()],
+		};
 	const entry = hub.activeEntry();
 	const rolesView = hub.rolesView();
 	const strip = hub.strip;
@@ -608,19 +651,42 @@ function hubProps(hub: ModelHubState, columns: number): TspPickerProps {
 	};
 	const panel = hub.configPanel;
 	if (panel) {
-		const items = panel.list.rows.map(row => ({ id: row.value, label: row.label, detail: row.description, disabled: row.disabled ? true as const : undefined }));
-		return { ...base, items, selected: panel.list.selected ?? null, total: items.length,
-			subtitle: panel.list.confirmation ?? panel.notice ?? panel.heading, noun: entry.label, placeholder: panel.hint, preview: "none",
-			query: panel.field?.text ?? panel.list.search.value, cursor: panel.field?.cursor ?? panel.list.search.cursor,
-			...(panel.error ? { state: "error" as const, message: panel.error } : {}) };
+		const items = panel.list.rows.map(row => ({
+			id: row.value,
+			label: row.label,
+			detail: row.description,
+			disabled: row.disabled ? (true as const) : undefined,
+		}));
+		return {
+			...base,
+			items,
+			selected: panel.list.selected ?? null,
+			total: items.length,
+			subtitle: panel.list.confirmation ?? panel.notice ?? panel.heading,
+			noun: entry.label,
+			placeholder: panel.hint,
+			preview: "none",
+			query: panel.field?.text ?? panel.list.search.value,
+			cursor: panel.field?.cursor ?? panel.list.search.cursor,
+			...(panel.error ? { state: "error" as const, message: panel.error } : {}),
+		};
 	}
 	const rules = hub.ruleEditor;
 	if (rules) {
 		const items = rules.rows;
-		return { ...base, items, selected: items[rules.index]?.id ?? null, total: items.length,
-			subtitle: rules.hint, noun: "rules", placeholder: "Search rules…", preview: "none",
-			query: rules.field?.text ?? rules.search.value, cursor: rules.field?.cursor ?? rules.search.cursor,
-			...(rules.error ? { state: "error" as const, message: rules.error } : {}) };
+		return {
+			...base,
+			items,
+			selected: items[rules.index]?.id ?? null,
+			total: items.length,
+			subtitle: rules.hint,
+			noun: "rules",
+			placeholder: "Search rules…",
+			preview: "none",
+			query: rules.field?.text ?? rules.search.value,
+			cursor: rules.field?.cursor ?? rules.search.cursor,
+			...(rules.error ? { state: "error" as const, message: rules.error } : {}),
+		};
 	}
 	if (rolesView) {
 		const row = hub.rolesRows[hub.roleIndex];
@@ -738,7 +804,10 @@ export function ModelHub(props: ModelHubProps): JSXNode {
 	});
 	props.onState?.(hub);
 	onCleanup(() => hub.dispose());
-	effect(() => { hub.version(); hub.browser.setMaxVisible(hub.contentRows() - (hub.pinnedAction ? 8 : 7)); });
+	effect(() => {
+		hub.version();
+		hub.browser.setMaxVisible(hub.contentRows() - (hub.pinnedAction ? 8 : 7));
+	});
 	const term: ModelHubTerm = { role: "omp.model-hub", hub };
 	// One computation per change: `pickerItems` tracks which rows went out whole.
 	const shown = computed(() => hubProps(hub, props.terminalColumns?.() ?? Number.POSITIVE_INFINITY));

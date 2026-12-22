@@ -42,8 +42,7 @@ export const benchHelp = {
 
 /** Root help for NeoPi's Chrome extension and relay. */
 export const browserRelayHelp = {
-	description:
-		`Install the ${PRODUCT_NAME} extension for manual loading in Chrome, sync it, or restart Chrome without its debugging infobar`,
+	description: `Install the ${PRODUCT_NAME} extension for manual loading in Chrome, sync it, or restart Chrome without its debugging infobar`,
 } satisfies CommandMetadata;
 
 export const cleanseHelp = {

@@ -90,7 +90,12 @@ export function CacheMissMarker(props: { info: CacheInvalidation }): JSXNode {
 			ruleColor="dim"
 			ruleWidth={10}
 			role="omp.marker.cache-miss"
-			native={{ icon: "database", label: known ? t("overlays.cache_invalidation_marker.cache_miss_tokens", { reprocessedTokens: tokens }) : t("overlays.cache_invalidation_marker.cache_miss_title") }}
+			native={{
+				icon: "database",
+				label: known
+					? t("overlays.cache_invalidation_marker.cache_miss_tokens", { reprocessedTokens: tokens })
+					: t("overlays.cache_invalidation_marker.cache_miss_title"),
+			}}
 			truncateWhenNarrow={false}
 		/>
 	);

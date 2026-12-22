@@ -103,7 +103,7 @@ function errorLine(message: string, token = "error"): JSXNode {
 }
 
 interface DescribeState {
- readonly short?: ReadonlyMap<string,string>;
+	readonly short?: ReadonlyMap<string, string>;
 	readonly nowMs: number;
 	readonly expanded: boolean;
 	readonly background: boolean;
@@ -213,7 +213,10 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 			{progress.resolvedModelRoute ? <NoteText message={progress.resolvedModelRoute} token="dim" /> : undefined}
 			{!running && failure
 				? errorLine(
-						t(failure.attempt === 1 ? "tools.task.retry_exhausted.one" : "tools.task.retry_exhausted.many", { count: failure.attempt, error: sanitizeText(failure.errorMessage) }),
+						t(failure.attempt === 1 ? "tools.task.retry_exhausted.one" : "tools.task.retry_exhausted.many", {
+							count: failure.attempt,
+							error: sanitizeText(failure.errorMessage),
+						}),
 					)
 				: undefined}
 			{nestedAgents(progress, state, depth)}
@@ -292,7 +295,7 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 /** Agent nodes of a snapshot: settled results, then live spawns without a result. */
 function agentNodes(details: TaskToolDetails, state: DescribeState, depth: number): JSXNode[] {
 	const siblings = { ...state, short: taskModelSlugs(details) };
- const nodes = orderResults(details.results).map(result => resultAgent(result, siblings, depth));
+	const nodes = orderResults(details.results).map(result => resultAgent(result, siblings, depth));
 	const settled = new Set(details.results.map(result => result.id));
 	for (const progress of orderProgress(details.progress ?? []))
 		if (!settled.has(progress.id)) nodes.push(progressAgent(progress, siblings, depth));
@@ -341,7 +344,11 @@ function callView(args: Partial<TaskParams> | undefined, state: ToolViewState): 
 	});
 	return {
 		head: { title: "Task", target, targetKind: target ? "text" : undefined },
-		body: [<ContextLine args={args} />, ...agents, ...(routingPreview?.map(message => <NoteText message={message} token="dim" />) ?? [])],
+		body: [
+			<ContextLine args={args} />,
+			...agents,
+			...(routingPreview?.map(message => <NoteText message={message} token="dim" />) ?? []),
+		],
 		term: termFacts(state, args, { routingPreview }),
 	};
 }
@@ -414,7 +421,9 @@ function resultView(
 		body: [
 			<ContextLine args={args} />,
 			...agents,
-			agents.length === 0 ? <NoteText message={text.trim() || t("tools.common.no_results")} token="dim" /> : undefined,
+			agents.length === 0 ? (
+				<NoteText message={text.trim() || t("tools.common.no_results")} token="dim" />
+			) : undefined,
 			trailer ? (
 				<text role="omp.tool.stats" spans={[{ s: "muted", t: sanitizeText(trailer) }]} wrap="word" />
 			) : undefined,

@@ -104,7 +104,8 @@ export class UndoHistory {
 			while (this.#undo.length) {
 				const prior = this.#undo.at(-1)!;
 				const length = prior.cursor - start;
-				if (length < 0 || length >= trigger.length || prior.text !== before + trigger.slice(0, length) + after) break;
+				if (length < 0 || length >= trigger.length || prior.text !== before + trigger.slice(0, length) + after)
+					break;
 				this.#undo.pop();
 			}
 			stripped = { text: before + after, cursor: start };
@@ -372,8 +373,7 @@ export class VimEditor {
 		// Redo belongs to Normal mode only. A pending character target still takes the next printable key.
 		const keymap = getKeybindings();
 		const redo =
-			keymap.matches(key, "tui.editor.redo") ||
-			(VIM_REDO_KEYS.has(key.id) && !keymap.customized("tui.editor.redo"));
+			keymap.matches(key, "tui.editor.redo") || (VIM_REDO_KEYS.has(key.id) && !keymap.customized("tui.editor.redo"));
 		if (this.#modeNow() === "normal" && !awaiting && redo) {
 			return this.#run("ctrl+r");
 		}

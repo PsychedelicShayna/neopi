@@ -143,7 +143,17 @@ export interface AgentsPosition {
 	document?: DefinitionPosition;
 	rosterFocused: boolean;
 	strip?: Strip;
-	assigning?: { property: PropertyKind; browser: { query: string; value: string; cursor: number; filterFocused: boolean; selected?: string; top: { item: number; lineOffset: number } } };
+	assigning?: {
+		property: PropertyKind;
+		browser: {
+			query: string;
+			value: string;
+			cursor: number;
+			filterFocused: boolean;
+			selected?: string;
+			top: { item: number; lineOffset: number };
+		};
+	};
 }
 /** What the hub hands its host through {@link AgentsHubProps.ref}. */
 export interface AgentsHubHandle {
@@ -1307,7 +1317,10 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const sidebarList = (
 			<list key="scopes" selected={entry.id} shrink={0}>
 				{sidebar.map(item => (
-					<item key={item.id} label={[span(currentTheme().symbols.symbol("status.enabled") + " ", "muted"), span(item.label)]} />
+					<item
+						key={item.id}
+						label={[span(currentTheme().symbols.symbol("status.enabled") + " ", "muted"), span(item.label)]}
+					/>
 				))}
 			</list>
 		);

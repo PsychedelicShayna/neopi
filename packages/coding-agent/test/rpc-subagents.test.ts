@@ -78,7 +78,12 @@ function tracked(level?: RpcSubagentSubscriptionLevel) {
 			},
 		} satisfies SubagentProgressPayload);
 	const event = (id = "SubagentA") =>
-		bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, { id, runToken: "T1", owned: true, event: { type: "agent_start" } } satisfies SubagentEventPayload);
+		bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+			id,
+			runToken: "T1",
+			owned: true,
+			event: { type: "agent_start" },
+		} satisfies SubagentEventPayload);
 	return { frames, bus, registry, lifecycle, progress, event };
 }
 

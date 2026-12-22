@@ -71,8 +71,14 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 		const rail = paint(box.vertical) + " ";
 		const width = Math.max(1, cx.width - visibleWidth(rail));
 		const body = md ? cx.paint(md, width).rows : [];
-		const header = paint(box.topLeft + box.horizontal + " " + (head[0]?.t ?? "")) + (meta.length ? theme.fg("dim", " · " + meta.join(" · ")) : "");
-		return { rows: [header, ...body.map(row => rail + row), paint(box.bottomLeft + box.horizontal + " " + sender)].map(row => truncate(row, cx.width)) };
+		const header =
+			paint(box.topLeft + box.horizontal + " " + (head[0]?.t ?? "")) +
+			(meta.length ? theme.fg("dim", " · " + meta.join(" · ")) : "");
+		return {
+			rows: [header, ...body.map(row => rail + row), paint(box.bottomLeft + box.horizontal + " " + sender)].map(
+				row => truncate(row, cx.width),
+			),
+		};
 	}
 	if (md) rows.push(...bodyRows(cx, (md.props() as { text?: string }).text ?? "", props.term?.expanded === true));
 	return { rows: rows.map(row => truncate(row, cx.width)) };

@@ -5,10 +5,14 @@ export type OutputEdge = "head" | "tail";
 /** Wrap as a single stream so hidden rows can establish styles and links on visible rows.
  * A balanced style only adds self-closing escapes to printable ASCII. */
 export function outputRows(
-	lines: readonly string[], width: number, limit: number, edge: OutputEdge,
-	style?: (line: string, index: number) => string, balanced = false,
+	lines: readonly string[],
+	width: number,
+	limit: number,
+	edge: OutputEdge,
+	style?: (line: string, index: number) => string,
+	balanced = false,
 ): { lines: string[]; hiddenCount: number } {
-	const styled = (index: number) => style ? style(lines[index]!, index) : lines[index]!;
+	const styled = (index: number) => (style ? style(lines[index]!, index) : lines[index]!);
 	if (Number.isFinite(limit) && (!style || balanced)) {
 		const clipped = clipVisualRows(lines, styled, limit, width, edge);
 		if (clipped) return clipped;

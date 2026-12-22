@@ -44,7 +44,6 @@ describe("Composer keyboard editing", () => {
 		expect(editor.text()).toBe("zbc");
 	});
 
-
 	it.each([
 		["Ctrl+R", "\x12"],
 		["Alt+U", "\x1bu"],

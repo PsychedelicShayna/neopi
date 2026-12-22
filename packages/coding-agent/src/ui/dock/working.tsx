@@ -188,11 +188,13 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 				if (act === "interrupt") props.onInterrupt?.();
 			}}
 		>
-			{() => variant?.kind === "retry" && (!nativeRendering() || nativeSupports("meter")) ? (
-				<meter key="countdown" value={countdown} style="ring" size="sm" />
-			) : (
-				<spinner key="spinner" style="starburst" tone="accent" />
-			)}
+			{() =>
+				variant?.kind === "retry" && (!nativeRendering() || nativeSupports("meter")) ? (
+					<meter key="countdown" value={countdown} style="ring" size="sm" />
+				) : (
+					<spinner key="spinner" style="starburst" tone="accent" />
+				)
+			}
 			<elapsed key="elapsed" age={age} format="short" />
 			<text key="sep" text="·" role="omp.working.sep" />
 			{shimmer === "disabled" ? (
@@ -208,7 +210,7 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 					role="omp.working.stop"
 					gap="xs"
 					align="center"
-						title={() => `${verb()}  ${formatTooltipKey(spec.interruptKey!)}`}
+					title={() => `${verb()}  ${formatTooltipKey(spec.interruptKey!)}`}
 					actions={{ click: "interrupt" }}
 				>
 					<kbd keys={kbdKeys(spec.interruptKey)} />

@@ -242,7 +242,14 @@ import { PREWALK_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import { TEMPORARY_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import type { SubagentTranscriptSelection } from "../registry/agent-registry";
-import { cfgEffortPolicyMode, EffortPolicyError, resolveImplicitEffort, type EffortDecision, type EffortOrigin, type EffortSelection } from "../config/effort-policy";
+import {
+	cfgEffortPolicyMode,
+	EffortPolicyError,
+	resolveImplicitEffort,
+	type EffortDecision,
+	type EffortOrigin,
+	type EffortSelection,
+} from "../config/effort-policy";
 
 export type { YieldItem } from "./task-details";
 
@@ -3464,14 +3471,19 @@ async function driveSessionToResult(
 				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
 					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
 					if (running.length > 0) {
-						const reminder = renderPromptAsset("system/subagent-jobs-block.md", subagentJobsBlockTemplate, {
-							count: running.length,
-							multiple: running.length > 1,
-							jobs: formatJobList(running),
-							structured,
-							yielded,
-							workPool: session.getWorkPoolYieldItems().length > 0,
-						}, { cwd: session.sessionManager.getCwd(), kind: "notice" });
+						const reminder = renderPromptAsset(
+							"system/subagent-jobs-block.md",
+							subagentJobsBlockTemplate,
+							{
+								count: running.length,
+								multiple: running.length > 1,
+								jobs: formatJobList(running),
+								structured,
+								yielded,
+								workPool: session.getWorkPoolYieldItems().length > 0,
+							},
+							{ cwd: session.sessionManager.getCwd(), kind: "notice" },
+						);
 						await sendNotice(reminder, "pending-jobs reminder");
 						continue;
 					}
@@ -3510,12 +3522,17 @@ async function driveSessionToResult(
 					const holding = new Set(session.wakeSources?.jobs);
 					const running = (session.getAsyncJobSnapshot()?.running ?? []).filter(job => holding.has(job.id));
 					if (running.length > 0) {
-						const notice = renderPromptAsset("system/subagent-async-pending.md", subagentAsyncPendingTemplate, {
-							count: running.length,
-							multiple: running.length > 1,
-							jobs: formatJobList(running),
-							workPool: session.getWorkPoolYieldItems().length > 0,
-						}, { cwd: session.sessionManager.getCwd(), kind: "notice" });
+						const notice = renderPromptAsset(
+							"system/subagent-async-pending.md",
+							subagentAsyncPendingTemplate,
+							{
+								count: running.length,
+								multiple: running.length > 1,
+								jobs: formatJobList(running),
+								workPool: session.getWorkPoolYieldItems().length > 0,
+							},
+							{ cwd: session.sessionManager.getCwd(), kind: "notice" },
+						);
 						await sendNotice(notice, "async-pending notice");
 						// Re-evaluate: the notice turn may have cancelled, watched, or
 						// absorbed the jobs — or already re-yielded.
@@ -4229,7 +4246,10 @@ function emitSubagentStarted(
 	},
 	agent: Pick<AgentDefinition, "name" | "source">,
 	session: AgentSession | undefined,
-	start: Pick<SubagentLifecyclePayload, "id" | "runToken" | "detached" | "sessionFile" | "index" | "depth" | "runKind">,
+	start: Pick<
+		SubagentLifecyclePayload,
+		"id" | "runToken" | "detached" | "sessionFile" | "index" | "depth" | "runKind"
+	>,
 ): StartedSubagentLifecycle {
 	const payload: SubagentLifecyclePayload = {
 		...start,
@@ -4314,7 +4334,13 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		completionProbe: false,
 	});
 	const lifecycle = emitSubagentStarted(options, agent, session, {
-		id, runToken, detached: true, sessionFile, index: 0, depth: registeredRunDepth(id), runKind: "spawn",
+		id,
+		runToken,
+		detached: true,
+		sessionFile,
+		index: 0,
+		depth: registeredRunDepth(id),
+		runKind: "spawn",
 	});
 	monitor.setActiveSession(session);
 	const detach = monitor.attach(session);
@@ -4481,7 +4507,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		});
 
 		const lifecycle = emitSubagentStarted(options, agent, session, {
-			id, runToken, detached: true, sessionFile, index, depth: options.taskDepth, runKind: "wake",
+			id,
+			runToken,
+			detached: true,
+			sessionFile,
+			index,
+			depth: options.taskDepth,
+			runKind: "wake",
 		});
 
 		turnMonitor.setActiveSession(session);
@@ -5067,7 +5099,13 @@ async function driveFollowUpTurn(
 	});
 
 	const lifecycle = emitSubagentStarted(options, agent, session, {
-		id, runToken, detached: true, sessionFile, index, depth: registeredRunDepth(id), runKind: "followUp",
+		id,
+		runToken,
+		detached: true,
+		sessionFile,
+		index,
+		depth: registeredRunDepth(id),
+		runKind: "followUp",
 	});
 	let outcome: DriveOutcome | undefined;
 	let releaseIrcWakes: (() => void) | undefined;
@@ -5267,35 +5305,40 @@ function buildSubagentSessionOptions(
 			// each peer's live activity, so a re-collected roster changed the prompt's bytes on every such
 			// rebuild and the provider wrote the whole conversation to its prompt cache again. A rebuild
 			// whose default blocks changed loses the cached prefix anyway, so it catches the roster up.
-			let ircRoster = !inputs.ircEnabled
+			const ircRoster = !inputs.ircEnabled
 				? undefined
 				: inputs.reviving && inputs.ircRoster
 					? inputs.ircRoster
 					: (heldIrcRoster(inputs, defaultPrompt) ??
 						collectIrcPeerRoster(AgentRegistry.global(), inputs.id, inputs.ircRoot.sessionFile));
-			const subagentPrompt = renderPromptAsset("system/subagent-system-prompt.md", subagentSystemPromptTemplate, {
-				agent: inputs.agentSystemPrompt,
-				context: inputs.context,
-				planReference: inputs.planReference,
-				planReferencePath: inputs.planReferencePath,
-				worktree: inputs.worktree,
-				cwd: inputs.cwd,
-				structured: inputs.structured,
-				outputSchema: inputs.outputSchema,
-				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
-				pendingJobs: inputs.pendingJobs,
-				// Read the live item set through the registry instead of capturing the session, which
-				// would pin its whole graph past park. A revive builds while the registry session is
-				// null, so it renders the cleared set rather than the launch-time pooled instructions.
-				workPoolYieldItems:
-					ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
-				ircPeers: ircRoster?.peers ?? [],
-				ircParkedCount: ircRoster?.parkedCount ?? 0,
-				ircOmittedCount: ircRoster?.omittedCount ?? 0,
-				ircSelfId: inputs.ircEnabled ? inputs.id : "",
-				ircToolEnabled: inputs.ircToolEnabled,
-				ircWriteEnabled: inputs.ircWriteEnabled,
-			}, { cwd: spec.options.cwd });
+			const subagentPrompt = renderPromptAsset(
+				"system/subagent-system-prompt.md",
+				subagentSystemPromptTemplate,
+				{
+					agent: inputs.agentSystemPrompt,
+					context: inputs.context,
+					planReference: inputs.planReference,
+					planReferencePath: inputs.planReferencePath,
+					worktree: inputs.worktree,
+					cwd: inputs.cwd,
+					structured: inputs.structured,
+					outputSchema: inputs.outputSchema,
+					outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
+					pendingJobs: inputs.pendingJobs,
+					// Read the live item set through the registry instead of capturing the session, which
+					// would pin its whole graph past park. A revive builds while the registry session is
+					// null, so it renders the cleared set rather than the launch-time pooled instructions.
+					workPoolYieldItems:
+						ownAttachedSession(inputs.id)?.getWorkPoolYieldItems?.() ?? launch?.workPoolYieldItems ?? [],
+					ircPeers: ircRoster?.peers ?? [],
+					ircParkedCount: ircRoster?.parkedCount ?? 0,
+					ircOmittedCount: ircRoster?.omittedCount ?? 0,
+					ircSelfId: inputs.ircEnabled ? inputs.id : "",
+					ircToolEnabled: inputs.ircToolEnabled,
+					ircWriteEnabled: inputs.ircWriteEnabled,
+				},
+				{ cwd: spec.options.cwd },
+			);
 			if (ircRoster) recordIrcRender(inputs, subagentPrompt, ircRoster);
 			// Per-spawn text (context, worktree, IRC roster) goes after the trailing
 			// `<project-context>` block so spawns of the same agent share the static
@@ -6460,7 +6503,9 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 			// The parent's effort caps the child on top of that ceiling; unlike it, a model whose floor is above the
 			// parent's effort runs at its floor instead of failing the spawn (see capEffortCeilingAtParent).
 			const taskCeiling =
-				mode === "legacy" && (options.effort !== undefined || options.perCallModelGrants) ? taskEffortCeiling(settings) : undefined;
+				mode === "legacy" && (options.effort !== undefined || options.perCallModelGrants)
+					? taskEffortCeiling(settings)
+					: undefined;
 			const parentThinking = options.parentThinkingLevel;
 			const parentEffort =
 				parentThinking === ThinkingLevel.Off || parentThinking === ThinkingLevel.Inherit
@@ -6474,9 +6519,10 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 			// names no level and leaves the hint in charge.
 			const perCallLevel =
 				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
-			const effortLevel = mode === "legacy" && options.effort !== undefined && !perCallLevel
-				? resolveTaskEffortLevel(model, options.effort as "lo" | "med" | "hi", modelEffortCeiling)
-				: replacementEffort;
+			const effortLevel =
+				mode === "legacy" && options.effort !== undefined && !perCallLevel
+					? resolveTaskEffortLevel(model, options.effort as "lo" | "med" | "hi", modelEffortCeiling)
+					: replacementEffort;
 			const origin: EffortOrigin =
 				planner?.thinkingLevel !== undefined || effortLevel !== undefined || callerLevel !== undefined
 					? "caller"
@@ -6557,7 +6603,10 @@ async function runWithTranscriptPlacement(options: ExecutorOptions): Promise<Sin
 								(explicitThinkingLevel ? resolvedThinkingLevel : (thinkingLevel ?? resolvedThinkingLevel)))
 					: (effortLevel ??
 						(explicitThinkingLevel ? resolvedThinkingLevel : (thinkingLevel ?? resolvedThinkingLevel)));
-			const requestedThinkingLevel = parentThinking === ThinkingLevel.Off ? ThinkingLevel.Off : planner?.thinkingLevel ?? ordinaryThinkingLevel;
+			const requestedThinkingLevel =
+				parentThinking === ThinkingLevel.Off
+					? ThinkingLevel.Off
+					: (planner?.thinkingLevel ?? ordinaryThinkingLevel);
 			const effectiveThinkingLevel =
 				requestedThinkingLevel === AUTO_THINKING
 					? AUTO_THINKING

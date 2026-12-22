@@ -490,7 +490,10 @@ export class UiHelpers {
 					kind: message.role === "bashExecution" ? "bash" : "eval",
 					source: message.role === "bashExecution" ? message.command : message.code,
 					language: message.role === "evalExecution" ? message.language : undefined,
-					recoverSixel: message.role === "bashExecution" && cfgTerminalShowImages.get(settings) && isSixelPassthroughEnabled(),
+					recoverSixel:
+						message.role === "bashExecution" &&
+						cfgTerminalShowImages.get(settings) &&
+						isSixelPassthroughEnabled(),
 					excluded: message.excludeFromContext === true,
 				});
 				const { block } = ctx.presentExecRun(run, { recorded: message });
@@ -1652,7 +1655,10 @@ export class UiHelpers {
 			? false
 			: await executeBuiltinSlashCommand(text, {
 					ctx: this.ctx,
-					input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+					input:
+						message.images || message.richText
+							? { images: message.images, richText: message.richText }
+							: undefined,
 					draftDetached: true,
 				});
 		if (builtin === true) {

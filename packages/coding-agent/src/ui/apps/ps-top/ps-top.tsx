@@ -103,12 +103,21 @@ export function PsTop(props: PsTopProps): JSXNode {
 			onActivate={item => model.select(item, true, unitKey)}
 			onAction={act => model.action(act)}
 		>
-			{() => model.help() ? <text text={menuHelpLines(undefined, t("cli.commands.ps.help.views")).join("\n")} wrap="word" /> : head(model)}
+			{() =>
+				model.help() ? (
+					<text text={menuHelpLines(undefined, t("cli.commands.ps.help.views")).join("\n")} wrap="word" />
+				) : (
+					head(model)
+				)
+			}
 			{() => {
 				if (model.help() || model.view() !== "table") return null;
 				const search = model.search();
 				const error = model.searchError();
-				return [<input key="search" text={search.value} cursor={search.cursor} sendable={false} />, error && <text spans={[{ s: "error", t: error }]} />];
+				return [
+					<input key="search" text={search.value} cursor={search.cursor} sendable={false} />,
+					error && <text spans={[{ s: "error", t: error }]} />,
+				];
 			}}
 			{() => {
 				if (model.help()) return null;
@@ -124,7 +133,7 @@ export function PsTop(props: PsTopProps): JSXNode {
 					)
 				);
 			}}
-			{() => model.help() ? null : actions(model)}
+			{() => (model.help() ? null : actions(model))}
 		</col>
 	);
 }
@@ -140,26 +149,51 @@ function head(model: PsTopModel): JSXNode {
 		const stopped = rows.length - running;
 		const scopes = model.reports().length;
 		const daemon = model.board()?.daemon;
-		const spans: TspSpan[] = [{ s: running > 0 ? "success" : "muted", t: t("cli.commands.ps.header.running", { count: running }) }];
+		const spans: TspSpan[] = [
+			{ s: running > 0 ? "success" : "muted", t: t("cli.commands.ps.header.running", { count: running }) },
+		];
 		if (stopped > 0) spans.push({ s: "muted", t: t("cli.commands.ps.header.stopped", { count: stopped }) });
-		spans.push({ s: "muted", t: " · " + (scopes === 1 ? t("cli.commands.ps.board.scopeCount", { count: scopes }) : t("cli.commands.ps.board.scopeCountPlural", { count: scopes })) });
-		spans.push(daemon ? { s: "muted", t: " · " + t("cli.commands.ps.board.daemonPid", { pid: daemon.pid }) } : { s: "dim", t: t("cli.commands.ps.header.daemonOffline") });
-		where = [<text text={t("cli.commands.ps.header.processes")} role="omp.app.title" />, <text spans={spans} truncate="end" />];
+		spans.push({
+			s: "muted",
+			t:
+				" · " +
+				(scopes === 1
+					? t("cli.commands.ps.board.scopeCount", { count: scopes })
+					: t("cli.commands.ps.board.scopeCountPlural", { count: scopes })),
+		});
+		spans.push(
+			daemon
+				? { s: "muted", t: " · " + t("cli.commands.ps.board.daemonPid", { pid: daemon.pid }) }
+				: { s: "dim", t: t("cli.commands.ps.header.daemonOffline") },
+		);
+		where = [
+			<text text={t("cli.commands.ps.header.processes")} role="omp.app.title" />,
+			<text spans={spans} truncate="end" />,
+		];
 	} else {
 		const name = row ? unitName(row.unit) : "?";
 		const unit = view === "info" ? model.info()?.unit : row?.unit;
 		const state = model.logsState();
 		where = [
-			<IconButton name="back" act="back" title={t("cli.commands.ps.header.backHint")} aria={t("cli.commands.ps.back")} />,
-			<text text={view === "logs" ? t("cli.commands.ps.logs.title", { unit: name }) : name} role="omp.app.title" truncate="end" />,
+			<IconButton
+				name="back"
+				act="back"
+				title={t("cli.commands.ps.header.backHint")}
+				aria={t("cli.commands.ps.back")}
+			/>,
+			<text
+				text={view === "logs" ? t("cli.commands.ps.logs.title", { unit: name }) : name}
+				role="omp.app.title"
+				truncate="end"
+			/>,
 			unit && <badge text={stateLabel(unit)} tone={unitTone(unit)} />,
 			view === "logs" && state && <text spans={[{ s: "muted", t: state }]} />,
 		];
 	}
 	const last = model.lastRefresh();
-		const [updatedPrefix, updatedSuffix] = t("cli.commands.ps.header.updated")
-			.split("{duration}")
-			.map(part => part.trim());
+	const [updatedPrefix, updatedSuffix] = t("cli.commands.ps.header.updated")
+		.split("{duration}")
+		.map(part => part.trim());
 	return (
 		<row key="head" role="omp.app.head" justify="between" align="center">
 			<row role="omp.app.where" gap="sm" align="center">
@@ -170,7 +204,13 @@ function head(model: PsTopModel): JSXNode {
 					<tabs
 						key="scope"
 						items={[
-							{ id: "current", label: model.target.dir !== undefined ? t("cli.commands.ps.scope.target") : t("cli.commands.ps.scope.projectTab") },
+							{
+								id: "current",
+								label:
+									model.target.dir !== undefined
+										? t("cli.commands.ps.scope.target")
+										: t("cli.commands.ps.scope.projectTab"),
+							},
 							{ id: "all", label: t("cli.commands.ps.scope.allTab") },
 						]}
 						active={model.all() ? "all" : "current"}
@@ -190,7 +230,12 @@ function head(model: PsTopModel): JSXNode {
 						<text spans={[{ s: "dim", t: t("cli.commands.ps.header.updating") }]} />
 					</row>
 				)}
-				<IconButton name="x" act="quit" title={t("cli.commands.ps.header.quitHint")} aria={t("cli.commands.ps.quit")} />
+				<IconButton
+					name="x"
+					act="quit"
+					title={t("cli.commands.ps.header.quitHint")}
+					aria={t("cli.commands.ps.quit")}
+				/>
 			</row>
 		</row>
 	);
@@ -299,11 +344,18 @@ function info(model: PsTopModel): JSXNode {
 	const pids = pidsCell(unit);
 	if (pids !== "-") items.push({ k: "PID", v: [{ s: "num", t: pids }] });
 	if (unit.exitReason) items.push({ k: t("cli.commands.ps.info.exit"), v: [{ s: "error", t: unit.exitReason }] });
-	items.push({ k: t("cli.commands.ps.info.restarts"), v: t("cli.commands.ps.info.restartPolicy", { count: unit.restartCount, policy: unit.policy.restart }) });
+	items.push({
+		k: t("cli.commands.ps.info.restarts"),
+		v: t("cli.commands.ps.info.restartPolicy", { count: unit.restartCount, policy: unit.policy.restart }),
+	});
 	items.push({ k: t("cli.commands.ps.info.leases"), v: String(unit.leases) });
 	items.push({ k: t("cli.commands.ps.info.idle"), v: idleCell(unit) });
 	items.push({ k: t("cli.commands.ps.info.owner"), v: unit.owner ?? "—" });
-	const flags = [proc?.pty && "pty", t("cli.commands.ps.info.hold", { policy: unit.policy.hold }), t("cli.commands.ps.info.survive", { policy: unit.policy.survive })].filter(Boolean);
+	const flags = [
+		proc?.pty && "pty",
+		t("cli.commands.ps.info.hold", { policy: unit.policy.hold }),
+		t("cli.commands.ps.info.survive", { policy: unit.policy.survive }),
+	].filter(Boolean);
 	items.push({ k: t("cli.commands.ps.info.flags"), v: flags.join(" · ") });
 	return (
 		<col scroll={model.scroll} key="info" role="omp.ps.info" gap="md">
@@ -321,27 +373,53 @@ function info(model: PsTopModel): JSXNode {
 function logs(model: PsTopModel): JSXNode {
 	const error = model.logsError();
 	if (error) return <text key="logs" spans={[{ s: "error mono", t: error }]} wrap="word" role="omp.ps.logs" />;
-	return <ansi key="logs" text={model.logsLines().join("\n")} scroll={model.scroll} follow={model.follow} role="omp.ps.logs" grow={1} />;
+	return (
+		<ansi
+			key="logs"
+			text={model.logsLines().join("\n")}
+			scroll={model.scroll}
+			follow={model.follow}
+			role="omp.ps.logs"
+			grow={1}
+		/>
+	);
 }
 
 function actions(model: PsTopModel): JSXNode {
 	const view = model.view();
 	const row = model.current();
 	const confirm = model.killConfirm();
-	if (view === "table" && row && confirm !== undefined && confirm.unit.id === row.unit.id && confirm.unit.generation === row.unit.generation) {
+	if (
+		view === "table" &&
+		row &&
+		confirm !== undefined &&
+		confirm.unit.id === row.unit.id &&
+		confirm.unit.generation === row.unit.generation
+	) {
 		const pids = pidsCell(row.unit);
 		return (
 			<row key="actions" role="omp.app.confirm" tone="error" gap="sm" align="center">
 				<text
 					spans={[
-						{ s: "strong", t: t("cli.commands.ps.confirm.kill", { unit: unitName(row.unit), pid: pids === "-" ? "" : t("cli.commands.ps.confirm.pid", { pid: pids }) }) },
+						{
+							s: "strong",
+							t: t("cli.commands.ps.confirm.kill", {
+								unit: unitName(row.unit),
+								pid: pids === "-" ? "" : t("cli.commands.ps.confirm.pid", { pid: pids }),
+							}),
+						},
 						{ s: "muted", t: t("cli.commands.ps.confirm.killWarning") },
 					]}
 					truncate="end"
 					grow={1}
 				/>
 				<Button nodeKey="kill-cancel" act={confirm.cancel} label={t("cli.commands.ps.cancel")} />
-				<Button nodeKey="kill-confirm" act={confirm.confirm} label={t("cli.commands.ps.actions.kill")} tone="error" />
+				<Button
+					nodeKey="kill-confirm"
+					act={confirm.confirm}
+					label={t("cli.commands.ps.actions.kill")}
+					tone="error"
+				/>
 			</row>
 		);
 	}
@@ -359,7 +437,13 @@ function actions(model: PsTopModel): JSXNode {
 			<Button act="logs" label={t("cli.commands.ps.actions.logs")} keys="o" />,
 			<Button act="restart" label={t("cli.commands.ps.actions.restart")} keys="r" />,
 			<Button act="stop" label={t("cli.commands.ps.actions.stop")} keys="s" />,
-			<Button act="kill" label={t("cli.commands.ps.actions.kill")} keys="x" tone="error" title={t("cli.commands.ps.actions.killHint")} />,
+			<Button
+				act="kill"
+				label={t("cli.commands.ps.actions.kill")}
+				keys="x"
+				tone="error"
+				title={t("cli.commands.ps.actions.killHint")}
+			/>,
 			<spacer grow={1} />,
 			<Button act="quit" label={t("cli.commands.ps.quit")} keys="q" />,
 		];

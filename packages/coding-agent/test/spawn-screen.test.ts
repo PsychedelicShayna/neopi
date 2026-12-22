@@ -77,8 +77,7 @@ function createScreen() {
 	const done = vi.fn<(draft: SpawnDraft | undefined) => void>();
 	const externalEditor = vi.fn(async (text: string) => `${text}\nsecond line`);
 
-	let layer: LayerTerminal;
-	const modelScreen = new SpawnScreen({
+	const modelScreen: SpawnScreen = new SpawnScreen({
 		focus: () => {
 			const root = layer.term.surface.layer()[0]!;
 			layer.term.focus(firstOfKind(root, "editor") ?? firstOfKind(root, "picker"));
@@ -92,7 +91,7 @@ function createScreen() {
 		done,
 	});
 
-	layer = mountLayer(() => modelScreen.view(), { fullscreen: true });
+	const layer: LayerTerminal = mountLayer(() => modelScreen.view(), { fullscreen: true });
 	layers.push(layer);
 	const screen = {
 		...layer,

@@ -343,7 +343,11 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 	shell.focus(composer.field);
 	const askSlot = shell.dock.slot("ask");
 	const ctx = {
-		session, settings, shell, composer, hud: frame.hud,
+		session,
+		settings,
+		shell,
+		composer,
+		hud: frame.hud,
 		keybindings: KeybindingsManager.inMemory(),
 		dialogVim: () => undefined,
 		sessionManager: manager,
@@ -365,7 +369,10 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 	if (terminalSlash) {
 		new InputController(ctx).setupEditorSubmitHandler();
 		detach = attachTuiPresenter(host, {
-			session, composer, shell, keybindings: ctx.keybindings,
+			session,
+			composer,
+			shell,
+			keybindings: ctx.keybindings,
 			runAction: () => false,
 			rewind: async () => ({ status: "unchanged" }),
 			notify: () => {},

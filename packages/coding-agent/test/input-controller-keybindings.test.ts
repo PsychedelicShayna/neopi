@@ -122,7 +122,10 @@ describe("InputController keybinding setup", () => {
 	it("accepts only available thinking levels picked for the viewed session", () => {
 		const { ctx } = createContext();
 		const setThinkingLevel = vi.fn();
-		Object.assign(ctx, { viewSession: { getAvailableEffortSelectors: () => ["low", "high"], setThinkingLevel }, statusLine: { refresh: vi.fn() } });
+		Object.assign(ctx, {
+			viewSession: { getAvailableEffortSelectors: () => ["low", "high"], setThinkingLevel },
+			statusLine: { refresh: vi.fn() },
+		});
 		const controller = new InputController(ctx);
 		for (const value of ["low", undefined, "max", "bogus"]) controller.setThinkingFromComposer(value);
 		expect(setThinkingLevel.mock.calls).toEqual([["low"]]);
@@ -1210,7 +1213,9 @@ describe("InputController global tool-output expand (ctrl+o)", () => {
 
 describe("Composer application chords through the input controller", () => {
 	let previous: KeybindingsManager;
-	beforeEach(() => { previous = getKeybindings(); });
+	beforeEach(() => {
+		previous = getKeybindings();
+	});
 	afterEach(() => setKeybindings(previous));
 	function setup(bindings: KeybindingsConfig = {}, extension?: string) {
 		const h = createContext();

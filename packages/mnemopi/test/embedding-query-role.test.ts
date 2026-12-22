@@ -165,7 +165,9 @@ describe("concurrent query embeds", () => {
 			url: server.url.href,
 			received: received.promise,
 			release: () => held.resolve(),
-			get requests() { return requests; },
+			get requests() {
+				return requests;
+			},
 			[Symbol.dispose]() {
 				held.resolve();
 				server.stop(true);

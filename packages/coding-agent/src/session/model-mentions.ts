@@ -188,7 +188,12 @@ export class ModelMentionRegistry {
 					description: renderPromptAsset(
 						"agents/model-mention.md",
 						modelMentionDescription,
-						{ name: mention.name, selector: mention.selector, effort: mention.thinkingLevel, speed: mention.speed },
+						{
+							name: mention.name,
+							selector: mention.selector,
+							effort: mention.thinkingLevel,
+							speed: mention.speed,
+						},
 						{ cwd: this.#host.sessionManager.getCwd() },
 					),
 					model: [mentionDispatchSelector(mention)],

@@ -147,7 +147,10 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 
 		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
-		expect(result).toMatchObject({ cancelled: false, reopenAsk: { toolCallId: ASK_ID, questions: ORIGINAL_QUESTIONS } });
+		expect(result).toMatchObject({
+			cancelled: false,
+			reopenAsk: { toolCallId: ASK_ID, questions: ORIGINAL_QUESTIONS },
+		});
 		expect(result.askReanswerCommitted).toBeFalsy();
 		expect(sm.getLeafId()).toBe(leafBeforeProbe);
 	});

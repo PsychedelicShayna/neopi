@@ -1,6 +1,10 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { SETTINGS_FILE_SCOPES, type SettingsValueDetail, type SettingsValueDetails } from "../../../config/settings-defs";
+import {
+	SETTINGS_FILE_SCOPES,
+	type SettingsValueDetail,
+	type SettingsValueDetails,
+} from "../../../config/settings-defs";
 
 /** The same fields drive the frame band, native text, and the full read-only details. */
 function fields(details: SettingsValueDetails, value: (detail: SettingsValueDetail) => string): string[] {

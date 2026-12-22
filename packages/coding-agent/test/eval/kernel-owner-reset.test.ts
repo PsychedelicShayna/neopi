@@ -1,14 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatKernelRestartNotice } from "@oh-my-pi/pi-coding-agent/eval/executor-base";
-import {
-	disposeVmContextsByOwner,
-	executeInVmContext,
-} from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython,
-} from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { disposeVmContextsByOwner, executeInVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { disposeKernelSessionsByOwner, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 function createSession(ownerId: string): ToolSession {

@@ -44,19 +44,35 @@ describe("session account selector", () => {
 	it("restores a filtered credential by id and never substitutes the active account after removal", () => {
 		let navigation: Parameters<typeof SessionAccountSelector>[0]["navigation"];
 		const picks: number[] = [];
-		const open = (rows = accounts) => mountOverlay(() => SessionAccountSelector({
-			provider: "Anthropic", accounts: rows, navigation, onLeave: state => { navigation = state; },
-			onSelect: account => picks.push(account.credentialId), onCancel() {},
-		}));
+		const open = (rows = accounts) =>
+			mountOverlay(() =>
+				SessionAccountSelector({
+					provider: "Anthropic",
+					accounts: rows,
+					navigation,
+					onLeave: state => {
+						navigation = state;
+					},
+					onSelect: account => picks.push(account.credentialId),
+					onCancel() {},
+				}),
+			);
 		let term = open();
 		try {
-			term.type("/first"); term.press("enter"); term.dispose();
+			term.type("/first");
+			term.press("enter");
+			term.dispose();
 			expect(navigation?.selected).toBe("11");
 			expect(picks).toEqual([]);
-			term = open([...accounts].reverse()); term.press("enter"); term.dispose();
+			term = open([...accounts].reverse());
+			term.press("enter");
+			term.dispose();
 			expect(picks).toEqual([11]);
-			term = open(accounts.slice(1)); term.press("enter");
+			term = open(accounts.slice(1));
+			term.press("enter");
 			expect(picks).toEqual([11]);
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	});
 });

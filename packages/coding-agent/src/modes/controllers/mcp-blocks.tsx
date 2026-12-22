@@ -8,7 +8,6 @@ import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 
-
 /** One styled line one cell in. */
 function Line(props: { readonly color: string; readonly text: string }): JSXNode {
 	return <AnsiText text={currentTheme().fg(props.color, props.text)} padX={1} />;
@@ -22,10 +21,7 @@ export function mcpOAuthBlock(props: { url: string; launchUrl?: string; interrup
 			<spacer />
 			<Line color="muted" text={t("commands.mcpController.preparingAuth")} />
 			<spacer />
-			<Line
-				color="muted"
-				text={t("commands.mcpController.waitingForAuth", { key: props.interruptKey })}
-			/>
+			<Line color="muted" text={t("commands.mcpController.waitingForAuth", { key: props.interruptKey })} />
 			<Line color="muted" text={t("commands.mcpController.headlessLogin")} />
 			<spacer />
 			<Line color="accent" text="━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" />

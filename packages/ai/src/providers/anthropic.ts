@@ -3339,7 +3339,9 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		!hasBufferedInputTools &&
 		isOfficialAnthropicApiUrl(baseUrl) &&
 		!resolveEagerToolInputStreamingSupport(model, baseUrl);
-	const foundryCustomHeaders = compat.firstPartyProvider ? resolveAnthropicCustomHeadersForBaseUrl(baseUrl) : undefined;
+	const foundryCustomHeaders = compat.firstPartyProvider
+		? resolveAnthropicCustomHeadersForBaseUrl(baseUrl)
+		: undefined;
 	if (foundryCustomHeaders || (compat.firstPartyProvider && isFoundryEnabled())) {
 		providerWirePinScope.getStore()?.refuse("unsupported_adapter");
 	}

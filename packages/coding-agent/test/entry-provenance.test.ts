@@ -16,16 +16,20 @@ import { createPluginSettingsHost } from "../src/extensibility/plugins/settings-
 import { buildTuiBuiltinSlashCommands } from "../src/slash-commands/builtin-registry";
 
 function settingsView(host: SettingsHost) {
-	const term = mountOverlay(() => SettingsWindow({
-		context: {
-			availableThinkingLevels: [],
-			availableThemes: [],
-			providers: [],
-			settings: host,
-			plugins: createPluginSettingsHost(process.cwd()),
-		},
-		callbacks: { onChange() {}, onCancel() {} },
-	}), { focusKind: "prefs", columns: 160 });
+	const term = mountOverlay(
+		() =>
+			SettingsWindow({
+				context: {
+					availableThinkingLevels: [],
+					availableThemes: [],
+					providers: [],
+					settings: host,
+					plugins: createPluginSettingsHost(process.cwd()),
+				},
+				callbacks: { onChange() {}, onCancel() {} },
+			}),
+		{ focusKind: "prefs", columns: 160 },
+	);
 	const root = term.surface.layer()[0]!;
 	const row = (id: string) => {
 		const page = host.entries.find(entry => entry.path === id)!.ui!.tab;
@@ -77,7 +81,10 @@ test("amethyst Nerd Settings and builtin completions retain upstream stars and d
 		}
 
 		setLocale("es");
-		const provider = new CombinedAutocompleteProvider([...buildTuiBuiltinSlashCommands({ ctx: createInteractiveModeContext() })], process.cwd());
+		const provider = new CombinedAutocompleteProvider(
+			[...buildTuiBuiltinSlashCommands({ ctx: createInteractiveModeContext() })],
+			process.cwd(),
+		);
 		for (const [name, color, glyph] of [
 			["commit", "provenanceGold", "provenance.star"],
 			["unpin", "provenanceSilver", "provenance.star"],

@@ -155,7 +155,13 @@ type Screen =
 	| { readonly k: "review-interval"; readonly index: number; readonly line: LineState }
 	| { readonly k: "sync-backlog"; readonly index: number; readonly cursor: number }
 	| { readonly k: "tools"; readonly index: number; readonly selected: readonly string[]; readonly cursor: number }
-	| { readonly k: "instructions"; readonly system?: boolean; readonly index: number; readonly text: string; readonly cursor: number };
+	| {
+			readonly k: "instructions";
+			readonly system?: boolean;
+			readonly index: number;
+			readonly text: string;
+			readonly cursor: number;
+	  };
 
 type ListScreen = Extract<
 	Screen,
@@ -238,7 +244,6 @@ function hitRange(label: string, query: string): [number, number][] | undefined 
 	return at < 0 ? undefined : [[at, at + needle.length]];
 }
 
-
 export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode {
 	const { deps, callbacks: cb } = props;
 	const now = props.now ?? Date.now;
@@ -270,10 +275,18 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	let promptVim: VimEditor | undefined;
 	let filter = new MenuSearchField();
 	const parents = new Map<string, SearchState>(props.initial?.parents);
-	const context = (s: Screen) => s.k === "list" ? "list" : s.k + ":" + s.index;
+	const context = (s: Screen) => (s.k === "list" ? "list" : s.k + ":" + s.index);
 	const snapshot = (): AdvisorDraftState => ({
-		docOwner: doc.peek(), rowOwners: [...doc.peek().advisors], doc: structuredClone(doc.peek()), dirty: dirty.peek(), screen: structuredClone(screen.peek()),
-		search: filter.navigationSnapshot(), parents: [...parents], previewFocused, previewScroll: viewport.offset.peek(), editorTop: viewport.editorTop,
+		docOwner: doc.peek(),
+		rowOwners: [...doc.peek().advisors],
+		doc: structuredClone(doc.peek()),
+		dirty: dirty.peek(),
+		screen: structuredClone(screen.peek()),
+		search: filter.navigationSnapshot(),
+		parents: [...parents],
+		previewFocused,
+		previewScroll: viewport.offset.peek(),
+		editorTop: viewport.editorTop,
 	});
 	props.bindNavigation?.({ snapshot, blocked: () => busy.peek() });
 	let restoring = true;
@@ -310,7 +323,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					return current.k === "instructions" ? current : next;
 				};
 				const editor: VimEditor = new VimEditor({
-					text: () => draft().text, cursor: () => draft().cursor,
+					text: () => draft().text,
+					cursor: () => draft().cursor,
 					set: (text, cursor) => {
 						if (promptVim === editor) screen.set({ ...draft(), text, cursor });
 					},
@@ -325,7 +339,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
 
 	const ensureRosterVisible = (): void => {
-		if (untrack(doc).advisors.length === 0) edit(current => current.advisors.push({ id: crypto.randomUUID(), name: "default" }), false);
+		if (untrack(doc).advisors.length === 0)
+			edit(current => current.advisors.push({ id: crypto.randomUUID(), name: "default" }), false);
 	};
 	ensureRosterVisible();
 	if (cb.getUsageReports) {
@@ -348,7 +363,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			label: `${advisor.enabled === false ? "○" : "●"} ${advisor.name || "(unnamed)"}`,
 			description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · review ${advisor.reviewMode ?? "turn"}/${advisor.reviewInterval ?? 1}`,
 		}));
-		if (deps.effectiveRoster?.().length) items.unshift({value:"effective", label:"Effective advisors"});
+		if (deps.effectiveRoster?.().length) items.unshift({ value: "effective", label: "Effective advisors" });
 		items.push(
 			{ value: "add", label: "+ Add advisor" },
 			{ value: "shared", label: "Shared instructions", description: previewLineOrNone(doc().instructions) },
@@ -363,8 +378,16 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const detailItems = (advisor: AdvisorConfig): Item[] => {
 		const items: Item[] = [
 			{ value: "name", label: "Name", description: advisor.name },
-			{ value: "toggleEnabled", label: "Enabled", description: deps.getActivationNote?.(advisor) ?? (advisor.enabled === false ? "○ off" : "● on") },
-			{ value: "toggleIncludeThinking", label: "Read reasoning", description: advisor.includeThinking === false ? "off" : "on" },
+			{
+				value: "toggleEnabled",
+				label: "Enabled",
+				description: deps.getActivationNote?.(advisor) ?? (advisor.enabled === false ? "○ off" : "● on"),
+			},
+			{
+				value: "toggleIncludeThinking",
+				label: "Read reasoning",
+				description: advisor.includeThinking === false ? "off" : "on",
+			},
 			{ value: "model", label: "Model", description: modelLabel(advisor) },
 			{ value: "reviewMode", label: "Review mode", description: advisor.reviewMode ?? "turn" },
 			{ value: "reviewInterval", label: "Review interval", description: String(advisor.reviewInterval ?? 1) },
@@ -374,7 +397,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		items.push(
 			{ value: "tools", label: "Tools", description: formatAdvisorTools(advisor.tools) },
 			{ value: "instructions", label: "Instructions", description: previewLineOrNone(advisor.instructions) },
-			{ value: "systemPrompt", label: "System prompt", description: advisor.systemPrompt === undefined ? "Bundled default" : previewLineOrNone(advisor.systemPrompt) },
+			{
+				value: "systemPrompt",
+				label: "System prompt",
+				description:
+					advisor.systemPrompt === undefined ? "Bundled default" : previewLineOrNone(advisor.systemPrompt),
+			},
 			{ value: "resetPrompt", label: "Restore bundled prompt" },
 			{ value: "duplicate", label: "Duplicate advisor" },
 			...(cb.copyAdvisor ? [{ value: "copy", label: "Copy to another scope" }] : []),
@@ -433,7 +461,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "detail":
 				return advisor ? detailItems(advisor) : [];
 			case "delete-confirm":
-				return [{ value: "cancel", label: "Cancel" }, { value: "delete", label: "Delete advisor" }];
+				return [
+					{ value: "cancel", label: "Cancel" },
+					{ value: "delete", label: "Delete advisor" },
+				];
 			case "review-mode":
 				return advisor ? reviewItems(advisor) : [];
 			case "sync-backlog":
@@ -450,7 +481,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const query = filter.query;
 		if (!query || current.k === "delete-confirm") return items;
 		const regex = compileMenuRegex(query)?.regex;
-		return items.filter(item => regex ? regex.test(item.label) : item.label.toLowerCase().includes(query.toLowerCase()));
+		return items.filter(item =>
+			regex ? regex.test(item.label) : item.label.toLowerCase().includes(query.toLowerCase()),
+		);
 	};
 	const rosterValue = (current: Extract<Screen, { k: "list" }>) => itemsOf(current)[current.cursor]?.value;
 	const rosterIndex = (current: Extract<Screen, { k: "list" }>) => {
@@ -565,7 +598,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const listSelect = async (value: string): Promise<void> => {
 		switch (value) {
 			case "add":
-				edit(current => current.advisors.push({ id: crypto.randomUUID(), name: `Advisor ${current.advisors.length + 1}` }));
+				edit(current =>
+					current.advisors.push({ id: crypto.randomUUID(), name: `Advisor ${current.advisors.length + 1}` }),
+				);
 				showDetail(untrack(advisors).length - 1);
 				return;
 			case "shared":
@@ -576,7 +611,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					advisor.id = crypto.randomUUID();
 					const base = advisor.name;
 					const names = new Set(untrack(advisors).map(entry => slugifyAdvisorName(entry.name)));
-					for (let suffix = 2; names.has(slugifyAdvisorName(advisor.name)); suffix++) advisor.name = base + " " + suffix;
+					for (let suffix = 2; names.has(slugifyAdvisorName(advisor.name)); suffix++)
+						advisor.name = base + " " + suffix;
 					edit(current => current.advisors.push(advisor));
 					showDetail(untrack(advisors).length - 1);
 				});
@@ -597,10 +633,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						} finally {
 							if (placeholder) current.advisors = placeholder;
 						}
-						edit(saved => { delete saved.warnings; }, false);
+						edit(saved => {
+							delete saved.warnings;
+						}, false);
 						dirty.set(false);
 					}
-					if (value !== "saveOnly" && cb.apply) { await cb.apply(); pendingApply = false; }
+					if (value !== "saveOnly" && cb.apply) {
+						await cb.apply();
+						pendingApply = false;
+					}
 					showList();
 				} finally {
 					busy.set(false);
@@ -670,9 +711,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "instructions":
 				if (advisor) showInstructionsEditor(index);
 				return;
-			case "activationSet": return cb.editActivationSet?.();
+			case "activationSet":
+				return cb.editActivationSet?.();
 			case "toggleIncludeThinking":
-				if (advisor) edit(() => { advisor.includeThinking = advisor.includeThinking === false; });
+				if (advisor)
+					edit(() => {
+						advisor.includeThinking = advisor.includeThinking === false;
+					});
 				return;
 			case "duplicate":
 				if (!advisor) return;
@@ -686,7 +731,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "copyPrompt":
 				if (advisor && cb.copyPrompt) {
 					const docValue = untrack(doc);
-					const prompt = [advisor.systemPrompt ?? deps.getDefaultSystemPrompt?.(advisor, docValue), docValue.instructions, advisor.instructions].filter(Boolean).join("\n\n");
+					const prompt = [
+						advisor.systemPrompt ?? deps.getDefaultSystemPrompt?.(advisor, docValue),
+						docValue.instructions,
+						advisor.instructions,
+					]
+						.filter(Boolean)
+						.join("\n\n");
 					void Promise.resolve(cb.copyPrompt(prompt)).then(() => cb.notify("Copied full prompt"), fail);
 				}
 				return;
@@ -697,7 +748,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return;
 			}
 			case "resetPrompt":
-				if (advisor) edit(() => { delete advisor.systemPrompt; });
+				if (advisor)
+					edit(() => {
+						delete advisor.systemPrompt;
+					});
 				return;
 			default:
 				showList();
@@ -893,10 +947,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				if (key.kind !== "press") return true;
 				const item = untrack(() => itemsOf(current)[current.cursor]);
 				const advisor = untrack(advisors)[untrack(() => rosterIndex(current))];
-				if (advisor) edit(() => {
-					advisor.enabled = advisor.enabled === false ? undefined : false;
-					delete advisor.parkedCopy;
-				});
+				if (advisor)
+					edit(() => {
+						advisor.enabled = advisor.enabled === false ? undefined : false;
+						delete advisor.parkedCopy;
+					});
 				else if (item) runListSelect(item.value);
 				return true;
 			}
@@ -906,7 +961,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			}
 			if (key.id === "ctrl+g" && cb.openConfigFile && !matchesSelectCancel(key)) {
 				if (untrack(dirty)) cb.notify("Save changes before opening the file.");
-				else { busy.set(true); void cb.openConfigFile().catch(fail).finally(() => busy.set(false)); }
+				else {
+					busy.set(true);
+					void cb
+						.openConfigFile()
+						.catch(fail)
+						.finally(() => busy.set(false));
+				}
 				return true;
 			}
 			if (key.id === "c" || key.id === "delete") {
@@ -917,7 +978,11 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				}
 				return true;
 			}
-			if (current.k === "detail" && key.id === "backspace" && untrack(() => itemsOf(current))[current.cursor]?.value === "systemPrompt") {
+			if (
+				current.k === "detail" &&
+				key.id === "backspace" &&
+				untrack(() => itemsOf(current))[current.cursor]?.value === "systemPrompt"
+			) {
 				detailSelect(current.index, "resetPrompt");
 				return true;
 			}
@@ -927,9 +992,16 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			const motion = keys.read(key);
 			if (motion === "pending") return true;
 			if (motion?.kind === "search" && current.k !== "delete-confirm") {
-				filter.focus(); previewFocused = false; screen.set({ ...current }); return true;
+				filter.focus();
+				previewFocused = false;
+				screen.set({ ...current });
+				return true;
 			}
-			if (current.k !== "list" && current.k !== "delete-confirm" && (motion?.kind === "horizontal" || motion?.kind === "toggle")) {
+			if (
+				current.k !== "list" &&
+				current.k !== "delete-confirm" &&
+				(motion?.kind === "horizontal" || motion?.kind === "toggle")
+			) {
 				if (motion.kind === "horizontal" && motion.delta < 0) cancelList(current);
 				else if (items[current.cursor]) activateListItem(current, items[current.cursor]!);
 				return true;
@@ -941,10 +1013,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				}
 				if (previewFocused && motion) {
 					switch (motion.kind) {
-						case "move": case "scroll": viewport.move(motion.delta); return true;
-						case "halfPage": viewport.move(motion.delta * Math.max(1, Math.floor(viewport.rows / 2))); return true;
-						case "page": viewport.move(motion.delta * viewport.rows); return true;
-						case "boundary": viewport.offset.set(motion.edge === "first" ? 0 : viewport.max); return true;
+						case "move":
+						case "scroll":
+							viewport.move(motion.delta);
+							return true;
+						case "halfPage":
+							viewport.move(motion.delta * Math.max(1, Math.floor(viewport.rows / 2)));
+							return true;
+						case "page":
+							viewport.move(motion.delta * viewport.rows);
+							return true;
+						case "boundary":
+							viewport.offset.set(motion.edge === "first" ? 0 : viewport.max);
+							return true;
 					}
 				}
 			}
@@ -979,7 +1060,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			case "review-interval": {
 				if (key.text && !/[\x00-\x1f\x7f]/.test(key.text)) {
 					const { text, cursor } = current.line;
-					screen.set({ ...current, line: { text: text.slice(0, cursor) + key.text + text.slice(cursor), cursor: cursor + key.text.length } });
+					screen.set({
+						...current,
+						line: {
+							text: text.slice(0, cursor) + key.text + text.slice(cursor),
+							cursor: cursor + key.text.length,
+						},
+					});
 					return true;
 				}
 				if (getKeybindings().matches(key, "tui.input.submit")) {
@@ -1100,7 +1187,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 
 	const onEvent = (event: UiEvent): void => {
 		if (untrack(busy)) return;
-		if (screen.peek().k === "delete-confirm" && !(event.type === "action" && event.act === ADVISOR_POINTER_ACT)) return;
+		if (screen.peek().k === "delete-confirm" && !(event.type === "action" && event.act === ADVISOR_POINTER_ACT))
+			return;
 		// The review-interval card's buttons, on its Enter and Esc paths.
 		if (event.type === "action" && (event.act === "field-save" || event.act === "field-cancel")) {
 			const current = untrack(screen);
@@ -1128,7 +1216,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					else cb.close();
 					return;
 				}
-				if (event.act === "save" || event.act === "saveOnly" || event.act === "add" || event.act === "apply" || event.act === "generate") {
+				if (
+					event.act === "save" ||
+					event.act === "saveOnly" ||
+					event.act === "add" ||
+					event.act === "apply" ||
+					event.act === "generate"
+				) {
 					runListSelect(event.act);
 					return;
 				}
@@ -1204,8 +1298,15 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const current = screen.peek();
 		if (!isListScreen(current)) return;
 		const selected = itemsOf(current)[current.cursor]?.value;
-		filter = new MenuSearchField(); keys.reset();
-		screen.set({ ...current, cursor: Math.max(0, itemsOf(current).findIndex(item => item.value === selected)) });
+		filter = new MenuSearchField();
+		keys.reset();
+		screen.set({
+			...current,
+			cursor: Math.max(
+				0,
+				itemsOf(current).findIndex(item => item.value === selected),
+			),
+		});
 	};
 	const onPickerEvent = (event: UiEvent): void => {
 		if (busy.peek()) return;
@@ -1236,8 +1337,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		if (event.act === "apply" || event.act === "close") {
 			if (filter.focused || filter.value) clearSearch();
 			else onKey(ESCAPE);
-		}
-		else if (event.act === "confirm") onKey(ENTER);
+		} else if (event.act === "confirm") onKey(ENTER);
 	};
 
 	/** A native text edit on the open field (`len` guards against stale edits). */
@@ -1282,10 +1382,18 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const advisor = index < 0 ? undefined : advisors()[index];
 		const out: TspPrefsProps["sections"][number][] = [];
 		const effective = deps.effectiveRoster?.();
-		if (effective?.length) out.push({ id: "effective-roster", title: "Effective advisors", rows: effective.map((entry, index) => ({
-			id: "effective:" + index, label: entry.name, hint: entry.scope + " · " + shortenPath(entry.sourceFile), disabled: "Edit the source file to change this advisor.",
-			control: { k: "switch", on: entry.enabled !== false },
-		})) });
+		if (effective?.length)
+			out.push({
+				id: "effective-roster",
+				title: "Effective advisors",
+				rows: effective.map((entry, index) => ({
+					id: "effective:" + index,
+					label: entry.name,
+					hint: entry.scope + " · " + shortenPath(entry.sourceFile),
+					disabled: "Edit the source file to change this advisor.",
+					control: { k: "switch", on: entry.enabled !== false },
+				})),
+			});
 		if (current.warnings?.length) {
 			out.push({
 				id: "warnings",
@@ -1371,10 +1479,23 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					hint: previewLineOrNone(advisor.instructions),
 					control: { k: "action", label: "Edit…", act: "edit" },
 				},
-				{ id: "toggleIncludeThinking", label: "Read reasoning", control: { k: "switch", on: advisor.includeThinking !== false } },
-				...detailItems(advisor).filter(item => ["systemPrompt", "resetPrompt", "duplicate", "copy", "copyPrompt", "activationSet"].includes(item.value)).map((item): TspPrefsRow => ({
-					id: item.value, label: item.label, hint: item.description, control: { k: "action", label: item.label, act: "edit" },
-				})),
+				{
+					id: "toggleIncludeThinking",
+					label: "Read reasoning",
+					control: { k: "switch", on: advisor.includeThinking !== false },
+				},
+				...detailItems(advisor)
+					.filter(item =>
+						["systemPrompt", "resetPrompt", "duplicate", "copy", "copyPrompt", "activationSet"].includes(
+							item.value,
+						),
+					)
+					.map((item): TspPrefsRow => ({
+						id: item.value,
+						label: item.label,
+						hint: item.description,
+						control: { k: "action", label: item.label, act: "edit" },
+					})),
 			];
 			out.push({ id: "advisor", title: advisor.name || "Advisor", rows });
 		} else {
@@ -1408,9 +1529,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					hint: "Create a new advisor entry, then set its model, tools and instructions.",
 					control: { k: "action", label: "Add", act: "add" },
 				},
-				...rosterItems().filter(item => item.value === "save" || item.value === "generate").map((item): TspPrefsRow => ({
-					id: item.value, label: item.label, control: { k: "action", label: item.label, act: item.value },
-				})),
+				...rosterItems()
+					.filter(item => item.value === "save" || item.value === "generate")
+					.map((item): TspPrefsRow => ({
+						id: item.value,
+						label: item.label,
+						control: { k: "action", label: item.label, act: item.value },
+					})),
 			],
 		});
 		return out;
@@ -1441,10 +1566,19 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				lines.push({ text: warning, style: "warning", wrap: true });
 			lines.push({ text: "" });
 		}
-		
+
 		const match = /^advisor:(\d+)$/.exec(value);
 		if (value === "effective") {
-			for (const entry of deps.effectiveRoster?.() ?? []) lines.push({ text: [entry.name, entry.enabled === false ? "disabled" : "enabled", entry.scope, shortenPath(entry.sourceFile)].join(" · "), wrap: true });
+			for (const entry of deps.effectiveRoster?.() ?? [])
+				lines.push({
+					text: [
+						entry.name,
+						entry.enabled === false ? "disabled" : "enabled",
+						entry.scope,
+						shortenPath(entry.sourceFile),
+					].join(" · "),
+					wrap: true,
+				});
 			return lines;
 		}
 		const advisor = match ? advisors()[Number(match[1])] : undefined;
@@ -1609,7 +1743,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		return {
 			role: ADVISOR_CONFIG_ROLE,
 			title: `Advisor configuration · ${fileLabel}${current.k === "detail" ? ` · Editing ${advisors()[current.index]?.name ?? ""}` : ""}${dirty() ? "  ● unsaved" : ""}`,
-			footer: isListScreen(current) && (filter.focused || filter.value) ? "/" + filter.value + " · " + footer(current) : footer(current),
+			footer:
+				isListScreen(current) && (filter.focused || filter.value)
+					? "/" + filter.value + " · " + footer(current)
+					: footer(current),
 			viewport,
 			screen: look,
 		};
@@ -1635,13 +1772,25 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		switch (current.k) {
 			case "list":
 			case "detail":
-				sheet = { title: current.k === "list" ? "Advisors" : "Advisor fields", subtitle: fileLabel, icon: "advisor", noun: "choices",
-					current: [], items: items.map(item => ({ id: item.value, label: item.label, detail: item.description })), actions: select };
+				sheet = {
+					title: current.k === "list" ? "Advisors" : "Advisor fields",
+					subtitle: fileLabel,
+					icon: "advisor",
+					noun: "choices",
+					current: [],
+					items: items.map(item => ({ id: item.value, label: item.label, detail: item.description })),
+					actions: select,
+				};
 				break;
 			case "delete-confirm":
 				sheet = {
-					title: 'Delete "' + advisor?.name + '"?', subtitle: fileLabel, icon: "warning", noun: "choices",
-					current: [], items: items.map(item => ({ id: item.value, label: item.label })), actions: select,
+					title: 'Delete "' + advisor?.name + '"?',
+					subtitle: fileLabel,
+					icon: "warning",
+					noun: "choices",
+					current: [],
+					items: items.map(item => ({ id: item.value, label: item.label })),
+					actions: select,
 				};
 				break;
 			case "thinking": {
@@ -1869,7 +2018,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 								t:
 									current.index < 0
 										? "Shared advisor instructions"
-										: (current.system ? "System prompt — " : "Instructions — ") + (advisors()[current.index]?.name ?? ""),
+										: (current.system ? "System prompt — " : "Instructions — ") +
+											(advisors()[current.index]?.name ?? ""),
 							},
 						]}
 						wrap="word"
@@ -1912,7 +2062,8 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		if (current.k === "model") return modelSheet(current);
 		if (current.k === "review-interval") return intervalCard(current);
 		if (current.k === "instructions") return instructionsCard(current);
-		if (isListScreen(current) && (filter.focused || filter.value || (current.k !== "list" && current.k !== "detail"))) return listSheet(current);
+		if (isListScreen(current) && (filter.focused || filter.value || (current.k !== "list" && current.k !== "detail")))
+			return listSheet(current);
 		return null;
 	};
 
@@ -1920,8 +2071,13 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const saved = props.initial;
 		filter.restoreNavigation(saved.search);
 		const page = saved.screen;
-		setScreen(page.k === "instructions" ? { ...page, cursor: snapLineCursor(page.text, page.cursor) } :
-			page.k === "delete-confirm" ? { ...page, cursor: 0 } : page);
+		setScreen(
+			page.k === "instructions"
+				? { ...page, cursor: snapLineCursor(page.text, page.cursor) }
+				: page.k === "delete-confirm"
+					? { ...page, cursor: 0 }
+					: page,
+		);
 		viewport.editorTop = saved.editorTop;
 		previewFocused = saved.previewFocused;
 		viewport.offset.set(saved.previewScroll);

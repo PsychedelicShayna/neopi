@@ -207,7 +207,10 @@ function paintSegLook(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as { term?: SegLook };
 	const look = props.term;
 	if (!look) return EMPTY_BLOCK;
-	if (look.gauge) return cx.width < 8 ? EMPTY_BLOCK : { rows: [gauge(look.gauge, cx.width, look.gauge.contextLine === "embedded", cx)] };
+	if (look.gauge)
+		return cx.width < 8
+			? EMPTY_BLOCK
+			: { rows: [gauge(look.gauge, cx.width, look.gauge.contextLine === "embedded", cx)] };
 	const row = new LookPainter(cx, look.title).row(look, cx.width);
 	return row ? { rows: [row] } : EMPTY_BLOCK;
 }

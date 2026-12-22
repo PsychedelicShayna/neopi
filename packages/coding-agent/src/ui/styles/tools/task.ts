@@ -90,7 +90,11 @@ function paintTask(node: UiNode, cx: PaintContext): Block {
 			if (brief) sections.push(brief);
 			const lines = callLines(rows, args);
 			if (lines.length > 0) sections.push({ separator: true, lines: inkLines(lines) });
-			if (facts.routingPreview?.length) sections.push({ separator: true, lines: facts.routingPreview.map(line => theme.fg("dim", truncate(line, width))) });
+			if (facts.routingPreview?.length)
+				sections.push({
+					separator: true,
+					lines: facts.routingPreview.map(line => theme.fg("dim", truncate(line, width))),
+				});
 		}
 	} else if (!facts.details || !isTaskToolDetails(facts.details)) {
 		const errored = facts.isError === true;

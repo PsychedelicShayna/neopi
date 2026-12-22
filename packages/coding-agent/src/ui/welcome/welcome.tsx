@@ -90,45 +90,66 @@ function welcomeCard(props: WelcomeProps): JSXNode {
 	};
 	return (
 		<card role="omp.welcome" term={look}>
-			{() => props.branding?.() === "classic" ? (
-				<row key="grid" role="omp.welcome.grid" gap="md" align="start" wrap={true}>
-					<col align="center" role="omp.welcome.brand">
-						<text role="omp.welcome.greeting" spans={[{ t: t("tui.welcome.greeting"), s: "strong" }]} wrap="none" />
-						{LOGO.map((line, i) => <text role={`omp.welcome.logo.${i}`} spans={[{ t: line, s: "accent" }]} wrap="none" />)}
-					</col>
-					<col gap="xs" role="omp.welcome.info">
-						<text role="omp.welcome.version" spans={() => {
-							const update = props.update();
-							return [{ t: `${PRODUCT_NAME} v${props.version()}`, s: "dim mono" }, ...(update ? updateSpans(update) : [])];
-						}} wrap="none" />
-						<text role="omp.welcome.heading" spans={[{ t: t("tui.welcome.tips"), s: "strong" }]} wrap="none" />
-						{[t("overlays.welcome.prompt_actions_hint"), t("overlays.welcome.commands_hint"), "!" + t("tui.welcome.bash_suffix"), "$" + t("tui.welcome.python_suffix")].map((text, i) =>
-							<text role={`omp.welcome.shortcut.${i}`} spans={[{ t: text, s: "muted" }]} wrap="none" />)}
-					</col>
-				</row>
-			) : (
-				<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
-					<image key="logo" role="omp.welcome.logo" builtin="omp" alt={PRODUCT_NAME} w={128} />
-					<col key="mark" role="omp.welcome.mark">
-						<text
-							key="omp.welcome.wordmark"
-							role="omp.welcome.wordmark"
-							spans={[{ t: PRODUCT_NAME, s: "strong" }]}
-							wrap="none"
-						/>
-						<text
-							key="omp.welcome.version"
-							role="omp.welcome.version"
-							spans={() => {
-								const update = props.update();
-								const version: TspSpan = { t: `v${props.version()}`, s: "dim mono" };
-								return update ? [version, ...updateSpans(update)] : [version];
-							}}
-							wrap="none"
-						/>
-					</col>
-				</row>
-			)}
+			{() =>
+				props.branding?.() === "classic" ? (
+					<row key="grid" role="omp.welcome.grid" gap="md" align="start" wrap={true}>
+						<col align="center" role="omp.welcome.brand">
+							<text
+								role="omp.welcome.greeting"
+								spans={[{ t: t("tui.welcome.greeting"), s: "strong" }]}
+								wrap="none"
+							/>
+							{LOGO.map((line, i) => (
+								<text role={`omp.welcome.logo.${i}`} spans={[{ t: line, s: "accent" }]} wrap="none" />
+							))}
+						</col>
+						<col gap="xs" role="omp.welcome.info">
+							<text
+								role="omp.welcome.version"
+								spans={() => {
+									const update = props.update();
+									return [
+										{ t: `${PRODUCT_NAME} v${props.version()}`, s: "dim mono" },
+										...(update ? updateSpans(update) : []),
+									];
+								}}
+								wrap="none"
+							/>
+							<text role="omp.welcome.heading" spans={[{ t: t("tui.welcome.tips"), s: "strong" }]} wrap="none" />
+							{[
+								t("overlays.welcome.prompt_actions_hint"),
+								t("overlays.welcome.commands_hint"),
+								"!" + t("tui.welcome.bash_suffix"),
+								"$" + t("tui.welcome.python_suffix"),
+							].map((text, i) => (
+								<text role={`omp.welcome.shortcut.${i}`} spans={[{ t: text, s: "muted" }]} wrap="none" />
+							))}
+						</col>
+					</row>
+				) : (
+					<row key="lockup" role="omp.welcome.lockup" align="center" gap="md">
+						<image key="logo" role="omp.welcome.logo" builtin="omp" alt={PRODUCT_NAME} w={128} />
+						<col key="mark" role="omp.welcome.mark">
+							<text
+								key="omp.welcome.wordmark"
+								role="omp.welcome.wordmark"
+								spans={[{ t: PRODUCT_NAME, s: "strong" }]}
+								wrap="none"
+							/>
+							<text
+								key="omp.welcome.version"
+								role="omp.welcome.version"
+								spans={() => {
+									const update = props.update();
+									const version: TspSpan = { t: `v${props.version()}`, s: "dim mono" };
+									return update ? [version, ...updateSpans(update)] : [version];
+								}}
+								wrap="none"
+							/>
+						</col>
+					</row>
+				)
+			}
 			<Show when={() => props.tip() !== undefined}>
 				<row key="tip" role="omp.welcome.tip" align="start" gap="sm">
 					<icon role="omp.welcome.tip-icon" name="lightbulb" />

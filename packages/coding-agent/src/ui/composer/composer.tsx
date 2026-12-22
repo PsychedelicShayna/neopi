@@ -743,11 +743,13 @@ export class Composer {
 	/** The draft's exact structure, including attachments and inline chips. */
 	richText(): readonly RichTextPart[] {
 		const draft = currentDetachedDraft();
-		return draft ? draft.richText ?? flattenRichText(draft.text) : this.#document().toRichText();
+		return draft ? (draft.richText ?? flattenRichText(draft.text)) : this.#document().toRichText();
 	}
 
 	sliceRichText(from = 0, to = this.text().length): readonly RichTextPart[] {
-		const document = currentDetachedDraft() ? AtomDocument.fromRichText(this.richText(), this.#symbols) : this.#document();
+		const document = currentDetachedDraft()
+			? AtomDocument.fromRichText(this.richText(), this.#symbols)
+			: this.#document();
 		return document.sliceRichText(from, to);
 	}
 
@@ -1463,7 +1465,12 @@ export class Composer {
 		this.#autocomplete = provider;
 		this.#closeCompletion();
 		// The startup composer can already contain a token when the live providers arrive.
-		if (provider && this.#pastedRevision !== this.#revision && this.#text() && (!this.#vim || this.#vim.mode() === "insert")) {
+		if (
+			provider &&
+			this.#pastedRevision !== this.#revision &&
+			this.#text() &&
+			(!this.#vim || this.#vim.mode() === "insert")
+		) {
 			this.#afterEdit("", false);
 		}
 	}
@@ -1624,7 +1631,8 @@ export class Composer {
 		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (choices.length > 1 && this.#revision === this.#insertedPredictionRevision && choices.includes(typed)) return undefined;
+		if (choices.length > 1 && this.#revision === this.#insertedPredictionRevision && choices.includes(typed))
+			return undefined;
 		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
 		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
@@ -1780,8 +1788,12 @@ export class Composer {
 	// ─── Dictation target ───────────────────────────────────────────────────
 
 	readonly #chainLocked = signal(false);
-	get chainLocked(): boolean { return this.#chainLocked(); }
-	set chainLocked(value: boolean) { this.#chainLocked.set(value); }
+	get chainLocked(): boolean {
+		return this.#chainLocked();
+	}
+	set chainLocked(value: boolean) {
+		this.#chainLocked.set(value);
+	}
 	readonly #caretGlyph = signal<string | undefined>(undefined);
 
 	/** Show not-yet-final speech `text` at the caret; replaceable until the user edits around or deletes it. */
@@ -1836,7 +1848,11 @@ export class Composer {
 	captureTextWithoutUtterances(ids: readonly number[]): { text: string; receipt: number; excludedIds: number[] } {
 		const text = this.#text();
 		const media = this.chips().filter(chip => chip.data.type !== "paste");
-		return this.#speech.capture(text, ids, media.map(chip => text.slice(chip.from, chip.to)));
+		return this.#speech.capture(
+			text,
+			ids,
+			media.map(chip => text.slice(chip.from, chip.to)),
+		);
 	}
 
 	/** `text` captured from this draft, with its chips replaced by what they stand for. */
@@ -1991,7 +2007,14 @@ export class Composer {
 	/** Preserve a rejected submission for recall without disturbing the next draft or its undo history. */
 	rememberDraft(text: string, images: readonly DraftImage[] = [], links?: readonly (string | undefined)[]): void {
 		if (currentDetachedDraft()) return;
-		this.#remember({ text, state: { document: new AtomDocument(text), images: [...images], links: links ? [...links] : images.map(() => undefined) } });
+		this.#remember({
+			text,
+			state: {
+				document: new AtomDocument(text),
+				images: [...images],
+				links: links ? [...links] : images.map(() => undefined),
+			},
+		});
 	}
 
 	#remember(entry: HistoryEntry): void {
@@ -2353,8 +2376,9 @@ export class Composer {
 			const regular =
 				!force &&
 				(!explicitTab ||
-					(command ? commandName || provider.hasSlashArgumentCompletions?.(before) !== false :
-					extractAtFilePrefix(before) === null && inCompletionContext(before, lines, line)));
+					(command
+						? commandName || provider.hasSlashArgumentCompletions?.(before) !== false
+						: extractAtFilePrefix(before) === null && inCompletionContext(before, lines, line)));
 			this.#forceFiles = !regular;
 			if (regular && before.includes("/")) {
 				const result = commandName
@@ -2540,8 +2564,12 @@ export class Composer {
 			value.trimEnd() === open.prefix.trimEnd() &&
 			!item.hint?.replace(/\[[^\]]*]/g, "").includes("<");
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
-		if (open.revision !== this.#revision || item.disabled || (item.agentMention && insideQuotedFileReference(before)) ||
-			(enter && ((!open.chosen && (item.descriptionMatch || item.preserveInputOnSubmit)) || typedArg))) {
+		if (
+			open.revision !== this.#revision ||
+			item.disabled ||
+			(item.agentMention && insideQuotedFileReference(before)) ||
+			(enter && ((!open.chosen && (item.descriptionMatch || item.preserveInputOnSubmit)) || typedArg))
+		) {
 			this.#closeCompletion();
 			if (enter && !item.inlineAction) this.submit();
 			return;
@@ -2690,8 +2718,9 @@ export class Composer {
 			if (token === previous.prefix + insert) {
 				const query = token.toLowerCase();
 				const agents = provider.trySyncAgentMentionRows?.(at.lines, at.line, at.col);
-				const files = previous.items.filter(item =>
-					(agents === undefined || !item.agentMention) && subsequenceMatch(query, item.value.toLowerCase()),
+				const files = previous.items.filter(
+					item =>
+						(agents === undefined || !item.agentMention) && subsequenceMatch(query, item.value.toLowerCase()),
 				);
 				const items = agents?.length ? [...agents, ...files] : files;
 				if (items.length) this.#completion.set({ items, prefix: token, selected: 0, revision: this.#revision });
@@ -2708,9 +2737,18 @@ export class Composer {
 					const query = token.slice(1).toLowerCase();
 					// Never silently switch the selection between the last paint and Enter.
 					const item = previous.items[previous.selected];
-					if (item && (item.value.startsWith(SKILL_NAMESPACE) || item.value.startsWith(PROMPT_NAMESPACE)) &&
-						midPromptInlineTokenMatches(query, item.value, item.description)) {
-						this.#completion.set({ ...previous, items: [item], prefix: token, selected: 0, revision: this.#revision });
+					if (
+						item &&
+						(item.value.startsWith(SKILL_NAMESPACE) || item.value.startsWith(PROMPT_NAMESPACE)) &&
+						midPromptInlineTokenMatches(query, item.value, item.description)
+					) {
+						this.#completion.set({
+							...previous,
+							items: [item],
+							prefix: token,
+							selected: 0,
+							revision: this.#revision,
+						});
 					}
 				}
 			}
@@ -3421,7 +3459,8 @@ export class Composer {
 			};
 		});
 		const composerTerm = computed((): ComposerTerm => ({
-		imeSafeCursorTail: this.#imeSafeCursor() && this.#caret() === "terminal" && this.#cursor() === this.#text().length,
+			imeSafeCursorTail:
+				this.#imeSafeCursor() && this.#caret() === "terminal" && this.#cursor() === this.#text().length,
 			shape: this.#shape(),
 			...(this.#paddingX() !== undefined ? { paddingX: this.#paddingX() } : {}),
 			...(this.#status() ? { status: this.#status() } : {}),
@@ -3470,7 +3509,14 @@ export class Composer {
 			if (!s && this.#skipsAsk()) {
 				displayLocale();
 				return (
-					<row key="mode" role="omp.composer.mode" align="center" gap="xs" tone="warning" title={t("overlays.custom_editor.skips_questions")}>
+					<row
+						key="mode"
+						role="omp.composer.mode"
+						align="center"
+						gap="xs"
+						tone="warning"
+						title={t("overlays.custom_editor.skips_questions")}
+					>
 						<text key="label" spans={[{ s: "warning", t: t("overlays.custom_editor.skips_ask") }]} wrap="none" />
 					</row>
 				);

@@ -58,7 +58,12 @@ export function RawSseViewer(props: { readonly model: RawSseViewerModel }): JSXN
 					keys={["ctrl", "c"]}
 				/>
 				<spacer grow={1} />
-				<ActionButton id="close" label={t("tui.picker.close")} title={`${t("tui.picker.close")}  esc`} keys={["escape"]} />
+				<ActionButton
+					id="close"
+					label={t("tui.picker.close")}
+					title={`${t("tui.picker.close")}  esc`}
+					keys={["escape"]}
+				/>
 			</row>
 		</col>
 	);
@@ -75,12 +80,18 @@ export function RawSseMain(props: { readonly model: RawSseViewerModel }): JSXNod
 			{ s: "num", t: t("cli.commands.debug.raw_sse.record_count", { count: snapshot.records.length }) },
 		];
 		if (snapshot.droppedRecords > 0) {
-			stats.push({ s: "dim", t: " · " }, { s: "warning", t: t("cli.commands.debug.raw_sse.dropped_count", { count: snapshot.droppedRecords }) });
+			stats.push(
+				{ s: "dim", t: " · " },
+				{ s: "warning", t: t("cli.commands.debug.raw_sse.dropped_count", { count: snapshot.droppedRecords }) },
+			);
 		}
 		stats.push(
 			{ s: "dim", t: " · " },
 			snapshot.lastUpdatedAt
-				? { s: "muted", t: t("cli.commands.debug.raw_sse.last_time", { time: formatRawSseIsoTime(snapshot.lastUpdatedAt) }) }
+				? {
+						s: "muted",
+						t: t("cli.commands.debug.raw_sse.last_time", { time: formatRawSseIsoTime(snapshot.lastUpdatedAt) }),
+					}
 				: { s: "muted", t: t("cli.commands.debug.raw_sse.waiting") },
 		);
 		return (
@@ -96,11 +107,7 @@ export function RawSseMain(props: { readonly model: RawSseViewerModel }): JSXNod
 			return (
 				<col key="empty" role="omp.app.empty" gap="xs" align="center">
 					<text text={t("cli.commands.debug.raw_sse.empty_title")} role="omp.app.empty-title" />
-					<text
-						spans={[
-							{ s: "muted", t: t("cli.commands.debug.raw_sse.empty_detail") },
-						]}
-					/>
+					<text spans={[{ s: "muted", t: t("cli.commands.debug.raw_sse.empty_detail") }]} />
 				</col>
 			);
 		}
@@ -115,9 +122,16 @@ export function RawSseMain(props: { readonly model: RawSseViewerModel }): JSXNod
 		}
 		return <ansi key="stream" text={text} follow role="omp.debug.stream" max={{ h: 1 }} scroll={model.scroll} />;
 	};
-	return () => model.help()
-		? <col role="omp.menu.vim-help">{menuHelpLines("jk gg/G C-u d e y PgUp/PgDn").map(line => <text text={line} />)}</col>
-		: [head, body];
+	return () =>
+		model.help() ? (
+			<col role="omp.menu.vim-help">
+				{menuHelpLines("jk gg/G C-u d e y PgUp/PgDn").map(line => (
+					<text text={line} />
+				))}
+			</col>
+		) : (
+			[head, body]
+		);
 }
 
 /**

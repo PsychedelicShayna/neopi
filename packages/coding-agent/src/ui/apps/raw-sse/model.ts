@@ -124,7 +124,9 @@ export class RawSseViewerModel {
 		this.help.set(false);
 	}
 
-	leaveMenu(): void { this.dispose(); }
+	leaveMenu(): void {
+		this.dispose();
+	}
 
 	key(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
@@ -198,7 +200,9 @@ export class RawSseViewerModel {
 			this.#options.onStatus?.(text);
 		} catch (error) {
 			this.status.set({
-				text: t("cli.commands.debug.raw_sse.copy_failed", { message: error instanceof Error ? error.message : String(error) }),
+				text: t("cli.commands.debug.raw_sse.copy_failed", {
+					message: error instanceof Error ? error.message : String(error),
+				}),
 				failed: true,
 			});
 		}

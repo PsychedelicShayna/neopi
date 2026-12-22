@@ -101,7 +101,8 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
 	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
-		const imeSafeCursorTail = term.imeSafeCursorTail && shape.sideBorders && block.cursor?.row === i && i === fieldRows.length - 1;
+		const imeSafeCursorTail =
+			term.imeSafeCursorTail && shape.sideBorders && block.cursor?.row === i && i === fieldRows.length - 1;
 		let prompt = i === 0 ? gutter : " ".repeat(gutterWidth);
 		if (gutterOnly && block.cursor?.row === i && field) {
 			const look = (field.props() as EditorProps).term;

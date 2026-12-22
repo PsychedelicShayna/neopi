@@ -40,7 +40,12 @@ export interface ProfileAliasInstallResult {
 	reloadedWith: string;
 }
 
-const DEFAULT_ALIAS_COMMAND: ProfileAliasCommand = { display: APP_NAME, posix: APP_NAME, fish: APP_NAME, powerShell: APP_NAME };
+const DEFAULT_ALIAS_COMMAND: ProfileAliasCommand = {
+	display: APP_NAME,
+	posix: APP_NAME,
+	fish: APP_NAME,
+	powerShell: APP_NAME,
+};
 
 const ALIAS_NAME_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
 

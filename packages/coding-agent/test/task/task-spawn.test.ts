@@ -191,7 +191,10 @@ describe("task spawn routing", () => {
 					context: { rules: [{ selector: "anthropic/claude-haiku-5-5", limit: "invalid" }] },
 				}),
 			);
-			const { manager, tool } = await setup({}, { settings: await Settings.loadReadOnly({ cwd: dir, agentDir: dir }) });
+			const { manager, tool } = await setup(
+				{},
+				{ settings: await Settings.loadReadOnly({ cwd: dir, agentDir: dir }) },
+			);
 			const result = await tool.execute("tc-invalid-unmatched-rule", {
 				agent: "task",
 				name: "Unaffected",

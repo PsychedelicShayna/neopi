@@ -972,7 +972,9 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 									? observations => {
 											// A proxy's clock-aligned estimates are not authoritative broker samples.
 											meterObservations = observations.filter(
-												sample => sample.timeUncertaintyMs === undefined && !authPolicyFor(sample.binding.provider)?.deviceBound,
+												sample =>
+													sample.timeUncertaintyMs === undefined &&
+													!authPolicyFor(sample.binding.provider)?.deviceBound,
 											);
 										}
 									: undefined,

@@ -46,17 +46,22 @@ export interface ProtocolProbeProps {
 
 function imageLabel(protocol: ProbeCapabilities["images"]): string {
 	switch (protocol) {
-		case "kitty": return t("cli.commands.debug.terminal.kitty_graphics");
-		case "iterm2": return t("cli.commands.debug.terminal.iterm2_images");
-		case "sixel": return "Sixel";
-		default: return t("cli.commands.debug.terminal.graphics_fallback");
+		case "kitty":
+			return t("cli.commands.debug.terminal.kitty_graphics");
+		case "iterm2":
+			return t("cli.commands.debug.terminal.iterm2_images");
+		case "sixel":
+			return "Sixel";
+		default:
+			return t("cli.commands.debug.terminal.graphics_fallback");
 	}
 }
 const NOTIFY_LABELS = { osc99: "OSC 99 (kitty)", osc9: "OSC 9 (iTerm2/WezTerm)", bel: "BEL" } as const;
 
-const support = (on: boolean): TspSpan => on
-	? { s: "success", t: t("cli.commands.debug.protocol_probe.supported") }
-	: { s: "muted", t: t("cli.commands.debug.protocol_probe.unsupported") };
+const support = (on: boolean): TspSpan =>
+	on
+		? { s: "success", t: t("cli.commands.debug.protocol_probe.supported") }
+		: { s: "muted", t: t("cli.commands.debug.protocol_probe.unsupported") };
 
 /** The OSC 66 samples, each followed by the blank rows its scaled glyphs cover. */
 function sizedSamples(): string {
@@ -76,8 +81,12 @@ export function ProtocolProbe(props: ProtocolProbeProps): JSXNode {
 	const alt = `[Image: [${image.mimeType}] ${image.dimensions.widthPx}x${image.dimensions.heightPx}]`;
 	const link = (): { href?: string; actions?: { menu: string[] } } =>
 		props.linkImage && nativeRendering() ? openableImage(imageLinkTarget(blob)) : {};
-	const status = t("cli.commands.debug.protocol_probe.truecolor_status", { state: caps.trueColor ? t("cli.commands.debug.protocol_probe.on") : t("cli.commands.debug.protocol_probe.off") });
-	const [before, after] = t("cli.commands.debug.protocol_probe.truecolor", { swatch: " ".repeat(TRUECOLOR_CELLS) }).split("{status}");
+	const status = t("cli.commands.debug.protocol_probe.truecolor_status", {
+		state: caps.trueColor ? t("cli.commands.debug.protocol_probe.on") : t("cli.commands.debug.protocol_probe.off"),
+	});
+	const [before, after] = t("cli.commands.debug.protocol_probe.truecolor", {
+		swatch: " ".repeat(TRUECOLOR_CELLS),
+	}).split("{status}");
 	const styling: TspSpan[] = [
 		{ s: "muted", t: t("cli.commands.debug.protocol_probe.styling") },
 		{ t: "\n  " },
@@ -123,15 +132,16 @@ export function ProtocolProbe(props: ProtocolProbeProps): JSXNode {
 			<spacer size="sm" />
 			<text
 				wrap="word"
-				spans={[{ s: "muted", t: t("cli.commands.debug.protocol_probe.text_sizing") }, { t: " — " }, support(caps.textSizing)]}
+				spans={[
+					{ s: "muted", t: t("cli.commands.debug.protocol_probe.text_sizing") },
+					{ t: " — " },
+					support(caps.textSizing),
+				]}
 			/>
 			{caps.textSizing ? (
 				<ansi text={sizedSamples()} />
 			) : (
-				<text
-					wrap="word"
-					spans={[{ s: "dim", t: t("cli.commands.debug.protocol_probe.enable_text_sizing") }]}
-				/>
+				<text wrap="word" spans={[{ s: "dim", t: t("cli.commands.debug.protocol_probe.enable_text_sizing") }]} />
 			)}
 			<spacer size="sm" />
 			<text

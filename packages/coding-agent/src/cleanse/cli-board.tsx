@@ -66,7 +66,9 @@ export function createCleanseStatusBoard(
 		checkerFinished(check, durationMs) {
 			if (!board.interactive) {
 				const count = check.diagnostics.length;
-				board.log(`${count ? "●" : "✓"} ${check.label} ${checkerVerdict(count, "en")} · ${formatDuration(durationMs)}`);
+				board.log(
+					`${count ? "●" : "✓"} ${check.label} ${checkerVerdict(count, "en")} · ${formatDuration(durationMs)}`,
+				);
 				return;
 			}
 			run.checkerFinished(check, durationMs);

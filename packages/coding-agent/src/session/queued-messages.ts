@@ -5,7 +5,13 @@ import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { LiveDelegationDetails } from "../live/delegation-note";
 import type { RestoredQueuedMessage } from "./agent-session-types";
-import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
+import {
+	type CustomMessage,
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	readQueueChipText,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	type SkillPromptDetails,
+} from "./messages";
 import { isUserAuthoredMessage } from "./messages";
 
 function queuedTextContent(message: AgentMessage): string | undefined {
@@ -213,8 +219,11 @@ export function queueChipText(message: AgentMessage, rawText?: string): string {
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage, rawText?: string): RestoredQueuedMessage {
-	const original = liveOperatorText(message) ?? (message.role === "developer" && isUserAuthoredQueuedMessage(message) ? rawText : undefined);
-	if (original !== undefined) return { text: original, richText: legacyTextToRichText(original), images: queuedImageContent(message) };
+	const original =
+		liveOperatorText(message) ??
+		(message.role === "developer" && isUserAuthoredQueuedMessage(message) ? rawText : undefined);
+	if (original !== undefined)
+		return { text: original, richText: legacyTextToRichText(original), images: queuedImageContent(message) };
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
 	return { text, richText, images: queuedImageContent(message) };

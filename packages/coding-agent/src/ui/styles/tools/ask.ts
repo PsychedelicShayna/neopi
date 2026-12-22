@@ -57,17 +57,24 @@ function questionRows(theme: Theme, question: AskQuestionView, width: number): s
 	};
 	const note = (text: string) => answer(theme.fg("dim", " Note: "), text);
 	prose(" ", question.question, "text");
-	if (question.cancelled) lines.push(theme.fg("warning", ` ${theme.symbols.symbol("status.warning")} ${t("tools.ask.cancelled")}`));
+	if (question.cancelled)
+		lines.push(theme.fg("warning", ` ${theme.symbols.symbol("status.warning")} ${t("tools.ask.cancelled")}`));
 	else {
 		for (const choice of question.choices) {
-			const key = question.multi ? (choice.selected ? "checkbox.checked" : "checkbox.unchecked")
-				: (choice.selected ? "radio.selected" : "radio.unselected");
+			const key = question.multi
+				? choice.selected
+					? "checkbox.checked"
+					: "checkbox.unchecked"
+				: choice.selected
+					? "radio.selected"
+					: "radio.unselected";
 			const marker = theme.fg(choice.selected ? "success" : "dim", theme.symbols.symbol(key));
 			prose(` ${marker} `, choice.label, choice.selected ? "toolOutput" : "muted");
 			if (choice.description) prose(theme.fg("dim", "   ↳ "), choice.description, "dim");
 			for (const text of choice.notes) note(text);
 		}
-		if (question.custom !== undefined) answer(` ${theme.fg("success", theme.symbols.symbol("status.success"))} `, question.custom);
+		if (question.custom !== undefined)
+			answer(` ${theme.fg("success", theme.symbols.symbol("status.success"))} `, question.custom);
 		else if (question.otherNotes.length) lines.push(theme.fg("muted", ` ${t("tools.ask.other")}`));
 		for (const text of question.otherNotes) note(text);
 	}
@@ -81,15 +88,36 @@ function paintAsk(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	if (term?.questions || term?.redirect) {
 		const width = frameInner(cx.width);
-		const warning = !term.redirect && (!term.questions?.length || term.questions.every(row => row.cancelled) || term.questions.some(row => row.timedOut));
-		const glyph = term.redirect ? statusIcon(cx, "info") : warning ? statusIcon(cx, "warning") : theme.fg("accent", theme.symbols.symbol("tool.ask"));
-		const sections = term.redirect ? term.redirect.map(text => ({ lines: [...renderMarkdown(text, width, { theme })] }))
-			: term.questions?.length ? term.questions.map(row => ({ label: row.id === undefined ? undefined : `[${row.id}]`, lines: questionRows(theme, row, width) }))
-			: [{ lines: [theme.fg("error", t("tools.ask.no_question"))] }];
-		return { rows: frameRows(theme, cx.width, {
-			head: statusLine(theme, { glyph, title: "Ask", meta: term.redirect ? [t("tools.ask.chat_redirect")] : undefined }),
-			sections, border: "borderMuted", bg: outcomeBg(warning || term.redirect ? "warning" : term.pending ? "pending" : "success"),
-		}) };
+		const warning =
+			!term.redirect &&
+			(!term.questions?.length ||
+				term.questions.every(row => row.cancelled) ||
+				term.questions.some(row => row.timedOut));
+		const glyph = term.redirect
+			? statusIcon(cx, "info")
+			: warning
+				? statusIcon(cx, "warning")
+				: theme.fg("accent", theme.symbols.symbol("tool.ask"));
+		const sections = term.redirect
+			? term.redirect.map(text => ({ lines: [...renderMarkdown(text, width, { theme })] }))
+			: term.questions?.length
+				? term.questions.map(row => ({
+						label: row.id === undefined ? undefined : `[${row.id}]`,
+						lines: questionRows(theme, row, width),
+					}))
+				: [{ lines: [theme.fg("error", t("tools.ask.no_question"))] }];
+		return {
+			rows: frameRows(theme, cx.width, {
+				head: statusLine(theme, {
+					glyph,
+					title: "Ask",
+					meta: term.redirect ? [t("tools.ask.chat_redirect")] : undefined,
+				}),
+				sections,
+				border: "borderMuted",
+				bg: outcomeBg(warning || term.redirect ? "warning" : term.pending ? "pending" : "success"),
+			}),
+		};
 	}
 	if (term?.fallback !== undefined) {
 		const head = statusLine(theme, { glyph: statusIcon(cx, "warning"), title: "Ask" });

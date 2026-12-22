@@ -146,7 +146,7 @@ function usageBarContent(
 			if (fraction === undefined || !Number.isFinite(fraction))
 				return { label, value: t("status.usage.unavailable"), color: "dim" };
 			const percent = Math.round(fraction * 100);
-			const elapsed = Math.max(0, (input.facts.now) - report.fetchedAt);
+			const elapsed = Math.max(0, input.facts.now - report.fetchedAt);
 			const age = elapsed < 60_000 ? t("status.usage.now") : formatDuration(Math.floor(elapsed / 60_000) * 60_000);
 			return { label, value: `${percent}%`, color: quotaColor(percent), age };
 		}
@@ -176,11 +176,7 @@ export function parseUsageBarTemplate(template: string): readonly UsageBarTempla
  * percentage) drops the whitespace that only separated it, and the whole bar
  * dims, exactly as the built-in layout does.
  */
-function usageBarPieces(
-	id: string,
-	bar: UsageBarSelector,
-	input: SegInput,
-): { text: string; color?: string }[] {
+function usageBarPieces(id: string, bar: UsageBarSelector, input: SegInput): { text: string; color?: string }[] {
 	const { label, value, color, age } = usageBarContent(bar, input);
 	const stale = age === undefined;
 	const pieces: { text: string; color?: string }[] = [];
@@ -256,9 +252,12 @@ function liveMeterPieces(input: SegInput): { text: string; color?: string }[] | 
 
 function barView(input: SegInput, parts: { text: string; color?: string }[] | null): SegView | null {
 	if (!parts?.length) return null;
-	return view(input, parts.map(part => span(part.text, part.color)), parts.map(part => ({ t: part.text, s: part.color })));
+	return view(
+		input,
+		parts.map(part => span(part.text, part.color)),
+		parts.map(part => ({ t: part.text, s: part.color })),
+	);
 }
-
 
 /** Settings after the preset is applied. */
 export interface EffectiveStatusSettings extends StatusLineSettings {
@@ -510,7 +509,12 @@ function loopLimit(limit: NonNullable<StatusFacts["loop"]>["limit"], now: number
 	const hours = Math.floor(total / 3_600);
 	const minutes = Math.floor((total % 3_600) / 60);
 	const seconds = total % 60;
-	const time = hours > 0 ? `${hours}h${minutes > 0 ? `${minutes}m` : ""}` : minutes > 0 ? `${minutes}m${seconds > 0 ? `${seconds}s` : ""}` : `${seconds}s`;
+	const time =
+		hours > 0
+			? `${hours}h${minutes > 0 ? `${minutes}m` : ""}`
+			: minutes > 0
+				? `${minutes}m${seconds > 0 ? `${seconds}s` : ""}`
+				: `${seconds}s`;
 	return t("status.duration.left", { time });
 }
 
@@ -987,7 +991,9 @@ export function segmentView(
 			const muted = live.phase === "muted";
 			const color = LIVE_PHASE_COLORS[live.phase];
 			const label = live.destination === "primary" ? "" : live.destination;
-			const pieces: LookPiece[] = [{ icon: muted ? ["micMuted", "mic"] : "mic", s: color, space: label ? "after" : "none" }];
+			const pieces: LookPiece[] = [
+				{ icon: muted ? ["micMuted", "mic"] : "mic", s: color, space: label ? "after" : "none" },
+			];
 			if (label) pieces.push({ t: label, s: color });
 			return view(input, label ? [span(label, color)] : [], pieces, muted ? "micMuted" : "mic", toneOf(color));
 		}
@@ -997,7 +1003,8 @@ export function segmentView(
 			const status = facts.ircUnread;
 			if (!status || status.count <= 0) return null;
 			const configured = input.options.ircUnread?.templates?.[id];
-			const template = typeof configured === "string" && configured.trim() ? configured : DEFAULT_IRC_UNREAD_TEMPLATES[id];
+			const template =
+				typeof configured === "string" && configured.trim() ? configured : DEFAULT_IRC_UNREAD_TEMPLATES[id];
 			let text = "";
 			for (const part of parseBarTemplate(template, IRC_UNREAD_TEMPLATE_TOKENS)) {
 				text += "text" in part ? part.text : formatIrcUnread(status.count, part.token);
@@ -1146,7 +1153,12 @@ export function segmentView(
 			return view(
 				input,
 				[span(label, nativeAccent(input, "accent"))],
-				[{ t: t(collab.role === "host" ? "status.collab.ansi_host" : "status.collab.ansi_guest", { count }), s: lookAccent(input, "accent") }],
+				[
+					{
+						t: t(collab.role === "host" ? "status.collab.ansi_host" : "status.collab.ansi_guest", { count }),
+						s: lookAccent(input, "accent"),
+					},
+				],
 				"collab",
 			);
 		}

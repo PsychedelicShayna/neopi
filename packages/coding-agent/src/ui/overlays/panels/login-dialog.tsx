@@ -15,7 +15,15 @@
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
-import { type JSXNode, type KeyEvent, nativeRendering, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type JSXNode,
+	type KeyEvent,
+	nativeRendering,
+	type Signal,
+	signal,
+	type TextEdit,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../../styles/panels/login-dialog";
@@ -262,12 +270,20 @@ export class LoginDialogState {
 		this.#resetUndo();
 		this.field.set(field);
 		pieces.push({ kind: "spacer" }, { kind: "text", text: prompt.message, style: "text" });
-		if (prompt.placeholder) pieces.push({ kind: "text", text: t("overlaysModel.loginDialog.example", { example: prompt.placeholder }), style: "dim" });
+		if (prompt.placeholder)
+			pieces.push({
+				kind: "text",
+				text: t("overlaysModel.loginDialog.example", { example: prompt.placeholder }),
+				style: "dim",
+			});
 		pieces.push(
 			{ kind: "field", field },
 			{
 				kind: "text",
-				text: t("overlaysModel.loginDialog.hint.submit", { cancel: keyTitle(interrupt()), submit: bindingGlyph("tui.input.submit", "enter") }),
+				text: t("overlaysModel.loginDialog.hint.submit", {
+					cancel: keyTitle(interrupt()),
+					submit: bindingGlyph("tui.input.submit", "enter"),
+				}),
 				style: "dim",
 			},
 		);
@@ -301,9 +317,11 @@ export class LoginDialogState {
 	async copyLink(): Promise<void> {
 		const url = this.auth.peek()?.url;
 		if (!url || !this.copyAuthUrl) return;
-		try { await this.copyAuthUrl(url); }
-		catch (error) {
-			if (!this.signal.aborted) this.showProgress(t("overlaysModel.loginDialog.copyFailed", { message: String(error) }));
+		try {
+			await this.copyAuthUrl(url);
+		} catch (error) {
+			if (!this.signal.aborted)
+				this.showProgress(t("overlaysModel.loginDialog.copyFailed", { message: String(error) }));
 		}
 	}
 
@@ -359,7 +377,10 @@ export class LoginDialogState {
 		const value = field.text.peek();
 		const at = field.cursor.peek();
 		const clean = text.replace(/[\r\n]+/g, "");
-		this.#apply({ text: value.slice(0, at) + clean + value.slice(at), cursor: at + clean.length }, typed && /^\S$/u.test(clean));
+		this.#apply(
+			{ text: value.slice(0, at) + clean + value.slice(at), cursor: at + clean.length },
+			typed && /^\S$/u.test(clean),
+		);
 	}
 
 	key(key: KeyEvent): boolean {
@@ -375,7 +396,10 @@ export class LoginDialogState {
 			const line = { text: field.text.peek(), cursor: field.cursor.peek() };
 			if (kb.matches(key, "tui.editor.undo")) {
 				const before = this.#undo.undo(line);
-				if (before) { field.text.set(before.text); field.cursor.set(before.cursor); }
+				if (before) {
+					field.text.set(before.text);
+					field.cursor.set(before.cursor);
+				}
 				this.#wordEnd = -1;
 			} else {
 				const next = editLine(line, key);
@@ -396,8 +420,10 @@ function FieldNode(props: { readonly state: LoginDialogState; readonly field: Lo
 				placeholder={field.placeholder}
 				sendable={false}
 				text={() => (field.secret ? maskSecret(field.text()) : field.text())}
-				cursor={() => field.secret ? maskedCursor(field.text(), field.cursor()) : field.cursor()}
-				onEdit={edit => { if (state.field.peek() === field) state.edit(edit); }}
+				cursor={() => (field.secret ? maskedCursor(field.text(), field.cursor()) : field.cursor())}
+				onEdit={edit => {
+					if (state.field.peek() === field) state.edit(edit);
+				}}
 			/>
 			{() => {
 				const error = field.error();
@@ -547,7 +573,8 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 									),
 								);
 							});
-							if (auth && live === -1 && !field) status.push(<Live message={t("overlaysModel.loginDialog.browserWait")} nodeKey="browser" />);
+							if (auth && live === -1 && !field)
+								status.push(<Live message={t("overlaysModel.loginDialog.browserWait")} nodeKey="browser" />);
 							if (status.length > 0) {
 								body.push(
 									<col key="status" role="omp.login.status" gap="xs">

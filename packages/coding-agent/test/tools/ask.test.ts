@@ -117,11 +117,20 @@ function askNode(kind: "call" | "result", value: unknown, partial = false): UiNo
 	return createRoot(dispose => {
 		cleanups.push(dispose);
 		const state = { expanded: true, isPartial: partial, argsComplete: !partial, executionStarted: kind === "result" };
-		const view = kind === "call" ? askPresenter.call!(value as Parameters<NonNullable<typeof askPresenter.call>>[0], state)
-			: askPresenter.result!(value as ToolResult<AskDetails>, state);
+		const view =
+			kind === "call"
+				? askPresenter.call!(value as Parameters<NonNullable<typeof askPresenter.call>>[0], state)
+				: askPresenter.result!(value as ToolResult<AskDetails>, state);
 		const children = resolveChildren(() => view?.body)();
-		const props = toolNodeProps({ name: "ask", label: "Ask", view, status: kind === "call" ? "pending" : "done",
-			expanded: true, hasBody: children.length > 0, args: kind === "call" ? value : undefined });
+		const props = toolNodeProps({
+			name: "ask",
+			label: "Ask",
+			view,
+			status: kind === "call" ? "pending" : "done",
+			expanded: true,
+			hasBody: children.length > 0,
+			args: kind === "call" ? value : undefined,
+		});
 		const node = jsx("tool", { ...props, children: [...children] });
 		if (!isUiNode(node)) throw new Error("Expected Ask tool node");
 		return node;
@@ -306,13 +315,17 @@ describe("AskTool item notes", () => {
 						.mockResolvedValueOnce("Second caveat")
 						.mockResolvedValueOnce("Why not B")
 						.mockResolvedValueOnce("Why not C");
-					const model = new AskDialogModel(questions, {
-						onSubmit: result => {
-							submitted = result;
+					const model = new AskDialogModel(
+						questions,
+						{
+							onSubmit: result => {
+								submitted = result;
+							},
+							onCancel: vi.fn(),
+							onPrompt,
 						},
-						onCancel: vi.fn(),
-						onPrompt,
-					}, { terminalRows: () => 40 });
+						{ terminalRows: () => 40 },
+					);
 					const dialog = mountLayer(() => AskDialog({ model }), { columns: 100 });
 					cleanups.push(() => dialog.dispose());
 					const visible = dialog.text();
@@ -815,20 +828,19 @@ describe("AskTool option descriptions", () => {
 	});
 
 	it("renders descriptions under labels in ask call previews", async () => {
-		const rendered = askNode("call",
-			{
-				question: "How should authentication continue?",
-				options: [
-					{
-						label: "Use local credentials",
-						description: "Authenticate with provider keys already configured under ~/.omp.",
-					},
-					{
-						label: "Set up in terminal",
-						description: "Launch the terminal setup flow to add credentials before continuing.",
-					},
-				],
-			});
+		const rendered = askNode("call", {
+			question: "How should authentication continue?",
+			options: [
+				{
+					label: "Use local credentials",
+					description: "Authenticate with provider keys already configured under ~/.omp.",
+				},
+				{
+					label: "Set up in terminal",
+					description: "Launch the terminal setup flow to add credentials before continuing.",
+				},
+			],
+		});
 		const renderedLines = paintAsk(rendered, 120).split("\n");
 		const labelLine = renderedLines.findIndex(line => line.includes("Use local credentials"));
 		const descriptionLine = renderedLines.findIndex(line =>
@@ -1590,16 +1602,18 @@ describe("AskTool multi-question navigation", () => {
 
 describe("AskTool option markers", () => {
 	it("renders single-choice call options with circular radio markers, not checkboxes", async () => {
-		const rendered = askNode("call",
-			{ question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] });
+		const rendered = askNode("call", { question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] });
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain(currentTheme().symbols.symbol("radio.unselected"));
 		expect(text).not.toContain(currentTheme().symbols.symbol("checkbox.unchecked"));
 	});
 
 	it("renders multi-select call options with rectangular checkbox markers, not radios", async () => {
-		const rendered = askNode("call",
-			{ question: "Pick many", options: [{ label: "Alpha" }, { label: "Beta" }], multi: true });
+		const rendered = askNode("call", {
+			question: "Pick many",
+			options: [{ label: "Alpha" }, { label: "Beta" }],
+			multi: true,
+		});
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain(currentTheme().symbols.symbol("checkbox.unchecked"));
 		expect(text).not.toContain(currentTheme().symbols.symbol("radio.unselected"));
@@ -1618,8 +1632,11 @@ describe("AskTool option markers", () => {
 			{ label: "Swift" },
 			{ label: "Haskell" },
 		];
-		const renderedCall = askNode("call",
-			{ questions: [{ id: "fav_lang", question: "Which programming language?", options }] }, true);
+		const renderedCall = askNode(
+			"call",
+			{ questions: [{ id: "fav_lang", question: "Which programming language?", options }] },
+			true,
+		);
 
 		const firstCall = paintAsk(renderedCall, 120);
 		const secondCall = paintAsk(renderedCall, 120);
@@ -1627,21 +1644,20 @@ describe("AskTool option markers", () => {
 		expect(secondCall.match(/TypeScript/g)?.length).toBe(1);
 		expect(secondCall.match(/Haskell/g)?.length).toBe(1);
 
-		const renderedResult = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					results: [
-						{
-							id: "fav_lang",
-							question: "Which programming language?",
-							options: options.map(option => option.label),
-							multi: false,
-							selectedOptions: ["Python"],
-						},
-					],
-				},
-			});
+		const renderedResult = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				results: [
+					{
+						id: "fav_lang",
+						question: "Which programming language?",
+						options: options.map(option => option.label),
+						multi: false,
+						selectedOptions: ["Python"],
+					},
+				],
+			},
+		});
 		const firstResult = paintAsk(renderedResult, 120);
 		const secondResult = paintAsk(renderedResult, 120);
 		expect(secondResult).toBe(firstResult);
@@ -1654,45 +1670,44 @@ describe("AskTool option markers", () => {
 		// the SAME array on every render of identical text at identical width.
 		// Appending option rows in place would poison that cached entry, so a
 		// second render of the component would duplicate the options.
-		const renderedCall = askNode("call",
-			{ question: "Which **language** do you prefer?", options: [{ label: "OptionDupCanary" }] });
+		const renderedCall = askNode("call", {
+			question: "Which **language** do you prefer?",
+			options: [{ label: "OptionDupCanary" }],
+		});
 		const first = paintAsk(renderedCall, 120);
 		const second = paintAsk(renderedCall, 120);
 		expect(second).toBe(first);
 		expect(second.match(/OptionDupCanary/g)?.length).toBe(1);
 
-		const renderedResult = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					question: "Which **language** do you prefer?",
-					multi: false,
-					options: ["OptionDupCanary"],
-					selectedOptions: ["OptionDupCanary"],
-				},
-			});
+		const renderedResult = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				question: "Which **language** do you prefer?",
+				multi: false,
+				options: ["OptionDupCanary"],
+				selectedOptions: ["OptionDupCanary"],
+			},
+		});
 		const firstResult = paintAsk(renderedResult, 120);
 		const secondResult = paintAsk(renderedResult, 120);
 		expect(secondResult).toBe(firstResult);
 		expect(secondResult.match(/OptionDupCanary/g)?.length).toBe(1);
 	});
 	it("renders single-choice result selection with a filled radio marker", async () => {
-		const rendered = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: { question: "Pick one", multi: false, selectedOptions: ["Alpha"] },
-			});
+		const rendered = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: { question: "Pick one", multi: false, selectedOptions: ["Alpha"] },
+		});
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain(currentTheme().symbols.symbol("radio.selected"));
 		expect(text).not.toContain(currentTheme().symbols.symbol("checkbox.checked"));
 	});
 
 	it("renders multi-select result selections with checkbox markers", async () => {
-		const rendered = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: { question: "Pick many", multi: true, selectedOptions: ["Alpha", "Beta"] },
-			});
+		const rendered = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: { question: "Pick many", multi: true, selectedOptions: ["Alpha", "Beta"] },
+		});
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain(currentTheme().symbols.symbol("checkbox.checked"));
 		expect(text).not.toContain(currentTheme().symbols.symbol("radio.selected"));
@@ -1706,8 +1721,7 @@ describe("Ask presenter malformed call args", () => {
 		const doubleEncoded = JSON.stringify([
 			{ id: "q1", question: "Pick one", options: [{ label: "Alpha" }, { label: "Beta" }] },
 		]);
-		const rendered = askNode("call",
-			{ questions: doubleEncoded } as never);
+		const rendered = askNode("call", { questions: doubleEncoded } as never);
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[q1]");
 		expect(text).toContain("Pick one");
@@ -1716,22 +1730,24 @@ describe("Ask presenter malformed call args", () => {
 
 	it("falls back to the error frame for unparseable questions without throwing", async () => {
 		for (const questions of ["[{trunc", 42, { 0: { id: "x" } }]) {
-			const rendered = askNode("call",
-				{ questions } as never, true);
+			const rendered = askNode("call", { questions } as never, true);
 			const text = paintAsk(rendered, 120);
 			expect(text).toContain("No question provided");
 		}
 	});
 
 	it("drops malformed question entries and option items while keeping valid ones", async () => {
-		const rendered = askNode("call",
+		const rendered = askNode(
+			"call",
 			{
 				questions: [
 					null,
 					"garbage",
 					{ id: "ok", question: "Real question", options: ["BareString", { label: "Proper" }, { nope: 1 }, 7] },
 				],
-			} as never, true);
+			} as never,
+			true,
+		);
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[ok]");
 		expect(text).toContain("Real question");
@@ -2281,17 +2297,19 @@ describe("AskTool carriage-return sanitization", () => {
 	});
 
 	it("sanitizes carriage returns in legacy question text and transcript question ids", async () => {
-		const rendered = askNode("call",
+		const rendered = askNode(
+			"call",
 			{
 				questions: [{ id: "q\r\r3a", question: "Q3\r\rA?", options: [{ label: "Alpha" }] }],
-			} as never, true);
+			} as never,
+			true,
+		);
 		const text = paintAsk(rendered, 120);
 		expect(text).toContain("[q 3a]");
 		expect(text).toContain("Q3 A?");
 		expect(text).not.toContain("\r");
 
-		const legacy = askNode("call",
-			{ question: "Idle\r\rloop?", options: [{ label: "Alpha" }] });
+		const legacy = askNode("call", { question: "Idle\r\rloop?", options: [{ label: "Alpha" }] });
 		const legacyText = paintAsk(legacy, 120);
 		expect(legacyText).toContain("Idle loop?");
 		expect(legacyText).not.toContain("\r");
@@ -2317,21 +2335,20 @@ describe("AskTool carriage-return sanitization", () => {
 
 	it("sanitizes persisted result details so pre-fix transcripts render as prose", async () => {
 		// Multi-part branch: `\r`-laden id/question/labels flow into section labels and Markdown.
-		const multi = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					results: [
-						{
-							id: "q\r\r3a",
-							question: "Q3\r\rA?",
-							options: ["Abort\r\rlog", "Continue\r\ranyway"],
-							multi: false,
-							selectedOptions: ["Abort\r\rlog"],
-						},
-					],
-				},
-			});
+		const multi = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				results: [
+					{
+						id: "q\r\r3a",
+						question: "Q3\r\rA?",
+						options: ["Abort\r\rlog", "Continue\r\ranyway"],
+						multi: false,
+						selectedOptions: ["Abort\r\rlog"],
+					},
+				],
+			},
+		});
 		const multiText = paintAsk(multi, 120);
 		expect(multiText).toContain("[q 3a]");
 		expect(multiText).toContain("Q3 A?");
@@ -2339,28 +2356,26 @@ describe("AskTool carriage-return sanitization", () => {
 		expect(multiText).not.toContain("\r");
 
 		// Single-question branch plus user-authored echo fields.
-		const single = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					question: "Idle\r\rloop?",
-					options: ["Alpha"],
-					multi: false,
-					selectedOptions: ["Alpha"],
-					notes: [{ option: "Alpha", note: "a\r\rnote" }],
-				},
-			});
+		const single = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				question: "Idle\r\rloop?",
+				options: ["Alpha"],
+				multi: false,
+				selectedOptions: ["Alpha"],
+				notes: [{ option: "Alpha", note: "a\r\rnote" }],
+			},
+		});
 		const singleText = paintAsk(single, 120);
 		expect(singleText).toContain("Idle loop?");
 		expect(singleText).toContain("a note");
 		expect(singleText).not.toContain("\r");
 
 		// Chat-redirect branch.
-		const chat = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: { chatRedirect: true, questions: ["Chat\r\rabout?"] },
-			});
+		const chat = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: { chatRedirect: true, questions: ["Chat\r\rabout?"] },
+		});
 		const chatText = paintAsk(chat, 120);
 		expect(chatText).toContain("Chat about?");
 		expect(chatText).not.toContain("\r");
@@ -2381,21 +2396,20 @@ describe("AskTool carriage-return sanitization", () => {
 		// Pre-fix persisted result: distinct raw options merged by
 		// sanitization, only the second selected. Label matching would mark
 		// both rows; resolving against the raw labels keeps the marker right.
-		const rendered = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					results: [
-						{
-							id: "q1",
-							question: "Retry?",
-							options: ["Retry\rnow", "Retry now"],
-							multi: true,
-							selectedOptions: ["Retry now"],
-						},
-					],
-				},
-			});
+		const rendered = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				results: [
+					{
+						id: "q1",
+						question: "Retry?",
+						options: ["Retry\rnow", "Retry now"],
+						multi: true,
+						selectedOptions: ["Retry now"],
+					},
+				],
+			},
+		});
 		const text = paintAsk(rendered, 120);
 		expect(text).not.toContain("\r");
 		const rows = text.split("\n").filter(line => line.includes("Retry now"));
@@ -2409,21 +2423,20 @@ describe("AskTool carriage-return sanitization", () => {
 		// Before the duplicate-label guard, `options: ["A", "A"]` could record
 		// both rows selected. Each occurrence must consume a distinct index
 		// or replay unmarks history the old renderer showed as checked.
-		const rendered = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					results: [
-						{
-							id: "q1",
-							question: "Pick?",
-							options: ["A", "A"],
-							multi: true,
-							selectedOptions: ["A", "A"],
-						},
-					],
-				},
-			});
+		const rendered = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				results: [
+					{
+						id: "q1",
+						question: "Pick?",
+						options: ["A", "A"],
+						multi: true,
+						selectedOptions: ["A", "A"],
+					},
+				],
+			},
+		});
 		const text = paintAsk(rendered, 120);
 		const checked = currentTheme().symbols.symbol("checkbox.checked");
 		const unchecked = currentTheme().symbols.symbol("checkbox.unchecked");
@@ -2458,21 +2471,20 @@ describe("AskTool carriage-return sanitization", () => {
 		// The legacy selector recorded one occurrence for duplicate rows it
 		// marked together; the old label-keyed renderer showed both checked,
 		// so replay must too — not just the first index.
-		const rendered = askNode("result",
-			{
-				content: [{ type: "text", text: "" }],
-				details: {
-					results: [
-						{
-							id: "q1",
-							question: "Pick?",
-							options: ["A", "A"],
-							multi: true,
-							selectedOptions: ["A"],
-						},
-					],
-				},
-			});
+		const rendered = askNode("result", {
+			content: [{ type: "text", text: "" }],
+			details: {
+				results: [
+					{
+						id: "q1",
+						question: "Pick?",
+						options: ["A", "A"],
+						multi: true,
+						selectedOptions: ["A"],
+					},
+				],
+			},
+		});
 		const text = paintAsk(rendered, 120);
 		const checked = currentTheme().symbols.symbol("checkbox.checked");
 		const unchecked = currentTheme().symbols.symbol("checkbox.unchecked");
@@ -2578,7 +2590,10 @@ describe("AskTool carriage-return sanitization", () => {
 				{
 					id: "q1",
 					question: "Q?",
-					options: [{ label: `${currentTheme().symbols.symbol("status.success")}\rDone selecting` }, { label: "Other" }],
+					options: [
+						{ label: `${currentTheme().symbols.symbol("status.success")}\rDone selecting` },
+						{ label: "Other" },
+					],
 					multi: true,
 				},
 			],

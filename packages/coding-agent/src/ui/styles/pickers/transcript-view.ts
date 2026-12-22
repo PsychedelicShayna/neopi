@@ -51,7 +51,13 @@ const OUTLINE_CONTEXT = 1;
  * cells in, the outlined item's blocks boxed in `color` instead (`┆ block ┆`,
  * the box spanning the lane) with its trailing blank rows under the box.
  */
-export function laneRows(cx: PaintContext, items: readonly LaneItem[], width: number, color: string, measure?: (start: number, end: number) => void): Lane {
+export function laneRows(
+	cx: PaintContext,
+	items: readonly LaneItem[],
+	width: number,
+	color: string,
+	measure?: (start: number, end: number) => void,
+): Lane {
 	const theme = cx.theme;
 	const inner = Math.max(1, width - 4);
 	const rows: string[] = [];
@@ -110,8 +116,13 @@ function bodyWindow(node: UiNode, cx: PaintContext, body: Lane, width: number, h
 	}));
 	const last = drawn.peek();
 	const delta = body.offset ? body.offset - (last.offset ?? 0) : 0;
-	let start = (body.top !== undefined && body.top !== last.offset ? body.top : last.start) + wheel - last.wheel + delta;
-	if (body.outline && body.top === undefined && (body.offset === undefined || (!body.offset && wheel === last.wheel))) {
+	let start =
+		(body.top !== undefined && body.top !== last.offset ? body.top : last.start) + wheel - last.wheel + delta;
+	if (
+		body.outline &&
+		body.top === undefined &&
+		(body.offset === undefined || (!body.offset && wheel === last.wheel))
+	) {
 		const [top, bottom] = body.outline;
 		const tail = bottom - height;
 		if (top < tail) {

@@ -1,4 +1,4 @@
-import {signal,type KeyEvent } from "@oh-my-pi/pi-tui";
+import { signal, type KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TspScrollBy } from "@oh-my-pi/pi-wire";
 import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
 
@@ -85,7 +85,7 @@ export class MenuKeyReader {
 		const prefixed = this.#pendingG;
 		this.#pendingG = false;
 		const vim = getMenuSearchVimMode();
-		if (vim && (data.id === "g")) {
+		if (vim && data.id === "g") {
 			if (prefixed) return { kind: "boundary", edge: "first" };
 			this.#pendingG = true;
 			return "pending";
@@ -93,16 +93,16 @@ export class MenuKeyReader {
 		const kb = this.#keybindings ?? getKeybindings();
 		if (kb.matches(data, "tui.select.cancel")) return { kind: "cancel" };
 		if (kb.matches(data, "tui.select.confirm")) return { kind: "confirm" };
-		if ((vim && (data.id === "shift+g")) || kb.matches(data, "tui.select.last"))
+		if ((vim && data.id === "shift+g") || kb.matches(data, "tui.select.last"))
 			return { kind: "boundary", edge: "last" };
 		if (kb.matches(data, "tui.select.first")) return { kind: "boundary", edge: "first" };
-		if (kb.matches(data, "tui.select.up") || (vim && ((data.id === "k") || (data.id === "shift+k"))))
+		if (kb.matches(data, "tui.select.up") || (vim && (data.id === "k" || data.id === "shift+k")))
 			return { kind: "move", delta: -1 };
-		if (kb.matches(data, "tui.select.down") || (vim && ((data.id === "j") || (data.id === "shift+j"))))
+		if (kb.matches(data, "tui.select.down") || (vim && (data.id === "j" || data.id === "shift+j")))
 			return { kind: "move", delta: 1 };
-		if (kb.matches(data, "tui.select.left") || (vim && ((data.id === "h") || (data.id === "shift+h"))))
+		if (kb.matches(data, "tui.select.left") || (vim && (data.id === "h" || data.id === "shift+h")))
 			return { kind: "horizontal", delta: -1 };
-		if (kb.matches(data, "tui.select.right") || (vim && ((data.id === "l") || (data.id === "shift+l"))))
+		if (kb.matches(data, "tui.select.right") || (vim && (data.id === "l" || data.id === "shift+l")))
 			return { kind: "horizontal", delta: 1 };
 		if ((vim || data.id !== "ctrl+u") && kb.matches(data, "tui.select.halfPageUp"))
 			return { kind: "halfPage", delta: -1 };

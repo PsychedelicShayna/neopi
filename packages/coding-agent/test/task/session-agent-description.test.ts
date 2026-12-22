@@ -19,7 +19,11 @@ const tagged = (name: string, selector: string): AgentDefinition => ({
 
 const DISCOVERED: AgentDefinition[] = [{ name: "task", description: "General", systemPrompt: "", source: "bundled" }];
 
-function createSession(getSessionAgents: () => AgentDefinition[], advertisedSessionAgents?: () => AgentDefinition[], cwd = "/tmp/omp-session-agent-description") {
+function createSession(
+	getSessionAgents: () => AgentDefinition[],
+	advertisedSessionAgents?: () => AgentDefinition[],
+	cwd = "/tmp/omp-session-agent-description",
+) {
 	const session = {
 		cwd,
 		hasUI: false,

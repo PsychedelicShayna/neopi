@@ -76,7 +76,9 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 	const badge = facts.subagents > 0;
 	// Tern owns a separate context meter. The terminal may request one flexible
 	// segment in either group; the two groups share a single allocation.
-	const bar = !nativeRendering() && (effective.leftSegments.includes("context_bar") || effective.rightSegments.includes("context_bar"));
+	const bar =
+		!nativeRendering() &&
+		(effective.leftSegments.includes("context_bar") || effective.rightSegments.includes("context_bar"));
 	let added = false;
 	const collect = (ids: readonly StatusLineSegmentId[]) =>
 		ids.flatMap<{ id: StatusLineSegmentId; view: SegView }>(id => {
@@ -99,7 +101,13 @@ export function statusSegs(settings: StatusLineSettings, facts: StatusFacts): St
 				};
 				return [{ id, view }];
 			}
-			if (bar && effective.contextLine === "embedded" && facts.context.window > 0 && (id === "context_pct" || id === "context_total")) return [];
+			if (
+				bar &&
+				effective.contextLine === "embedded" &&
+				facts.context.window > 0 &&
+				(id === "context_pct" || id === "context_total")
+			)
+				return [];
 			const segView = segmentView(id, facts, effective);
 			return segView ? [{ id, view: segView }] : [];
 		});

@@ -262,7 +262,12 @@ const RESUME_FLAG: OptionalFlagConfig = { set: setResume, rejectEmpty: true };
 
 /** Optional-value flags. */
 export const OPTIONAL_FLAGS: Record<string, OptionalFlagConfig> = {
-	"--chat": { set: (result, value) => { result.chat = value ?? true; }, rejectEmpty: true },
+	"--chat": {
+		set: (result, value) => {
+			result.chat = value ?? true;
+		},
+		rejectEmpty: true,
+	},
 	"--resume": RESUME_FLAG,
 	"-r": RESUME_FLAG,
 	"--session": RESUME_FLAG,

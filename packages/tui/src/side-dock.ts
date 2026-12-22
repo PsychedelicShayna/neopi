@@ -3,7 +3,10 @@ import type { UiNode } from "./node";
 export interface SideDock {
 	readonly node: UiNode;
 	readonly side: "left" | "right";
-	readonly width: { readonly min: number; readonly max?: number } & ({ readonly fixed: number } | { readonly ratio: number });
+	readonly width: { readonly min: number; readonly max?: number } & (
+		| { readonly fixed: number }
+		| { readonly ratio: number }
+	);
 	readonly splitAt: number;
 	readonly chatMinWidth: number;
 }
@@ -17,5 +20,11 @@ export function measureSideDock(dock: Omit<SideDock, "node">, columns: number) {
 	const panelWidth = Math.min(available, width.max ?? available, Math.max(width.min, wanted));
 	const chatWidth = columns - 3 - panelWidth;
 	const divider = side === "left" ? panelWidth : chatWidth;
-	return { panelWidth, chatWidth, divider, chatLeft: side === "left" ? divider + 3 : 0, panelLeft: side === "left" ? 0 : divider + 3 };
+	return {
+		panelWidth,
+		chatWidth,
+		divider,
+		chatLeft: side === "left" ? divider + 3 : 0,
+		panelLeft: side === "left" ? 0 : divider + 3,
+	};
 }

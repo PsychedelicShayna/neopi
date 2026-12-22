@@ -5671,8 +5671,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				model: getActiveModelString(),
 				activeModel: agent?.state.model ?? model,
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
-				personality: agentKind === "sub" || options.printMode === true ? "none" : isBuiltinPersonality(selectedPersonality) ? selectedPersonality : "default",
-				customPersonalityPrompt: personalityPreview ?? (agentKind === "sub" || options.printMode === true ? undefined : cfgCustomPersonalities.get(settings)[selectedPersonality]),
+				personality:
+					agentKind === "sub" || options.printMode === true
+						? "none"
+						: isBuiltinPersonality(selectedPersonality)
+							? selectedPersonality
+							: "default",
+				customPersonalityPrompt:
+					personalityPreview ??
+					(agentKind === "sub" || options.printMode === true
+						? undefined
+						: cfgCustomPersonalities.get(settings)[selectedPersonality]),
 				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
@@ -6025,7 +6034,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cfgImagesEvictionStep.get(settings),
 					evictedImages,
 				);
-				transformed = injectWorkContracts(transformed, transformModel, sessionManager, agent.tokenizer, secrets.obfuscator);
+				transformed = injectWorkContracts(
+					transformed,
+					transformModel,
+					sessionManager,
+					agent.tokenizer,
+					secrets.obfuscator,
+				);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
@@ -6610,7 +6625,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				return advisorAvailableToolNames;
 			},
-			create: (granted, slug = "") => createToolSlate(granted, Object.freeze({ ...advisorAgent, id: advisorAgentId(resolvedAgentId, slug) })),
+			create: (granted, slug = "") =>
+				createToolSlate(granted, Object.freeze({ ...advisorAgent, id: advisorAgentId(resolvedAgentId, slug) })),
 		};
 		const createToolSlate = (granted: ReadonlySet<string>, agent: ExtensionAgentIdentity): AdvisorToolSlate => {
 			const {

@@ -80,14 +80,14 @@ describe("nanogpt model limits mapping", () => {
 
 	it("preserves explicit detailed availability facts without inferring from omission", async () => {
 		const models = await discover([
-				{
-					id: "openai/gpt-5.4-mini",
-					available: false,
-					subscription: { included: false },
-					unavailable_reason: "tee_verification",
-				},
-				{ id: "google/gemini-4-argon", available: true, subscription: { included: true } },
-				{ id: "qwen/qwen4-max", available: "false", subscription: { included: 0 } },
+			{
+				id: "openai/gpt-5.4-mini",
+				available: false,
+				subscription: { included: false },
+				unavailable_reason: "tee_verification",
+			},
+			{ id: "google/gemini-4-argon", available: true, subscription: { included: true } },
+			{ id: "qwen/qwen4-max", available: "false", subscription: { included: 0 } },
 		]);
 		const facts = new Map(Array.from(models, ([id, model]) => [id, model.catalogAvailability]));
 		expect(facts.get("openai/gpt-5.4-mini")).toEqual({

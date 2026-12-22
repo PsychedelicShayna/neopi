@@ -1,6 +1,6 @@
-import {IrcClientComponent} from "../components/irc-client";
-import type {IrcClientOpenRequest,OperatorIrcClient} from "../../irc/operator";
-import {cfgIrcViewerEnabled} from "../../irc/settings";
+import { IrcClientComponent } from "../components/irc-client";
+import type { IrcClientOpenRequest, OperatorIrcClient } from "../../irc/operator";
+import { cfgIrcViewerEnabled } from "../../irc/settings";
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { trackMountedDialog } from "../../control/dialogs";
 import { cfgControlSecretInput } from "../../control/settings";
@@ -47,7 +47,12 @@ import {
 	sessionModelPresetInEffect,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
-import { formatModelStringWithRouting, resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	resolveAdvisorRoleSelection,
+	resolveModelOverride,
+	resolveModelRoleValue,
+} from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo, setRoleDescription } from "../../config/model-roles";
@@ -214,9 +219,21 @@ import {
 
 import { cfgAdvisorSyncBacklog } from "../../advisor/settings";
 import { cfgBranchSummaryEnabled, cfgCompactionThresholdTokens } from "../../session/context-settings";
-import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage, cfgModelsDefaultScope, cfgSessionModelPicker } from "../../config/model-settings";
+import {
+	cfgCycleOrder,
+	cfgDisabledProviders,
+	cfgModelRoleStorage,
+	cfgModelsDefaultScope,
+	cfgSessionModelPicker,
+} from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
-import { cfgDisplayAdvisorCollapsedLines, cfgTerminalShowImages, cfgSettingsDefaultScope, cfgTreeFilterMode, cfgTuiVimMode } from "../settings";
+import {
+	cfgDisplayAdvisorCollapsedLines,
+	cfgTerminalShowImages,
+	cfgSettingsDefaultScope,
+	cfgTreeFilterMode,
+	cfgTuiVimMode,
+} from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -414,7 +431,17 @@ export class SelectorController {
 	 * focuses it instead of stacking another menu on top.
 	 */
 	#openMenus = new Map<MenuKind, OpenMenu>();
-	readonly #menuHistory = new MenuHistory<MenuKind | `agents-dashboard:${string}` | `agent-hub:${string}` | `advisor-config:${string}` | `settings:${string}` | `tree-selector:${string}` | "copy-blocks" | "conversation", { reopen: () => void }>("conversation");
+	readonly #menuHistory = new MenuHistory<
+		| MenuKind
+		| `agents-dashboard:${string}`
+		| `agent-hub:${string}`
+		| `advisor-config:${string}`
+		| `settings:${string}`
+		| `tree-selector:${string}`
+		| "copy-blocks"
+		| "conversation",
+		{ reopen: () => void }
+	>("conversation");
 	#navigatingHistory = false;
 	#authorMemory?: { sessionId: string; overrides: AuthorOverrideMemory };
 	/** The open agent hub's handle (deep links into the open hub). */
@@ -559,7 +586,10 @@ export class SelectorController {
 		const menu = this.#claimMenu(kind, reopen);
 		return {
 			attach: handle => {
-				if (this.#openMenus.get(kind) !== menu) { handle.close(); return; }
+				if (this.#openMenus.get(kind) !== menu) {
+					handle.close();
+					return;
+				}
 				menu.handle = handle;
 			},
 			close: () => {
@@ -590,8 +620,10 @@ export class SelectorController {
 	navigateMenuHistory(direction: -1 | 1): boolean {
 		if (this.ctx.shell.focused() === this.ctx.composer.field && this.ctx.composer.completing()) return true;
 		const top = this.ctx.shell.overlays.top();
-		if ([...this.#openMenus.values()].some(menu => menu.blocksHistory?.()) ||
-			(top && ![...this.#openMenus.values()].some(menu => menu.handle === top))) {
+		if (
+			[...this.#openMenus.values()].some(menu => menu.blocksHistory?.()) ||
+			(top && ![...this.#openMenus.values()].some(menu => menu.handle === top))
+		) {
 			this.ctx.showStatus(t("overlaysModel.controller.menu.finish_prompt"));
 			return true;
 		}
@@ -744,7 +776,10 @@ export class SelectorController {
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
-								settings: createSettingsHost(this.ctx.settings, initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings)),
+								settings: createSettingsHost(
+									this.ctx.settings,
+									initialScope ?? cfgSettingsDefaultScope.get(this.ctx.settings),
+								),
 								vim: cfgTuiVimMode.get(this.ctx.settings),
 								terminalRows: () => this.ctx.shell.size().rows,
 								plugins: createPluginSettingsHost(getProjectDir()),
@@ -780,33 +815,61 @@ export class SelectorController {
 								onStatusLinePreview: preview => this.ctx.statusLine.previewSettings(statusLinePreview(preview)),
 								getStatusLinePreview: () => this.#statusLinePreviewSpans(),
 								describeStatusLinePreview: () => this.#statusLinePreviewView(),
-								onPendingPluginWrite: delta => { pluginWrites += delta; },
-								onHistoryGuard: guard => { blocked = guard; },
-								onDetails: (title, content) => {
-									const sheet = this.ctx.shell.overlays.show(() => reportSheetView(reportPanelView({
-										title, body: reportTextView(content), closeKey: actionKey("tui.select.cancel"),
-										maxRows: () => this.ctx.shell.size().rows, onClose: () => sheet.close(),
-									}), { page: !this.ctx.shell.native(), head: title, onKey: key => {
-										if (key.id !== "f2" || key.kind !== "press") return false;
-										sheet.close(); return true;
-									} }), {
-										focus: root => firstOfKind(root, "col"),
-										onClose: () => {
-											if (this.#openMenus.get("settings") === menu && menu.focus) this.ctx.shell.focus(menu.focus);
-										},
-									});
+								onPendingPluginWrite: delta => {
+									pluginWrites += delta;
 								},
-								onLeave: state => { saved = state; },
+								onHistoryGuard: guard => {
+									blocked = guard;
+								},
+								onDetails: (title, content) => {
+									const sheet = this.ctx.shell.overlays.show(
+										() =>
+											reportSheetView(
+												reportPanelView({
+													title,
+													body: reportTextView(content),
+													closeKey: actionKey("tui.select.cancel"),
+													maxRows: () => this.ctx.shell.size().rows,
+													onClose: () => sheet.close(),
+												}),
+												{
+													page: !this.ctx.shell.native(),
+													head: title,
+													onKey: key => {
+														if (key.id !== "f2" || key.kind !== "press") return false;
+														sheet.close();
+														return true;
+													},
+												},
+											),
+										{
+											focus: root => firstOfKind(root, "col"),
+											onClose: () => {
+												if (this.#openMenus.get("settings") === menu && menu.focus)
+													this.ctx.shell.focus(menu.focus);
+											},
+										},
+									);
+								},
+								onLeave: state => {
+									saved = state;
+								},
 								onVisit: (previous, page) => {
 									if (this.#openMenus.get("settings") !== menu) return;
-									this.#menuHistory.current.state = { reopen: () => this.#openSettings(previous.scope, previous) };
+									this.#menuHistory.current.state = {
+										reopen: () => this.#openSettings(previous.scope, previous),
+									};
 									this.#menuHistory.visit(page ? `settings:${page}` : "settings", { reopen: menu.reopen });
 								},
 								onApply: async selectedScope => {
 									await this.ctx.settings.flush();
-									if (selectedScope === "session") return t("overlaysModel.controller.settings.local_session_scope");
+									if (selectedScope === "session")
+										return t("overlaysModel.controller.settings.local_session_scope");
 									await this.ctx.settings.applySettingsReload();
-									const result = await broadcastSettingsReload(selectedScope, this.ctx.sessionManager.getCwd());
+									const result = await broadcastSettingsReload(
+										selectedScope,
+										this.ctx.sessionManager.getCwd(),
+									);
 									const { notified, unsupported, failed } = result;
 									if (unsupported && failed) {
 										return t("overlaysModel.controller.settings.applied_restart_and_failed", {
@@ -829,17 +892,29 @@ export class SelectorController {
 									if (!command) throw new Error("Set VISUAL or EDITOR to open this file.");
 									await this.ctx.settings.flush();
 									if (scope === "session") await this.ctx.settings.saveSessionSettings();
-									const file = await resolveConfigViewFile({ kind: "settings", scope }, {
-										settings: this.ctx.settings, models: this.ctx.session.modelRegistry,
-									});
-									if (!file) throw new Error(t(scope === "session" ? "overlaysModel.controller.settings.no_session_file" : "overlaysModel.controller.settings.no_builtin_file"));
+									const file = await resolveConfigViewFile(
+										{ kind: "settings", scope },
+										{
+											settings: this.ctx.settings,
+											models: this.ctx.session.modelRegistry,
+										},
+									);
+									if (!file)
+										throw new Error(
+											t(
+												scope === "session"
+													? "overlaysModel.controller.settings.no_session_file"
+													: "overlaysModel.controller.settings.no_builtin_file",
+											),
+										);
 									if (this.#openMenus.get("settings") !== menu) return;
 									await fs.promises.mkdir(path.dirname(file), { recursive: true });
 									if (this.#openMenus.get("settings") !== menu) return;
 									const code = await this.ctx.suspend(() => openEditorOnPath(command, file, env));
 									if (scope === "session") await this.ctx.settings.reloadSessionSettings();
 									else await this.ctx.settings.reloadFromDisk();
-									if (code !== 0) this.ctx.showWarning(t("overlaysModel.controller.settings.editor_exit", { code }));
+									if (code !== 0)
+										this.ctx.showWarning(t("overlaysModel.controller.settings.editor_exit", { code }));
 								},
 								onPluginsChanged: async () => {
 									const projectPath = await resolveActiveProjectRegistryPath(this.ctx.sessionManager.getCwd());
@@ -1144,53 +1219,54 @@ export class SelectorController {
 
 	async #openAgentsDashboard(initial?: AgentsPosition): Promise<void> {
 		if (this.#focusOpenMenu("agents-dashboard")) return;
-		let saved = initial;
+		const saved = initial;
 		const target = this.#definitionHistoryTarget();
 		const reopen = (state?: AgentsPosition) => {
-   if (this.#definitionHistoryTarget() === target) void this.#openAgentsDashboard(state);
-   else this.ctx.showWarning(t("overlaysModel.personaConfig.targetChanged"));
-  };
-  const menu = this.#claimMenu("agents-dashboard", () => reopen(saved));
+			if (this.#definitionHistoryTarget() === target) void this.#openAgentsDashboard(state);
+			else this.ctx.showWarning(t("overlaysModel.personaConfig.targetChanged"));
+		};
+		const menu = this.#claimMenu("agents-dashboard", () => reopen(saved));
 		if (this.#navigatingHistory) this.#menuHistory.current.state = { reopen: menu.reopen };
 		const activeModel = this.ctx.session.model;
 		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const assertTarget = this.#capturePersonaTarget();
-			const personaLocation = () => sessionPersonaLocation(this.ctx.session.sessionManager);
-			const deps = createAgentsHubDeps(
-				this.ctx.sessionManager.getCwd(),
-				this.ctx.settings,
-				this.ctx.session.modelRegistry,
-				() => this.ctx.session.effectiveExtensionRoots,
-				activeModelPattern,
-				defaultModelPattern,
-				model => this.ctx.session.effectiveServiceTier(model),
-				{
-					author: this.#authorGenerationDeps(true),
-     assertTarget: () => {
-      assertTarget();
-      if (this.#openMenus.get("agents-dashboard") !== menu || menu.handle?.closed) throw new Error("The agents dashboard closed. Reopen /agents.");
-     },
-					sessionProvider: () => this.ctx.session.model?.provider,
-					tools: () => this.ctx.session.getAllToolInfos(),
-					skills: () => this.ctx.session.skills,
-					promptTemplates: () => this.ctx.session.promptTemplates,
-					sessionDir: () => this.ctx.session.getSessionDefinitionsDir(),
-					// Only materialize this manager's own transcript. A different owner must already be on disk.
-					ensureSessionTranscript: async () => {
-						const manager = this.ctx.session.sessionManager;
-						const dir = this.ctx.session.getSessionDefinitionsDir();
-						if (dir !== undefined && dir === artifactsDirectoryFor(manager.getSessionFile()))
-							await manager.ensureDefinitionTranscript();
-					},
-					personaLocation,
-					externalEditor: text => {
-						const env = this.ctx.session.environment.snapshot();
-						const command = getEditorCommand(env);
-						return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
-					},
+		const personaLocation = () => sessionPersonaLocation(this.ctx.session.sessionManager);
+		const deps = createAgentsHubDeps(
+			this.ctx.sessionManager.getCwd(),
+			this.ctx.settings,
+			this.ctx.session.modelRegistry,
+			() => this.ctx.session.effectiveExtensionRoots,
+			activeModelPattern,
+			defaultModelPattern,
+			model => this.ctx.session.effectiveServiceTier(model),
+			{
+				author: this.#authorGenerationDeps(true),
+				assertTarget: () => {
+					assertTarget();
+					if (this.#openMenus.get("agents-dashboard") !== menu || menu.handle?.closed)
+						throw new Error("The agents dashboard closed. Reopen /agents.");
 				},
-			);
+				sessionProvider: () => this.ctx.session.model?.provider,
+				tools: () => this.ctx.session.getAllToolInfos(),
+				skills: () => this.ctx.session.skills,
+				promptTemplates: () => this.ctx.session.promptTemplates,
+				sessionDir: () => this.ctx.session.getSessionDefinitionsDir(),
+				// Only materialize this manager's own transcript. A different owner must already be on disk.
+				ensureSessionTranscript: async () => {
+					const manager = this.ctx.session.sessionManager;
+					const dir = this.ctx.session.getSessionDefinitionsDir();
+					if (dir !== undefined && dir === artifactsDirectoryFor(manager.getSessionFile()))
+						await manager.ensureDefinitionTranscript();
+				},
+				personaLocation,
+				externalEditor: text => {
+					const env = this.ctx.session.environment.snapshot();
+					const command = getEditorCommand(env);
+					return command ? openInEditor(command, text, { env }) : Promise.resolve(null);
+				},
+			},
+		);
 		const size = this.ctx.shell.size;
 		let hub: AgentsHubHandle | undefined;
 		const handle = this.#showFullscreenMenu(
@@ -1581,7 +1657,10 @@ export class SelectorController {
 							}
 						}
 						this.ctx.showStatus(
-							t("overlaysModel.controller.model.default_scope", { scope: scopeLabel, model: selector ?? model.id }),
+							t("overlaysModel.controller.model.default_scope", {
+								scope: scopeLabel,
+								model: selector ?? model.id,
+							}),
 							feedback.state,
 						);
 					} else {
@@ -1591,7 +1670,9 @@ export class SelectorController {
 						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
 							t("overlaysModel.controller.model.role_scope", {
-								scope: scopeLabel, role: roleInfo?.tag ?? roleInfo?.name ?? role, model: selector ?? model.id,
+								scope: scopeLabel,
+								role: roleInfo?.tag ?? roleInfo?.name ?? role,
+								model: selector ?? model.id,
 							}),
 							feedback.state,
 						);
@@ -1651,7 +1732,8 @@ export class SelectorController {
 					const roleInfo = getRoleInfo(role, settings);
 					this.ctx.showStatus(
 						t("overlaysModel.controller.model.role_cleared", {
-							scope: selectorScopeLabel(targetScope), role: roleInfo?.tag ?? roleInfo?.name ?? role,
+							scope: selectorScopeLabel(targetScope),
+							role: roleInfo?.tag ?? roleInfo?.name ?? role,
 						}),
 						feedback.state,
 					);
@@ -1660,7 +1742,9 @@ export class SelectorController {
 						const fallbackRoleValue = this.ctx.settings.getModelRole("default");
 						const fallbackProvenance = this.ctx.settings.getModelRoleProvenance("default");
 						const exposesPersistedFallback =
-							fallbackProvenance === "session" || fallbackProvenance === "project" || fallbackProvenance === "global";
+							fallbackProvenance === "session" ||
+							fallbackProvenance === "project" ||
+							fallbackProvenance === "global";
 						if (fallbackRoleValue && exposesPersistedFallback) {
 							const session = this.ctx.session;
 							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
@@ -1774,32 +1858,43 @@ export class SelectorController {
 				}
 			},
 
-			onOpenConfigFile: hubOptions.sessionOnly ? undefined : async (section, scope) => {
-				if (closed || scope === "session") return;
-				const env = this.ctx.session.environment.snapshot();
-				const command = getEditorCommand(env);
-				if (!command) throw new Error("Set VISUAL or EDITOR to open this file.");
-				await this.ctx.settings.flush();
-				const file = await resolveConfigViewFile({ kind: "models", section, scope }, {
-					settings: this.ctx.settings, models: this.ctx.session.modelRegistry,
-				});
-				if (!file || closed) return;
-				await fs.promises.mkdir(path.dirname(file), { recursive: true });
-				if (closed) return;
-				const code = await this.ctx.suspend(() => openEditorOnPath(command, file, env));
-				if (closed) return;
-				await this.ctx.settings.reloadFromDisk();
-				await this.ctx.session.modelRegistry.refresh("offline");
-				if (code !== 0) this.ctx.showWarning(t("overlaysModel.controller.settings.editor_exit", { code }));
-			},
-			onEditFacts: hubOptions.sessionOnly ? undefined : (provider, model) => {
-				if (closed) return;
-				done();
-				this.#showModelFacts(provider, model?.id, source.editingScope ?? initialScope);
-			},
+			onOpenConfigFile: hubOptions.sessionOnly
+				? undefined
+				: async (section, scope) => {
+						if (closed || scope === "session") return;
+						const env = this.ctx.session.environment.snapshot();
+						const command = getEditorCommand(env);
+						if (!command) throw new Error("Set VISUAL or EDITOR to open this file.");
+						await this.ctx.settings.flush();
+						const file = await resolveConfigViewFile(
+							{ kind: "models", section, scope },
+							{
+								settings: this.ctx.settings,
+								models: this.ctx.session.modelRegistry,
+							},
+						);
+						if (!file || closed) return;
+						await fs.promises.mkdir(path.dirname(file), { recursive: true });
+						if (closed) return;
+						const code = await this.ctx.suspend(() => openEditorOnPath(command, file, env));
+						if (closed) return;
+						await this.ctx.settings.reloadFromDisk();
+						await this.ctx.session.modelRegistry.refresh("offline");
+						if (code !== 0) this.ctx.showWarning(t("overlaysModel.controller.settings.editor_exit", { code }));
+					},
+			onEditFacts: hubOptions.sessionOnly
+				? undefined
+				: (provider, model) => {
+						if (closed) return;
+						done();
+						this.#showModelFacts(provider, model?.id, source.editingScope ?? initialScope);
+					},
 			onLoginRequest: providerId => {
 				done();
-				void this.#loginThenReopenModelHub(providerId, { ...hubOptions, scope: source.editingScope ?? initialScope });
+				void this.#loginThenReopenModelHub(providerId, {
+					...hubOptions,
+					scope: source.editingScope ?? initialScope,
+				});
 			},
 			onManageAccess: url => openPath(url),
 			onPickProviderIcon: providerId => this.#showProviderIconSelector(providerId),
@@ -2020,7 +2115,10 @@ export class SelectorController {
 	}
 
 	/** /login round-trip for a locked provider; reopen the hub on that provider only after a successful login. */
-	async #loginThenReopenModelHub(providerId: string, options: { sessionOnly?: boolean; scope?: SettingsScope }): Promise<void> {
+	async #loginThenReopenModelHub(
+		providerId: string,
+		options: { sessionOnly?: boolean; scope?: SettingsScope },
+	): Promise<void> {
 		const succeeded = await this.#handleOAuthLogin(providerId);
 		if (succeeded) {
 			this.#showModelHub({ ...options, initialProviderId: providerId });
@@ -2142,7 +2240,6 @@ export class SelectorController {
 		}
 		return { status: "rewound" };
 	}
-
 
 	/** The rewind selector (Esc Esc), its outline on the latest turn, or on entry `startAt` (a turn's Rewind to here…). */
 	async showUserMessageSelector(options?: RewindOpen): Promise<void> {
@@ -2639,9 +2736,7 @@ export class SelectorController {
 	 * Returns `undefined` when the user cancels — mirrors `navigateTree`'s
 	 * cancellation contract instead of throwing.
 	 */
-	async #reanswerAsk(
-		questions: AskToolInput["questions"],
-	): Promise<AgentToolResult<AskToolDetails> | undefined> {
+	async #reanswerAsk(questions: AskToolInput["questions"]): Promise<AgentToolResult<AskToolDetails> | undefined> {
 		const uiContext = this.ctx.getToolUIContext();
 		if (!uiContext) {
 			this.ctx.showError(t("overlaysModel.controller.session.ask_not_ready"));
@@ -3116,7 +3211,11 @@ export class SelectorController {
 		this.ctx.showStatus(provider ? `Starting sign-in: ${provider.name}…` : "Starting sign-in…");
 		const useManualInput = PASTE_CODE_LOGIN_PROVIDERS.has(providerId);
 		let releaseLogin: (() => void) | undefined;
-		const restoreEditor = () => { releaseLogin?.(); releaseLogin = undefined; handle.close(); };
+		const restoreEditor = () => {
+			releaseLogin?.();
+			releaseLogin = undefined;
+			handle.close();
+		};
 		const dialog = new LoginDialogState(
 			providerId,
 			(_success, message) => {
@@ -3525,58 +3624,116 @@ export class SelectorController {
 		const current = () => this.ctx.viewSession === viewed && viewed.sessionId === sessionId;
 		const configured = viewed.configuredThinkingLevel();
 		let saved = initial;
-		const menu = this.#claimMenu(kind, () => { if (current()) this.#openThinkingSelector(saved); });
-		const handle = this.ctx.showEditorAreaDialog(() => ThinkingSelector({
-			current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
-			levels: viewed.getAvailableEffortSelectors(),
-			navigation: initial,
-			onLeave: state => { saved = state; },
-			onSelect: level => {
-				const owns = this.#openMenus.get(kind) === menu;
-				handle.close();
-				if (owns && current() && viewed.getAvailableEffortSelectors().includes(level)) viewed.setThinkingLevel(level);
-			},
-			onCancel: () => handle.close(),
-		}), { focus: root => (menu.focus = pickerFocus(root)), onClose: () => this.#releaseMenu(kind, menu) });
+		const menu = this.#claimMenu(kind, () => {
+			if (current()) this.#openThinkingSelector(saved);
+		});
+		const handle = this.ctx.showEditorAreaDialog(
+			() =>
+				ThinkingSelector({
+					current: configured === ThinkingLevel.Inherit ? ThinkingLevel.Off : configured,
+					levels: viewed.getAvailableEffortSelectors(),
+					navigation: initial,
+					onLeave: state => {
+						saved = state;
+					},
+					onSelect: level => {
+						const owns = this.#openMenus.get(kind) === menu;
+						handle.close();
+						if (owns && current() && viewed.getAvailableEffortSelectors().includes(level))
+							viewed.setThinkingLevel(level);
+					},
+					onCancel: () => handle.close(),
+				}),
+			{ focus: root => (menu.focus = pickerFocus(root)), onClose: () => this.#releaseMenu(kind, menu) },
+		);
 		menu.handle = handle;
 	}
 
-	#ircViewer?: {owner:OperatorIrcClient; client:IrcClientComponent};
+	#ircViewer?: { owner: OperatorIrcClient; client: IrcClientComponent };
 
- refreshIrcViewer():void {this.#ircViewer?.client.refresh()}
+	refreshIrcViewer(): void {
+		this.#ircViewer?.client.refresh();
+	}
 
- disposeIrcViewer():void {
- const held=this.#ircViewer;if(!held)return;
- this.#openMenus.get("irc-viewer")?.handle?.close();
- held.client.dispose();this.#ircViewer=undefined;
- }
+	disposeIrcViewer(): void {
+		const held = this.#ircViewer;
+		if (!held) return;
+		this.#openMenus.get("irc-viewer")?.handle?.close();
+		held.client.dispose();
+		this.#ircViewer = undefined;
+	}
 
- showIrcViewer(request?:IrcClientOpenRequest):void {
- if(!cfgIrcViewerEnabled.get(this.ctx.settings)){this.ctx.showStatus(t("overlaysModel.controller.irc.viewer_disabled"));return}
- const owner=this.ctx.ircClient;
- if(!owner){this.ctx.showStatus(t("overlays.irc_client.session_unavailable"));return}
- const target=typeof request==="object"?owner.resolveTarget(request):undefined;
- if(typeof request==="object"&&!target){this.ctx.showStatus(t("overlays.irc_client.target_unavailable"));return}
- const shell=this.ctx.shell;
- if(this.#ircViewer?.owner!==owner){
- this.disposeIrcViewer();const keys=this.ctx.keybindings;
- const client=new IrcClientComponent({model:owner.model,host:owner.host,
- native:()=>shell.native(),columns:()=>shell.size().columns,maxRows:()=>shell.size().rows,
- focused:()=>{const menu=this.#openMenus.get("irc-viewer");return !!menu&&menu.focus===shell.focused()&&menu.handle===shell.overlays.top()},
- viewerKeys:keys.keysFor("app.irc.viewer"),trafficKeys:keys.keysFor("app.irc.traffic"),quickReplyKeys:keys.keysFor("app.irc.quickReply"),
- onClose:()=>{const menu=this.#openMenus.get("irc-viewer");if(menu&&this.#ircViewer?.owner===owner)this.#closeMenu(menu)},
- editDraft:async editor=>{const env=this.ctx.session.environment.snapshot();const command=getEditorCommand(env);if(!command)return;const draft=await this.ctx.suspend(()=>openInEditor(command,editor.expandedText(),{extension:".md",env}));if(draft!==null&&this.ctx.ircClient===owner)editor.setText(draft)}
- });this.#ircViewer={owner,client};
- }
- const {client}=this.#ircViewer;const mode=typeof request==="string"?request:"resume";
- const open=this.#openMenus.get("irc-viewer");if(open){if(!request&&open.focus===shell.focused())this.#closeMenu(open);else if(this.#focusOpenMenu("irc-viewer")&&request)client.open(mode,target);return}
- const menu=this.#claimMenu("irc-viewer",()=>{if(this.ctx.ircClient===owner)this.showIrcViewer()});
- client.open(mode,target);
- this.#showFullscreenMenu("irc-viewer",menu,()=>client.view(),{onClose:()=>{client.close();owner.setActive(false)}});
- owner.setActive(true);client.refresh();
- }
+	showIrcViewer(request?: IrcClientOpenRequest): void {
+		if (!cfgIrcViewerEnabled.get(this.ctx.settings)) {
+			this.ctx.showStatus(t("overlaysModel.controller.irc.viewer_disabled"));
+			return;
+		}
+		const owner = this.ctx.ircClient;
+		if (!owner) {
+			this.ctx.showStatus(t("overlays.irc_client.session_unavailable"));
+			return;
+		}
+		const target = typeof request === "object" ? owner.resolveTarget(request) : undefined;
+		if (typeof request === "object" && !target) {
+			this.ctx.showStatus(t("overlays.irc_client.target_unavailable"));
+			return;
+		}
+		const shell = this.ctx.shell;
+		if (this.#ircViewer?.owner !== owner) {
+			this.disposeIrcViewer();
+			const keys = this.ctx.keybindings;
+			const client = new IrcClientComponent({
+				model: owner.model,
+				host: owner.host,
+				native: () => shell.native(),
+				columns: () => shell.size().columns,
+				maxRows: () => shell.size().rows,
+				focused: () => {
+					const menu = this.#openMenus.get("irc-viewer");
+					return !!menu && menu.focus === shell.focused() && menu.handle === shell.overlays.top();
+				},
+				viewerKeys: keys.keysFor("app.irc.viewer"),
+				trafficKeys: keys.keysFor("app.irc.traffic"),
+				quickReplyKeys: keys.keysFor("app.irc.quickReply"),
+				onClose: () => {
+					const menu = this.#openMenus.get("irc-viewer");
+					if (menu && this.#ircViewer?.owner === owner) this.#closeMenu(menu);
+				},
+				editDraft: async editor => {
+					const env = this.ctx.session.environment.snapshot();
+					const command = getEditorCommand(env);
+					if (!command) return;
+					const draft = await this.ctx.suspend(() =>
+						openInEditor(command, editor.expandedText(), { extension: ".md", env }),
+					);
+					if (draft !== null && this.ctx.ircClient === owner) editor.setText(draft);
+				},
+			});
+			this.#ircViewer = { owner, client };
+		}
+		const { client } = this.#ircViewer;
+		const mode = typeof request === "string" ? request : "resume";
+		const open = this.#openMenus.get("irc-viewer");
+		if (open) {
+			if (!request && open.focus === shell.focused()) this.#closeMenu(open);
+			else if (this.#focusOpenMenu("irc-viewer") && request) client.open(mode, target);
+			return;
+		}
+		const menu = this.#claimMenu("irc-viewer", () => {
+			if (this.ctx.ircClient === owner) this.showIrcViewer();
+		});
+		client.open(mode, target);
+		this.#showFullscreenMenu("irc-viewer", menu, () => client.view(), {
+			onClose: () => {
+				client.close();
+				owner.setActive(false);
+			},
+		});
+		owner.setActive(true);
+		client.refresh();
+	}
 
- showSpawn(launcher: AgentLauncher, initial?: unknown): Promise<SpawnDraft | undefined> {
+	showSpawn(launcher: AgentLauncher, initial?: unknown): Promise<SpawnDraft | undefined> {
 		if (this.#focusOpenMenu("spawn")) return Promise.resolve(undefined);
 		const owner = this.ctx.session;
 		const target = this.#definitionHistoryTarget();
@@ -3610,15 +3767,18 @@ export class SelectorController {
 		const menu = this.#claimMenu("spawn", () => {
 			if (!current()) return;
 			const entry = this.#menuHistory.current;
-			void createAgentLauncher(owner).then(async fresh => {
-				if (!current() || this.#menuHistory.current !== entry || this.#openMenus.size) return;
-				const draft = await this.showSpawn(fresh, saved);
-				if (!draft || !current()) return;
-				const status = await fresh.launch(draft);
-				if (current()) this.ctx.showStatus(sanitizeDisplaySingleLine(status));
-			}).catch((error: unknown) => {
-				if (current()) this.ctx.showError(sanitizeDisplaySingleLine(error instanceof Error ? error.message : String(error)));
-			});
+			void createAgentLauncher(owner)
+				.then(async fresh => {
+					if (!current() || this.#menuHistory.current !== entry || this.#openMenus.size) return;
+					const draft = await this.showSpawn(fresh, saved);
+					if (!draft || !current()) return;
+					const status = await fresh.launch(draft);
+					if (current()) this.ctx.showStatus(sanitizeDisplaySingleLine(status));
+				})
+				.catch((error: unknown) => {
+					if (current())
+						this.ctx.showError(sanitizeDisplaySingleLine(error instanceof Error ? error.message : String(error)));
+				});
 		});
 		if (initial) screen.restoreNavigation(initial);
 		menu.blocksHistory = () => screen.blocksMenuHistory;

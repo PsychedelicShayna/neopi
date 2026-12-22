@@ -201,7 +201,12 @@ function previewLines(theme: Theme, lines: readonly AdvisorPreviewLine[], width:
 	return out;
 }
 
-function previewWindow(theme: Theme, lines: readonly string[], rows: number, viewport: AdvisorPreviewViewport): string[] {
+function previewWindow(
+	theme: Theme,
+	lines: readonly string[],
+	rows: number,
+	viewport: AdvisorPreviewViewport,
+): string[] {
 	const overflow = lines.length > rows && rows > 1;
 	viewport.rows = overflow ? rows - 1 : rows;
 	viewport.max = Math.max(0, lines.length - viewport.rows);
@@ -209,7 +214,14 @@ function previewWindow(theme: Theme, lines: readonly string[], rows: number, vie
 	const window = lines.slice(start, start + viewport.rows);
 	if (overflow) {
 		const remaining = viewport.max - start;
-		window.push(theme.fg("dim", remaining ? t("overlaysModel.advisorConfig.more", { count: remaining }) : t("overlaysModel.advisorConfig.end")));
+		window.push(
+			theme.fg(
+				"dim",
+				remaining
+					? t("overlaysModel.advisorConfig.more", { count: remaining })
+					: t("overlaysModel.advisorConfig.end"),
+			),
+		);
 	}
 	return window;
 }
@@ -344,7 +356,13 @@ function layoutEditorText(text: string, width: number): TextRow[] {
 	return rows;
 }
 
-function editorRows(theme: Theme, screen: Extract<AdvisorScreenLook, { k: "editor" }>, width: number, height: number, viewport: AdvisorPreviewViewport): string[] {
+function editorRows(
+	theme: Theme,
+	screen: Extract<AdvisorScreenLook, { k: "editor" }>,
+	width: number,
+	height: number,
+	viewport: AdvisorPreviewViewport,
+): string[] {
 	const box = theme.symbols.box;
 	const bar = border(theme, box.vertical);
 	const inner = Math.max(1, width - 4);
@@ -440,7 +458,9 @@ function paintAdvisorConfig(node: UiNode, cx: PaintContext): Block {
 	} else {
 		const right = Math.max(0, width - split - 7);
 		const preview =
-			screen.k === "roster" ? previewWindow(theme, previewLines(theme, screen.preview, right), body, term.viewport) : [];
+			screen.k === "roster"
+				? previewWindow(theme, previewLines(theme, screen.preview, right), body, term.viewport)
+				: [];
 		const bar = border(theme, theme.symbols.box.vertical);
 		for (let r = 0; r < body; r++)
 			rows.push(`${bar} ${padTo(left[r] ?? "", split)} ${bar} ${padTo(preview[r] ?? "", right)} ${bar}`);

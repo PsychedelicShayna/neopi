@@ -61,7 +61,11 @@ function queryOf(args: QueryArgs | undefined): string | undefined {
 	return query ? replaceTabs(query) : undefined;
 }
 
-function errorView(title: "Learn" | "Retain" | "Recall" | "Reflect", result: ToolResult, query: string | undefined): ToolView {
+function errorView(
+	title: "Learn" | "Retain" | "Recall" | "Reflect",
+	result: ToolResult,
+	query: string | undefined,
+): ToolView {
 	const message = resultText(result).trim() || t(`tools.memory.${title.toLowerCase()}_failed`);
 	return {
 		label: label(title, query),

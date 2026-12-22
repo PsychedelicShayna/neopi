@@ -118,7 +118,6 @@ interface PlacedRow {
 	readonly hits?: readonly RowHit[];
 }
 
-
 /** What the sidebar shows at one size. */
 export interface SidebarLayout {
 	readonly rows: readonly SidebarRow[];
@@ -133,7 +132,6 @@ export interface SidebarHost {
 	onFocusDiff?(): void;
 }
 
-
 /** See the module docs. */
 export class SidebarModel {
 	readonly #search = new MenuSearchField();
@@ -141,7 +139,13 @@ export class SidebarModel {
 	readonly search = computed(() => {
 		this.#searchRevision();
 		const field = this.#search;
-		return { text: field.value, cursor: field.cursor, focused: field.focused, query: field.query, error: compileMenuRegex(field.value)?.error };
+		return {
+			text: field.value,
+			cursor: field.cursor,
+			focused: field.focused,
+			query: field.query,
+			error: compileMenuRegex(field.value)?.error,
+		};
 	});
 
 	focusSearch(): void {
@@ -203,10 +207,17 @@ export class SidebarModel {
 
 	navigationSnapshot() {
 		return {
-			selected: this.#selectedKey(), collapsed: [...this.#collapsedDirs()], collapsedSections: [...this.#collapsedSections()],
+			selected: this.#selectedKey(),
+			collapsed: [...this.#collapsedDirs()],
+			collapsedSections: [...this.#collapsedSections()],
 			search: this.#search.navigationSnapshot(),
-			viewStyle: this.viewStyle(), top: this.#top, summary: this.summary(), description: this.description(),
-			aiOpen: this.aiOpen(), aiPrompt: this.aiPrompt(), amend: this.amend(),
+			viewStyle: this.viewStyle(),
+			top: this.#top,
+			summary: this.summary(),
+			description: this.description(),
+			aiOpen: this.aiOpen(),
+			aiPrompt: this.aiPrompt(),
+			amend: this.amend(),
 		};
 	}
 
@@ -219,8 +230,12 @@ export class SidebarModel {
 			}
 		};
 		batch(() => {
-			if (Array.isArray(state.collapsed)) this.#collapsedDirs.set(new Set(state.collapsed.filter(dir => typeof dir === "string")));
-			if (Array.isArray(state.collapsedSections)) this.#collapsedSections.set(new Set(state.collapsedSections.filter(area => area === "staged" || area === "unstaged")));
+			if (Array.isArray(state.collapsed))
+				this.#collapsedDirs.set(new Set(state.collapsed.filter(dir => typeof dir === "string")));
+			if (Array.isArray(state.collapsedSections))
+				this.#collapsedSections.set(
+					new Set(state.collapsedSections.filter(area => area === "staged" || area === "unstaged")),
+				);
 			if (state.viewStyle === "path" || state.viewStyle === "tree") this.viewStyle.set(state.viewStyle);
 			restoreLine(this.summary, state.summary);
 			restoreLine(this.description, state.description);
@@ -229,8 +244,10 @@ export class SidebarModel {
 			this.amend.set(state.amend === true);
 			this.#search.restoreNavigation(state.search);
 			this.#searchRevision.update(n => n + 1);
-			if (typeof state.selected === "string" && untrack(this.targets).some(target => target.key === state.selected)) this.#selectedKey.set(state.selected);
-			if (typeof state.top === "number" && Number.isFinite(state.top)) this.#top = Math.max(0, Math.trunc(state.top));
+			if (typeof state.selected === "string" && untrack(this.targets).some(target => target.key === state.selected))
+				this.#selectedKey.set(state.selected);
+			if (typeof state.top === "number" && Number.isFinite(state.top))
+				this.#top = Math.max(0, Math.trunc(state.top));
 			this.#followSelection = false;
 			this.#scrollVersion.update(v => v + 1);
 			this.#keys.reset();
@@ -757,7 +774,8 @@ export class SidebarModel {
 	/** A native action (fold, stage all, amend, commit, edit a field). False when not the sidebar's. */
 	runAction(act: string): boolean {
 		switch (act) {
-			case "edit-search": return (this.focusSearch(), true);
+			case "edit-search":
+				return (this.focusSearch(), true);
 			case "fold-unstaged":
 			case "fold-staged":
 				this.#toggleSection(act === "fold-unstaged" ? "unstaged" : "staged");
@@ -805,7 +823,10 @@ export class SidebarModel {
 			const { value, cursor } = this.#search;
 			const clean = replaceTabs(text.normalize("NFC")).replace(/[\x00-\x1f\x7f]/g, "");
 			const previous = this.#search.query;
-			this.#search.replaceDraft({ text: value.slice(0, cursor) + clean + value.slice(cursor), cursor: cursor + clean.length });
+			this.#search.replaceDraft({
+				text: value.slice(0, cursor) + clean + value.slice(cursor),
+				cursor: cursor + clean.length,
+			});
 			this.#searchChanged(previous);
 			return true;
 		}
@@ -872,7 +893,9 @@ export class SidebarModel {
 		}
 		this.#top = Math.max(0, Math.min(this.#top, maxTop));
 		const search = this.search();
-		const visible: (PlacedRow | undefined)[] = [{ row: { kind: "search", line: search, focused: search.focused, error: search.error } }];
+		const visible: (PlacedRow | undefined)[] = [
+			{ row: { kind: "search", line: search, focused: search.focused, error: search.error } },
+		];
 		for (let i = 0; i < listHeight; i++) visible.push(list[this.#top + i]);
 		visible.push(...pinned);
 		this.#visibleRows = visible.slice(0, height);
@@ -905,7 +928,10 @@ export class SidebarModel {
 	): PlacedRow {
 		const folded = this.isSectionFolded(area);
 		const chevron = folded ? "▸" : "▾";
-		const label = area === "unstaged" ? t("cli.commands.git.section.unstagedFiles", { chevron, count }) : t("cli.commands.git.section.stagedFiles", { chevron, count });
+		const label =
+			area === "unstaged"
+				? t("cli.commands.git.section.unstagedFiles", { chevron, count })
+				: t("cli.commands.git.section.stagedFiles", { chevron, count });
 		const pills: [string, ControlKind][] =
 			area === "unstaged"
 				? [
@@ -967,13 +993,15 @@ export class SidebarModel {
 		}
 		if (!this.isSectionFolded("unstaged")) {
 			this.#entryRows(state.unstaged, "unstaged", list, selectedKey, focused);
-			if (state.unstaged.length === 0) list.push({ row: { kind: "note", text: t("cli.commands.git.section.noUnstaged") } });
+			if (state.unstaged.length === 0)
+				list.push({ row: { kind: "note", text: t("cli.commands.git.section.noUnstaged") } });
 		}
 		list.push({ row: { kind: "blank" } });
 		list.push(this.#sectionRow("staged", state.staged.length, width, selectedKey, focused));
 		if (!this.isSectionFolded("staged")) {
 			this.#entryRows(state.staged, "staged", list, selectedKey, focused);
-			if (state.staged.length === 0) list.push({ row: { kind: "note", text: t("cli.commands.git.section.noStaged") } });
+			if (state.staged.length === 0)
+				list.push({ row: { kind: "note", text: t("cli.commands.git.section.noStaged") } });
 		}
 	}
 

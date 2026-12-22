@@ -17,7 +17,12 @@ import { type ProjectPathMove, remapMovePath } from "../session/move-control";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
-import { type AgentMetricsSummary, type AgentStatus, isAgentTranscriptReadOnly, MAIN_AGENT_ID } from "./agent-hub-types";
+import {
+	type AgentMetricsSummary,
+	type AgentStatus,
+	isAgentTranscriptReadOnly,
+	MAIN_AGENT_ID,
+} from "./agent-hub-types";
 import { noteAgentArrival } from "../ui/tools/agent-identity";
 import type { SessionDefinitionsRoot } from "../task/session-definitions";
 import { AsyncLocalStorage } from "node:async_hooks";

@@ -46,7 +46,13 @@ import { revivePersistedPlaced } from "../thread/executor-routing";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
-import { artifactsDirectoryFor, extractSessionInit, hasConversationalHistory, PendingSessionManager, SessionManager } from "../session/session-manager";
+import {
+	artifactsDirectoryFor,
+	extractSessionInit,
+	hasConversationalHistory,
+	PendingSessionManager,
+	SessionManager,
+} from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { EventBus } from "../utils/event-bus";
 import {
@@ -247,7 +253,9 @@ export function createPersistedSubagentReviverFactory(
 		// wins, including one without a transcript (no Session authority). Only a ref with no recorded
 		// owner infers one from its transcript's location, and never treats its own transcript as root.
 		const unowned = ref.ownerSessionId === undefined && ref.ownerSessionFile === undefined;
-		const inferredRoot = unowned ? await resolveRootSessionFile(registry, sessionFile, customSessionStorage(sessionStorage)) : undefined;
+		const inferredRoot = unowned
+			? await resolveRootSessionFile(registry, sessionFile, customSessionStorage(sessionStorage))
+			: undefined;
 		const ownerSessionFile =
 			ref.ownerSessionFile ??
 			(inferredRoot && path.resolve(inferredRoot) !== path.resolve(sessionFile) ? inferredRoot : undefined);

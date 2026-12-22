@@ -662,8 +662,10 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		vim = undefined;
 		if (!getMenuSearchVimMode()) return;
 		vim = new VimEditor({
-			text: () => filter.peek()?.text ?? "", cursor: () => filter.peek()?.cursor ?? 0,
-			set: (text, cursor) => setFilter({ text, cursor }), history: new UndoHistory(),
+			text: () => filter.peek()?.text ?? "",
+			cursor: () => filter.peek()?.cursor ?? 0,
+			set: (text, cursor) => setFilter({ text, cursor }),
+			history: new UndoHistory(),
 		});
 		vim.begin();
 	};
@@ -680,10 +682,17 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			else if (cancel && (!vim || vim.mode() === "normal")) cancelFilter();
 			else if (id === "up" || id === "down") stepFiltered(id === "up" ? -1 : 1, false);
 			else if (!vim?.handle(key)) {
-				const next = key.text && !/[\x00-\x1f\x7f]/.test(key.text)
-					? { text: line.text.slice(0, line.cursor) + key.text + line.text.slice(line.cursor), cursor: line.cursor + key.text.length }
-					: editLine(line, key);
-				if (next) { setFilter(next); vim?.edited(line); }
+				const next =
+					key.text && !/[\x00-\x1f\x7f]/.test(key.text)
+						? {
+								text: line.text.slice(0, line.cursor) + key.text + line.text.slice(line.cursor),
+								cursor: line.cursor + key.text.length,
+							}
+						: editLine(line, key);
+				if (next) {
+					setFilter(next);
+					vim?.edited(line);
+				}
 			}
 			return true;
 		}
@@ -695,29 +704,50 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		}
 		offset.set(undefined);
 		if (cancel || action?.kind === "cancel") {
-			if (line) cancelFilter(); else props.onCancel();
+			if (line) cancelFilter();
+			else props.onCancel();
 		} else if (matchesAnyKey(key, appToolsExpandKeys())) toggleExpanded();
-		else if (id === "f" || action?.kind === "search") { openFilter(); beginEdit(); }
-		else if (action?.kind === "confirm") { if (key.kind !== "repeat" && id !== "space") rewind(); }
-		else if (action?.kind === "move") {
-			if (line) stepFiltered(action.delta, false); else moveVertical(action.delta);
+		else if (id === "f" || action?.kind === "search") {
+			openFilter();
+			beginEdit();
+		} else if (action?.kind === "confirm") {
+			if (key.kind !== "repeat" && id !== "space") rewind();
+		} else if (action?.kind === "move") {
+			if (line) stepFiltered(action.delta, false);
+			else moveVertical(action.delta);
 		} else if (action?.kind === "boundary" || action?.kind === "page" || action?.kind === "halfPage") {
 			if (!variant() && truncated()) loadFull();
 			const branch = variant() ? columns()[variant() - 1]?.lane : undefined;
-			const shown = branch ? branch.turns.flatMap((_, i) => branch.shows(i) ? [i] : []) : matches();
+			const shown = branch ? branch.turns.flatMap((_, i) => (branch.shows(i) ? [i] : [])) : matches();
 			const at = shown.indexOf(branch ? siblingSelected() : selected());
 			const size = page || Math.max(1, Math.floor(((props.terminalRows?.() ?? 24) - 5) / 3));
-			const next = action.kind === "boundary" ? (action.edge === "first" ? 0 : shown.length - 1)
-				: Math.max(0, Math.min(shown.length - 1, at + action.delta * Math.max(1, Math.floor(size / (action.kind === "halfPage" ? 2 : 1)))));
+			const next =
+				action.kind === "boundary"
+					? action.edge === "first"
+						? 0
+						: shown.length - 1
+					: Math.max(
+							0,
+							Math.min(
+								shown.length - 1,
+								at + action.delta * Math.max(1, Math.floor(size / (action.kind === "halfPage" ? 2 : 1))),
+							),
+						);
 			const row = shown[next];
-			if (row !== undefined) { if (branch) siblingSelected.set(row); else toMain(row); }
+			if (row !== undefined) {
+				if (branch) siblingSelected.set(row);
+				else toMain(row);
+			}
 		} else if (action?.kind === "horizontal" || action?.kind === "context") {
 			if (line) stepFiltered(action.delta, true);
 			else if (action.delta < 0) {
 				if (variant() > 0) variant.set(variant() - 1);
 				else move(-1, isUserTurn);
 			} else if (variant() < columns().length) {
-				batch(() => { siblingSelected.set(0); variant.set(variant() + 1); });
+				batch(() => {
+					siblingSelected.set(0);
+					variant.set(variant() + 1);
+				});
 			} else if (!variant()) move(1, isUserTurn);
 		} else if (!line && (id === "a" || id === "shift+a")) loadFull();
 		else return Boolean(line);
@@ -751,7 +781,10 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			truncated: truncated(),
 			rows: props.terminalRows?.(),
 			top: offset(),
-			measure: (start: number, count: number) => { top = start; page = count; },
+			measure: (start: number, count: number) => {
+				top = start;
+				page = count;
+			},
 		};
 		if (line) {
 			const shown = matches();
@@ -1103,8 +1136,19 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			</row>
 			<row key="actions" align="center" gap="sm" role="omp.actions">
 				<spacer grow={1} />
-				{button("cancel", "cancel", () => editing() ? "Cancel edit" : filter() ? "Show all" : "Cancel", "tui.select.cancel")}
-				{button("rewind", "rewind", () => editing() ? "Apply filter" : "Rewind here", "tui.select.confirm", "accent")}
+				{button(
+					"cancel",
+					"cancel",
+					() => (editing() ? "Cancel edit" : filter() ? "Show all" : "Cancel"),
+					"tui.select.cancel",
+				)}
+				{button(
+					"rewind",
+					"rewind",
+					() => (editing() ? "Apply filter" : "Rewind here"),
+					"tui.select.confirm",
+					"accent",
+				)}
 			</row>
 		</row>
 	);

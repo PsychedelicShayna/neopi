@@ -234,7 +234,9 @@ export class NeoLiveCommandController {
 		void session.sendOperatorText(text, "voice").then(delivered => {
 			if (!delivered) this.#restoreUndelivered(text);
 		});
-		this.#ctx.present(() => UserMessage({ model: { richText: [text], reaction: currentTheme().symbols.symbol("icon.mic") } }));
+		this.#ctx.present(() =>
+			UserMessage({ model: { richText: [text], reaction: currentTheme().symbols.symbol("icon.mic") } }),
+		);
 		return "voice";
 	}
 

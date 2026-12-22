@@ -21,7 +21,12 @@ describe("endpoint sampling parameter capabilities", () => {
 	it("keeps temperature available but rejects unsupported OpenAI Chat Completions extensions", () => {
 		const model = buildModel(spec("openai", "openai-completions"));
 		expect(model.compat.supportsSamplingParams).toBe(true);
-		expect(model.compat.samplingParameters).toEqual(["temperature", "top_p", "presence_penalty", "frequency_penalty"]);
+		expect(model.compat.samplingParameters).toEqual([
+			"temperature",
+			"top_p",
+			"presence_penalty",
+			"frequency_penalty",
+		]);
 	});
 
 	it("also withholds penalty fields on first-party Responses", () => {

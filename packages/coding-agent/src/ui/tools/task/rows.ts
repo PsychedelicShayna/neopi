@@ -66,7 +66,7 @@ export type Glyph = (key: string) => string;
 
 /** What rows are built against. */
 export interface RowContext {
- readonly short?: ReadonlyMap<string,string>;
+	readonly short?: ReadonlyMap<string, string>;
 	readonly glyph: Glyph;
 	readonly expandKey: () => string;
 	readonly expanded: boolean;
@@ -614,7 +614,17 @@ export function resultRows(
 				? "success"
 				: "error";
 	const badgeColor = warned ? "warning" : success ? "success" : mergeFailed ? "warning" : "error";
-	const statusText = t(aborted ? "tools.task.status_aborted" : warned ? "tools.task.status_warning" : success ? "tools.task.status_done" : mergeFailed ? "tools.task.merge_failed" : "tools.task.status_failed");
+	const statusText = t(
+		aborted
+			? "tools.task.status_aborted"
+			: warned
+				? "tools.task.status_warning"
+				: success
+					? "tools.task.status_done"
+					: mergeFailed
+						? "tools.task.merge_failed"
+						: "tools.task.status_failed",
+	);
 	const fullDescription = result.description ? replaceTabs(sanitizeText(result.description)).trim() : undefined;
 	const indent: Line = prefix.length > 0 ? [...prefix, seg(" ")] : [];
 	const lead: Line = [...indent, icon(cx, iconStatus), seg(" ")];
@@ -826,12 +836,21 @@ export function progressRows(
 	if (progress.retryState && running && !frozen) {
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
-		const wait = remaining > 0 ? t("tools.task.retry_in", {time:formatDuration(remaining)}) : t("tools.task.retry_now");
-		const summary = t("tools.task.retry_summary", {attempt:retry.attempt,max:retry.maxAttempts,wait,error:previewLine(sanitizeText(retry.errorMessage),60)});
+		const wait =
+			remaining > 0 ? t("tools.task.retry_in", { time: formatDuration(remaining) }) : t("tools.task.retry_now");
+		const summary = t("tools.task.retry_summary", {
+			attempt: retry.attempt,
+			max: retry.maxAttempts,
+			wait,
+			error: previewLine(sanitizeText(retry.errorMessage), 60),
+		});
 		lines.push([...cp, hook, seg(" "), seg(summary, "warning")]);
 	} else if (progress.retryFailure && !running) {
 		const failure = progress.retryFailure;
-		const summary = t(failure.attempt === 1 ? "tools.task.retry_exhausted.one" : "tools.task.retry_exhausted.many", { count: failure.attempt, error: previewLine(sanitizeText(failure.errorMessage), 80) });
+		const summary = t(failure.attempt === 1 ? "tools.task.retry_exhausted.one" : "tools.task.retry_exhausted.many", {
+			count: failure.attempt,
+			error: previewLine(sanitizeText(failure.errorMessage), 80),
+		});
 		lines.push([...cp, hook, seg(" "), seg(summary, "error")]);
 	}
 	const extracted = progress.extractedToolData;
@@ -915,7 +934,7 @@ function nestedLines(
 		}
 		nesting.seen.add(details);
 		const inner: Nesting = { seen: nesting.seen, depth: nesting.depth + 1 };
- const siblings = { ...cx, short: taskModelSlugs(details) };
+		const siblings = { ...cx, short: taskModelSlugs(details) };
 		if (details.results.length > 0) {
 			const ordered = orderResults(details.results);
 			const visible = cx.expanded ? ordered : pickCollapsedResults(ordered);
@@ -972,9 +991,11 @@ function footerLine(cx: RowContext, tally: RunTally, durationMs: number): Line {
 	const parts: Seg[] = [];
 	if (tally.aborted > 0) parts.push(seg(t("tools.task.count_aborted", { count: tally.aborted }), "error"));
 	if (tally.succeeded > 0) parts.push(seg(t("tools.task.count_succeeded", { count: tally.succeeded }), "success"));
-	if (tally.mergeFailed > 0) parts.push(seg(t("tools.task.count_merge_failed", { count: tally.mergeFailed }), "warning"));
+	if (tally.mergeFailed > 0)
+		parts.push(seg(t("tools.task.count_merge_failed", { count: tally.mergeFailed }), "warning"));
 	if (tally.failed > 0) parts.push(seg(t("tools.task.count_failed", { count: tally.failed }), "error"));
-	if (tally.requests > 0) parts.push(seg(t("tools.task.request_count", { count: formatNumber(tally.requests) }), "dim"));
+	if (tally.requests > 0)
+		parts.push(seg(t("tools.task.request_count", { count: formatNumber(tally.requests) }), "dim"));
 	parts.push(seg(formatDuration(durationMs), "dim"));
 	const line: Seg[] = [seg(cx.glyph("format.bracketLeft"), "dim")];
 	parts.forEach((part, index) => {
@@ -1005,7 +1026,7 @@ export function agentLines(
 ): Line[] {
 	const lines: Line[] = [];
 	const progress = details.progress ?? [];
- const siblings = { ...cx, short: taskModelSlugs(details) };
+	const siblings = { ...cx, short: taskModelSlugs(details) };
 	const pushLive = (p: AgentProgress): void => {
 		const rows = progressRows(siblings, p, [], [seg("  ")], maxWidth);
 		lines.push(...rows);

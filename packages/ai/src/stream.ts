@@ -1384,7 +1384,8 @@ function streamSimpleRequest<TApi extends Api>(
 				const nextCredential = typeof nextResolved === "object" ? nextResolved : undefined;
 				if (
 					failure.attempt &&
-					failure.attempt.credential !== providerCredentialIdentity(nextKey, nextCredential?.credentialId, nextCredential?.oauthIdentity)
+					failure.attempt.credential !==
+						providerCredentialIdentity(nextKey, nextCredential?.credentialId, nextCredential?.oauthIdentity)
 				) {
 					providerObservationScope.getStore()?.abandoned(failure.attempt);
 				}

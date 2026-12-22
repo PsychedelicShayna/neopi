@@ -38,7 +38,13 @@ export function analyzePromptReferences(text: string): PromptReference[] {
 	}
 	function add(kind: PromptReference["kind"], name: string, path: string, at: number): void {
 		const end = at + name.length;
-		references.push({ kind, name, path, loc: { start: position(at), end: position(end) }, expression: text.slice(at, end) });
+		references.push({
+			kind,
+			name,
+			path,
+			loc: { start: position(at), end: position(end) },
+			expression: text.slice(at, end),
+		});
 	}
 	function visit(expr: Expr, locals: ReadonlyMap<string, string>, suffix = ""): string {
 		switch (expr.t) {

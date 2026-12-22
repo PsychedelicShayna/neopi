@@ -67,7 +67,10 @@ function expandedHeader(runtime: AutoresearchDashboardRuntime, width: number, th
 }
 
 function runningOnlyLine(runtime: AutoresearchDashboardRuntime, theme: Theme): string {
-	const parts = [theme.fg("accent", "autoresearch"), theme.fg("warning", ` ${t("cli.commands.autoresearch.dashboard.running")}...`)];
+	const parts = [
+		theme.fg("accent", "autoresearch"),
+		theme.fg("warning", ` ${t("cli.commands.autoresearch.dashboard.running")}...`),
+	];
 	if (runtime.state.name) parts.push(theme.fg("dim", ` | ${replaceTabs(runtime.state.name)}`));
 	if (runtime.runningExperiment) parts.push(theme.fg("dim", ` | ${replaceTabs(runtime.runningExperiment.command)}`));
 	return parts.join("");
@@ -80,19 +83,28 @@ function collapsedLine(runtime: AutoresearchDashboardRuntime, theme: Theme, now:
 		const parts = [
 			theme.fg("accent", "autoresearch"),
 			theme.fg("warning", t("cli.commands.autoresearch.dashboard.pending_run_short", { run: pending.runNumber })),
-			theme.fg("dim", pending.passed ? t("cli.commands.autoresearch.dashboard.pass_short") : t("cli.commands.autoresearch.dashboard.fail_short")),
+			theme.fg(
+				"dim",
+				pending.passed
+					? t("cli.commands.autoresearch.dashboard.pass_short")
+					: t("cli.commands.autoresearch.dashboard.fail_short"),
+			),
 		];
 		if (pending.parsedPrimary !== null) {
 			parts.push(theme.fg("muted", ` | ${state.metricName}=${formatNum(pending.parsedPrimary, state.metricUnit)}`));
 		}
 		parts.push(theme.fg("warning", ` | ${t("cli.commands.autoresearch.dashboard.log_required")}`));
-		if (!runtime.autoresearchMode) parts.push(theme.fg("dim", ` | ${t("cli.commands.autoresearch.dashboard.mode_off")}`));
+		if (!runtime.autoresearchMode)
+			parts.push(theme.fg("dim", ` | ${t("cli.commands.autoresearch.dashboard.mode_off")}`));
 		return parts.join("");
 	}
 	if (state.results.length === 0) {
 		const parts = [
 			theme.fg("accent", "autoresearch"),
-			theme.fg("warning", ` ${runtime.autoresearchMode ? t("cli.commands.autoresearch.dashboard.baseline_pending") : t("cli.commands.autoresearch.dashboard.mode_off")}`),
+			theme.fg(
+				"warning",
+				` ${runtime.autoresearchMode ? t("cli.commands.autoresearch.dashboard.baseline_pending") : t("cli.commands.autoresearch.dashboard.mode_off")}`,
+			),
 		];
 		if (state.name) parts.push(theme.fg("dim", ` | ${replaceTabs(state.name)}`));
 		if (runtime.autoresearchMode) parts.push(theme.fg("dim", t("cli.commands.autoresearch.dashboard.run_baseline")));
@@ -107,24 +119,62 @@ function collapsedLine(runtime: AutoresearchDashboardRuntime, theme: Theme, now:
 		theme.fg("muted", ` ${t("cli.commands.autoresearch.dashboard.runs", { count: current.length })}`),
 		theme.fg("success", ` ${t("cli.commands.autoresearch.dashboard.kept", { count: counts.keep })}`),
 	];
-	if (archived > 0) parts.push(theme.fg("dim", t("cli.commands.autoresearch.dashboard.archived_count", { count: archived })));
-	if (counts.crash > 0) parts.push(theme.fg("error", t("cli.commands.autoresearch.dashboard.crashed_short", { count: counts.crash })));
-	if (counts.checks_failed > 0) parts.push(theme.fg("error", ` ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`));
+	if (archived > 0)
+		parts.push(theme.fg("dim", t("cli.commands.autoresearch.dashboard.archived_count", { count: archived })));
+	if (counts.crash > 0)
+		parts.push(theme.fg("error", t("cli.commands.autoresearch.dashboard.crashed_short", { count: counts.crash })));
+	if (counts.checks_failed > 0)
+		parts.push(
+			theme.fg(
+				"error",
+				` ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`,
+			),
+		);
 	parts.push(theme.fg("dim", " | "));
 	if (best && state.bestMetric !== null && best.result.metric !== state.bestMetric) {
-		parts.push(theme.fg("warning", t("cli.commands.autoresearch.dashboard.best_value", { value: formatNum(best.result.metric, state.metricUnit) })));
-		parts.push(theme.fg("dim", ` ${t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) })}`));
+		parts.push(
+			theme.fg(
+				"warning",
+				t("cli.commands.autoresearch.dashboard.best_value", {
+					value: formatNum(best.result.metric, state.metricUnit),
+				}),
+			),
+		);
+		parts.push(
+			theme.fg(
+				"dim",
+				` ${t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) })}`,
+			),
+		);
 	} else if (state.bestMetric !== null) {
-		parts.push(theme.fg("warning", t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) })));
+		parts.push(
+			theme.fg(
+				"warning",
+				t("cli.commands.autoresearch.dashboard.baseline_value", {
+					value: formatNum(state.bestMetric, state.metricUnit),
+				}),
+			),
+		);
 	} else {
 		parts.push(theme.fg("warning", t("cli.commands.autoresearch.dashboard.no_kept")));
 	}
 	if (state.confidence !== null) {
 		const color = state.confidence >= 2 ? "success" : state.confidence >= 1 ? "warning" : "error";
-		parts.push(theme.fg("dim", " | "), theme.fg(color, t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })));
+		parts.push(
+			theme.fg("dim", " | "),
+			theme.fg(
+				color,
+				t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) }),
+			),
+		);
 	}
 	if (runtime.runningExperiment) {
-		parts.push(theme.fg("dim", ` | ${t("cli.commands.autoresearch.dashboard.running")} ${formatElapsed(now - runtime.runningExperiment.startedAt)}`));
+		parts.push(
+			theme.fg(
+				"dim",
+				` | ${t("cli.commands.autoresearch.dashboard.running")} ${formatElapsed(now - runtime.runningExperiment.startedAt)}`,
+			),
+		);
 	} else if (!runtime.autoresearchMode) {
 		parts.push(theme.fg("dim", ` | ${modeStatus(runtime)}`));
 	}
@@ -183,17 +233,30 @@ export function dashboardLines(
 					: "";
 			const lines = [
 				cut(`${t("cli.commands.autoresearch.dashboard.pending_run_label")}: #${pending.runNumber}`),
-				cut(`${t("cli.commands.autoresearch.dashboard.result")}: ${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")}${primary}`),
-				cut(`${t("cli.commands.autoresearch.dashboard.next_action")}: ${t("cli.commands.autoresearch.dashboard.finish_log")}`),
+				cut(
+					`${t("cli.commands.autoresearch.dashboard.result")}: ${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")}${primary}`,
+				),
+				cut(
+					`${t("cli.commands.autoresearch.dashboard.next_action")}: ${t("cli.commands.autoresearch.dashboard.finish_log")}`,
+				),
 			];
-			if (!runtime.autoresearchMode) lines.push(cut(`${t("cli.commands.autoresearch.dashboard.mode")}: ${t("cli.commands.autoresearch.dashboard.off")}`));
+			if (!runtime.autoresearchMode)
+				lines.push(
+					cut(`${t("cli.commands.autoresearch.dashboard.mode")}: ${t("cli.commands.autoresearch.dashboard.off")}`),
+				);
 			return lines;
 		}
 		if (runtime.autoresearchMode) {
 			return [
-				cut(`${t("cli.commands.autoresearch.dashboard.current_segment")}: ${t("cli.commands.autoresearch.dashboard.runs", { count: 0 })}`),
-				cut(`${t("cli.commands.autoresearch.dashboard.baseline")}: ${t("cli.commands.autoresearch.dashboard.pending")}`),
-				cut(`${t("cli.commands.autoresearch.dashboard.next_action")}: ${t("cli.commands.autoresearch.dashboard.log_baseline")}`),
+				cut(
+					`${t("cli.commands.autoresearch.dashboard.current_segment")}: ${t("cli.commands.autoresearch.dashboard.runs", { count: 0 })}`,
+				),
+				cut(
+					`${t("cli.commands.autoresearch.dashboard.baseline")}: ${t("cli.commands.autoresearch.dashboard.pending")}`,
+				),
+				cut(
+					`${t("cli.commands.autoresearch.dashboard.next_action")}: ${t("cli.commands.autoresearch.dashboard.log_baseline")}`,
+				),
 			];
 		}
 		return [theme.fg("dim", t("cli.commands.autoresearch.dashboard.empty"))];
@@ -210,24 +273,34 @@ export function dashboardLines(
 				t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed }),
 			].join("  "),
 		),
-		cut(`${t("cli.commands.autoresearch.dashboard.baseline")}: ${formatNum(baseline, state.metricUnit)}${baselineRun ? ` (#${baselineRun})` : ""}`),
+		cut(
+			`${t("cli.commands.autoresearch.dashboard.baseline")}: ${formatNum(baseline, state.metricUnit)}${baselineRun ? ` (#${baselineRun})` : ""}`,
+		),
 	];
 	if (state.results.length > current.length) {
-		lines.push(cut(t("cli.commands.autoresearch.dashboard.archived_summary", { count: state.results.length - current.length })));
+		lines.push(
+			cut(
+				t("cli.commands.autoresearch.dashboard.archived_summary", { count: state.results.length - current.length }),
+			),
+		);
 	}
 	if (pending) {
 		lines.push(
-			cut(`${t("cli.commands.autoresearch.dashboard.pending_run_label")}: #${pending.runNumber} (${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")}) — ${t("cli.commands.autoresearch.dashboard.log_required")}`),
+			cut(
+				`${t("cli.commands.autoresearch.dashboard.pending_run_label")}: #${pending.runNumber} (${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")}) — ${t("cli.commands.autoresearch.dashboard.log_required")}`,
+			),
 		);
 	}
-	if (!runtime.autoresearchMode) lines.push(cut(`${t("cli.commands.autoresearch.dashboard.mode")}: ${modeStatus(runtime)}`));
+	if (!runtime.autoresearchMode)
+		lines.push(cut(`${t("cli.commands.autoresearch.dashboard.mode")}: ${modeStatus(runtime)}`));
 	if (best) {
 		let progress = `${t("cli.commands.autoresearch.dashboard.best")}: ${formatNum(best.result.metric, state.metricUnit)} (#${best.result.runNumber ?? best.index + 1})`;
 		if (baseline !== null && baseline !== 0 && best.result.metric !== baseline) {
 			const delta = ((best.result.metric - baseline) / baseline) * 100;
 			progress += ` ${delta > 0 ? "+" : ""}${delta.toFixed(1)}%`;
 		}
-		if (state.confidence !== null) progress += `  ${t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })}`;
+		if (state.confidence !== null)
+			progress += `  ${t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })}`;
 		lines.push(cut(progress));
 		if (bestSecondary.length > 0) lines.push(cut(`Secondary: ${bestSecondary.join("  ")}`));
 	}
@@ -264,7 +337,12 @@ export function dashboardLines(
 	lines.push(theme.fg("borderMuted", "-".repeat(Math.max(0, width - 1))));
 	const visible = maxRows > 0 ? current.slice(-maxRows) : current;
 	if (visible.length < current.length) {
-		lines.push(theme.fg("dim", t("cli.commands.autoresearch.dashboard.hidden_ansi", { count: current.length - visible.length })));
+		lines.push(
+			theme.fg(
+				"dim",
+				t("cli.commands.autoresearch.dashboard.hidden_ansi", { count: current.length - visible.length }),
+			),
+		);
 	}
 	for (const result of visible) lines.push(resultRow(theme, runtime, result, baselineSecondary, widths, width));
 	return lines;

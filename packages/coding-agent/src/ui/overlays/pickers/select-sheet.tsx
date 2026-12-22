@@ -117,32 +117,67 @@ function sheetSearch(props: SelectSheetProps, selected: ReturnType<typeof signal
 	const blocked = () => field.focused || !!compileMenuRegex(field.value)?.error;
 	const key = (event: KeyEvent) => {
 		if (event.kind === "release") return true;
-		if (field.handle(event)) { sync(); return true; }
+		if (field.handle(event)) {
+			sync();
+			return true;
+		}
 		const action = keys.read(event);
 		if (!action || action === "pending") return false;
-		if (action.kind === "search") { field.focus(); sync(); return true; }
+		if (action.kind === "search") {
+			field.focus();
+			sync();
+			return true;
+		}
 		if (action.kind !== "move" && action.kind !== "boundary") return false;
 		const list = items();
 		const index = list.findIndex(item => item.id === selected.peek());
 		const disabled = (i: number) => !!list[i]?.disabled;
-		const at = action.kind === "move" ? menuMove(list.length, index, action.delta, disabled, true)
-			: action.edge === "first" ? menuCoerce(list.length, 0, 1, disabled) : menuCoerce(list.length, list.length - 1, -1, disabled);
+		const at =
+			action.kind === "move"
+				? menuMove(list.length, index, action.delta, disabled, true)
+				: action.edge === "first"
+					? menuCoerce(list.length, 0, 1, disabled)
+					: menuCoerce(list.length, list.length - 1, -1, disabled);
 		const item = list[at];
-		if (item && !item.disabled) { selected.set(item.id); props.onHighlight?.(item.id); }
+		if (item && !item.disabled) {
+			selected.set(item.id);
+			props.onHighlight?.(item.id);
+		}
 		return true;
 	};
 	const status = computed(() => {
 		displayLocale();
 		const { value } = state();
-		return pickerListState(resolveListState({ sourceCount: read(props.items).length, visibleCount: items().length,
-			filtered: !!value.trim(), filterError: compileMenuRegex(value)?.error }));
+		return pickerListState(
+			resolveListState({
+				sourceCount: read(props.items).length,
+				visibleCount: items().length,
+				filtered: !!value.trim(),
+				filterError: compileMenuRegex(value)?.error,
+			}),
+		);
 	});
 	const confirm = () => {
 		if (!field.focused) return false;
-		if (!compileMenuRegex(field.value)?.error) { field.acceptPreview(); sync(); }
+		if (!compileMenuRegex(field.value)?.error) {
+			field.acceptPreview();
+			sync();
+		}
 		return true;
 	};
-	return { items, state, status, key, blocked, confirm, back: () => { if (!field.back()) return false; sync(); return true; } };
+	return {
+		items,
+		state,
+		status,
+		key,
+		blocked,
+		confirm,
+		back: () => {
+			if (!field.back()) return false;
+			sync();
+			return true;
+		},
+	};
 }
 
 /** A select sheet (see the module docs). */
@@ -151,23 +186,37 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 	const search = props.searchable ? sheetSearch(props, selected) : undefined;
 	const items = search?.items ?? (() => read(props.items));
 	const enabled = (id: string): boolean => items().some(item => item.id === id && !item.disabled);
-	const initial = props.navigation ? props.navigation.selected : props.initial ?? read(props.current)?.[0];
-	if (!props.selected) selected.set(initial === undefined ? (items().find(item => !item.disabled)?.id ?? null) : initial !== null && enabled(initial) ? initial : null);
+	const initial = props.navigation ? props.navigation.selected : (props.initial ?? read(props.current)?.[0]);
+	if (!props.selected)
+		selected.set(
+			initial === undefined
+				? (items().find(item => !item.disabled)?.id ?? null)
+				: initial !== null && enabled(initial)
+					? initial
+					: null,
+		);
 	// A refresh may remove the target while a confirmation is queued. Never substitute another row.
 	const current = (): string | null => {
 		const id = selected();
 		return id !== null && items().some(item => item.id === id) ? id : null;
 	};
-		const actions = props.actions ?? (() => {
-		displayLocale();
-		const id = current();
-		const close = closeAction(t("tui.picker.close"));
-		const actions = id !== null && enabled(id)
-			? [pickerAction("confirm", props.confirmLabel ?? t("tui.picker.select"), confirmKbd(), { primary: true })]
-			: [];
-		if (props.extraAction && !search?.state().focused) actions.push(props.extraAction.button);
-		return [...actions, close];
-	});
+	const actions =
+		props.actions ??
+		(() => {
+			displayLocale();
+			const id = current();
+			const close = closeAction(t("tui.picker.close"));
+			const actions =
+				id !== null && enabled(id)
+					? [
+							pickerAction("confirm", props.confirmLabel ?? t("tui.picker.select"), confirmKbd(), {
+								primary: true,
+							}),
+						]
+					: [];
+			if (props.extraAction && !search?.state().focused) actions.push(props.extraAction.button);
+			return [...actions, close];
+		});
 	return (
 		<col>
 			<picker
@@ -175,13 +224,26 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				title={props.title}
 				subtitle={() => read(props.subtitle)}
 				icon={props.icon}
-				noun={() => { displayLocale(); return read(props.noun) ?? t("tui.picker.options"); }}
+				noun={() => {
+					displayLocale();
+					return read(props.noun) ?? t("tui.picker.options");
+				}}
 				size="md"
 				layout={props.layout ?? "rows"}
 				preview="none"
 				onKey={key => props.onKey?.(key, current(), !!search?.state().focused) || !!search?.key(key)}
-				query={() => search ? (search.state().focused || search.state().value ? search.state().value : null) : props.query === undefined ? null : read(props.query)}
-				cursor={() => search ? search.state().cursor : props.query === undefined ? undefined : (read(props.cursor) ?? 0)}
+				query={() =>
+					search
+						? search.state().focused || search.state().value
+							? search.state().value
+							: null
+						: props.query === undefined
+							? null
+							: read(props.query)
+				}
+				cursor={() =>
+					search ? search.state().cursor : props.query === undefined ? undefined : (read(props.cursor) ?? 0)
+				}
 				items={items}
 				selected={current}
 				current={() => read(props.current)}

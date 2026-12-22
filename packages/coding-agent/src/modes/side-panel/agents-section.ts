@@ -2,7 +2,13 @@ import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import type { MenuKeyReader } from "../../ui/keys/menu-navigation";
 import type { PanelPointer, PanelSelectionTarget } from "./section";
 import { agentOperation, liveAgentProgress } from "../view-model/overlays/agent-hub-renderer";
-import { hubModel, type ShortModelSlugs, shortModelSlugsFor, STATUS_COLOR, STATUS_SYMBOL } from "../../ui/overlays/pickers/agent-hub-model";
+import {
+	hubModel,
+	type ShortModelSlugs,
+	shortModelSlugsFor,
+	STATUS_COLOR,
+	STATUS_SYMBOL,
+} from "../../ui/overlays/pickers/agent-hub-model";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AgentRecordLike, AgentStatus } from "../../registry/agent-hub-types";
 import { agentColored } from "../../ui/tools/agent-identity";
@@ -150,8 +156,10 @@ class AgentControls {
 	renderPopup(rowBudget: number): { title: string; rows: string[]; firstRow: number } {
 		const theme = currentTheme();
 		const count = Math.max(0, rowBudget);
-		const startIndex = this.#popupStart = Math.max(0, Math.min(this.#selected!, POPUP_ROWS.length - count,
-			Math.max(this.#popupStart, this.#selected! - count + 1)));
+		const startIndex = (this.#popupStart = Math.max(
+			0,
+			Math.min(this.#selected!, POPUP_ROWS.length - count, Math.max(this.#popupStart, this.#selected! - count + 1)),
+		));
 		const endIndex = Math.min(POPUP_ROWS.length, startIndex + count);
 		const rows: string[] = [];
 		for (let index = startIndex; index < endIndex; index++) {
@@ -392,9 +400,7 @@ class AgentsContent {
 		}
 		for (let row = start; row < lines.length; row++) {
 			const fitted = truncateToWidth(lines[row]!, width);
-			lines[row] = hovered
-				? selectedRow(fitted, width)
-				: fitted;
+			lines[row] = hovered ? selectedRow(fitted, width) : fitted;
 		}
 	}
 

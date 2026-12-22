@@ -72,7 +72,12 @@ export function renderWorkflowNotice({
 	MagicKeywordContext,
 	"tools" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel"
 >): string {
-	return renderPromptAsset("system/workflow-notice.md", workflowNotice, { tools, scoutAvailable, evalTools, py, js, freshAgents, perCallModel }, { kind: "notice" }).trim();
+	return renderPromptAsset(
+		"system/workflow-notice.md",
+		workflowNotice,
+		{ tools, scoutAvailable, evalTools, py, js, freshAgents, perCallModel },
+		{ kind: "notice" },
+	).trim();
 }
 
 export const MAGIC_KEYWORDS = [

@@ -165,7 +165,8 @@ describe("InputController.handleLargePaste gate", () => {
 			const submitted = vi.fn();
 			composer.onSubmit = submitted;
 			const payload = Array.from({ length: 100 }, (_, i) => String(i)).join("\n");
-			for (const event of decodeInput("\x1b[200~" + payload + "\x1b[201~" + enter, { kitty: true })) input.dispatch(ctx, event);
+			for (const event of decodeInput("\x1b[200~" + payload + "\x1b[201~" + enter, { kitty: true }))
+				input.dispatch(ctx, event);
 			await Promise.resolve();
 			expect(showHookSelector).not.toHaveBeenCalled();
 			expect(submitted.mock.calls.map(call => call[0].trimEnd())).toEqual([payload]);
@@ -178,7 +179,8 @@ describe("InputController.handleLargePaste gate", () => {
 		composer.onSubmit = submitted;
 		const payload = Array.from({ length: 15 }, (_, i) => String(i)).join("\n");
 		for (const event of decodeInput("\x1b[200~" + payload + "\x1b[201~x")) {
-			if (input.dispatch(ctx, event) === "unhandled" && event.type === "key" && event.key.text) composer.insertText(event.key.text);
+			if (input.dispatch(ctx, event) === "unhandled" && event.type === "key" && event.key.text)
+				composer.insertText(event.key.text);
 		}
 		await Promise.resolve();
 		expect(showHookSelector).toHaveBeenCalledTimes(1);

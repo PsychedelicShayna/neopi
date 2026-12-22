@@ -250,7 +250,8 @@ function textRows(theme: Theme, text: string): string[] {
 	const rows = ["", ""];
 	for (const line of lines.slice(0, TEXT_LINES))
 		rows.push(theme.fg("toolOutput", truncate(replaceTabs(line), TEXT_WIDTH)));
-	if (lines.length > TEXT_LINES) rows.push(theme.fg("dim", t("tools.edit.more_lines_ellipsis", { count: lines.length - TEXT_LINES })));
+	if (lines.length > TEXT_LINES)
+		rows.push(theme.fg("dim", t("tools.edit.more_lines_ellipsis", { count: lines.length - TEXT_LINES })));
 	while (rows.length > 0 && visibleWidth(rows[rows.length - 1]!) === 0) rows.pop();
 	return rows;
 }

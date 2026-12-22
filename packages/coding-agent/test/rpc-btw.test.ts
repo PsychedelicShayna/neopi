@@ -205,12 +205,16 @@ describe("RPC /btw", () => {
 			if (move === "fork") await rpc.prompt("slow main turn");
 			const turn = await slow();
 			const state = await rpc.getState();
-			const refusal = await rejectionOf(move === "fork" ? rpc.fork() : rpc.navigateTree({
-				targetId: "no-such-entry",
-				expectedSessionId: state.sessionId,
-				expectedSessionFile: state.sessionFile ?? null,
-				expectedLeafId: (await rpc.getTree()).leafId,
-			}));
+			const refusal = await rejectionOf(
+				move === "fork"
+					? rpc.fork()
+					: rpc.navigateTree({
+							targetId: "no-such-entry",
+							expectedSessionId: state.sessionId,
+							expectedSessionFile: state.sessionFile ?? null,
+							expectedLeafId: (await rpc.getTree()).leafId,
+						}),
+			);
 			expect(refusal).toBeInstanceOf(RpcCommandError);
 			expect(refusal).toMatchObject({ code: move === "fork" ? "session_busy" : "entry_not_found" });
 			expect((await rpc.getBtwHistory())[0]).toMatchObject({ id: turn.id, status: "running" });

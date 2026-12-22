@@ -341,19 +341,30 @@ export class ExtensionDashboardModel {
 		return dashboardLayout(this, size.columns, size.rows, this.terminal.theme());
 	}
 
-	get blocksMenuHistory(): boolean { return this.#pending > 0; }
+	get blocksMenuHistory(): boolean {
+		return this.#pending > 0;
+	}
 
 	async #run(operation: Promise<void>): Promise<void> {
 		this.#pending++;
-		try { await operation; }
-		finally { this.#pending--; this.touch(); }
+		try {
+			await operation;
+		} finally {
+			this.#pending--;
+			this.touch();
+		}
 		// Reloading reads inventory only. History is safe once persistence and live changes finish.
 		await this.#reload();
 	}
 
 	navigationSnapshot() {
-		return { provider: this.tabs[this.activeTab]?.id, pane: this.pane, list: this.list.navigationSnapshot(),
-			expanded: this.inspector.expanded, scroll: this.inspectorScroll };
+		return {
+			provider: this.tabs[this.activeTab]?.id,
+			pane: this.pane,
+			list: this.list.navigationSnapshot(),
+			expanded: this.inspector.expanded,
+			scroll: this.inspectorScroll,
+		};
 	}
 
 	restoreNavigation(saved: ReturnType<ExtensionDashboardModel["navigationSnapshot"]>): void {
@@ -379,11 +390,21 @@ export class ExtensionDashboardModel {
 		const max = Math.max(0, layout.inspectorTotal - layout.contentRows);
 		let next = Math.min(this.inspectorScroll, max);
 		switch (action.kind) {
-			case "boundary": next = action.edge === "first" ? 0 : max; break;
-			case "move": case "scroll": next += action.delta; break;
-			case "page": next += action.delta * Math.max(1, layout.contentRows - 1); break;
-			case "halfPage": next += action.delta * Math.max(1, Math.floor(layout.contentRows / 2)); break;
-			default: return;
+			case "boundary":
+				next = action.edge === "first" ? 0 : max;
+				break;
+			case "move":
+			case "scroll":
+				next += action.delta;
+				break;
+			case "page":
+				next += action.delta * Math.max(1, layout.contentRows - 1);
+				break;
+			case "halfPage":
+				next += action.delta * Math.max(1, Math.floor(layout.contentRows / 2));
+				break;
+			default:
+				return;
 		}
 		this.inspectorScroll = Math.max(0, Math.min(max, next));
 		const by = menuScrollBy(action);
@@ -479,7 +500,11 @@ export class ExtensionDashboardModel {
 
 	/** A native pick or action: rows select/toggle, scopes switch provider, toggle/expand/clear/close. */
 	event(kind: "select" | "activate" | "action", value: string | undefined, act?: string): void {
-		if (this.help) { this.help = false; this.touch(); return; }
+		if (this.help) {
+			this.help = false;
+			this.touch();
+			return;
+		}
 		if (kind !== "action") {
 			if (value !== undefined) {
 				this.#setPane("list");

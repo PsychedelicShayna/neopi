@@ -28,10 +28,19 @@ export function presentShellInspector(
 	return shell.overlays.show(
 		() => (
 			<overlay key="fullscreen" size="full" role="omp.app.screen" page={{}}>
-				{() => nativeRendering() && model.presentation() ? <text spans={[
-					{ s: "strong", t: inspectorTitle() },
-					{ s: provenanceColor(uiProvenance("features", "shell-visualizer")), t: uiProvenanceSuffix("features", "shell-visualizer") },
-				]} /> : null}
+				{() =>
+					nativeRendering() && model.presentation() ? (
+						<text
+							spans={[
+								{ s: "strong", t: inspectorTitle() },
+								{
+									s: provenanceColor(uiProvenance("features", "shell-visualizer")),
+									t: uiProvenanceSuffix("features", "shell-visualizer"),
+								},
+							]}
+						/>
+					) : null
+				}
 				<ShellVisualizer model={model} />
 			</overlay>
 		),

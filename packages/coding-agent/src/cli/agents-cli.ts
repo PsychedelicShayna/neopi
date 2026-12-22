@@ -136,7 +136,10 @@ export async function runAgentsCommand(cmd: AgentsCommandArgs): Promise<void> {
 			writeStdout(chalk.dim(t("cli.commands.agents.targetDirectory", { path: result.targetDir })));
 			writeStdout(
 				chalk.green(
-					t("cli.commands.agents.written", { success: currentTheme().symbols.symbol("status.success"), count: result.written.length }),
+					t("cli.commands.agents.written", {
+						success: currentTheme().symbols.symbol("status.success"),
+						count: result.written.length,
+					}),
 				),
 			);
 			if (result.skipped.length > 0) {

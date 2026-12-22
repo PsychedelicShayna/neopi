@@ -64,8 +64,8 @@ export interface RunFootProps {
 export function RunFoot(props: RunFootProps): JSXNode {
 	const failedWithCode = props.state === "failed" && props.exitCode !== undefined && props.exitCode !== 0;
 	const state = RUN_STATE[props.state];
- const word = failedWithCode ? t("tools.run.exit", { code: props.exitCode! }) : t(state.key);
- const facts = (props.facts ?? []).map(fact => fact.trim()).filter(fact => fact.length > 0);
+	const word = failedWithCode ? t("tools.run.exit", { code: props.exitCode! }) : t(state.key);
+	const facts = (props.facts ?? []).map(fact => fact.trim()).filter(fact => fact.length > 0);
 	const factSpans: TspSpan[] = [];
 	if (facts.length > 0) factSpans.push({ t: facts.join(" · "), s: "muted" });
 	for (const notice of outputNotices(props.meta)) {

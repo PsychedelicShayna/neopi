@@ -269,9 +269,12 @@ export function applyMaskedEdit(line: LineValue, edit: TextEdit): LineValue | un
 	const start = offsets[edit.from]!;
 	const end = offsets[edit.to]!;
 	const after = edit.cursor - edit.from - edit.text.length;
-	const cursor = edit.cursor <= edit.from ? offsets[edit.cursor]
-		: after <= 0 ? start + edit.cursor - edit.from
-		: start + edit.text.length + offsets[edit.to + after]! - end;
+	const cursor =
+		edit.cursor <= edit.from
+			? offsets[edit.cursor]
+			: after <= 0
+				? start + edit.cursor - edit.from
+				: start + edit.text.length + offsets[edit.to + after]! - end;
 	if (cursor === undefined || !Number.isFinite(cursor)) return undefined;
 	return { text: line.text.slice(0, start) + edit.text + line.text.slice(end), cursor };
 }

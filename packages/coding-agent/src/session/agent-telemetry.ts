@@ -1,12 +1,7 @@
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import {
-	addAssistantUsage,
-	agentUsageFromMessages,
-	emptyAgentUsage,
-	type AgentUsage,
-} from "../tools/agent-usage";
+import { addAssistantUsage, agentUsageFromMessages, emptyAgentUsage, type AgentUsage } from "../tools/agent-usage";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";

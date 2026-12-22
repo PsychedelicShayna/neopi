@@ -5052,7 +5052,8 @@ export function stripUnsupportedOpenAISamplingParams(
 		Reflect.deleteProperty(params, "frequency_penalty");
 	}
 	for (const key of SAMPLING_PARAMETER_NAMES) {
-		if (!compat.supportsSamplingParams || !compat.samplingParameters.includes(key)) Reflect.deleteProperty(params, key);
+		if (!compat.supportsSamplingParams || !compat.samplingParameters.includes(key))
+			Reflect.deleteProperty(params, key);
 	}
 }
 

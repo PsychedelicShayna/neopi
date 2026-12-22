@@ -57,7 +57,10 @@ describe("flushCompactionQueue failure", () => {
 	});
 
 	/** A session whose first turn is still streaming (a 60 s mock delay the abort cancels). */
-	async function startStreamingSession(options?: { registerLitCommand?: boolean; promptTemplates?: PromptTemplate[] }): Promise<AgentSession> {
+	async function startStreamingSession(options?: {
+		registerLitCommand?: boolean;
+		promptTemplates?: PromptTemplate[];
+	}): Promise<AgentSession> {
 		const started = Promise.withResolvers<void>();
 		const model = createMockModel({
 			responses: [

@@ -179,12 +179,7 @@ export const astGrepPresenter: ToolPresenter<AstGrepArgs, AstGrepDetails> = {
 				),
 				tone: "warning",
 				body: [
-					parseErrors.length > 0 && (
-						<NoteText
-							message={t("tools.common.scope_warning")}
-							token="warning"
-						/>
-					),
+					parseErrors.length > 0 && <NoteText message={t("tools.common.scope_warning")} token="warning" />,
 					issues,
 				],
 				term,

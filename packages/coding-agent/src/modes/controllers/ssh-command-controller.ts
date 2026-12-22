@@ -274,7 +274,9 @@ export class SSHCommandController {
 					[
 						currentTheme().fg("muted", t("overlays.ssh_command_controller.none")),
 						"",
-						t("overlays.ssh_command_controller.add_hint", { part1: `${currentTheme().fg("accent", "/ssh add")}` }),
+						t("overlays.ssh_command_controller.add_hint", {
+							part1: `${currentTheme().fg("accent", "/ssh add")}`,
+						}),
 					].join("\n"),
 				);
 				return;

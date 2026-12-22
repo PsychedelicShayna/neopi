@@ -499,12 +499,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
-		return this.#resolveOutput(url, {
-			outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
-			segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
-			...(await this.#outputScope(context)),
-			registry,
-		}, context);
+		return this.#resolveOutput(
+			url,
+			{
+				outputId: pid ? (pid.address.id ?? MAIN_AGENT_ID) : outputId,
+				segments: pid ? pid.segments : url.pathname.split("/").filter(Boolean).map(decodeSegment),
+				...(await this.#outputScope(context)),
+				registry,
+			},
+			context,
+		);
 	}
 
 	/**
@@ -606,7 +610,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			// non-terminal yield, or parked before publishing) is the same
 			// registry `write agent://<id>` delivers to: answer with its progress.
 			const progress = await progressSource();
-			if (progress) return this.#resolveProgress(url, progress, { extraction, main: ref?.kind === "main", storage }, context?.cwd);
+			if (progress)
+				return this.#resolveProgress(
+					url,
+					progress,
+					{ extraction, main: ref?.kind === "main", storage },
+					context?.cwd,
+				);
 			if (!scan) throw new Error("No session - agent outputs unavailable");
 			if (!scan.anyDirExists) throw new Error("No artifacts directory found");
 			const registered =
@@ -637,11 +647,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		// unmarked, a reader takes it as the current state.
 		if (!extraction && (registry ? ref && isSuperseded(registry, outputId) : target.remoteStatus === "running")) {
 			const publishedAt = (await fs.stat(scan.foundPath)).mtimeMs;
-			content = `${renderPromptAsset("tools/agent-url-superseded.md", agentSupersededTemplate, {
-				id: outputId,
-				age: formatDuration(Math.max(0, Date.now() - publishedAt)),
-				transcript,
-			}, { cwd: context?.cwd, kind: "notice" })}${rawContent}`;
+			content = `${renderPromptAsset(
+				"tools/agent-url-superseded.md",
+				agentSupersededTemplate,
+				{
+					id: outputId,
+					age: formatDuration(Math.max(0, Date.now() - publishedAt)),
+					transcript,
+				},
+				{ cwd: context?.cwd, kind: "notice" },
+			)}${rawContent}`;
 			notes.push(`Superseded: ${outputId} is running a newer turn`);
 		}
 		let contentType: InternalResource["contentType"] = "text/markdown";
@@ -732,16 +747,21 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const sections = yieldSections(messages);
 		const lastText = lastAssistantText(messages);
-		const content = `${renderPromptAsset("tools/agent-url-progress.md", agentProgressTemplate, {
-			id: ref.id,
-			status: ref.status,
-			sections,
-			lastText,
-			empty: sections.length === 0 && !lastText,
-			main,
-			publishedEmpty,
-			transcript: !ref.remote,
-		}, { cwd, kind: "notice" })}\n`;
+		const content = `${renderPromptAsset(
+			"tools/agent-url-progress.md",
+			agentProgressTemplate,
+			{
+				id: ref.id,
+				status: ref.status,
+				sections,
+				lastText,
+				empty: sections.length === 0 && !lastText,
+				main,
+				publishedEmpty,
+				transcript: !ref.remote,
+			},
+			{ cwd, kind: "notice" },
+		)}\n`;
 		return {
 			url: url.href,
 			content,

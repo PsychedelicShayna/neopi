@@ -963,8 +963,8 @@ export class PlanReviewModel {
 			if (isUpKey(id, text)) return this.#setFocus("body");
 			if (isDownKey(id, text)) return;
 		}
-		const left = id === "left" || (this.slider !== undefined && (text === "h" && getMenuSearchVimMode()));
-		const right = id === "right" || (this.slider !== undefined && (text === "l" && getMenuSearchVimMode()));
+		const left = id === "left" || (this.slider !== undefined && text === "h" && getMenuSearchVimMode());
+		const right = id === "right" || (this.slider !== undefined && text === "l" && getMenuSearchVimMode());
 		if (left) return this.#moveSlider(-1);
 		if (right) return this.#moveSlider(1);
 		if (isUpKey(id, text)) {

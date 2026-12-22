@@ -44,7 +44,9 @@ export function LogoutAccountSelector(props: LogoutAccountSelectorProps): JSXNod
 	const accounts = props.accounts;
 	const byId = new Map(accounts.map(account => [String(account.credentialId), account]));
 	const current = accounts.filter(account => account.active).map(account => String(account.credentialId));
-	const selected = signal<string | null>(props.initial?.selected ?? current[0] ?? (accounts[0] ? String(accounts[0].credentialId) : null));
+	const selected = signal<string | null>(
+		props.initial?.selected ?? current[0] ?? (accounts[0] ? String(accounts[0].credentialId) : null),
+	);
 	const selectedAccount = (): LogoutAccount | undefined => byId.get(selected() ?? "");
 	const actions = (): TspPickerAction[] => {
 		const connection = selectedAccount()?.connection;

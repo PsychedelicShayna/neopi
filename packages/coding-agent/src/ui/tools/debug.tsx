@@ -164,7 +164,11 @@ export const debugPresenter: ToolPresenter<DebugArgs, DebugDetails> = {
 						}))}
 					/>
 				) : undefined,
-				output ? <ansi text={output} /> : <text spans={[{ s: "muted", t: t("tools.common.no_output_plain") }]} wrap="word" />,
+				output ? (
+					<ansi text={output} />
+				) : (
+					<text spans={[{ s: "muted", t: t("tools.common.no_output_plain") }]} wrap="word" />
+				),
 			],
 			term: {
 				look: "debug",

@@ -106,11 +106,15 @@ function paintProcRead(node: UiNode, cx: PaintContext): Block {
 		const visible = output
 			.slice(-limit)
 			.map(line => `  ${styleReplayedRow(truncate(safeText(line), LINE_WIDTH), "")}`);
-		if (output.length > limit) visible.unshift(theme.fg("dim", t("tools.proc.earlier_lines", { count: output.length - limit })));
+		if (output.length > limit)
+			visible.unshift(theme.fg("dim", t("tools.proc.earlier_lines", { count: output.length - limit })));
 		rows = [header(cx, term, "info", meta), ...visible];
 	} else if (term.table) {
 		const { jobs, services, agents } = term.table;
-		const counts = [t("tools.proc.jobs", { count: jobs.length }), t("tools.proc.services", { count: services.length })];
+		const counts = [
+			t("tools.proc.jobs", { count: jobs.length }),
+			t("tools.proc.services", { count: services.length }),
+		];
 		if (agents.length) counts.push(t("tools.proc.agents", { count: agents.length }));
 		const items = [
 			...jobs.map(job => jobRow(cx, job)),

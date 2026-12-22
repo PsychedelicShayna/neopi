@@ -589,7 +589,9 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const images = runtime.input?.images ? [...runtime.input.images] : [];
 			const imageLinks = runtime.input?.imageLinks ? [...runtime.input.imageLinks] : images.map(() => undefined);
-			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - parsed.input.length) ?? [parsed.input];
+			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - parsed.input.length) ?? [
+				parsed.input,
+			];
 			const id = schedules.schedule(
 				parsed.delayMs,
 				() =>

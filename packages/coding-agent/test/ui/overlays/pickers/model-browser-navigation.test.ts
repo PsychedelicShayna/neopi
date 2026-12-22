@@ -254,8 +254,11 @@ test("discovery dates survive fuzzy search and paid speech is not free token usa
 	const first = menu.selected()!;
 	menu.handleInput("j");
 	const second = menu.selected()!;
-	const paid = { ...second, model: { ...second.model, cost: { ...second.model.cost, speech: { audioInputPerHour: 0.21 } } },
-		discovery: { timestamp: 2, date: "2026-12-20", color: "accent", unavailable: true } };
+	const paid = {
+		...second,
+		model: { ...second.model, cost: { ...second.model.cost, speech: { audioInputPerHour: 0.21 } } },
+		discovery: { timestamp: 2, date: "2026-12-20", color: "accent", unavailable: true },
+	};
 	menu.setItems([paid, { ...first, discovery: { ...paid.discovery, timestamp: 1, date: "2026-12-19" } }]);
 	menu.setQuery("model");
 	expect(menu.queryMatches?.map(item => item.id)).toEqual([second.id, first.id]);

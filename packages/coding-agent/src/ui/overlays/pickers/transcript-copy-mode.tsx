@@ -1,12 +1,26 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { computed, getOwner, type JSXNode, type KeyEvent, onCleanup, runWithOwner, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	getOwner,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	runWithOwner,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { defineRolePainter, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
-import { type CopyBlock, type CopyBlockKind, type CopyModeMode, CopyModeState } from "../../../session/transcript/copy-mode";
+import {
+	type CopyBlock,
+	type CopyBlockKind,
+	type CopyModeMode,
+	CopyModeState,
+} from "../../../session/transcript/copy-mode";
 import { recentTranscriptEntries, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
 import { replaceTabs } from "../../../utils/text-width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
@@ -71,7 +85,11 @@ export function TranscriptCopyMode(props: CopyProps): JSXNode {
 				for (const row of paintNode(env, block.node, columns).rows) styled.push(replaceTabs(row));
 				if (styled.length > start) blocks.push({ start, end: styled.length, kind: props.kind(block) });
 			}
-			state.setBuffer(styled.map(row => Bun.stripANSI(row).trimEnd()), blocks, prepend ? styled.length - before : 0);
+			state.setBuffer(
+				styled.map(row => Bun.stripANSI(row).trimEnd()),
+				blocks,
+				prepend ? styled.length - before : 0,
+			);
 			if (!width) state.toBottom();
 			width = columns;
 		}
@@ -95,7 +113,10 @@ export function TranscriptCopyMode(props: CopyProps): JSXNode {
 		for (const id of keys) {
 			const result = state.handleKey(id);
 			if (result.yank !== undefined) props.onYank(result.yank);
-			if (result.close) { props.onClose(); return true; }
+			if (result.close) {
+				props.onClose();
+				return true;
+			}
 		}
 		moved();
 		return true;
@@ -109,7 +130,10 @@ export function TranscriptCopyMode(props: CopyProps): JSXNode {
 			let row = styled[line] ?? "";
 			if (line < state.lineCount) {
 				const d = state.decorations(line);
-				if (d.selection) row = paintCells(row, d.selection[0], Math.min(width, d.selection[1]), text => theme.style("selected", text));
+				if (d.selection)
+					row = paintCells(row, d.selection[0], Math.min(width, d.selection[1]), text =>
+						theme.style("selected", text),
+					);
 				for (const [a, b] of d.matches) row = paintCells(row, a, b, text => inverse(theme.style("warning", text)));
 				if (d.currentMatch) row = paintCells(row, ...d.currentMatch, text => inverse(theme.style("accent", text)));
 				if (d.cursor) row = paintCells(row, ...d.cursor, inverse);
@@ -134,33 +158,49 @@ export function TranscriptCopyMode(props: CopyProps): JSXNode {
 		return { rows, footer: gap >= 2 ? left + " ".repeat(gap) + position : left };
 	});
 	const title = () => t("overlays.copy_mode.title") + (props.provenance ?? "");
-	return <card role="omp.overlay.transcriptCopy" head={title} term={frame} onKey={onKey}
-		onAction={(act, event) => {
-			layout();
-			if (act === "scroll") state.scrollLines(Number(event.value));
-			else if (act === "cursor") {
-				const [row, col] = String(event.value).split(":").map(Number);
-				if (Number.isInteger(row) && Number.isInteger(col)) state.moveToCell(state.top + row!, col!);
-			}
-			moved();
-		}}>
-		{() => frame().rows.map((row, i) => <text key={String(i)} spans={[{ t: Bun.stripANSI(row) }]} />)}
-		<text key="status" spans={() => [{ t: Bun.stripANSI(frame().footer) }]} />
-	</card>;
+	return (
+		<card
+			role="omp.overlay.transcriptCopy"
+			head={title}
+			term={frame}
+			onKey={onKey}
+			onAction={(act, event) => {
+				layout();
+				if (act === "scroll") state.scrollLines(Number(event.value));
+				else if (act === "cursor") {
+					const [row, col] = String(event.value).split(":").map(Number);
+					if (Number.isInteger(row) && Number.isInteger(col)) state.moveToCell(state.top + row!, col!);
+				}
+				moved();
+			}}
+		>
+			{() => frame().rows.map((row, i) => <text key={String(i)} spans={[{ t: Bun.stripANSI(row) }]} />)}
+			<text key="status" spans={() => [{ t: Bun.stripANSI(frame().footer) }]} />
+		</card>
+	);
 }
 
 defineRolePainter("card", "omp.overlay.transcriptCopy", (node, cx) => {
 	const { head, term } = node.props() as { head: string; term: { rows: string[]; footer: string } };
 	const rule = cx.theme.style("border", "─".repeat(cx.width));
 	const rows = [rule, head + " · " + t("overlays.copy_mode.controls"), rule, ...term.rows, term.footer, rule];
-	return { rows: rows.map(row => truncate(row, cx.width, "")), hits: [{ node, row: 0, col: 0, width: cx.width, height: rows.length }] };
+	return {
+		rows: rows.map(row => truncate(row, cx.width, "")),
+		hits: [{ node, row: 0, col: 0, width: cx.width, height: rows.length }],
+	};
 });
 
 defineRoleWidget("card", "omp.overlay.transcriptCopy", {
 	mouse(_node, mouse, at, cx, hit) {
 		if (mouse.action !== "press") return true;
 		if (mouse.button === "wheel-up" || mouse.button === "wheel-down") {
-			cx.emit({ type: "action", key: cx.keypath, act: "scroll", value: mouse.button === "wheel-up" ? "-3" : "3", mods: [] });
+			cx.emit({
+				type: "action",
+				key: cx.keypath,
+				act: "scroll",
+				value: mouse.button === "wheel-up" ? "-3" : "3",
+				mods: [],
+			});
 		} else if (mouse.button === "left" && at.row >= 3 && at.row < hit.height - 2) {
 			cx.emit({ type: "action", key: cx.keypath, act: "cursor", value: `${at.row - 3}:${at.col}`, mods: [] });
 		}

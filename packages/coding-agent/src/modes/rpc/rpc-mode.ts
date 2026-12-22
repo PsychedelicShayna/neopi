@@ -18,7 +18,16 @@ import type { ImageContent, MessageOrigin, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, getAgentDir, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	getAgentDir,
+	isRecord,
+	logger,
+	postmortem,
+	Snowflake,
+	stringifyJsonLine,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -125,7 +134,14 @@ import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControl, type RpcDictationControllerFactory } from "./rpc-dictation";
-import { LIVE_ENGINES, RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory, type RpcLiveStartOptions, type RpcNeoLiveSessionFactory } from "./rpc-live";
+import {
+	LIVE_ENGINES,
+	RpcLiveBridge,
+	type RpcLiveControl,
+	type RpcLiveSessionFactory,
+	type RpcLiveStartOptions,
+	type RpcNeoLiveSessionFactory,
+} from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
@@ -2083,7 +2099,11 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 								trackBackground(() => task().finally(() => builtinCommandAborts.delete(builtinAbort)));
 							},
 							notifyTitleChanged: async () => {
-								output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
+								output({
+									type: "session_info_update",
+									title: session.sessionName,
+									sessionId: session.sessionId,
+								});
 							},
 							notifyConfigChanged: async () => {
 								output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
@@ -2407,7 +2427,6 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				}
 			}
 
-
 			case "abort_branch_summary": {
 				session.abortBranchSummary();
 				return success(id, "abort_branch_summary");
@@ -2658,7 +2677,11 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				if (ctx.sessionChangesInProgress?.() || ctx.isShutdownRequested?.())
 					return error(id, command.type, "Session is changing or shutting down");
 				try {
-					return success(id, command.type, await liveBridge.start({ engine, voice: command.voice, instructions, sdpOffer }));
+					return success(
+						id,
+						command.type,
+						await liveBridge.start({ engine, voice: command.voice, instructions, sdpOffer }),
+					);
 				} catch (err) {
 					return error(id, command.type, err instanceof Error ? err.message : String(err));
 				}

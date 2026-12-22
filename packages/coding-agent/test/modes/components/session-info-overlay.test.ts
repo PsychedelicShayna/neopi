@@ -19,7 +19,6 @@ afterAll(() => setCurrentTheme(restoreTheme));
 
 const previousKeybindings = getKeybindings();
 
-
 afterEach(() => {
 	setKeybindings(previousKeybindings);
 	vi.restoreAllMocks();
@@ -27,11 +26,16 @@ afterEach(() => {
 
 describe("session info overlay", () => {
 	function frame(report: string, columns: number, rows: number) {
-		const term = mountOverlay(() => SessionInfo({ report, theme: loadThemeSync("dark"), rows: () => rows, onClose: () => {} }), { columns, rows, focusKind: "col" });
+		const term = mountOverlay(
+			() => SessionInfo({ report, theme: loadThemeSync("dark"), rows: () => rows, onClose: () => {} }),
+			{ columns, rows, focusKind: "col" },
+		);
 		try {
 			term.render();
 			return term.screen().filter(line => line.trim());
-		} finally { term.dispose(); }
+		} finally {
+			term.dispose();
+		}
 	}
 
 	it("renders session details, footer help, and fixed-width box rows", () => {
@@ -67,7 +71,9 @@ describe("session info overlay", () => {
 		let handle: ReturnType<typeof showSheet>;
 		const onClose = vi.fn(() => handle.close());
 		try {
-			handle = showSheet(shell, SESSION_INFO_SHEET, () => SessionInfo({ report: "File: in-memory", theme: currentTheme(), rows: () => 24, onClose }));
+			handle = showSheet(shell, SESSION_INFO_SHEET, () =>
+				SessionInfo({ report: "File: in-memory", theme: currentTheme(), rows: () => 24, onClose }),
+			);
 			expect(shell.focused()).toBe(handle.node);
 			term.press("escape");
 			expect(onClose).toHaveBeenCalledTimes(1);

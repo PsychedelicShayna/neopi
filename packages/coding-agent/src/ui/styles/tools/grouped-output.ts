@@ -182,7 +182,9 @@ export function scopedHead(
 		out += ": ";
 		if (subject) out += theme.fg("muted", replaceTabs(subject));
 		if (head.scope)
-			out += (subject ? " " : "") + theme.fg("dim", t("tools.common.scope", { path: theme.fg("muted", replaceTabs(head.scope)) }));
+			out +=
+				(subject ? " " : "") +
+				theme.fg("dim", t("tools.common.scope", { path: theme.fg("muted", replaceTabs(head.scope)) }));
 	}
 	const meta = (head.meta ?? []).filter(part => part.length > 0);
 	if (meta.length > 0) out += ` ${theme.fg("dim", meta.join(theme.symbols.symbol("sep.dot")))}`;
@@ -195,7 +197,8 @@ export function parseIssueRows(theme: Theme, errors: readonly string[] | undefin
 	const count = total ?? errors.length;
 	const shown = errors.slice(0, PARSE_ERRORS_LIMIT);
 	const rows = shown.map(error => theme.fg("warning", `  - ${error}`));
-	if (count > shown.length) rows.push(theme.fg("dim", t("tools.common.more_indented", { count: count - shown.length })));
+	if (count > shown.length)
+		rows.push(theme.fg("dim", t("tools.common.more_indented", { count: count - shown.length })));
 	return rows;
 }
 

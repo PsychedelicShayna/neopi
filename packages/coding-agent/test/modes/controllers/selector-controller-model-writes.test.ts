@@ -83,7 +83,10 @@ describe("SelectorController model selector writes", () => {
 		return { controller, showError, ctx };
 	}
 
-	function openModelHub(controller: SelectorController, scope?: SettingsScope): modelHubModule.ModelHubProps["callbacks"] {
+	function openModelHub(
+		controller: SelectorController,
+		scope?: SettingsScope,
+	): modelHubModule.ModelHubProps["callbacks"] {
 		let callbacks: modelHubModule.ModelHubProps["callbacks"] | undefined;
 		vi.spyOn(modelHubModule, "ModelHub").mockImplementation(props => {
 			callbacks = props.callbacks;
@@ -153,7 +156,10 @@ describe("SelectorController model selector writes", () => {
 		controller.showModelSelector({ scope: "global" });
 		expect(ctx.shell.overlays.open()).toBe(true);
 		try {
-			const render = () => { term.render(); return term.screen().join("\n"); };
+			const render = () => {
+				term.render();
+				return term.screen().join("\n");
+			};
 			term.press("up");
 			term.press("enter");
 			expect(render()).toContain("Ctrl+S cycle scope");
@@ -387,7 +393,10 @@ describe("SelectorController model selector writes", () => {
 	it("applies a pick of a different model made while the first apply is in flight", async () => {
 		const opus = model("claude-opus-4-5");
 		const sonnet = model("claude-sonnet-4-5");
-		const { controller, showError } = start(Settings.isolated({ "models.sessionPicker": "small" }), model("claude-sonnet-4-5"));
+		const { controller, showError } = start(
+			Settings.isolated({ "models.sessionPicker": "small" }),
+			model("claude-sonnet-4-5"),
+		);
 		const { callbacks } = openModelPicker(controller);
 
 		// A deliberate pick of another model lands while the first apply is still awaiting

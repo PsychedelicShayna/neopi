@@ -774,7 +774,13 @@ export class ControlHost {
 					? enabled => {
 							bridges.formDialog = enabled
 								? (html, options) =>
-										requestRpcFormDialog(pending, output, connection.encoder.maxIntactFrameBytes, html, options).catch(() => "unavailable" as const)
+										requestRpcFormDialog(
+											pending,
+											output,
+											connection.encoder.maxIntactFrameBytes,
+											html,
+											options,
+										).catch(() => "unavailable" as const)
 								: undefined;
 						}
 					: undefined,
@@ -1035,9 +1041,15 @@ export class ControlHost {
 					return;
 				}
 				const dialogId = String(frame.dialogId ?? "");
-				if (presenter.dialogs().some(dialog => dialog.dialogId === dialogId && dialog.family === "approval") &&
-					cfgControlApprovals.get(this.#options.session.settings) !== true) {
-					this.#reply(connection, frame, { success: false, error: "approvals belong to the pane", code: "approval_owner_only" });
+				if (
+					presenter.dialogs().some(dialog => dialog.dialogId === dialogId && dialog.family === "approval") &&
+					cfgControlApprovals.get(this.#options.session.settings) !== true
+				) {
+					this.#reply(connection, frame, {
+						success: false,
+						error: "approvals belong to the pane",
+						code: "approval_owner_only",
+					});
 					return;
 				}
 				const settled = await presenter.answerDialog(dialogId, frame.answer);

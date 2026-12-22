@@ -90,7 +90,10 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 			const menu = props.host.menu(record, folded);
 			const latest = getBtwLatestTurn(record);
 			const topic = sanitizeDisplayText(record.title ?? btwQuestionText(record));
-			const tag: TspSpan[] = [{ s: "accent", t: "btw" }, { s: provenanceColor(uiProvenance("features", "btw-note")), t: uiProvenanceSuffix("features", "btw-note") }];
+			const tag: TspSpan[] = [
+				{ s: "accent", t: "btw" },
+				{ s: provenanceColor(uiProvenance("features", "btw-note")), t: uiProvenanceSuffix("features", "btw-note") },
+			];
 			if (folded) {
 				return (
 					<row

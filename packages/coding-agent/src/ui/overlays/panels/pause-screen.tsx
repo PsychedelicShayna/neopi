@@ -62,7 +62,12 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 			gap="md"
 			term={() => ({ since: props.since(), session: props.sessionName, work: props.work() })}
 			onKey={key => {
-				if (key.kind === "release" || key.kind === "repeat" || (!RESUME_KEYS.has(key.id) && !matchesAppInterrupt(key))) return false;
+				if (
+					key.kind === "release" ||
+					key.kind === "repeat" ||
+					(!RESUME_KEYS.has(key.id) && !matchesAppInterrupt(key))
+				)
+					return false;
 				props.onResume();
 				return true;
 			}}
@@ -73,7 +78,13 @@ export function PauseScreen(props: PauseScreenProps): JSXNode {
 			<row key="hero" role="omp.pause.hero" align="center" gap="md">
 				<icon key="glyph" role="omp.pause.glyph" name="pause" />
 				<col gap="none" grow={1} shrink={1}>
-					<elapsed key="clock" role="omp.pause.clock" age={0} format="clock" title={t("overlays.pause_screen.paused_for")} />
+					<elapsed
+						key="clock"
+						role="omp.pause.clock"
+						age={0}
+						format="clock"
+						title={t("overlays.pause_screen.paused_for")}
+					/>
 					<text
 						key="session"
 						role="omp.pause.session"

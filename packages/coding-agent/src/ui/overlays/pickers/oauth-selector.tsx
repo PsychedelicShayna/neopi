@@ -72,10 +72,18 @@ export interface OAuthNavigation {
 }
 
 /** The same eligibility drives both validation and presentation, including alias logins. */
-export function eligibleOAuthProviders(catalogue: readonly OAuthProviderInfo[], mode: "login" | "logout", auth: OAuthSelectorAuthSource, disabledProviders: readonly string[] = []) {
+export function eligibleOAuthProviders(
+	catalogue: readonly OAuthProviderInfo[],
+	mode: "login" | "logout",
+	auth: OAuthSelectorAuthSource,
+	disabledProviders: readonly string[] = [],
+) {
 	if (mode === "logout") return catalogue.filter(provider => auth.credentials.has(provider.id));
 	const disabled = new Set(disabledProviders);
-	return catalogue.filter(provider => !disabled.has(provider.id) && !(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)));
+	return catalogue.filter(
+		provider =>
+			!disabled.has(provider.id) && !(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
+	);
 }
 
 export interface OAuthSelectorProps {
@@ -188,9 +196,14 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		!login || (provider.loginGroup && auth.credentials.has(provider.storeCredentialsAs ?? provider.id))
 			? providerDisplayName(provider.id)
 			: provider.name;
-	const unavailable = (provider: OAuthProviderInfo) => login
-		? provider.available ? undefined : t("overlaysModel.oauthSelector.unavailable.status")
-		: auth.credentials.has(provider.id) ? undefined : t("overlaysModel.oauthSelector.unavailable.credential");
+	const unavailable = (provider: OAuthProviderInfo) =>
+		login
+			? provider.available
+				? undefined
+				: t("overlaysModel.oauthSelector.unavailable.status")
+			: auth.credentials.has(provider.id)
+				? undefined
+				: t("overlaysModel.oauthSelector.unavailable.credential");
 	const providerSearchText = (provider: OAuthProviderInfo): string => {
 		let text = `${nameOf(provider)} ${provider.name} ${provider.id}`;
 		const origin = auth.keys.source(provider.id);
@@ -222,25 +235,39 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		if (regex) return all.filter(provider => regex.test(searchText(provider)));
 		return query ? fuzzyFilter([...all], query, searchText) : all;
 	});
-	const selected = signal<string | null>(visible().find(provider => provider.id === props.initial?.selected)?.id ?? visible()[0]?.id ?? null);
+	const selected = signal<string | null>(
+		visible().find(provider => provider.id === props.initial?.selected)?.id ?? visible()[0]?.id ?? null,
+	);
 	onCleanup(() => props.onLeave?.({ search: field.navigationSnapshot(), selected: selected.peek(), top: top.peek() }));
 	const state = (id: string): OAuthAuthState | undefined => props.authState?.().get(id);
-	const message = () => pattern()?.error ?? status() ?? (login && catalogue.length && !providers().length
-		? t("overlaysModel.oauthSelector.unavailable.allDisabled") : undefined);
-	const publish = () => batch(() => {
-		const changed = field.query !== search.peek().query;
-		search.set({ text: field.value, cursor: field.cursor, query: field.query, focused: field.focused });
-		status.set(null);
-		keys.reset();
-		if (changed) { top.set(undefined); selected.set(visible()[0]?.id ?? null); }
-	});
+	const message = () =>
+		pattern()?.error ??
+		status() ??
+		(login && catalogue.length && !providers().length
+			? t("overlaysModel.oauthSelector.unavailable.allDisabled")
+			: undefined);
+	const publish = () =>
+		batch(() => {
+			const changed = field.query !== search.peek().query;
+			search.set({ text: field.value, cursor: field.cursor, query: field.query, focused: field.focused });
+			status.set(null);
+			keys.reset();
+			if (changed) {
+				top.set(undefined);
+				selected.set(visible()[0]?.id ?? null);
+			}
+		});
 	const setQuery = (line: LineState) => {
 		field.restoreNavigation({ value: line.text, query: line.text, cursor: line.cursor, focused: false });
 		publish();
 	};
 	const confirm = (): void => {
 		if (pattern()?.error) return;
-		if (editing()) { field.acceptPreview(); publish(); return; }
+		if (editing()) {
+			field.acceptPreview();
+			publish();
+			return;
+		}
 		const entry = visible().find(p => p.id === selected());
 		if (!entry) return;
 		if (isGroup(entry)) {
@@ -257,7 +284,10 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 		} else status.set(unavailable(entry) ?? null);
 	};
 	const leave = (): void => {
-		if (field.back()) { publish(); return; }
+		if (field.back()) {
+			publish();
+			return;
+		}
 		const id = openGroup();
 		if (id === null) {
 			props.onCancel();
@@ -273,31 +303,63 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 	};
 	const pick = (id: string, activate: boolean): void => {
 		if (!visible().some(provider => provider.id === id) || pattern()?.error) return;
-		if (editing()) { if (activate) confirm(); return; }
-		batch(() => { selected.set(id); top.set(undefined); status.set(null); });
+		if (editing()) {
+			if (activate) confirm();
+			return;
+		}
+		batch(() => {
+			selected.set(id);
+			top.set(undefined);
+			status.set(null);
+		});
 		if (activate) confirm();
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return true;
-		if (field.handle(key)) { publish(); return true; }
+		if (field.handle(key)) {
+			publish();
+			return true;
+		}
 		const action = keys.read(key);
 		if (!action || action === "pending") return true;
 		const list = visible();
 		const index = list.findIndex(provider => provider.id === selected());
 		switch (action.kind) {
-			case "search": field.focus(); publish(); break;
-			case "cancel": leave(); break;
-			case "confirm": if (key.kind !== "repeat") confirm(); break;
+			case "search":
+				field.focus();
+				publish();
+				break;
+			case "cancel":
+				leave();
+				break;
+			case "confirm":
+				if (key.kind !== "repeat") confirm();
+				break;
 			case "scroll": {
 				const start = top() ?? scrollWindow(list.length, index, rows()).start;
 				top.set(Math.max(0, Math.min(list.length - rows(), start + action.delta)));
 				break;
 			}
-			case "move": case "boundary": case "page": case "halfPage": {
+			case "move":
+			case "boundary":
+			case "page":
+			case "halfPage": {
 				if (!list.length) break;
-				const at = action.kind === "boundary" ? (action.edge === "first" ? 0 : list.length - 1)
-					: action.kind === "move" ? (index + action.delta + list.length) % list.length
-					: Math.max(0, Math.min(list.length - 1, index + action.delta * (action.kind === "page" ? rows() : Math.max(1, Math.floor(rows() / 2)))));
+				const at =
+					action.kind === "boundary"
+						? action.edge === "first"
+							? 0
+							: list.length - 1
+						: action.kind === "move"
+							? (index + action.delta + list.length) % list.length
+							: Math.max(
+									0,
+									Math.min(
+										list.length - 1,
+										index +
+											action.delta * (action.kind === "page" ? rows() : Math.max(1, Math.floor(rows() / 2))),
+									),
+								);
 				pick(list[at]!.id, false);
 				break;
 			}
@@ -386,7 +448,8 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 					: "No stored provider credentials to log out"
 				: "No matching providers";
 		return {
-			editing: editing(), top: top(),
+			editing: editing(),
+			top: top(),
 			look: "omp.oauth",
 			title: group()?.title ?? (login ? "Select provider to login" : "Select provider to logout"),
 			maxRows: rows(),

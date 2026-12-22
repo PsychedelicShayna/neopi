@@ -30,7 +30,9 @@ defineRolePainter("col", "omp.setup.model", (node, cx): Block => {
 	const term = (node.props() as { term?: ModelSceneTerm }).term;
 	const picker = node.children()[0];
 	if (!term || !picker) return { rows: [] };
-	const head = !term.head ? [] : wrap(cx.theme.fg(term.error ? "error" : "muted", term.head), cx.width).map(row => padTo(row, cx.width));
+	const head = !term.head
+		? []
+		: wrap(cx.theme.fg(term.error ? "error" : "muted", term.head), cx.width).map(row => padTo(row, cx.width));
 	const browser = (pickerTerm(picker) as { browser?: ModelBrowserState }).browser;
 	if (!browser) return { rows: head };
 	let view = browser.view(key => cx.theme.symbols.symbol(key));

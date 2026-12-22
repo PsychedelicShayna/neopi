@@ -1115,11 +1115,10 @@ export function renderSkillPromptMessage(
 	if (invocation === "autoload") {
 		// Hidden context must not claim that the user invoked this skill.
 		const message = renderPromptAsset("skills/autoload.md", autoloadTemplate, {
-				body,
-				filePath: skill.filePath,
-				userArgs: trimmedArgs || undefined,
-			})
-			.trim();
+			body,
+			filePath: skill.filePath,
+			userArgs: trimmedArgs || undefined,
+		}).trim();
 		return { message, details: { ...details, args: trimmedArgs || undefined, prompt: input.prompt } };
 	}
 
@@ -1146,12 +1145,11 @@ export function renderSkillPromptMessage(
 	// with that branch enabled, then discard the sentinel, not the slot's space.
 	const slot = "\u0000";
 	const rendered = renderPromptAsset("skills/user-invocation.md", userInvocationTemplate, {
-			name: skill.name,
-			body,
-			baseDir: skill.baseDir,
-			userArgs: hasArgs ? slot : undefined,
-		})
-		.trim();
+		name: skill.name,
+		body,
+		baseDir: skill.baseDir,
+		userArgs: hasArgs ? slot : undefined,
+	}).trim();
 	const prefix = hasArgs ? rendered.slice(0, -slot.length) : rendered;
 	const safePrefix = mask?.(prefix);
 	const structuredBody = safePrefix?.some(part => typeof part !== "string") === true;

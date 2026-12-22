@@ -13,7 +13,10 @@ export const SETTINGS_PAGES: Readonly<Record<SettingTab, SettingsPage>> = {
 	interaction: { label: "Interaction", lead: "Input, approvals, notifications, speech and what happens at startup." },
 	context: { label: "Context", lead: "What the model sees, and when and how the conversation compacts." },
 	memory: { label: "Memory", lead: "What NeoPi remembers across sessions and where it keeps it." },
-	chronicler: { label: "Chronicler", lead: "Capture session history, build the Chronicle index, and recall past events." },
+	chronicler: {
+		label: "Chronicler",
+		lead: "Capture session history, build the Chronicle index, and recall past events.",
+	},
 	files: { label: "Files", lead: "How files are read, summarized and edited, and the language servers." },
 	shell: { label: "Shell", lead: "The bash tool and the eval runtimes." },
 	tools: { label: "Tools", lead: "Which tools the model has, their limits and the external integrations." },

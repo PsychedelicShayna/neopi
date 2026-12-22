@@ -12,7 +12,11 @@ const frameLine = (i: number) => `${fg(ACCENT, `line ${i}`)} ${"x".repeat(i % 7)
 test("a loading frame does not consume the saved viewport before its rows arrive", () => {
 	let lines: string[] = [];
 	const frame = new ViewerFrameModel({
-		title: "Events", height: 12, headerRows: 1, footerRows: 1, followTail: true,
+		title: "Events",
+		height: 12,
+		headerRows: 1,
+		footerRows: 1,
+		followTail: true,
 		content: () => ({ header: [], body: { lines }, footer: [] }),
 	});
 	frame.restoreNavigation({ viewport: { scrollOffset: 8 }, followTail: false });

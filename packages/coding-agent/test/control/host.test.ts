@@ -148,7 +148,10 @@ describe("control host", () => {
 		await using pane = await nativeShell(shell);
 		const notices: string[] = [];
 		const detach = attachTuiPresenter(host, {
-			session: session!, shell, composer, keybindings: KeybindingsManager.inMemory(),
+			session: session!,
+			shell,
+			composer,
+			keybindings: KeybindingsManager.inMemory(),
 			runAction: () => false,
 			rewind: async () => ({ status: "unchanged" }),
 			notify: text => notices.push(text),
@@ -161,7 +164,8 @@ describe("control host", () => {
 			pane.send({ ev: "edit", sf: pane.sf, id: editor.id, from: 0, to: 0, len: 0, text: "mine", cursor: 4 });
 			expect(host.revisions.human).toBe(before.human + 1);
 			expect(await client.request({ type: "draft_set", if: { draft: before.draft }, text: "lost" })).toMatchObject({
-				success: false, code: "conflict",
+				success: false,
+				code: "conflict",
 			});
 			expect(notices.some(text => text.includes("backed off"))).toBe(true);
 			expect((await client.request({ type: "draft_get" })).data).toEqual({ text: "mine", images: [] });
@@ -195,20 +199,37 @@ describe("control host", () => {
 		const notices: string[] = [];
 		const settings = session!.settings;
 		const ui = new ExtensionUiController({
-			shell, composer, session, settings, closeLinkBrowser() {}, closeTranscriptCopyMode() {},
+			shell,
+			composer,
+			session,
+			settings,
+			closeLinkBrowser() {},
+			closeTranscriptCopyMode() {},
 			showStatus: (text: string) => notices.push(text),
 		} as unknown as InteractiveModeContext);
 		const detach = attachTuiPresenter(host, {
-			session: session!, shell, composer, keybindings: KeybindingsManager.inMemory(),
-			runAction: () => false, rewind: async () => ({ status: "unchanged" }),
-			notify: text => notices.push(text), dictationBusy: () => false, viewTarget: () => undefined,
+			session: session!,
+			shell,
+			composer,
+			keybindings: KeybindingsManager.inMemory(),
+			runAction: () => false,
+			rewind: async () => ({ status: "unchanged" }),
+			notify: text => notices.push(text),
+			dictationBusy: () => false,
+			viewTarget: () => undefined,
 		});
 		const abort = new AbortController();
-		const open = (interactiveOnly: boolean) => ui.showCollabAwareApproval({
-			compact: "Allow read?", full: "Allow read?", session: "Approve for session",
-			tool: { name: "read", details: ["example"], interactiveOnly },
-			grants: [{ scope: "target", label: "File", alwaysLabel: "Always File" }],
-		}, { signal: abort.signal });
+		const open = (interactiveOnly: boolean) =>
+			ui.showCollabAwareApproval(
+				{
+					compact: "Allow read?",
+					full: "Allow read?",
+					session: "Approve for session",
+					tool: { name: "read", details: ["example"], interactiveOnly },
+					grants: [{ scope: "target", label: "File", alwaysLabel: "Always File" }],
+				},
+				{ signal: abort.signal },
+			);
 		try {
 			settings.writeScopeValue(cfgControlApprovals, true, "project");
 			expect(cfgControlApprovals.get(settings)).toBe(false);
@@ -216,13 +237,14 @@ describe("control host", () => {
 			const [dialog] = host.presenter!.dialogs();
 			expect(host.presenter!.dialogs()).toHaveLength(1);
 			expect(dialog).toMatchObject({ family: "approval", answerable: false });
-			const answer = (dialogId: string, value: unknown) => client.request({ type: "dialog_answer", dialogId, answer: value });
+			const answer = (dialogId: string, value: unknown) =>
+				client.request({ type: "dialog_answer", dialogId, answer: value });
 			expect((await answer(dialog!.dialogId, true)).success).toBe(false);
 			settings.writeScopeValue(cfgControlApprovals, true, "global");
 			expect(host.presenter!.dialogs()[0]?.answerable).toBe(true);
 			expect((await answer(dialog!.dialogId, "Always File")).success).toBe(false);
 			expect((await answer(dialog!.dialogId, "Approve for session")).success).toBe(false);
-			expect((await client.request({type:"keys", keys:[{key:"enter"}]})).code).toBe("approval_owner_only");
+			expect((await client.request({ type: "keys", keys: [{ key: "enter" }] })).code).toBe("approval_owner_only");
 			expect(shell.dock.slot("approval").occupied()).toBe(true);
 			expect((await answer(dialog!.dialogId, { approved: true })).success).toBe(true);
 			expect(await pending).toBe("once");
@@ -310,7 +332,9 @@ describe("control host", () => {
 		const mounted = Promise.withResolvers<void>();
 		const ui = new ExtensionUiController({
 			session: session!,
-			shell, composer, hud: frame.hud,
+			shell,
+			composer,
+			hud: frame.hud,
 			keybindings: KeybindingsManager.inMemory(),
 			settings: session!.settings,
 			closeLinkBrowser: () => {},
@@ -778,8 +802,15 @@ describe("control host", () => {
 		await checkSharedCall(false);
 	});
 
-	function hasLiveControls(owner: LiveCommandController | RpcLiveBridge): owner is RpcLiveBridge | (LiveCommandController & RpcLiveControl) {
-		return "start" in owner && typeof owner.start === "function" && "setMuted" in owner && typeof owner.setMuted === "function";
+	function hasLiveControls(
+		owner: LiveCommandController | RpcLiveBridge,
+	): owner is RpcLiveBridge | (LiveCommandController & RpcLiveControl) {
+		return (
+			"start" in owner &&
+			typeof owner.start === "function" &&
+			"setMuted" in owner &&
+			typeof owner.setMuted === "function"
+		);
 	}
 
 	async function checkSharedCall(tui: boolean) {
@@ -789,39 +820,49 @@ describe("control host", () => {
 		const stopLive = vi.fn(async () => {});
 		const voices: Array<string | undefined> = [];
 		const frame = new AppFrame({ version: "test", shape: "box", quiet: true });
-		const owner = tui ? new LiveCommandController(
-			{
-				session: session!,
-				settings: session!.settings,
-				composer: frame.composer,
-				shell: frame.shell,
-				hud: frame.hud,
-				statusLine: { setLiveStatus: () => {}, setLiveLevels: () => false },
-				keybindings: KeybindingsManager.inMemory(),
-				showError: () => {},
-				showStatus: () => {},
-				extractAssistantText: () => "",
-			} as unknown as InteractiveModeContext,
-			options => {
-				created++;
-				voices.push(options.voice);
-				const live = new LiveSessionController(options);
-				vi.spyOn(live, "start").mockImplementation(startLive);
-				vi.spyOn(live, "stop").mockImplementation(stopLive);
-				return live;
-			},
-		) : new RpcLiveBridge(session!, () => {}, options => {
-			created++;
-			voices.push(options.voice);
-			let muted = false;
-			return {
-				start: startLive,
-				stop: stopLive,
-				get muted() { return muted; },
-				toggleMute() { muted = !muted; },
-				sdpAnswer: undefined,
-			};
-		});
+		const owner = tui
+			? new LiveCommandController(
+					{
+						session: session!,
+						settings: session!.settings,
+						composer: frame.composer,
+						shell: frame.shell,
+						hud: frame.hud,
+						statusLine: { setLiveStatus: () => {}, setLiveLevels: () => false },
+						keybindings: KeybindingsManager.inMemory(),
+						showError: () => {},
+						showStatus: () => {},
+						extractAssistantText: () => "",
+					} as unknown as InteractiveModeContext,
+					options => {
+						created++;
+						voices.push(options.voice);
+						const live = new LiveSessionController(options);
+						vi.spyOn(live, "start").mockImplementation(startLive);
+						vi.spyOn(live, "stop").mockImplementation(stopLive);
+						return live;
+					},
+				)
+			: new RpcLiveBridge(
+					session!,
+					() => {},
+					options => {
+						created++;
+						voices.push(options.voice);
+						let muted = false;
+						return {
+							start: startLive,
+							stop: stopLive,
+							get muted() {
+								return muted;
+							},
+							toggleMute() {
+								muted = !muted;
+							},
+							sdpAnswer: undefined,
+						};
+					},
+				);
 		if (!hasLiveControls(owner)) throw new Error("The TUI live owner is not controllable");
 		try {
 			if (owner instanceof LiveCommandController) await owner.handleCommand();

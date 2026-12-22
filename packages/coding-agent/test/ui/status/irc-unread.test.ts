@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { nativeWidget, paintedWidget, theme, type WidgetContext } from "./widget-render";
 import { STATUS_LINE_PRESETS } from "../../../src/modes/view-model/status-line/presets";
-import { CUSTOM_STATUS_LINE_DEFAULTS, IRC_UNREAD_SEGMENT_IDS, isStatusLineSegmentId, type StatusLineSegmentId } from "../../../src/config/status-line-schema";
+import {
+	CUSTOM_STATUS_LINE_DEFAULTS,
+	IRC_UNREAD_SEGMENT_IDS,
+	isStatusLineSegmentId,
+	type StatusLineSegmentId,
+} from "../../../src/config/status-line-schema";
 import { formatIrcUnread } from "../../../src/ui/status/segments";
 import type { IrcUnreadStatus, StatusLineSegmentOptions } from "../../../src/modes/view-model/status-line/types";
 

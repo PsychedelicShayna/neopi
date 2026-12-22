@@ -286,7 +286,10 @@ function optionRows(model: PlanReviewModel, theme: Theme): string[] {
 function helpText(model: PlanReviewModel): string {
 	const parts: string[] = [];
 	if (model.focus === "actions") {
-		parts.push(t("overlays.plan_review_overlay.select_hint", { upDown: keys("up", "down") }), t("overlays.plan_review_overlay.confirm_hint", { enter: keys("confirm") }));
+		parts.push(
+			t("overlays.plan_review_overlay.select_hint", { upDown: keys("up", "down") }),
+			t("overlays.plan_review_overlay.confirm_hint", { enter: keys("confirm") }),
+		);
 		if (model.slider) parts.push(t("overlays.plan_review_overlay.model_hint", { items: keys("left", "right") }));
 	} else if (model.focus === "toc") {
 		parts.push(
@@ -310,7 +313,8 @@ function helpText(model: PlanReviewModel): string {
 	}
 	if (model.callbacks.onCopyPlan) parts.push(t("overlays.plan_review_overlay.copy_hint", { value: keys("c") }));
 	parts.push(t("overlays.plan_review_overlay.regions_hint", { value: keys("tab") }));
-	if (model.externalEditorLabel && model.focus !== "toc") parts.push(t("overlays.plan_review_overlay.editor_hint", { externalEditorLabel: model.externalEditorLabel }));
+	if (model.externalEditorLabel && model.focus !== "toc")
+		parts.push(t("overlays.plan_review_overlay.editor_hint", { externalEditorLabel: model.externalEditorLabel }));
 	parts.push(model.helpText ?? t("overlays.plan_review_overlay.cancel_hint", { editorKey: keys(model.cancelKey) }));
 	return parts.join(" · ");
 }
@@ -341,21 +345,39 @@ function footerRows(
 		}
 		if (maxChooserRows >= 2)
 			lines.push(
-				theme.fg("dim", t("overlays.plan_review_overlay.chooser_hint", { upDown: keys("up", "down"), value: keys("confirm"), editorKey: keys(model.cancelKey) })),
+				theme.fg(
+					"dim",
+					t("overlays.plan_review_overlay.chooser_hint", {
+						upDown: keys("up", "down"),
+						value: keys("confirm"),
+						editorKey: keys(model.cancelKey),
+					}),
+				),
 			);
 		return lines.slice(0, Math.max(0, Math.floor(maxChooserRows)));
 	}
 	if (model.annotating) {
 		const target = model.target;
-		const title = sanitizeStatusText((target && model.sections[target.sectionIndex]?.title) || t("overlays.plan_review_overlay.plan_preamble"));
+		const title = sanitizeStatusText(
+			(target && model.sections[target.sectionIndex]?.title) || t("overlays.plan_review_overlay.plan_preamble"),
+		);
 		const location =
 			target?.row === null || !target
 				? `‹${title}›`
 				: `‹${title}› · ${truncate(target.context, Math.max(1, inner - 16), "…")}`;
-		const caption = truncate(`${theme.fg("dim", t("overlays.plan_review_overlay.annotate"))} ${theme.fg("accent", location)}`, inner, "…");
-		const hints = [t("overlays.plan_review_overlay.save_hint", { editorKey: keys("enter") }), t("overlays.plan_review_overlay.newline_hint", { editorKey: keys("shift+enter") }), t("overlays.plan_review_overlay.cancel_hint", { editorKey: keys(model.cancelKey) })];
+		const caption = truncate(
+			`${theme.fg("dim", t("overlays.plan_review_overlay.annotate"))} ${theme.fg("accent", location)}`,
+			inner,
+			"…",
+		);
+		const hints = [
+			t("overlays.plan_review_overlay.save_hint", { editorKey: keys("enter") }),
+			t("overlays.plan_review_overlay.newline_hint", { editorKey: keys("shift+enter") }),
+			t("overlays.plan_review_overlay.cancel_hint", { editorKey: keys(model.cancelKey) }),
+		];
 		if (model.editing) hints.push(t("overlays.plan_review_overlay.empty_deletes"));
-		if (model.externalEditorLabel) hints.push(t("overlays.plan_review_overlay.editor_hint", { externalEditorLabel: model.externalEditorLabel }));
+		if (model.externalEditorLabel)
+			hints.push(t("overlays.plan_review_overlay.editor_hint", { externalEditorLabel: model.externalEditorLabel }));
 		const editorMax = Math.max(1, Math.min(MAX_EDITOR_ROWS, rows - 12));
 		const draft = editorRows(model.draft, inner, editorMax, wrap, "▏", line => theme.fgResolved("text", line));
 		return [caption, ...draft, theme.fg("dim", hints.join(" · "))];
@@ -401,10 +423,17 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 		? [
 				theme.style(
 					"strong",
-					theme.fg("accent", model.committedLabel ? t("overlays.plan_review_overlay.label_submitting", { committedLabel: model.committedLabel }) : t("overlays.plan_review_overlay.submitting")),
+					theme.fg(
+						"accent",
+						model.committedLabel
+							? t("overlays.plan_review_overlay.label_submitting", { committedLabel: model.committedLabel })
+							: t("overlays.plan_review_overlay.submitting"),
+					),
 				),
 			]
-		: model.canDecide ? optionRows(model, theme) : [];
+		: model.canDecide
+			? optionRows(model, theme)
+			: [];
 	const prompt = model.promptTitle ? [theme.style("strong", theme.fg("accent", model.promptTitle))] : [];
 	const baseChrome = 4 + prompt.length + slider.length + options.length;
 	const footer = committed

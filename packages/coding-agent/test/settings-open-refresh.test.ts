@@ -53,28 +53,35 @@ beforeEach(async () => {
 	reloaded.mockClear();
 	const settings = createSettingsHost(store);
 	const subscribe = settings.onReload!;
-	settings.onReload = listener => subscribe(() => {
-		reloaded();
-		listener();
-	});
-	selector = mountOverlay(() => SettingsWindow({
-		context: {
-			settings,
-			plugins: createPluginSettingsHost(path.join(root, "project")),
-			availableThemes: ["dark", "light", "titanium"],
-			availableThinkingLevels: [],
-			providers: [],
-		},
-		callbacks: {
-			onChange: () => {},
-			onCancel: () => {},
-			onLeave: state => { navigation = state; },
-			onApply: async () => {
-				await store.applySettingsReload();
-				return "Applied";
-			},
-		},
-	}), { focusKind: "prefs" });
+	settings.onReload = listener =>
+		subscribe(() => {
+			reloaded();
+			listener();
+		});
+	selector = mountOverlay(
+		() =>
+			SettingsWindow({
+				context: {
+					settings,
+					plugins: createPluginSettingsHost(path.join(root, "project")),
+					availableThemes: ["dark", "light", "titanium"],
+					availableThinkingLevels: [],
+					providers: [],
+				},
+				callbacks: {
+					onChange: () => {},
+					onCancel: () => {},
+					onLeave: state => {
+						navigation = state;
+					},
+					onApply: async () => {
+						await store.applySettingsReload();
+						return "Applied";
+					},
+				},
+			}),
+		{ focusKind: "prefs" },
+	);
 });
 afterEach(async () => {
 	selector?.dispose();
@@ -101,7 +108,11 @@ describe("open Settings reloads", () => {
 
 	// merge-quarantine: SettingsWindow does not mark drafts in conflict with external changes.
 	it.skip("preserves a theme picker's highlighted draft and marks the edited row", async () => {
-		selector.surface.layer()[0]!.handlers.onActivate!("theme.dark", { type: "activate", key: "", item: "theme.dark" });
+		selector.surface.layer()[0]!.handlers.onActivate!("theme.dark", {
+			type: "activate",
+			key: "",
+			item: "theme.dark",
+		});
 		selector.press("down");
 		const editing = page().editing;
 		expect(editing).toMatchObject({ row: "theme.dark", option: "light" });

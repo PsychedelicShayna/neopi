@@ -794,7 +794,11 @@ function wireCallId(id: string): string {
  * `streamed` holds the items already sent as `output_item.done`, by output
  * index; their IDs are kept so the completed response matches the stream.
  */
-function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputItem[], terminalRefusal?: MessageOutputItem): OutputItem[] {
+function buildOutputItems(
+	message: AssistantMessage,
+	streamed?: readonly OutputItem[],
+	terminalRefusal?: MessageOutputItem,
+): OutputItem[] {
 	const out: OutputItem[] = [];
 	// Positions can drift when the final message holds parts that never streamed;
 	// reusing an ID only from an item of the same type keeps IDs unique.

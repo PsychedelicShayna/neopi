@@ -420,7 +420,6 @@ async function cmdRelease(versionOrBump: string, signing: SigningMode | undefine
 	// separately via `bun scripts/release.ts deps` so they get CI before release.
 	await $`bun install`;
 	await $`cargo update --workspace`;
-	await generateNixBunDeps(nixBunDepsGenerator);
 	// bazel/clippy.bazelrc and bazel/lints/BUILD.bazel mirror [workspace.lints]
 	// in Cargo.toml; regenerate them here (like the lockfiles) so the bazel
 	// clippy policy can never drift. The release_gate CI job runs the matching `--check`.

@@ -67,10 +67,30 @@ const CALENDAR_WEEKS = 53;
 const CALENDAR_ROW_LABELS = ["M", "", "W", "", "F", "", ""];
 
 const STATUS_DOT: Readonly<Record<NonNullable<LimitStatus>, { token: string; label: string }>> = {
-	exhausted: { token: "error", get label() { return t("overlays.usage_dashboard.status_exhausted"); } },
-	warning: { token: "warning", get label() { return t("overlays.usage_dashboard.status_warning"); } },
-	ok: { token: "success", get label() { return t("overlays.usage_dashboard.status_ok"); } },
-	unknown: { token: "dim", get label() { return t("overlays.usage_dashboard.status_unknown"); } },
+	exhausted: {
+		token: "error",
+		get label() {
+			return t("overlays.usage_dashboard.status_exhausted");
+		},
+	},
+	warning: {
+		token: "warning",
+		get label() {
+			return t("overlays.usage_dashboard.status_warning");
+		},
+	},
+	ok: {
+		token: "success",
+		get label() {
+			return t("overlays.usage_dashboard.status_ok");
+		},
+	},
+	unknown: {
+		token: "dim",
+		get label() {
+			return t("overlays.usage_dashboard.status_unknown");
+		},
+	},
 };
 
 function dim(text: string): TspSpan[] {
@@ -151,7 +171,13 @@ function Head(props: { readonly model: UsageDashboardModel }): JSXNode {
 	if (model.refreshing) checked = <spinner style="dots" label={dim(t("overlays.usage_dashboard.refreshing"))} />;
 	else if (model.refreshError) {
 		const error = sanitizeDisplayLine(model.refreshError);
-		checked = <text spans={[{ s: "warning", t: t("overlays.usage_dashboard.refresh_failed", { refreshError: error }) }]} truncate="end" title={error} />;
+		checked = (
+			<text
+				spans={[{ s: "warning", t: t("overlays.usage_dashboard.refresh_failed", { refreshError: error }) }]}
+				truncate="end"
+				title={error}
+			/>
+		);
 	} else if (fetchedAt) {
 		checked = [
 			<text spans={dim(t("overlays.usage_dashboard.updated"))} />,
@@ -174,7 +200,14 @@ function Head(props: { readonly model: UsageDashboardModel }): JSXNode {
 			<row key="checked" gap="xs" align="baseline" shrink={1}>
 				{checked}
 			</row>
-			{model.options.refresh && <ActionButton id="refresh" label={t("overlays.usage_dashboard.refresh")} title={`${t("overlays.usage_dashboard.refresh")}  r`} keys={["r"]} />}
+			{model.options.refresh && (
+				<ActionButton
+					id="refresh"
+					label={t("overlays.usage_dashboard.refresh")}
+					title={`${t("overlays.usage_dashboard.refresh")}  r`}
+					keys={["r"]}
+				/>
+			)}
 		</row>
 	);
 }
@@ -216,12 +249,20 @@ function Stats(props: {
 				id="quota"
 				label={t("overlays.usage_dashboard.tightest_quota")}
 				value={dim("—")}
-				sub={dim(model.cards.length > 0 ? t("overlays.usage_dashboard.all_quotas_untouched") : t("overlays.usage_dashboard.no_quotas"))}
+				sub={dim(
+					model.cards.length > 0
+						? t("overlays.usage_dashboard.all_quotas_untouched")
+						: t("overlays.usage_dashboard.no_quotas"),
+				)}
 			/>
 		);
 	}
 	if (!figures || !calendar) {
-		const sub = dim(model.activityError ? t("overlays.usage_dashboard.history_unavailable") : t("overlays.usage_dashboard.loading"));
+		const sub = dim(
+			model.activityError
+				? t("overlays.usage_dashboard.history_unavailable")
+				: t("overlays.usage_dashboard.loading"),
+		);
 		return (
 			<row key="stats" role="omp.usage.stats" wrap>
 				{quota}
@@ -277,7 +318,12 @@ function Stats(props: {
 					)}
 				/>
 			) : (
-				<StatTile id="busiest" label={t("overlays.usage_dashboard.busiest_day")} value={dim("—")} sub={dim(t("overlays.usage_dashboard.no_activity_yet"))} />
+				<StatTile
+					id="busiest"
+					label={t("overlays.usage_dashboard.busiest_day")}
+					value={dim("—")}
+					sub={dim(t("overlays.usage_dashboard.no_activity_yet"))}
+				/>
 			)}
 		</row>
 	);
@@ -355,16 +401,34 @@ function QuotaWindow(props: { readonly model: UsageDashboardModel; readonly row:
 function Provider(props: { readonly model: UsageDashboardModel; readonly card: ProviderCard }): JSXNode {
 	const { model, card } = props;
 	const who: JSXNode[] = [];
-	if (card.accounts > 1) who.push(<text role="omp.usage.provider.meta" spans={dim(t("overlays.usage_dashboard.account_count", { accounts: String(card.accounts) }))} />);
+	if (card.accounts > 1)
+		who.push(
+			<text
+				role="omp.usage.provider.meta"
+				spans={dim(t("overlays.usage_dashboard.account_count", { accounts: String(card.accounts) }))}
+			/>,
+		);
 	if (card.resetCredits) {
 		const resets = card.resetCredits;
 		const details: string[] = [];
-		if (resets.redeemableCount !== resets.bankedCount) details.push(t("overlays.usage_dashboard.usable_now", { redeemableCount: String(resets.redeemableCount) }));
+		if (resets.redeemableCount !== resets.bankedCount)
+			details.push(t("overlays.usage_dashboard.usable_now", { redeemableCount: String(resets.redeemableCount) }));
 		if (resets.soonestExpiryMs !== undefined)
-			details.push(resets.soonestExpiryMs > 0 ? t("overlays.usage_dashboard.expires_in", { soonestExpiryMs: formatDuration(resets.soonestExpiryMs) }) : "expired");
+			details.push(
+				resets.soonestExpiryMs > 0
+					? t("overlays.usage_dashboard.expires_in", { soonestExpiryMs: formatDuration(resets.soonestExpiryMs) })
+					: "expired",
+			);
 		if (resets.redeemableCount === 0 && resets.unavailableReasons.length > 0)
-			details.push(t("overlays.usage_dashboard.unavailable_reason_2", { join: sanitizeDisplayLine(resets.unavailableReasons.join(" • ")) }));
-		const label = t("overlays.usage_dashboard.banked_resets", { bankedCount: String(resets.bankedCount), plural: resets.bankedCount === 1 ? "" : "s" });
+			details.push(
+				t("overlays.usage_dashboard.unavailable_reason_2", {
+					join: sanitizeDisplayLine(resets.unavailableReasons.join(" • ")),
+				}),
+			);
+		const label = t("overlays.usage_dashboard.banked_resets", {
+			bankedCount: String(resets.bankedCount),
+			plural: resets.bankedCount === 1 ? "" : "s",
+		});
 		who.push(
 			<text
 				role="omp.usage.provider.meta"
@@ -438,7 +502,8 @@ function Heatmap(props: {
 			if (level === null) return null;
 			const date = addDays(calendar.start, week * 7 + day);
 			const point = byDay.get(localIso(date));
-			if (!point || (point.cost <= 0 && point.requests <= 0)) return t("overlays.usage_dashboard.date_no_activity", { shortDate: shortDate(date) });
+			if (!point || (point.cost <= 0 && point.requests <= 0))
+				return t("overlays.usage_dashboard.date_no_activity", { shortDate: shortDate(date) });
 			const cost = point.cost >= 100 ? `$${Math.round(point.cost)}` : `$${point.cost.toFixed(2)}`;
 			return `${shortDate(date)} · ${cost} · ${point.requests} request${point.requests === 1 ? "" : "s"}`;
 		}),
@@ -468,7 +533,8 @@ function Activity(props: {
 }): JSXNode {
 	const { model, calendar, figures } = props;
 	let meta: JSXNode = null;
-	if (model.syncing && model.activity) meta = <spinner style="dots" label={dim(t("overlays.usage_dashboard.syncing"))} />;
+	if (model.syncing && model.activity)
+		meta = <spinner style="dots" label={dim(t("overlays.usage_dashboard.syncing"))} />;
 	else if (model.syncError) meta = <text role="omp.usage.section.meta" spans={dim(model.staleNote())} />;
 	else if (calendar) {
 		const { start, today } = calendar;
@@ -484,21 +550,34 @@ function Activity(props: {
 				spans={[
 					{
 						s: "muted",
-						t: detail ? t("overlays.usage_dashboard.history_unavailable_detail", { detail }) : t("overlays.usage_dashboard.history_unavailable_sentence"),
+						t: detail
+							? t("overlays.usage_dashboard.history_unavailable_detail", { detail })
+							: t("overlays.usage_dashboard.history_unavailable_sentence"),
 					},
 				]}
 				wrap="word"
 			/>
 		);
 	} else if (!model.activity || !calendar || !figures) {
-		body = <spinner key="loading" style="dots" label={[{ s: "muted", t: t("overlays.usage_dashboard.history_loading") }]} />;
+		body = (
+			<spinner
+				key="loading"
+				style="dots"
+				label={[{ s: "muted", t: t("overlays.usage_dashboard.history_loading") }]}
+			/>
+		);
 	} else {
 		const quiet = t("overlays.usage_dashboard.no_activity_weeks", { NATIVE_HEATMAP_WEEKS: String(CALENDAR_WEEKS) });
 		const summary =
 			calendar.totalRequests > 0 || calendar.totalCost > 0
 				? `${activityTotals(calendar)} · last ${CALENDAR_WEEKS} weeks`
 				: quiet;
-		const streak = t("overlays.usage_dashboard.activity_streak", { activeDays: String(figures.activeDays), plural: figures.activeDays === 1 ? "" : "s", longestStreak: String(figures.longestStreak), plural2: figures.longestStreak === 1 ? "" : "s" });
+		const streak = t("overlays.usage_dashboard.activity_streak", {
+			activeDays: String(figures.activeDays),
+			plural: figures.activeDays === 1 ? "" : "s",
+			longestStreak: String(figures.longestStreak),
+			plural2: figures.longestStreak === 1 ? "" : "s",
+		});
 		body = [
 			<Heatmap calendar={calendar} points={model.activity} summary={summary} />,
 			<row key="foot" role="omp.usage.activity.foot" gap="md" align="center">
@@ -527,12 +606,17 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const unreported: ProviderCard[] = [];
 	const unmetered: ProviderCard[] = [];
 	for (const card of model.cards) {
-		const shown = card.windows.length > 0 || card.resetCredits !== undefined || card.daybreakAccounts !== undefined || card.inactiveSubscriptions !== undefined;
+		const shown =
+			card.windows.length > 0 ||
+			card.resetCredits !== undefined ||
+			card.daybreakAccounts !== undefined ||
+			card.inactiveSubscriptions !== undefined;
 		if (!shown) (card.unavailableAccounts.length > 0 ? unreported : unmetered).push(card);
 		else (card.idle ? untouched : framed).push(card);
 	}
 	const notes: JSXNode[] = [];
-	if (untouched.length > 0) notes.push(<Footnote id="idle" label={t("overlays.usage_dashboard.untouched")} cards={untouched} />);
+	if (untouched.length > 0)
+		notes.push(<Footnote id="idle" label={t("overlays.usage_dashboard.untouched")} cards={untouched} />);
 	if (unreported.length > 0) {
 		const accounts = unreported.flatMap(card => card.unavailableAccounts.map(account => `${card.name} (${account})`));
 		notes.push(
@@ -622,7 +706,11 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 				<Provider model={model} card={card} />
 			))}
 			{model.cards.length === 0 ? (
-				<text role="omp.usage.none" spans={[{ s: "muted", t: t("overlays.usage_dashboard.no_usage_data_sentence") }]} wrap="word" />
+				<text
+					role="omp.usage.none"
+					spans={[{ s: "muted", t: t("overlays.usage_dashboard.no_usage_data_sentence") }]}
+					wrap="word"
+				/>
 			) : (
 				framed.length === 0 && (
 					<text role="omp.usage.none" spans={[{ s: "muted", t: "Nothing used on any quota yet." }]} wrap="word" />
@@ -663,17 +751,26 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 		const value: TspSpan[] = [
 			{
 				s: resets.redeemableCount > 0 ? "success" : "warning",
-				t: t("overlays.usage_dashboard.saved_resets", { bankedCount: String(resets.bankedCount), plural: resets.bankedCount === 1 ? "" : "s" }),
+				t: t("overlays.usage_dashboard.saved_resets", {
+					bankedCount: String(resets.bankedCount),
+					plural: resets.bankedCount === 1 ? "" : "s",
+				}),
 			},
 		];
 		if (resets.redeemableCount !== resets.bankedCount)
-			value.push({ s: "muted", t: t("overlays.usage_dashboard.usable_now_suffix", { redeemableCount: String(resets.redeemableCount) }) });
+			value.push({
+				s: "muted",
+				t: t("overlays.usage_dashboard.usable_now_suffix", { redeemableCount: String(resets.redeemableCount) }),
+			});
 		if (resets.soonestExpiry) {
 			const remaining = Date.parse(resets.soonestExpiry) - nowMs;
 			const date = resets.soonestExpiry.slice(0, 10);
 			value.push({
 				s: "muted",
-				t: remaining > 0 ? t("overlays.usage_dashboard.expires_detail_suffix", { remaining: formatDuration(remaining), date }) : t("overlays.usage_dashboard.expired_detail_suffix", { date }),
+				t:
+					remaining > 0
+						? t("overlays.usage_dashboard.expires_detail_suffix", { remaining: formatDuration(remaining), date })
+						: t("overlays.usage_dashboard.expired_detail_suffix", { date }),
 			});
 		}
 		if (resets.redeemableCount === 0 && resets.unavailableReason)
@@ -725,7 +822,12 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 						: [...(counts ? [...dim(counts), ...dim(" · ")] : []), ...leftSpans(fraction, limit.status)],
 				reset:
 					resetsAt !== undefined && resetsAt > nowMs
-						? dim(t("overlays.usage_dashboard.event_in", { resetLabel: limit.window?.resetLabel ?? "resets", value: formatDuration(resetsAt - nowMs) }))
+						? dim(
+								t("overlays.usage_dashboard.event_in", {
+									resetLabel: limit.window?.resetLabel ?? "resets",
+									value: formatDuration(resetsAt - nowMs),
+								}),
+							)
 						: "",
 			});
 			for (const note of limit.notes ?? []) limitNotes.add(sanitizeDisplayLine(note));
@@ -744,7 +846,12 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			<row key="head" role="omp.usage.report.head" gap="sm" align="baseline">
 				<StatusDot status={cardStatus(card)} />
 				<text role="omp.usage.provider.name" spans={[{ t: card.name }]} truncate="end" />
-				{card.accounts > 1 && <text role="omp.usage.provider.meta" spans={dim(t("overlays.usage_dashboard.account_count", { accounts: String(card.accounts) }))} />}
+				{card.accounts > 1 && (
+					<text
+						role="omp.usage.provider.meta"
+						spans={dim(t("overlays.usage_dashboard.account_count", { accounts: String(card.accounts) }))}
+					/>
+				)}
 			</row>
 			{unavailable.map(label => (
 				<text
@@ -778,7 +885,12 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 function Details(props: { readonly model: UsageDashboardModel }): JSXNode {
 	const { model } = props;
 	if (model.cards.length === 0)
-		return <text role="omp.usage.none" spans={[{ s: "muted", t: t("overlays.usage_dashboard.no_usage_data_sentence") }]} />;
+		return (
+			<text
+				role="omp.usage.none"
+				spans={[{ s: "muted", t: t("overlays.usage_dashboard.no_usage_data_sentence") }]}
+			/>
+		);
 	return model.cards.map(card => <DetailReport model={model} card={card} />);
 }
 
@@ -796,7 +908,11 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 					term={{ model, rev: untrack(model.rev) }}
 					onKey={key => model.key(key)}
 					onAction={act => {
-						if (model.help) { model.help = false; model.touch(); return; }
+						if (model.help) {
+							model.help = false;
+							model.touch();
+							return;
+						}
 						if (act === "refresh") void model.refresh();
 						else if (act === "close") model.close();
 					}}
@@ -811,7 +927,13 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 				>
 					<Head model={model} />
 					<col scroll={model.request} key={view} role="omp.usage.body" gap="lg">
-						{model.help ? <text text={model.helpLines().join("\n")} wrap="word" /> : view === "detail" ? <Details model={model} /> : <Overview model={model} />}
+						{model.help ? (
+							<text text={model.helpLines().join("\n")} wrap="word" />
+						) : view === "detail" ? (
+							<Details model={model} />
+						) : (
+							<Overview model={model} />
+						)}
 					</col>
 					<row key="actions" role="omp.actions" align="center" gap="sm">
 						<spacer grow={1} />

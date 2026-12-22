@@ -58,8 +58,10 @@ export const FOLDER_ACTIONS = [
 ] as const;
 export type FolderAction = (typeof FOLDER_ACTIONS)[number]["id"];
 
-
-type FolderNameStrip = { action: Exclude<FolderAction, "folderMembership" | "folderRemove" | "folderRules">; name?: string };
+type FolderNameStrip = {
+	action: Exclude<FolderAction, "folderMembership" | "folderRemove" | "folderRules">;
+	name?: string;
+};
 function folderPrompt(strip: FolderNameStrip): string {
 	switch (strip.action) {
 		case "folderNew":
@@ -76,7 +78,10 @@ function folderPrompt(strip: FolderNameStrip): string {
 export class ModelFolderEditor implements ModelConfigPanel {
 	readonly busy = true;
 	readonly pending = false;
-	readonly list = new ModelConfigList(value => this.#submit(value), () => this.close());
+	readonly list = new ModelConfigList(
+		value => this.#submit(value),
+		() => this.close(),
+	);
 	field: LineState | undefined;
 	error: string | undefined;
 	constructor(
@@ -88,23 +93,42 @@ export class ModelFolderEditor implements ModelConfigPanel {
 		readonly close: () => void,
 	) {
 		if (action !== "folderMembership") {
-			const text = action === "folderRename" ? name ?? "" : "";
+			const text = action === "folderRename" ? (name ?? "") : "";
 			this.field = { text, cursor: text.length };
 		}
 		this.reload();
 	}
-	get heading() { return this.action === "folderMembership" ? t("overlaysModel.hub.folder.membership") : folderPrompt({ action: this.action, name: this.name }); }
-	get hint() { return this.heading; }
-	get editing() { return !!this.field || this.list.search.focused; }
+	get heading() {
+		return this.action === "folderMembership"
+			? t("overlaysModel.hub.folder.membership")
+			: folderPrompt({ action: this.action, name: this.name });
+	}
+	get hint() {
+		return this.heading;
+	}
+	get editing() {
+		return !!this.field || this.list.search.focused;
+	}
 	reload() {
-		if (!this.field && this.selector) this.list.setItems(this.folders().map(folder => ({ value: folder.name,
-			label: (folder.models.includes(this.selector!) ? "− " : "+ ") + folder.name })));
+		if (!this.field && this.selector)
+			this.list.setItems(
+				this.folders().map(folder => ({
+					value: folder.name,
+					label: (folder.models.includes(this.selector!) ? "− " : "+ ") + folder.name,
+				})),
+			);
 	}
 	key(key: KeyEvent, height: number) {
-		if (!this.field) { this.list.key(key, height); return; }
+		if (!this.field) {
+			this.list.key(key, height);
+			return;
+		}
 		if (key.id === "escape" || key.id === "ctrl+c") this.close();
 		else if (key.id === "enter") this.#submit(this.field.text);
-		else { this.field = editLine(this.field, key) ?? this.field; this.error = undefined; }
+		else {
+			this.field = editLine(this.field, key) ?? this.field;
+			this.error = undefined;
+		}
 	}
 	#submit(value: string) {
 		try {
@@ -113,8 +137,10 @@ export class ModelFolderEditor implements ModelConfigPanel {
 				const selector = this.selector;
 				const folder = folders.find(item => item.name === value);
 				if (!folder || !selector) return;
-				const models = folder.models.includes(selector) ? folder.models.filter(id => id !== selector) : [...folder.models, selector];
-				this.save(folders.map(item => item === folder ? { ...item, models } : item));
+				const models = folder.models.includes(selector)
+					? folder.models.filter(id => id !== selector)
+					: [...folder.models, selector];
+				this.save(folders.map(item => (item === folder ? { ...item, models } : item)));
 				return;
 			}
 			const name = value.trim();
@@ -148,6 +174,8 @@ export class ModelFolderEditor implements ModelConfigPanel {
 					: folders.map(folder => (folder.name === previous ? { ...folder, name } : folder)),
 				previous !== undefined ? name : undefined,
 			);
-		} catch (error) { this.error = error instanceof Error ? error.message : String(error); }
+		} catch (error) {
+			this.error = error instanceof Error ? error.message : String(error);
+		}
 	}
 }

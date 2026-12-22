@@ -265,7 +265,10 @@ for (const prefix of ["->", "=>"])
 	it(`keeps ${prefix} on the typing line and dims just the shorthand`, () => {
 		const { composer, field } = setup();
 		setNativeRenderingForTest(true);
-		cleanups.push(() => setNativeRenderingForTest(false), attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")));
+		cleanups.push(
+			() => setNativeRenderingForTest(false),
+			attachQueueShorthand(composer, () => currentTheme().symbols.symbol("nav.selected")),
+		);
 		for (const ch of `${prefix} add`) sendKey(composer.node, composer.field, key(ch));
 		expect(field()).toMatchObject({ text: `${prefix} add`, cursor: 6, decor: [{ from: 0, to: 2, s: "dim" }] });
 	});

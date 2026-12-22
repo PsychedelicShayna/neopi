@@ -50,10 +50,7 @@ import { ActionButton, applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import {
-	matchesSelectCancel,
-	selectKeyId,
-} from "../../../config/keybindings/matchers";
+import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 import { actionKbd, confirmKbd, formatKeyHint, formatKeyHints, interruptKbd, kbdOf } from "../../keys/hints";
@@ -226,7 +223,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const keys = new MenuKeyReader();
 	let writing = false;
 	const locked = () => !alive || writing || !!props.locked?.();
-	const busy = (value: boolean) => { writing = value; props.onWriting?.(value); };
+	const busy = (value: boolean) => {
+		writing = value;
+		props.onWriting?.(value);
+	};
 	let painted = saved?.top ?? 0;
 	const top = signal<number | undefined>(saved?.top);
 	const now = (): number => props.now?.() ?? Date.now();
@@ -281,10 +281,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const folderError = signal(props.folderReadError);
 	const globalError = signal<string | undefined>(undefined);
 	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
-	const adoptComplete = (
-		complete: SessionListing["complete"],
-		listingScope: "folder" | "all",
-	): void => {
+	const adoptComplete = (complete: SessionListing["complete"], listingScope: "folder" | "all"): void => {
 		const error = listingScope === "folder" ? folderError : globalError;
 		void complete?.then(
 			({ sessions, readError }) => {
@@ -299,7 +296,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					if (!settleCancelledForSelection) scheduleSettle(query());
 				});
 			},
-			reason => { if (alive) error.set(reason instanceof Error ? reason.message : String(reason)); },
+			reason => {
+				if (alive) error.set(reason instanceof Error ? reason.message : String(reason));
+			},
 		);
 	};
 	adoptComplete(props.completeSessions, "folder");
@@ -308,11 +307,16 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const error = across ? globalError() : folderError();
 		if (error === undefined) return undefined;
 		const reason = sanitizeDisplaySingleLine(error);
-		if ((across ? global() : folderSessions())?.length) return t("overlays.session_selector.partial_list_warning", { reason });
+		if ((across ? global() : folderSessions())?.length)
+			return t("overlays.session_selector.partial_list_warning", { reason });
 		if (across) return t("overlays.session_selector.load_all_failed", { reason });
-		return t(props.scopeLabel ? "overlays.session_selector.load_source_failed" : "overlays.session_selector.load_folder_failed", { reason });
+		return t(
+			props.scopeLabel
+				? "overlays.session_selector.load_source_failed"
+				: "overlays.session_selector.load_folder_failed",
+			{ reason },
+		);
 	});
-
 
 	const withEdits = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] =>
 		list
@@ -431,8 +435,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const selected = (): SessionSelectorEntry | undefined => visible()[selectedIndex()];
 	onCleanup(() => {
 		const row = selected();
-		props.onLeave?.({ scope: scope.peek(), search: search.peek(), original, editing: editing.peek(),
-			selection: row ? { path: row.path, id: row.id } : undefined, history: history.peek(), top: painted });
+		props.onLeave?.({
+			scope: scope.peek(),
+			search: search.peek(),
+			original,
+			editing: editing.peek(),
+			selection: row ? { path: row.path, id: row.id } : undefined,
+			history: history.peek(),
+			top: painted,
+		});
 	});
 
 	/** Run prompt-history lookup and short-label fuzzy search together once typing pauses, committing cleanly. */
@@ -570,7 +581,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		} catch (err) {
 			if (alive) showError(err);
-		} finally { busy(false); }
+		} finally {
+			busy(false);
+		}
 	};
 	/** Whether the selected session's family shows its forks: its graph (Tern) or its unfolded tree. */
 	const familyShown = (root: string): boolean => (graphMode() ? graphOpen() : openFamilies().has(root));
@@ -636,8 +649,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				rename.set(undefined);
 			});
 		} catch (error) {
-			if (alive) { rename.set(undefined); showError(error); }
-		} finally { busy(false); }
+			if (alive) {
+				rename.set(undefined);
+				showError(error);
+			}
+		} finally {
+			busy(false);
+		}
 	};
 	const setPinned = async (pinned?: boolean): Promise<void> => {
 		const session = selected();
@@ -652,7 +670,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		} catch (err) {
 			if (alive) showError(err);
 			return;
-		} finally { busy(false); }
+		} finally {
+			busy(false);
+		}
 		if (!alive) return;
 		const updated = new Set(pins());
 		if (next) updated.add(session.id);
@@ -669,7 +689,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const activeQuery = query();
 			if (activeQuery && next === "all") runSettle(activeQuery, true);
 			const list = visible();
-			const at = prevSelected ? list.findIndex(row => row.path === prevSelected && (!restoring || row.id === saved?.selection?.id)) : -1;
+			const at = prevSelected
+				? list.findIndex(row => row.path === prevSelected && (!restoring || row.id === saved?.selection?.id))
+				: -1;
 			if (at >= 0) {
 				resetWindow(at);
 				selectedId.set(list[at]?.id);
@@ -718,17 +740,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	};
 	if (saved?.scope === "all") void toggleScope(true);
 	const beginEditing = () => {
-			if (props.vim) {
-				vim = new VimEditor({
-					text: () => search().text,
-					cursor: () => search().cursor,
-					set: (text, cursor) => {
-						if (alive && editing()) setQuery({ text: text.replace(/[\r\n]/g, ""), cursor });
-					},
-					history: new UndoHistory(),
-				});
-				vim.begin();
-			}
+		if (props.vim) {
+			vim = new VimEditor({
+				text: () => search().text,
+				cursor: () => search().cursor,
+				set: (text, cursor) => {
+					if (alive && editing()) setQuery({ text: text.replace(/[\r\n]/g, ""), cursor });
+				},
+				history: new UndoHistory(),
+			});
+			vim.begin();
+		}
 	};
 	if (editing.peek()) beginEditing();
 
@@ -790,11 +812,21 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		}
 		const action = keys.read(key);
 		if (action === "pending") return true;
-		if (action?.kind === "halfPage") { move(action.delta * Math.max(1, Math.floor(pageSize() / 2))); return true; }
-		if (action?.kind === "boundary") { selectAt(action.edge === "first" ? 0 : visible().length - 1); return true; }
-		if (action?.kind === "scroll") { top.set(Math.max(0, painted + action.delta)); return true; }
+		if (action?.kind === "halfPage") {
+			move(action.delta * Math.max(1, Math.floor(pageSize() / 2)));
+			return true;
+		}
+		if (action?.kind === "boundary") {
+			selectAt(action.edge === "first" ? 0 : visible().length - 1);
+			return true;
+		}
+		if (action?.kind === "scroll") {
+			top.set(Math.max(0, painted + action.delta));
+			return true;
+		}
 		if (action?.kind === "context") {
-			if (props.loadAllSessions && (key.id === "tab" || (action.delta > 0) === (scope() === "folder"))) void toggleScope();
+			if (props.loadAllSessions && (key.id === "tab" || action.delta > 0 === (scope() === "folder")))
+				void toggleScope();
 			return true;
 		}
 		if (props.vim && (key.text === "j" || key.text === "k")) {
@@ -1058,13 +1090,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const root = graphRoot();
 		if (root === undefined) return undefined;
 		// The graph shows the whole family, pinned members in it.
-		const view = foldSessionFamilies(
-			pinnedFirst(all()),
-			new Set([root]),
-			() => false,
-			currentPath(),
-			familyTrees(),
-		);
+		const view = foldSessionFamilies(pinnedFirst(all()), new Set([root]), () => false, currentPath(), familyTrees());
 		const at = now();
 		return view.rows.flatMap((row): SessionGraphRow[] => {
 			const shape = view.shapes.get(row.path);
@@ -1288,8 +1314,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return out;
 	};
 	const folder = props.scopeLabel ?? props.projectName;
-	const placeholder = (): string => readWarning() ?? (
-		message()?.kind === "loading" || scope() === "all"
+	const placeholder = (): string =>
+		readWarning() ??
+		(message()?.kind === "loading" || scope() === "all"
 			? "Search all sessions…"
 			: folder
 				? `Search sessions in ${folder}…`
@@ -1299,7 +1326,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	/** The key hints under the list, naming only what this picker can do. */
 	const hints = (): string => {
 		const keybindings = getKeybindings();
-		if (editing()) return `[${formatKeyHint(keybindings.keysFor("tui.select.confirm")[0] ?? "enter")} apply filter · ${formatKeyHint(keybindings.keysFor("tui.select.cancel")[0] ?? "escape")} restore]`;
+		if (editing())
+			return `[${formatKeyHint(keybindings.keysFor("tui.select.confirm")[0] ?? "enter")} apply filter · ${formatKeyHint(keybindings.keysFor("tui.select.cancel")[0] ?? "escape")} restore]`;
 		const parts: string[] = [`${formatKeyHint(keybindings.keysFor("tui.select.search")[0] ?? "/")} search`];
 		if (canDelete() && !search().text) parts.push(`${formatKeyHint("delete")} delete`);
 		if (props.onRename) parts.push(`${formatKeyHint("f2")} rename`);
@@ -1400,7 +1428,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					: `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
 			hints: hints(),
 			budget: lineBudget(),
-			top: top(), onTop: (start: number) => { painted = start; },
+			top: top(),
+			onTop: (start: number) => {
+				painted = start;
+			},
 			...(props.fillHeight ? { fill: terminalRows() } : {}),
 		};
 	};
@@ -1416,8 +1447,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		} else if (act === "close") {
 			if (choice) confirmDelete.set(undefined);
 			else if (rename()) rename.set(undefined);
-			else if (editing()) { setQuery(original); editing.set(false); }
-			else props.onCancel();
+			else if (editing()) {
+				setQuery(original);
+				editing.set(false);
+			} else props.onCancel();
 		} else if (choice || rename()) return;
 		else if (act === "resume") resume();
 		else if (act === "delete") requestDelete();
@@ -1516,7 +1549,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				actions={actions}
 				state={state}
 				message={() => (state() !== "ready" ? message()?.text : undefined)}
-				empty={() => readWarning() ?? (scope() === "all" || !props.loadAllSessions ? "No sessions yet" : "No sessions in this folder yet")}
+				empty={() =>
+					readWarning() ??
+					(scope() === "all" || !props.loadAllSessions ? "No sessions yet" : "No sessions in this folder yet")
+				}
 				confirm={() => {
 					const choice = confirmDelete();
 					return choice

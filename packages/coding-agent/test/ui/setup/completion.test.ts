@@ -9,11 +9,19 @@ test("setup hands off once even if the clock ticks again before unmount", () => 
 		let model: SetupWizardModel | undefined;
 		let completed = 0;
 		try {
-			resolveChildren(SetupWizard({
-				host: fakeHost(), scenes: ALL_SCENES.slice(-1), version: "test", rows: () => 24, now,
-				onDone: () => completed++,
-				ref: value => { model = value; },
-			}))();
+			resolveChildren(
+				SetupWizard({
+					host: fakeHost(),
+					scenes: ALL_SCENES.slice(-1),
+					version: "test",
+					rows: () => 24,
+					now,
+					onDone: () => completed++,
+					ref: value => {
+						model = value;
+					},
+				}),
+			)();
 			if (!model) throw new Error("Wizard did not mount");
 			model.skipSplash();
 			expect(model.phase().kind).toBe("scene");

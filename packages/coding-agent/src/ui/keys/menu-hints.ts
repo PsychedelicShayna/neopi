@@ -58,4 +58,3 @@ export function menuHelpLines(vim = MENU_VIM_HINT, extra = ""): string[] {
 	explanations.push("", t("tui.components.vim_help.return"));
 	return explanations;
 }
-

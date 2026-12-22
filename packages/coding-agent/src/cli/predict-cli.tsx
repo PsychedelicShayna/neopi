@@ -221,7 +221,13 @@ function PredictPage(props: {
 						</row>
 					)
 				}
-				<IconButton nodeKey="quit" name="x" act="quit" title={`${t("cli.commands.ps.quit")}  esc`} aria={t("cli.commands.ps.quit")} />
+				<IconButton
+					nodeKey="quit"
+					name="x"
+					act="quit"
+					title={`${t("cli.commands.ps.quit")}  esc`}
+					aria={t("cli.commands.ps.quit")}
+				/>
 			</row>
 		</row>
 	);
@@ -266,7 +272,13 @@ function PredictPage(props: {
 				rows={rows}
 			/>
 			<row key="actions" role="omp.actions" gap="sm" align="center">
-				<ActionButton act="accept" label={t("cli.commands.predict.accept", { engine: ENGINES[0] })} keys="tab" tone="accent" native={native} />
+				<ActionButton
+					act="accept"
+					label={t("cli.commands.predict.accept", { engine: ENGINES[0] })}
+					keys="tab"
+					tone="accent"
+					native={native}
+				/>
 				<ActionButton act="clear" label={t("cli.commands.predict.clear")} keys="enter" native={native} />
 				<spacer grow={1} />
 				<ActionButton act="quit" label={t("cli.commands.ps.quit")} keys="escape" native={native} />

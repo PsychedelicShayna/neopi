@@ -558,7 +558,14 @@ export function buildBranchContext(
 	// before the first hop; it wins unless a later change (user pick, restore,
 	// non-fallback model switch) superseded the hop's own entry. Hop entries are
 	// not saved choices: with none other recorded, the configured default applies.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined; effortOrigin?: EffortOrigin; autoSelection?: EffortSelection } | undefined;
+	let preFallbackThinking:
+		| {
+				thinkingLevel: string | undefined;
+				configured: string | undefined;
+				effortOrigin?: EffortOrigin;
+				autoSelection?: EffortSelection;
+		  }
+		| undefined;
 	let thinkingFromFallbackHop = false;
 	let hasSavedThinkingEntry = false;
 	let previous: SessionEntry | undefined;

@@ -85,7 +85,13 @@ export function AutoresearchWidget(props: AutoresearchWidgetProps): JSXNode {
 		details.push(span(` | ${replaceTabs(running.command)}`, "dim"));
 		return (
 			<row gap="sm" role={WIDGET_ROLE} term={term}>
-				<spinner label={[span("autoresearch", "accent"), span(` ${t("cli.commands.autoresearch.dashboard.running")}`, "warning")]} tone="warning" />
+				<spinner
+					label={[
+						span("autoresearch", "accent"),
+						span(` ${t("cli.commands.autoresearch.dashboard.running")}`, "warning"),
+					]}
+					tone="warning"
+				/>
 				<elapsed age={now() - running.startedAt} format="short" />
 				<text spans={details} truncate="end" />
 			</row>
@@ -124,7 +130,12 @@ function collapsedWidget(runtime: AutoresearchDashboardRuntime, now: () => numbe
 		const spans = [
 			span("autoresearch", "accent"),
 			span(t("cli.commands.autoresearch.dashboard.pending_run_short", { run: pending.runNumber }), "warning"),
-			span(pending.passed ? t("cli.commands.autoresearch.dashboard.pass_short") : t("cli.commands.autoresearch.dashboard.fail_short"), "dim"),
+			span(
+				pending.passed
+					? t("cli.commands.autoresearch.dashboard.pass_short")
+					: t("cli.commands.autoresearch.dashboard.fail_short"),
+				"dim",
+			),
 		];
 		if (pending.parsedPrimary !== null) {
 			spans.push(span(` | ${state.metricName}=${formatNum(pending.parsedPrimary, state.metricUnit)}`, "muted"));
@@ -136,7 +147,10 @@ function collapsedWidget(runtime: AutoresearchDashboardRuntime, now: () => numbe
 	if (state.results.length === 0) {
 		const spans = [
 			span("autoresearch", "accent"),
-			span(` ${runtime.autoresearchMode ? t("cli.commands.autoresearch.dashboard.baseline_pending") : t("cli.commands.autoresearch.dashboard.mode_off")}`, "warning"),
+			span(
+				` ${runtime.autoresearchMode ? t("cli.commands.autoresearch.dashboard.baseline_pending") : t("cli.commands.autoresearch.dashboard.mode_off")}`,
+				"warning",
+			),
 		];
 		if (state.name) spans.push(span(` | ${replaceTabs(state.name)}`, "dim"));
 		if (runtime.autoresearchMode) spans.push(span(t("cli.commands.autoresearch.dashboard.run_baseline"), "dim"));
@@ -151,27 +165,60 @@ function collapsedWidget(runtime: AutoresearchDashboardRuntime, now: () => numbe
 		span(` ${t("cli.commands.autoresearch.dashboard.runs", { count: current.length })}`, "muted"),
 		span(` ${t("cli.commands.autoresearch.dashboard.kept", { count: counts.keep })}`, "success"),
 	];
-	if (archived > 0) spans.push(span(t("cli.commands.autoresearch.dashboard.archived_count", { count: archived }), "dim"));
-	if (counts.crash > 0) spans.push(span(t("cli.commands.autoresearch.dashboard.crashed_short", { count: counts.crash }), "error"));
-	if (counts.checks_failed > 0) spans.push(span(` ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`, "error"));
+	if (archived > 0)
+		spans.push(span(t("cli.commands.autoresearch.dashboard.archived_count", { count: archived }), "dim"));
+	if (counts.crash > 0)
+		spans.push(span(t("cli.commands.autoresearch.dashboard.crashed_short", { count: counts.crash }), "error"));
+	if (counts.checks_failed > 0)
+		spans.push(
+			span(` ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`, "error"),
+		);
 	spans.push(span(" | ", "dim"));
 	if (best && state.bestMetric !== null && best.result.metric !== state.bestMetric) {
-		spans.push(span(t("cli.commands.autoresearch.dashboard.best_value", { value: formatNum(best.result.metric, state.metricUnit) }), "warning"));
-		spans.push(span(` ${t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) })}`, "dim"));
+		spans.push(
+			span(
+				t("cli.commands.autoresearch.dashboard.best_value", {
+					value: formatNum(best.result.metric, state.metricUnit),
+				}),
+				"warning",
+			),
+		);
+		spans.push(
+			span(
+				` ${t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) })}`,
+				"dim",
+			),
+		);
 	} else if (state.bestMetric !== null) {
-		spans.push(span(t("cli.commands.autoresearch.dashboard.baseline_value", { value: formatNum(state.bestMetric, state.metricUnit) }), "warning"));
+		spans.push(
+			span(
+				t("cli.commands.autoresearch.dashboard.baseline_value", {
+					value: formatNum(state.bestMetric, state.metricUnit),
+				}),
+				"warning",
+			),
+		);
 	} else {
 		spans.push(span(t("cli.commands.autoresearch.dashboard.no_kept"), "warning"));
 	}
 	if (state.confidence !== null) {
-		spans.push(span(" | ", "dim"), span(t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) }), confidenceToken(state.confidence)));
+		spans.push(
+			span(" | ", "dim"),
+			span(
+				t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) }),
+				confidenceToken(state.confidence),
+			),
+		);
 	}
 	const running = runtime.runningExperiment;
 	return (
 		<row gap="sm" role={WIDGET_ROLE} term={term}>
 			<text spans={spans} truncate="end" />
 			{running
-				? [<text spans={[span(`| ${t("cli.commands.autoresearch.dashboard.running")}`, "dim")]} />, <elapsed age={now() - running.startedAt} format="short" />]
+				? [
+						<text spans={[span(`| ${t("cli.commands.autoresearch.dashboard.running")}`, "dim")]} />,
+						<elapsed age={now() - running.startedAt} format="short" />,
+					]
 				: !runtime.autoresearchMode && <text spans={[span(`| ${modeStatus(runtime)}`, "dim")]} />}
 			<Hints hints={[{ keys: ["ctrl", "x"], label: t("cli.commands.autoresearch.dashboard.expand") }]} />
 		</row>
@@ -188,16 +235,32 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 			const items: { k: string; v: TspText }[] = [
 				{ k: t("cli.commands.autoresearch.dashboard.pending_run_label"), v: `#${pending.runNumber}` },
 				{ k: t("cli.commands.autoresearch.dashboard.result"), v: result },
-				{ k: t("cli.commands.autoresearch.dashboard.next_action"), v: t("cli.commands.autoresearch.dashboard.finish_log") },
+				{
+					k: t("cli.commands.autoresearch.dashboard.next_action"),
+					v: t("cli.commands.autoresearch.dashboard.finish_log"),
+				},
 			];
-			if (!runtime.autoresearchMode) items.push({ k: t("cli.commands.autoresearch.dashboard.mode"), v: t("cli.commands.autoresearch.dashboard.off") });
+			if (!runtime.autoresearchMode)
+				items.push({
+					k: t("cli.commands.autoresearch.dashboard.mode"),
+					v: t("cli.commands.autoresearch.dashboard.off"),
+				});
 			return <kv key="summary" items={items} layout="grid" />;
 		}
 		if (runtime.autoresearchMode) {
 			const items = [
-				{ k: t("cli.commands.autoresearch.dashboard.current_segment"), v: t("cli.commands.autoresearch.dashboard.runs", { count: 0 }) },
-				{ k: t("cli.commands.autoresearch.dashboard.baseline"), v: t("cli.commands.autoresearch.dashboard.pending") },
-				{ k: t("cli.commands.autoresearch.dashboard.next_action"), v: t("cli.commands.autoresearch.dashboard.log_baseline") },
+				{
+					k: t("cli.commands.autoresearch.dashboard.current_segment"),
+					v: t("cli.commands.autoresearch.dashboard.runs", { count: 0 }),
+				},
+				{
+					k: t("cli.commands.autoresearch.dashboard.baseline"),
+					v: t("cli.commands.autoresearch.dashboard.pending"),
+				},
+				{
+					k: t("cli.commands.autoresearch.dashboard.next_action"),
+					v: t("cli.commands.autoresearch.dashboard.log_baseline"),
+				},
 			];
 			return <kv key="summary" items={items} layout="grid" />;
 		}
@@ -212,26 +275,41 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 				span(`${t("cli.commands.autoresearch.dashboard.runs", { count: current.length })}  `),
 				span(t("cli.commands.autoresearch.dashboard.kept", { count: counts.keep }), "success"),
 				span(`  ${t("cli.commands.autoresearch.dashboard.discarded", { count: counts.discard })}`, "warning"),
-				span(`  ${t("cli.commands.autoresearch.dashboard.crashed", { count: counts.crash })}`, counts.crash > 0 ? "error" : undefined),
-				span(`  ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`, counts.checks_failed > 0 ? "error" : undefined),
+				span(
+					`  ${t("cli.commands.autoresearch.dashboard.crashed", { count: counts.crash })}`,
+					counts.crash > 0 ? "error" : undefined,
+				),
+				span(
+					`  ${t("cli.commands.autoresearch.dashboard.checks_failed", { count: counts.checks_failed })}`,
+					counts.checks_failed > 0 ? "error" : undefined,
+				),
 			],
 		},
-		{ k: t("cli.commands.autoresearch.dashboard.baseline"), v: `${formatNum(baseline, state.metricUnit)}${baselineRun ? ` (#${baselineRun})` : ""}` },
+		{
+			k: t("cli.commands.autoresearch.dashboard.baseline"),
+			v: `${formatNum(baseline, state.metricUnit)}${baselineRun ? ` (#${baselineRun})` : ""}`,
+		},
 	];
 	if (state.results.length > current.length) {
-		items.push({ k: t("cli.commands.autoresearch.dashboard.archived"), v: t("cli.commands.autoresearch.dashboard.archived_from", { count: state.results.length - current.length }) });
+		items.push({
+			k: t("cli.commands.autoresearch.dashboard.archived"),
+			v: t("cli.commands.autoresearch.dashboard.archived_from", { count: state.results.length - current.length }),
+		});
 	}
 	const pending = runtime.lastRunSummary;
 	if (pending) {
 		items.push({
 			k: t("cli.commands.autoresearch.dashboard.pending_run_label"),
 			v: [
-				span(`#${pending.runNumber} (${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")})`),
+				span(
+					`#${pending.runNumber} (${pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed")})`,
+				),
 				span(` — ${t("cli.commands.autoresearch.dashboard.log_required")}`, "warning"),
 			],
 		});
 	}
-	if (!runtime.autoresearchMode) items.push({ k: t("cli.commands.autoresearch.dashboard.mode"), v: modeStatus(runtime) });
+	if (!runtime.autoresearchMode)
+		items.push({ k: t("cli.commands.autoresearch.dashboard.mode"), v: modeStatus(runtime) });
 	if (best) {
 		const value = [span(`${formatNum(best.result.metric, state.metricUnit)} (#${runNumberOf(best)})`, "strong")];
 		if (baseline !== null && baseline !== 0 && best.result.metric !== baseline) {
@@ -239,7 +317,12 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 			value.push(span(` ${delta > 0 ? "+" : ""}${delta.toFixed(1)}%`, "num"));
 		}
 		if (state.confidence !== null) {
-			value.push(span(`  ${t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })}`, confidenceToken(state.confidence)));
+			value.push(
+				span(
+					`  ${t("cli.commands.autoresearch.dashboard.confidence_value", { value: state.confidence.toFixed(1) })}`,
+					confidenceToken(state.confidence),
+				),
+			);
 		}
 		items.push({ k: "Best", v: value });
 		if (bestSecondary.length > 0) items.push({ k: "Secondary", v: bestSecondary.join("  ") });
@@ -247,7 +330,12 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 
 	const cols: TspTableColumn[] = [
 		{ id: "run", head: [span("#", "muted")], align: "end", priority: 3 },
-		{ id: "commit", head: [span(t("cli.commands.autoresearch.dashboard.commit"), "muted")], truncate: "end", priority: 2 },
+		{
+			id: "commit",
+			head: [span(t("cli.commands.autoresearch.dashboard.commit"), "muted")],
+			truncate: "end",
+			priority: 2,
+		},
 		{ id: "metric", head: [span(state.metricName, "warning")], align: "end", priority: 5 },
 		...state.secondaryMetrics.map((metric, index): TspTableColumn => ({
 			id: `secondary${index}`,
@@ -257,7 +345,13 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 			priority: 1,
 		})),
 		{ id: "status", head: [span(t("cli.commands.autoresearch.dashboard.status"), "muted")], priority: 4 },
-		{ id: "description", head: [span(t("cli.commands.autoresearch.dashboard.description"), "muted")], truncate: "end", grow: 1, priority: 2 },
+		{
+			id: "description",
+			head: [span(t("cli.commands.autoresearch.dashboard.description"), "muted")],
+			truncate: "end",
+			grow: 1,
+			priority: 2,
+		},
 	];
 	const indexed = segmentRuns(state);
 	const visible = maxRows > 0 ? indexed.slice(-maxRows) : indexed;
@@ -279,8 +373,16 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 		});
 		return { id: String(index), cells };
 	});
-	const summary = [span(t("cli.commands.autoresearch.dashboard.metric_per_run", { metric: state.metricName }), "muted")];
-	if (best) summary.push(span(` · ${t("cli.commands.autoresearch.dashboard.best_value", { value: formatNum(best.result.metric, state.metricUnit) })}`, "success"));
+	const summary = [
+		span(t("cli.commands.autoresearch.dashboard.metric_per_run", { metric: state.metricName }), "muted"),
+	];
+	if (best)
+		summary.push(
+			span(
+				` · ${t("cli.commands.autoresearch.dashboard.best_value", { value: formatNum(best.result.metric, state.metricUnit) })}`,
+				"success",
+			),
+		);
 	return (
 		<col key="dashboard" gap="sm">
 			<kv key="summary" items={items} layout="grid" />
@@ -300,7 +402,15 @@ function widgetDashboard(runtime: AutoresearchDashboardRuntime, maxRows: number)
 				/>
 			)}
 			{visible.length < indexed.length && (
-				<text key="hidden" spans={[span(t("cli.commands.autoresearch.dashboard.hidden", { count: indexed.length - visible.length }), "dim")]} />
+				<text
+					key="hidden"
+					spans={[
+						span(
+							t("cli.commands.autoresearch.dashboard.hidden", { count: indexed.length - visible.length }),
+							"dim",
+						),
+					]}
+				/>
 			)}
 			<table key="runs" cols={cols} rows={rows} role="omp.autoresearch.runs" />
 		</col>
@@ -358,7 +468,8 @@ export function AutoresearchSheet(props: AutoresearchSheetProps): JSXNode {
 			help.set(false);
 			if (!snapshot || typeof snapshot !== "object" || !("scrollOffset" in snapshot)) return;
 			const value = snapshot.scrollOffset;
-			if (typeof value === "number" && Number.isSafeInteger(value)) offset.set(Math.max(0, Math.min(maxOffset(), value)));
+			if (typeof value === "number" && Number.isSafeInteger(value))
+				offset.set(Math.max(0, Math.min(maxOffset(), value)));
 		},
 	});
 	const onKey = (key: KeyEvent): boolean => {
@@ -397,7 +508,10 @@ export function AutoresearchSheet(props: AutoresearchSheetProps): JSXNode {
 		return true;
 	};
 	const revision = props.revision ?? (() => 0);
-	const term = (): AutoresearchTerm => (revision(), { runtime, viewport, offset: offset(), help: help() ? dashboardHelp() : undefined });
+	const term = (): AutoresearchTerm => (
+		revision(),
+		{ runtime, viewport, offset: offset(), help: help() ? dashboardHelp() : undefined }
+	);
 	return (
 		<col
 			gap="md"
@@ -413,7 +527,15 @@ export function AutoresearchSheet(props: AutoresearchSheetProps): JSXNode {
 		>
 			{() => {
 				revision();
-				return help() ? <col role="omp.menu.vim-help">{dashboardHelp().map(line => <text text={line} />)}</col> : sheetBody(runtime, now);
+				return help() ? (
+					<col role="omp.menu.vim-help">
+						{dashboardHelp().map(line => (
+							<text text={line} />
+						))}
+					</col>
+				) : (
+					sheetBody(runtime, now)
+				);
 			}}
 			<row key="actions" role="omp.actions" gap="sm" align="center">
 				<spacer grow={1} />
@@ -451,7 +573,9 @@ function metricSpans(value: number, unit: string, digits: number, numberStyle?: 
 }
 
 const archivedNote = (archived: number): string =>
-	archived === 1 ? t("cli.commands.autoresearch.dashboard.archived_one", { count: archived }) : t("cli.commands.autoresearch.dashboard.archived_many", { count: archived });
+	archived === 1
+		? t("cli.commands.autoresearch.dashboard.archived_one", { count: archived })
+		: t("cli.commands.autoresearch.dashboard.archived_many", { count: archived });
 
 /**
  * The goal and setup, what is happening now, the headline numbers, the metric
@@ -481,7 +605,14 @@ function sheetBody(runtime: AutoresearchDashboardRuntime, now: () => number): JS
 					title: `#${runNumberOf(entry)} ${t(STATUS_LABEL_KEYS[entry.result.status])} · ${formatNum(entry.result.metric, state.metricUnit)} · ${replaceTabs(entry.result.description)}`,
 				}))}
 				token="accent"
-				summary={[span(t("cli.commands.autoresearch.dashboard.metric_run_direction", { metric: state.metricName, direction: directionLabel(state.bestDirection) }))]}
+				summary={[
+					span(
+						t("cli.commands.autoresearch.dashboard.metric_run_direction", {
+							metric: state.metricName,
+							direction: directionLabel(state.bestDirection),
+						}),
+					),
+				]}
 				size="md"
 				role="omp.autoresearch.trend"
 			/>,
@@ -505,8 +636,16 @@ function sheetIntro(runtime: AutoresearchDashboardRuntime, segmented: boolean): 
 		span(state.metricName, "mono"),
 		span(`, ${directionLabel(state.bestDirection)}`),
 	];
-	if (segmented) meta.push(span("  ·  "), span(t("cli.commands.autoresearch.dashboard.segment_number", { segment: state.currentSegment + 1 })));
-	if (state.maxExperiments !== null) meta.push(span("  ·  "), span(t("cli.commands.autoresearch.dashboard.runs_per_segment", { count: state.maxExperiments })));
+	if (segmented)
+		meta.push(
+			span("  ·  "),
+			span(t("cli.commands.autoresearch.dashboard.segment_number", { segment: state.currentSegment + 1 })),
+		);
+	if (state.maxExperiments !== null)
+		meta.push(
+			span("  ·  "),
+			span(t("cli.commands.autoresearch.dashboard.runs_per_segment", { count: state.maxExperiments })),
+		);
 	if (state.branch) meta.push(span("  ·  "), span(replaceTabs(state.branch), "mono"));
 	return (
 		<col key="intro" gap="xs" role="omp.autoresearch.intro">
@@ -531,7 +670,17 @@ function sheetNow(runtime: AutoresearchDashboardRuntime, now: () => number): JSX
 	}
 	const pending = runtime.lastRunSummary;
 	if (!pending) return undefined;
-	const result = [span(t("cli.commands.autoresearch.dashboard.run_result", { run: pending.runNumber, result: pending.passed ? t("cli.commands.autoresearch.dashboard.passed") : t("cli.commands.autoresearch.dashboard.failed") }), "strong")];
+	const result = [
+		span(
+			t("cli.commands.autoresearch.dashboard.run_result", {
+				run: pending.runNumber,
+				result: pending.passed
+					? t("cli.commands.autoresearch.dashboard.passed")
+					: t("cli.commands.autoresearch.dashboard.failed"),
+			}),
+			"strong",
+		),
+	];
 	if (pending.parsedPrimary !== null) {
 		result.push(
 			span(`  ·  ${state.metricName} `),
@@ -542,7 +691,11 @@ function sheetNow(runtime: AutoresearchDashboardRuntime, now: () => number): JSX
 		<row key="now" gap="md" align="center" role="omp.autoresearch.pending" tone="warning">
 			<text spans={result} truncate="end" />
 			<text
-				spans={[span(t("cli.commands.autoresearch.dashboard.log_with_prefix")), span("log_experiment", "mono"), span(t("cli.commands.autoresearch.dashboard.log_with_suffix"))]}
+				spans={[
+					span(t("cli.commands.autoresearch.dashboard.log_with_prefix")),
+					span("log_experiment", "mono"),
+					span(t("cli.commands.autoresearch.dashboard.log_with_suffix")),
+				]}
 				truncate="end"
 				role="omp.autoresearch.next"
 			/>
@@ -554,13 +707,19 @@ function sheetEmpty(runtime: AutoresearchDashboardRuntime, archived: number): JS
 	const [title, detail] = runtime.lastRunSummary
 		? [t("cli.commands.autoresearch.dashboard.first_log"), t("cli.commands.autoresearch.dashboard.log_finished")]
 		: runtime.runningExperiment
-			? [t("cli.commands.autoresearch.dashboard.measuring_baseline"), t("cli.commands.autoresearch.dashboard.first_run_comparison")]
+			? [
+					t("cli.commands.autoresearch.dashboard.measuring_baseline"),
+					t("cli.commands.autoresearch.dashboard.first_run_comparison"),
+				]
 			: runtime.autoresearchMode
 				? [
 						t("cli.commands.autoresearch.dashboard.no_baseline"),
 						t("cli.commands.autoresearch.dashboard.record_baseline"),
 					]
-				: [t("cli.commands.autoresearch.dashboard.empty_title"), t("cli.commands.autoresearch.dashboard.enable_mode")];
+				: [
+						t("cli.commands.autoresearch.dashboard.empty_title"),
+						t("cli.commands.autoresearch.dashboard.enable_mode"),
+					];
 	return (
 		<col key="empty" gap="xs" align="center" role="omp.autoresearch.empty">
 			<text spans={[span(title)]} role="omp.autoresearch.empty.title" />
@@ -609,10 +768,17 @@ function sheetStats(runtime: AutoresearchDashboardRuntime, current: readonly Exp
 		const change = percentChange(best.result.metric, baseline);
 		const better = baseline !== null && isBetter(best.result.metric, baseline, state.bestDirection);
 		bestTile = (
-			<Stat id="best" label={t("cli.commands.autoresearch.dashboard.best")} value={metricSpans(best.result.metric, unit, digits)}>
+			<Stat
+				id="best"
+				label={t("cli.commands.autoresearch.dashboard.best")}
+				value={metricSpans(best.result.metric, unit, digits)}
+			>
 				{statDetail(
 					change
-						? [span(change, better ? "success" : "error"), span(t("cli.commands.autoresearch.dashboard.vs_baseline_run", { run }))]
+						? [
+								span(change, better ? "success" : "error"),
+								span(t("cli.commands.autoresearch.dashboard.vs_baseline_run", { run })),
+							]
 						: [span(t("cli.commands.autoresearch.dashboard.is_baseline_run", { run }))],
 				)}
 			</Stat>
@@ -626,7 +792,8 @@ function sheetStats(runtime: AutoresearchDashboardRuntime, current: readonly Exp
 	}
 
 	const baselineDetail: TspSpan[] = [];
-	if (baselineRun !== null) baselineDetail.push(span(t("cli.commands.autoresearch.dashboard.run_number", { run: baselineRun })));
+	if (baselineRun !== null)
+		baselineDetail.push(span(t("cli.commands.autoresearch.dashboard.run_number", { run: baselineRun })));
 	if (baselineResult?.commit) baselineDetail.push(span(" · "), span(baselineResult.commit.slice(0, 7), "mono"));
 
 	const confidence = state.confidence;
@@ -641,8 +808,11 @@ function sheetStats(runtime: AutoresearchDashboardRuntime, current: readonly Exp
 
 	const total = Math.max(state.maxExperiments ?? 0, current.length);
 	const failed = counts.crash + counts.checks_failed;
-	const tally = [span(t("cli.commands.autoresearch.dashboard.kept_discarded", { kept: counts.keep, discarded: counts.discard }))];
-	if (failed > 0) tally.push(span(" · "), span(t("cli.commands.autoresearch.dashboard.failed_count", { count: failed }), "error"));
+	const tally = [
+		span(t("cli.commands.autoresearch.dashboard.kept_discarded", { kept: counts.keep, discarded: counts.discard })),
+	];
+	if (failed > 0)
+		tally.push(span(" · "), span(t("cli.commands.autoresearch.dashboard.failed_count", { count: failed }), "error"));
 
 	const secondary: TspSpan[] = [];
 	if (best) {
@@ -669,7 +839,11 @@ function sheetStats(runtime: AutoresearchDashboardRuntime, current: readonly Exp
 					label={t("cli.commands.autoresearch.dashboard.baseline")}
 					value={baseline === null ? [span("—", "muted")] : metricSpans(baseline, unit, digits)}
 				>
-					{statDetail(baselineDetail.length > 0 ? baselineDetail : [span(t("cli.commands.autoresearch.dashboard.not_logged"))])}
+					{statDetail(
+						baselineDetail.length > 0
+							? baselineDetail
+							: [span(t("cli.commands.autoresearch.dashboard.not_logged"))],
+					)}
 				</Stat>
 				<Stat
 					id="confidence"
@@ -694,12 +868,23 @@ function sheetStats(runtime: AutoresearchDashboardRuntime, current: readonly Exp
 					<meter
 						value={current.length / total}
 						parts={[
-							{ value: counts.keep / total, token: "success", label: t("cli.commands.autoresearch.dashboard.kept", { count: counts.keep }) },
-							{ value: counts.discard / total, token: "muted", label: t("cli.commands.autoresearch.dashboard.discarded", { count: counts.discard }) },
+							{
+								value: counts.keep / total,
+								token: "success",
+								label: t("cli.commands.autoresearch.dashboard.kept", { count: counts.keep }),
+							},
+							{
+								value: counts.discard / total,
+								token: "muted",
+								label: t("cli.commands.autoresearch.dashboard.discarded", { count: counts.discard }),
+							},
 							{
 								value: failed / total,
 								token: "error",
-								label: t("cli.commands.autoresearch.dashboard.failure_tally", { crashed: counts.crash, checks: counts.checks_failed }),
+								label: t("cli.commands.autoresearch.dashboard.failure_tally", {
+									crashed: counts.crash,
+									checks: counts.checks_failed,
+								}),
 							},
 						]}
 						size="sm"
@@ -742,7 +927,13 @@ function sheetRuns(runtime: AutoresearchDashboardRuntime, indexed: readonly Inde
 			priority: 1,
 		})),
 		{ id: "commit", head: t("cli.commands.autoresearch.dashboard.commit_cap"), priority: 2 },
-		{ id: "description", head: t("cli.commands.autoresearch.dashboard.change"), truncate: "end", grow: 1, priority: 3 },
+		{
+			id: "description",
+			head: t("cli.commands.autoresearch.dashboard.change"),
+			truncate: "end",
+			grow: 1,
+			priority: 3,
+		},
 	];
 	const rows = indexed
 		.slice()

@@ -316,9 +316,15 @@ function noReplyResult(replies: PendingReplies, gone = ""): AgentToolResult<Wait
 		);
 	}
 	if (replies.elsewhere.length > 0) {
-		return idle("no-work", `${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`);
+		return idle(
+			"no-work",
+			`${idList(replies.elsewhere)} runs outside this session and cannot message back; its turn results reach its owner as job results. Go on without a reply.`,
+		);
 	}
-	return idle("no-work", "no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.");
+	return idle(
+		"no-work",
+		"no background job or service you started is running, and no agent you messaged this run owes a reply. Other agents' results and messages arrive on their own.",
+	);
 }
 
 function elapsedReport(

@@ -7,7 +7,16 @@
  * Moving to another account, ⎋, or the strip's `cancel` drops the pending
  * confirmation; ⎋ with nothing pending (or `close`) cancels the picker.
  */
-import { computed, type JSXNode, type KeyEvent, onCleanup, read, type Reactive, type ScrollRequest, signal } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	read,
+	type Reactive,
+	type ScrollRequest,
+	signal,
+} from "@oh-my-pi/pi-tui";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { fuzzyFilter } from "../../../utils/fuzzy";
@@ -151,7 +160,6 @@ function confirmationNotes(account: ResetUsageAccount): { subject: string; notes
 	return { subject, notes };
 }
 
-
 export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 	const now = props.now?.() ?? Date.now();
 	const field = new MenuSearchField();
@@ -161,23 +169,32 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 	const help = signal(false);
 	const scroll = signal<ScrollRequest | undefined>(undefined);
 	const source = () => read(props.accounts);
-	const accounts = computed(() => { const value = source(); return !value || value instanceof Error ? [] : value; });
+	const accounts = computed(() => {
+		const value = source();
+		return !value || value instanceof Error ? [] : value;
+	});
 	const visible = computed(() => {
 		draft();
 		const query = field.query.trim();
 		if (!query) return accounts();
 		const regex = compileMenuRegex(query)?.regex;
-		const text = (a: ResetUsageAccount) => [a.label, a.provider, a.providerLabel, a.target.credentialId, a.credit?.title].join(" ");
+		const text = (a: ResetUsageAccount) =>
+			[a.label, a.provider, a.providerLabel, a.target.credentialId, a.credit?.title].join(" ");
 		return regex ? accounts().filter(a => regex.test(text(a))) : fuzzyFilter([...accounts()], query, text);
 	});
 	const wanted = signal(props.initial?.selectedKey);
 	const current = computed(() => {
 		const id = wanted();
-		return id === undefined ? visible().find(canSpend) ?? visible()[0] : visible().find(a => resetAccountKey(a) === id);
+		return id === undefined
+			? (visible().find(canSpend) ?? visible()[0])
+			: visible().find(a => resetAccountKey(a) === id);
 	});
-	const selected = () => { const account = current(); return account ? resetAccountKey(account) : null; };
+	const selected = () => {
+		const account = current();
+		return account ? resetAccountKey(account) : null;
+	};
 	const pending = signal<ResetUsageAccount | undefined>(undefined);
-	const armed = () => pending() === current() ? pending() : undefined;
+	const armed = () => (pending() === current() ? pending() : undefined);
 	let settled = false;
 	onCleanup(() => {
 		settled = true;
@@ -190,11 +207,13 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 		if (value instanceof Error) return oneLine(value.message);
 		if (error()) return error();
 		const account = current();
-		if (account && !canSpend(account)) return t("overlays.reset_usage_selector.unavailable_reason", { unavailableReason: blockedReason(account) });
+		if (account && !canSpend(account))
+			return t("overlays.reset_usage_selector.unavailable_reason", { unavailableReason: blockedReason(account) });
 		return undefined;
 	};
 	const sync = () => {
-		keys.reset(); pending.set(undefined);
+		keys.reset();
+		pending.set(undefined);
 		draft.set(field.navigationSnapshot());
 		wanted.set(undefined);
 	};
@@ -203,62 +222,105 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 		if (help()) help.set(false);
 		else if (armed()) pending.set(undefined);
 		else if (field.back()) sync();
-		else { settled = true; props.onCancel(); }
+		else {
+			settled = true;
+			props.onCancel();
+		}
 	};
 	const activate = () => {
 		const account = current();
 		if (settled || field.focused || help() || error() || !account || !canSpend(account)) return;
-		if (armed() !== account) { pending.set(account); return; }
+		if (armed() !== account) {
+			pending.set(account);
+			return;
+		}
 		settled = true;
 		props.onSelect(account);
 	};
 	const pick = (id: string, spend: boolean) => {
 		if (settled || help() || field.focused || error() || !visible().some(a => resetAccountKey(a) === id)) return;
-		if (id !== selected()) { pending.set(undefined); wanted.set(id); }
+		if (id !== selected()) {
+			pending.set(undefined);
+			wanted.set(id);
+		}
 		if (spend) activate();
 	};
 	const actions = (): TspPickerAction[] => {
 		const account = current();
 		if (!account || !canSpend(account) || draft().focused || help() || error()) return [closeAction()];
-		return [pickerAction("review:" + resetAccountKey(account), t("overlays.reset_usage_selector.spend_reset_button"), confirmKbd(), { primary: true, danger: true }), closeAction()];
+		return [
+			pickerAction(
+				"review:" + resetAccountKey(account),
+				t("overlays.reset_usage_selector.spend_reset_button"),
+				confirmKbd(),
+				{ primary: true, danger: true },
+			),
+			closeAction(),
+		];
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (settled || key.kind === "release") return true;
-		if (!help() && field.handle(key)) { sync(); return true; }
+		if (!help() && field.handle(key)) {
+			sync();
+			return true;
+		}
 		if (help() || key.text === "?") {
-			keys.reset(); pending.set(undefined);
+			keys.reset();
+			pending.set(undefined);
 			if (key.text === "?" || matchesSelectCancel(key)) help.set(!help());
 			return true;
 		}
 		const action = keys.read(key);
 		if (!action || action === "pending") return true;
 		if (action.kind === "cancel") back();
-		else if (action.kind === "search") { field.focus(); sync(); }
-		else if (action.kind === "confirm") { if (key.kind !== "repeat") activate(); }
-		else if (action.kind === "scroll") {
+		else if (action.kind === "search") {
+			field.focus();
+			sync();
+		} else if (action.kind === "confirm") {
+			if (key.kind !== "repeat") activate();
+		} else if (action.kind === "scroll") {
 			const by = menuScrollBy(action);
 			if (by) scroll.set({ by, n: (scroll.peek()?.n ?? 0) + 1 });
-		} else if (action.kind === "boundary" || action.kind === "move" || action.kind === "page" || action.kind === "halfPage") {
+		} else if (
+			action.kind === "boundary" ||
+			action.kind === "move" ||
+			action.kind === "page" ||
+			action.kind === "halfPage"
+		) {
 			pending.set(undefined);
 			const list = visible();
 			if (!list.length) return true;
 			const at = list.findIndex(a => a === current());
-			const next = action.kind === "boundary" ? (action.edge === "first" ? 0 : list.length - 1)
-				: action.kind === "move" ? (at + action.delta + list.length) % list.length
-				: Math.max(0, Math.min(list.length - 1, at + action.delta * (action.kind === "page" ? 10 : 5)));
+			const next =
+				action.kind === "boundary"
+					? action.edge === "first"
+						? 0
+						: list.length - 1
+					: action.kind === "move"
+						? (at + action.delta + list.length) % list.length
+						: Math.max(0, Math.min(list.length - 1, at + action.delta * (action.kind === "page" ? 10 : 5)));
 			wanted.set(resetAccountKey(list[next]!));
 		}
 		return true;
 	};
 	const helpText = () => menuHelpLines("jk gg/G C-u d e y").join(" · ");
-	const rows = computed(() => Object.fromEntries(accounts().map(account => [resetAccountKey(account), terminalRow(account, now)])));
+	const rows = computed(() =>
+		Object.fromEntries(accounts().map(account => [resetAccountKey(account), terminalRow(account, now)])),
+	);
 	const items = computed(() => visible().map(account => pickerItem(account, now)));
 
 	const confirm = (): TspPickerProps["confirm"] => {
 		const account = armed();
 		if (!account) return null;
 		const { subject } = confirmationNotes(account);
-		return { text: t("overlays.reset_usage_selector.confirm_question", { subject: oneLine(subject), oneLine: oneLine(account.label) }), act: "spend:" + resetAccountKey(account), label: t("overlays.reset_usage_selector.spend") };
+		return {
+			text: t("overlays.reset_usage_selector.confirm_question", {
+				subject: oneLine(subject),
+				oneLine: oneLine(account.label),
+			}),
+			act: "spend:" + resetAccountKey(account),
+			label: t("overlays.reset_usage_selector.spend"),
+		};
 	};
 	const subtitle = (): TspPickerProps["subtitle"] => {
 		if (help()) return helpText();
@@ -274,7 +336,12 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 		if (account) {
 			const { subject, notes } = confirmationNotes(account);
 			const message = [
-				t("overlays.reset_usage_selector.confirm_spend", { value: bindingGlyph("tui.select.confirm", "enter"), subject, label: account.label, providerLabel: account.providerLabel }),
+				t("overlays.reset_usage_selector.confirm_spend", {
+					value: bindingGlyph("tui.select.confirm", "enter"),
+					subject,
+					label: account.label,
+					providerLabel: account.providerLabel,
+				}),
 				...notes,
 				t("overlays.reset_usage_selector.cancel_hint", { editorKey: bindingGlyph("tui.select.cancel", "escape") }),
 			].join(" ");
@@ -302,16 +369,20 @@ export function ResetUsageSelector(props: ResetUsageSelectorProps): JSXNode {
 				size="md"
 				layout="cards"
 				preview="none"
-				query={() => draft().focused || draft().value ? draft().value : null}
+				query={() => (draft().focused || draft().value ? draft().value : null)}
 				cursor={() => draft().cursor}
 				scroll={scroll}
-				state={() => !source() ? "loading" : source() instanceof Error ? "error" : undefined}
+				state={() => (!source() ? "loading" : source() instanceof Error ? "error" : undefined)}
 				columns={[
 					{ id: "expires", priority: 1 },
 					{ id: "resets", priority: 2 },
 				]}
 				items={items}
-				current={() => accounts().filter(account => account.active).map(resetAccountKey)}
+				current={() =>
+					accounts()
+						.filter(account => account.active)
+						.map(resetAccountKey)
+				}
 				selected={selected}
 				empty={() => status() ?? t("overlays.reset_usage_selector.no_accounts")}
 				actions={actions}

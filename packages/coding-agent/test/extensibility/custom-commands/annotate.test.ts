@@ -438,15 +438,13 @@ describe("/annotate contracts", () => {
 	it.each([true, false])("selects an older reply and restores the draft (native=%s)", async native => {
 		const older = assistantEntry("older", "Older answer");
 		const { ctx } = createContext({
-			branch: [
-				userEntry("user", "First question"),
-				older,
-				assistantEntry("latest", "Latest answer", "older"),
-			],
+			branch: [userEntry("user", "First question"), older, assistantEntry("latest", "Latest answer", "older")],
 		});
 		const mode = createInteractiveModeContext();
 		await using ui = native ? await nativeShell(mode.shell) : undefined;
-		const term = native ? undefined : createTestTerminal(() => ({}), { surface: mode.shell.surface, columns: 120, rows: 40 });
+		const term = native
+			? undefined
+			: createTestTerminal(() => ({}), { surface: mode.shell.surface, columns: 120, rows: 40 });
 		const controller = new ExtensionUiController(mode);
 		ctx.ui.custom = controller.showHookCustom.bind(controller);
 		mode.composer.setText("Unsent draft");

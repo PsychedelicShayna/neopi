@@ -70,13 +70,15 @@ function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, ind
 	// Entries a search cannot reach dim but keep their place.
 	const muted = entry.locked === true || matches === 0 || (counts !== null && entry.kind === "roles");
 	const icon =
-		entry.kind === "newModels" ? symbol("provenance.star") : entry.kind === "recent"
-			? symbol("icon.time")
-			: entry.kind === "roles"
-				? symbol("icon.extensionSkill")
-				: entry.kind === "all"
-					? symbol("icon.model")
-					: symbol(muted ? "status.shadowed" : "status.enabled");
+		entry.kind === "newModels"
+			? symbol("provenance.star")
+			: entry.kind === "recent"
+				? symbol("icon.time")
+				: entry.kind === "roles"
+					? symbol("icon.extensionSkill")
+					: entry.kind === "all"
+						? symbol("icon.model")
+						: symbol(muted ? "status.shadowed" : "status.enabled");
 	const frames = theme.symbols.spinnerFrames;
 	const annotation = hub.isRefreshing(entry.providerId)
 		? theme.style("warning", frames[Math.floor(now / 80) % frames.length] ?? "")
@@ -121,7 +123,8 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 		case "folder":
 			text = entry.label;
 			break;
-		case "effort": case "context":
+		case "effort":
+		case "context":
 			text = entry.label;
 			break;
 		case "newModels":
@@ -245,7 +248,11 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 			level = theme.fg(selected ? "accent" : "dim", glyph ? glyph + " " + effort.label : effort.label);
 		}
 		const budget = hub.source.getRoleTokenBudget?.(row.role);
-		const right = [level, budget === undefined ? "" : "budget " + budget.toLocaleString("en-US"), stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : ""]
+		const right = [
+			level,
+			budget === undefined ? "" : "budget " + budget.toLocaleString("en-US"),
+			stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : "",
+		]
 			.filter(part => part.length > 0)
 			.join("  ");
 		let line = ` ${cursor} ${dot} ${tagStyled}  ${value}`;
@@ -323,25 +330,61 @@ function bodyRows(theme: Theme, hub: ModelHubState, width: number, rows: number)
 	if (panel) {
 		const items = panel.list.rows;
 		lines.push(truncate(panel.heading, width, theme.symbols.ellipsis));
-		lines.push(truncate(panel.field ? "> " + panel.field.text : " / " + panel.list.search.value, width, theme.symbols.ellipsis));
-		lines.push(truncate(panel.error ? theme.style("error", panel.error) : panel.list.confirmation ?? panel.notice ?? panel.hint, width, theme.symbols.ellipsis));
+		lines.push(
+			truncate(
+				panel.field ? "> " + panel.field.text : " / " + panel.list.search.value,
+				width,
+				theme.symbols.ellipsis,
+			),
+		);
+		lines.push(
+			truncate(
+				panel.error ? theme.style("error", panel.error) : (panel.list.confirmation ?? panel.notice ?? panel.hint),
+				width,
+				theme.symbols.ellipsis,
+			),
+		);
 		for (let i = hub.configStart(panel); i < items.length && lines.length < rows; i++) {
 			const item = items[i]!;
 			const selected = item.value === panel.list.selected && hub.focus === "list";
-			const label = (selected ? theme.symbols.symbol("nav.cursor") + " " : "  ") + item.label + (item.description ? "  " + item.description : "");
-			lines.push(truncate(item.disabled ? theme.style("dim", label) : selected ? theme.style("accent", label) : label, width, theme.symbols.ellipsis));
+			const label =
+				(selected ? theme.symbols.symbol("nav.cursor") + " " : "  ") +
+				item.label +
+				(item.description ? "  " + item.description : "");
+			lines.push(
+				truncate(
+					item.disabled ? theme.style("dim", label) : selected ? theme.style("accent", label) : label,
+					width,
+					theme.symbols.ellipsis,
+				),
+			);
 		}
 	} else if (rules) {
 		const start = hub.ruleStart();
 		const items = rules.rows;
-		lines.push(truncate(rules.field ? "> " + rules.field.text : " / " + rules.search.value, width, theme.symbols.ellipsis));
+		lines.push(
+			truncate(rules.field ? "> " + rules.field.text : " / " + rules.search.value, width, theme.symbols.ellipsis),
+		);
 		lines.push(rules.error ? truncate(theme.style("error", rules.error), width, theme.symbols.ellipsis) : "");
 		for (let i = start; i < items.length && lines.length < rows; i++) {
 			const selected = i === rules.index && hub.focus === "list";
 			const label = (selected ? theme.symbols.symbol("nav.cursor") + " " : "  ") + items[i]!.label;
 			lines.push(truncate(selected ? theme.style("accent", label) : label, width, theme.symbols.ellipsis));
 		}
-		if (!rules.editing) lines.push(...wrap(theme.style("muted", t(rules.section === "effort" ? "overlaysModel.hub.rule.effortDescription" : "overlaysModel.hub.rule.contextDescription")), width));
+		if (!rules.editing)
+			lines.push(
+				...wrap(
+					theme.style(
+						"muted",
+						t(
+							rules.section === "effort"
+								? "overlaysModel.hub.rule.effortDescription"
+								: "overlaysModel.hub.rule.contextDescription",
+						),
+					),
+					width,
+				),
+			);
 	} else if (hub.rolesView()) lines.push(...rolesView(theme, hub, width, rows - 1));
 	else if (hub.lockedView()) lines.push(...lockedView(theme, hub, entry, width, rows - 1));
 	else {
@@ -363,7 +406,11 @@ function bodyRows(theme: Theme, hub: ModelHubState, width: number, rows: number)
 		if (hub.pinnedAction) {
 			const active = hub.focus === "list" && hub.pinnedFocused;
 			const text = "  " + (active ? theme.symbols.symbol("nav.cursor") : " ") + " " + hub.pinnedAction.label;
-			lines.splice(4 + hub.browser.maxVisible, 0, truncate(theme.style(active ? "accent" : "muted", text), width, theme.symbols.ellipsis));
+			lines.splice(
+				4 + hub.browser.maxVisible,
+				0,
+				truncate(theme.style(active ? "accent" : "muted", text), width, theme.symbols.ellipsis),
+			);
 		}
 	}
 	while (lines.length < rows) lines.push("");
@@ -382,7 +429,8 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 	if (strip) {
 		if (strip.kind === "name") {
 			if (strip.purpose === "pattern") return `${enter} accept selector · ${cancel} back`;
-			if (strip.purpose === "roleBudget" || strip.purpose === "description") return `${enter} save · ${cancel} cancel`;
+			if (strip.purpose === "roleBudget" || strip.purpose === "description")
+				return `${enter} save · ${cancel} cancel`;
 			if (strip.purpose === "compaction")
 				return `${enter} ${compactionConfirmPending(strip) ? "accept" : "set"} compaction point · ${cancel} cancel`;
 			if (strip.purpose === "preset") return `${enter} save preset · ${cancel} cancel`;
@@ -391,7 +439,8 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		const choose = keyLabels(theme, ["left", "right"]);
 		if (strip.kind === "role") return `${choose} choose · ${enter} assign/clear · ${cancel} cancel`;
 		if (strip.kind === "scope") return `${choose} save scope · ${enter} choose · ${cancel} cancel`;
-		if (strip.toggle) return `${choose} level · ${keyLabel(theme, "space")} toggle · ${enter} apply · ${cancel} cancel`;
+		if (strip.toggle)
+			return `${choose} level · ${keyLabel(theme, "space")} toggle · ${enter} apply · ${cancel} cancel`;
 		return `${choose} thinking level · ${enter} apply · ${cancel} cancel`;
 	}
 	const assigning = hub.assigning;
@@ -448,10 +497,18 @@ export function stripRow(
 	width: number,
 ): { row: string; ranges: HubChipRange[] } {
 	if (strip.kind === "name") {
-		const label = strip.purpose === "pattern" ? "Selector:" : strip.purpose === "roleBudget" ? `${strip.role} token budget:`
-			: strip.purpose === "description" ? `${strip.role} description:`
-			: strip.purpose === "compaction" ? `${strip.model.id} limit:`
-			: strip.purpose === "preset" ? "Preset name:" : "New role name:";
+		const label =
+			strip.purpose === "pattern"
+				? "Selector:"
+				: strip.purpose === "roleBudget"
+					? `${strip.role} token budget:`
+					: strip.purpose === "description"
+						? `${strip.role} description:`
+						: strip.purpose === "compaction"
+							? `${strip.model.id} limit:`
+							: strip.purpose === "preset"
+								? "Preset name:"
+								: "New role name:";
 		// A compaction point is a few characters: a narrow field leaves room for its notice.
 		const max = strip.purpose === "compaction" ? 10 : 32;
 		const fieldWidth = Math.max(8, Math.min(max, width - visibleWidth(label) - 24));
@@ -468,7 +525,8 @@ export function stripRow(
 		};
 	}
 	let prefix: string;
-	if (strip.kind === "selectorChoice") prefix = (strip.target.kind === "fallbackKey" ? "New chain" : strip.target.role) + " → ";
+	if (strip.kind === "selectorChoice")
+		prefix = (strip.target.kind === "fallbackKey" ? "New chain" : strip.target.role) + " → ";
 	else if (strip.kind === "patternEffort") prefix = strip.selector + " → ";
 	else if (strip.kind === "role") prefix = `${theme.style("accent", strip.item.id)}${theme.style("dim", " →")} `;
 	else {
@@ -530,12 +588,17 @@ function paintHub(node: UiNode, cx: PaintContext) {
 	);
 	const pane = bodyRows(theme, hub, body, rows);
 	const strip = hub.strip;
-	const hints = [hub.canCycleScope ? t("overlaysModel.hub.footer.cycleScope") : "",
+	const hints = [
+		hub.canCycleScope ? t("overlaysModel.hub.footer.cycleScope") : "",
 		hub.canOpenConfig ? `${keyLabel(theme, "ctrl+g")} config file` : "",
-		hub.canEditFacts ? t("overlaysModel.hub.footer.facts", { key: keyLabel(theme, "alt+d") }) : "", footerHint(theme, hub)];
-	const footer = hub.ruleEditor?.editing ? truncate(hub.ruleEditor.terminalHint(theme.symbols), width - 4, theme.symbols.ellipsis) : strip
-		? stripRow(theme, hub, strip, width - 4).row
-		: truncate(theme.style("dim", hints.filter(Boolean).join(" · ")), width - 4, theme.symbols.ellipsis);
+		hub.canEditFacts ? t("overlaysModel.hub.footer.facts", { key: keyLabel(theme, "alt+d") }) : "",
+		footerHint(theme, hub),
+	];
+	const footer = hub.ruleEditor?.editing
+		? truncate(hub.ruleEditor.terminalHint(theme.symbols), width - 4, theme.symbols.ellipsis)
+		: strip
+			? stripRow(theme, hub, strip, width - 4).row
+			: truncate(theme.style("dim", hints.filter(Boolean).join(" · ")), width - 4, theme.symbols.ellipsis);
 	const out = hubFrameRows(theme, width, "Models", side, pane, footer, sidebar);
 	const hits: Hit[] = [{ row: 0, col: 0, width, height: out.length, node }];
 	return { rows: out, hits };

@@ -456,7 +456,11 @@ function eachAssignedRole(roles: RoleAssignments, visit: (role: string, assignme
 	for (const role in roles) push(role);
 }
 
-export function isRecentOrRole(item: ModelBrowserItem, roles: RoleAssignments, mruOrder: ReadonlyArray<string>): boolean {
+export function isRecentOrRole(
+	item: ModelBrowserItem,
+	roles: RoleAssignments,
+	mruOrder: ReadonlyArray<string>,
+): boolean {
 	if (mruOrder.includes(item.selector)) return true;
 	for (const role in roles) {
 		const assignment = roles[role];

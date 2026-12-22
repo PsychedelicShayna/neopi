@@ -20,7 +20,12 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
-import { type ListSourceState, type ListState, pickerListState, resolveListState } from "@oh-my-pi/pi-tui/components/list-state";
+import {
+	type ListSourceState,
+	type ListState,
+	pickerListState,
+	resolveListState,
+} from "@oh-my-pi/pi-tui/components/list-state";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { sanitizeText, formatNumber } from "@oh-my-pi/pi-utils";
@@ -292,7 +297,12 @@ export class ModelBrowserState {
 	readonly #hovered = signal<number | null>(null);
 	readonly #search = new MenuSearchField();
 	readonly #keys = new MenuKeyReader();
-	readonly #line = signal<LineState & { query: string; focused: boolean; error?: string }>({ text: "", cursor: 0, query: "", focused: false });
+	readonly #line = signal<LineState & { query: string; focused: boolean; error?: string }>({
+		text: "",
+		cursor: 0,
+		query: "",
+		focused: false,
+	});
 	readonly #roles = signal<RoleAssignments>({});
 	readonly #mru = signal<readonly string[]>([]);
 	readonly #perf = signal<ReadonlyMap<string, ModelBrowserPerf>>(new Map());
@@ -412,7 +422,13 @@ export class ModelBrowserState {
 		batch(() => {
 			this.#keys.reset();
 			this.#search.restoreNavigation({ value: query, query });
-			this.#line.set({ text: query, cursor: query.length, query, focused: false, error: compileMenuRegex(query)?.error });
+			this.#line.set({
+				text: query,
+				cursor: query.length,
+				query,
+				focused: false,
+				error: compileMenuRegex(query)?.error,
+			});
 			this.#applyQuery(true);
 		});
 	}
@@ -561,7 +577,10 @@ export class ModelBrowserState {
 		const row = this.#visible()[index];
 		if (!row || isSeparator(row)) return false;
 		if (this.filterError) return false;
-		if (this.filterFocused) { this.#search.acceptPreview(); this.#publishSearch(); }
+		if (this.filterFocused) {
+			this.#search.acceptPreview();
+			this.#publishSearch();
+		}
 		batch(() => {
 			if (this.#select(index, 1)) {
 				this.#reveal();
@@ -572,16 +591,32 @@ export class ModelBrowserState {
 		return true;
 	}
 
-	get value(): string { return this.#line().text; }
-	get filterFocused(): boolean { return this.#line().focused; }
-	get filterError(): string | undefined { return this.#line().error; }
+	get value(): string {
+		return this.#line().text;
+	}
+	get filterFocused(): boolean {
+		return this.#line().focused;
+	}
+	get filterError(): string | undefined {
+		return this.#line().error;
+	}
 
-	focusFilter(): void { this.#keys.reset(); this.#search.focus(); this.#publishSearch(); }
+	focusFilter(): void {
+		this.#keys.reset();
+		this.#search.focus();
+		this.#publishSearch();
+	}
 
 	navigationSnapshot() {
 		const { query, value, cursor, focused } = this.#search.navigationSnapshot();
-		return { query, value, cursor, filterFocused: focused, selected: this.selected()?.selector,
-			top: { item: this.#start(), lineOffset: 0 } };
+		return {
+			query,
+			value,
+			cursor,
+			filterFocused: focused,
+			selected: this.selected()?.selector,
+			top: { item: this.#start(), lineOffset: 0 },
+		};
 	}
 
 	restoreNavigation(snapshot: unknown): void {
@@ -624,22 +659,35 @@ export class ModelBrowserState {
 		if (!action) return false;
 		if (action === "pending") return true;
 		switch (action.kind) {
-			case "search": this.focusFilter(); break;
-			case "cancel": this.handleCancel(); break;
-			case "move": this.moveSelection(action.delta, { wrap: false }); break;
-			case "boundary": this.moveSelection((action.edge === "first" ? -1 : 1) * this.visible.length, { wrap: false }); break;
-			case "scroll": this.wheel(action.delta, null); break;
-			case "halfPage": case "page": {
+			case "search":
+				this.focusFilter();
+				break;
+			case "cancel":
+				this.handleCancel();
+				break;
+			case "move":
+				this.moveSelection(action.delta, { wrap: false });
+				break;
+			case "boundary":
+				this.moveSelection((action.edge === "first" ? -1 : 1) * this.visible.length, { wrap: false });
+				break;
+			case "scroll":
+				this.wheel(action.delta, null);
+				break;
+			case "halfPage":
+			case "page": {
 				const step = action.kind === "page" ? this.maxVisible : Math.max(1, Math.floor(this.maxVisible / 2));
 				this.moveSelection(action.delta * step, { wrap: false });
 				break;
 			}
-			case "toggle": case "confirm": {
+			case "toggle":
+			case "confirm": {
 				const selected = this.selected();
 				if (selected) this.onActivate?.(selected);
 				break;
 			}
-			default: return false;
+			default:
+				return false;
 		}
 		return true;
 	}
@@ -672,7 +720,10 @@ export class ModelBrowserState {
 		const item = index === null ? undefined : this.#visible()[index];
 		if (index === null || !item || isSeparator(item)) return;
 		if (this.filterError) return;
-		if (this.filterFocused) { this.#search.acceptPreview(); this.#publishSearch(); }
+		if (this.filterFocused) {
+			this.#search.acceptPreview();
+			this.#publishSearch();
+		}
 		if (index === this.#selected()) {
 			this.onActivate?.(item);
 			return;
@@ -1019,11 +1070,18 @@ export class ModelBrowserState {
 		const grouped = this.#availability && !this.#base[0]?.discovery && !query && grouping.rest !== null;
 		const end = grouped ? visible.indexOf(UNAVAILABLE) : -1;
 		const head = visible[0];
-		const onlyRestricted = grouped && head && !isSeparator(head) && !isRecentOrRole(head, this.#roles.peek(), this.#mru.peek()) && this.#availabilityReason(head) && end < 0;
+		const onlyRestricted =
+			grouped &&
+			head &&
+			!isSeparator(head) &&
+			!isRecentOrRole(head, this.#roles.peek(), this.#mru.peek()) &&
+			this.#availabilityReason(head) &&
+			end < 0;
 		const restricted = end >= 0 ? visible.slice(end + 1) : onlyRestricted ? visible : [];
 		const available = end >= 0 ? visible.slice(0, end) : onlyRestricted ? [] : visible;
 		const first = available[0];
-		const allRecent = grouped && first && !isSeparator(first) && isRecentOrRole(first, this.#roles.peek(), this.#mru.peek());
+		const allRecent =
+			grouped && first && !isSeparator(first) && isRecentOrRole(first, this.#roles.peek(), this.#mru.peek());
 		const recent = split > 0 ? available.slice(0, split) : allRecent ? available : [];
 		const rest = split > 0 ? available.slice(split + 1) : allRecent ? [] : available;
 		if (grouping.rest === null) push(visible);
@@ -1051,7 +1109,11 @@ export class ModelBrowserState {
 				push(rest);
 			}
 			if (restricted.length) {
-				order.push({ group: "unavailable", label: t("overlaysModel.browser.unavailableOrRecentlyFailed"), count: restricted.length });
+				order.push({
+					group: "unavailable",
+					label: t("overlaysModel.browser.unavailableOrRecentlyFailed"),
+					count: restricted.length,
+				});
 				push(restricted);
 			}
 		}
@@ -1161,7 +1223,9 @@ export class ModelBrowserState {
 		if (isSeparator(row)) return t("overlaysModel.browser.models");
 		if (!row.provider) return undefined;
 		if (isRecentOrRole(row, this.#roles.peek(), this.#mru.peek())) return t("overlaysModel.browser.recent");
-		return this.#availabilityReason(row) ? t("overlaysModel.browser.unavailableOrRecentlyFailed") : t("overlaysModel.browser.models");
+		return this.#availabilityReason(row)
+			? t("overlaysModel.browser.unavailableOrRecentlyFailed")
+			: t("overlaysModel.browser.models");
 	}
 
 	contextLabel(model: Model): string | undefined {
@@ -1200,7 +1264,8 @@ export class ModelBrowserState {
 			this.#ranker = cached;
 		}
 		const ranked = cached.ranker.rank(query, this.#searchIndex);
-		if (this.#base[0]?.discovery) return ranked.slice().sort((a, b) => b.discovery!.timestamp - a.discovery!.timestamp);
+		if (this.#base[0]?.discovery)
+			return ranked.slice().sort((a, b) => b.discovery!.timestamp - a.discovery!.timestamp);
 		return this.#availability ? ranked : this.#withSeparator(ranked);
 	}
 

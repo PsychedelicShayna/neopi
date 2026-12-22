@@ -2433,7 +2433,12 @@ export class ComputerWorkerCore {
 		}
 		const partial = (): ComputerRunOk => ({ displays: output.finish(), screenshots, returnValue: undefined });
 		if (failure !== undefined) {
-			this.#sendError("result", message.id, this.#withScreenState(errorPayload(failure.error), message.session.cwd), partial());
+			this.#sendError(
+				"result",
+				message.id,
+				this.#withScreenState(errorPayload(failure.error), message.session.cwd),
+				partial(),
+			);
 			return;
 		}
 		if (!completed) return;

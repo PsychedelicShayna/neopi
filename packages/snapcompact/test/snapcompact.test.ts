@@ -335,9 +335,7 @@ describe("normalize", () => {
 
 	it("keeps Latin-1-only text on the same rules as mixed Unicode text", () => {
 		const latin = `${"a".repeat(64)}  café\u00a0${DIM_ON}größe${DIM_OFF}\n\nend  `;
-		expect(normalize(latin)).toBe(
-			`${"a".repeat(64)} café ${DIM_ON}größe${DIM_OFF}${NEWLINE_GLYPH}end`,
-		);
+		expect(normalize(latin)).toBe(`${"a".repeat(64)} café ${DIM_ON}größe${DIM_OFF}${NEWLINE_GLYPH}end`);
 		// DEL and C1 controls sit between ASCII and Latin-1 glyphs and still drop.
 		expect(normalize("a\u007fb\u0085c\u0090d")).toBe("abcd");
 		// One non-Latin-1 code point after a long Latin-1 prefix still folds.

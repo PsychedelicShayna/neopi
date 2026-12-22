@@ -247,8 +247,8 @@ export function buildProviderCards(
 		const inactiveSubscriptions = providerReports.flatMap((report, index) =>
 			report.metadata?.subscriptionActive === false ? [accountLabel(report, undefined, index)] : [],
 		);
-		const missingQuotas = providerReports.some(report =>
-			typeof report.metadata?.subscriptionActive === "boolean" && report.limits.length === 0,
+		const missingQuotas = providerReports.some(
+			report => typeof report.metadata?.subscriptionActive === "boolean" && report.limits.length === 0,
 		);
 		const card: ProviderCard = {
 			provider,
@@ -441,7 +441,10 @@ export function formatCost(cost: number): string {
 }
 
 export function requestsText(requests: number): string {
-	return t("overlays.usage_dashboard.request_count", { format: COMPACT_COUNT.format(requests), plural: requests === 1 ? "" : "s" });
+	return t("overlays.usage_dashboard.request_count", {
+		format: COMPACT_COUNT.format(requests),
+		plural: requests === 1 ? "" : "s",
+	});
 }
 
 /** An activity error on one line: no controls, tabs or runs of space, home as `~`, no trailing dots. */
@@ -460,7 +463,11 @@ export function resetLabel(nowMs: number, resetMs: number): { text: string; titl
 	const clock = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 	return {
 		text: t("overlays.usage_dashboard.reset_in", { resetMs: formatDuration(resetMs) }),
-		title: t("overlays.usage_dashboard.reset_at", { shortDate: shortDate(at), getFullYear: String(at.getFullYear()), clockTime: clock }),
+		title: t("overlays.usage_dashboard.reset_at", {
+			shortDate: shortDate(at),
+			getFullYear: String(at.getFullYear()),
+			clockTime: clock,
+		}),
 	};
 }
 
@@ -513,9 +520,13 @@ export class UsageDashboardModel {
 	}
 
 	helpLines(): string[] {
-		return menuHelpLines("jk gg/G C-u d e y PgUp/PgDn", t("overlays.usage_dashboard.navigation_hint", {
-			refreshHint: this.options.refresh ? t("overlays.usage_dashboard.refresh_hint") : "", editorKey: "Esc",
-		}));
+		return menuHelpLines(
+			"jk gg/G C-u d e y PgUp/PgDn",
+			t("overlays.usage_dashboard.navigation_hint", {
+				refreshHint: this.options.refresh ? t("overlays.usage_dashboard.refresh_hint") : "",
+				editorKey: "Esc",
+			}),
+		);
 	}
 	/** Terminal scroll of the body (clamped by the painter per width). */
 	scroll = 0;
@@ -642,7 +653,10 @@ export class UsageDashboardModel {
 		const motion = this.#keys.read(key);
 		if (this.help || key.text === "?") {
 			this.#keys.reset();
-			if (key.text === "?" || (motion && motion !== "pending" && (motion.kind === "confirm" || motion.kind === "cancel"))) {
+			if (
+				key.text === "?" ||
+				(motion && motion !== "pending" && (motion.kind === "confirm" || motion.kind === "cancel"))
+			) {
 				this.help = !this.help;
 				this.touch();
 			}
@@ -652,16 +666,19 @@ export class UsageDashboardModel {
 		if (key.id === "q" || motion?.kind === "cancel") this.close();
 		else if (key.id === "r") void this.refresh();
 		else if (key.id === "h" || key.id === "left") this.setView("overview");
-		else if (key.id === "l" || key.id === "right" || key.id === "d" || motion?.kind === "confirm") this.setView("detail");
+		else if (key.id === "l" || key.id === "right" || key.id === "d" || motion?.kind === "confirm")
+			this.setView("detail");
 		else if (motion?.kind === "context") this.setView(this.view === "overview" ? "detail" : "overview");
 		else if (motion?.kind === "horizontal") this.setView(motion.delta < 0 ? "overview" : "detail");
 		else if (motion) {
 			const by = motion.kind === "halfPage" ? (motion.delta < 0 ? "page-up" : "page-down") : menuScrollBy(motion);
 			if (!by) return false;
 			this.request = { by, n: (this.request?.n ?? 0) + 1 };
-			if (motion.kind === "boundary") this.scrollBy(motion.edge === "first" ? -this.scroll : Number.MAX_SAFE_INTEGER);
+			if (motion.kind === "boundary")
+				this.scrollBy(motion.edge === "first" ? -this.scroll : Number.MAX_SAFE_INTEGER);
 			else if (motion.kind === "page") this.scrollBy(motion.delta * this.viewportRows);
-			else if (motion.kind === "halfPage") this.scrollBy(motion.delta * Math.max(1, Math.floor(this.viewportRows / 2)));
+			else if (motion.kind === "halfPage")
+				this.scrollBy(motion.delta * Math.max(1, Math.floor(this.viewportRows / 2)));
 			else if (motion.kind === "move" || motion.kind === "scroll") this.scrollBy(motion.delta);
 		} else return false;
 		return true;

@@ -168,10 +168,12 @@ describe("TaskTool.create discovery memo", () => {
 			["/tmp/omp-memo-switch-a", [agent("alpha-private", "Alpha session scout")]],
 			["/tmp/omp-memo-switch-b", [agent("beta-private", "Beta session scout")]],
 		]);
-		vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async (_cwd, _home, _roots, _sources, options) => ({
-			agents: [...(privateAgents.get(options?.sessionDir ?? "") ?? []), ...initial.agents],
-			projectAgentsDir: null,
-		}));
+		vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(
+			async (_cwd, _home, _roots, _sources, options) => ({
+				agents: [...(privateAgents.get(options?.sessionDir ?? "") ?? []), ...initial.agents],
+				projectAgentsDir: null,
+			}),
+		);
 		let definitionsDir = "/tmp/omp-memo-switch-a";
 		const session = {
 			...createSession("/tmp/omp-memo-switch"),

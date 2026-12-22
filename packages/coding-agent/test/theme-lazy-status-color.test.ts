@@ -2,7 +2,14 @@ import { expect, it } from "bun:test";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { printRows } from "../src/ui/print-rows";
-import { getCurrentThemeName, getTerminalAppearance, getThemePreferences, initTheme, onThemeChange, setTerminalAppearance } from "../src/ui/theme/service";
+import {
+	getCurrentThemeName,
+	getTerminalAppearance,
+	getThemePreferences,
+	initTheme,
+	onThemeChange,
+	setTerminalAppearance,
+} from "../src/ui/theme/service";
 import { NoticeLine } from "../src/ui/transcript/messages/notices";
 import "../src/ui/styles/messages/notice";
 
@@ -11,7 +18,10 @@ it("repaints the same warning with the light palette after a dark startup guess"
 	const previous = getThemePreferences();
 	const appearance = getTerminalAppearance();
 	initTheme({ dark: "dark-catppuccin", light: "light-catppuccin", appearance: "dark" });
-	const { node, dispose } = createRoot(dispose => ({ node: NoticeLine({ tone: "warning", message: "Failed to load extension" }), dispose }));
+	const { node, dispose } = createRoot(dispose => ({
+		node: NoticeLine({ tone: "warning", message: "Failed to load extension" }),
+		dispose,
+	}));
 	const paint = () => printRows(() => node, 80).join("");
 	const changes: string[] = [];
 	const off = onThemeChange(() => changes.push(getCurrentThemeName()!));

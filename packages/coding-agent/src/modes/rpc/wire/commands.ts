@@ -502,7 +502,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { sdpOffer: "string", "voice?": "string" },
 		result: { "voice?": "string", sdpAnswer: "string" },
 	},
-	{ name: "neolive_stop", doc: "Stop the NeoPi live voice session, if any; a call on the other engine keeps running." },
+	{
+		name: "neolive_stop",
+		doc: "Stop the NeoPi live voice session, if any; a call on the other engine keeps running.",
+	},
 	{
 		name: "neolive_mute",
 		doc: "Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state.",

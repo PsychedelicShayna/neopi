@@ -189,7 +189,13 @@ export function StatusNotice(props: {
 /** The idle recap: where the session stands, written while the user was away. */
 export function Recap(props: { recap: string }): JSXNode {
 	return (
-		<row gap="sm" align="start" role="omp.recap" title={t("overlays.recap_notice.away_recap")} term={{ recap: props.recap }}>
+		<row
+			gap="sm"
+			align="start"
+			role="omp.recap"
+			title={t("overlays.recap_notice.away_recap")}
+			term={{ recap: props.recap }}
+		>
 			<icon key="icon" name="history" />
 			<text text={props.recap} wrap="word" />
 		</row>
@@ -515,7 +521,10 @@ export function TtsrNotice(props: {
 								{ t: single.name, s: "mono strong" },
 							]
 						: [
-								{ t: t("overlays.ttsr_notification.rules_applied", { length: String(list.length) }), s: "warning" },
+								{
+									t: t("overlays.ttsr_notification.rules_applied", { length: String(list.length) }),
+									s: "warning",
+								},
 								{
 									t: list.map(rule => rule.name).join(", "),
 									s: "mono strong",

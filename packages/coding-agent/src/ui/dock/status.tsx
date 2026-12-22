@@ -114,7 +114,10 @@ export function StatusHud(props: { readonly model: StatusHudModel; readonly now?
 					role="omp.tray.caption"
 					spans={[
 						{ t: text },
-						{ t: uiProvenanceSuffix("features", "activity-tray"), s: provenanceColor(uiProvenance("features", "activity-tray")) },
+						{
+							t: uiProvenanceSuffix("features", "activity-tray"),
+							s: provenanceColor(uiProvenance("features", "activity-tray")),
+						},
 					]}
 					wrap="none"
 					truncate="end"

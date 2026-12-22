@@ -45,7 +45,12 @@ describe("session selector pin actions", () => {
 			expect(onSetPinned).toHaveBeenLastCalledWith(oldest, true);
 			expect(order(selector)).toEqual(["oldest", "newest", "middle"]);
 			expect(selector.screen()).toContain("unpin");
-			expect(selector.screen().split("\n").find(row => row.includes("oldest shared"))).toContain("❯");
+			expect(
+				selector
+					.screen()
+					.split("\n")
+					.find(row => row.includes("oldest shared")),
+			).toContain("❯");
 
 			// Pin on an already-pinned session is a no-op, not a toggle.
 			selector.press("alt+k");

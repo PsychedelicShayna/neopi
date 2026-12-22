@@ -50,7 +50,8 @@ export const modelScene: SetupScene = {
 			listSource: () => {
 				const state = discovery();
 				if (state.kind === "failed") return { kind: "error", reason: state.message };
-				if (state.kind === "running") return { kind: "loading", message: t("cli.commands.setup.model_picker.discovering") };
+				if (state.kind === "running")
+					return { kind: "loading", message: t("cli.commands.setup.model_picker.discovering") };
 				return undefined;
 			},
 		});
@@ -128,7 +129,8 @@ export const modelScene: SetupScene = {
 		browser.onCancel = skip;
 
 		// The browser owns empty/loading/error rows, including invalid search drafts.
-		const retrying = (): boolean => discovery().kind === "failed" && !browser.filterFocused && browser.pickerSelected === null;
+		const retrying = (): boolean =>
+			discovery().kind === "failed" && !browser.filterFocused && browser.pickerSelected === null;
 		const head = (): string => {
 			const target = saving();
 			if (target !== undefined) return `Saving ${target} as the default model…`;
@@ -186,63 +188,65 @@ export const modelScene: SetupScene = {
 		return {
 			body: (
 				<col term={term} onKey={onKey}>
-					{() => nativeSupports("picker") ? (
-					<picker
-						key="picker"
-						role="omp.setup.sheet"
-						title="Choose your default model"
-						subtitle={subtitle}
-						icon="cpu"
-						noun="models"
-						size="lg"
-						layout="rows"
-						preview="side"
-						placeholder="Search models…"
-						empty={() => rows().empty}
-						state={() => rows().state}
-						message={() => rows().message}
-						actions={actions}
-						query={() => rows().query}
-						cursor={() => rows().cursor}
-						columns={() => rows().columns}
-						items={() => rows().items}
-						order={() => rows().order}
-						hits={() => rows().hits}
-						selected={() => rows().selected}
-						current={() => rows().current}
-						total={() => rows().total}
-						term={{ look: "omp.setup.model", browser }}
-						onSelect={item => void browser.selectSelector(item)}
-						onActivate={item => {
-							if (browser.selectSelector(item)) void save();
-						}}
-						onAction={act => {
-							if (act === "save") void save();
-							else if (act === "retry" && retrying()) void discover();
-							else if (act === "skip") skip();
-							else if (act === "clear") browser.setQuery("");
-						}}
-					>
-						{() => {
-							const error = saveError();
-							return error === undefined || saving() !== undefined ? null : (
-								<text wrap="word" spans={[{ s: "error", t: error }]} />
-							);
-						}}
-						{() => {
-							const selected = browser.selected();
-							return selected ? modelPreview(browser, selected, "full", current()) : [];
-						}}
-					</picker>
-					) : (
-						<col gap="sm" term={{ browser }}>
-							{() => head() ? <text spans={[{ t: head(), s: failed() ? "error" : "muted" }]} /> : null}
-							<ModelBrowser browser={browser} />
-						</col>
-					)}
+					{() =>
+						nativeSupports("picker") ? (
+							<picker
+								key="picker"
+								role="omp.setup.sheet"
+								title="Choose your default model"
+								subtitle={subtitle}
+								icon="cpu"
+								noun="models"
+								size="lg"
+								layout="rows"
+								preview="side"
+								placeholder="Search models…"
+								empty={() => rows().empty}
+								state={() => rows().state}
+								message={() => rows().message}
+								actions={actions}
+								query={() => rows().query}
+								cursor={() => rows().cursor}
+								columns={() => rows().columns}
+								items={() => rows().items}
+								order={() => rows().order}
+								hits={() => rows().hits}
+								selected={() => rows().selected}
+								current={() => rows().current}
+								total={() => rows().total}
+								term={{ look: "omp.setup.model", browser }}
+								onSelect={item => void browser.selectSelector(item)}
+								onActivate={item => {
+									if (browser.selectSelector(item)) void save();
+								}}
+								onAction={act => {
+									if (act === "save") void save();
+									else if (act === "retry" && retrying()) void discover();
+									else if (act === "skip") skip();
+									else if (act === "clear") browser.setQuery("");
+								}}
+							>
+								{() => {
+									const error = saveError();
+									return error === undefined || saving() !== undefined ? null : (
+										<text wrap="word" spans={[{ s: "error", t: error }]} />
+									);
+								}}
+								{() => {
+									const selected = browser.selected();
+									return selected ? modelPreview(browser, selected, "full", current()) : [];
+								}}
+							</picker>
+						) : (
+							<col gap="sm" term={{ browser }}>
+								{() => (head() ? <text spans={[{ t: head(), s: failed() ? "error" : "muted" }]} /> : null)}
+								<ModelBrowser browser={browser} />
+							</col>
+						)
+					}
 				</col>
 			),
-			focusTarget: body => nativeSupports("picker") ? body.children()[0] : body,
+			focusTarget: body => (nativeSupports("picker") ? body.children()[0] : body),
 			onMount: discover,
 		};
 	},

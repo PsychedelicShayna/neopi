@@ -96,10 +96,27 @@ export function inspectorPreview(
 ): JSXNode[] {
 	const ext = inspector.extension;
 	if (!ext)
-		return [<text wrap="word" scroll={scroll} spans={[{ s: "muted", t: t("overlays.inspector_panel.select_extension_details") }]} />];
+		return [
+			<text
+				wrap="word"
+				scroll={scroll}
+				spans={[{ s: "muted", t: t("overlays.inspector_panel.select_extension_details") }]}
+			/>,
+		];
 	const expanded = inspector.expanded;
 	const more = (hidden: number, noun: string) => (
-		<text spans={[{ s: "dim", t: t("overlays.inspector_panel.more_items_expand", { hidden: String(hidden), noun, expandKeyHint: expandGlyph }) }]} />
+		<text
+			spans={[
+				{
+					s: "dim",
+					t: t("overlays.inspector_panel.more_items_expand", {
+						hidden: String(hidden),
+						noun,
+						expandKeyHint: expandGlyph,
+					}),
+				},
+			]}
+		/>
 	);
 	const shortText = (value: string | undefined, key: string) => {
 		const cleaned = sanitizeDisplayField(value);
@@ -143,7 +160,17 @@ export function inspectorPreview(
 				{expanded || list.length <= INLINE_ARGS ? (
 					paramsNode(list)
 				) : (
-					<text spans={[{ s: "dim", t: t("overlays.inspector_panel.args_expand", { length: String(list.length), expandKeyHint: expandGlyph }) }]} />
+					<text
+						spans={[
+							{
+								s: "dim",
+								t: t("overlays.inspector_panel.args_expand", {
+									length: String(list.length),
+									expandKeyHint: expandGlyph,
+								}),
+							},
+						]}
+					/>
 				)}
 			</col>
 		);
@@ -164,7 +191,13 @@ export function inspectorPreview(
 		const shown = items.slice(0, expanded ? items.length : LIST_ITEMS).map(item => sanitizeDisplayText(item));
 		const spans: TspSpan[] = [{ s: "accent", t: shown.join("\n") }];
 		if (items.length > shown.length)
-			spans.push({ s: "dim", t: t("overlays.inspector_panel.more_expand_newline", { hidden: String(items.length - shown.length), expandKeyHint: expandGlyph }) });
+			spans.push({
+				s: "dim",
+				t: t("overlays.inspector_panel.more_expand_newline", {
+					hidden: String(items.length - shown.length),
+					expandKeyHint: expandGlyph,
+				}),
+			});
 		return spans;
 	};
 
@@ -211,7 +244,11 @@ export function inspectorPreview(
 						},
 					],
 				]);
-				if (snap.websiteUrl) runtime.push([t("overlays.inspector_panel.website"), [{ s: "dim", t: snap.websiteUrl, href: snap.websiteUrl }]]);
+				if (snap.websiteUrl)
+					runtime.push([
+						t("overlays.inspector_panel.website"),
+						[{ s: "dim", t: snap.websiteUrl, href: snap.websiteUrl }],
+					]);
 			}
 			health = true;
 			title = snap?.title;
@@ -226,13 +263,23 @@ export function inspectorPreview(
 					</Section>,
 				);
 			}
-			if (snap && snap.resources.length > 0) sections.push(nameList(t("overlays.inspector_panel.resources"), snap.resources));
-			if (snap && snap.prompts.length > 0) sections.push(nameList(t("overlays.inspector_panel.prompts"), snap.prompts));
+			if (snap && snap.resources.length > 0)
+				sections.push(nameList(t("overlays.inspector_panel.resources"), snap.resources));
+			if (snap && snap.prompts.length > 0)
+				sections.push(nameList(t("overlays.inspector_panel.prompts"), snap.prompts));
 			config = [
-				[t("overlays.inspector_panel.command"), snap?.command ? [{ s: "mono", t: shortenPath(snap.command, os.homedir()) }] : undefined],
+				[
+					t("overlays.inspector_panel.command"),
+					snap?.command ? [{ s: "mono", t: shortenPath(snap.command, os.homedir()) }] : undefined,
+				],
 				["URL", snap?.url ? [{ s: "mono", t: snap.url, href: snap.url }] : undefined],
 				[t("tools.common.args"), snap?.args?.length ? [{ s: "mono dim", t: snap.args.join(" ") }] : undefined],
-				[t("overlays.inspector_panel.env_vars"), snap && snap.envCount > 0 ? [{ s: "dim", t: t("overlays.inspector_panel.defined_count", { envCount: String(snap.envCount) }) }] : undefined],
+				[
+					t("overlays.inspector_panel.env_vars"),
+					snap && snap.envCount > 0
+						? [{ s: "dim", t: t("overlays.inspector_panel.defined_count", { envCount: String(snap.envCount) }) }]
+						: undefined,
+				],
 			];
 			break;
 		}
@@ -281,7 +328,10 @@ export function inspectorPreview(
 			description = data.description;
 			if (data.hidden)
 				runtime = [
-					[t("overlays.inspector_panel.visibility"), [{ s: "warning", t: "hidden" }, { t: t("overlays.inspector_panel.omitted_skill_list") }]],
+					[
+						t("overlays.inspector_panel.visibility"),
+						[{ s: "warning", t: "hidden" }, { t: t("overlays.inspector_panel.omitted_skill_list") }],
+					],
 				];
 			const surface: Pair[] = [
 				["apply", data.alwaysApply ? [{ s: "accent", t: t("overlays.inspector_panel.always_apply") }] : undefined],
@@ -301,7 +351,9 @@ export function inspectorPreview(
 				<Section head={t("overlays.inspector_panel.invocation")}>
 					<text spans={[{ s: "accent mono", t: `/${sanitizeDisplayText(ext.name)}` }]} />
 					{hasFacts(hint) && <Facts pairs={hint} />}
-					{data.usesArguments && <text spans={[{ s: "dim", t: t("overlays.inspector_panel.accepts_arguments") }]} />}
+					{data.usesArguments && (
+						<text spans={[{ s: "dim", t: t("overlays.inspector_panel.accepts_arguments") }]} />
+					)}
 				</Section>,
 			];
 			preview = { heading: t("overlays.inspector_panel.template"), text: data.body };
@@ -313,12 +365,20 @@ export function inspectorPreview(
 				["when", data.hookType],
 				["tool", data.tool],
 			];
-			sections = [<Section head={t("overlays.inspector_panel.hook")}>{hasFacts(facts) && <Facts pairs={facts} />}</Section>];
+			sections = [
+				<Section head={t("overlays.inspector_panel.hook")}>{hasFacts(facts) && <Facts pairs={facts} />}</Section>,
+			];
 			break;
 		}
 		case "prompt":
 		case "context-file":
-			preview = { heading: ext.kind === "prompt" ? t("settings.option.loop.mode.prompt.label") : t("overlays.inspector_panel.preview"), text: contentData(ext).content };
+			preview = {
+				heading:
+					ext.kind === "prompt"
+						? t("settings.option.loop.mode.prompt.label")
+						: t("overlays.inspector_panel.preview"),
+				text: contentData(ext).content,
+			};
 			break;
 		case "instruction": {
 			const data = contentData(ext);
@@ -342,12 +402,23 @@ export function inspectorPreview(
 
 	const name = sanitizeDisplayLine(ext.displayName);
 	const subtitle = sanitizeDisplayLineField(title);
-	const level = ext.source.level === "user" ? t("overlays.inspector_panel.source_user") : ext.source.level === "project" ? t("overlays.inspector_panel.source_project") : t("overlays.inspector_panel.source_native");
+	const level =
+		ext.source.level === "user"
+			? t("overlays.inspector_panel.source_user")
+			: ext.source.level === "project"
+				? t("overlays.inspector_panel.source_project")
+				: t("overlays.inspector_panel.source_native");
 	const filePath = sanitizeDisplayText(ext.path);
 	const facts: Pair[] = [
 		...runtime,
 		[t("overlays.inspector_panel.status"), health && ext.state === "active" ? undefined : status(ext, glyph)],
-		[t("overlays.inspector_panel.origin"), t("overlays.inspector_panel.origin_provider", { providerName: sanitizeDisplayLine(ext.source.providerName), levelLabel: level })],
+		[
+			t("overlays.inspector_panel.origin"),
+			t("overlays.inspector_panel.origin_provider", {
+				providerName: sanitizeDisplayLine(ext.source.providerName),
+				levelLabel: level,
+			}),
+		],
 		[
 			t("overlays.inspector_panel.path"),
 			[
@@ -419,9 +490,18 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 	const view = computed(() => (rev(), model.list.rev(), model.inspector.rev(), model.list.pickerView()));
 	const preview = () => {
 		rev();
-		if (model.help) return menuHelpLines(undefined, t("overlays.extension_dashboard.navigation_help")).map(line => <text text={line} />);
+		if (model.help)
+			return menuHelpLines(undefined, t("overlays.extension_dashboard.navigation_help")).map(line => (
+				<text text={line} />
+			));
 		model.inspector.rev();
-		return inspectorPreview(model.inspector, model.expandGlyph, key => model.terminal.theme().symbols.symbol(key), model.nativeScroll, snapshotTools(model.tools()));
+		return inspectorPreview(
+			model.inspector,
+			model.expandGlyph,
+			key => model.terminal.theme().symbols.symbol(key),
+			model.nativeScroll,
+			snapshotTools(model.tools()),
+		);
 	};
 	const root = (
 		<picker
@@ -443,7 +523,13 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 			scopes={() => {
 				rev();
 				return model.tabs.map((tab): TspPickerScope => {
-					if (tab.id === "all") return { id: tab.id, label: t("overlays.extension_dashboard.all_tab"), icon: "extension", count: tab.count };
+					if (tab.id === "all")
+						return {
+							id: tab.id,
+							label: t("overlays.extension_dashboard.all_tab"),
+							icon: "extension",
+							count: tab.count,
+						};
 					const emptyEnabled = tab.count === 0 && tab.enabled;
 					return {
 						id: tab.id,
@@ -481,11 +567,18 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 					},
 					{
 						id: "expand",
-						label: expanded ? t("overlays.extension_dashboard.collapse_action") : t("overlays.btw_controller.expand"),
+						label: expanded
+							? t("overlays.extension_dashboard.collapse_action")
+							: t("overlays.btw_controller.expand"),
 						keys: model.expandKey.split("+"),
 						on: expanded,
 					},
-					pickerAction("close", t(model.list.editingSearch ? "tui.picker.back_to_list" : "tui.picker.close"), "escape", { end: true }),
+					pickerAction(
+						"close",
+						t(model.list.editingSearch ? "tui.picker.back_to_list" : "tui.picker.close"),
+						"escape",
+						{ end: true },
+					),
 				] satisfies TspPickerAction[];
 			}}
 			focus={() => (rev(), model.help || model.pane === "inspector" ? "preview" : "list")}

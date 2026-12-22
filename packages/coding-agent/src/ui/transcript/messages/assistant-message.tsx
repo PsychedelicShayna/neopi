@@ -1136,7 +1136,10 @@ function ErrorPartNode(props: { part: () => Part | undefined }): JSXNode {
 								const attempt = recovered()?.attempt ?? 1;
 								return [
 									{
-										t: t("overlays.assistant_message.recovered_after_retries", { attempt, value: attempt === 1 ? t("overlays.assistant_message.retry_noun") : "retries" }),
+										t: t("overlays.assistant_message.recovered_after_retries", {
+											attempt,
+											value: attempt === 1 ? t("overlays.assistant_message.retry_noun") : "retries",
+										}),
 										s: "muted",
 									},
 								];
@@ -1196,9 +1199,24 @@ function FailedTurn(props: { error: () => ErrorPart | undefined }): JSXNode {
 			{() =>
 				failed()?.actions && (
 					<row key="actions" gap="sm" role="omp.error.actions">
-						{button("retry", t("overlays.assistant_message.retry"), actionKbd("app.retry", ""), t("overlays.assistant_message.retry_description"))}
-						{button("copy-error", t("overlays.assistant_message.copy_error"), [], t("overlays.assistant_message.copy_error_description"))}
-						{button("switch-model", t("overlays.assistant_message.switch_model"), ["⌥P"], t("overlays.assistant_message.switch_model_description"))}
+						{button(
+							"retry",
+							t("overlays.assistant_message.retry"),
+							actionKbd("app.retry", ""),
+							t("overlays.assistant_message.retry_description"),
+						)}
+						{button(
+							"copy-error",
+							t("overlays.assistant_message.copy_error"),
+							[],
+							t("overlays.assistant_message.copy_error_description"),
+						)}
+						{button(
+							"switch-model",
+							t("overlays.assistant_message.switch_model"),
+							["⌥P"],
+							t("overlays.assistant_message.switch_model_description"),
+						)}
 					</row>
 				)
 			}

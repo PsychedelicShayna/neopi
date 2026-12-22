@@ -40,8 +40,7 @@ async function resolvedThemeColors(name: string): Promise<Record<string, string>
 
 /** Resolve a named theme without consulting or changing the active selection. */
 export async function getThemePalette(name: string): Promise<RpcThemePalette> {
-	if (typeof name !== "string" || !(await listThemes()).includes(name))
-		throw new Error("Unknown native theme.");
+	if (typeof name !== "string" || !(await listThemes()).includes(name)) throw new Error("Unknown native theme.");
 	return { name, colors: await resolvedThemeColors(name) };
 }
 

@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "../../../../src/ui/keys/menu-navigation";
 import { MCPAddWizard } from "../../../../src/ui/overlays/panels/mcp-add-wizard";
-import { MCPAddWizardModel, type MCPAddWizardDeps, type MCPAddWizardCallbacks } from "../../../../src/ui/overlays/panels/mcp-add-wizard-model";
+import {
+	MCPAddWizardModel,
+	type MCPAddWizardDeps,
+	type MCPAddWizardCallbacks,
+} from "../../../../src/ui/overlays/panels/mcp-add-wizard-model";
 import { mountLayer, type LayerTerminal } from "../../../helpers/layer-terminal";
 
 const deps: MCPAddWizardDeps = {
@@ -14,7 +18,12 @@ const deps: MCPAddWizardDeps = {
 let mounted: LayerTerminal | undefined;
 afterEach(() => mounted?.dispose());
 function open(callbacks: Partial<MCPAddWizardCallbacks> = {}, services = deps) {
-	const model = new MCPAddWizardModel(services, { onComplete: vi.fn(), onCancel: vi.fn(), ...callbacks }, { theme: currentTheme }, { initialName: "example" });
+	const model = new MCPAddWizardModel(
+		services,
+		{ onComplete: vi.fn(), onCancel: vi.fn(), ...callbacks },
+		{ theme: currentTheme },
+		{ initialName: "example" },
+	);
 	mounted = mountLayer(() => MCPAddWizard({ model }));
 	return { ...mounted, model };
 }
@@ -96,8 +105,14 @@ describe("MCP wizard prompt navigation", () => {
 		const connection = Promise.withResolvers<void>();
 		const discovered = Promise.withResolvers<null>();
 		const oauth = vi.fn();
-		const wizard = open({ onOAuth: oauth, onTestConnection: () => connection.promise },
-			{ ...deps, discoverOAuthEndpoints: () => discovered.promise, analyzeAuthError: () => ({ requiresAuth: true, authType: "apikey" }) });
+		const wizard = open(
+			{ onOAuth: oauth, onTestConnection: () => connection.promise },
+			{
+				...deps,
+				discoverOAuthEndpoints: () => discovered.promise,
+				analyzeAuthError: () => ({ requiresAuth: true, authType: "apikey" }),
+			},
+		);
 		wizard.handleInput("j");
 		wizard.handleInput("\r");
 		type(wizard, "https://example.test/mcp");

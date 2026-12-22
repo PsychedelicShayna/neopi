@@ -11,8 +11,18 @@ it("restores queue selection without applying it and confirms a slash filter sep
 	setMenuSearchVimMode(true);
 	const picks: QueueMode[] = [];
 	let saved: SheetNavigation | undefined;
-	const mount = () => mountOverlay(() => QueueModeSelector({ current: "all", navigation: saved,
-		onLeave: state => { saved = state; }, onSelect: mode => picks.push(mode), onCancel() {} }));
+	const mount = () =>
+		mountOverlay(() =>
+			QueueModeSelector({
+				current: "all",
+				navigation: saved,
+				onLeave: state => {
+					saved = state;
+				},
+				onSelect: mode => picks.push(mode),
+				onCancel() {},
+			}),
+		);
 	let term = mount();
 	const props = () => findKind(term.surface.layer()[0]!, "picker")!.props() as TspPickerProps;
 	try {
@@ -29,19 +39,39 @@ it("restores queue selection without applying it and confirms a slash filter sep
 		expect(picks).toEqual([]);
 		term.press("enter");
 		expect(picks).toEqual(["all"]);
-	} finally { term.dispose(); setMenuSearchVimMode(previous); }
+	} finally {
+		term.dispose();
+		setMenuSearchVimMode(previous);
+	}
 });
 
 it("restores the image choice without toggling it and applies only after leaving search", () => {
 	let navigation: SheetNavigation | undefined;
 	const picks: boolean[] = [];
-	const mount = () => mountOverlay(() => ShowImagesSelector({ current: true, navigation,
-		onLeave: state => { navigation = state; }, onSelect: value => picks.push(value), onCancel() {} }));
+	const mount = () =>
+		mountOverlay(() =>
+			ShowImagesSelector({
+				current: true,
+				navigation,
+				onLeave: state => {
+					navigation = state;
+				},
+				onSelect: value => picks.push(value),
+				onCancel() {},
+			}),
+		);
 	let term = mount();
 	try {
-		term.press("down"); term.dispose(); term = mount();
+		term.press("down");
+		term.dispose();
+		term = mount();
 		expect((findKind(term.surface.layer()[0]!, "picker")!.props() as TspPickerProps).selected).toBe("no");
-		term.type("/No"); term.press("enter"); expect(picks).toEqual([]);
-		term.press("enter"); expect(picks).toEqual([false]);
-	} finally { term.dispose(); }
+		term.type("/No");
+		term.press("enter");
+		expect(picks).toEqual([]);
+		term.press("enter");
+		expect(picks).toEqual([false]);
+	} finally {
+		term.dispose();
+	}
 });

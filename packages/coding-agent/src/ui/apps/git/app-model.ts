@@ -140,9 +140,14 @@ export class GitAppModel {
 	navigationSnapshot() {
 		const file = this.currentFile();
 		return {
-			focus: this.focus(), filePath: file?.path, fileArea: file?.area, whitespace: this.whitespace(),
+			focus: this.focus(),
+			filePath: file?.path,
+			fileArea: file?.area,
+			whitespace: this.whitespace(),
 			helpOffset: this.helpOffset(),
-			sidebar: this.sidebar.navigationSnapshot(), pane: this.pane.navigationSnapshot(), help: this.helpOpen(),
+			sidebar: this.sidebar.navigationSnapshot(),
+			pane: this.pane.navigationSnapshot(),
+			help: this.helpOpen(),
 		};
 	}
 
@@ -154,14 +159,21 @@ export class GitAppModel {
 		}
 		const state = snapshot as Partial<ReturnType<GitAppModel["navigationSnapshot"]>>;
 		batch(() => {
-			if (state.whitespace === "off" || state.whitespace === "whitespace" || state.whitespace === "formatting") this.whitespace.set(state.whitespace);
+			if (state.whitespace === "off" || state.whitespace === "whitespace" || state.whitespace === "formatting")
+				this.whitespace.set(state.whitespace);
 			this.sidebar.restoreNavigation(state.sidebar);
-			const file = [...this.model.unstaged, ...this.model.staged, ...(this.model.headCommit?.files ?? [])].find(candidate => candidate.path === state.filePath && candidate.area === state.fileArea);
+			const file = [...this.model.unstaged, ...this.model.staged, ...(this.model.headCommit?.files ?? [])].find(
+				candidate => candidate.path === state.filePath && candidate.area === state.fileArea,
+			);
 			this.#pendingHunkEdge = null;
 			if (file) this.#showFile(file, state.pane);
 			else this.#syncSidebar(true);
 			if (state.focus === "diff" || state.focus === "sidebar") this.setFocus(state.focus);
-			this.helpOffset.set(typeof state.helpOffset === "number" && Number.isFinite(state.helpOffset) ? Math.max(0, Math.trunc(state.helpOffset)) : 0);
+			this.helpOffset.set(
+				typeof state.helpOffset === "number" && Number.isFinite(state.helpOffset)
+					? Math.max(0, Math.trunc(state.helpOffset))
+					: 0,
+			);
 			this.helpOpen.set(state.help === true);
 			this.#keys.reset();
 		});
@@ -234,8 +246,10 @@ export class GitAppModel {
 		const suggested = this.sidebar.reconcile();
 		const current = untrack(this.currentFile);
 		const all = [...this.model.unstaged, ...this.model.staged, ...(this.model.headCommit?.files ?? [])];
-		const retained = current && all.find(candidate => candidate.path === current.path && candidate.area === current.area);
-		if (reloadCurrent || !retained) this.#showFile(retained ?? suggested, retained ? this.pane.navigationSnapshot() : undefined);
+		const retained =
+			current && all.find(candidate => candidate.path === current.path && candidate.area === current.area);
+		if (reloadCurrent || !retained)
+			this.#showFile(retained ?? suggested, retained ? this.pane.navigationSnapshot() : undefined);
 	}
 
 	#loadDeferredDetails(): void {
@@ -268,9 +282,10 @@ export class GitAppModel {
 			this.contents.set(null);
 			this.pane.patchTarget = this.#patchTargetFor(file);
 			if (!file) {
-				this.pane.emptyMessage = this.model.clean && !this.model.headCommit
-					? () => t("cli.commands.git.noCommits")
-					: () => t("cli.commands.git.noChanges");
+				this.pane.emptyMessage =
+					this.model.clean && !this.model.headCommit
+						? () => t("cli.commands.git.noCommits")
+						: () => t("cli.commands.git.noChanges");
 				this.pane.setDocument(null, "empty");
 			} else this.pane.startStream(file.path);
 		});
@@ -352,13 +367,20 @@ export class GitAppModel {
 					break;
 				case "stage":
 					await this.model.stage(action.selection?.files);
-					this.setStatus("success", action.selection ? t("cli.commands.git.status.staged", { target: action.selection.label }) : t("cli.commands.git.status.stagedAll"));
+					this.setStatus(
+						"success",
+						action.selection
+							? t("cli.commands.git.status.staged", { target: action.selection.label })
+							: t("cli.commands.git.status.stagedAll"),
+					);
 					break;
 				case "unstage":
 					await this.model.unstage(action.selection?.files);
 					this.setStatus(
 						"success",
-						action.selection ? t("cli.commands.git.status.unstaged", { target: action.selection.label }) : t("cli.commands.git.status.unstagedAll"),
+						action.selection
+							? t("cli.commands.git.status.unstaged", { target: action.selection.label })
+							: t("cli.commands.git.status.unstagedAll"),
 					);
 					break;
 				case "stage-ai":
@@ -371,7 +393,10 @@ export class GitAppModel {
 					if (action.stageAll) await this.model.stage();
 					await this.model.commit(action.message, { amend: action.amend });
 					this.sidebar.clearForm();
-					this.setStatus("success", action.amend ? t("cli.commands.git.status.amended") : t("cli.commands.git.status.created"));
+					this.setStatus(
+						"success",
+						action.amend ? t("cli.commands.git.status.amended") : t("cli.commands.git.status.created"),
+					);
 					break;
 			}
 			await this.refresh(true);
@@ -401,12 +426,21 @@ export class GitAppModel {
 				return;
 			}
 			const parts: string[] = [];
-			if (outcome.stagedHunks > 0) parts.push(t("cli.commands.git.status.hunks", { count: outcome.stagedHunks, total: outcome.totalHunks }));
+			if (outcome.stagedHunks > 0)
+				parts.push(t("cli.commands.git.status.hunks", { count: outcome.stagedHunks, total: outcome.totalHunks }));
 			if (outcome.wholeFiles > 0)
-				parts.push(outcome.wholeFiles === 1 ? t("cli.commands.git.status.wholeFile", { count: outcome.wholeFiles }) : t("cli.commands.git.status.wholeFiles", { count: outcome.wholeFiles }));
+				parts.push(
+					outcome.wholeFiles === 1
+						? t("cli.commands.git.status.wholeFile", { count: outcome.wholeFiles })
+						: t("cli.commands.git.status.wholeFiles", { count: outcome.wholeFiles }),
+				);
 			this.setStatus(
 				"success",
-				t("cli.commands.git.status.matched", { parts: parts.join(" + "), matched: outcome.matchedFiles, total: outcome.totalFiles }),
+				t("cli.commands.git.status.matched", {
+					parts: parts.join(" + "),
+					matched: outcome.matchedFiles,
+					total: outcome.totalFiles,
+				}),
 			);
 		} finally {
 			if (this.#aiStageAbort === abort) this.#aiStageAbort = null;
@@ -434,7 +468,9 @@ export class GitAppModel {
 			} else {
 				this.setStatus(
 					"success",
-					generated.stagedAll ? t("cli.commands.git.status.generatedAndStaged") : t("cli.commands.git.status.generated"),
+					generated.stagedAll
+						? t("cli.commands.git.status.generatedAndStaged")
+						: t("cli.commands.git.status.generated"),
 				);
 			}
 		} finally {
@@ -451,7 +487,13 @@ export class GitAppModel {
 	async #hunkAction(hunk: HunkBlock, action: HunkAction): Promise<void> {
 		if (!hunk.patch) return;
 		if (action === "discard" && !this.#confirmed(hunk.patch)) {
-			this.setStatus("warning", this.#discardFileName() + t("cli.commands.git.status.discardHunkConfirm", { key: keyHint("x") }) + " " + hunk.header);
+			this.setStatus(
+				"warning",
+				this.#discardFileName() +
+					t("cli.commands.git.status.discardHunkConfirm", { key: keyHint("x") }) +
+					" " +
+					hunk.header,
+			);
 			this.#pendingDiscard = hunk.patch;
 			return;
 		}
@@ -464,7 +506,11 @@ export class GitAppModel {
 			else await this.model.applyPatch(hunk.patch, { reverse: true });
 			this.setStatus(
 				"success",
-				action === "stage" ? t("cli.commands.git.status.stagedHunk") : action === "unstage" ? t("cli.commands.git.status.unstagedHunk") : t("cli.commands.git.status.discardedHunk"),
+				action === "stage"
+					? t("cli.commands.git.status.stagedHunk")
+					: action === "unstage"
+						? t("cli.commands.git.status.unstagedHunk")
+						: t("cli.commands.git.status.discardedHunk"),
 			);
 			await this.refresh(true);
 		} catch (error) {
@@ -485,7 +531,10 @@ export class GitAppModel {
 			return;
 		}
 		if (action === "discard" && !this.#confirmed(patch)) {
-			this.setStatus("warning", this.#discardFileName() + t("cli.commands.git.status.discardSelectionConfirm", { key: keyHint("x") }));
+			this.setStatus(
+				"warning",
+				this.#discardFileName() + t("cli.commands.git.status.discardSelectionConfirm", { key: keyHint("x") }),
+			);
 			this.#pendingDiscard = patch;
 			return;
 		}

@@ -116,23 +116,30 @@ describe("session selector mouse", () => {
 			const row = rowOf(picker.term, "Alpha session");
 			picker.term.mouse({ row, col: 6, button: "left", action: "press", mods: [] });
 			expect(picker.picked.map(s => s.id)).toEqual(["aaaa"]);
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("fills the viewport and pins the footer to the bottom regardless of scroll", () => {
-		const many = Array.from({ length: 20 }, (_, i) => sessionEntry("s" + i, i < 10 ? "Titled " + i : undefined, "2024-01-01T00:00:00Z"));
+		const many = Array.from({ length: 20 }, (_, i) =>
+			sessionEntry("s" + i, i < 10 ? "Titled " + i : undefined, "2024-01-01T00:00:00Z"),
+		);
 		const picker = mountSessionSelector({ sessions: many, fillHeight: true }, { rows: 40, columns: 80 });
 		try {
 			const row = rowOf(picker.term, "Titled 0");
 			const top = picker.term.screen();
 			expect(top).toHaveLength(40);
 			expect(top[39]).toContain(currentTheme().symbols.box.bottomRight);
-			for (let i = 0; i < 25; i++) picker.term.mouse({ row, col: 6, button: "wheel-down", action: "press", mods: [] });
+			for (let i = 0; i < 25; i++)
+				picker.term.mouse({ row, col: 6, button: "wheel-down", action: "press", mods: [] });
 			const bottom = picker.term.screen();
 			expect(bottom).toHaveLength(40);
 			expect(bottom.join("\n")).toContain("first message s19");
 			expect(bottom.slice(-3)).toEqual(top.slice(-3));
 			expect(bottom[39]).toContain(currentTheme().symbols.box.bottomRight);
-		} finally { picker.term.dispose(); }
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

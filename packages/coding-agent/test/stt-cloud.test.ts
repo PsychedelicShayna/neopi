@@ -49,7 +49,7 @@ async function readAudioBytes(audio: Uint8Array | Blob): Promise<Uint8Array> {
 
 describe("STTController cloud transcription", () => {
 	let state: SettingsTestState | undefined;
-	let tmp = "";
+	const tmp = "";
 	let controller: STTController | undefined;
 
 	const cloud = getBundledModel("openai", "whisper-1");

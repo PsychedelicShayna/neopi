@@ -22,12 +22,25 @@ const flat = () => Array.from({ length: 40 }, (_, i) => node(`row-${i}`));
 type Navigation = NonNullable<TreeSelectorProps["navigation"]>;
 function open(props: Partial<TreeSelectorProps> = {}) {
 	let saved: Navigation | undefined;
-	const term = mountTreeSelector({ roots: flat(), currentLeafId: "row-0", vim: true,
-		onLeave: state => { saved = state; }, ...props }, { rows: 24, columns: 100 });
+	const term = mountTreeSelector(
+		{
+			roots: flat(),
+			currentLeafId: "row-0",
+			vim: true,
+			onLeave: state => {
+				saved = state;
+			},
+			...props,
+		},
+		{ rows: 24, columns: 100 },
+	);
 	return {
 		term,
 		picker: () => findKind(term.surface.layer()[0]!, "picker")!.props() as TspPickerProps,
-		close() { term.dispose(); return saved!; },
+		close() {
+			term.dispose();
+			return saved!;
+		},
 	};
 }
 
@@ -118,7 +131,9 @@ it("leaves an empty tree without a deferred close", () => {
 		v.close();
 		vi.runAllTimers();
 		expect(onCancel).not.toHaveBeenCalled();
-	} finally { vi.useRealTimers(); }
+	} finally {
+		vi.useRealTimers();
+	}
 });
 
 let previousVimMode: boolean;

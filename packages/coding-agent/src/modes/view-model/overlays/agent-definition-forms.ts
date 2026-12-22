@@ -1,7 +1,12 @@
 /** Structured field pages shared by classic and Tern. Edits operate only on the unsaved definition. */
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AdvisorConfig } from "../../../advisor/advisor-config-types";
-import type { AgentDefinitionDraft, AgentDefinitionField, AgentEditorDeps, InlineAgentAdvisor } from "./agent-definition-fields";
+import type {
+	AgentDefinitionDraft,
+	AgentDefinitionField,
+	AgentEditorDeps,
+	InlineAgentAdvisor,
+} from "./agent-definition-fields";
 
 interface FormRow {
 	id: string;
@@ -38,16 +43,25 @@ export class AgentDefinitionForms {
 	#notice = "";
 	#back?: () => void;
 
-	constructor(draft: AgentDefinitionDraft, deps: Pick<AgentEditorDeps, "tools" | "outputSchemaDialect">,
-		prompt: (title: string, value: string, apply: (value: string) => void) => void) {
+	constructor(
+		draft: AgentDefinitionDraft,
+		deps: Pick<AgentEditorDeps, "tools" | "outputSchemaDialect">,
+		prompt: (title: string, value: string, apply: (value: string) => void) => void,
+	) {
 		this.#draft = draft;
 		this.#deps = deps;
 		this.#prompt = prompt;
 	}
 
-	get page(): FormPage | undefined { return this.#pages.at(-1); }
-	get notice(): string { return this.#notice; }
-	back(): void { this.#pop(); }
+	get page(): FormPage | undefined {
+		return this.#pages.at(-1);
+	}
+	get notice(): string {
+		return this.#notice;
+	}
+	back(): void {
+		this.#pop();
+	}
 
 	#enterForm(_field: AgentDefinitionField, title: string, rows: () => FormRow[], back?: () => void): void {
 		this.#pages.length = 0;
@@ -56,7 +70,9 @@ export class AgentDefinitionForms {
 		this.#push(title, rows);
 	}
 
-	#push(title: string, rows: () => FormRow[]): void { this.#pages.push({ title, rows }); }
+	#push(title: string, rows: () => FormRow[]): void {
+		this.#pages.push({ title, rows });
+	}
 	#pop(): void {
 		this.#pages.pop();
 		if (!this.#pages.length) this.#back?.();

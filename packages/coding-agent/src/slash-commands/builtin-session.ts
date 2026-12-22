@@ -65,7 +65,13 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { mcpServerArgumentValues } from "./builtin-completions";
-import { completeLoginArguments, completeMcpAddArguments, completeMcpRemoveArguments, completeStatsArguments, completeToolArguments } from "./session-argument-values";
+import {
+	completeLoginArguments,
+	completeMcpAddArguments,
+	completeMcpRemoveArguments,
+	completeStatsArguments,
+	completeToolArguments,
+} from "./session-argument-values";
 import { parseHumanToolCommand } from "./tool-arguments";
 import { parseHumanToolArguments } from "./tool-arguments";
 
@@ -924,7 +930,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const providers = getOAuthProviders();
 			const provider =
 				providers.find(candidate => candidate.id === (loginUrl ? requestedProvider : args)) ??
-				providers.find(candidate => candidate.id === compactName && "loginKind" in candidate && candidate.loginKind === "api-key");
+				providers.find(
+					candidate =>
+						candidate.id === compactName && "loginKind" in candidate && candidate.loginKind === "api-key",
+				);
 			if (args && !provider) {
 				// Not a provider id: a pasted redirect URL for the pending login.
 				if (manualInput.submit(args)) ctx.showStatus("OAuth callback received; completing login…");
@@ -937,7 +946,9 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					`OAuth login already in progress${pending ? ` for ${pending}` : ""}. Paste the redirect URL with /login <url>.`,
 				);
 			} else if (provider && loginUrl) {
-				void withNeoProxyLoginUrl(ctx.session.modelRegistry, loginUrl, () => ctx.showOAuthSelector("login", provider.id));
+				void withNeoProxyLoginUrl(ctx.session.modelRegistry, loginUrl, () =>
+					ctx.showOAuthSelector("login", provider.id),
+				);
 			} else if (provider) void ctx.showOAuthSelector("login", provider.id);
 			else void ctx.showOAuthSelector("login");
 		}),

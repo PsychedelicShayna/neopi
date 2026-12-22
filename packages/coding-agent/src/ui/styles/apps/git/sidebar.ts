@@ -123,7 +123,10 @@ function sectionRow(theme: Theme, row: Extract<SidebarRow, { kind: "section" }>,
 	const accent = theme.hex("accent");
 	const pills =
 		row.area === "unstaged"
-			? [chipFill(" " + t("cli.commands.git.stageAllAnsi") + " ", accent), chipFill(` ${nerd(theme) ? "\uebcf" : "✦"} `, accent)]
+			? [
+					chipFill(" " + t("cli.commands.git.stageAllAnsi") + " ", accent),
+					chipFill(` ${nerd(theme) ? "\uebcf" : "✦"} `, accent),
+				]
 			: [chipFill(" " + t("cli.commands.git.unstageAllAnsi") + " ", accent)];
 	const right = pills.reduce((sum, text) => sum + visibleWidth(text), 0) + pills.length - 1;
 	const pad = Math.max(1, width - 2 - visibleWidth(label) - right);
@@ -147,17 +150,32 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 	switch (row.kind) {
 		case "search": {
 			const marker = row.error ? theme.fg("error", "! ") : theme.fg("dim", "/ ");
-			const content = row.focused ? fieldLine(theme, row.line, Math.max(1, width - 3)) : row.line.text || theme.fg("dim", t("cli.commands.git.searchFiles"));
+			const content = row.focused
+				? fieldLine(theme, row.line, Math.max(1, width - 3))
+				: row.line.text || theme.fg("dim", t("cli.commands.git.searchFiles"));
 			return marker + content;
 		}
 		case "title": {
-			const label = theme.style("strong", row.total === 1 ? t("cli.commands.git.countFileChanges", { count: row.total }) : t("cli.commands.git.countFileChangesPlural", { count: row.total }));
+			const label = theme.style(
+				"strong",
+				row.total === 1
+					? t("cli.commands.git.countFileChanges", { count: row.total })
+					: t("cli.commands.git.countFileChangesPlural", { count: row.total }),
+			);
 			const branch = row.branch ? tintChip(theme, ` ${row.branch} `, theme.hex("accent")) : "";
 			return ` ${label}${branch}`;
 		}
 		case "toggle": {
-			const path = softPill(theme, ` ${nerd(theme) ? "\ueb84" : "☰"} ${t("cli.commands.git.view.path")} `, row.style === "path");
-			const tree = softPill(theme, ` ${nerd(theme) ? "\ueb86" : "└"} ${t("cli.commands.git.view.tree")} `, row.style === "tree");
+			const path = softPill(
+				theme,
+				` ${nerd(theme) ? "\ueb84" : "☰"} ${t("cli.commands.git.view.path")} `,
+				row.style === "path",
+			);
+			const tree = softPill(
+				theme,
+				` ${nerd(theme) ? "\ueb86" : "└"} ${t("cli.commands.git.view.tree")} `,
+				row.style === "tree",
+			);
 			return `${spaces(row.left)}${path} ${tree}`;
 		}
 		case "rule":
@@ -181,7 +199,9 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 			return row.highlight ? selectedRow(theme, text) : text;
 		}
 		case "amend": {
-			const text = t("cli.commands.git.composer.amendAnsi", { box: row.on ? theme.fg("accent", "▣") : theme.fg("muted", "☐") });
+			const text = t("cli.commands.git.composer.amendAnsi", {
+				box: row.on ? theme.fg("accent", "▣") : theme.fg("muted", "☐"),
+			});
 			return row.highlight ? selectedRow(theme, text) : text;
 		}
 		case "summary-label": {
@@ -213,7 +233,10 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 		case "clean":
 			return theme.fg("success", t("cli.commands.git.head.clean", { sha: row.sha }));
 		case "commit-files": {
-			const count = row.count === 1 ? t("cli.commands.git.countFile", { count: row.count }) : t("cli.commands.git.countFiles", { count: row.count });
+			const count =
+				row.count === 1
+					? t("cli.commands.git.countFile", { count: row.count })
+					: t("cli.commands.git.countFiles", { count: row.count });
 			return ` ${theme.style("strong", count)} ${theme.fg("dim", t("cli.commands.git.head.commitRef", { sha: row.sha }))}  ${theme.fg("success", `+${row.additions}`)} ${theme.fg("error", `−${row.deletions}`)}`;
 		}
 	}

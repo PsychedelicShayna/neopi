@@ -132,7 +132,6 @@ interface VcsSnapshot {
 	readonly activeRepoRoot?: string;
 }
 
-
 function showsUnread(settings: StatusLineSettings): boolean {
 	const { leftSegments, rightSegments } = effectiveStatusSettings(settings);
 	return leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
@@ -377,7 +376,7 @@ export class SessionStatusLine implements StatusLineModel {
 		if (tracked === this.#ircTracked) return;
 		this.#ircTracked = tracked;
 		this.#ircUnreadSource?.track(tracked);
-		this.#ircUnread = tracked ? this.#ircUnreadSource?.read() ?? null : null;
+		this.#ircUnread = tracked ? (this.#ircUnreadSource?.read() ?? null) : null;
 		this.refresh();
 	}
 
@@ -548,7 +547,6 @@ export class SessionStatusLine implements StatusLineModel {
 		this.refresh();
 		return true;
 	}
-
 
 	setHookStatus(key: string, text: string | undefined): void {
 		const next = new Map(this.#hooks.peek());
@@ -956,7 +954,16 @@ export class SessionStatusLine implements StatusLineModel {
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
 		return {
-			...(wantsGit ? { git: { branch: snapshot.branch, detached: snapshot.detached, status: snapshot.status, pr: snapshot.pr } } : {}),
+			...(wantsGit
+				? {
+						git: {
+							branch: snapshot.branch,
+							detached: snapshot.detached,
+							status: snapshot.status,
+							pr: snapshot.pr,
+						},
+					}
+				: {}),
 			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
 			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
 		};

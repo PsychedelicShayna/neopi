@@ -130,14 +130,18 @@ export function renderVerdict(template: string, input: VerdictInput): string {
 				? { score: input.answer.score.toFixed(2) }
 				: { noul: input.answer.noul.toFixed(2) };
 	return prompt
-		.render(template, {
-			member: input.member,
-			question: { type: input.question.type, instructions: input.question.instructions },
-			answer,
-			confidence: input.confidence?.toFixed(2),
-			judge: input.judge,
-			judgeKind: input.judgeKind,
-		}, { lenient: true })
+		.render(
+			template,
+			{
+				member: input.member,
+				question: { type: input.question.type, instructions: input.question.instructions },
+				answer,
+				confidence: input.confidence?.toFixed(2),
+				judge: input.judge,
+				judgeKind: input.judgeKind,
+			},
+			{ lenient: true },
+		)
 		.trim();
 }
 

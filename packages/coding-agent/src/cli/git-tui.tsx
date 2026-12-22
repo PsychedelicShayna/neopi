@@ -40,7 +40,11 @@ async function createHost(options: GitTuiOptions): Promise<GitTuiHost> {
 }
 
 /** The git app on `shell` until the user closes it, with the `?` sheet over it while open. */
-export function presentGitApp(shell: FullscreenShell, host: GitTuiHost, onMount?: (app: GitAppModel) => void): Promise<void> {
+export function presentGitApp(
+	shell: FullscreenShell,
+	host: GitTuiHost,
+	onMount?: (app: GitAppModel) => void,
+): Promise<void> {
 	return presentFullscreen(shell, screen => {
 		const app = new GitAppModel(host, { columns: screen.columns });
 		onMount?.(app);
@@ -87,7 +91,11 @@ export function presentGitApp(shell: FullscreenShell, host: GitTuiHost, onMount?
 }
 
 /** Open repository review on an interactive session's shell; resolves when the user closes it. */
-export async function showGitOverlay(shell: FullscreenShell, options: GitTuiOptions = {}, onMount?: (app: GitAppModel) => void): Promise<void> {
+export async function showGitOverlay(
+	shell: FullscreenShell,
+	options: GitTuiOptions = {},
+	onMount?: (app: GitAppModel) => void,
+): Promise<void> {
 	await presentGitApp(shell, await createHost(options), onMount);
 }
 

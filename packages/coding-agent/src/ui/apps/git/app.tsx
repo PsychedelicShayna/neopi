@@ -33,7 +33,12 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 	const where = (): JSXNode => {
 		const file = app.currentFile();
 		if (!file) {
-			return <text spans={[{ s: "muted", t: app.model.branch ?? t("cli.commands.git.area.detached") }]} role="omp.app.git.path" />;
+			return (
+				<text
+					spans={[{ s: "muted", t: app.model.branch ?? t("cli.commands.git.area.detached") }]}
+					role="omp.app.git.path"
+				/>
+			);
 		}
 		const slash = file.path.lastIndexOf("/");
 		const doc = app.pane.doc;
@@ -41,7 +46,13 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 			file.area === "staged"
 				? { text: t("cli.commands.git.area.staged"), tone: "success" as const }
 				: file.area === "unstaged"
-					? { text: file.kind === "untracked" ? t("cli.commands.git.area.untracked") : t("cli.commands.git.area.unstaged"), tone: "warning" as const }
+					? {
+							text:
+								file.kind === "untracked"
+									? t("cli.commands.git.area.untracked")
+									: t("cli.commands.git.area.unstaged"),
+							tone: "warning" as const,
+						}
 					: { text: app.model.headCommit?.shortSha ?? t("cli.commands.git.area.commit"), tone: "accent" as const };
 		return [
 			<text
@@ -116,7 +127,18 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 		}
 		if (file?.area === "unstaged" || file?.area === "staged") {
 			const stage = file.area === "unstaged";
-			out.push(<ActionButton id="stage-file" label={stage ? t("cli.commands.git.stageFile") : t("cli.commands.git.unstageFile")} title={stage ? t("cli.commands.git.tooltip.stagePath", { path: file.path }) : t("cli.commands.git.tooltip.unstagePath", { path: file.path })} keys={["s"]} />);
+			out.push(
+				<ActionButton
+					id="stage-file"
+					label={stage ? t("cli.commands.git.stageFile") : t("cli.commands.git.unstageFile")}
+					title={
+						stage
+							? t("cli.commands.git.tooltip.stagePath", { path: file.path })
+							: t("cli.commands.git.tooltip.unstagePath", { path: file.path })
+					}
+					keys={["s"]}
+				/>,
+			);
 		}
 		out.push(
 			<IconButton
@@ -125,7 +147,12 @@ function Bar(props: { readonly app: GitAppModel; readonly narrow: () => boolean 
 				act="help"
 				title={t("cli.commands.git.tooltip.help", { key: formatTooltipKey("?") })}
 			/>,
-			<IconButton nodeKey="close" name="x" act="close" title={t("cli.commands.git.tooltip.close", { key: formatTooltipKey("q") })} />,
+			<IconButton
+				nodeKey="close"
+				name="x"
+				act="close"
+				title={t("cli.commands.git.tooltip.close", { key: formatTooltipKey("q") })}
+			/>,
 		);
 		return out;
 	};
@@ -151,7 +178,15 @@ function assetText(asset: AssetFileContents["old"]): TspSpan[] {
 		case "text":
 			return [{ t: t("cli.commands.git.media.text", { size: size(asset.byteLength) }) }];
 		case "image":
-			return [{ t: t("cli.commands.git.media.image", { width: asset.image.widthPx, height: asset.image.heightPx, size: size(asset.image.byteLength) }) }];
+			return [
+				{
+					t: t("cli.commands.git.media.image", {
+						width: asset.image.widthPx,
+						height: asset.image.heightPx,
+						size: size(asset.image.byteLength),
+					}),
+				},
+			];
 		case "binary":
 			return [{ t: t("cli.commands.git.media.binary", { size: size(asset.byteLength) }) }];
 		case "tooLarge":
@@ -174,7 +209,15 @@ function MediaColumn(props: {
 		<col key={side} gap="xs" grow={1} basis={0} role="omp.app.git.media-side">
 			<text
 				key="head"
-				spans={[{ s: "strong", t: assetTitle(side === "before" ? t("cli.commands.git.media.before") : t("cli.commands.git.media.after"), asset) }]}
+				spans={[
+					{
+						s: "strong",
+						t: assetTitle(
+							side === "before" ? t("cli.commands.git.media.before") : t("cli.commands.git.media.after"),
+							asset,
+						),
+					},
+				]}
 				truncate="end"
 				role="omp.app.git.media-head"
 			/>
@@ -191,7 +234,15 @@ function MediaColumn(props: {
 					key="none"
 					spans={
 						asset.kind === "empty"
-							? [{ s: "muted", t: side === "before" ? t("cli.commands.git.media.didNotExist") : t("cli.commands.git.media.deleted") }]
+							? [
+									{
+										s: "muted",
+										t:
+											side === "before"
+												? t("cli.commands.git.media.didNotExist")
+												: t("cli.commands.git.media.deleted"),
+									},
+								]
 							: assetText(asset).map(fact => ({ s: "muted", t: fact.t }))
 					}
 					role="omp.app.git.media-none"
@@ -236,7 +287,16 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 			return (
 				<row key="loading" gap="sm" align="center" role="omp.app.git.state">
 					<spinner style="dots" />
-					<text spans={[{ s: "muted", t: file ? t("cli.commands.git.loadingPath", { path: file.path }) : t("cli.commands.git.loadingDiff") }]} />
+					<text
+						spans={[
+							{
+								s: "muted",
+								t: file
+									? t("cli.commands.git.loadingPath", { path: file.path })
+									: t("cli.commands.git.loadingDiff"),
+							},
+						]}
+					/>
 				</row>
 			);
 		}

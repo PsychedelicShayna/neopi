@@ -13,19 +13,29 @@ export class ModelConfigList {
 	#items: readonly ModelConfigRow[] = [];
 	#selected?: string;
 	#armed?: ModelConfigRow;
-	constructor(readonly activate: (value: string) => void, readonly back: () => void) {}
+	constructor(
+		readonly activate: (value: string) => void,
+		readonly back: () => void,
+	) {}
 
 	get rows(): readonly ModelConfigRow[] {
 		const query = this.search.query;
 		if (!query) return this.#items;
 		const pattern = compileMenuRegex(query);
 		const text = (row: ModelConfigRow) => row.label + " " + (row.description ?? "");
-		return pattern ? this.#items.filter(row => pattern.regex?.test(text(row)))
+		return pattern
+			? this.#items.filter(row => pattern.regex?.test(text(row)))
 			: fuzzyRank(this.#items, query, text).map(result => result.item);
 	}
-	get selected(): string | undefined { return this.#selected; }
-	get confirmation(): string | undefined { return this.#armed?.confirmation; }
-	get error(): string | undefined { return compileMenuRegex(this.search.value)?.error; }
+	get selected(): string | undefined {
+		return this.#selected;
+	}
+	get confirmation(): string | undefined {
+		return this.#armed?.confirmation;
+	}
+	get error(): string | undefined {
+		return compileMenuRegex(this.search.value)?.error;
+	}
 
 	reset(): void {
 		this.#keys.reset();
@@ -45,7 +55,10 @@ export class ModelConfigList {
 		if (value !== this.#selected) this.#armed = undefined;
 		this.#selected = value;
 		if (!activate || row.disabled) return;
-		if (row.confirmation && this.#armed !== row) { this.#armed = row; return; }
+		if (row.confirmation && this.#armed !== row) {
+			this.#armed = row;
+			return;
+		}
 		this.#armed = undefined;
 		this.search.acceptPreview();
 		this.activate(value);
@@ -65,13 +78,20 @@ export class ModelConfigList {
 		}
 		const armed = this.#armed;
 		this.#armed = undefined;
-		if (action.kind === "cancel") { if (!armed) this.back(); return; }
-		if (action.kind === "search") { this.search.focus(); return; }
+		if (action.kind === "cancel") {
+			if (!armed) this.back();
+			return;
+		}
+		if (action.kind === "search") {
+			this.search.focus();
+			return;
+		}
 		const rows = this.rows;
 		const index = rows.findIndex(row => row.value === this.#selected);
 		if (action.kind === "boundary") this.#selected = rows.at(action.edge === "first" ? 0 : -1)?.value;
 		if (action.kind === "move" || action.kind === "page" || action.kind === "halfPage") {
-			const step = action.kind === "move" ? 1 : action.kind === "page" ? height : Math.max(1, Math.floor(height / 2));
+			const step =
+				action.kind === "move" ? 1 : action.kind === "page" ? height : Math.max(1, Math.floor(height / 2));
 			this.#selected = rows[Math.max(0, Math.min(rows.length - 1, index + action.delta * step))]?.value;
 		}
 	}

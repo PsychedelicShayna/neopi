@@ -16,7 +16,9 @@ export const PLAN_SAVE_SHEET: SheetAttributes = {
 	role: "omp.overlay.planSave",
 	anchor: "bottom",
 	size: "sm",
-	get head() { return t("overlays.plan_save_overlay.save_plan"); },
+	get head() {
+		return t("overlays.plan_save_overlay.save_plan");
+	},
 };
 
 export interface PlanSaveProps {

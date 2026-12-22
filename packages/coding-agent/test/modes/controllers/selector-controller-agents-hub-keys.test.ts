@@ -9,7 +9,9 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function hubDeps(saved: [PropertyKind, string, string | undefined][]): Partial<agentsHubDepsModule.ScopedAgentsHubDeps> {
+function hubDeps(
+	saved: [PropertyKind, string, string | undefined][],
+): Partial<agentsHubDepsModule.ScopedAgentsHubDeps> {
 	return {
 		browserSource: {
 			revision: 0,

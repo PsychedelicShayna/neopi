@@ -85,7 +85,13 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	else if (detail.command !== undefined) {
 		const lines = replaceTabs(detail.command).split("\n");
 		for (const line of lines.slice(0, COMMAND_LINES)) rows.push(indent(line));
-		if (lines.length > COMMAND_LINES) rows.push(truncate(t("overlays.jobs_panel.jobs_panel_hidden_commands", { hidden: String(lines.length - COMMAND_LINES) }), width));
+		if (lines.length > COMMAND_LINES)
+			rows.push(
+				truncate(
+					t("overlays.jobs_panel.jobs_panel_hidden_commands", { hidden: String(lines.length - COMMAND_LINES) }),
+					width,
+				),
+			);
 	}
 	if (detail.facts) rows.push(indent(detail.facts));
 	if (detail.widget)

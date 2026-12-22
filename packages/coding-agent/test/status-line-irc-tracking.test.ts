@@ -20,10 +20,13 @@ test("hidden counters are not read; preview can start them and cancellation stop
 		const line = statusLine(statusSession());
 		const tracking: boolean[] = [];
 		let reads = 0;
-		line.setIrcUnreadSource({ track: enabled => tracking.push(enabled), read: () => {
-			reads++;
-			return { count: 300, fresh: true };
-		} });
+		line.setIrcUnreadSource({
+			track: enabled => tracking.push(enabled),
+			read: () => {
+				reads++;
+				return { count: 300, fresh: true };
+			},
+		});
 		expect(line.ircUnreadChanged()).toBe(false);
 		expect(reads).toBe(0);
 		expect(tracking).toEqual([]);
@@ -34,7 +37,9 @@ test("hidden counters are not read; preview can start them and cancellation stop
 		line.previewSettings(undefined);
 		expect(tracking).toEqual([true, false]);
 		expect(lineText(line)).not.toContain("300");
-	} finally { settings.mockRestore(); }
+	} finally {
+		settings.mockRestore();
+	}
 });
 
 test("hiding an applied counter preserves unread state until a successful save", () => {
@@ -62,5 +67,7 @@ test("hiding an applied counter preserves unread state until a successful save",
 		expect(tracking).toEqual([true]);
 		commit();
 		expect(tracking).toEqual([true, false]);
-	} finally { settings.mockRestore(); }
+	} finally {
+		settings.mockRestore();
+	}
 });

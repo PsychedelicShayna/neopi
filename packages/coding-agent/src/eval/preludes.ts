@@ -261,7 +261,8 @@ async function approvePreludeInvocation(
 							approvalMode: mode,
 							safetyChecks: false,
 						},
-						answerable: !hostApprover && extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+						answerable:
+							!hostApprover && extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
 					}
 				: null,
 		}),
@@ -274,7 +275,9 @@ async function approvePreludeInvocation(
 	}
 	if (answer === "deny") {
 		const detail = denial ? `\nReason: ${denial}` : "";
-		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}${detail}`);
+		throw new Error(
+			`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}${detail}`,
+		);
 	}
 }
 

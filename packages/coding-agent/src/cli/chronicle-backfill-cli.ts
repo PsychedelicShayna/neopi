@@ -374,7 +374,9 @@ export function createChronicleBackfillDeps(): ChronicleBackfillDeps & { close()
 			return registry;
 		},
 		buildObfuscator: (cwd, settings) =>
-			cfgSecretsEnabled.get(settings) ? buildSecretObfuscator({ cwd, agentDir, includeScanner: true }) : Promise.resolve(undefined),
+			cfgSecretsEnabled.get(settings)
+				? buildSecretObfuscator({ cwd, agentDir, includeScanner: true })
+				: Promise.resolve(undefined),
 		close: () => closeAuth?.(),
 	};
 }

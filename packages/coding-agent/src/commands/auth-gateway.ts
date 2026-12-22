@@ -85,7 +85,7 @@ export default class AuthGateway extends Command {
 			`# ${t("cli.commands.auth-gateway.example.serve")}\n  ${APP_NAME} auth-gateway serve`,
 			`# ${t("cli.commands.auth-gateway.example.stdio")}\n  echo '{"id":1,"path":"/v1/chat/completions","body":{"model":"@smol","messages":[{"role":"user","content":"hi"}]}}' | ${APP_NAME} auth-gateway stdio`,
 			`# ${t("cli.commands.auth-gateway.example.port")}\n  ${APP_NAME} auth-gateway serve --bind=127.0.0.1:4000`,
-		'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
+			'# Call a configured role (`modelRoles.smol`) through a running serve gateway\n  curl http://127.0.0.1:4000/v1/chat/completions -H \'Content-Type: application/json\' -d \'{"model":"@smol","messages":[{"role":"user","content":"hi"}]}\'',
 			`# ${t("cli.commands.auth-gateway.example.trust_proxy")}\n  ${APP_NAME} auth-gateway serve --trust-proxy-headers`,
 			`# ${t("cli.commands.auth-gateway.example.token")}\n  ${APP_NAME} auth-gateway token`,
 			`# ${t("cli.commands.auth-gateway.example.rotate_token")}\n  ${APP_NAME} auth-gateway token --regenerate`,

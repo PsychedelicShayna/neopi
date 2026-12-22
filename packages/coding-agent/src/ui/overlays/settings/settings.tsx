@@ -138,7 +138,6 @@ export interface SettingsNavigation {
 	plugin?: PluginSettingsNavigation;
 }
 
-
 /** What the window reports to its host. */
 export interface SettingsCallbacks {
 	onChange(path: string, value: unknown): void;
@@ -188,7 +187,13 @@ export interface SettingsPluginsPage {
 /** Builds the plugins page (the window passes its own close). */
 export type SettingsPluginsPageFactory = (
 	host: PluginSettingsHost,
-	options: { initial?: PluginSettingsNavigation; onVisit?(id: string): void; onClose(): void; onChanged(): void | Promise<void>; onPendingWrite?(delta: 1 | -1): void },
+	options: {
+		initial?: PluginSettingsNavigation;
+		onVisit?(id: string): void;
+		onClose(): void;
+		onChanged(): void | Promise<void>;
+		onPendingWrite?(delta: 1 | -1): void;
+	},
 ) => SettingsPluginsPage;
 
 /** One drawn entry: a heading or a setting. */
@@ -241,7 +246,8 @@ function isChanged(def: SettingDef, value: unknown): boolean {
 
 /** A number setting whose choices are all numbers (or `default`, stored -1): its steps. */
 function numberSteps(def: SettingDef): Record<string, string> | undefined {
-	if (def.schemaType !== "number" || def.type !== "submenu" || def.customInput || def.options.length < 2) return undefined;
+	if (def.schemaType !== "number" || def.type !== "submenu" || def.customInput || def.options.length < 2)
+		return undefined;
 	const labels: Record<string, string> = {};
 	for (const option of def.options) {
 		const n = numericOption(option.value);
@@ -294,7 +300,6 @@ function sidebarWidth(settings: SettingsHost): number {
 	return Math.min(22, widest) + 4;
 }
 
-
 /** The settings window. */
 const LIST_KEYS: ReadonlySet<string> = new Set(["up", "down", "pageUp", "pageDown", "enter"]);
 
@@ -334,7 +339,9 @@ export function SettingsWindow(props: {
 		version();
 		if (!hasScope()) return undefined;
 		const labels = SETTINGS_FILE_SCOPES.map(scope => {
-			const label = t(scope === "global" ? "tui.scope.user" : scope === "project" ? "tui.scope.project" : "tui.scope.session");
+			const label = t(
+				scope === "global" ? "tui.scope.user" : scope === "project" ? "tui.scope.project" : "tui.scope.session",
+			);
 			return scope === settings.scope ? "[" + label + "]" : label;
 		});
 		return labels.join("   ") + (editing() || filterFocused() ? "" : "   Ctrl+S");
@@ -366,14 +373,25 @@ export function SettingsWindow(props: {
 	const snapshot = (): SettingsNavigation => {
 		const open = editing.peek();
 		return {
-			scope: settings.scope, tab: tab.peek(), preSearchTab: preSearchTab.peek(), query: query.peek(),
-			selected: selected.peek(), sectionFocus: sectionFocus.peek(),
+			scope: settings.scope,
+			tab: tab.peek(),
+			preSearchTab: preSearchTab.peek(),
+			query: query.peek(),
+			selected: selected.peek(),
+			sectionFocus: sectionFocus.peek(),
 			filter: filterFocused.peek() ? { start: filterStart, selection: filterSelection } : undefined,
-			choice: open?.kind === "menu" || open?.kind === "multi" ? { kind: open.kind, row: open.row, option: open.option } : undefined,
+			choice:
+				open?.kind === "menu" || open?.kind === "multi"
+					? { kind: open.kind, row: open.row, option: open.option }
+					: undefined,
 			plugin: pluginsPage.peek()?.navigationSnapshot(),
 		};
 	};
-	const blocked = () => pending.peek() || editing.peek()?.kind === "text" || editing.peek()?.kind === "limits" || !!pluginsPage.peek()?.blocksMenuHistory;
+	const blocked = () =>
+		pending.peek() ||
+		editing.peek()?.kind === "text" ||
+		editing.peek()?.kind === "limits" ||
+		!!pluginsPage.peek()?.blocksMenuHistory;
 	callbacks.onHistoryGuard?.(blocked);
 	onCleanup(() => {
 		alive = false;
@@ -391,9 +409,15 @@ export function SettingsWindow(props: {
 			const result = await run(settings.scope ?? "global");
 			if (alive) feedback.set(result || undefined);
 		} catch (error) {
-			if (alive) feedback.set(t("settings.selector.apply_failed", { error: error instanceof Error ? error.message : String(error) }));
+			if (alive)
+				feedback.set(
+					t("settings.selector.apply_failed", { error: error instanceof Error ? error.message : String(error) }),
+				);
 		} finally {
-			if (alive) { pending.set(false); bump(); }
+			if (alive) {
+				pending.set(false);
+				bump();
+			}
 		}
 	};
 	const searching = (): boolean => query().text !== "";
@@ -555,10 +579,20 @@ export function SettingsWindow(props: {
 				}
 				const def = getSettingDef(entries, tool.setting);
 				const target = def && (!def.condition || def.condition()) ? def : undefined;
-				const destination = target && [SETTINGS_PAGES[target.tab].label, target.group, target.label].filter(Boolean).join(" › ");
-				result.push({ id: "__tool:" + tool.name, label: sanitizeDisplaySingleLine(tool.name), shown: tool.status,
-					tool: { group, target }, description: [destination && t("settings.tools.link", { confirm: actionKey("tui.select.confirm"), destination }),
-						sanitizeDisplaySingleLine(tool.description)].filter(Boolean).join("\n") });
+				const destination =
+					target && [SETTINGS_PAGES[target.tab].label, target.group, target.label].filter(Boolean).join(" › ");
+				result.push({
+					id: "__tool:" + tool.name,
+					label: sanitizeDisplaySingleLine(tool.name),
+					shown: tool.status,
+					tool: { group, target },
+					description: [
+						destination && t("settings.tools.link", { confirm: actionKey("tui.select.confirm"), destination }),
+						sanitizeDisplaySingleLine(tool.description),
+					]
+						.filter(Boolean)
+						.join("\n"),
+				});
 			}
 		}
 		return result;
@@ -804,7 +838,10 @@ export function SettingsWindow(props: {
 	/** ⏎ on row `id`: a cycling row (boolean, plain enum) takes its next value, any other opens its editor. */
 	const enter = (id: string): void => {
 		const item = findItem(id);
-		if (item?.tool) { activate(id); return; }
+		if (item?.tool) {
+			activate(id);
+			return;
+		}
 		if (!item?.def) return;
 		const cycle = item.cycle;
 		if (!cycle) {
@@ -830,7 +867,8 @@ export function SettingsWindow(props: {
 		if (!item?.def) return;
 		select(id);
 		const def = item.def;
-		if (def.type === "enum" || def.type === "submenu" || def.type === "multiselect") callbacks.onVisit?.(snapshot(), id);
+		if (def.type === "enum" || def.type === "submenu" || def.type === "multiselect")
+			callbacks.onVisit?.(snapshot(), id);
 		switch (def.type) {
 			case "boolean":
 				return;
@@ -1082,7 +1120,10 @@ export function SettingsWindow(props: {
 			const item = findItem((nativeRendering() ? undefined : inspected) ?? selectedId() ?? "");
 			if (item && key.kind !== "repeat") {
 				const details = item.def && settings.details?.(item.id);
-				callbacks.onDetails(item.label, [details && settingsValuesText(details), item.description, item.warning].filter(Boolean).join("\n\n"));
+				callbacks.onDetails(
+					item.label,
+					[details && settingsValuesText(details), item.description, item.warning].filter(Boolean).join("\n\n"),
+				);
 			}
 			return true;
 		}
@@ -1429,7 +1470,12 @@ export function SettingsWindow(props: {
 			id: item.id,
 			label: displayLabel(line(item.label), item.def?.provenance),
 			hint: item.description ? line(item.description) : undefined,
-			warning: validationError()?.row === item.id ? line(validationError()!.message) : item.warning ? line(item.warning) : undefined,
+			warning:
+				validationError()?.row === item.id
+					? line(validationError()!.message)
+					: item.warning
+						? line(item.warning)
+						: undefined,
 			changed: item.changed === true ? true : undefined,
 			defaultLabel: item.changed && item.defaultLabel ? line(item.defaultLabel) : undefined,
 			control: typed,
@@ -1510,11 +1556,20 @@ export function SettingsWindow(props: {
 			title: "Settings",
 			scope: scopeStrip(),
 			searchKey: actionKey("tui.select.search"),
-			inspect: hasScope() && settings.details ? (id, width) => {
-				inspected = id;
-				return settingsValuesRows(id && findItem(id)?.def ? settings.details?.(id) : undefined, width);
-			} : undefined,
-			hint: feedback() ?? (error() ? "Invalid regex: " + error() : filterFocused() ? `${actionKey("tui.select.confirm")} apply filter · ${actionKey("tui.select.cancel")} restore` : undefined),
+			inspect:
+				hasScope() && settings.details
+					? (id, width) => {
+							inspected = id;
+							return settingsValuesRows(id && findItem(id)?.def ? settings.details?.(id) : undefined, width);
+						}
+					: undefined,
+			hint:
+				feedback() ??
+				(error()
+					? "Invalid regex: " + error()
+					: filterFocused()
+						? `${actionKey("tui.select.confirm")} apply filter · ${actionKey("tui.select.cancel")} restore`
+						: undefined),
 			values,
 			headless,
 			sidebar,

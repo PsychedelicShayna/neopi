@@ -367,9 +367,7 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 			provider,
 			onMeterObservations &&
 				(observations =>
-					onMeterObservations(
-						observations.filter(({ binding }) => !this.#localProviders.has(binding.provider)),
-					)),
+					onMeterObservations(observations.filter(({ binding }) => !this.#localProviders.has(binding.provider)))),
 		);
 		return reports && reports.filter(report => !this.#localProviders.has(report.provider));
 	}

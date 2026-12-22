@@ -13,7 +13,14 @@ import { MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
 import { MenuSearchField } from "../../keys/menu-search-field";
 import { applyEdit } from "../../overlays/panels/common";
 import type { UnitScope, UnitSnapshot } from "../../../daemon/daemon-types";
-import { type PsBoard, type PsScopeReport, type PsTarget, tableCells, unitLabel, unitName } from "../../../cli/ps-model";
+import {
+	type PsBoard,
+	type PsScopeReport,
+	type PsTarget,
+	tableCells,
+	unitLabel,
+	unitName,
+} from "../../../cli/ps-model";
 import type { PsTopHost, PsUnitInfo } from "../../../modes/view-model/apps/ps-top";
 
 /** Fallback poll; unit events from the daemon refresh sooner. */
@@ -122,12 +129,22 @@ export class PsTopModel {
 	readonly screenRows: Accessor<number> = () => this.#options.rows();
 
 	/** Units in board order. */
-	readonly reports = computed((): readonly PsScopeReport[] => {
-		const reports = this.board()?.reports ?? [];
-		const query = this.query();
-		return query.trim() ? reports.map(report => ({ ...report, units: fuzzyFilter(report.units, query, unit => tableCells(unit).join(" ")) })) : reports;
-	}, { equals: false });
-	readonly rows = computed((): PsRow[] => this.reports().flatMap(report => report.units.map(unit => ({ scope: report.scope, unit }))));
+	readonly reports = computed(
+		(): readonly PsScopeReport[] => {
+			const reports = this.board()?.reports ?? [];
+			const query = this.query();
+			return query.trim()
+				? reports.map(report => ({
+						...report,
+						units: fuzzyFilter(report.units, query, unit => tableCells(unit).join(" ")),
+					}))
+				: reports;
+		},
+		{ equals: false },
+	);
+	readonly rows = computed((): PsRow[] =>
+		this.reports().flatMap(report => report.units.map(unit => ({ scope: report.scope, unit }))),
+	);
 
 	/** The selected unit's row. */
 	readonly current: Accessor<PsRow | undefined> = () => this.rows()[this.selected()];
@@ -182,7 +199,10 @@ export class PsTopModel {
 			this.#setStatus("error", error instanceof Error ? error.message : String(error));
 		} finally {
 			this.#refreshing = false;
-			if (this.#refreshAgain) { this.#refreshAgain = false; void this.refresh(); }
+			if (this.#refreshAgain) {
+				this.#refreshAgain = false;
+				void this.refresh();
+			}
 		}
 	}
 
@@ -239,7 +259,11 @@ export class PsTopModel {
 			this.#setStatus("success", t(messages.success, { unit: unitLabel(result) }));
 			void this.refresh();
 		} catch (error) {
-			if (action === this.#action && this.#matches(unit)) this.#setStatus("error", t(messages.failed, { name, error: error instanceof Error ? error.message : String(error) }));
+			if (action === this.#action && this.#matches(unit))
+				this.#setStatus(
+					"error",
+					t(messages.failed, { name, error: error instanceof Error ? error.message : String(error) }),
+				);
 		}
 	}
 
@@ -254,7 +278,8 @@ export class PsTopModel {
 			const info = await this.#host.describe(unit);
 			if (request === this.#request && this.#matches(info.unit)) this.info.set(info);
 		} catch (error) {
-			if (request === this.#request && this.#matches(unit)) this.#setStatus("error", error instanceof Error ? error.message : String(error));
+			if (request === this.#request && this.#matches(unit))
+				this.#setStatus("error", error instanceof Error ? error.message : String(error));
 		}
 	}
 
@@ -378,16 +403,31 @@ export class PsTopModel {
 			if (next === "info") void this.openInfo();
 			else if (next === "logs") this.openLogs();
 			else this.closeView();
-		} else if (action && (action.kind === "move" || action.kind === "boundary" || action.kind === "page" || action.kind === "halfPage" || action.kind === "scroll")) {
+		} else if (
+			action &&
+			(action.kind === "move" ||
+				action.kind === "boundary" ||
+				action.kind === "page" ||
+				action.kind === "halfPage" ||
+				action.kind === "scroll")
+		) {
 			const by = menuScrollBy(action);
 			if (by) this.scroll.update(previous => ({ by, n: (previous?.n ?? 0) + 1 }));
 			const page = Math.max(1, this.screenRows() - 5);
-			const step = action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1;
-			const advance = (top: number) => action.kind === "boundary" ? (action.edge === "first" ? 0 : Number.MAX_SAFE_INTEGER) : Math.max(0, top + action.delta * step);
+			const step =
+				action.kind === "page" ? page : action.kind === "halfPage" ? Math.max(1, Math.floor(page / 2)) : 1;
+			const advance = (top: number) =>
+				action.kind === "boundary"
+					? action.edge === "first"
+						? 0
+						: Number.MAX_SAFE_INTEGER
+					: Math.max(0, top + action.delta * step);
 			if (view === "table" && action.kind !== "scroll") this.#select(advance(this.selected.peek()));
 			else {
-				if (view === "table") { this.followSelection = false; this.tableTop = advance(this.tableTop); }
-				else if (view === "info") this.infoTop = advance(this.infoTop);
+				if (view === "table") {
+					this.followSelection = false;
+					this.tableTop = advance(this.tableTop);
+				} else if (view === "info") this.infoTop = advance(this.infoTop);
 				else {
 					this.logsTop = advance(this.logsTop);
 					this.follow.set(action.kind === "boundary" && action.edge === "last");

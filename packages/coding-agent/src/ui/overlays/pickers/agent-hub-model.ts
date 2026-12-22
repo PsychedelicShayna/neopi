@@ -113,7 +113,9 @@ function servedSelector(ref: AgentRecordLike, observed: ObservableSession | unde
 	return { fallback, resolved: progress?.resolvedModel ?? ref.history?.resolvedModel ?? serving?.selector };
 }
 
-export function shortModelSlugsFor(rows: Iterable<{ ref: AgentRecordLike; observed: ObservableSession | undefined }>): ShortModelSlugs {
+export function shortModelSlugsFor(
+	rows: Iterable<{ ref: AgentRecordLike; observed: ObservableSession | undefined }>,
+): ShortModelSlugs {
 	function* selectors() {
 		for (const { ref, observed } of rows) {
 			const { fallback, resolved } = servedSelector(ref, observed);
@@ -133,7 +135,12 @@ function modelSelector(selector: string) {
 	return { model, explicit };
 }
 
-function selectorModel(selector: string, fallback: boolean, liveLevel: string | undefined, short: ShortModelSlugs): HubModel {
+function selectorModel(
+	selector: string,
+	fallback: boolean,
+	liveLevel: string | undefined,
+	short: ShortModelSlugs,
+): HubModel {
 	const { model, explicit } = modelSelector(selector);
 	const level = shownLevel(explicit ?? liveLevel);
 	return {
@@ -148,7 +155,11 @@ function selectorModel(selector: string, fallback: boolean, liveLevel: string | 
  * A row's model: an explicit pick that has not answered yet, with the model that produced
  * the row's work as `was`; else the model that produced it ({@link servedHubModel}).
  */
-export function hubModel(ref: AgentRecordLike, observed: ObservableSession | undefined, short?: ShortModelSlugs): HubModel | undefined {
+export function hubModel(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): HubModel | undefined {
 	const served = servedHubModel(ref, observed, short);
 	const picked = ref.session?.servingModel?.picked;
 	if (!picked) return served;
@@ -160,7 +171,11 @@ export function hubModel(ref: AgentRecordLike, observed: ObservableSession | und
  * The model that produced a row's work: a serving fallback first, then the
  * exact model progress or history resolved, then the live session's model.
  */
-function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | undefined, short?: ShortModelSlugs): HubModel | undefined {
+function servedHubModel(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): HubModel | undefined {
 	const { fallback, resolved } = servedSelector(ref, observed);
 	const liveLevel = ref.session?.thinkingLevel;
 	if (fallback) return selectorModel(fallback, true, liveLevel, short);
@@ -179,7 +194,12 @@ function servedHubModel(ref: AgentRecordLike, observed: ObservableSession | unde
 export function formatMetricDuration(metrics: AgentMetrics): string | undefined {
 	const ms = Number.isFinite(metrics.durationMs) ? metrics.durationMs : 0;
 	if (ms <= 0) return undefined;
-	const kind = metrics.durationKind === "active" ? t("overlays.agent_hub_renderer.active_duration") : metrics.durationKind === "span" ? "span" : "duration";
+	const kind =
+		metrics.durationKind === "active"
+			? t("overlays.agent_hub_renderer.active_duration")
+			: metrics.durationKind === "span"
+				? "span"
+				: "duration";
 	return `${formatDuration(ms)} ${kind}`;
 }
 
