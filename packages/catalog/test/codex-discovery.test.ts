@@ -294,7 +294,7 @@ describe("Codex model discovery", () => {
 		}
 	});
 
-	it("applies GPT-6 / GPT-6.1 / GPT-6.2 pricing to discovered plain and worker routes", async () => {
+	it("applies GPT-6 / GPT-6.1 / GPT-6.2 / GPT-6.3 pricing to discovered plain and worker routes", async () => {
 		const fetchFn: typeof fetch = Object.assign(
 			async () =>
 				Response.json({
@@ -311,6 +311,8 @@ describe("Codex model discovery", () => {
 						"gpt-6.2-astra-wm",
 						"gpt-6.2-sol",
 						"gpt-6.2-sol-wm",
+						"gpt-6.3-astra",
+						"gpt-6.3-astra-wm",
 					].map(slug => ({
 						slug,
 						display_name: slug,
@@ -341,10 +343,16 @@ describe("Codex model discovery", () => {
 			"gpt-6.2-astra-wm",
 			"gpt-6.2-sol",
 			"gpt-6.2-sol-wm",
+			"gpt-6.3-astra",
+			"gpt-6.3-astra-wm",
 		]);
 		// GPT-6.1 Sol ships Ultrafast at Codex's 8x included-usage rate and GPT-6.2
-		// at 6x with Fast at 2x; GPT-6.1 Terra, GPT-6 Sol, and Luna have only Fast and Flex.
+		// at 6x with Fast at 2x; GPT-6.3 Astra has Fast at 2x and no Ultrafast; GPT-6.1 Terra, GPT-6 Sol, and Luna have only Fast and Flex.
 		const expected: Record<string, { cost: Model["cost"]; serviceTierCost: Model["serviceTierCost"] }> = {
+			"gpt-6.3-astra": {
+				cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
+				serviceTierCost: { flex: 0.5, priority: 2 },
+			},
 			"gpt-6.2-astra": {
 				cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 0 },
 				serviceTierCost: { flex: 0.5, priority: 2, ultrafast: 6 },

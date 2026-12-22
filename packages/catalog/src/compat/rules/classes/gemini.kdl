@@ -140,7 +140,7 @@ class "gemini" {
 	// https://aistudio.google.com/docs/pricing
 	// https://cloud.google.com/vertex-ai/generative-ai/pricing
 	// https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-carbon-now-available/
-	on "google" "google-vertex" "google-antigravity" {
+	on "google-vertex" "google-antigravity" {
 		models "gemini-4-argon" "gemini-4-carbon" {
 			cost-patch {
 				input 2
@@ -153,6 +153,62 @@ class "gemini" {
 						input 4
 						output 20
 						cache-read 0.2
+						cache-write 0
+					}
+				}
+			}
+		}
+	}
+	// From 2027-01-12 the Gemini API bills Gemini 4 cache writes at 1.25x the
+	// base input rate, with the cache-read discount unchanged; Vertex's price
+	// page lists no cache-write rate for Argon or Carbon.
+	// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+	// https://cloud.google.com/model-garden/pricing
+	on "google" {
+		models "gemini-4-argon" "gemini-4-carbon" {
+			cost-patch {
+				input 2
+				output 10
+				cache-read 0.1
+				cache-write 0
+				effective-rates {
+					list-price {
+						effective-from "2026-12-01T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 0
+					}
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 5
+					}
+				}
+			}
+		}
+	}
+
+	// Gemini 3.6, 3.7 and 3.8 Flash bill an introductory $0.75/$3.75, $0.075
+	// cached, through 2026-12-31 and twice that from 2027-01-01. stencil.so
+	// already reports the later price, so both cards are pinned.
+	// https://aistudio.google.com/docs/pricing
+	// https://cloud.google.com/vertex-ai/generative-ai/pricing
+	on "google" "google-vertex" {
+		models "gemini-3.6-flash" "gemini-3.7-flash" "gemini-3.8-flash" "gemini-flash-latest" {
+			cost-patch {
+				input 0.75
+				output 3.75
+				cache-read 0.075
+				cache-write 0
+				effective-rates {
+					list-price {
+						effective-from "2027-01-01T08:00:00Z"
+						input 1.5
+						output 7.5
+						cache-read 0.15
 						cache-write 0
 					}
 				}
@@ -177,15 +233,48 @@ class "gemini" {
 
 	// Gemini 4 Neon: $3/$15, cache read $0.15 on the paid Gemini API tier;
 	// Antigravity discovery reports $0, so the collapsed row is pinned to the
-	// same card.
+	// same card. Both price pages list its cache write at $3.75 (1.25x input)
+	// from 2027-01-12.
 	// https://aistudio.google.com/docs/pricing
-	on "google" "google-antigravity" {
+	// https://cloud.google.com/model-garden/pricing
+	on "google-antigravity" {
 		models "gemini-4-neon" {
 			cost-patch {
 				input 3
 				output 15
 				cache-read 0.15
 				cache-write 0
+			}
+		}
+	}
+	on "google" "google-vertex" {
+		models "gemini-4-neon" {
+			cost-patch {
+				input 3
+				output 15
+				cache-read 0.15
+				cache-write 0
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 3.75
+					}
+				}
+			}
+		}
+	}
+
+	// Gemini 4 Hydrogen: only the dated write leg is pinned; its base price
+	// tracks upstream. Both price pages list paid cache writes from 2027-01-12.
+	on "google" "google-vertex" {
+		models "gemini-4-hydrogen" {
+			cost-patch {
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 1.875
+					}
+				}
 			}
 		}
 	}
