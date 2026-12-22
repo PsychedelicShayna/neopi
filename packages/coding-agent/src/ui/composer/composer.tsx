@@ -507,10 +507,6 @@ export class Composer {
 	readonly #entries: HistoryEntry[] = [];
 	#historyIndex = -1;
 	#historyDraft: StashedDraft | null = null;
-	/** Vim's `k`/`j` are stepping through history, at this entry (kept across edits to it, unlike {@link #historyIndex}). */
-	#vimBrowse: { at: number; document: AtomDocument } | null = null;
-	/** Edits made to entries `k` recalled, by index, kept (as zsh keeps them) until the prompt is sent. */
-	readonly #vimEdits = new Map<number, DraftState>();
 	#persistHistory: ((text: string) => void) | undefined;
 	/** The last submission handed to the app's {@link onSubmit}: its recall entry waits for {@link addToHistory}. */
 	#submitted:
@@ -672,7 +668,6 @@ export class Composer {
 			lineBoundary: up => {
 				if (up && this.#historyIndex === -1 && this.#caretRow().row === 0) this.onUpFromTop?.();
 			},
-			historyStep: (older, count) => this.#vimHistoryStep(older, count),
 			historySearch: () => this.onHistorySearch?.(),
 			// `:` starts a slash command only where there is a completion source to list the commands.
 			get commandLine() {
@@ -736,8 +731,6 @@ export class Composer {
 			return;
 		}
 		this.#recalledState = false;
-		this.#vimBrowse = null;
-		this.#vimEdits.clear();
 		batch(() => {
 			if (images) this.#resetDraft();
 			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
@@ -1581,37 +1574,6 @@ export class Composer {
 		this.#afterEdit("/", false);
 	}
 
-	/**
-	 * Vim's `k`/`j` past the first or last line: `count` prompts older or newer, as zsh's vi mode. An
-	 * older prompt opens on its last line and a newer one on its first, so further `k`/`j` walk
-	 * through it; stepping newer past the newest brings back the draft the first `k` left, with its
-	 * attachments and undo history. `k` off the draft's top first offers the keys to what waits above
-	 * ({@link onUpFromTop}). An edit to a recalled prompt is kept for when the steps come back to it.
-	 */
-	#vimHistoryStep(older: boolean, count: number): void {
-		const browse = this.#vimBrowse;
-		if (browse === null && older && this.#historyIndex === -1 && this.onUpFromTop?.()) return;
-		if (browse !== null) {
-			if (browse.document !== this.#document.peek()) this.#vimEdits.set(browse.at, this.#draftState());
-			this.#historyIndex = browse.at;
-		} else if (this.#historyIndex === -1 && !older) return;
-		const from = this.#historyIndex;
-		const to = older ? Math.min(from + count, this.#entries.length - 1) : Math.max(from - count, -1);
-		if (to === from) return;
-		this.#recall(to, older ? "up" : "down");
-		if (to === -1) this.#vimBrowse = null;
-		else {
-			const edited = this.#vimEdits.get(to);
-			if (edited) this.#restoreState(edited, edited.document.text.length);
-			this.#vimBrowse = { at: to, document: this.#document.peek() };
-		}
-		const text = this.#text();
-		const lineAt = older ? text.lastIndexOf("\n") + 1 : 0;
-		const lineEnd = older ? text.length : text.indexOf("\n") === -1 ? text.length : text.indexOf("\n");
-		const indent = /^[ \t]*/.exec(text.slice(lineAt, lineEnd))?.[0].length ?? 0;
-		this.setCursor(lineAt + indent);
-	}
-
 	/** Items the completion popup lists before it scrolls. */
 	setAutocompleteMaxVisible(rows: number): void {
 		this.#autocompleteMaxVisible.set(rows);
@@ -2176,8 +2138,6 @@ export class Composer {
 		this.#typingAt = -1;
 		this.#historyIndex = -1;
 		this.#historyDraft = null;
-		this.#vimBrowse = null;
-		this.#vimEdits.clear();
 		this.#closeCompletion();
 		this.#revision++;
 		this.#recalledState = false;

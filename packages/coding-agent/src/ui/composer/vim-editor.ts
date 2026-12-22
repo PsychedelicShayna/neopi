@@ -169,12 +169,11 @@ export interface VimEditorHost {
 	snapshotMedia?(document: AtomDocument): VimSnapshot["media"];
 	clipboardDocument?(payload: ComposerClipboard): AtomDocument;
 	clipboardSlice?(document: AtomDocument, from: number, to: number): ComposerClipboard;
-	/** `k`/`j` (and `-`/`+`) with no line left above or below: step `count` prompts older or newer. */
-	historyStep?(older: boolean, count: number): void;
 	/** `/` and `?`: open the prompt-history search. */
 	historySearch?(): void;
 	/** `:` on an empty prompt: start a slash command (type `/` so the command menu opens); without it `:` does nothing. */
 	commandLine?(): void;
+	/** A movement beyond a field may focus a neighboring control, never recall prompt history. */
 	lineBoundary?(up: boolean): void;
 	/**
 	 * Every yank, and anything stored into `"+`/`"*` (`register`), for the system clipboard;

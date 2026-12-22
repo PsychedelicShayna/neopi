@@ -706,7 +706,94 @@ describe("composer Vim mode", () => {
 	});
 
 	describe("prompt history and host keys", () => {
-		it("k past the first line steps back through prompt history, and j past the last returns to the draft", () => {
+		it("keeps Normal motions, arrows and operators inside the draft, including counted motions", () => {
+			const editor = withHistory("current draft", "older one\nolder two", "newest");
+			for (const keys of ["k", "2k", "-", "+", "j", "2j", "dk", UP, DOWN]) check(editor, [keys, "current draft"]);
+		});
+
+		it("k off the top hands the keys to what waits above, and never falls through to history", () => {
+			const editor = withHistory("current draft", "an older prompt");
+			let offered = 0;
+			editor.onUpFromTop = () => ++offered > 0;
+			check(editor, ["k", "current draft"]);
+			expect(offered).toBe(1);
+			editor.onUpFromTop = () => false;
+			check(editor, ["k", "current draft"]);
+		});
+
+		it.each([UP, "k"])("hands standalone %j to an ask only on the first visual row", key => {
+			const editor = vimEditor("abcdefghij ".repeat(8), { cursorToStart: false });
+			let handoffs = 0;
+			editor.onUpFromTop = () => ++handoffs > 0;
+			editor.render(30);
+			editor.handleInput(ESC);
+			editor.handleInput(key);
+			expect(handoffs).toBe(0);
+			editor.handleInput("0");
+			editor.handleInput(key);
+			expect(handoffs).toBe(1);
+		});
+
+		it("keeps counts and operators in Vim rather than handing Up to an ask", () => {
+			const editor = vimEditor("first\nsecond");
+			let handoffs = 0;
+			editor.onUpFromTop = () => ++handoffs > 0;
+			for (const key of ["2", "k", "2", UP, "dk", "d", UP, "y", "k"]) editor.handleInput(key);
+			expect(handoffs).toBe(0);
+			editor.handleInput("k");
+			expect(handoffs).toBe(1);
+		});
+
+		it("offers no handoff while Normal mode is on a prompt Insert mode recalled", () => {
+			const editor = vimEditor("");
+			editor.addToHistory("earlier prompt");
+			editor.handleInput("i");
+			editor.handleInput(UP);
+			expect(editor.getText()).toBe("earlier prompt");
+			editor.handleInput(ESC);
+			let handoffs = 0;
+			editor.onUpFromTop = () => ++handoffs > 0;
+			editor.handleInput(UP);
+			editor.handleInput("k");
+			expect(handoffs).toBe(0);
+		});
+
+		it("keeps the live paste payload distinct from a remembered draft during Normal motions", () => {
+			const editor = new VimComposer();
+			const older = Array.from({ length: 20 }, (_, i) => `older ${i}`).join("\n");
+			const live = Array.from({ length: 20 }, (_, i) => `live ${i}`).join("\n");
+			editor.handleInput(`\x1b[200~${older}\x1b[201~`);
+			editor.rememberDraft();
+			editor.handleInput(`\x1b[200~${live}\x1b[201~`);
+			editor.setVimMode(true);
+			press(editor, "<Esc>k");
+			expect(editor.getExpandedText()).toBe(`${live} `);
+			editor.handleInput("j");
+			expect(editor.getExpandedText()).toBe(`${live} `);
+		});
+
+		it("edits, undoes and redoes only the live draft after blocked history motions", () => {
+			check(withHistory("my long draft", "previous prompt"), [
+				"k",
+				"my long draft",
+				"0x",
+				"y long draft",
+				"jk",
+				"y long draft",
+				"u",
+				"my long draft",
+			]);
+			const typed = new VimComposer();
+			typed.addToHistory("an older prompt");
+			typed.setVimMode(true);
+			check(typed, ["abc<Esc>xx", "a", "k", "a", "j", "a"]);
+			expect(walk(typed, "u")).toEqual(["ab", "abc", ""]);
+			expect(walk(typed, CTRL_R)).toEqual(["abc", "ab", "a"]);
+		});
+
+		// The skipped cases are v19.8.6's: there k and j leave the draft for prompt history. NeoPi keeps
+		// Normal mode inside the draft; history is Insert's arrows on an empty draft, and / or ?.
+		it.skip("k past the first line steps back through prompt history, and j past the last returns to the draft", () => {
 			const editor = withHistory("current draft", "older one\nolder two", "newest");
 			check(editor, ["k", "newest", "k", "older one\nolder two"]);
 			// The older entry opens on its last line, so the next k walks up through it first.
@@ -717,11 +804,11 @@ describe("composer Vim mode", () => {
 			check(editor, ["jjj", "current draft", "dk", "current draft"]);
 		});
 
-		it("arrow keys in normal mode are k and j, history steps included", () => {
+		it.skip("arrow keys in normal mode are k and j, history steps included", () => {
 			check(withHistory("current draft", "an older prompt"), [UP, "an older prompt", DOWN, "current draft"]);
 		});
 
-		it("k off the top of the draft first hands the keys to what waits above, as Up does in Insert mode", () => {
+		it.skip("k off the top of the draft first hands the keys to what waits above, as Up does in Insert mode", () => {
 			const editor = withHistory("current draft", "an older prompt");
 			let offered = 0;
 			editor.onUpFromTop = () => ++offered > 0;
@@ -733,7 +820,7 @@ describe("composer Vim mode", () => {
 		});
 
 		// Back up to the recalled prompt: the edit made there is still there, as in zsh.
-		it("editing a prompt k recalled keeps the draft reachable with j, and keeps the edit for the next k", () => {
+		it.skip("editing a prompt k recalled keeps the draft reachable with j, and keeps the edit for the next k", () => {
 			check(withHistory("my long draft", "previous prompt"), [
 				"kx",
 				"revious prompt",
@@ -744,7 +831,7 @@ describe("composer Vim mode", () => {
 			]);
 		});
 
-		it("k then j through a remembered draft brings the live draft back with its paste payloads", () => {
+		it.skip("k then j through a remembered draft brings the live draft back with its paste payloads", () => {
 			const editor = new VimComposer();
 			const older = Array.from({ length: 20 }, (_, i) => `older ${i}`).join("\n");
 			const live = Array.from({ length: 20 }, (_, i) => `live ${i}`).join("\n");
@@ -760,7 +847,7 @@ describe("composer Vim mode", () => {
 			expect(editor.getExpandedText()).toBe(`${live} `);
 		});
 
-		it("a k/j round trip keeps every step of the typed draft's undo and redo history", () => {
+		it.skip("a k/j round trip keeps every step of the typed draft's undo and redo history", () => {
 			const editor = new VimComposer();
 			editor.addToHistory("an older prompt");
 			editor.setVimMode(true);
@@ -810,10 +897,18 @@ describe("composer Vim mode with attachments", () => {
 		editor.rememberDraft();
 		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
 		editor.composer.setRichText(["look at this ", { type: "image", n: 1 }], [image]);
-		check(editor, ["<Esc>k", "an older draft"]);
+		const live = `look at this ${formatAtomChip({ type: "image", n: 1 }).label}`;
+		check(editor, ["<Esc>k", live, "j", live]);
+		expect(editor.composer.pendingImages).toEqual([image]);
+		// Insert history starts on an empty draft. Put aside the image-bearing draft first.
+		editor.handleInput("I");
+		editor.rememberDraft();
+		check(editor, [UP, live]);
+		expect(editor.composer.pendingImages).toEqual([image]);
+		check(editor, [UP, "an older draft"]);
 		// The recalled draft had no image; the live one's must not show on it.
 		expect(editor.composer.pendingImages).toEqual([]);
-		check(editor, ["j", `look at this ${formatAtomChip({ type: "image", n: 1 }).label}`]);
+		check(editor, [DOWN, live]);
 		expect(editor.composer.pendingImages).toEqual([image]);
 	});
 
