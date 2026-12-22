@@ -42,6 +42,7 @@ const routes: Readonly<Record<string, FocusedCommandRoute>> = Object.fromEntries
 		"effort",
 		"export",
 		"fast",
+		"ultrafast",
 		"model",
 		"notice",
 		"retry",

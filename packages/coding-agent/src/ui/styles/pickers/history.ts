@@ -2,14 +2,14 @@
  * The history search's terminal look (`term.look = "omp.history"`): a framed
  * sheet with the query field, the prompts (whole prompt on one row, query
  * words marked, age flush right; the selected row bold on the selection
- * band) and the key hints, set apart by blank rows.
+ * band) and the key hints, set apart by blank rows. The list keeps the
+ * tallest height it has had since the sheet opened, so a query that narrows
+ * the results never moves the screen around the sheet.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, Hit, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
-	boxBottom,
-	boxRow,
-	boxTop,
+	boxedSheet,
 	definePickerLook,
 	type PickerTerm,
 	pickerEntries,
@@ -17,13 +17,15 @@ import {
 	pointer,
 	scrollbar,
 	scrollWindow,
-	sheetHit,
 } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { keyLabel } from "../../keys/hints";
 import { bindingGlyph, selectNavGlyphs } from "../panels/common";
 import { caretField, highlightRanges, keyHintRows, tokenHits } from "./common";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** The look's term facts. */
 export type HistoryLookTerm = PickerTerm & {
@@ -42,18 +44,16 @@ export type HistoryLookTerm = PickerTerm & {
 	readonly searched: boolean;
 };
 
+/** Node state: the most list rows the sheet has drawn. */
+const TALLEST = "tallest";
+
 /** The key hints, in the user's bindings. */
-function hints(editing: boolean): (readonly [string, string])[] {
-	if (editing) return [
-		[bindingGlyph("tui.select.confirm", "enter"), t("overlays.history_search.history_search_search")],
-		[bindingGlyph("tui.select.cancel", "escape"), t("overlays.history_search.history_search_back_to_list")],
-	];
+function hints(theme: Theme): (readonly [string, string])[] {
 	return [
-		[selectNavGlyphs(), t("overlays.native_hint.navigate")],
-		[bindingGlyph("tui.select.search", "/"), t("overlays.history_search.history_search_search")],
-		[bindingGlyph("tui.select.confirm", "enter"), t("tui.ask.hint.select")],
-		["⌦", t("overlays.history_search.history_search_delete_entry")],
-		[bindingGlyph("tui.select.cancel", "escape"), t("tui.picker.close")],
+		[selectNavGlyphs(theme), "navigate"],
+		[bindingGlyph("tui.select.confirm", "enter", theme), "select"],
+		[keyLabel(theme, "delete"), "delete at end"],
+		[bindingGlyph("tui.select.cancel", "escape", theme), "cancel"],
 	];
 }
 
@@ -69,11 +69,12 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 	const body: string[] = ["", field, term.error ? theme.style("error", term.error) : ""];
 	const hits: Hit[] = [];
 	const entries = pickerEntries(props);
+	const listTop = body.length;
+	const visible = pickerPage(node);
 	if (entries.length === 0) {
 		const message = t(term.searched ? "overlays.history_search.history_search_no_matches" : "overlays.history_search.history_search_empty");
 		body.push(theme.style("muted", `  ${theme.symbols.symbol("status.info")} ${message}`));
 	} else {
-		const visible = pickerPage(node);
 		const selectedIndex = entries.findIndex(entry => entry.kind === "item" && entry.item.id === props.selected);
 		const start = term.top === undefined ? scrollWindow(entries.length, selectedIndex, visible).start
 			: Math.min(term.top, Math.max(0, entries.length - visible));
@@ -103,13 +104,12 @@ function paintHistory(node: UiNode, cx: PaintContext): Block {
 			body.push(bar ? `${padTo(line, rowWidth)}${bar[i - start]}` : line);
 		}
 	}
-	body.push("", ...keyHintRows(theme, hints(term.editing), inner), "");
-	const rows = [
-		boxTop(theme, width, term.title),
-		...body.map(row => boxRow(theme, width, row)),
-		boxBottom(theme, width),
-	];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	const tallest = nodeState(node, TALLEST, () => 0);
+	const drawn = body.length - listTop;
+	if (drawn > tallest.peek()) tallest.set(drawn);
+	for (let row = drawn; row < tallest.peek(); row++) body.push("");
+	body.push("", ...keyHintRows(theme, hints(theme), inner), "");
+	return boxedSheet(node, theme, width, term.title, body, hits);
 }
 
 definePickerLook("omp.history", paintHistory);

@@ -5,7 +5,7 @@ import { isEnoent, isEnotdir, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import * as sessionListing from "../session/session-listing";
 import { githubRepoSlugEquals, repoFromRemoteUrl } from "../tools/gh-common";
-import { getRemoteUrls } from "../tools/gh-pr-checkout";
+import { listRemoteUrls } from "../tools/gh-pr-checkout";
 import { expandTilde } from "../tools/path-utils";
 import { renderError, throwIfAborted } from "../tools/tool-errors";
 import { github } from "../utils/github";
@@ -101,7 +101,7 @@ async function readLocalCheckout(
 	let pending = byRoot.get(root);
 	if (!pending) {
 		pending = (async () => {
-			const remotes = await getRemoteUrls(root, signal);
+			const remotes = await listRemoteUrls(repository, signal);
 			throwIfAborted(signal);
 			const repo = primaryRemoteRepo(remotes, root, warn);
 			return { path: root, linkedWorktree: Boolean(repository.linkedWorktree()), repo };
@@ -298,7 +298,7 @@ export async function verifyIssueCheckout(
 		throwIfAborted(signal);
 		const repository = vcs.git(checkoutPath);
 		if (!repository || (await fs.realpath(repository.info().repoRoot)) !== checkoutPath) return false;
-		const remotes = await getRemoteUrls(checkoutPath, signal);
+		const remotes = await listRemoteUrls(repository, signal);
 		throwIfAborted(signal);
 		return githubRepoSlugEquals(
 			primaryRemoteRepo(remotes, checkoutPath, message => logger.warn(message)),

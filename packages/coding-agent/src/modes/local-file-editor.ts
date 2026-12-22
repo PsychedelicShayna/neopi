@@ -1,20 +1,16 @@
 import * as fs from "node:fs/promises";
 import { disambiguateDisplayLabels, shortenPath } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
-import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { errorMessage, formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
 import { getEditorCommand, openEditorOnPath } from "../utils/external-editor";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { InteractiveModeContext } from "./types";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 const PICKER_TITLE = "Open local:// file in external editor";
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /** Error text safe for the UI: strips ANSI/C0 bytes and tabs, shortens home paths. */
 function showErrorMessage(error: unknown): string {
@@ -94,6 +90,8 @@ async function pickLocalFile(
 	const choice = await ctx.showHookSelector(
 		PICKER_TITLE + uiProvenanceSuffix("features", "local-file-picker"),
 		files.map((file, i) => ({ label: displayLabels[i]!, description: formatBytes(file.size) })),
+		undefined,
+		{ kind: "user" },
 	);
 	if (!choice) return undefined;
 	const chosenIndex = displayLabels.indexOf(choice);

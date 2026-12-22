@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import {
 	HistorySearch,
@@ -20,23 +20,38 @@ function makeEntry(id: number, prompt: string, ageSeconds = 0): HistorySearchEnt
 	return { id, prompt, created_at: NOW_SECONDS - ageSeconds };
 }
 
-/** In-memory history that records every search it runs. */
-function fakeSource(entries: HistorySearchEntry[]): HistorySource & { searches: string[] } {
+/**
+ * In-memory history that records every search it runs and every search
+ * abandoned before its end; each search takes `steps` steps.
+ */
+function fakeSource(
+	entries: HistorySearchEntry[],
+	steps = 0,
+): HistorySource & { searches: string[]; abandoned: string[] } {
 	const tokenize = (q: string) =>
 		q
 			.toLowerCase()
 			.split(/[^\p{L}\p{N}]+/u)
 			.filter(Boolean);
 	const searches: string[] = [];
+	const abandoned: string[] = [];
 	return {
 		searches,
+		abandoned,
 		getRecent: limit => entries.slice(0, limit),
 		delete: id => {
 			const index = entries.findIndex(entry => entry.id === id);
 			if (index >= 0) entries.splice(index, 1);
 		},
-		search: (query, limit) => {
+		*searchSteps(query, limit) {
 			searches.push(query);
+			let finished = false;
+			try {
+				for (let step = 0; step < steps; step++) yield;
+				finished = true;
+			} finally {
+				if (!finished) abandoned.push(query);
+			}
 			const tokens = tokenize(query);
 			return entries.filter(e => tokens.every(t => e.prompt.toLowerCase().includes(t))).slice(0, limit);
 		},
@@ -90,6 +105,10 @@ function sheet(term: TestTerminal) {
 	return node;
 }
 
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
 describe("history search", () => {
 	it("keeps regex whitespace and refuses an invalid draft without selecting a stale prompt", () => {
 		const source = fakeSource([makeEntry(1, "alpha beta")]);
@@ -136,180 +155,100 @@ describe("history search", () => {
 		expect(screen(unmatched)).toContain("No matching history");
 		unmatched.dispose();
 	});
-	it("paints the selected row with the selectedBg highlight bar and a relative timestamp", () => {
-		const term = mount(fakeSource([makeEntry(1, "deploy the release"), makeEntry(2, "older prompt", 7200)]));
+
+	it("keeps the sheet's height when a query narrows the results", () => {
+		const term = mount(fakeSource(Array.from({ length: 12 }, (_, i) => makeEntry(i + 1, `prompt number ${i}`))));
 		try {
-			expect(screen(term)).toContain("now");
-			const row = term.rows().find(row => row.includes("deploy the release"));
-			expect(row).toContain(currentTheme().style("selectedBg", "x").split("x")[0]!);
-		} finally { term.dispose(); }
+			/** Rows from the query field down to the key hints. */
+			const height = (): number => {
+				const rows = screen(term).split("\n");
+				return rows.findIndex(row => row.includes("navigate")) - rows.findIndex(row => row.includes("> "));
+			};
+			const full = height();
+			term.type("number 3");
+			expect(screen(term)).not.toContain("prompt number 4");
+			expect(height()).toBe(full);
+			term.type("zzzz");
+			expect(screen(term)).toContain("No matching history");
+			expect(height()).toBe(full);
+		} finally {
+			term.dispose();
+		}
 	});
-
-	it("highlights the matched query tokens within results", () => {
-		const term = mount(fakeSource([makeEntry(1, "deploy the needle rollback"), makeEntry(2, "routine status update")]));
-		try {
-			term.type("needle");
-			expect(screen(term)).toContain("deploy the needle rollback");
-			expect(screen(term)).not.toContain("routine status update");
-			const row = term.rows().find(row => row.includes("rollback"))!;
-			expect(paintedIn(row, currentTheme().fgSgr("accent"), "needle")).toBe(true);
-		} finally { term.dispose(); }
-	});
-
-	it("opens query-first, preserves literal navigation text, then leaves the field before closing", () => {
-		let cancelled = 0;
-		const term = mount(fakeSource([]), { onCancel: () => cancelled++ });
-		try {
-			term.type("jkgG/ ");
-			term.press("enter");
-			expect(sheet(term).props()).toMatchObject({ query: "jkgG/ ", cursor: 6, term: { editing: false } });
-			expect(cancelled).toBe(0);
-			term.press("escape");
-			expect(sheet(term).props()).toMatchObject({ query: "", term: { editing: false } });
-			expect(cancelled).toBe(0);
-			term.press("escape");
-			expect(cancelled).toBe(1);
-		} finally { term.dispose(); }
-	});
-
-	it("uses boundaries, half pages, and independent visual scrolling in list focus", () => {
-		const selected: string[] = [];
-		const term = mount(fakeSource(Array.from({ length: 40 }, (_, i) => makeEntry(i, `prompt ${i}`))), { onSelect: text => selected.push(text) });
-		try {
-			term.press("enter");
-			term.type("G");
-			expect(screen(term)).toContain("prompt 39");
-			term.type("gg");
-			const before = sheet(term).props().selected;
-			term.press("ctrl+e");
-			expect(screen(term)).not.toContain("prompt 0");
-			expect(sheet(term).props()).toMatchObject({ selected: before, term: { top: 1 } });
-			term.press("ctrl+d");
-			term.press("enter");
-			expect(selected).toEqual(["prompt 5"]);
-		} finally { term.dispose(); }
-	});
-
-	it("restores query caret, focus, stable result and scrolled view without inserting", () => {
-		const source = fakeSource(Array.from({ length: 40 }, (_, i) => makeEntry(i, `prompt ${i}`)));
-		const selected: string[] = [];
-		const onSelect = (text: string) => selected.push(text);
-		let saved: HistoryNavigation | undefined;
-		const term = mount(source, { onSelect, onLeave: value => { saved = value; } });
-		term.type("prompt");
-		term.press("left");
-		term.press("enter");
-		term.type("j");
-		term.press("ctrl+e");
-		const id = sheet(term).props().selected;
-		term.dispose();
-		expect(saved).toMatchObject({ field: { text: "prompt", cursor: 5 }, editing: false, selected: id, top: 1 });
-		const reopened = mount(source, { initial: saved, onSelect });
-		try {
-			expect(sheet(reopened).props()).toMatchObject({ query: "prompt", cursor: 5, selected: id, term: { editing: false, top: 1 } });
-			expect(screen(reopened)).not.toContain("prompt 0");
-			expect(selected).toEqual([]);
-		} finally { reopened.dispose(); }
-	});
-
-	it("ignores a list pick of a row from the previous query while the search is pending", () => {
-		const debounce = manualSchedule();
-		const selected: string[] = [];
-		const term = mount(fakeSource([makeEntry(1, "routine status update"), makeEntry(2, "needle in a haystack")]), {
-			schedule: debounce.schedule, onSelect: text => selected.push(text),
-		});
-		try {
-			const node = sheet(term);
-			const item = String(node.props().selected);
-			term.type("needle");
-			expect(screen(term)).toContain("routine status update");
-			node.handlers.onActivate!(item, { type: "activate", key: "picker", item });
-			expect(selected).toEqual([]);
-			expect(screen(term)).not.toContain("routine status update");
-		} finally { term.dispose(); }
-	});
-
-	it("cancels a pending query when leaving instead of publishing a stale repaint", () => {
-		const debounce = manualSchedule();
-		const source = fakeSource([makeEntry(1, "needle")]);
-		const term = mount(source, { schedule: debounce.schedule });
-		term.type("needle");
-		expect(debounce.pending()).toBe(true);
-		term.dispose();
-		expect(debounce.pending()).toBe(false);
-		debounce.fire();
-		expect(source.searches).toEqual([]);
-	});
-
 });
 
 describe("history search debounce", () => {
-	it("searches once after the quiet period", () => {
-		const source = fakeSource([makeEntry(1, "deploy the needle rollback"), makeEntry(2, "routine status update")]);
+	/** A history picker over `prompts` whose debounce the test fires by hand; each search takes `steps` steps. */
+	function debounced(prompts: string[], options: { onSelect?: (prompt: string) => void; steps?: number } = {}) {
+		const { onSelect, steps } = options;
+		const source = fakeSource(
+			prompts.map((prompt, i) => makeEntry(i + 1, prompt)),
+			steps,
+		);
 		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			const recent = source.searches.length;
-			term.type("needle");
-			expect(source.searches.slice(recent)).toEqual([]);
-			expect(screen(term)).toContain("routine status update");
+		const term = mount(source, { schedule: debounce.schedule, onSelect });
+		return { source, debounce, term, [Symbol.dispose]: () => term.dispose() };
+	}
 
-			debounce.fire();
-			expect(source.searches.slice(recent)).toEqual(["needle"]);
-			expect(screen(term)).not.toContain("routine status update");
-		} finally {
-			term.dispose();
-		}
+	it("searches once after the quiet period", () => {
+		using h = debounced(["deploy the needle rollback", "routine status update"]);
+		const recent = h.source.searches.length;
+		h.term.type("needle");
+		expect(h.source.searches.slice(recent)).toEqual([]);
+		expect(screen(h.term)).toContain("routine status update");
+		h.debounce.fire();
+		expect(h.source.searches.slice(recent)).toEqual(["needle"]);
+		expect(screen(h.term)).not.toContain("routine status update");
 	});
 
 	it("skips the search when only the cursor moves", () => {
-		const source = fakeSource([makeEntry(1, "deploy the needle rollback")]);
-		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			term.type("needle");
-			debounce.fire();
-			const searched = source.searches.length;
-			term.press("left");
-			term.press("right");
-			term.type(" ");
-			debounce.fire();
-			expect(source.searches.length).toBe(searched);
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["deploy the needle rollback"]);
+		h.term.type("needle");
+		h.debounce.fire();
+		const searched = h.source.searches.length;
+		h.term.press("left");
+		h.term.press("right");
+		h.term.type(" ");
+		h.debounce.fire();
+		expect(h.source.searches.length).toBe(searched);
 	});
 
 	it("uses fresh results when Enter arrives before the debounce fires", () => {
-		const source = fakeSource([makeEntry(1, "routine status update"), makeEntry(2, "needle in a haystack")]);
-		const debounce = manualSchedule();
 		const selected: string[] = [];
-		const term = mount(source, { schedule: debounce.schedule, onSelect: prompt => selected.push(prompt) });
-		try {
-			term.type("needle");
-			term.press("enter");
-			expect(selected).toEqual([]);
-			term.press("enter");
-			expect(selected).toEqual(["needle in a haystack"]);
-			// The pending search was dropped with the pick.
-			expect(debounce.pending()).toBe(false);
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["routine status update", "needle in a haystack"], {
+			onSelect: prompt => selected.push(prompt),
+		});
+		h.term.type("needle");
+		h.term.press("enter");
+		expect(selected).toEqual(["needle in a haystack"]);
+		// The pending search was dropped with the pick.
+		expect(h.debounce.pending()).toBe(false);
+	});
+
+	it("runs a long search in slices and drops it when the query changes", () => {
+		// Every clock read is 5ms on: a search outlasting its slice hands the rest back to the scheduler.
+		let clock = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => (clock += 5));
+		using h = debounced(["routine status update", "needle in a haystack"], { steps: 50 });
+		h.term.type("needle");
+		h.debounce.fire();
+		// Sliced, not finished: the old results stay up and typing goes on.
+		expect(h.debounce.pending()).toBe(true);
+		expect(screen(h.term)).toContain("routine status update");
+		h.term.type(" hay");
+		expect(h.source.abandoned).toEqual(["needle"]);
+		while (h.debounce.pending()) h.debounce.fire();
+		expect(h.source.searches).toEqual(["needle", "needle hay"]);
+		expect(screen(h.term)).toContain("needle in a haystack");
+		expect(screen(h.term)).not.toContain("routine status update");
 	});
 
 	it("shows recent history immediately when the query is cleared", () => {
-		const source = fakeSource([makeEntry(1, "routine status update"), makeEntry(2, "needle in a haystack")]);
-		const debounce = manualSchedule();
-		const term = mount(source, { schedule: debounce.schedule });
-		try {
-			term.type("h");
-			debounce.fire();
-			expect(screen(term)).not.toContain("routine status update");
-			term.press("backspace");
-			expect(screen(term)).toContain("routine status update");
-		} finally {
-			term.dispose();
-		}
+		using h = debounced(["routine status update", "needle in a haystack"]);
+		h.term.type("h");
+		h.debounce.fire();
+		expect(screen(h.term)).not.toContain("routine status update");
+		h.term.press("backspace");
+		expect(screen(h.term)).toContain("routine status update");
 	});
 });

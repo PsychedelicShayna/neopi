@@ -8,14 +8,18 @@ import { getMCPConfigPath, getProjectDir, logger, sanitizeText } from "@oh-my-pi
 import { readMCPConfigFile } from "../mcp/config-writer";
 import { collectMcpServerNames } from "../modes/controllers/mcp-command-controller";
 import { InternalUrlRouter } from "../internal-urls";
+import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import type { AgentSession } from "../session/agent-session";
 import { expandTilde } from "../tools/path-utils";
-import { parseCommandArgs, splitCommandCompletionArgs } from "../utils/command-args";
+import { splitCommandCompletionArgs } from "../utils/command-args";
 import type { ArgumentValueProvider, SubcommandDef, TuiSlashCommandRuntime } from "./types";
+import { cfgCycleOrder } from "../config/model-settings";
+import { getKnownRoleIds } from "../config/model-roles";
+import { formatModelRoleAlias } from "../config/model-roles";
 
 /** Options shared by the declarative subcommand completers. */
 interface SubcommandCompletionOptions {
@@ -79,11 +83,35 @@ export function completeCurrentArgument(
 	return items instanceof Promise ? items.then(apply) : apply(items);
 }
 
+/** Inline actions only complete reviewed verb names, never an asynchronous argument provider. */
+export function buildVerbCompletions(
+	subcommands: readonly SubcommandDef[],
+	options: SubcommandCompletionOptions = {},
+): (prefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => {
+		const trimmed = argumentPrefix.trimStart();
+		const leading = argumentPrefix.slice(0, argumentPrefix.length - trimmed.length);
+		const lower = trimmed.toLowerCase().replace(/[ \t]+/g, " ");
+		const matches = subcommands
+			.filter(sub => sub.name.startsWith(lower))
+			.map(sub => ({
+				value: `${leading}${sub.name} `,
+				label: sub.name + (options.runtime ? provenanceSuffix(sub.provenance) : ""),
+				description: sub.description,
+				hint: subcommandRemainderHint(sub, lower),
+				submitsCommand: sub.usage === undefined,
+				preserveInputOnSubmit: options.optional === true && lower.length === 0,
+			}));
+		return matches.length > 0 ? matches : null;
+	};
+}
+
 /** Complete a verb (including multiword verbs), then dispatch its active argument slot. */
 export function buildArgumentCompletions(
 	subcommands: readonly SubcommandDef[],
 	options: SubcommandCompletionOptions = {},
 ): (prefix: string, session?: AgentSession) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null> {
+	const completeVerb = buildVerbCompletions(subcommands, options);
 	// Match the longest complete verb before looking at the argument tail.
 	// Nested verbs must win over a shorter verb sharing the same first word.
 	const byLength = [...subcommands]
@@ -114,18 +142,7 @@ export function buildArgumentCompletions(
 				: completeArguments(tail, options.runtime, ...(sub.arguments ?? []));
 			return items instanceof Promise ? items.then(insert) : insert(items);
 		}
-		const lower = trimmed.toLowerCase().replace(/[ \t]+/g, " ");
-		const matches = subcommands
-			.filter(sub => sub.name.startsWith(lower))
-			.map(sub => ({
-				value: `${leading}${sub.name} `,
-				label: sub.name + (options.runtime ? provenanceSuffix(sub.provenance) : ""),
-				description: sub.description,
-				hint: subcommandRemainderHint(sub, lower),
-				submitsCommand: sub.usage === undefined,
-				preserveInputOnSubmit: options.optional === true && lower.length === 0,
-			}));
-		return matches.length > 0 ? matches : null;
+		return completeVerb(argumentPrefix);
 	};
 }
 
@@ -136,13 +153,8 @@ export function ghostHint(rest: string, usage?: string): string | undefined {
 }
 
 /**
- * Build getArgumentCompletions for `/effort <level>`. The static `subcommands`
- * list documents the full vocabulary for ACP clients, but the dropdown must
- * offer only what the active model exposes: suggesting a tier the model lacks
- * (e.g. `xhigh` on a model capped at `high`) would make the handler answer the
- * accepted completion with `Unknown thinking level`. Returns null for a model
- * with no reasoning dial — there is nothing to pick. Reads the viewed session,
- * which `/effort` targets from a focused subagent.
+ * getArgumentCompletions for `/effort <level>`: only the tiers the viewed session's model exposes
+ * (the static `subcommands` list is the full ACP vocabulary), so a completion is never rejected.
  */
 export function buildEffortArgumentCompletions(
 	runtime: TuiSlashCommandRuntime,
@@ -167,53 +179,76 @@ export function buildEffortArgumentCompletions(
 	};
 }
 
-/**
- * Build getInlineHint for `/effort <level>` from the same live list as the
- * dropdown, so the ghost text never completes a tier the active model lacks.
- */
+/** getInlineHint for `/effort <level>` from the same live list as the dropdown. */
 export function buildEffortInlineHint(runtime: TuiSlashCommandRuntime): (argumentText: string) => string | null {
-	return (argumentText: string) => {
-		const prefix = argumentText.trimStart().toLowerCase();
-		if (prefix.length === 0 || prefix.includes(" ")) return null;
-		const match = runtime.ctx.viewSession.getAvailableEffortSelectors().find(level => level.startsWith(prefix));
-		return match && match !== prefix ? match.slice(prefix.length) : null;
+	return argumentText =>
+		buildSubcommandInlineHint(
+			runtime.ctx.viewSession.getAvailableEffortSelectors().map(name => ({ name, description: "" })),
+		)(argumentText);
+}
+
+/** `/compact` modes to offer: `spotlight` only once Spotlight is known to serve the session's Stencil account. */
+function offeredCompactModes(modes: SubcommandDef[], runtime: TuiSlashCommandRuntime): SubcommandDef[] {
+	return runtime.ctx.session.offersSpotlightCompaction() ? modes : modes.filter(mode => mode.name !== "spotlight");
+}
+
+/** getArgumentCompletions for `/compact <mode>`: the {@link offeredCompactModes}. */
+export function buildCompactArgumentCompletions(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => buildVerbCompletions(offeredCompactModes(modes, runtime))(argumentPrefix);
+}
+
+/** getInlineHint for `/compact <mode>` from the same modes as the dropdown. */
+export function buildCompactInlineHint(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentText: string) => string | null {
+	return argumentText => buildSubcommandInlineHint(offeredCompactModes(modes, runtime))(argumentText);
+}
+
+/**
+ * getArgumentCompletions for `/reload` options, each noting whether context changes are held for the
+ * warm prompt cache, so the dropdown shows whether a plain `/reload` would fold anything now.
+ */
+export function buildReloadArgumentCompletions(
+	options: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => {
+		const note = reloadTargetHoldsChange(runtime) ? "changes held to fold" : "nothing held to fold";
+		return buildVerbCompletions(
+			options.map(option => ({ ...option, description: `${option.description} (${note})` })),
+		)(argumentPrefix);
 	};
 }
 
-/** Subcommands that accept names found only in `userConfig.disabledServers`. */
-const MCP_DISABLED_ONLY_ELIGIBLE_SUBCOMMANDS: Readonly<Record<string, true>> = {
-	enable: true,
-	disable: true,
-};
-
 /**
- * Subcommands that accept configured servers whose `enabled` flag is false.
- * `unauth` can clear persisted credentials without connecting; test,
- * reconnect, and reauth explicitly require an enabled server.
+ * /mcp subcommands whose argument is a server name, and which disabled servers they accept:
+ * `disabledOnly` names found only in `userConfig.disabledServers`, `disabledConfig` configured
+ * servers whose `enabled` flag is false (`unauth` clears credentials without connecting; test,
+ * reconnect, and reauth require an enabled server).
  */
-const MCP_DISABLED_CONFIG_ELIGIBLE_SUBCOMMANDS: Readonly<Record<string, true>> = {
-	enable: true,
-	disable: true,
-	unauth: true,
-};
+const MCP_SERVER_NAME_SUBCOMMANDS = {
+	enable: { disabledOnly: true, disabledConfig: true },
+	disable: { disabledOnly: true, disabledConfig: true },
+	unauth: { disabledOnly: false, disabledConfig: true },
+	test: { disabledOnly: false, disabledConfig: false },
+	remove: { disabledOnly: false, disabledConfig: false },
+	reconnect: { disabledOnly: false, disabledConfig: false },
+	reauth: { disabledOnly: false, disabledConfig: false },
+} as const;
 
-/** Names eligible for a specific MCP operation, without starting a server. */
-export function mcpServerArgumentValues(
-	subcommand: "enable" | "disable" | "test" | "remove" | "reconnect" | "reauth" | "unauth",
-): ArgumentValueProvider {
+export function mcpServerArgumentValues(subcommand: keyof typeof MCP_SERVER_NAME_SUBCOMMANDS): ArgumentValueProvider {
 	return async (prefix, runtime) => {
 		if (!runtime) return null;
 		const namePrefix = prefix.toLowerCase();
-		if (subcommand === "remove") return await buildMcpRemoveCompletions(namePrefix);
-
+		if (subcommand === "remove") return buildMcpRemoveCompletions(namePrefix);
+		const { disabledOnly, disabledConfig } = MCP_SERVER_NAME_SUBCOMMANDS[subcommand];
 		let serverNames: string[];
 		try {
-			serverNames = await collectMcpServerNames(
-				runtime.ctx,
-				undefined,
-				MCP_DISABLED_ONLY_ELIGIBLE_SUBCOMMANDS[subcommand] === true,
-				MCP_DISABLED_CONFIG_ELIGIBLE_SUBCOMMANDS[subcommand] === true,
-			);
+			serverNames = await collectMcpServerNames(runtime.ctx, undefined, disabledOnly, disabledConfig);
 		} catch (error) {
 			logger.warn("MCP server-name autocomplete failed to read config", { error });
 			return null;
@@ -226,14 +261,9 @@ export function mcpServerArgumentValues(
 }
 
 /**
- * Build `/mcp remove <name>` completions. Unlike the other server-name
- * subcommands, `#handleRemove` only ever succeeds against a config-file
- * `mcpServers` entry in the target scope (project by default, user with an
- * explicit `--scope user`) — a purely runtime-discovered server has no
- * config entry to remove and always fails with `Server "<name>" not found
- * in <scope> config.`. Completions are therefore restricted to config-file
- * names, and a name that exists only in the user config is completed with
- * `--scope user` appended so the inserted command is directly executable.
+ * Build `/mcp remove <name>` completions. Removal only succeeds against a config-file entry in the
+ * target scope (project by default), so only config-file names complete; a user-only name gets
+ * `--scope user` appended so the inserted command runs as-is.
  */
 async function buildMcpRemoveCompletions(namePrefix: string): Promise<AutocompleteItem[] | null> {
 	const cwd = getProjectDir();
@@ -269,41 +299,67 @@ async function buildMcpRemoveCompletions(namePrefix: string): Promise<Autocomple
 }
 
 /**
- * Build getInlineHint from declarative subcommand definitions.
- * Shows remaining completion + usage as dim ghost text after cursor; an
- * optional subcommand retains an overview of its choices when the list is closed.
+ * Build getInlineHint from declarative subcommand definitions: the remaining name and usage as
+ * ghost text; an optional subcommand lists its choices before anything is typed.
  */
 export function buildSubcommandInlineHint(
 	subcommands: readonly SubcommandDef[],
 	options: SubcommandCompletionOptions = {},
 ): (argumentText: string) => string | null {
 	return (argumentText: string) => {
-		const prefix = argumentText
-			.trimStart()
-			.toLowerCase()
-			.replace(/[ \t]+/g, " ");
-		if (prefix.length === 0) return options.optional ? `[${subcommands.map(sub => sub.name).join("|")}]` : null;
-		const partial = subcommands.find(sub => sub.name.startsWith(prefix));
-		if (partial) return subcommandRemainderHint(partial, prefix) ?? null;
+		const trimmed = argumentText.trimStart();
+		const spaceIndex = trimmed.indexOf(" ");
 
-		let matched: SubcommandDef | undefined;
-		for (const sub of subcommands) {
-			if ((!matched || sub.name.length > matched.name.length) && prefix.startsWith(`${sub.name} `)) matched = sub;
+		if (spaceIndex === -1) {
+			const prefix = trimmed.toLowerCase();
+			if (prefix.length === 0) {
+				return options.optional ? `[${subcommands.map(s => s.name).join("|")}]` : null;
+			}
+			const match = subcommands.find(s => s.name.startsWith(prefix));
+			return match ? (subcommandRemainderHint(match, prefix) ?? null) : null;
 		}
-		if (!matched?.usage) return null;
-		const tail = prefix.slice(matched.name.length + 1);
-		if (!tail) return matched.usage;
-		const consumed = parseCommandArgs(tail).length;
-		return matched.usage.split(" ").slice(consumed).join(" ") || null;
+
+		const subName = trimmed.slice(0, spaceIndex).toLowerCase();
+		const afterSub = trimmed.slice(spaceIndex + 1);
+		const sub = subcommands.find(s => s.name === subName);
+		if (!sub?.usage) return null;
+
+		if (afterSub.length === 0) return sub.usage;
+		const remaining = sub.usage.split(" ").slice(afterSub.trim().split(/\s+/).length);
+		return remaining.length > 0 ? remaining.join(" ") : null;
 	};
 }
 
-/**
- * Build getInlineHint for commands with a simple static hint string.
- * Shows the hint only when no arguments have been typed yet.
- */
+/** getInlineHint for a static hint string, shown only until arguments are typed. */
 export function buildStaticInlineHint(hint: string): (argumentText: string) => string | null {
 	return (argumentText: string) => (argumentText.trim().length === 0 ? hint : null);
+}
+
+/**
+ * getArgumentCompletions for a model-selector argument (`/model`, `/switch`) that starts with `@`:
+ * configured role aliases, ctrl+p cycle roles first in cycle order, keeping any typed `:suffix`.
+ * Other arguments are completed by the model mention palette; listing roles here also keeps `@smol`
+ * from falling through to `@`-file mention completion.
+ */
+export function buildModelRoleCompletions(
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return (argumentPrefix: string) => {
+		if (!argumentPrefix.startsWith("@") || argumentPrefix.includes(" ")) return null;
+		const suffixIndex = argumentPrefix.indexOf(":");
+		const suffix = suffixIndex === -1 ? "" : argumentPrefix.slice(suffixIndex);
+		const lower = (suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex)).toLowerCase();
+		const { settings } = runtime.ctx;
+		const matches: AutocompleteItem[] = [];
+		for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
+			const configured = settings.getModelRole(role);
+			if (!configured) continue;
+			const alias = formatModelRoleAlias(role);
+			if (!alias.toLowerCase().includes(lower)) continue;
+			matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
+		}
+		return matches.length > 0 ? matches : null;
+	};
 }
 
 /** Trailing path separator: `/` everywhere, `\` too on Windows. */
@@ -312,14 +368,9 @@ const TRAILING_SEPARATOR = process.platform === "win32" ? /[\\/]$/ : /\/$/;
 const UNTERMINATED_DIRECTORY = process.platform === "win32" ? /(?:^|[\\/])\.{1,2}$|^~$/ : /(?:^|\/)\.{1,2}$|^~$/;
 
 /**
- * Build getArgumentCompletions that suggests directories relative to the
- * current project directory. Used by /move so users can Tab-complete the
- * destination directory.
- *
- * Tab accepts the highlighted suggestion, so only a prefix that ends in a
- * separator lists the directory's children. A prefix naming a directory
- * without one (`..`, `~`, `foo/.`) completes the separator first; otherwise
- * Tab would jump straight into the first child.
+ * getArgumentCompletions suggesting directories relative to the project directory (`/move`).
+ * Tab accepts the highlighted suggestion, so only a prefix ending in a separator lists children;
+ * `..`, `~`, `foo/.` complete the separator first instead of jumping into the first child.
  */
 export function buildDirectoryArgumentCompletions(
 	options: { cwd?: string; includeFiles?: boolean } = {},
@@ -333,32 +384,29 @@ export function buildDirectoryArgumentCompletions(
 		const isAbsolute = path.isAbsolute(expandedPrefix);
 		const resolvedPrefix = isAbsolute ? expandedPrefix : path.join(cwd, expandedPrefix);
 
-		let searchDir: string;
-		let searchPrefix: string;
-		if (prefix === "" || TRAILING_SEPARATOR.test(prefix)) {
-			searchDir = resolvedPrefix;
-			searchPrefix = "";
-		} else {
-			searchDir = path.dirname(resolvedPrefix);
-			searchPrefix = path.basename(resolvedPrefix);
-		}
+		const listsChildren = prefix === "" || TRAILING_SEPARATOR.test(prefix);
+		const searchDir = listsChildren ? resolvedPrefix : path.dirname(resolvedPrefix);
+		const searchPrefix = listsChildren ? "" : path.basename(resolvedPrefix).toLowerCase();
 
 		try {
 			const entries = await fs.readdir(searchDir, { withFileTypes: true });
 			const suggestions: AutocompleteItem[] = [];
 			const matchPrefix = searchPrefix.toLowerCase();
 			for (const entry of entries) {
-				if (!entry.name.toLowerCase().startsWith(matchPrefix)) continue;
-				if (entry.name === ".git" || /[\r\n]/.test(entry.name)) continue;
+				if (!entry.name.toLowerCase().startsWith(searchPrefix) || entry.name === ".git") continue;
 
-				const absoluteValue = path.join(searchDir, entry.name);
-				const target = entry.isSymbolicLink() ? await fs.stat(absoluteValue).catch(() => undefined) : entry;
-				const isDirectory = target?.isDirectory() ?? false;
-				if (!isDirectory && (!options.includeFiles || !target?.isFile())) continue;
-				const directoryValue = buildDirectoryCompletionDisplayValue(prefix, isAbsolute, absoluteValue, cwd);
-				const value = isDirectory ? directoryValue : directoryValue.slice(0, -1);
-				const label = replaceTabs(sanitizeText(entry.name));
-				suggestions.push({ value, label: isDirectory ? `${label}/` : label });
+				let isDirectory = entry.isDirectory();
+				if (!isDirectory && entry.isSymbolicLink()) {
+					try {
+						isDirectory = (await fs.stat(path.join(searchDir, entry.name))).isDirectory();
+					} catch {
+						continue;
+					}
+				}
+				if (!isDirectory) continue;
+
+				const value = directoryCompletionValue(prefix, isAbsolute, path.join(searchDir, entry.name), cwd);
+				suggestions.push({ value, label: `${entry.name}/` });
 			}
 			suggestions.sort((a, b) => a.label.localeCompare(b.label));
 			return suggestions.length > 0 ? suggestions : null;
@@ -400,24 +448,14 @@ export function buildLocalFileArgumentCompletions(
 	};
 }
 
-function buildDirectoryCompletionDisplayValue(
-	prefix: string,
-	isAbsolute: boolean,
-	absoluteValue: string,
-	cwd: string,
-): string {
-	// Preserve the user's prefix style where possible, but always return a
-	// value that /move can resolve (absolute or relative) without escaping.
+/** The user's prefix style (`~/`, absolute, `./`, relative), always resolvable by /move without escaping. */
+function directoryCompletionValue(prefix: string, isAbsolute: boolean, absoluteValue: string, cwd: string): string {
 	const normalized = path.normalize(absoluteValue);
-
 	if (prefix === "~" || prefix.startsWith("~/")) {
-		const homeRelative = path.relative(os.homedir(), normalized);
-		return `~/${homeRelative.replaceAll("\\", "/")}/`;
+		return `~/${path.relative(os.homedir(), normalized).replaceAll("\\", "/")}/`;
 	}
 	// Absolute stays absolute, including Windows drive paths (`C:/…`, `C:\…`).
-	if (isAbsolute) {
-		return `${normalized.replaceAll("\\", "/")}/`;
-	}
+	if (isAbsolute) return `${normalized.replaceAll("\\", "/")}/`;
 	const relative = path.relative(cwd, normalized).replaceAll("\\", "/");
 	// The project directory itself: `""` would render as `/`, the filesystem root.
 	if (relative === "") return "./";

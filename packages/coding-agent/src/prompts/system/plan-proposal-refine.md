@@ -1,6 +1,6 @@
-Plan refinement requested. Update the plan file, then resubmit {{title}} with `propose`.
-{{#if feedback}}
+Plan refinement requested. Update the plan file, then resubmit {{ title }} with `propose`.
+{% if feedback %}
 
 Reviewer feedback:
-{{feedback}}
-{{/if}}
+{{ feedback }}
+{% endif %}

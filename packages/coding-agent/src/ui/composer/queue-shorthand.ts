@@ -6,7 +6,6 @@
  * marker of a sequential list body (`1.`, `b)`) takes the accent, so the
  * separate follow-ups it queues stay visible while composing.
  */
-import { t } from "@oh-my-pi/pi-utils/i18n";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import { isBareQueuePrefix, queueShorthandMarks } from "../../modes/view-model/prompt/queue-input";
 import type { Composer, ComposerDecoration } from "./composer";
@@ -18,7 +17,7 @@ export function attachQueueShorthand(composer: Composer, icon: () => string): ()
 			const marks = queueShorthandMarks(text);
 			if (!marks) return [];
 			return [
-				{ ...marks.prefix, s: "dim", label: t("overlays.custom_editor.queueing", { icon: icon() }) },
+				{ ...marks.prefix, s: "dim", label: `Queueing ${icon()}` },
 				...marks.markers.map((marker): ComposerDecoration => ({ ...marker, s: "accent" })),
 			];
 		}),

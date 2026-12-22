@@ -5,7 +5,8 @@ import { type KeyEvent, type ScrollRequest, signal } from "@oh-my-pi/pi-tui";
 import { type EntryProvenance, uiProvenance, uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
-import { formatKeyHints } from "./hints";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import { formatKeyHint, formatKeyHints } from "./hints";
 import { menuHelpLines } from "./menu-hints";
 import { MenuKeyReader, menuScrollBy } from "./menu-navigation";
 
@@ -38,7 +39,6 @@ export function hotkeyNavigation(bindings: KeybindingsManager, close: () => void
 		},
 	};
 }
-
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
 export type HotkeyPart = { readonly keys: readonly string[]; readonly action?: Keybinding } | { readonly token: string } | { readonly text: string };
 
@@ -102,6 +102,16 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.transcript.copyMode")], action: "Copy mode over the whole transcript (composer in Vim Normal mode; `q` leaves)" },
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
+				{
+					keys: [act("app.transcript.pageUp"), { text: " / " }, act("app.transcript.pageDown")],
+					action: "Scroll the transcript a page (fullscreen screen)",
+				},
+				{
+					keys: [act("app.transcript.top"), { text: " / " }, act("app.transcript.bottom")],
+					action: "Transcript start / end and follow (fullscreen screen)",
+				},
+				{ keys: [act("app.transcript.search")], action: "Find text in the fullscreen transcript" },
+				{ keys: [act("app.transcript.copySelection")], action: "Copy selected fullscreen transcript text" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
 				{ keys: [act("app.model.cycleForward")], action: "Cycle role models (slow/default/smol)" },
 				{ keys: [act("app.model.cycleBackward")], action: "Cycle role models (backward)" },
@@ -112,7 +122,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.navigation.back")], action: "Back to the previous menu or the conversation" },
 				{ keys: [act("app.navigation.forward")], action: "Forward in the menu history" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
-				{ keys: [act("app.tools.toggleVisibility")], action: "Toggle tool activity visibility" },
+				{ keys: [act("app.tools.toggleVisibility")], action: "Cycle tool activity (detailed, concise, hidden)" },
 				{
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",
@@ -123,7 +133,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.thinking.toggle")], action: "Toggle thinking block visibility" },
 				{ keys: [act("app.editor.external")], action: "Edit message in external editor" },
 				{ keys: [act("app.local.open")], action: "Open a local:// file in external editor" },
-				{ keys: [act("app.retry")], action: "Retry last failed assistant turn" },
+				{ keys: [act("app.retry")], action: "Retry last failed turn, or abort and retry the request in flight" },
 				{ keys: [act("app.clipboard.pasteImage")], action: "Paste image or text from clipboard" },
 				{
 					keys: pushToTalk ? [{ text: "Hold " }, act("app.stt.pushToTalk")] : [act("app.stt.pushToTalk")],

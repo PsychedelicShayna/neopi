@@ -4,7 +4,7 @@
  * Handles `npi setup` for onboarding and `npi setup <component>` for optional dependencies.
  */
 import * as path from "node:path";
-import { APP_NAME, getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import { formatKeyHint } from "../ui/keys/hints";
@@ -13,7 +13,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
-import { discoverAuthStorage } from "../sdk";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { downloadSttModel, isSttModelCached } from "../stt/downloader";
 import { isSttModelKey, STT_MODEL_OPTIONS } from "../stt/models";
 import { downloadTtsModel, isTtsLocalModelKey, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
@@ -34,47 +34,7 @@ export interface SetupCommandArgs {
 	};
 }
 
-const VALID_COMPONENTS: SetupComponent[] = ["python", "speech"];
-
 const MANAGED_PYTHON_ENV = getPythonEnvDir();
-
-/**
- * Parse setup subcommand arguments.
- * Returns undefined if not a setup command.
- */
-export function parseSetupArgs(args: string[]): SetupCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "setup") {
-		return undefined;
-	}
-
-	if (args.length < 2) {
-		console.error(chalk.red(`${t("cli.commands.shell.usage")} ${APP_NAME} setup <component>`));
-		console.error(t("cli.commands.setup.valid_components", { components: VALID_COMPONENTS.join(", ") }));
-		process.exit(1);
-	}
-
-	const component = args[1];
-	if (!VALID_COMPONENTS.includes(component as SetupComponent)) {
-		console.error(chalk.red(t("cli.commands.setup.unknown_component", { component })));
-		console.error(t("cli.commands.setup.valid_components", { components: VALID_COMPONENTS.join(", ") }));
-		process.exit(1);
-	}
-
-	const flags: SetupCommandArgs["flags"] = {};
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			flags.json = true;
-		} else if (arg === "--check" || arg === "-c") {
-			flags.check = true;
-		}
-	}
-
-	return {
-		component: component as SetupComponent,
-		flags,
-	};
-}
 
 export interface PythonCheckResult {
 	available: boolean;
@@ -313,31 +273,4 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 
 	console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("cli.commands.setup.speech_ready")}`));
 	console.log(chalk.dim(t("cli.commands.setup.speech_hint", { key: formatKeyHint("space") })));
-}
-
-/**
- * Print setup command help.
- */
-export function printSetupHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} setup`)} - ${t("cli.commands.setup.help_title")}
-
-${chalk.bold(t("cli.commands.shell.usage"))}
-  ${APP_NAME} setup                     ${t("cli.commands.setup.help_wizard")}
-  ${APP_NAME} setup <component> [options]
-
-${chalk.bold(t("cli.commands.setup.components"))}
-  python    ${t("cli.commands.setup.help_python")}
-  speech    ${t("cli.commands.setup.help_speech")}
-
-${chalk.bold(t("cli.config.help.options"))}
-  -c, --check   ${t("cli.commands.setup.help_check")}
-  --json        ${t("cli.commands.setup.help_json")}
-
-${chalk.bold(t("cli.config.help.examples"))}
-  ${APP_NAME} setup                  ${t("cli.commands.setup.help_wizard")}
-  ${APP_NAME} setup python           ${t("cli.commands.setup.example_python")}
-  ${APP_NAME} setup speech           ${t("cli.commands.setup.example_speech")}
-  ${APP_NAME} setup speech --check   ${t("cli.commands.setup.example_speech_check")}
-  ${APP_NAME} setup python --check   ${t("cli.commands.setup.example_python_check")}
-`);
 }

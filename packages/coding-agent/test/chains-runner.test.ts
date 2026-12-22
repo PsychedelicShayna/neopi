@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { ChainConfig, ChainStep } from "@oh-my-pi/pi-tui/overlays/chain-types";
+import type { ChainConfig, ChainStep } from "../src/modes/view-model/overlays/chain-types";
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import {
 	ChainControl,

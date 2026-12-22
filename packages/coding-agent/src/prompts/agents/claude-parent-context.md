@@ -1,7 +1,7 @@
-{{#if systemPrompt}}
-{{{systemPrompt}}}
+{% if systemPrompt %}
+{{ systemPrompt }}
 
-{{/if}}
-NeoPi parent session: {{parentSessionId}}
+{% endif %}
+NeoPi parent session: {{ parentSessionId }}
 
-NeoPi inherited extension state: {{{inheritedExtensionState}}}
+NeoPi inherited extension state: {{ inheritedExtensionState }}

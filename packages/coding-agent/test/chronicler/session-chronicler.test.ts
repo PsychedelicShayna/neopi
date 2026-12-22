@@ -42,7 +42,7 @@ import { createAgentSession } from "../../src/sdk";
 import { AgentSession } from "../../src/session/agent-session";
 import { executeAcpBuiltinSlashCommand } from "../../src/slash-commands/acp-builtins";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import {
 	__sessionChroniclerInternalsForTesting,
 	type ChroniclerHealth,
@@ -54,7 +54,6 @@ import { type CaptureCheckpoint, ChroniclerStore, chroniclerStoreIO } from "../.
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { cfgChroniclerEnabled } from "@oh-my-pi/pi-coding-agent/chronicler/settings";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	chroniclerVisibleEntryIds,
 	readChroniclerBlindMetadata,
@@ -2543,7 +2542,6 @@ describe("SessionChronicler capture runtime", () => {
 			classification: { taskDepth?: number; parentTaskPrefix?: string },
 		) => {
 			const settings = newSettings();
-			cfgAsyncEnabled.override(settings, false);
 			return createAgentSession({
 				cwd,
 				agentDir: cwd,

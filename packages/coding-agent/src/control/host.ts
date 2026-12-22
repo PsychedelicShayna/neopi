@@ -9,9 +9,10 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { HtmlForm } from "../tools/html-form/parse";
 import { logger } from "@oh-my-pi/pi-utils";
 import { BUILD_INFO } from "../build-info";
+import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../discovery/helpers";
+import { buildAvailableSlashCommands } from "../slash-commands/available-commands";
 import followUpWarning from "../prompts/control-follow-up-warning.md" with { type: "text" };
 import { lookup } from "../config/registry";
 import { resolveSessionModelSelector } from "../config/session-model-selector";
@@ -58,7 +59,7 @@ import {
 import { ControlServer, type ControlConnection } from "./server";
 import { APPROVAL_GATED_SETTINGS, cfgControlApprovals, cfgControlSecretInput } from "./settings";
 import { settingsProjectPath } from "./settings-reload";
-import { RpcPlanModeController } from "../modes/rpc/rpc-plan-mode";
+import { isRpcPlanProposalResponse, RpcPlanModeController } from "../modes/rpc/rpc-plan-mode";
 import { RpcSessionSettleWatcher } from "../modes/rpc/rpc-session-settle";
 import { buildRpcSessionState, CONTROL_QUEUE_LIMIT, copyQueue } from "../modes/rpc/rpc-session-state";
 import { type RpcSubagentBus, RpcSubagentRegistry } from "../modes/rpc/rpc-subagents";
@@ -144,7 +145,7 @@ type GuestAskDialog = (
 ) => Promise<ExtensionAskDialogResult | "unavailable" | undefined>;
 
 type GuestFormDialog = (
-	form: HtmlForm,
+	html: string,
 	options: ExtensionUIDialogOptions,
 ) => Promise<ExtensionFormDialogResult | "unavailable" | undefined>;
 
@@ -692,6 +693,10 @@ export class ControlHost {
 		const bridges = this.#bridges.get(connection);
 		if (!bridges) throw new Error("control bridges were not installed");
 		const host = this;
+		const getAvailableCommands = () => buildAvailableSlashCommands(session);
+		const emitAvailableCommandsUpdate = async () => {
+			output({ type: "available_commands_update", commands: await getAvailableCommands() });
+		};
 		const handler = createRpcCommandHandler({
 			session,
 			output,
@@ -724,18 +729,20 @@ export class ControlHost {
 				if (!session.customCommands.some(loaded => loaded.command.name === name)) return null;
 				return runAsControlCommand(currentControlActor(), () => session.executeCustomCommand(message));
 			},
-			emitAvailableCommandsUpdate: async () => {
-				const { buildAvailableSlashCommands } = await import("../slash-commands/available-commands");
-				output({ type: "available_commands_update", commands: await buildAvailableSlashCommands(session) });
-			},
-			reloadPluginState: async () => {},
-			getAvailableCommands: async () => {
-				const { buildAvailableSlashCommands } = await import("../slash-commands/available-commands");
-				return buildAvailableSlashCommands(session);
+			emitAvailableCommandsUpdate,
+			getAvailableCommands,
+			reloadPluginState: async () => {
+				const projectPath = await resolveActiveProjectRegistryPath(session.sessionManager.getCwd());
+				clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
+				await session.refreshSkillsAndCommands();
+				await emitAvailableCommandsUpdate();
 			},
 			onPromptError: (id, command) => promptError => output(error(id, command, promptError.message)),
 			extensionUserMessageTracker: this.#extensionTracker,
-			trackBackground: () => {},
+			maxResponseBytes: () => connection.encoder.maxIntactFrameBytes,
+			trackBackground: task => {
+				void task().catch(error => logger.warn("control: background command failed", { error: String(error) }));
+			},
 			subagentRegistry: this.#subagentBusFor(connection),
 			planMode,
 			settleWatcher,
@@ -766,8 +773,8 @@ export class ControlHost {
 				this.#options.role === "tui"
 					? enabled => {
 							bridges.formDialog = enabled
-								? (form, options) =>
-										requestRpcFormDialog(pending, output, form, options).catch(() => "unavailable" as const)
+								? (html, options) =>
+										requestRpcFormDialog(pending, output, connection.encoder.maxIntactFrameBytes, html, options).catch(() => "unavailable" as const)
 								: undefined;
 						}
 					: undefined,
@@ -800,7 +807,7 @@ export class ControlHost {
 			id:
 				typeof frame.id === "string" ? frame.id : typeof frame.requestId === "string" ? frame.requestId : undefined,
 		} as RpcCommand;
-		if (command.type === "set_approval_handler" && cfgControlApprovals.get(this.#options.session.settings) !== true) {
+		if (command.type === "set_approval_handler") {
 			return {
 				id: command.id,
 				type: "response",
@@ -1027,7 +1034,13 @@ export class ControlHost {
 					this.#reply(connection, frame, { success: false, error: "no dialogs", code: "unknown_dialog" });
 					return;
 				}
-				const settled = await presenter.answerDialog(String(frame.dialogId ?? ""), frame.answer);
+				const dialogId = String(frame.dialogId ?? "");
+				if (presenter.dialogs().some(dialog => dialog.dialogId === dialogId && dialog.family === "approval") &&
+					cfgControlApprovals.get(this.#options.session.settings) !== true) {
+					this.#reply(connection, frame, { success: false, error: "approvals belong to the pane", code: "approval_owner_only" });
+					return;
+				}
+				const settled = await presenter.answerDialog(dialogId, frame.answer);
 				this.#reply(connection, frame, {
 					success: settled.settled,
 					error: settled.error,
@@ -1372,12 +1385,17 @@ export class ControlHost {
 		) {
 			return false;
 		}
-		if (type === "tool_approval_response" && cfgControlApprovals.get(this.#options.session.settings) !== true) {
+		if (type === "tool_approval_response") {
 			this.#reply(connection, frame, {
 				success: false,
 				error: "approvals belong to the pane",
 				code: "approval_owner_only",
 			});
+			return true;
+		}
+		if (isRpcPlanProposalResponse(frame)) {
+			this.#planMode?.handleProposalResponse(frame);
+			this.#reply(connection, frame, { success: true });
 			return true;
 		}
 		await this.#handlerFor(connection);
@@ -1399,7 +1417,6 @@ export class ControlHost {
 				bridges.hostUris.handleResult(result);
 			},
 			onToolApprovalResponse: response => bridges.approvals.handleResponse(response),
-			onPlanProposalResponse: response => this.#planMode?.handleProposalResponse(response),
 		});
 		if (!handled) return false;
 		this.#reply(connection, frame, { success: true });

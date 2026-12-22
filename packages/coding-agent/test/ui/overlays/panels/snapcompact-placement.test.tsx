@@ -4,6 +4,7 @@ import { createRoot, isUiNode, signal } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import { SnapcompactSamples, SnapcompactShapePreview } from "../../../../src/ui/overlays/panels/snapcompact-shape-preview";
@@ -15,6 +16,9 @@ function capabilities(overrides: Partial<TerminalCapabilities> = {}): TerminalCa
 	return {
 		truecolor: true,
 		colors: 16_777_216,
+		emoji: CONSERVATIVE_EMOJI,
+		styledUnderlines: false,
+		italics: true,
 		synchronizedOutput: true,
 		hyperlinks: false,
 		images: "kitty",
@@ -23,6 +27,8 @@ function capabilities(overrides: Partial<TerminalCapabilities> = {}): TerminalCa
 		background: null,
 		dark: true,
 		cell: { w: 10, h: 20 },
+		cellAspect: null,
+		glyphs: false,
 		multiplexer: null,
 		textSizing: false,
 		tsp: false,
@@ -67,7 +73,7 @@ async function show({ model, samples }: ReturnType<typeof preview>, value: strin
 		const { blob } = image.props() as TspImageProps;
 		const png = blob && getBlob(blob)?.bytes;
 		if (!png) throw new Error(`no ${value} sample bytes`);
-		return { caption: (caption.props() as TspTextProps).spans.map(span => span.t).join(""), png };
+		return { caption: (caption.props() as TspTextProps).spans?.map(span => span.t).join(""), png };
 	} finally { dispose(); }
 }
 

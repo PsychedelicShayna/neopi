@@ -16,10 +16,12 @@ import { fuzzyFilter } from "../../../utils/fuzzy";
 import { MenuSearchField } from "../../keys/menu-search-field";
 import type { GitCommitMessage, SidebarAction } from "../../../cli/git-tui/model/sidebar";
 import type { ChangedFile, GitViewState, HeadCommit } from "../../../cli/git-tui/model/state";
-import { MenuKeyReader, type MenuNavAction } from "../../keys/menu-navigation";
+import { applyEdit } from "../../overlays/panels/common";
 import { editLine, type LineState } from "../../overlays/settings/line-edit";
-import { applyTextEdit, caretLine, EMPTY_LINE, editMultiline, lineAt } from "./text-edit";
+import { caretLine, EMPTY_LINE, editMultiline, lineAt } from "./text-edit";
 import { type FileEntry, pathEntries, treeEntries } from "./tree";
+import { MenuKeyReader } from "../../keys/menu-navigation";
+import type { MenuNavAction } from "../../keys/menu-navigation";
 
 /** Summary length the counter counts down from. */
 export const SUMMARY_LIMIT = 72;
@@ -821,7 +823,7 @@ export class SidebarModel {
 	/** A native edit of the field being edited (stale edits are dropped). */
 	applyEdit(edit: TextEdit): boolean {
 		if (this.#search.focused) {
-			const next = applyTextEdit(untrack(this.search), edit);
+			const next = applyEdit(untrack(this.search), edit);
 			if (next) {
 				const previous = this.#search.query;
 				this.#search.replaceDraft(next);
@@ -831,7 +833,7 @@ export class SidebarModel {
 		}
 		const field = this.#activeField();
 		if (!field) return false;
-		const next = applyTextEdit(untrack(field), edit);
+		const next = applyEdit(untrack(field), edit);
 		if (next) field.set(next);
 		return true;
 	}

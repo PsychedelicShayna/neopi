@@ -41,6 +41,10 @@ export default class Config extends Command {
 				'With list: only the keys the "global" (config.yml in the agent dir) or "project" (<cwd>/.omp) layer sets, as written',
 			options: ["global", "project"],
 		}),
+		config: Flags.string({
+			description: "Load an extra config.yml-style overlay for get/list (repeatable)",
+			multiple: true,
+		}),
 	};
 
 	static get examples() {
@@ -63,6 +67,7 @@ export default class Config extends Command {
 				force: flags.force,
 				all: flags.all,
 				scope: flags.scope as ConfigScope | undefined,
+				config: flags.config,
 			},
 		};
 

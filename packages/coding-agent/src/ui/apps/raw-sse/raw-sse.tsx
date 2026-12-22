@@ -14,9 +14,12 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { menuHelpLines } from "../../keys/menu-hints";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { formatRawSseIsoTime } from "../../../debug/raw-sse-buffer";
+import { formatRawSseIsoTime, type RawSseSource } from "../../../debug/raw-sse-buffer";
+import { copyToClipboard } from "../../../utils/clipboard";
+import { formatTooltipKey } from "../../keys/hints";
 import "../../styles/apps/raw-sse/look";
-import type { RawSseViewerModel } from "./model";
+import { type FullscreenShell, presentFullscreen } from "../fullscreen";
+import { RawSseViewerModel } from "./model";
 import { ActionButton } from "../../overlays/panels/common";
 
 /** The docked bar (see the module docs). */
@@ -47,7 +50,13 @@ export function RawSseViewer(props: { readonly model: RawSseViewerModel }): JSXN
 				);
 			}}
 			<row key="actions" role="omp.actions" gap="sm" align="center">
-				<ActionButton id="copy-raw" label={t("cli.commands.debug.raw_sse.copy")} title={`${t("cli.commands.debug.raw_sse.copy")}  ⌃C`} tone="accent" keys={["ctrl", "c"]} />
+				<ActionButton
+					id="copy-raw"
+					label="Copy raw"
+					title={`Copy raw  ${formatTooltipKey("ctrl+c")}`}
+					tone="accent"
+					keys={["ctrl", "c"]}
+				/>
 				<spacer grow={1} />
 				<ActionButton id="close" label={t("tui.picker.close")} title={`${t("tui.picker.close")}  esc`} keys={["escape"]} />
 			</row>
@@ -109,4 +118,39 @@ export function RawSseMain(props: { readonly model: RawSseViewerModel }): JSXNod
 	return () => model.help()
 		? <col role="omp.menu.vim-help">{menuHelpLines("jk gg/G C-u d e y PgUp/PgDn").map(line => <text text={line} />)}</col>
 		: [head, body];
+}
+
+/**
+ * Show `buffer`'s capture full screen until the user closes it (the debug
+ * menu's Raw SSE entry, a connection line's Open raw stream).
+ */
+export async function presentRawSseViewer(
+	shell: FullscreenShell,
+	buffer: RawSseSource,
+	onStatus: (message: string) => void,
+): Promise<void> {
+	await presentFullscreen(shell, screen => {
+		const done = Promise.withResolvers<void>();
+		const model = new RawSseViewerModel({
+			buffer,
+			terminalRows: screen.rows,
+			copyToClipboard,
+			onExit: () => done.resolve(),
+			onStatus,
+		});
+		// Natively the stream is a page of its own (the counters over the wire text) with the bar docked
+		// under it; the terminal draws the whole viewer in the bar.
+		return {
+			view: () =>
+				shell.native() ? (
+					[<RawSseMain model={model} />, <RawSseViewer model={model} />]
+				) : (
+					<RawSseViewer model={model} />
+				),
+			page: { role: "omp.debug", dock: 1 },
+			focus: root => root.children().at(-1) ?? root,
+			done: done.promise,
+			dispose: () => model.dispose(),
+		};
+	});
 }

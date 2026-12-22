@@ -1,15 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The jobs pill's sheet: the background jobs of the viewed agent and its
- * subagents as a tree (a task job heads the jobs its subagent started) beside
- * the selected job's detail, and a Close action.
+ * The background jobs sheet: one tab per job, with facts, command and
+ * output, and a live widget for the selected job. A tab can cancel its
+ * running job without switching to it.
  *
- * The detail leads with a status line (pill, live elapsed, type · id, Cancel
- * job while it runs and the sheet may cancel), then what the job is for (a
- * task's intent and caption) or the command it runs, its facts, its live
- * widget, and its output: the run's own output, or — for a traced command —
- * the output of a step the user picked in the command's step view or a pipe
- * or file it writes, chosen from the source menu.
+ * Until the user picks a source or a command step, the output follows where
+ * the command writes now: `just e2e > e2e.log 2>&1` shows `e2e.log` while
+ * the run's own output stays quiet.
  *
  * The sheet reads the session through {@link JobsPanelSource} whenever
  * `refresh` changes (the host ticks it while the sheet is open). A selected
@@ -35,20 +32,22 @@ import type {
 	ShellVizPresentation,
 	TspKvProps,
 	TspMenuProps,
-	TspSpan,
+	TspTabsProps,
 	TspTone,
 } from "@oh-my-pi/pi-wire";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
-import { ShellSteps, type ShellStepView, type ShellStream } from "../../../tools/shell-steps";
+import type { ShellStream } from "../../../tools/shell-steps";
 import { defaultShellVizPreferences, readShellPresentation } from "../../../tools/shell-viz";
-import { buildJobTree, type JobTreeAgent } from "../../../modes/view-model/overlays/job-tree";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
 import "../../styles/pickers/jobs";
 import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
-import { matchesSelectCancel } from "../../../config/keybindings/matchers";
-import { ActionButton, QuietButton } from "../panels/common";
+import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { QuietButton } from "../panels/common";
+import { untrack } from "@oh-my-pi/pi-tui";
 
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
@@ -141,20 +140,14 @@ const STATUS_TONE: Record<JobsPanelJob["status"], TspTone> = {
 	cancelled: "muted",
 };
 
-const STATUS_GLYPH: Record<JobsPanelJob["status"], TspSpan> = {
-	running: { t: "●", fx: "pulse" },
-	completed: { t: "✓" },
-	failed: { t: "✕" },
-	cancelled: { t: "⊘" },
-};
-
 const TYPE_ICON: Record<string, string> = { bash: "bash", task: "agent" };
 
-/** Lines of the command shown before Expand. */
-const COMMAND_PREVIEW_LINES = 6;
+/** The run's own output among the output sources. */
+const OWN_OUTPUT = "out";
+/** A source written within this window reads as flowing. */
+const FLOW_WINDOW_MS = 1_500;
 const SOURCE_ACT = "source:";
-/** Key of the job list; its events arrive at this keypath. */
-const LIST_KEY = "jobs";
+const TABS_KEY = "tabs";
 const STEP_ACT = "select:";
 
 /** How long the job ran (running: so far). */
@@ -163,27 +156,112 @@ function jobAge(job: JobsPanelJob, now: number): number {
 }
 
 function jobTitle(job: JobsPanelJob): string {
-	return shortenEmbeddedPaths(sanitizeText(job.intent ?? job.label).replace(/\s+/g, " "));
+	return job.intent ?? job.label;
 }
 
-/** The flattened tree, with the held selection kept where it was. */
+/** One output source: the run's own output, or a stream it writes. */
+interface OutputSource {
+	readonly id: string;
+	readonly label: string;
+	readonly detail?: string;
+	/** Nothing written to it yet. */
+	readonly empty: boolean;
+	readonly open: boolean;
+	readonly modified?: number;
+	/** Execution node that writes it (a stream's producer). */
+	readonly node?: string;
+	/** Its newest text; undefined for binary data. Read for the shown source only. */
+	tail(): string | undefined;
+}
+
+/** What the output pane shows: the source the user pinned, else the one the command writes now. */
+interface ShownOutput {
+	readonly source: OutputSource;
+	/** The source's newest text; undefined for binary data. */
+	readonly text: string | undefined;
+	readonly sources: readonly OutputSource[];
+	readonly pinned: boolean;
+	/** Execution nodes the command highlights as writing the shown source. */
+	readonly focus: readonly string[];
+}
+
+function outputSources(detail: JobsPanelDetail | undefined, running: boolean): OutputSource[] {
+	const output = detail?.output ?? "";
+	const own: OutputSource = {
+		id: OWN_OUTPUT,
+		label: "Output",
+		empty: output === "",
+		open: running,
+		modified: detail?.outputModified,
+		tail: () => output,
+	};
+	const streams = (detail?.streams ?? []).map((stream): OutputSource => ({
+		id: stream.id,
+		label: stream.kind === "file" ? stream.consumer : `${stream.producer} | ${stream.consumer}`,
+		detail: stream.kind === "file" ? `written by ${stream.producer}` : "pipe",
+		empty: stream.bytes === 0,
+		open: stream.open,
+		modified: stream.modified || undefined,
+		node: stream.node,
+		tail: () => stream.tail(),
+	}));
+	return [own, ...streams];
+}
+
+/**
+ * The source the unpinned pane follows: the run's own output while it flows,
+ * else the open stream written last when that is newer than the own output
+ * (`make > build.log`, or `cargo build 2>&1 | tail -3` until `tail` prints).
+ * With no own output at all, a finished stream with text stands in for it too.
+ */
+function liveSource(sources: readonly OutputSource[], now: number): OutputSource {
+	const own = sources[0]!;
+	if (own.modified !== undefined && now - own.modified < FLOW_WINDOW_MS) return own;
+	let live: OutputSource | undefined;
+	for (let i = 1; i < sources.length; i++) {
+		const source = sources[i]!;
+		if (!source.open && (source.empty || !own.empty)) continue;
+		if (!live || (source.modified ?? 0) > (live.modified ?? 0)) live = source;
+	}
+	if (!live || (!own.empty && (live.modified ?? 0) <= (own.modified ?? 0))) return own;
+	return live;
+}
+
+/** Pin of the output pane: a source picked from the menu, or a step of the command. */
+type OutputPin = { readonly source: string } | { readonly step: string };
+
+function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefined, now: number): ShownOutput {
+	const shown = (source: OutputSource, pinned: boolean, focus = source.node ? [source.node] : []): ShownOutput => ({
+		source,
+		text: source.tail(),
+		sources,
+		pinned,
+		focus,
+	});
+	if (pin && "source" in pin) {
+		const source = sources.find(entry => entry.id === pin.source);
+		if (source) return shown(source, true);
+	}
+	if (pin && "step" in pin) {
+		const stream = sources.find(entry => entry.node === pin.step);
+		return shown(stream ?? sources[0]!, true, [pin.step]);
+	}
+	return shown(liveSource(sources, now), false);
+}
+
+/** The tree in display order and the jobs that can be selected. */
 interface JobsView {
-	readonly rows: readonly { job: JobsPanelJob; depth: number }[];
+	readonly rows: readonly JobTreeRow<JobsPanelJob>[];
+	readonly jobs: readonly JobsPanelJob[];
 	readonly running: number;
-	readonly recent: number;
 }
 
-/** Tern's sheet: a large centered one titled Background jobs. */
+/** Background jobs opens in a large centered sheet, named for assistive technology. */
 export const JOBS_SHEET: SheetAttributes = {
 	role: "omp.overlay.jobs",
 	size: "lg",
 	anchor: "center",
-	get head() {
-		return [
-			{ t: t("overlays.jobs_panel.jobs_panel_title") },
-			{ t: uiProvenanceSuffix("features", "jobs-panel"), s: provenanceColor(uiProvenance("features", "jobs-panel")) },
-		];
-	},
+	aria: "Background jobs",
 };
 
 /** The jobs sheet. */
@@ -191,7 +269,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const { source } = props;
 	const now = props.now ?? Date.now;
 	const selectedId = signal<string | undefined>(props.initial?.selected ?? props.selected);
-	let held: { job: JobsPanelJob; detail?: JobsPanelDetail; agents: readonly JobTreeAgent[] } | undefined;
+	let held: { job: JobsPanelJob; detail?: JobsPanelDetail } | undefined;
+	const pin = signal<OutputPin | undefined>(undefined);
 	const field = new MenuSearchField();
 	if (props.initial) field.restoreNavigation(props.initial.search);
 	const keys = new MenuKeyReader();
@@ -203,13 +282,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const outputTop = signal<number | undefined>(props.initial?.outputTop);
 	const listScroll = signal<ScrollRequest | undefined>(undefined);
 	const outputScroll = signal<ScrollRequest | undefined>(undefined);
-	const stepsRevision = signal(0);
 	const sameJob = (a: JobsPanelJob, b: JobsPanelJob) => a.id === b.id && a.startTime === b.startTime && a.ownerId === b.ownerId;
-	let stepOwner: { job: JobsPanelJob; steps: ShellSteps } | undefined;
-	const stepsOf = (job: JobsPanelJob) => {
-		if (!stepOwner || !sameJob(stepOwner.job, job)) stepOwner = { job, steps: new ShellSteps() };
-		return stepOwner.steps;
-	};
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 
 	const snapshot = computed(() => {
@@ -220,30 +293,33 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const view = computed((): JobsView => {
 		const { jobs } = snapshot();
 		const selected = selectedId();
-		const { running } = jobs;
-		let { recent, agents = [] } = jobs;
-		if (held && held.job.status !== "running" && !running.some(job => job.id === held?.job.id) && !recent.some(job => job.id === held?.job.id)) {
-			recent = [...recent, held.job];
-			const known = new Set(agents.map(agent => agent.id));
-			agents = [...agents, ...held.agents.filter(agent => !known.has(agent.id))];
+		const listed = [...jobs.running, ...jobs.recent];
+		let running = jobs.running.length;
+		const current = listed.find(job => job.id === selected);
+		if (current && current !== held?.job) held = { job: current, detail: held && sameJob(current, held.job) ? held.detail : undefined };
+		else if (!current && held && held.job.id === selected) {
+			listed.push(held.job);
+			if (held.job.status === "running") running++;
 		}
-		const all = [...running, ...recent];
 		const text = query();
 		const pattern = compileMenuRegex(text)?.regex;
 		const label = (job: JobsPanelJob) => `${job.label} ${job.id} ${job.type} ${job.status}`;
-		const filtered = pattern ? all.filter(job => pattern.test(label(job))) : text.trim() ? fuzzyFilter(all, text, label) : all;
-		const tree = buildJobTree(filtered, agents, jobs.rootId);
-		const rows: { job: JobsPanelJob; depth: number }[] = [];
-		for (const row of tree) if (row.kind === "job") rows.push({ job: row.job, depth: row.depth });
-		const job = rows.find(row => row.job.id === selected)?.job ?? rows[0]?.job;
-		if (!job) held = undefined;
-		else if (held?.job !== job) held = { job, agents, detail: held && sameJob(held.job, job) ? held.detail : undefined };
-		return { rows, running: running.length, recent: recent.length };
+		const filtered = pattern ? listed.filter(job => pattern.test(label(job))) : text.trim() ? fuzzyFilter(listed, text, label) : listed;
+		const rows = buildJobTree(filtered, jobs.agents ?? [], jobs.rootId);
+		const selectable: JobsPanelJob[] = [];
+		for (const row of rows) if (row.kind === "job") selectable.push(row.job);
+		return { rows, jobs: selectable, running };
+	});
+
+	// Open on the requested job when listed, else the first.
+	untrack(() => {
+		const { jobs } = view();
+		if (!jobs.some(job => job.id === selectedId())) selectedId.set(jobs[0]?.id);
 	});
 
 	const selectedJob = computed(() => {
-		const rows = view().rows;
-		return rows.find(row => row.job.id === selectedId())?.job ?? rows[0]?.job;
+		const id = selectedId();
+		return view().jobs.find(job => job.id === id) ?? view().jobs[0];
 	});
 	const detail = computed(() => {
 		snapshot();
@@ -257,47 +333,42 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const select = (id: string | undefined): void => {
 		if (id === undefined || id === selectedId()) return;
-		if (!view().rows.some(row => row.job.id === id)) return;
+		if (!view().jobs.some(job => job.id === id)) return;
+		held = undefined;
 		listTop.set(undefined);
 		outputTop.set(undefined);
+		pin.set(undefined);
 		selectedId.set(id);
 	};
 
 	const move = (delta: number): void => {
-		const rows = view().rows;
-		const at = rows.findIndex(row => row.job === selectedJob());
-		const next = rows[Math.max(0, Math.min(rows.length - 1, at + delta))];
-		select(next?.job.id);
+		const { jobs } = view();
+		const at = jobs.findIndex(job => job.id === selectedId());
+		const next = jobs[Math.max(0, Math.min(jobs.length - 1, at + delta))];
+		select(next?.id);
 	};
 
-	const owned = (job: JobsPanelJob) => job.ownerId === undefined || job.ownerId === snapshot().jobs.rootId;
-	const cancellable = (job: JobsPanelJob) => job.status === "running" && source.cancel !== undefined && owned(job);
-	const cancel = (): void => {
-		const job = selectedJob();
-		if (!job || !cancellable(job)) return;
+	const cancellable = (job: JobsPanelJob, rootId: string | undefined) =>
+		job.status === "running" && source.cancel !== undefined && (job.ownerId === undefined || job.ownerId === rootId);
+	const cancel = (id: string | undefined): void => {
+		const job = view().jobs.find(row => row.id === id);
+		if (!job || !cancellable(job, snapshot().jobs.rootId)) return;
 		const live = source.load();
-		if (live.running.some(row => row.id === job.id && row.status === "running" && row.startTime === job.startTime && row.ownerId === job.ownerId && (row.ownerId === undefined || row.ownerId === live.rootId))) source.cancel?.(job.id);
+		if (live.running.some(row => sameJob(row, job) && cancellable(row, live.rootId))) source.cancel?.(job.id);
 	};
 
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
 		// The step view's controls arrive as `shell-viz` actions carrying the control's action.
 		if (act === "shell-viz" && typeof event.value === "string") act = event.value;
-		if (act === "close") source.close();
-		else if (act === "cancel") cancel();
-		else if (act === "follow" || act.startsWith(SOURCE_ACT) || act.startsWith(STEP_ACT)) {
-			const job = selectedJob();
-			if (!job) return;
-			const steps = stepsOf(job);
-			if (act === "follow") steps.follow();
-			else if (act.startsWith(SOURCE_ACT)) steps.pick(act.slice(SOURCE_ACT.length));
-			else steps.select(act.slice(STEP_ACT.length));
-			outputTop.set(undefined);
-			stepsRevision.set(stepsRevision.peek() + 1);
-		} else preferences.set(changePreferences(preferences(), act));
+		if (act === "close-tab" && typeof event.value === "string") cancel(event.value);
+		else if (act === "follow") pin.set(undefined);
+		else if (act.startsWith(SOURCE_ACT)) pin.set({ source: act.slice(SOURCE_ACT.length) });
+		else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
+		else preferences.set(changePreferences(preferences(), act));
 	};
 
 	const listRows = () => Math.max(1, Math.min(12, Math.floor(((process.stdout.rows || 24) - 6) / 2)));
-	const currentTop = () => Math.max(0, Math.min(view().rows.length - listRows(), listTop() ?? view().rows.findIndex(row => row.job === selectedJob()) - Math.floor(listRows() / 2)));
+	const currentTop = () => Math.max(0, Math.min(view().rows.length - listRows(), listTop() ?? view().rows.findIndex(row => row.kind === "job" && row.job === selectedJob()) - Math.floor(listRows() / 2)));
 	const syncSearch = () => {
 		search.set(field.navigationSnapshot());
 		if (query() === field.query) return;
@@ -326,7 +397,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		}
 		const action = keys.read(key);
 		if (!action || action === "pending") {
-			if (key.id === "x") cancel();
+			if (key.id === "x") cancel(selectedJob()?.id);
 			return key.id === "x" || action === "pending";
 		}
 		if (action.kind === "cancel") source.close();
@@ -350,42 +421,49 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			const by = menuScrollBy(action);
 			if (by) listScroll.set({ by, n: (listScroll()?.n ?? 0) + 1 });
 			listTop.set(Math.max(0, Math.min(view().rows.length - listRows(), currentTop() + action.delta)));
-		} else if (action.kind === "boundary") select(view().rows.at(action.edge === "first" ? 0 : -1)?.job.id);
+		} else if (action.kind === "boundary") select(view().jobs.at(action.edge === "first" ? 0 : -1)?.id);
 		else move(action.delta * (action.kind === "page" ? listRows() : action.kind === "halfPage" ? Math.max(1, Math.floor(listRows() / 2)) : 1));
 		return true;
 	};
 
 	const term = computed((): JobsSheetTerm => {
 		const { now: at } = snapshot();
-		const { rows, running } = view();
+		const { rows, jobs, running } = view();
 		const selected = selectedJob();
-		const termRows = rows.map(({ job, depth }): JobsTermRow => ({
-			status: job.status,
-			type: job.type,
-			age: formatDuration(jobAge(job, at)),
-			label: job.agentId !== undefined && job.intent ? `${sanitizeText(job.agentId)}: ${jobTitle(job)}` : jobTitle(job),
-			depth,
-		}));
+		const termRows = rows.map((entry): JobsTermRow => {
+			if (entry.kind === "agent")
+				return { kind: "agent", place: entry, label: sanitizeDisplaySingleLine(entry.agent.id) };
+			const { job } = entry;
+			return {
+				kind: "job",
+				place: entry,
+				status: job.status,
+				type: job.type,
+				age: formatDuration(jobAge(job, at)),
+				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${job.intent}` : jobTitle(job),
+			};
+		});
 		return {
 			role: "omp.jobs.sheet",
+			status: status(), listTop: currentTop(), listRows: listRows(), outputTop: outputTop(),
 			running,
 			rows: termRows,
-			selected: rows.findIndex(row => row.job === selected),
-			status: status(), listTop: currentTop(), listRows: listRows(), outputTop: outputTop(),
+			selected: selected ? jobs.indexOf(selected) : -1,
 			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
 		};
 	});
 
-	const shown = computed((): ShellStepView | undefined => {
-		stepsRevision();
+	const items = computed(() => {
+		const { jobs, now } = snapshot();
+		return view().jobs.map(job =>
+			jobTab(job, now, jobs.rootId, cancellable(job, jobs.rootId) && jobs.running.includes(job)),
+		);
+	});
+
+	const shown = computed((): ShownOutput | undefined => {
 		const job = selectedJob();
 		if (!job) return undefined;
-		const data = detail();
-		return stepsOf(job).show({
-			trace: data?.trace, presentation: stepPresentation(data?.trace, preferences()),
-			streams: data?.streams ?? [], output: data?.output ?? "", outputModified: data?.outputModified,
-			settled: job.status !== "running", now: snapshot().now,
-		});
+		return shownOutput(outputSources(detail(), job.status === "running"), pin(), snapshot().now);
 	});
 	onCleanup(() => props.onLeave?.({
 		selected: held?.job.id ?? selectedId.peek(), search: field.navigationSnapshot(),
@@ -398,25 +476,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			onKey={onKey}
 			onAction={onAction}
 			onSelect={(item, event) => {
-				if (event.key.endsWith(LIST_KEY) && view().rows.some(row => row.job.id === item)) {
-					field.acceptPreview();
-					syncSearch();
-					select(item);
-					outputFocus.set(false);
-				}
-			}}
-			onActivate={(item, event) => {
-				if (event.key.endsWith(LIST_KEY) && view().rows.some(row => row.job.id === item)) {
-					field.acceptPreview();
-					syncSearch();
-					select(item);
-					outputFocus.set(true);
-				}
+				if (event.key.endsWith(`/${TABS_KEY}`)) select(item);
 			}}
 		>
 			<text key="navigation" text={status} wrap="word" />
 			{() =>
-				view().rows.length === 0 ? (
+				view().jobs.length === 0 ? (
 					<col key="empty" role="omp.jobs.empty" align="center">
 						<icon name="jobs" />
 						<text role="omp.jobs.empty.title" text={query() ? t("overlays.jobs_panel.jobs_panel_no_matches") : t("overlays.jobs_panel.jobs_panel_empty")} />
@@ -427,83 +492,44 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 						/>
 					</col>
 				) : (
-					<row key="split" role="omp.jobs.split">
-						<col key="master" role="omp.jobs.master">
-							<list
-								key={LIST_KEY}
-								scroll={listScroll}
-								selected={() => selectedJob()?.id}
-								max={{ lines: 12 }}
-								actions={{ click: "select", dblclick: "activate" }}
-							>
-								{() =>
-									view().rows.map(({ job, depth }) => <JobItem job={job} depth={depth} now={snapshot().now} />)
-								}
-							</list>
-						</col>
-						{() => {
-							const job = selectedJob();
-							const output = shown();
-							if (!job || !output) return null;
-							return (
-								<JobDetail
-									job={job}
-									detail={detail()}
-									now={snapshot().now}
-									cancellable={cancellable(job)}
-									shown={output}
-									preferences={preferences()}
-									scroll={outputScroll()} follow={outputTop() === undefined}
-								/>
-							);
-						}}
+					<row key="bar" role="omp.jobs.bar" align="center">
+						<icon role="omp.jobs.prefix" name="jobs" title="Background jobs" />
+						<tabs key={TABS_KEY} role="omp.jobs.tabs" aria="Jobs" active={() => selectedId()} items={items} />
 					</row>
 				)
 			}
-			<row key="actions" role="omp.actions" gap="sm" align="center">
-				{() =>
-					view().rows.length > 0 && (
-						<text
-							key="summary"
-							role="omp.jobs.summary"
-							text={`${view().running} running · ${view().recent} recent`}
-							wrap="none"
-						/>
-					)
-				}
-				<spacer grow={1} />
-				<ActionButton id="close" label="Close" title="Close  esc" keys={["escape"]} />
-			</row>
+			{() => {
+				const job = selectedJob();
+				const output = shown();
+				if (!job || !output) return null;
+				return (
+					<JobDetail job={job} detail={detail()} now={snapshot().now} shown={output} scroll={outputScroll()} follow={outputTop() === undefined} preferences={preferences()} />
+				);
+			}}
 		</col>
 	);
 }
 
-function JobItem(props: { job: JobsPanelJob; depth: number; now: number }): JSXNode {
-	const { job, depth } = props;
-	const age = formatDuration(jobAge(job, props.now));
-	const title = jobTitle(job);
-	const state = job.status === "completed" ? "done" : job.status;
-	const label: TspSpan[] = [];
-	if (depth > 0) label.push({ t: `${"   ".repeat(depth - 1)}└─ `, s: "mono dim" });
-	if (job.agentId !== undefined) label.push({ t: `${job.agentId} `, s: "strong" }, { t: title });
-	else label.push({ t: title, s: "mono" });
-	const tooltip = [
-		title,
-		job.caption,
-		job.intent !== undefined && job.intent !== job.label ? job.label : undefined,
-		`${t(STATUS_LABEL[job.status])} · ${job.type} · ${job.id}`,
-	].filter(line => line !== undefined);
-	return (
-		<item
-			key={job.id}
-			icon={TYPE_ICON[job.type] ?? "jobs"}
-			label={label}
-			value={[{ t: age, s: "mono" }]}
-			tone={STATUS_TONE[job.status]}
-			aria={`${title}, ${state}, ${age}`}
-			title={tooltip.join("\n")}
-		/>
-	);
+function jobTab(
+	job: JobsPanelJob,
+	now: number,
+	rootId: string | undefined,
+	cancellable: boolean,
+): TspTabsProps["items"][number] {
+	const age = formatDuration(jobAge(job, now));
+	const title = sanitizeDisplaySingleLine(jobTitle(job));
+	const label = job.ownerId && job.ownerId !== rootId ? `${sanitizeDisplaySingleLine(job.ownerId)}: ${title}` : title;
+	const state = t(STATUS_LABEL[job.status]);
+	return {
+		id: job.id,
+		icon: TYPE_ICON[job.type] ?? "jobs",
+		label,
+		badge: age,
+		tone: STATUS_TONE[job.status],
+		aria: `${label}, ${state}, ${age}`,
+		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
+		close: cancellable && job.status === "running" ? `Cancel job: ${title}` : undefined,
+	};
 }
 
 /** Facts of the selected job as a `kv` row. */
@@ -562,40 +588,19 @@ function JobDetail(props: {
 	job: JobsPanelJob;
 	detail: JobsPanelDetail | undefined;
 	now: number;
-	cancellable: boolean;
-	shown: ShellStepView;
+	shown: ShownOutput;
 	preferences: ShellVizPreferences;
 	scroll?: ScrollRequest;
 	follow: boolean;
 }): JSXNode {
 	const { job, detail, shown } = props;
 	const running = job.status === "running";
-	const age = Math.round(jobAge(job, props.now));
 	const command = detail?.command ?? (job.type === "task" ? undefined : job.label);
 	const facts = jobFacts(job, detail);
 	const presentation = stepPresentation(detail?.trace, props.preferences);
 	return (
 		<col key={stableKey(job.id)} role="omp.jobs.detail">
-			<row role="omp.jobs.status" gap="sm" align="center">
-				<text
-					role="omp.jobs.state"
-					spans={[STATUS_GLYPH[job.status], { t: ` ${t(STATUS_LABEL[job.status])}` }]}
-					tone={STATUS_TONE[job.status]}
-					wrap="none"
-				/>
-				<elapsed
-					role="omp.jobs.age"
-					age={age}
-					format="short"
-					title={running ? "Running for" : "Ran for"}
-					stopped={running ? undefined : age}
-				/>
-				<text role="omp.jobs.id" spans={[{ t: `${job.type} · ${job.id}`, s: "mono" }]} wrap="none" truncate="end" />
-				<spacer grow={1} />
-				{running && props.cancellable && (
-					<ActionButton id="cancel" label={t("overlays.jobs_panel.jobs_panel_cancel_job")} title={`${t("overlays.jobs_panel.jobs_panel_cancel_job")}  x`} tone="error" keys={["x"]} />
-				)}
-			</row>
+			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
 			{job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">
 					<text role="omp.jobs.title" text={jobTitle(job)} title={jobTitle(job)} wrap="word" />
@@ -609,42 +614,34 @@ function JobDetail(props: {
 					)}
 				</col>
 			)}
-			{presentation ? (
-				<shell
-					key="command"
-					role="omp.jobs.command"
-					presentation={presentation}
-					lang="bash"
-					preview={{ lines: COMMAND_PREVIEW_LINES }}
-					steps
-					focus={shown.focus}
-				/>
-			) : (
-				command !== undefined && (
-					<code
+			<col key="run" role="omp.jobs.run">
+				{presentation ? (
+					<shell
+						key="command"
 						role="omp.jobs.command"
-						text={command}
+						presentation={presentation}
 						lang="bash"
-						wrap
-						preview={{ lines: COMMAND_PREVIEW_LINES }}
+						steps
+						focus={shown.focus}
 					/>
-				)
-			)}
-			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
+				) : (
+					command !== undefined && <code key="command" role="omp.jobs.command" text={command} lang="bash" wrap />
+				)}
+				<JobOutput shown={shown} running={running} now={props.now} scroll={props.scroll} follow={props.follow} />
+			</col>
 			{detail?.widget && (
 				<col key="widget" role="omp.jobs.widget">
 					<JobWidget view={detail.widget} />
 				</col>
 			)}
-			<JobOutput shown={shown} running={running} scroll={props.scroll} follow={props.follow} />
 		</col>
 	);
 }
 
-function JobOutput(props: { shown: ShellStepView; running: boolean; scroll?: ScrollRequest; follow: boolean }): JSXNode {
+function JobOutput(props: { shown: ShownOutput; now: number; running: boolean; scroll?: ScrollRequest; follow: boolean }): JSXNode {
 	const { shown, running } = props;
-	const source = shown;
-	const flowing = source.flowing;
+	const { source } = shown;
+	const flowing = source.modified !== undefined && props.now - source.modified < FLOW_WINDOW_MS;
 	const menu: TspMenuProps | undefined =
 		shown.sources.length > 1
 			? {
@@ -661,9 +658,9 @@ function JobOutput(props: { shown: ShellStepView; running: boolean; scroll?: Scr
 				}
 			: undefined;
 	const note =
-		source.text === undefined
+		shown.text === undefined
 			? "Binary data"
-			: source.text === ""
+			: shown.text === ""
 				? source.open
 					? t("overlays.jobs_panel.jobs_panel_no_output_yet")
 					: t("overlays.jobs_panel.jobs_panel_no_output")
@@ -676,11 +673,11 @@ function JobOutput(props: { shown: ShellStepView; running: boolean; scroll?: Scr
 				) : (
 					<text role="omp.jobs.label" text={source.label} />
 				)}
-				{source.note && shown.pinned && (
+				{source.detail && (
 					<text
 						key="stream"
 						role="omp.jobs.stream"
-						spans={[{ t: source.note, s: "mono" }]}
+						spans={[{ t: source.detail, s: "mono" }]}
 						wrap="none"
 						truncate="end"
 					/>
@@ -718,7 +715,7 @@ function JobOutput(props: { shown: ShellStepView; running: boolean; scroll?: Scr
 				<ansi
 					key={`text-${stableKey(source.id)}`}
 					role="omp.jobs.output"
-					text={source.text ?? ""}
+					text={shown.text ?? ""}
 					follow={source.open && props.follow} scroll={props.scroll}
 					max={{ h: "16lines" }}
 				/>
@@ -731,7 +728,7 @@ function JobOutput(props: { shown: ShellStepView; running: boolean; scroll?: Scr
 function termDetail(
 	job: JobsPanelJob,
 	detail: JobsPanelDetail | undefined,
-	shown: ShellStepView | undefined,
+	shown: ShownOutput | undefined,
 ): JobsTermDetail {
 	const facts: string[] = [];
 	if (detail?.cwd) facts.push(`cwd ${detail.cwd}`);

@@ -1,89 +1,92 @@
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import { type } from "@oh-my-pi/omptype";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { transcriptionResponseError } from "./errors";
-import type { TranscriptionOptions } from "./openai-transcriptions";
-import type { TranscriptionRequest, TranscriptionResult } from "./types";
+import {
+	decodeTranscriptionUsage,
+	type TranscriptionOptions,
+	transcriptionResponseError,
+} from "./openai-transcriptions";
+import type { TranscriptionRequest, TranscriptionResult, TranscriptionWord } from "./types";
 
-const XAI_STT_TIMEOUT_MS = 10 * 60_000;
+const xaiWordSchema = type({
+	text: "string",
+	start: "number",
+	end: "number",
+	"speaker?": "number | string",
+});
 
-function emptyUsage(model: Model<Api>): Usage {
-	const usage: Usage = {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-	calculateCost(model, usage);
-	return usage;
-}
+const xaiResponseSchema = type({
+	text: "string",
+	"language?": "string",
+	"duration?": "number",
+	"words?": "object[]",
+});
 
-/** Call xAI's native multipart `/stt` endpoint. */
+/**
+ * Transcribe through xAI's `POST /v1/stt` (multipart, not OpenAI-shaped). The
+ * response always carries word timestamps; `{ text, start, end, speaker? }`
+ * words are normalized to {@link TranscriptionWord}.
+ */
 export async function transcribeXai(
 	model: Model<Api>,
 	request: TranscriptionRequest,
 	options: TranscriptionOptions,
 ): Promise<TranscriptionResult> {
+	if (request.prompt !== undefined) throw new AIError.ValidationError("xai-stt does not support prompt");
+	if (request.temperature !== undefined) throw new AIError.ValidationError("xai-stt does not support temperature");
+	if (request.timestampGranularities?.includes("segment")) {
+		throw new AIError.ValidationError("xai-stt does not support segment timestamps");
+	}
+
 	// xAI ignores option fields that follow `file`, so `file` goes last.
 	const form = new FormData();
 	form.append("model", model.id);
-	if (request.language?.trim()) form.append("language", request.language.trim());
-	const fileName = request.fileName?.trim() || "dictation.wav";
+	if (request.language !== undefined) form.append("language", request.language);
+	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
 
-	const timeoutSignal = AbortSignal.timeout(XAI_STT_TIMEOUT_MS);
-	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
 			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/stt`, {
 				method: "POST",
-				headers: {
-					...configuredHeaders,
-					Authorization: `Bearer ${key}`,
-					Accept: "application/json",
-					"User-Agent": USER_AGENT,
-				},
+				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
 				body: form,
-				signal,
+				signal: options.signal,
 			});
 			if (!attempt.ok) throw await transcriptionResponseError(attempt, model);
 			return attempt;
 		},
-		{ signal },
+		{ signal: options.signal },
 	);
 
-	let body: unknown;
-	try {
-		body = await response.json();
-	} catch (cause) {
-		throw new AIError.ProviderResponseError(
-			`${model.provider}/${model.id} transcription response is malformed JSON`,
-			{
-				provider: model.provider,
-				kind: "envelope",
-				cause,
-			},
-		);
+	const body: unknown = await response.json();
+	const parsed = xaiResponseSchema(body);
+	if (parsed instanceof type.errors) throw malformed(model, parsed.summary);
+	const words: TranscriptionWord[] = [];
+	for (const raw of parsed.words ?? []) {
+		const word = xaiWordSchema(raw);
+		if (word instanceof type.errors) throw malformed(model, `word ${words.length}: ${word.summary}`);
+		const { text, ...rest } = word;
+		words.push({ ...rest, word: text });
 	}
-	if (!body || typeof body !== "object") {
-		throw new AIError.ProviderResponseError(
-			`${model.provider}/${model.id} transcription response is malformed: expected a text string`,
-			{ provider: model.provider, kind: "envelope" },
-		);
-	}
-	const text: unknown = "text" in body ? body.text : undefined;
-	if (typeof text !== "string") {
-		throw new AIError.ProviderResponseError(
-			`${model.provider}/${model.id} transcription response is malformed: expected a text string`,
-			{ provider: model.provider, kind: "envelope" },
-		);
-	}
-	return { text: text.trim(), usage: emptyUsage(model) };
+	// xAI bills the audio duration; report it as usage seconds for per-second pricing.
+	const decoded = decodeTranscriptionUsage(model, { seconds: parsed.duration });
+	return {
+		text: parsed.text,
+		...(parsed.language !== undefined && { language: parsed.language }),
+		...(parsed.duration !== undefined && { duration: parsed.duration }),
+		...(parsed.words !== undefined && { words }),
+		...(decoded.seconds !== undefined && { seconds: decoded.seconds }),
+		usage: decoded.usage,
+	};
+}
+
+function malformed(model: Model<Api>, detail: string): AIError.ProviderResponseError {
+	return new AIError.ProviderResponseError(
+		`${model.provider}/${model.id} transcription response is malformed: ${detail}`,
+		{ provider: model.provider, kind: "envelope" },
+	);
 }

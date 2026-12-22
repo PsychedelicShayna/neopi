@@ -1,13 +1,13 @@
-Node: {{label}} (`{{key}}`, {{level}}, {{atomCount}} atoms)
-Period: {{localStart}} – {{localEnd}}
-Projects: {{projects}}
+Node: {{ label }} (`{{ key }}`, {{ level }}, {{ atomCount }} atoms)
+Period: {{ localStart }} – {{ localEnd }}
+Projects: {{ projects }}
 
 The children below are the only evidence. Each is either a lower summary or an enumeration of atoms.
 
-{{#each children}}
-### Child `{{key}}` — {{label}}
-Period: {{localStart}} – {{localEnd}} · {{atomCount}} atoms · projects: {{projects}}
+{% for item in children %}
+### Child `{{ item.key }}` — {{ item.label }}
+Period: {{ item.localStart }} – {{ item.localEnd }} · {{ item.atomCount }} atoms · projects: {{ item.projects }}
 
-{{{text}}}
+{{ item.text }}
 
-{{/each}}
+{% endfor %}

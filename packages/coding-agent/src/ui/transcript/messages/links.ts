@@ -3,7 +3,7 @@
  * Markdown source itself and would resolve `./a.ts` against its own idea of
  * the working directory.
  */
-import { lexMarkdown, type Token } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { isDirective, lexMarkdown, type Token } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 
 /**
  * `text` with the destination of every inline link and link definition
@@ -12,6 +12,7 @@ import { lexMarkdown, type Token } from "@oh-my-pi/pi-tui/text/markdown/lexer";
  * alone, as is a link whose source cannot be located exactly.
  */
 export function rewriteLinkDestinations(text: string, resolve: (href: string) => string | undefined): string {
+	if (!text.includes("]")) return text;
 	const edits: { start: number; end: number; target: string }[] = [];
 	let cursor = 0;
 	const visit = (tokens: readonly Token[] | undefined): void => {
@@ -43,6 +44,8 @@ export function rewriteLinkDestinations(text: string, resolve: (href: string) =>
 				if (at >= 0) cursor = at + token.raw.length;
 				continue;
 			}
+			// A rich block's title sits on its opener line, before its body.
+			if (isDirective(token)) visit(token.titleTokens);
 			visit(nested);
 			visit(items);
 		}

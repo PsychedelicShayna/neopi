@@ -8,10 +8,9 @@ Sidebar-owned chats carry browser commands on the same native messaging port as 
 
 ## Setup
 
-1. Run `npi browser-relay install` to write the unpacked extension and register its native host. In `chrome://extensions`, enable Developer mode, choose _Load unpacked_, and select the printed folder. The host admits the extension IDs of registered folders. The release ZIP alone does not register a host.
-2. Review the permissions before enabling the extension. It can access all sites, capture visible tabs, and inject the overlay used by Teach and element picking. Native messaging connects the panel to NeoPi; the extension also uses notifications, offscreen documents and local storage. This is broader access than the earlier relay. Do not load it into a profile you do not want NeoPi to control.
-3. Click NeoPi in the toolbar or press Cmd+E (Ctrl+E outside macOS) to open the panel. Start a new session in a directory or attach to a terminal session that is hosting a collab room (`/collab`, or set `collab.autoStart` to `control`). The panel can send screenshots and element picks, record workflows with Teach, and schedule saved shortcuts even while the panel is closed. A panel session's browser is your Chrome alone: every tab Eval's `browser.open` opens (subagents' included) appears in your window, and NeoPi never starts a browser of its own there.
-4. To drive Chrome from Eval outside the panel, opt in one of two ways:
+1. Run `omp browser-relay install` to write the omp extension and register its native host. If no supported Chromium profile has the extension yet, omp adds it to the last-used Chrome profile and restarts Chrome if it was running. To install into another browser instead — Chrome Beta, Dev or Canary, Chromium, Brave or Helium — name it in `browser.relayBrowser` first (for example, `omp config set browser.relayBrowser helium`). Use `--profile <dir>` (for example, `--profile "Profile 1"`) to install into and report on that profile even if the extension is already loaded elsewhere. If unattended installation is unavailable (or with `--no-chrome`), open `chrome://extensions` in the intended profile, turn on Developer mode, choose _Load unpacked_, and select the printed directory. The files are also available as `omp-browser-relay-extension.zip` in GitHub releases; the CLI install is still needed to register the native host for new panel sessions.
+2. Click omp in the toolbar or press Cmd+E (Ctrl+E outside macOS) to open the panel. Start a new session in a directory or attach to a terminal session that is hosting a collab room (`/collab`, or set `collab.autoStart` to `control`). The panel can send screenshots and element picks, record workflows with Teach, and schedule saved shortcuts even while the panel is closed. A panel session's browser is your Chrome alone: every tab Eval's `browser.open` opens (subagents' included) appears in your window, and omp never starts a browser of its own there.
+3. To drive Chrome from Eval outside the panel, opt in one of two ways:
    - **Per call** — pass `app: "relay"` to `browser.open(...)` in Eval. Works without any setting and persists nothing: the configured default for every other call and session stays whatever it already was.
    - **As the default** — `npi config set browser.relay true` makes the relay the default for **every top-level session using this profile, in every project** (project-level settings, `PI_BROWSER_RELAY`, and an explicit `app` choice still take precedence). Any such session's ordinary `browser.open(...)` call will then drive your real browser, including `npi -p` runs and other background sessions you aren't watching; without `target` such a call opens its own background tab in your logged-in profile. Subagents skip the default (and `PI_BROWSER_RELAY=1`) and reach the relay only with `app: "relay"`.
 
@@ -21,7 +20,7 @@ That's it: nothing needs starting. The relay is up whenever Chrome runs with the
 
 ### Updates
 
-Use `npi browser-relay install --dir <folder>` to register a custom unpacked directory. Its path determines its extension ID. Registered builds can reload when idle. A change that expands access requires explicit installation; review the new permissions before enabling it.
+After that, updates need no action. omp keeps registered folders current: `omp update`, the first launch of a new version or rebuilt source checkout, `install`, and `omp browser-relay sync` all rewrite them. Each write asks the running relay to recheck. When the extension runs a different build from the one in its folder, the relay reloads it once it is idle. A relay newer than the extension also rewrites the folder itself. Chrome keeps the extension's ID, settings and _Allow access to file URLs_ through the reload because the ID comes from the folder path; the manifest deliberately carries no `key`. Run `omp browser-relay install --dir <folder>` once for any custom unpacked directory that isn't registered yet. That also adds the folder's ID to the native host's allowed origins.
 
 ## Development
 
@@ -32,7 +31,7 @@ Use `npi browser-relay install --dir <folder>` to register a custom unpacked dir
 ## Limitations
 
 - `chrome://`, DevTools, Web Store, and other-extension pages are not attachable and are hidden from the agent.
-- Chrome shows its "is debugging this browser" infobar while any tab is attached; dismissing it detaches that tab until it navigates again.
+- Chrome shows its "is debugging this browser" infobar while any tab is attached; dismissing it detaches that tab until it navigates again. `omp browser-relay chill` (macOS and Linux) restarts Chrome, or the browser `browser.relayBrowser` names, with `--silent-debugger-extension-api`, which hides the infobar, and restores its tabs; it gives up rather than force-quit a browser held open by a "Leave site?" dialog.
 - A tab with DevTools open can't be attached (one debugger per tab — the constraint the relay multiplexes around for its own clients).
 - Chrome may refuse debugging because of another debugger or an extension frame. NeoPi reports the refusal without removing or hiding another extension’s content. Close the conflicting UI yourself before retrying.
 - The relay binds only to loopback. Treat access to its endpoint as access to your logged-in browser.

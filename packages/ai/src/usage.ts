@@ -5,17 +5,8 @@
  * and shared quotas across providers.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { FetchImpl, Provider } from "./types";
-export type UsageUnit =
-	| "percent"
-	| "tokens"
-	| "images"
-	| "requests"
-	| "credits"
-	| "usd"
-	| "minutes"
-	| "bytes"
-	| "unknown";
+import type { FetchImpl, Provider, ServiceTier } from "./types";
+export type UsageUnit = "percent" | "tokens" | "images" | "requests" | "credits" | "usd" | "minutes" | "bytes" | "unknown";
 
 export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
 
@@ -36,6 +27,13 @@ export interface UsageWindow {
 	 */
 	resetLabel?: string;
 }
+
+/**
+ * {@link UsageWindow.id} of limits read off a provider's retry-after refusals
+ * instead of a usage endpoint. All-or-nothing: a blocked account reads
+ * exhausted until the stated reset, its unblocked siblings read 0%.
+ */
+export const RETRY_AFTER_WINDOW_ID = "retry-after";
 
 /** Quantitative usage data. */
 export interface UsageAmount {
@@ -67,6 +65,12 @@ export interface UsageScope {
 	sharedGroup?: string;
 }
 
+/** A model's share of usage so far, not a limit or a fraction of the full allowance. */
+export interface UsageModelShare {
+	modelId: string;
+	usedPercentage: number;
+}
+
 /** Marks a carried or synthesized counter that has no fresh upstream measurement. */
 export const routingOnlyUsageLimit = Symbol("routingOnlyUsageLimit");
 
@@ -80,6 +84,8 @@ export interface UsageLimit {
 	window?: UsageWindow;
 	amount: UsageAmount;
 	status?: UsageStatus;
+	/** Informational breakdown of this limit's consumption, excluded from quota decisions. */
+	modelUsages?: UsageModelShare[];
 	notes?: string[];
 	/** Local provenance only; normal routing and usage display still use the limit. */
 	[routingOnlyUsageLimit]?: true;
@@ -271,6 +277,11 @@ export interface ClientUsageReport {
 	hostname?: string;
 	/** Application label for the process that burned the tokens (e.g. `npi`, `robomp`). */
 	app?: string;
+	/**
+	 * omp version of the process that sent its own report (never a gateway-relayed one). Stored
+	 * per install, so apps sharing a config root leave the last version any of them reported.
+	 */
+	version?: string;
 	entries: ObservedUsageEntry[];
 }
 
@@ -349,6 +360,9 @@ export const usageScopeSchema = type({
 	"sharedGroup?": "string",
 });
 
+/** Validates the optional model breakdown on local and brokered quota reports. */
+export const usageModelSharesSchema = type({ modelId: "string", usedPercentage: "number" }).array();
+
 export const usageLimitSchema = type({
 	id: "string",
 	label: "string",
@@ -356,6 +370,7 @@ export const usageLimitSchema = type({
 	"window?": usageWindowSchema,
 	amount: usageAmountSchema,
 	"status?": usageStatusSchema,
+	"modelUsages?": usageModelSharesSchema,
 	"notes?": "string[]",
 });
 
@@ -390,6 +405,7 @@ export const usageReportSchema = type({
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
 	"notes?": "string[]",
+	// A provider can include `pollAfterMs` in metadata to extend its minimum refresh interval.
 	"metadata?": { "[string]": "unknown" },
 	// `raw` is provider-specific and may be anything; the broker strips it before
 	// sending the report over the wire, so accept-but-ignore here.
@@ -419,8 +435,6 @@ export interface UsageCredential {
 	enterpriseUrl?: string;
 	/** Account residency used for region-aware provider routing. */
 	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
-	activeOrganizationId?: string;
 	metadata?: Record<string, unknown>;
 	apiEndpoint?: string;
 	/** Kiro profile ARN the login routes by (see OAuthCredentials.kiroProfileArn). */
@@ -442,6 +456,8 @@ export interface UsageFetchContext {
 	fetch: FetchImpl;
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
+	onRateLimit?: (retryAfter: string | null) => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed
@@ -455,6 +471,10 @@ export interface UsageProvider {
 	id: Provider;
 	/** Bump to retire cached reports of an older shape during last-good retention. */
 	cacheVersion?: number;
+	/** Minimum time between successful usage queries for the same account. */
+	minRefreshIntervalMs?: number;
+	/** Only probe on user actions or after turns, never on idle polls or during credential selection. */
+	onDemandOnly?: boolean;
 	fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null>;
 	/** Parse provider rate-limit response headers (lowercased keys) into a usage report, if supported. */
 	parseRateLimitHeaders?(
@@ -480,6 +500,8 @@ export interface UsageProvider {
 export interface CredentialRankingContext {
 	/** Provider model id, when the caller is selecting a credential for one model. */
 	modelId?: string;
+	/** Service tier the request will ask for, when selection should prefer accounts that offer it. */
+	serviceTier?: ServiceTier;
 }
 
 /** Classify an account report as eligible, ineligible, or unknown for a model's plan gate. */
@@ -493,6 +515,14 @@ export interface CredentialRankingStrategy {
 	 * `undefined` when every plan may serve the model.
 	 */
 	planGate?(context: CredentialRankingContext): PlanGate | undefined;
+	/**
+	 * Account gate for `context.serviceTier`: a classifier for whether the account behind a usage
+	 * report offers that tier — yes (`true`), no (`false`), or unknown (`undefined`, not reported) —
+	 * or `undefined` when the provider cannot tell accounts apart for it. Unlike {@link planGate}
+	 * this only biases selection: an account without the tier still serves once those with it are
+	 * blocked or spent.
+	 */
+	tierGate?(context: CredentialRankingContext): PlanGate | undefined;
 	/** Idle window after which a session pin stops suppressing usage re-ranking because the provider's prompt cache cannot still be warm; omit for indefinite stickiness. */
 	stickyWarmMs?: number;
 	/** Extract the primary (short) and secondary (long) window limits from a usage report. */

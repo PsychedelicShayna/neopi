@@ -256,12 +256,12 @@ export const stateDefs = {
 			liveSteered: absentAs(
 				doc(
 					"number.integer",
-					"Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them.",
+					"Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them.",
 				),
 				0,
 			),
 		},
-		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`.",
+		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.",
 	),
 	ToolDescriptor: { name: "string", description: "string", "parameters?": "unknown", "examples?": "unknown[]" },
 	Goal: doc(
@@ -312,6 +312,25 @@ export const stateDefs = {
 		"UsageLimitLowPriority | UsageLimitWrapUp",
 		"Provider-neutral state of an account past its usage limit, discriminated by `stage`.",
 	),
+	AdvisorStatus: doc(
+		"'running' | 'paused' | 'quota_exhausted' | 'error' | 'no_model'",
+		"`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status.",
+	),
+	AdvisorModel: doc(
+		{ provider: "string", id: "string" },
+		"The model an advisor runs on, by provider and id only; transport fields such as headers are never sent.",
+	),
+	AdvisorInfo: doc(
+		{
+			name: "string",
+			status: "AdvisorStatus",
+			"model?": doc(
+				"AdvisorModel",
+				"The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.",
+			),
+		},
+		"One configured advisor: its name, runtime status, and resolved model.",
+	),
 	SessionState: {
 		"activeRole?": "string",
 		chatMode: "ChatModeSetting",
@@ -333,6 +352,10 @@ export const stateDefs = {
 		steeringMode: absentAs("QueueMode", "one-at-a-time"),
 		followUpMode: absentAs("QueueMode", "one-at-a-time"),
 		interruptMode: absentAs("InterruptMode", "immediate"),
+		"continueShortcuts?": doc(
+			"string[]",
+			"Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`.",
+		),
 		"sessionFile?": "string",
 		sessionId: "string",
 		"sessionName?": "string",
@@ -341,6 +364,20 @@ export const stateDefs = {
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),
 		fastModeActive: absentAs("boolean", false),
+		planModeEnabled: absentAs(doc("boolean", "Plan mode is on; `/plan on` and `/plan off` switch it."), false),
+		"fastModeSupported?": doc(
+			"boolean",
+			"Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown.",
+		),
+		extendedContextEnabled: absentAs(doc("boolean", "Larger context windows are on (`/extended-context`)."), false),
+		computerActive: absentAs(doc("boolean", "Computer use is loaded in this session (`/computer`)."), false),
+		dictationAvailable: absentAs(
+			doc(
+				"boolean",
+				"`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider.",
+			),
+			false,
+		),
 		slowModeSupported: absentAs(doc("boolean", "`/slow` applies to the active model."), false),
 		slowModeEnabled: absentAs(
 			doc("boolean", "`/slow` is on for the active model; always `false` when `slowModeSupported` is `false`."),
@@ -357,6 +394,17 @@ export const stateDefs = {
 		"usageLimit?": doc(
 			"UsageLimitState",
 			"Usage-limit stage of the active model's account; absent outside wrap-up and low priority.",
+		),
+		advisorEnabled: absentAs(
+			doc("boolean", "The advisor setting is on for this session, even when no advisor model resolved."),
+			false,
+		),
+		advisors: absentAs(
+			doc(
+				"AdvisorInfo[]",
+				"Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false.",
+			),
+			[],
 		),
 		tokensPerSecond: absentAs("number | null", null),
 		messageCount: absentAs("number.integer", 0),
@@ -392,11 +440,25 @@ export const stateDefs = {
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},
 
+	PublishedShellJob: {
+		id: "string",
+		token: "number.integer",
+		label: "string",
+		"pid?": "number.integer",
+		"deadlineAt?": "number",
+		observeOnly: "boolean",
+		streams: "boolean",
+	},
 	BashResult: {
+		"backgroundJobs?": doc("PublishedShellJob[]", "Jobs the command left running, independent of its own exit code."),
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",
@@ -430,6 +492,10 @@ export const stateDefs = {
 			"The command ended in another directory than it started in; the next command starts in its own cwd.",
 		),
 		"errexit?": doc("boolean", "The command ended with `set -e` on; the next command starts with it off."),
+		"exited?": doc(
+			"boolean",
+			"The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.",
+		),
 		"images?": "ImageContent[]",
 		"trace?": doc(
 			JSON_OBJECT,
@@ -514,7 +580,7 @@ export const stateDefs = {
 	},
 	PromoteQueuedMessageResult: { promoted: "boolean" },
 	RestoredQueuedMessage: doc(
-		{ text: "string", "images?": "ImageContent[]" },
+		{ text: "string", "richText?": "unknown", "images?": "ImageContent[]", "audios?": "AudioContent[]" },
 		"Queued user content withdrawn from the queue, as the editor would restore it.",
 	),
 	AbortAndRestoreQueueResult: doc(
@@ -543,6 +609,13 @@ export const stateDefs = {
 		total: "number.integer",
 	},
 	SessionCredits: { cost: "number", committedCost: "number", acuCost: "number" },
+	SessionAiu: {
+		nano: doc("number", "Reported charge in nano-AIU (1e9 = 1 AI credit)."),
+		unknownCalls: doc(
+			"number.integer",
+			"Calls whose billing frame never arrived; positive makes `nano` a lower bound.",
+		),
+	},
 	SessionStats: {
 		"sessionFile?": "string",
 		sessionId: "string",
@@ -555,6 +628,11 @@ export const stateDefs = {
 		premiumRequests: "number",
 		cost: "number",
 		"credits?": "SessionCredits",
+		"tokensMissingCalls?": doc(
+			"number.integer",
+			"Calls whose provider reported no token counts: `tokens` and `cost` undercount them.",
+		),
+		"aiu?": doc("SessionAiu", "Server-reported AI credits of the session and its subagent tree."),
 		"routedModels?": "Record<string, number>",
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
@@ -613,20 +691,17 @@ export const stateDefs = {
 		"notes?": "TreeAskItemNote[]",
 		"timedOut?": "boolean",
 	},
+	TreeAskAnswer: { name: "string", question: "string", answer: "string" },
 	TreeAskDetails: {
-		"question?": "string",
-		"options?": "string[]",
-		"multi?": "boolean",
-		"selectedOptions?": "string[]",
-		"customInput?": "string",
-		"notes?": "TreeAskItemNote[]",
+		answers: "TreeAskAnswer[]",
+		"notes?": "FormOptionNote[]",
 		"timedOut?": "boolean",
 		"results?": "TreeAskQuestionResult[]",
 		"chatRedirect?": "boolean",
 		"questions?": "string[]",
 	},
 	TreeAskReanswer: { content: "UserContent[]", "details?": "TreeAskDetails", "isError?": "boolean" },
-	TreeAskReopen: { toolCallId: "string", questions: "AskQuestion[]" },
+	TreeAskReopen: { toolCallId: "string", html: "string" },
 	NavigateTreeResult: {
 		sessionId: "string",
 		"sessionFile?": "string",
@@ -818,9 +893,18 @@ export const stateDefs = {
 			detail: "string",
 			type: "'api_key' | 'oauth'",
 			active: "boolean",
+			"connection?": doc(
+				"LogoutAccountConnection",
+				"Present when signing out can also disconnect the account at the provider.",
+			),
 		},
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
+	LogoutAccountConnection: {
+		disconnectLabel: doc("string", "Label for the action that disconnects the account at the provider."),
+		"manage?": doc("LogoutAccountLink", "Provider page where the connection can be managed."),
+	},
+	LogoutAccountLink: { label: "string", url: "string" },
 	HandoffResult: { "savedPath?": "string" },
 	PromptAck: doc(
 		{ "agentInvoked?": "boolean", "userEntryId?": "string" },

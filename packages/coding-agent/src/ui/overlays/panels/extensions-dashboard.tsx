@@ -7,7 +7,7 @@
  * `omp.extensions`); the list and the inspector also draw alone.
  */
 import * as os from "node:os";
-import { computed, nativeRendering, nativeSupports, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspPickerAction, TspPickerScope, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import {
 	sanitizeDisplayField,
@@ -415,80 +415,14 @@ function initials(label: string): string {
 export function ExtensionDashboard(props: { readonly model: ExtensionDashboardModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
-	const view = computed(() => (rev(), model.list.rev(), model.inspector.rev(), model.list.pickerView(model.tools())));
+	// One picker view per update, shared by every picker prop below.
+	const view = computed(() => (rev(), model.list.rev(), model.inspector.rev(), model.list.pickerView()));
 	const preview = () => {
 		rev();
 		if (model.help) return menuHelpLines(undefined, t("overlays.extension_dashboard.navigation_help")).map(line => <text text={line} />);
 		model.inspector.rev();
-		return inspectorPreview(model.inspector, model.expandGlyph, key => model.terminal.theme().symbols.symbol(key), model.nativeScroll, model.tools());
+		return inspectorPreview(model.inspector, model.expandGlyph, key => model.terminal.theme().symbols.symbol(key), model.nativeScroll, snapshotTools(model.tools()));
 	};
-	if (nativeRendering() && !nativeSupports("picker")) {
-		return <col grow={1} gap="md" onKey={key => {
-			if (key.kind === "release") return false;
-			model.key(key);
-			return true;
-		}} onAction={act => {
-			if (act.startsWith("scope:")) model.event("action", act.slice(6), "scope");
-			else model.event("action", undefined, act);
-		}}>
-			<text text={() => {
-				rev();
-				const total = String(model.tabFiltered.length);
-				const count = model.searchQuery ? t("overlays.extension_dashboard.filtered_count", { shown: String(model.searchFiltered.length), total })
-					: t("overlays.extension_dashboard.extension_count", { total });
-				return t("overlays.extension_dashboard.dashboard_title") + " · " + count;
-			}} />
-			<row gap="sm">{() => {
-				rev();
-				return model.tabViews().map((tab, i) => <ActionButton id={"scope:" + tab.id} label={tab.label}
-					tone={i === model.activeTab ? "accent" : undefined} disabled={tab.muted ? tab.label : undefined} />);
-			}}</row>
-			<text key="search" text={() => {
-				rev();
-				const query = model.list.field.value;
-				const error = compileMenuRegex(query)?.error;
-				const hint = error ? t("overlays.extension_dashboard.search_invalid_regex", {error})
-					: t(model.list.editingSearch ? "tui.components.search.prefix" : "overlays.extension_dashboard.search_hint");
-				return hint + query;
-			}} />
-			<row gap="md" grow={1}>
-				<list key="extensions" grow={1} virtual empty={t("overlays.extension_list.no_extensions")} selected={() => {
-					model.list.rev();
-					const row = model.list.selectedRow();
-					return row ? rowId(row) : null;
-				}} onSelect={id => model.event("select", id)} onActivate={id => model.event("activate", id)}>
-					{() => {
-						const { items, order } = view();
-						let index = 0;
-						return order.map(entry => {
-							if (typeof entry !== "string") return <item key={entry.group} label={entry.label} value={String(entry.count)} />;
-							const item = items[index++]!;
-							const status = item.dot === "success" ? "enabled" : item.dot === "warning" ? "shadowed" : item.dot === "pending" ? "running" : "disabled";
-							const label: TspSpan[] = [{ s: item.dot ?? "dim", t: model.terminal.theme().symbols.symbol("status." + status) + " " }];
-							if (typeof item.label === "string") label.push({ s: item.tone === "muted" ? "dim" : "strong", t: item.label });
-							else label.push(...item.label);
-							for (const badge of item.badges ?? []) label.push({ s: badge.tone ?? "muted", t: "  " + badge.text });
-							return <item key={item.id} disabled={item.disabled ? true : undefined} label={label} detail={item.detail} />;
-						});
-					}}
-				</list>
-				<col key="inspector" grow={1} basis={0}>{preview}</col>
-			</row>
-			<row gap="sm">{() => {
-				rev();
-				const selected = model.list.selectedSwitch();
-				return [
-					<ActionButton id="toggle" label={t(!selected ? "overlays.extension_dashboard.toggle_button" : selected.on ? "overlays.extension_dashboard.disable_button" : "overlays.extension_dashboard.enable_button")}
-						keys={model.pane === "list" && !model.list.editingSearch ? ["space"] : undefined}
-						disabled={selected ? selected.blocked : t("overlays.extension_dashboard.select_extension_tooltip")} />,
-					<ActionButton id="expand" label={t(model.inspector.expanded ? "overlays.extension_dashboard.collapse_button" : "overlays.btw_controller.expand")} keys={model.expandKey.split("+")} />,
-					model.list.field.value ? <ActionButton id="clear" label={t("tui.picker.clear_search")} /> : null,
-					<spacer grow={1} />,
-					<ActionButton id="close" label={t(model.list.editingSearch ? "tui.picker.back_to_list" : "tui.picker.close")} keys={["escape"]} />,
-				];
-			}}</row>
-		</col>;
-	}
 	const root = (
 		<picker
 			term={() => ({ role: "omp.extensions", dashboard: model, rev: rev() })}

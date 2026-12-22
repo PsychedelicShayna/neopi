@@ -145,7 +145,7 @@ describe("session selector Vim navigation and safe history", () => {
 		fuzzy.title = "a b c";
 		const complete = Promise.withResolvers<SessionListingResult>();
 		let listing: SessionListing = { sessions: rows.slice(0, 2), complete: complete.promise };
-		const view = visit({ sessions: rows.slice(0, 2), loadAllSessions: async () => listing, historyMatcher: () => [history.id] });
+		const view = visit({ sessions: rows.slice(0, 2), loadAllSessions: async () => listing, historyMatcher: () => new Map([[history.id, "abc"]]) });
 		view.press("ctrl+n"); await Promise.resolve(); view.type("/abc"); view.press("enter"); vi.runAllTimers();
 		expect(view.props().order).toEqual([history.path]); view.leave();
 		listing = { sessions: rows }; complete.resolve(listing); await complete.promise;
@@ -158,7 +158,7 @@ describe("session selector Vim navigation and safe history", () => {
 		} finally { view.leave(); }
 	});
 	it("cancels delayed history matching when left", () => {
-		vi.useFakeTimers(); const historyMatcher = vi.fn(() => [] as string[]);
+		vi.useFakeTimers(); const historyMatcher = vi.fn(() => new Map<string, string>());
 		const view = visit({ historyMatcher }); view.type("/query"); view.leave(); vi.runAllTimers();
 		expect(historyMatcher).not.toHaveBeenCalled(); expect(view.resumed).not.toHaveBeenCalled();
 	});

@@ -1,6 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "@oh-my-pi/pi-tui/chat/messages";
+import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "../session/transcript/messages";
 import { ToolError } from "../tools/tool-errors";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset, resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";

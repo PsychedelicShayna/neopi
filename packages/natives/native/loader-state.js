@@ -1,4 +1,3 @@
-import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
@@ -12,7 +11,7 @@ import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionSta
  *
  * Owns every step between "Node imports `native/index.js`" and "the right
  * `pi_natives.<platform>-<arch>*.node` is required, validated, and returned":
- * platform/variant detection, candidate-path resolution, on-disk staging from
+ * platform detection, candidate-path resolution, on-disk staging from
  * `node_modules` (Windows update safety), embedded-addon extraction (Bun
  * standalone binaries), release-stamp validation, and the aggregated error
  * surface for diagnostic-friendly failures.
@@ -79,7 +78,7 @@ export function getNativesDir() {
  * package's scope directory for the leaf that holds the addon, matching the
  * running version (issue #8901).
  */
-function findScopedLeafPackageDir(platformTag, addonFilenames) {
+function findScopedLeafPackageDir(platformTag, addonFilename) {
 	const scopeDir = path.join(import.meta.dir, "..", "..");
 	let names;
 	try {
@@ -91,17 +90,17 @@ function findScopedLeafPackageDir(platformTag, addonFilenames) {
 	const leaves = names.filter(name => name === leafName || name.startsWith(`${leafName}@${packageJson.version}@`));
 	for (const name of leaves) {
 		const dir = path.join(scopeDir, name);
-		if (addonFilenames.some(filename => fs.existsSync(path.join(dir, filename)))) return dir;
+		if (fs.existsSync(path.join(dir, addonFilename))) return dir;
 	}
 	return null;
 }
 
-function resolveLeafPackageDir(platformTag, addonFilenames) {
+function resolveLeafPackageDir(platformTag, addonFilename) {
 	try {
 		const require_ = createRequire(import.meta.url);
 		return path.dirname(require_.resolve(`@oh-my-pi/pi-natives-${platformTag}/package.json`));
 	} catch {
-		return findScopedLeafPackageDir(platformTag, addonFilenames);
+		return findScopedLeafPackageDir(platformTag, addonFilename);
 	}
 }
 
@@ -111,7 +110,7 @@ function resolveLeafPackageDir(platformTag, addonFilenames) {
 
 /**
  * @param {{
- *   embeddedAddon: { platformTag: string; version: string; files: unknown[] } | null | undefined;
+ *   embeddedAddon: { platformTag: string; version: string; file: unknown } | null | undefined;
  *   env: Record<string, string | undefined>;
  *   importMetaUrl: string | null | undefined;
  * }} input
@@ -127,21 +126,6 @@ export function detectCompiledBinary({ embeddedAddon, env, importMetaUrl }) {
 	}
 	return false;
 }
-/**
- * @param {{ tag: string; arch: string; variant: "modern" | "baseline" | null | undefined }} input
- * @returns {string[]}
- */
-export function getAddonFilenames({ tag, arch, variant }) {
-	const defaultFilename = `pi_natives.${tag}.node`;
-	if (arch !== "x64" || !variant) return [defaultFilename];
-	const baselineFilename = `pi_natives.${tag}-baseline.node`;
-	const modernFilename = `pi_natives.${tag}-modern.node`;
-	if (variant === "modern") {
-		return [modernFilename, baselineFilename, defaultFilename];
-	}
-	return [baselineFilename, defaultFilename];
-}
-
 /**
  * Decide whether the loader should mirror the package's `native/<filename>.node`
  * into the per-version cache directory (`~/.omp/natives/<version>/`) before loading.
@@ -174,7 +158,7 @@ export function shouldStageNodeModulesAddon({ platform, isCompiledBinary, native
 
 /**
  * @param {{
- *   addonFilenames: string[];
+ *   addonFilename: string;
  *   isCompiledBinary: boolean;
  *   stageFromNodeModules?: boolean;
  *   nativeDir: string;
@@ -186,7 +170,7 @@ export function shouldStageNodeModulesAddon({ platform, isCompiledBinary, native
  * @returns {string[]}
  */
 export function resolveLoaderCandidates({
-	addonFilenames,
+	addonFilename,
 	isCompiledBinary,
 	stageFromNodeModules = false,
 	nativeDir,
@@ -195,25 +179,15 @@ export function resolveLoaderCandidates({
 	versionedDir,
 	userDataDir,
 }) {
-	const baseReleaseCandidates = addonFilenames.flatMap(filename => [
-		path.join(nativeDir, filename),
-		path.join(execDir, filename),
-	]);
-	const leafCandidates = leafPackageDir ? addonFilenames.map(filename => path.join(leafPackageDir, filename)) : [];
-	const compiledCandidates = addonFilenames.flatMap(filename => [
-		path.join(versionedDir, filename),
-		path.join(userDataDir, filename),
-	]);
-	const stagedCandidates = stageFromNodeModules ? addonFilenames.map(filename => path.join(versionedDir, filename)) : [];
-	let releaseCandidates;
-	if (isCompiledBinary) {
-		releaseCandidates = [...compiledCandidates, ...baseReleaseCandidates];
-	} else if (stageFromNodeModules) {
-		releaseCandidates = [...stagedCandidates, ...leafCandidates, ...baseReleaseCandidates];
-	} else {
-		releaseCandidates = [...leafCandidates, ...baseReleaseCandidates];
-	}
-	return [...new Set(releaseCandidates)];
+	const dirs = isCompiledBinary
+		? [versionedDir, userDataDir, nativeDir, execDir]
+		: [
+				...(stageFromNodeModules ? [versionedDir] : []),
+				...(leafPackageDir ? [leafPackageDir] : []),
+				nativeDir,
+				execDir,
+			];
+	return [...new Set(dirs.map(dir => path.join(dir, addonFilename)))];
 }
 
 // =========================================================================
@@ -225,7 +199,9 @@ function parseReleaseVersion(version) {
 
 function isOlderReleaseVersion(candidate, current) {
 	const candidateParts = parseReleaseVersion(candidate);
-	const currentParts = parseReleaseVersion(current);
+	// A prerelease (`19.4.11-canary.1`) counts as its release here: every release below
+	// 19.4.11 is older, 19.4.11 itself and anything above stays.
+	const currentParts = parseReleaseVersion(current.replace(/-[0-9A-Za-z.-]+$/, ""));
 	if (!candidateParts || !currentParts) return false;
 	for (let index = 0; index < candidateParts.length; index++) {
 		if (candidateParts[index] !== currentParts[index]) {
@@ -358,190 +334,8 @@ export function cleanupStaleNativeVersions({ nativesDir, currentVersion, inUse =
 
 // Side-effectful loader. Everything below runs only when `loadNative()` is
 // called from `native/index.js` — tests that only import the pure helpers
-// above pay nothing for variant detection, subprocess spawns, or fs probes.
+// above pay nothing for fs probes.
 // =========================================================================
-
-/**
- * Hidden env key for the resolved x64 variant. Once any context (main thread,
- * worker, subprocess) finishes variant detection, the result is written here
- * so every Bun worker and child process spawned afterwards inherits the same
- * verdict and skips re-detection. See `selectCpuVariant` for the lookup order.
- */
-const VARIANT_CACHE_ENV_KEY = "__PI_NATIVE_VARIANT_CACHE";
-
-/**
- * Spawn `command` with `args` and capture stdout. Prefers `Bun.spawnSync`
- * because Bun's `child_process.spawnSync` shim has been observed to return
- * non-zero / null in worker threads on macOS even when the same binary works
- * fine from the parent — the failure mode behind issue #3238, where the worker
- * silently falls back to the "baseline" variant. Falls back to the Node shim
- * for non-Bun embeds.
- */
-function runCommand(command, args) {
-	if (typeof Bun !== "undefined" && typeof Bun.spawnSync === "function") {
-		try {
-			const result = Bun.spawnSync([command, ...args], { stdout: "pipe", stderr: "pipe" });
-			if (result.exitCode === 0) {
-				return result.stdout.toString("utf-8").trim();
-			}
-		} catch {
-			// fall through to childProcess
-		}
-	}
-	try {
-		const result = childProcess.spawnSync(command, args, { encoding: "utf-8" });
-		if (result.error) return null;
-		if (result.status !== 0) return null;
-		return (result.stdout || "").trim();
-	} catch {
-		return null;
-	}
-}
-
-function getVariantOverride() {
-	const value = process.env.PI_NATIVE_VARIANT;
-	if (!value) return null;
-	if (value === "modern" || value === "baseline") return value;
-	return null;
-}
-
-function detectAvx2Support() {
-	if (process.arch !== "x64") {
-		return false;
-	}
-
-	if (process.platform === "linux") {
-		try {
-			const cpuInfo = fs.readFileSync("/proc/cpuinfo", "utf8");
-			return /\bavx2\b/i.test(cpuInfo);
-		} catch {
-			return false;
-		}
-	}
-
-	if (process.platform === "darwin") {
-		// Try the absolute path before bare `sysctl`: PATH may not include
-		// `/usr/sbin` in worker/embedded spawn contexts (issue #3238).
-		for (const sysctlBin of ["/usr/sbin/sysctl", "sysctl"]) {
-			const leaf7 = runCommand(sysctlBin, ["-n", "machdep.cpu.leaf7_features"]);
-			if (leaf7 && /\bAVX2\b/i.test(leaf7)) return true;
-			const features = runCommand(sysctlBin, ["-n", "machdep.cpu.features"]);
-			if (features && /\bAVX2\b/i.test(features)) return true;
-		}
-		return false;
-	}
-
-	if (process.platform === "win32") {
-		// Under Bun, ask the kernel: PF_AVX2_INSTRUCTIONS_AVAILABLE == 40. Exact,
-		// and ~0.5 ms against ~270 ms for the PowerShell spawn it replaces on the
-		// startup path.
-		if (typeof Bun !== "undefined") {
-			try {
-				const { dlopen, FFIType } = createRequire(import.meta.url)("bun:ffi");
-				const kernel32 = dlopen("kernel32.dll", {
-					IsProcessorFeaturePresent: { args: [FFIType.u32], returns: FFIType.i32 },
-				});
-				try {
-					return kernel32.symbols.IsProcessorFeaturePresent(40) !== 0;
-				} finally {
-					kernel32.close();
-				}
-			} catch {
-				// No FFI (embedder policy, unusual host): fall through to the shell probe.
-			}
-		}
-		// Node embeds have no `bun:ffi`. `[System.Runtime.Intrinsics.X86.Avx2]`
-		// exists only on .NET Core, so `pwsh` (PowerShell 7) answers correctly
-		// while a stock `powershell.exe` (Windows PowerShell 5.1, .NET Framework)
-		// raises TypeNotFound and pins such hosts to the baseline addon.
-		for (const shell of ["pwsh.exe", "powershell.exe"]) {
-			const output = runCommand(shell, [
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				"[System.Runtime.Intrinsics.X86.Avx2]::IsSupported",
-			]);
-			if (output && output.toLowerCase() === "true") return true;
-			if (output && output.toLowerCase() === "false") return false;
-		}
-		return false;
-	}
-
-	return false;
-}
-
-/**
- * Pure variant-selection helper, exposed for unit tests. Resolution order:
- *
- *   1. `override` (user-facing `PI_NATIVE_VARIANT` env var). Always wins.
- *   2. The private `__PI_NATIVE_VARIANT_CACHE` env var, populated by the first
- *      context that detected at runtime. Lets child workers / subprocesses
- *      inherit the main thread's verdict instead of re-spawning `sysctl` etc.
- *      from a worker context where the spawn may fail (issue #3238).
- *   3. `detectAvx2()` — the slow path, called at most once per process.
- *
- * Non-x64 architectures return `{ variant: null }` and never set the cache.
- * When detection runs, the result is surfaced as `cacheEnvKey`/`cacheEnvValue`
- * so the caller can write `process.env` (the pure helper itself stays
- * side-effect-free, which keeps it easy to test).
- *
- * @param {{
- *   arch: string;
- *   override: "modern" | "baseline" | null | undefined;
- *   env: Record<string, string | undefined>;
- *   detectAvx2: () => boolean;
- * }} input
- * @returns {{
- *   variant: "modern" | "baseline" | null;
- *   source: "non-x64" | "override" | "cache" | "detect";
- *   cacheEnvKey?: string;
- *   cacheEnvValue?: string;
- * }}
- */
-export function selectCpuVariant({ arch, override, env, detectAvx2 }) {
-	if (arch !== "x64") return { variant: null, source: "non-x64" };
-	if (override === "modern" || override === "baseline") {
-		return { variant: override, source: "override" };
-	}
-	const cached = env[VARIANT_CACHE_ENV_KEY];
-	if (cached === "modern" || cached === "baseline") {
-		return { variant: cached, source: "cache" };
-	}
-	const variant = detectAvx2() ? "modern" : "baseline";
-	return {
-		variant,
-		source: "detect",
-		cacheEnvKey: VARIANT_CACHE_ENV_KEY,
-		cacheEnvValue: variant,
-	};
-}
-
-function resolveCpuVariant(override) {
-	const result = selectCpuVariant({
-		arch: process.arch,
-		override,
-		env: process.env,
-		detectAvx2: detectAvx2Support,
-	});
-	if (result.cacheEnvKey) {
-		process.env[result.cacheEnvKey] = result.cacheEnvValue;
-	}
-	return result.variant;
-}
-
-function selectEmbeddedAddonFile(selectedVariant) {
-	if (!embeddedAddon) return null;
-	const defaultFile = embeddedAddon.files.find(file => file.variant === "default") || null;
-	if (process.arch !== "x64") return defaultFile || embeddedAddon.files[0] || null;
-	if (selectedVariant === "modern") {
-		return (
-			embeddedAddon.files.find(file => file.variant === "modern") ||
-			embeddedAddon.files.find(file => file.variant === "baseline") ||
-			null
-		);
-	}
-	return embeddedAddon.files.find(file => file.variant === "baseline") || null;
-}
 
 function isSafeEmbeddedAddonFilename(filename) {
 	return filename.length > 0 && path.basename(filename) === filename && !filename.includes("/") && !filename.includes("\\");
@@ -595,10 +389,32 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 	}
 }
 
+/**
+ * macOS attaches `com.apple.quarantine` to every file a quarantine-enabled
+ * process writes, including `omp` when Chrome spawns it as the extension's
+ * native messaging host, and Gatekeeper then judges the addon at `dlopen()`
+ * (issue #22863). The bytes come from this signed executable, not a download,
+ * so the attribute is dropped before the file is published. Best-effort: the
+ * addon's own Developer ID signature still covers a failure.
+ */
+function clearQuarantine(filePath) {
+	if (process.platform !== "darwin") return;
+	try {
+		Bun.spawnSync(["/usr/bin/xattr", "-d", "com.apple.quarantine", filePath], {
+			stdout: "ignore",
+			stderr: "ignore",
+			timeout: 5_000,
+		});
+	} catch {
+		// Best-effort: the addon's own Developer ID signature covers a failure.
+	}
+}
+
 function writeEmbeddedAddonFile(targetPath, content) {
 	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
 	try {
 		fs.writeFileSync(tempPath, content, { mode: 0o755 });
+		clearQuarantine(tempPath);
 		fs.renameSync(tempPath, targetPath);
 	} catch (err) {
 		try {
@@ -610,52 +426,54 @@ function writeEmbeddedAddonFile(targetPath, content) {
 	}
 }
 
-export function extractEmbeddedAddons({ files, targetDir }) {
-	for (const file of files) {
-		if (!isSafeEmbeddedAddonFilename(file.filename)) {
-			throw new Error(`Unsafe embedded addon filename: ${file.filename}`);
-		}
-		if (!/^[0-9a-f]{64}$/.test(file.hash)) {
-			throw new Error(`Unsafe embedded addon hash for ${file.filename}: ${file.hash}`);
-		}
+/**
+ * Refreshes the activity time of `targetDir` and of the file's
+ * `embedded-<hash>` directory before probing, so neither a concurrently
+ * starting newer build's `cleanupStaleNativeVersions` nor another build's
+ * `pruneStaleEmbeddedAddons` removes them until this process loads the addon.
+ * A directory this process cannot create or touch (read-only mount, another
+ * owner) is fatal only when the file must be written: an addon already at its
+ * build's hash path is used as-is. Returns the path written, or null when this
+ * build's addon was already there.
+ */
+export function extractEmbeddedAddon({ file, targetDir }) {
+	if (!isSafeEmbeddedAddonFilename(file.filename)) {
+		throw new Error(`Unsafe embedded addon filename: ${file.filename}`);
 	}
-	const writtenPaths = [];
-	for (const file of files) {
-		const targetPath = embeddedAddonPath(targetDir, file);
-		let prepareError = null;
-		try {
-			prepareNativeVersionDir(targetDir);
-			prepareNativeVersionDir(path.dirname(targetPath));
-		} catch (err) {
-			prepareError = err;
-		}
-		if (isEmbeddedAddonFileCurrent(targetPath, file)) continue;
-		if (prepareError) throw prepareError;
-		const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
-		if (content.length !== file.size) {
-			throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
-		}
-		if (Bun.CryptoHasher.hash("sha256", content, "hex") !== file.hash) {
-			throw new Error(`Embedded addon hash mismatch for ${file.filename}`);
-		}
-		try {
-			writeEmbeddedAddonFile(targetPath, content);
-		} catch (err) {
-			// Another process published the same build first; on Windows the
-			// rename then fails because that process has the file loaded.
-			if (isEmbeddedAddonFileCurrent(targetPath, file)) continue;
-			throw err;
-		}
-		writtenPaths.push(targetPath);
+	if (!/^[0-9a-f]+$/.test(file.hash)) {
+		throw new Error(`Unsafe embedded addon hash for ${file.filename}: ${file.hash}`);
 	}
-	return writtenPaths;
+	const targetPath = embeddedAddonPath(targetDir, file);
+	let prepareError = null;
+	try {
+		prepareNativeVersionDir(targetDir);
+		prepareNativeVersionDir(path.dirname(targetPath));
+	} catch (err) {
+		prepareError = err;
+	}
+	if (isEmbeddedAddonFileCurrent(targetPath, file)) return null;
+	if (prepareError) throw prepareError;
+	const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
+	if (content.length !== file.size) {
+		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
+	}
+	try {
+		writeEmbeddedAddonFile(targetPath, content);
+	} catch (err) {
+		// Another process published the same build first; on Windows the
+		// rename then fails because that process has the file loaded.
+		if (isEmbeddedAddonFileCurrent(targetPath, file)) return null;
+		throw err;
+	}
+	return targetPath;
 }
 
 /**
- * Reclaim only idle builds. A different binary may be starting or already have its addon mapped.
+ * Best-effort removal of idle `embedded-<hash>` directories left by other
+ * builds of this version. Fresh or in-use directories are kept for a later start.
  */
-export function pruneStaleEmbeddedAddons({ targetDir, keepHashes, inUse = nativeCacheInUse }) {
-	const keep = new Set(keepHashes.map(hash => `${EMBEDDED_ADDON_DIR_PREFIX}${hash}`));
+export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCacheInUse }) {
+	const keep = `${EMBEDDED_ADDON_DIR_PREFIX}${keepHash}`;
 	const removed = [];
 	let entries;
 	try {
@@ -664,40 +482,36 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHashes, inUse = native
 		return removed;
 	}
 	for (const entry of entries) {
-		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || keep.has(entry.name)) continue;
+		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || entry.name === keep) continue;
 		const dir = path.join(targetDir, entry.name);
 		try {
 			if (removeIdleNativeCache(dir, inUse)) removed.push(dir);
 		} catch {
-			// In use by another process; retried on a later start.
+			// Cache cleanup must not prevent startup.
 		}
 	}
 	return removed;
 }
 
-function hasMatchingEmbeddedAddon(ctx) {
-	return (
-		ctx.isCompiledBinary &&
-		!!embeddedAddon &&
-		embeddedAddon.platformTag === ctx.platformTag &&
-		embeddedAddon.version === ctx.packageVersion
-	);
+/** This build's embedded addon when it targets this platform and version, else null. */
+function matchingEmbeddedAddonFile(ctx) {
+	if (
+		!ctx.isCompiledBinary ||
+		!embeddedAddon ||
+		embeddedAddon.platformTag !== ctx.platformTag ||
+		embeddedAddon.version !== ctx.packageVersion
+	) {
+		return null;
+	}
+	return embeddedAddon.file;
 }
 
-/** This build's embedded addon for the selected variant, plus the lazily extracted baseline fallback on modern x64. */
-function embeddedProbeFiles(ctx) {
-	if (!hasMatchingEmbeddedAddon(ctx)) return { primary: null, fallback: null };
-	const fallback =
-		ctx.selectedVariant === "modern" ? embeddedAddon.files.find(file => file.variant === "baseline") || null : null;
-	return { primary: selectEmbeddedAddonFile(ctx.selectedVariant), fallback };
-}
-
-function maybeExtractEmbeddedAddon(ctx, errors, file = selectEmbeddedAddonFile(ctx.selectedVariant)) {
-	if (!hasMatchingEmbeddedAddon(ctx) || !file) return null;
+function maybeExtractEmbeddedAddon(ctx, file, errors) {
+	if (!file) return null;
 
 	startupMarker("native:extractEmbeddedAddon:start");
 	try {
-		extractEmbeddedAddons({ files: [file], targetDir: ctx.versionedDir });
+		extractEmbeddedAddon({ file, targetDir: ctx.versionedDir });
 		return embeddedAddonPath(ctx.versionedDir, file);
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -714,53 +528,46 @@ function maybeExtractEmbeddedAddon(ctx, errors, file = selectEmbeddedAddonFile(c
  * The embedded addon is reachable only through its own hash path, which the
  * caller probes after (re-)extracting it.
  *
- * @param {{ candidates: string[]; versionedDir: string; hasEmbedded: boolean; embedded: string[]; staged: string | null }} input
+ * @param {{ candidates: string[]; versionedDir: string; hasEmbedded: boolean; embedded: string | null; staged: string | null }} input
  */
 export function resolveRuntimeCandidates({ candidates, versionedDir, hasEmbedded, embedded, staged }) {
 	const shared = hasEmbedded ? candidates.filter(candidate => path.dirname(candidate) !== versionedDir) : candidates;
-	return [...new Set([...embedded, ...(staged ? [staged] : []), ...shared])];
+	return [...new Set([...(embedded ? [embedded] : []), ...(staged ? [staged] : []), ...shared])];
 }
 
 /**
- * Mirror `leafPackageDir ?? nativeDir` addon binaries to
- * `versionedDir/<filename>.node` on Windows installs so the running process
- * cache path, never on the `node_modules` copy that bun must overwrite on
- * update. No-op on non-Windows, in workspace dev, and for compiled binaries —
- * see `shouldStageNodeModulesAddon` for the gating rules.
+ * Mirror the `leafPackageDir ?? nativeDir` addon to `versionedDir/<filename>`
+ * on Windows installs so the running process holds its lock on the cache
+ * path, never on the `node_modules` copy that bun must overwrite on update.
+ * No-op on non-Windows, in workspace dev, and for compiled binaries — see
+ * `shouldStageNodeModulesAddon` for the gating rules.
  */
 function maybeStageNodeModulesAddon(ctx, errors) {
 	if (!ctx.stageFromNodeModules) return null;
 
-	let stagedPath = null;
-	for (const filename of ctx.addonFilenames) {
-		const sourcePath = path.join(ctx.leafPackageDir ?? ctx.nativeDir, filename);
-		const targetPath = path.join(ctx.versionedDir, filename);
+	const sourcePath = path.join(ctx.leafPackageDir ?? ctx.nativeDir, ctx.addonFilename);
+	const targetPath = path.join(ctx.versionedDir, ctx.addonFilename);
+	if (fs.existsSync(targetPath)) return targetPath;
+	if (!fs.existsSync(sourcePath)) return null;
 
-		if (fs.existsSync(targetPath)) {
-			stagedPath = stagedPath || targetPath;
-			continue;
-		}
-		if (!fs.existsSync(sourcePath)) continue;
-
-		try {
-			prepareNativeVersionDir(ctx.versionedDir);
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			errors.push(`staged addon dir: ${message}`);
-			continue;
-		}
-
-		try {
-			// `copyFileSync` is atomic on Windows (CopyFileW) and avoids holding
-			// two large buffers in JS for the read/write dance.
-			fs.copyFileSync(sourcePath, targetPath);
-			stagedPath = stagedPath || targetPath;
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			errors.push(`staged addon copy (${filename}): ${message}`);
-		}
+	try {
+		prepareNativeVersionDir(ctx.versionedDir);
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`staged addon dir: ${message}`);
+		return null;
 	}
-	return stagedPath;
+
+	try {
+		// `copyFileSync` is atomic on Windows (CopyFileW) and avoids holding
+		// two large buffers in JS for the read/write dance.
+		fs.copyFileSync(sourcePath, targetPath);
+		return targetPath;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`staged addon copy (${ctx.addonFilename}): ${message}`);
+		return null;
+	}
 }
 
 /**
@@ -987,26 +794,22 @@ function configureGrammarDir(bindings, nativesDir) {
 
 
 /**
- * Paths a compiled binary loads its addon from: this build's
- * `embedded-<hash>/` paths when it embeds an addon (the shared
- * `versionedDir/<filename>` paths are never probed then), else the shared ones.
+ * Path a compiled binary loads its addon from: this build's `embedded-<hash>/`
+ * path when it embeds an addon (the shared `versionedDir/<filename>` path is
+ * never probed then), else the shared one.
  */
-function compiledAddonTargets(ctx) {
-	const { primary, fallback } = embeddedProbeFiles(ctx);
-	const files = [...new Set([primary, fallback].filter(Boolean))];
-	if (files.length > 0) {
-		return files.map(file => ({ filename: file.filename, targetPath: embeddedAddonPath(ctx.versionedDir, file) }));
-	}
-	return ctx.addonFilenames.map(filename => ({ filename, targetPath: path.join(ctx.versionedDir, filename) }));
+function compiledAddonPath(ctx) {
+	const file = matchingEmbeddedAddonFile(ctx);
+	return file ? embeddedAddonPath(ctx.versionedDir, file) : path.join(ctx.versionedDir, ctx.addonFilename);
 }
 
 function buildHelpMessage(ctx) {
 	if (ctx.isCompiledBinary) {
-		const targets = compiledAddonTargets(ctx);
-		const expectedPaths = targets.map(({ targetPath }) => `  ${targetPath}`).join("\n");
+		const targetPath = compiledAddonPath(ctx);
 		return (
-			`The compiled binary should extract one of:\n${expectedPaths}\n\n` +
-			"Check that PI_NATIVES_DIR is writable. Rebuild NeoPi with ./build.sh or reinstall the matching NeoPi release."
+			`The compiled binary should extract:\n  ${targetPath}\n\n` +
+			`If missing, delete ${ctx.versionedDir} and re-run. Check that PI_NATIVES_DIR is writable. ` +
+			"Rebuild NeoPi with ./build.sh or reinstall the matching NeoPi release."
 		);
 	}
 	return (
@@ -1017,10 +820,10 @@ function buildHelpMessage(ctx) {
 }
 
 /**
- * Initialize the loader context: resolves every path, variant, and policy
- * decision once so the inner load loop stays a pure require/validate pipeline.
- * Called from `loadNative()` rather than at module scope so importing pure
- * helpers from this file doesn't trigger AVX2 detection or filesystem probes.
+ * Initialize the loader context: resolves every path and policy decision once
+ * so the inner load loop stays a pure require/validate pipeline. Called from
+ * `loadNative()` rather than at module scope so importing pure helpers from
+ * this file doesn't trigger filesystem probes.
  */
 /**
  * @param {{ nativeDir?: string; platform?: NodeJS.Platform | string; isCompiledBinary?: boolean; leafPackageDir?: string | null }} [overrides]
@@ -1054,14 +857,12 @@ export function initLoaderContext(overrides = {}) {
 		!packageJson.optionalDependencies?.[`@oh-my-pi/pi-natives-${platformTag}`] &&
 		!normalizedNativeDir.includes("\\node_modules\\") &&
 		!normalizedNativeDir.includes("/node_modules/");
-	const selectedVariant = resolveCpuVariant(getVariantOverride());
-	const addonFilenames = getAddonFilenames({ tag: platformTag, arch: process.arch, variant: selectedVariant });
-	const addonLabel = selectedVariant ? `${platformTag} (${selectedVariant})` : platformTag;
+	const addonFilename = `pi_natives.${platformTag}.node`;
 	const leafPackageDir =
 		isCompiledBinary || isWorkspaceLoad
 			? null
 			: overrides.leafPackageDir === undefined
-				? resolveLeafPackageDir(platformTag, addonFilenames)
+				? resolveLeafPackageDir(platformTag, addonFilename)
 				: overrides.leafPackageDir;
 	const stageFromNodeModules = shouldStageNodeModulesAddon({
 		platform,
@@ -1070,7 +871,7 @@ export function initLoaderContext(overrides = {}) {
 	});
 
 	const candidates = resolveLoaderCandidates({
-		addonFilenames,
+		addonFilename,
 		isCompiledBinary,
 		stageFromNodeModules,
 		nativeDir,
@@ -1095,9 +896,7 @@ export function initLoaderContext(overrides = {}) {
 		versionedDir,
 		isCompiledBinary,
 		stageFromNodeModules,
-		selectedVariant,
-		addonFilenames,
-		addonLabel,
+		addonFilename,
 		candidates,
 		isWorkspaceLoad,
 		nativesDir,
@@ -1140,26 +939,19 @@ export function loadNative() {
 	const ctx = initLoaderContext();
 
 	const errors = [];
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, errors);
+	const embeddedFile = matchingEmbeddedAddonFile(ctx);
+	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
 	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
-	const hasEmbedded = hasMatchingEmbeddedAddon(ctx);
-	const { primary: primaryEmbeddedFile, fallback: fallbackEmbeddedFile } = embeddedProbeFiles(ctx);
-	const fallbackEmbeddedPath = fallbackEmbeddedFile && embeddedAddonPath(ctx.versionedDir, fallbackEmbeddedFile);
 	const runtimeCandidates = resolveRuntimeCandidates({
 		candidates: ctx.candidates,
 		versionedDir: ctx.versionedDir,
-		hasEmbedded,
-		embedded: [embeddedCandidate, fallbackEmbeddedPath].filter(c => typeof c === "string"),
+		hasEmbedded: !!embeddedFile,
+		embedded: embeddedCandidate,
 		staged: stagedCandidate,
 	});
 	let reextracted = false;
 
-	for (let index = 0; index < runtimeCandidates.length; index++) {
-		const candidate = runtimeCandidates[index];
-		if (candidate === fallbackEmbeddedPath && !maybeExtractEmbeddedAddon(ctx, errors, fallbackEmbeddedFile)) continue;
-		if (candidate !== embeddedCandidate && candidate !== fallbackEmbeddedPath && !embeddedBytesMatch(ctx, candidate, errors)) {
-			continue;
-		}
+	for (const candidate of runtimeCandidates) {
 		try {
 			startupMarker(`native:require:${path.basename(candidate)}`);
 			const bindings = openNativeAddon(candidate);
@@ -1167,12 +959,13 @@ export function loadNative() {
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
-			if (hasEmbedded) {
-				pruneStaleEmbeddedAddons({
-					targetDir: ctx.versionedDir,
-					keepHashes: [primaryEmbeddedFile, fallbackEmbeddedFile].filter(Boolean).map(file => file.hash),
-				});
+			// Only the launched binary prunes: after a rebuild, a worker of a
+			// still-running session re-enters the older build's loader, whose
+			// "other builds" include the binary now on disk. Workers would also
+			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
+			if (Bun.isMainThread) {
+				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}
 			startupMarker("native:loadNative:done");
 			return bindings;
@@ -1197,6 +990,6 @@ export function loadNative() {
 	}
 	const details = errors.map(error => `- ${error}`).join("\n");
 	throw new Error(
-		`Failed to load pi_natives native addon for ${ctx.addonLabel}.\n\nTried:\n${details}\n\n${buildHelpMessage(ctx)}`,
+		`Failed to load pi_natives native addon for ${ctx.platformTag}.\n\nTried:\n${details}\n\n${buildHelpMessage(ctx)}`,
 	);
 }

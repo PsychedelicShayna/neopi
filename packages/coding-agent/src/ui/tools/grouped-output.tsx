@@ -15,10 +15,10 @@
 
 import * as nodePath from "node:path";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { isUrlLikePath } from "@oh-my-pi/pi-utils";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { isUrlLikePath, parseJsonStringArray } from "@oh-my-pi/pi-utils";
 import { HASHLINE_TAG_SUFFIX_RE } from "../../tools/hashline-format";
 import { countText, pathSpans } from "./search-common";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 const HEADER = /^(#+)\s+(.*)$/;
 const HEADER_SUFFIX = /\s+\([^)]*\)\s*$/;
@@ -378,14 +378,5 @@ export function parseIssuesLabel(errors: readonly string[], total?: number): str
 export function pathList(input: string | readonly string[] | undefined): string[] {
 	if (input === undefined) return [];
 	if (typeof input !== "string") return [...input];
-	const trimmed = input.trim();
-	if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-		try {
-			const parsed: unknown = JSON.parse(trimmed);
-			if (Array.isArray(parsed) && parsed.every(item => typeof item === "string")) return parsed as string[];
-		} catch {
-			// a literal path that happens to look like JSON
-		}
-	}
-	return [input];
+	return parseJsonStringArray(input) ?? [input];
 }

@@ -15,7 +15,7 @@ import {
 	validateMixture,
 } from "@oh-my-pi/pi-coding-agent/moa/validate";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { MixtureDefinition, MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixtureDefinition, MixturesConfigDoc } from "../src/modes/view-model/overlays/mixture-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { COURTROOM_TOML } from "./helpers/moa-setup";
 

@@ -289,7 +289,7 @@ it("cleans the staged large paste before the controller attaches it and the comp
 	};
 	const prefix = Array.from({ length: 11 }, (_, i) => `row ${i}`).join("\n");
 	paste(`${prefix}\x07\x00\x1b[106;5u${"화면".normalize("NFD")}`);
-	expect(ctx.composer.chips().map(chip => chip.kind)).toEqual(["paste"]);
+	expect(ctx.composer.chips().map(chip => chip.data.type)).toEqual(["paste"]);
 	expect(ctx.composer.expandedText()).toBe(`${prefix}\n화면 `);
 	ctx.composer.submit();
 	expect(sent).toEqual([`${prefix}\n화면 `]);
@@ -297,18 +297,20 @@ it("cleans the staged large paste before the controller attaches it and the comp
 
 describe("controller paste gate", () => {
 	const payload = Array.from({ length: 1200 }, (_, i) => `line ${i + 1}`).join("\n");
-	it("lets onLargePaste intercept a marker-sized paste, suppressing the default marker", () => {
-		const { ctx, controller, paste } = setup(0);
-		const gate = vi.spyOn(controller, "handleLargePaste").mockReturnValue(true);
+	it("lets a paste handler intercept a marker-sized paste, suppressing the default marker", () => {
+		const { ctx, paste } = setup(0);
+		const gate = vi.fn((_text: string) => true);
+		ctx.composer.addPasteHandler(event => gate(event.text));
 		paste(payload);
-		expect(gate.mock.calls).toEqual([[payload, 1200]]);
+		expect(gate).toHaveBeenCalledWith(payload);
 		expect(ctx.composer.text()).toBe("");
 	});
-	it("falls back to the default marker when onLargePaste declines", () => {
-		const { ctx, controller, paste } = setup(0);
-		const gate = vi.spyOn(controller, "handleLargePaste").mockReturnValue(false);
+	it("falls back to the default marker when a paste handler declines", () => {
+		const { ctx, paste } = setup(0);
+		const gate = vi.fn((_text: string) => false);
+		ctx.composer.addPasteHandler(event => gate(event.text));
 		paste(payload);
-		expect(gate.mock.calls).toEqual([[payload, 1200]]);
+		expect(gate).toHaveBeenCalledWith(payload);
 		expect(ctx.composer.text()).toBe("[Paste #1, +1200 lines]");
 		expect(ctx.composer.expandedText()).toBe(payload);
 	});

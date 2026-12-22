@@ -173,8 +173,6 @@ export class RpcModelsConfiguration {
 						id: provider.id,
 						name: provider.name,
 						available: provider.available,
-						loginKind: provider.loginKind,
-						deviceCode: provider.deviceCode,
 						...(provider.storeCredentialsAs ? { storeCredentialsAs: provider.storeCredentialsAs } : {}),
 					})),
 				envVars: providerEntry(id)?.envVars ?? [],

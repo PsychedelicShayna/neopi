@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../src/irc/bus";
 import { IrcHistoryJournal } from "../../src/irc/history-journal";
@@ -149,7 +149,7 @@ describe("operator IRC delivery journal", () => {
 			expect(ipc.bodies()).toEqual(["B private DM"]);
 			await manager.setSessionFile(fileA);
 			expect(ipc.bodies()).toEqual(["A private DM"]);
-			const fork = (await manager.fork({ copyArtifacts: true }))!;
+			const fork = (await manager.fork(undefined, { copyArtifacts: true }))!;
 			expect(ipc.history()).toEqual([]);
 			expect(await Bun.file(fork.newSessionFile).text()).not.toContain("A private DM");
 			await manager.setSessionFile(fileB);

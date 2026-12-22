@@ -41,7 +41,7 @@ test("a viewed transcript cannot dispatch remote, withdrawn or read-only turns i
 	const local = viewer(false);
 	const remote = viewer(true);
 	try {
-		const dispatch = () => local.transcriptActions?.prompt("rewind", "turn", 1);
+		const dispatch = () => local.transcriptActions?.prompt("rewind", { text: "turn", richText: ["turn"], images: [], timestamp: 1 });
 		dispatch();
 		expect(remote.transcriptActions).toBeUndefined();
 		ref = { kind: "sub", status: "parked", history: { readOnly: true } };

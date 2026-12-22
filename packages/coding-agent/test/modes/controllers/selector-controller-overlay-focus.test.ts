@@ -12,35 +12,22 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { initTheme } from "../../../src/ui/theme/service";
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-
-interface FakeHandle {
-	readonly node: object;
-	readonly closed: boolean;
-	readonly close: Mock<() => void>;
-}
+afterEach(() => vi.restoreAllMocks());
 
 /** An overlay or editor-area handle whose view was built (in a root of its own) and can be closed. */
-function fakeHandle(factory: () => unknown): FakeHandle {
+function fakeHandle(factory: () => unknown): { node: object; closed: boolean; close: Mock<() => void> } {
 	createRoot(factory);
 	return { node: {}, closed: false, close: vi.fn() };
 }
 
 describe("SelectorController.focusActiveEditorArea", () => {
-	// Regression for issue #3349: closing a fullscreen overlay (settings,
-	// extensions dashboard, agents dashboard) while a hook selector / approval
-	// prompt occupies the editor slot must give the keys to that prompt — not
-	// to the composer it replaced. The shell's home is the editor-area owner.
+	// #3349: closing a fullscreen overlay over a hook prompt gives the keys to that prompt, not the composer.
 	it("hands focus back to the shell's home, the editor area's owner", () => {
 		const focus = vi.fn();
 		const ctx = { shell: { focus } } as unknown as InteractiveModeContext;
 
 		new SelectorController(ctx).focusActiveEditorArea();
-
-		expect(focus).toHaveBeenCalledTimes(1);
-		expect(focus).toHaveBeenCalledWith(null);
+		expect(focus.mock.calls).toEqual([[null]]);
 	});
 
 	it("returns to a prompt while mounted and to the composer once the prompt is removed", async () => {
@@ -81,9 +68,10 @@ describe("SelectorController.showHistorySearch", () => {
 		const promptNode = {};
 		const prompt = { node: promptNode, attachImage: vi.fn(), setText: vi.fn() };
 		const composer = { setText: vi.fn() };
-		let dialog: FakeHandle | undefined;
+		let dialog: { close: Mock<() => void> } | undefined;
 		const ctx = {
 			historyStorage: storage,
+			editorAreaDialogOpen: () => false,
 			composer,
 			promptPasteTarget: prompt,
 			settings: Settings.isolated(),
@@ -99,23 +87,15 @@ describe("SelectorController.showHistorySearch", () => {
 		return { picker, dialog, prompt, composer };
 	}
 
-	it("delivers the picked entry to the focused prompt, not the hidden composer", () => {
-		const { picker, dialog, prompt, composer } = setup(true);
-
+	it.each([
+		["the focused prompt, not the hidden composer", true],
+		["the composer when no prompt holds its place", false],
+	])("delivers the picked entry to %s", (_name, focusedPrompt) => {
+		const { picker, dialog, prompt, composer } = setup(focusedPrompt);
 		picker.onSelect("deploy the release");
-
 		expect(dialog.close).toHaveBeenCalledTimes(1);
-		expect(prompt.setText).toHaveBeenCalledWith("deploy the release");
-		expect(composer.setText).not.toHaveBeenCalled();
-	});
-
-	it("fills the composer when no prompt holds its place", () => {
-		const { picker, prompt, composer } = setup(false);
-
-		picker.onSelect("deploy the release");
-
-		expect(composer.setText).toHaveBeenCalledWith("deploy the release");
-		expect(prompt.setText).not.toHaveBeenCalled();
+		expect((focusedPrompt ? prompt : composer).setText).toHaveBeenCalledWith("deploy the release");
+		expect((focusedPrompt ? composer : prompt).setText).not.toHaveBeenCalled();
 	});
 
 	it("restores an ask dialog and its draft editor after history search closes", async () => {
@@ -190,7 +170,7 @@ describe("SelectorController session replacement overlay", () => {
 		const listed = [session];
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: listed,
-			complete: Promise.resolve(listed),
+			complete: Promise.resolve({ sessions: listed }),
 		});
 		let picker: sessionSelectorModule.SessionSelectorProps | undefined;
 		vi.spyOn(sessionSelectorModule, "SessionSelector").mockImplementation(props => {
@@ -208,6 +188,7 @@ describe("SelectorController session replacement overlay", () => {
 			},
 			shell: {
 				focus: vi.fn(),
+				native: () => false,
 				size: () => ({ columns: 80, rows: 24 }),
 				overlays: {
 					show: vi.fn((factory: () => unknown) => ({ ...fakeHandle(factory), close })),
@@ -229,8 +210,7 @@ describe("SelectorController session replacement overlay", () => {
 		expect(handleResume).toHaveBeenCalledWith(session.path, { followContinuation: true });
 		expect(close).not.toHaveBeenCalled();
 
-		// The selector remains mounted until resume finishes, but it is locked
-		// against a second selection (the screen ignores input while locked).
+		// Mounted until resume finishes, but locked against a second selection.
 		expect(picker.locked?.()).toBe(true);
 		picker.onSelect(session);
 		expect(handleResume).toHaveBeenCalledTimes(1);

@@ -4,7 +4,7 @@ import { cfgLiveModel, resolveLiveVoice } from "./settings";
 
 /** What one live call runs with, identical for `/live`, extensions, RPC, and Tern. */
 export interface LiveCallProfile {
-	voice: string;
+	voice: string | undefined;
 	model: string;
 	/** The Codex persona when it is the selected live persona. */
 	codex: LivePersonaDefinition | undefined;

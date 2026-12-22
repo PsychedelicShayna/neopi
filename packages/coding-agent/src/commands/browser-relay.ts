@@ -1,6 +1,5 @@
-import { APP_NAME } from "@oh-my-pi/pi-utils";
+import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
-import { t } from "@oh-my-pi/pi-utils/i18n";
 import { BROWSER_RELAY_ACTIONS, runBrowserRelayCommand } from "../cli/browser-relay-cli";
 import { browserRelayHelp } from "../cli/command-help";
 
@@ -19,12 +18,11 @@ export default class BrowserRelay extends Command {
 		dir: Flags.string({ description: "Extension install directory (install only)" }),
 	};
 
-	static get examples(): string[] {
-		return [
-			`${APP_NAME} browser-relay install    # ${t("cli.commands.browser-relay.example.install")}`,
-			`${APP_NAME} browser-relay sync       # ${t("cli.commands.browser-relay.example.sync")}`,
-		];
-	}
+	static examples = [
+		`${APP_NAME} browser-relay install    # install the ${PRODUCT_NAME} extension files and native host, then load unpacked in Chrome`,
+		`${APP_NAME} browser-relay sync       # sync every registered extension directory`,
+		`${APP_NAME} browser-relay chill      # restart Chrome without the "started debugging this browser" infobar`,
+	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(BrowserRelay);

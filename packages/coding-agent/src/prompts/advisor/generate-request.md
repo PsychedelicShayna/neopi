@@ -1,12 +1,12 @@
 Create one new advisor based on these definitions:
 <base-advisors>
-{{{bases}}}
+{{ bases }}
 </base-advisors>
 
 User's requested combination or changes:
 <user-request>
-{{comment}}
+{{ comment }}
 </user-request>
 
 Current draft:
-{{{definition}}}
+{{ definition }}

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { listPromptHelpers } from "@oh-my-pi/pi-utils/prompt";
-import { analyzePromptReferences } from "../src/prompts/analysis";
+import { analyzePromptReferences, globalPromptHelpers } from "../src/prompts/analysis";
 import { promptAssets } from "../src/prompts/catalog";
 import { getPromptAssetKeys, getPromptLexicon } from "../src/prompts/lexicon";
 import type { PromptAsset } from "../src/prompts/types";
@@ -145,7 +144,7 @@ describe("built-in prompt validation", () => {
 describe("generated prompt lexicon", () => {
 	it("derives registered helper inventory and keeps local helper availability scoped", () => {
 		const lexicon = getPromptLexicon();
-		expect(lexicon.helpers.map(helper => helper.name).sort()).toEqual(listPromptHelpers().sort());
+		expect(lexicon.helpers.map(helper => helper.name).sort()).toEqual(globalPromptHelpers().sort());
 	});
 
 	it("computes used and unused from bundled ASTs, not from a manually curated split", () => {

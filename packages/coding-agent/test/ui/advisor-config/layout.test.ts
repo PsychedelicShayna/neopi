@@ -36,6 +36,7 @@ function mount(doc: WatchdogConfigDoc, height = 40, width = 200) {
 				doc,
 				deps: {
 					getDefaultSystemPrompt: () => "Bundled advisor baseline",
+					resolveModel: () => undefined,
 					getAvailableModels: () => [],
 					defaultToolNames: new Set(["read", "grep", "glob"]),
 					scopedModels: [],

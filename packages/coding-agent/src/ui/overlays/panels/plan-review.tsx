@@ -10,25 +10,16 @@
  * The terminal draws it as one fullscreen box (role look `omp.planReview`)
  * and drives it with keys: see {@link PlanReviewModel}.
  */
-import {
-	computed,
-	effect,
-	nativeRendering,
-	nativeSupports,
-	type JSXNode,
-	type KeyEvent,
-	type UiNode,
-	untrack,
-} from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type KeyEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { TspMenuItem } from "@oh-my-pi/pi-wire";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
-import { findNode } from "../../styles/panels/common";
 import "../../styles/panels/plan-review";
-import { ActionButton, feedField, type KeycapHint, KeycapHints } from "./common";
+import { feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import { annotationWhere } from "./plan-review-frame";
 import type { PlanReviewModel } from "./plan-review-model";
 import type { SheetAttributes } from "../sheet";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
 
 const UP_DOWN = [["up"], ["down"]];
 
@@ -51,19 +42,8 @@ export function planReviewSheet(model: PlanReviewModel): SheetAttributes {
 export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
-	effect(() => {
-		const dock = nativeSupports("buttons") && nativeSupports("menu");
-		model.setNativeHost({ dock, doc: nativeSupports("doc"), bar: nativeRendering() && !dock });
-	});
-	/** The note editor's field, when open (resolving the tree builds it). */
-	const editorNode = (): UiNode | undefined =>
-		untrack(() => model.annotating) ? findNode(root, node => node.kind === "editor") : undefined;
-
 	const onKey = (key: KeyEvent): boolean => {
-		if (key.kind === "release" || (key.kind === "repeat" && key.id === "enter")) return true;
-		if (model.key(key.id, key.text, key.raw)) return true;
-		const field = editorNode();
-		if (field) feedField(field, { key }, edit => model.editDraft(edit));
+		if (!model.key(key.id, key.text, key.raw)) feedNoteEditor(model, root, { key });
 		return true;
 	};
 
@@ -386,8 +366,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 			term={() => ({ role: "omp.planReview", review: model, rev: rev() })}
 			onKey={onKey}
 			onPaste={paste => {
-				const field = editorNode();
-				if (field) feedField(field, { paste }, edit => model.editDraft(edit));
+				feedNoteEditor(model, root, { paste });
 				return true;
 			}}
 			onEvent={event => {
@@ -411,32 +390,18 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				}
 			}}
 		>
-			{() => (
-				rev(),
-				model.nativeBar && model.canDecide && (
-					<row key="tools" role="omp.plan.tools" justify="end">
-						<ActionButton id="cancel" label={t("tui.components.loader.cancel")} keys={keysOf(model.cancelKey)} />
-					</row>
-				)
-			)}
-			{() =>
-				sidebar() ? (
-					<row key="split" gap="lg" align="start">
+			{/* The document keeps its place (split/body) whether or not the Contents shows, so commenting
+			    (which hides the Contents for the margin) never remounts it and loses its scroll. */}
+			<row key="split" gap="lg" align="start">
+				{() =>
+					sidebar() ? (
 						<col key="sidebar" max={{ w: "32ch" }} shrink={0}>
 							{toc()}
 						</col>
-						{doc()}
-					</row>
-				) : (
-					doc()
-				)
-			}
-			{() => (
-				rev(),
-				model.nativeBar && model.promptTitle && (
-					<text key="prompt" role="omp.plan.prompt" tone="muted" text={model.promptTitle} />
-				)
-			)}
+					) : null
+				}
+				{doc()}
+			</row>
 			{() => {
 				switch (footerMode()) {
 					case "committed":

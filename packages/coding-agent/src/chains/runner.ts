@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgEffortPolicyMode, resolveImplicitEffort } from "../config/effort-policy";
-import type { ChainConfig, ChainStep } from "@oh-my-pi/pi-tui/overlays/chain-types";
+import type { ChainConfig, ChainStep } from "../modes/view-model/overlays/chain-types";
 import {
 	concreteThinkingLevel,
 	resolveThinkingLevelForModel,

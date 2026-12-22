@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "@oh-my-pi/pi-tui/chat/messages";
+import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { NoteTool } from "../../src/chronicler/note-tool";
 import type { CaptureBatch } from "../../src/chronicler/store";
 

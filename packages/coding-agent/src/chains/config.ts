@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
-import type { ChainConfig, ChainConfigScope, ChainStep, ChainsConfigDoc } from "@oh-my-pi/pi-tui/overlays/chain-types";
+import type { ChainConfig, ChainConfigScope, ChainStep, ChainsConfigDoc } from "../modes/view-model/overlays/chain-types";
 import { patchRosterToml } from "../advisor/config";
 import { orderedConfigCandidatePaths, readBoundedText } from "../advisor/watchdog";
 import { convertSettingsYamlToToml } from "../config/settings-to-toml";

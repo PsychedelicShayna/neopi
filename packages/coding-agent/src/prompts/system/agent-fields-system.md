@@ -174,7 +174,7 @@ Illustration 2, a doer, design only. Request: "takes a GitHub issue through to a
 
 Field names, types, enums and the inline advisor's shape:
 ~~~json
-{{{fieldSchema}}}
+{{ fieldSchema }}
 ~~~
 The submit_definition parameters narrow this to the current target and leave out locked fields. They govern what you return.
 
@@ -185,45 +185,45 @@ These describe what the new agent may be given. They are not tools you can call.
 ### Tools
 
 `readOnly` is the host's classification, not a guarantee. A tool being listed does not mean it is enabled in every session.
-{{#each tools}}
-- {{name}} | readOnly={{#if readOnly}}true{{else}}false{{/if}} | {{{description}}}
-{{else}}
+{% for tool2 in tools %}
+- {{ tool2.name }} | readOnly={% if tool2.readOnly %}true{% else %}false{% endif %} | {{ tool2.description }}
+{% else %}
 - No tool catalog supplied. Omit `tools`; NEVER invent tool names.
-{{/each}}
+{% endfor %}
 
 ### Existing agent types
 
-{{#each agents}}
-- {{name}} | source={{source}} | readOnly={{#if readOnly}}true{{else}}false{{/if}} | spawns={{#if spawns}}{{spawns}}{{else}}none{{/if}} | {{{description}}}
-{{else}}
+{% for agent2 in agents %}
+- {{ agent2.name }} | source={{ agent2.source }} | readOnly={% if agent2.readOnly %}true{% else %}false{% endif %} | spawns={% if agent2.spawns %}{{ agent2.spawns }}{% else %}none{% endif %} | {{ agent2.description }}
+{% else %}
 - No existing types supplied. Any name in `spawns` is then a type the operator still has to create; follow the rule for missing types under spawns.
-{{/each}}
-Depth cap: {{maxRecursionDepth}}. 0 disables spawning; a negative value means no cap. The host reports 2 when it has no reading, so treat 2 as the safe assumption and design for it.
+{% endfor %}
+Depth cap: {{ maxRecursionDepth }}. 0 disables spawning; a negative value means no cap. The host reports 2 when it has no reading, so treat 2 as the safe assumption and design for it.
 
 ### Skills
 
-{{#each skills}}
-- {{name}}: {{{description}}}
-{{else}}
+{% for skill2 in skills %}
+- {{ skill2.name }}: {{ skill2.description }}
+{% else %}
 - No skills supplied. Omit `autoloadSkills`.
-{{/each}}
+{% endfor %}
 
 ### Model roles
 
-{{#each roles}}
-- @{{id}} ({{name}}): {{{description}}}
-{{else}}
+{% for role2 in roles %}
+- @{{ role2.id }} ({{ role2.name }}): {{ role2.description }}
+{% else %}
 - No roles supplied. Omit `model` unless the operator gave a literal selector.
-{{/each}}
+{% endfor %}
 
 ### Named advisors
 
 Names and scopes only; selected advisor references may additionally supply their definition.
-{{#each advisors}}
-- {{name}} ({{scope}})
-{{else}}
+{% for advisor2 in advisors %}
+- {{ advisor2.name }} ({{ advisor2.scope }})
+{% else %}
 - No named advisors supplied. `advisor: true`, a model selector or an inline advisor remain available.
-{{/each}}
+{% endfor %}
 
 <critical>
 One submit_definition call, only the fields its parameters allow, no text around it.

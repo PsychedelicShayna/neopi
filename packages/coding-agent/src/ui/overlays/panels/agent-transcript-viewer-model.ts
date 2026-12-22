@@ -14,26 +14,51 @@ import type { KeyEvent, Signal, JSXNode } from "@oh-my-pi/pi-tui";
 import type { AgentTranscriptLiveFeed, TranscriptLiveState } from "../../../session/transcript/live-state";
 import { assistantHasVisibleContent, splitAssistantMessageToolTimeline } from "../../../session/transcript/transcript-render-helpers";
 import { ExecRun } from "../../transcript/exec-run";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
-import { logger } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { isAgentTranscriptReadOnly } from "../../../registry/agent-hub-types";
 import { actionKey } from "../../keys/hints";
 import { MenuKeyReader } from "../../keys/menu-navigation";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { getPreservedArchive } from "@oh-my-pi/snapcompact";
+import type { CustomMessageContent } from "../../../session/messages";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+	isIdleCompactionMarkerInfo,
+} from "../../../session/compaction/labels";
+import { pairedIdleCompaction } from "../../../session/transcript/idle-compaction-marker";
+import type { CompactionSummary } from "../../transcript/messages/summaries";
+import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
+import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
+import type { Settings } from "../../../config/settings";
+import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
+import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
 } from "../../../modes/view-model/overlays/agent-transcript-viewer";
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
-import { ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { resolveEditToolMode } from "../../../utils/edit-mode";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { jobFrameResult, type JobResultData, jobResultOf } from "../../../session/transcript/tool-execution";
+import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { TextEdit } from "@oh-my-pi/pi-tui";
 import { applyEdit, type LineValue } from "./common";
-import { collapsesPaste, pasteMarker } from "../../composer/attachments";
+import { collapsesPaste, PASTE_MAX_LINES } from "../../composer/attachments";
 import { sanitizePaste } from "../../composer/draft-text";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { sendOperatorMessage } from "../../../registry/agent-chat";
+
+/** The marker of paste `n` holding `text`. */
+function pasteMarker(n: number, text: string): string {
+	const lines = text.split("\n").length;
+	return lines > PASTE_MAX_LINES ? `[Paste #${n}, +${lines} lines]` : `[Paste #${n}, ${text.length} chars]`;
+}
 
 interface DraftPaste {
 	readonly start: number;
@@ -58,6 +83,11 @@ function expandedDraft(draft: ViewerDraft): string {
 
 export type ViewerAgentStatus = "running" | "idle" | "parked" | "aborted";
 
+/** An entry the viewer replays: a message, a compaction, or a backgrounded call's final job frame ({@link jobResultOf}). */
+type ViewerEntry =
+	| Extract<AgentTranscriptEntry, { type: "message" | "compaction" }>
+	| { readonly type: "jobResult"; readonly at: number; readonly data: JobResultData };
+
 /** The registry entry the viewer reads. */
 export interface ViewerAgentRef {
 	readonly kind: string;
@@ -68,13 +98,13 @@ export interface ViewerAgentRef {
 }
 
 /**
- * The session's handlers of transcript controls (a prompt's copy and rewind,
+ * The session's handlers of transcript controls (a prompt's copy and edit,
  * a reply's copy, a turn's hold menu). The viewer's blocks run the same ones
  * as the session's own transcript.
  */
 export interface ViewerTranscriptActions {
-	/** A prompt bubble's control or hold-menu entry (`copy-message`, `rewind`, `edit-turn`, …). */
-	prompt(act: string, text: string, timestamp: number): void;
+	/** A prompt bubble's control or hold-menu entry (`copy-message`, `edit-turn`, `rewind-turn`, …). */
+	prompt(act: string, prompt: SentPrompt): void;
 	/** A reply's control or hold-menu entry (`copy-answer`, `retry-turn`, …). */
 	reply(act: string, message: AssistantMessage, copyText?: string): void;
 }
@@ -101,7 +131,17 @@ export interface AgentTranscriptViewerDeps {
 	/** Collab guest: the host serves the transcript. */
 	readonly remote?: AgentHubRemote;
 	/** Progress snapshot source for the stats row. */
-	readonly observers?: { getSession(id: string): { readonly progress?: ViewerProgress } | undefined };
+	readonly observers?: {
+		getSession(id: string):
+			| {
+					/** `"active"` while the agent runs; its elapsed time then advances from {@link progressAt}. */
+					readonly status?: string;
+					readonly progress?: ViewerProgress;
+					/** `Date.now()` when {@link progress} arrived; its `durationMs` was current then. */
+					readonly progressAt?: number;
+			  }
+			| undefined;
+	};
 	/** Revive+prompt path of messageable local agents (lazy). */
 	readonly lifecycle?: () => {
 		ensureLive(
@@ -124,10 +164,18 @@ export interface AgentTranscriptViewerDeps {
 	readonly initialEntryId?: string;
 	/** Transcript controls; blocks only show them with a handler. */
 	readonly actions?: ViewerTranscriptActions;
+	/** Local view secret identities, when the registry can supply them. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	/** The terminal's clock (`hour12`) prompt times follow; the locale default when undefined. */
 	readonly hour12?: Accessor<boolean | undefined>;
 	/** Opens the inspector of a bash card's command. */
 	readonly inspectShell?: ToolCallOptions["inspectShell"];
+	/**
+	 * Settings the agent ran under (a subagent reads `edit.*` through to its parent's). Each
+	 * reply's `edit` calls parse in the mode they select for the model that wrote it; without
+	 * them a hashline, sloppy or magic call shows no target path.
+	 */
+	readonly settings?: Settings;
 }
 
 /** One block of the transcript. */
@@ -135,15 +183,12 @@ export type ViewerBlock =
 	| { readonly kind: "stream"; readonly id: string; readonly message: Signal<AssistantMessage> }
 	| { readonly kind: "exec"; readonly id: string; readonly run: ExecRun }
 	| { readonly kind: "custom"; readonly id: string; readonly message: Extract<SessionMessageEntryLike["message"], { role: "custom" | "hookMessage" }> }
-	| {
+	| (SentPrompt & {
 			readonly kind: "user";
 			readonly id: string;
-			readonly text: string;
 			readonly synthetic: boolean;
-			readonly timestamp: number;
 			readonly liveSteered: boolean;
-			readonly images: readonly ImageContent[];
-	  }
+	  })
 	| {
 			readonly kind: "parentIrc";
 			readonly id: string;
@@ -158,8 +203,16 @@ export type ViewerBlock =
 			readonly usage: TurnUsageSummary | undefined;
 	  }
 	| { readonly kind: "tool"; readonly id: string; readonly call: ToolCall }
-	| { readonly kind: "compaction"; readonly id: string; readonly message: Extract<SessionMessageEntryLike["message"], { role: "compactionSummary" }> }
+	| (CompactionSummary & { readonly kind: "compaction"; readonly id: string; readonly frameCount: number })
+	| { readonly kind: "handoff"; readonly id: string; readonly content: CustomMessageContent }
+	| { readonly kind: "compactionMarker"; readonly id: string; readonly info: IdleCompactionMarkerInfo }
 	| { readonly kind: "branch"; readonly id: string; readonly summary: string };
+
+/** Keep the divider metadata, not the archive frames and provider payloads of each pass. */
+function compactionBlock(id: string, message: CompactionSummary, frameCount: number): ViewerBlock {
+	const { summary, method, idle, tokensBefore, tokensAfter, warning } = message;
+	return { kind: "compaction", id, summary, method, idle, tokensBefore, tokensAfter, warning, frameCount };
+}
 
 const POLL_MS = 250;
 /** Every Nth idle poll re-reads the sentinels (rewrites that keep size and mtime). */
@@ -245,6 +298,8 @@ export class AgentTranscriptViewerModel {
 	#remoteBytes = 0;
 	#remoteInFlight = false;
 	#remoteToken = 0;
+	/** The host file of the last remote read, sent back with the next one. */
+	#remoteFile: TranscriptFileIdentity | undefined;
 
 	#local: LocalState | undefined;
 	#localUnavailable = "";
@@ -260,7 +315,6 @@ export class AgentTranscriptViewerModel {
 	#settled = new Set<string>();
 	#partials = new WeakMap<ToolCall, string>();
 	#tally = new TurnUsageTally();
-	#turnStartedAt: number | undefined;
 	#poll: NodeJS.Timeout | undefined;
 	#disposed = false;
 	readonly #keys = new MenuKeyReader();
@@ -292,7 +346,10 @@ export class AgentTranscriptViewerModel {
 
 	#metaSignature(): string {
 		const ref = this.ref();
-		return JSON.stringify([ref?.status, ref?.kind, ref?.history?.readOnly, ref?.parentId, ref?.sessionFile, this.progress()]);
+		const progress = this.progress();
+		// A running agent's time advances every poll: compare it as the stats row shows it, so the row redraws only when that text changes.
+		const shown = progress && { ...progress, durationMs: formatDuration(progress.durationMs) };
+		return JSON.stringify([ref?.status, ref?.kind, ref?.parentId, ref?.sessionFile, shown]);
 	}
 
 	touch(): void {
@@ -318,8 +375,12 @@ export class AgentTranscriptViewerModel {
 		return Boolean(this.deps.remote || this.deps.lifecycle) && (this.deps.monitor?.canChat() ?? true);
 	}
 
+	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
 	progress(): ViewerProgress | undefined {
-		return this.deps.observers?.getSession(this.deps.agentId)?.progress;
+		const session = this.deps.observers?.getSession(this.deps.agentId);
+		const progress = session?.progress;
+		if (!progress || session.status !== "active" || session.progressAt === undefined) return progress;
+		return { ...progress, durationMs: progress.durationMs + Math.max(0, Date.now() - session.progressAt) };
 	}
 
 	/** What the body says while there are no messages. */
@@ -352,6 +413,18 @@ export class AgentTranscriptViewerModel {
 		for (const call of this.#tools.values()) call.seal();
 		this.#stopPolling();
 		this.#remoteToken++;
+		this.#retireCalls();
+	}
+
+	/** Unlist the shown rows, then dispose their calls: they own what their presenters built, and nothing else retires them. */
+	#retireCalls(): void {
+		const calls = [...this.#tools.values()];
+		this.#tools.clear();
+		this.#persisted.clear();
+		this.#settled.clear();
+		this.#saved = [];
+		this.blocks.set([]);
+		for (const call of calls) call.dispose();
 	}
 
 	#stopPolling(): void {
@@ -495,8 +568,10 @@ export class AgentTranscriptViewerModel {
 		const from = this.#remoteBytes;
 		const token = ++this.#remoteToken;
 		this.#remoteInFlight = true;
+		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it,
+		// or replaced the file `#remoteFile` names.
 		remote
-			.readTranscript(this.deps.agentId, from)
+			.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
 			.then(result => {
 				if (token !== this.#remoteToken || this.#disposed) return;
 				this.#remoteInFlight = false;
@@ -516,8 +591,9 @@ export class AgentTranscriptViewerModel {
 					return;
 				}
 				if (result.newSize < from) {
-					// The host's transcript rotated: start over.
+					// The host's transcript rotated or was rewritten: start over.
 					this.#remoteBytes = 0;
+					this.#remoteFile = undefined;
 					this.remoteError = "";
 					this.hasRemoteData = false;
 					this.model = undefined;
@@ -530,6 +606,7 @@ export class AgentTranscriptViewerModel {
 				this.hasRemoteData = true;
 				const { complete } = splitComplete(result.text);
 				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
+				this.#remoteFile = result.file;
 				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
 				if (parsed.length > 0) this.#append(parsed);
 				else this.touch();
@@ -540,31 +617,41 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
-	/** Message entries, noting the model (the first reply's, a model change's). */
-	#messages(entries: readonly AgentTranscriptEntry[]): SessionMessageEntryLike[] {
-		const messages: SessionMessageEntryLike[] = [];
+	/** Messages, compactions and recorded job frames, noting the model (the first reply's, a model change's). */
+	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
+		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
-			} else if (entry.type === "model_change") this.model = entry.model;
+			} else if (entry.type === "compaction") messages.push(entry);
+			else if (entry.type === "model_change") this.model = entry.model;
+			else {
+				const data = jobResultOf(entry);
+				if (data) messages.push({ type: "jobResult", at: Date.parse(entry.timestamp), data });
+			}
 		}
 		return messages;
 	}
 
-	#rebuild(entries: readonly SessionMessageEntryLike[]): void {
-		for (const call of this.#tools.values()) call.seal();
-		this.#persisted.clear();
-		this.#settled.clear();
-		this.#tools.clear();
+	/** The cards of the files call `toolCallId` changed, listed in `details.changes`, onto `added`. */
+	#addFileChanges(added: ViewerBlock[], toolCallId: string, toolName: string, details: unknown, at: number): void {
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const card = fileChangeToolCall(change, at, this.deps.obfuscator);
+			card.setExpanded(untrack(this.expanded));
+			this.#tools.set(change.id, card);
+			added.push({ kind: "tool", id: change.id, call: card });
+		}
+	}
+
+	#rebuild(entries: readonly ViewerEntry[]): void {
+		this.#retireCalls();
 		this.#tally.reset();
-		this.#turnStartedAt = undefined;
-		this.#saved = [];
 		this.#append(entries);
 	}
 
 	#newTool(id: string, name: string, args: unknown): Extract<ViewerBlock, { kind: "tool" }> {
-		const call = new ToolCall({ id, name, args, inspectShell: this.deps.inspectShell });
+		const call = new ToolCall({ obfuscator: this.deps.obfuscator, id, name, args, inspectShell: this.deps.inspectShell });
 		call.setExpanded(untrack(this.expanded));
 		call.setActivityVisible(this.deps.activityVisible?.() ?? true);
 		call.setShowImages(this.deps.showImages?.() ?? true);
@@ -631,28 +718,34 @@ export class AgentTranscriptViewerModel {
 		const current = this.blocks.peek();
 		if (!tail.length) this.blocks.set(this.#saved);
 		else if (current.length !== this.#saved.length + tail.length || current[0] !== (this.#saved[0] ?? tail[0]) ||
+			current[this.#saved.length - 1] !== this.#saved.at(-1) ||
 			tail.some((block, i) => current[this.#saved.length + i] !== block)) this.blocks.set([...this.#saved, ...tail]);
 		this.touch();
 	}
 
-	#append(entries: readonly SessionMessageEntryLike[]): void {
+	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
 		for (const entry of entries) {
+			if (entry.type === "jobResult") {
+				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
+				const { toolCallId, toolName, result: frame } = entry.data;
+				const call = this.#tools.get(toolCallId);
+				if (!call) continue;
+				const { result, partial } = jobFrameResult(frame);
+				call.updateResult(result, partial, entry.at);
+				this.#addFileChanges(added, toolCallId, toolName, frame.details, entry.at);
+				continue;
+			}
+			if (entry.type === "compaction") {
+				added.push(compactionBlock(entry.id, entry, getPreservedArchive(entry.preserveData)?.frames.length ?? 0));
+				continue;
+			}
 			const message = entry.message;
+			// A turn's prompt starts its clock, as in the main transcript (`/skill:` and collab prompts included).
+			this.#tally.observe(message);
 			switch (message.role) {
 				case "user":
 				case "developer": {
-					// Only a prompt the user wrote starts the turn's clock: an agent-attributed one
-					// (a subagent's assignment, an advisor's redirect) does not.
-					if (message.role === "user" && message.attribution !== "agent") {
-						this.#turnStartedAt = message.timestamp;
-						this.#tally.reset();
-					} else if (message.role === "developer" && message.synthetic) {
-						// A synthetic developer message starts a fresh run (auto-continue, an approved
-						// plan): only one the user set off is that run's prompt.
-						this.#tally.reset();
-						this.#turnStartedAt = message.userInitiated ? message.timestamp : undefined;
-					}
 					if (message.role !== "user") break;
 					if (message.parentIrc) {
 						added.push({
@@ -663,20 +756,21 @@ export class AgentTranscriptViewerModel {
 						});
 						break;
 					}
-					const text = textContent(message.content);
-					if (!text) break;
+					const richText = message.richText ?? legacyTextToRichText(textContent(message.content));
+					const images = imageContent(message.content);
+					if (richText.length === 0 && images.length === 0) break;
 					added.push({
 						kind: "user",
 						id: entry.id,
-						text,
+						text: richTextToPlainCopy(richText),
+						richText,
 						synthetic: message.synthetic ?? false,
 						timestamp: message.timestamp,
 						liveSteered: message.liveSteered === true,
-						images: imageContent(message.content),
+						images,
 					});
 					break;
 				}
-				case "custom":
 				case "hookMessage":
 					if (message.display) added.push({ kind: "custom", id: entry.id, message });
 					break;
@@ -699,7 +793,7 @@ export class AgentTranscriptViewerModel {
 					break;
 				}
 				case "assistant": {
-					const usage = this.#tally.add(message, this.#turnStartedAt);
+					const usage = this.#tally.add(message);
 					this.#persisted.add(message.timestamp);
 					const timeline = splitAssistantMessageToolTimeline(message);
 					added.push({ kind: "assistant", id: entry.id, message: timeline.beforeTools, original: message, usage });
@@ -708,6 +802,13 @@ export class AgentTranscriptViewerModel {
 						const prior = this.#liveTools.get(part.id);
 						const block = prior?.call.name === part.name ? prior : this.#newTool(part.id, part.name, part.arguments);
 						block.call.updateArgs(part.arguments);
+						const settings = this.deps.settings;
+						if (settings && part.name === "edit") {
+							const model = formatModelString({ provider: message.provider, id: message.model });
+							block.call.setRenderContext({
+								editMode: resolveEditToolMode({ settings, getActiveModelString: () => model }),
+							});
+						}
 						block.call.setArgsComplete();
 						this.#tools.set(part.id, block.call);
 						added.push(block);
@@ -727,10 +828,30 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
+					this.#addFileChanges(added, message.toolCallId, message.toolName, message.details, message.timestamp);
 					break;
 				}
 				case "compactionSummary":
-					added.push({ kind: "compaction", id: entry.id, message });
+					added.push(compactionBlock(entry.id, message, message.images?.length ?? 0));
+					break;
+				case "custom":
+					if (message.display === false) break;
+					if (message.customType === "handoff") {
+						added.push({ kind: "handoff", id: entry.id, content: message.content });
+					} else if (
+						message.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
+						isIdleCompactionMarkerInfo(message.details)
+					) {
+						const previous = added.at(-1) ?? this.#saved.at(-1);
+						const idle = previous?.kind === "compaction" && pairedIdleCompaction(previous, message.details);
+						if (idle) {
+							const merged = { ...previous, idle };
+							if (added.length) added[added.length - 1] = merged;
+							else this.#saved = this.#saved.with(-1, merged);
+						} else {
+							added.push({ kind: "compactionMarker", id: entry.id, info: message.details });
+						}
+					} else if (message.display) added.push({ kind: "custom", id: entry.id, message });
 					break;
 				case "branchSummary":
 					added.push({ kind: "branch", id: entry.id, summary: message.summary });
@@ -813,16 +934,20 @@ export class AgentTranscriptViewerModel {
 				}
 				const lifecycle = this.deps.lifecycle;
 				if (!lifecycle) return;
-				// Revives a parked agent; steers a live one mid-turn.
-				const session = await lifecycle().ensureLive(id);
-				if (this.#disposed) return;
-				if (!this.sendable || this.ref() !== owner) {
-					if (this.draft === cleared) this.draft = draft;
-					this.notice = t("overlays.agent_hub.read_only_badge_native");
-					this.touch();
-					return;
-				}
-				await session.prompt(text, { streamingBehavior: "steer" });
+				// Revives a parked agent; steers a live one mid-turn; an extension's agent gets it through its receiver.
+				await sendOperatorMessage(id, text, {
+					lifecycle: lifecycle(),
+					prompt: async session => {
+						if (this.#disposed) return;
+						if (!this.sendable || this.ref() !== owner) {
+							if (this.draft === cleared) this.draft = draft;
+							this.notice = t("overlays.agent_hub.read_only_badge_native");
+							this.touch();
+							return;
+						}
+						await session.prompt(text, { streamingBehavior: "steer" });
+					},
+				});
 			} catch (error) {
 				if (this.#disposed) return;
 				if (this.draft === cleared) this.draft = draft;

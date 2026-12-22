@@ -56,90 +56,6 @@ export interface PluginCommandArgs {
 	};
 }
 
-// =============================================================================
-// Argument Parser
-// =============================================================================
-
-const VALID_ACTIONS: PluginAction[] = [
-	"install",
-	"uninstall",
-	"list",
-	"link",
-	"doctor",
-	"features",
-	"config",
-	"enable",
-	"disable",
-	"marketplace",
-	"discover",
-	"upgrade",
-];
-
-/**
- * Parse plugin subcommand arguments.
- * Returns undefined if not a plugin command.
- */
-export function parsePluginArgs(args: string[]): PluginCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "plugin") {
-		return undefined;
-	}
-
-	if (args.length < 2) {
-		return { action: "list", args: [], flags: {} };
-	}
-
-	const action = args[1];
-	if (!VALID_ACTIONS.includes(action as PluginAction)) {
-		console.error(chalk.red(t("cli.commands.plugin.unknownCommand", { command: action })));
-		console.error(t("cli.commands.config.validCommands", { commands: VALID_ACTIONS.join(", ") }));
-		process.exit(1);
-	}
-
-	const result: PluginCommandArgs = {
-		action: action as PluginAction,
-		args: [],
-		flags: {},
-	};
-
-	// Parse remaining arguments
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			result.flags.json = true;
-		} else if (arg === "--fix") {
-			result.flags.fix = true;
-		} else if (arg === "--force") {
-			result.flags.force = true;
-		} else if (arg === "--dry-run") {
-			result.flags.dryRun = true;
-		} else if (arg === "-l" || arg === "--local") {
-			result.flags.local = true;
-		} else if (arg === "--enable" && i + 1 < args.length) {
-			result.flags.enable = args[++i];
-		} else if (arg === "--disable" && i + 1 < args.length) {
-			result.flags.disable = args[++i];
-		} else if (arg === "--set" && i + 1 < args.length) {
-			result.flags.set = args[++i];
-		} else if (arg === "--scope" && i + 1 < args.length && !args[i + 1].startsWith("-")) {
-			const s = args[++i];
-			if (s === "user" || s === "project") {
-				result.flags.scope = s;
-			} else {
-				console.error(chalk.red(t("cli.commands.plugin.invalidScope", { scope: s })));
-				process.exit(1);
-			}
-		} else if (arg === "--scope") {
-			// --scope with no value following
-			console.error(chalk.red(t("cli.commands.plugin.missingScope")));
-			process.exit(1);
-		} else if (!arg.startsWith("-")) {
-			result.args.push(arg);
-		}
-	}
-
-	return result;
-}
-
 import { classifyInstallTarget, handleMarketplaceInstall } from "./classify-install-target";
 
 export { classifyInstallTarget } from "./classify-install-target";
@@ -581,7 +497,7 @@ function printLinkPreview(pluginPath: string, json?: boolean): void {
 async function handleInstall(
 	manager: PluginManager,
 	packages: string[],
-	flags: { json?: boolean; force?: boolean; dryRun?: boolean; scope?: "user" | "project" },
+	flags: { json?: boolean; force?: boolean; dryRun?: boolean; local?: boolean; scope?: "user" | "project" },
 ): Promise<void> {
 	if (packages.length === 0) {
 		console.error(chalk.red(t("cli.commands.plugin.usageInstall", { bin: APP_NAME })));
@@ -597,6 +513,30 @@ async function handleInstall(
 	// Build known marketplace set for classification
 	const mktMgr = await makeMarketplaceManager();
 	const knownMarketplaces = new Set((await mktMgr.listMarketplaces()).map(m => m.name));
+
+	// Validate every spec before mutating anything: npm and local-path installs
+	// always land in the user plugin registry, so a project destination cannot be honored.
+	if (flags.local) {
+		console.error(
+			chalk.red(
+				`${currentTheme().symbols.symbol("status.error")} --local is not supported for install. Use --scope project with a marketplace install (name@marketplace).`,
+			),
+		);
+		process.exit(1);
+	}
+	if (flags.scope === "project") {
+		const unsupported = packages.filter(
+			spec => classifyInstallTarget(spec, knownMarketplaces).type !== "marketplace",
+		);
+		if (unsupported.length > 0) {
+			console.error(
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} --scope project is only supported for marketplace installs (name@marketplace). Unsupported: ${unsupported.join(", ")}`,
+				),
+			);
+			process.exit(1);
+		}
+	}
 
 	for (const spec of packages) {
 		const target = classifyInstallTarget(spec, knownMarketplaces);
@@ -648,10 +588,7 @@ async function handleInstall(
 		if (target.type === "local") {
 			// Local paths route to link(): symlink the directory into the plugins
 			// node_modules tree so source edits show up without a reinstall. Matches
-			// `npi plugin link <path>` so users can use either verb interchangeably.
-			if (flags.scope) {
-				console.error(chalk.yellow(t("cli.commands.plugin.ignoreInstallScope", { spec })));
-			}
+			// `omp plugin link <path>` so users can use either verb interchangeably.
 			if (flags.force) {
 				console.error(chalk.yellow(t("cli.commands.plugin.ignoreLocalForce", { spec })));
 			}
@@ -682,11 +619,6 @@ async function handleInstall(
 				process.exit(1);
 			}
 			continue;
-		}
-
-		// --scope only applies to marketplace installs; warn when it would be silently no-op'd for npm.
-		if (flags.scope) {
-			console.error(chalk.yellow(t("cli.commands.plugin.ignoreInstallScope", { spec })));
 		}
 
 		// npm path
@@ -1303,6 +1235,7 @@ async function handleSetEnabled(
 					? t("cli.commands.plugin.enabled", { name })
 					: t("cli.commands.plugin.disabled", { name });
 				console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${message}`));
+				if (!enabled) console.log(chalk.dim(`  Running sessions keep ${name} until they restart.`));
 			}
 		} catch (err) {
 			const message = enabled
@@ -1312,63 +1245,4 @@ async function handleSetEnabled(
 			process.exit(1);
 		}
 	}
-}
-
-// =============================================================================
-// Help
-// =============================================================================
-
-export function printPluginHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} plugin`)} - ${t("cli.commands.plugin.help.title")}
-
-${chalk.bold(t("cli.config.help.commands"))}
-  install <source>[features]     ${t("cli.commands.plugin.help.install")}
-  uninstall <pkg>                ${t("cli.commands.plugin.help.uninstall")}
-  list                           ${t("cli.commands.plugin.help.list")}
-  link <path>                    ${t("cli.commands.plugin.help.link")}
-  doctor                         ${t("cli.commands.plugin.help.doctor")}
-  features <pkg>                 ${t("cli.commands.plugin.help.features")}
-  config <cmd> <pkg> [key] [val] ${t("cli.commands.plugin.help.config")}
-  enable <pkg>                   ${t("cli.commands.plugin.help.enable")}
-  disable <pkg>                  ${t("cli.commands.plugin.help.disable")}
-  marketplace <cmd>            ${t("cli.commands.plugin.help.marketplace")}
-  discover [marketplace]        ${t("cli.commands.plugin.help.discover")}
-
-${chalk.bold(t("cli.commands.plugin.help.featureSyntax"))}
-  pkg                ${t("cli.commands.plugin.help.defaultFeatures")}
-  pkg[feat1,feat2]   ${t("cli.commands.plugin.help.specificFeatures")}
-  pkg[*]             ${t("cli.commands.plugin.help.allFeatures")}
-  pkg[]              ${t("cli.commands.plugin.help.noFeatures")}
-
-${chalk.bold(t("cli.commands.plugin.help.sources"))}
-  pkg, pkg@1.2.3                  ${t("cli.commands.plugin.help.npmSource")}
-  github:user/repo[#ref]          ${t("cli.commands.plugin.help.githubSource")}
-  https://github.com/user/repo    ${t("cli.commands.plugin.help.gitUrl")}
-  name@marketplace                ${t("cli.commands.plugin.help.marketplaceSource")}
-  ./path, ../path, /abs, ~/path   ${t("cli.commands.plugin.help.localSource")}
-
-${chalk.bold(t("cli.commands.plugin.help.configCommands"))}
-  config list <pkg>              ${t("cli.commands.plugin.help.configList")}
-  config get <pkg> <key>         ${t("cli.commands.plugin.help.configGet")}
-  config set <pkg> <key> <val>   ${t("cli.config.help.set")}
-  config delete <pkg> <key>      ${t("cli.commands.plugin.help.configDelete")}
-  config validate                ${t("cli.commands.plugin.help.configValidate")}
-
-${chalk.bold(t("cli.config.help.options"))}
-  --json           ${t("cli.config.help.json")}
-  --fix            ${t("cli.commands.plugin.help.fix")}
-  --force          ${t("cli.commands.plugin.help.force")}
-  --scope <scope>  ${t("cli.commands.plugin.help.scope")}
-  --dry-run        ${t("cli.commands.plugin.help.dryRun")}
-  -l, --local      ${t("cli.commands.plugin.help.local")}
-
-${chalk.bold(t("cli.commands.plugin.examples"))}
-  ${APP_NAME} plugin install @oh-my-pi/exa[search]
-  ${APP_NAME} plugin list --json
-  ${APP_NAME} plugin features my-plugin --enable search,web
-  ${APP_NAME} plugin config set my-plugin apiKey sk-xxx
-  ${APP_NAME} plugin doctor --fix
-  ${APP_NAME} plugin install --scope project name@marketplace
-  ${APP_NAME} plugin install github:user/repo#v1.0
-`);
 }

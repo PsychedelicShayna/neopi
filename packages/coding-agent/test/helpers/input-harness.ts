@@ -16,6 +16,7 @@
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { ReplMode } from "../../src/neopi/repl";
 import { Composer } from "../../src/ui/composer/composer";
 
 type Interceptor = (event: InputEvent) => boolean;
@@ -35,6 +36,7 @@ export interface InputHarness {
 	readonly globalKeys: GlobalKeyHandler[];
 	/** Context members to spread into a stub context. */
 	readonly context: {
+		readonly replMode: ReplMode;
 		interceptInput(handler: Interceptor): () => void;
 		addGlobalKeyHandler(handler: GlobalKeyHandler): () => void;
 	};
@@ -69,6 +71,7 @@ export function createInputHarness(): InputHarness {
 		interceptors,
 		globalKeys,
 		context: {
+			replMode: new ReplMode(),
 			interceptInput: handler => register(interceptors, handler),
 			addGlobalKeyHandler: handler => register(globalKeys, handler),
 		},

@@ -152,7 +152,14 @@ export const frameDefs = {
 		"Text appended to the running side question's latest answer.",
 	),
 	BtwRecordEvent: doc(
-		{ type: "'btw_record'", record: "BtwHistoryRecord" },
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
@@ -200,6 +207,19 @@ export const frameDefs = {
 			"number.integer",
 			"Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.",
 		),
+		"approval?": doc(
+			"boolean",
+			"The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.",
+		),
+		"toolCallId?": doc("string", "On a tool approval: the id of the tool call it gates."),
+		"parentToolCallId?": doc(
+			"string",
+			"On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call.",
+		),
+		"planFilePath?": doc(
+			"string",
+			"Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise.",
+		),
 		"timeout?": "number.integer",
 	},
 	ConfirmUiRequest: {
@@ -233,7 +253,7 @@ export const frameDefs = {
 		{ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" },
 		"Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.",
 	),
-	FormSpan: { text: "string", "style?": "'code' | 'strong' | 'em'" },
+	FormSpan: { text: "string", "style?": "'code' | 'strong' | 'em' | 'mark'" },
 	FormChoiceOption: { value: "string", label: "FormSpan[]", checked: "boolean", disabled: "boolean" },
 	FormChoiceField: {
 		kind: "'choice'",
@@ -267,23 +287,22 @@ export const frameDefs = {
 	FormPreBlock: { kind: "'pre'", text: "string" },
 	FormTableBlock: { kind: "'table'", rows: "FormSpan[][][]", headerRows: "number.integer" },
 	FormImageBlock: { kind: "'image'", src: "string", alt: "string" },
-	FormSvgBlock: { kind: "'svg'", markup: "string", alt: "string" },
+	FormSvgBlock: { kind: "'svg'", markup: "string", alt: "string", last: "boolean" },
+	FormMermaidBlock: { kind: "'mermaid'", source: "string" },
 	FormFieldBlock: { kind: "'field'", field: "FormField", "optionsEnd?": "number.integer" },
 	FormBlock:
-		"FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormFieldBlock",
+		"FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormMermaidBlock | FormFieldBlock",
 	FormSection: { title: "FormSpan[]", blocks: "FormBlock[]", fieldset: "boolean" },
-	FormHiddenInput: { name: "string", value: "string" },
 	FormUiRequest: doc(
 		{
 			type: UI,
 			id: "string",
 			method: "'form'",
-			sections: "FormSection[]",
-			hidden: "FormHiddenInput[]",
+			html: "string",
 			"timeout?": "number.integer",
 			"acceptImages?": "boolean",
 		},
-		"One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it.",
+		"The HTML `<form>` of one `ui.formDialog` call.",
 	),
 	CancelUiRequest: doc(
 		{ type: UI, id: "string", method: "'cancel'", targetId: "string", "loginId?": "string" },
@@ -348,13 +367,13 @@ export const frameDefs = {
 		{ type: "'extension_ui_response'", id: "string", answers: "AskAnswer[]" },
 		"Answers an `ask` request: one `AskAnswer` per question, in question order.",
 	),
-	FormValue: "string | number | string[]",
 	FormNoteImage: { type: "'image'", data: "string", mimeType: "string" },
 	FormOptionNote: {
 		name: "string",
 		question: "string",
 		option: "string",
-		value: "string",
+		"value?": "string | boolean",
+		"unchosen?": "boolean",
 		text: "string",
 		"images?": "FormNoteImage[]",
 	},
@@ -362,9 +381,10 @@ export const frameDefs = {
 		{
 			type: "'extension_ui_response'",
 			id: "string",
-			data: "Record<string, FormValue>",
-			"notes?": "FormOptionNote[]",
-			"timedOut?": "boolean",
+			data: doc(
+				JSON_OBJECT,
+				"Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).",
+			),
 		},
 		"Submits a form, keyed by field name. The server restores its own hidden input values.",
 	),
@@ -387,6 +407,7 @@ export const frameDefs = {
 			"details?": "unknown",
 			"isError?": "boolean",
 			"useless?": "boolean",
+			"noop?": "boolean",
 			"providerMetadata?": JSON_OBJECT,
 		},
 		"Tool output: content blocks plus optional details.",

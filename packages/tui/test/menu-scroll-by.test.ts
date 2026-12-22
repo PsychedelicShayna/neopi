@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { menuScrollBy } from "../src/components/menu-navigation";
+import { menuScrollBy } from "../../coding-agent/src/ui/keys/menu-navigation";
 
 describe("native menu scroll mapping", () => {
 	it("maps supported motions without replacing unsupported half pages", () => {

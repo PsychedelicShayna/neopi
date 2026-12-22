@@ -5,19 +5,8 @@
  */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
-import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-profile";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
-import {
-	cfgLiveBlockDelegateKeyword,
-	cfgLiveDelegationDelivery,
-	cfgLiveForceDelegateKeyword,
-	cfgLiveForceUtteranceKeyword,
-	cfgLiveHoldMode,
-	cfgLiveQuietFloorMs,
-	cfgLiveSubmitKeyword,
-	cfgLiveSubmitSilenceMs,
-	cfgLiveSuppressDelegateKeyword,
-} from "../../live/settings";
+import { resolveLiveVoice } from "../../live/settings";
 import type { AgentSession } from "../../session/agent-session";
 import type { RpcLiveFrame } from "./rpc-types";
 
@@ -33,12 +22,14 @@ export type RpcLiveSessionFactory = (options: LiveSessionControllerOptions) => R
 /** `live_start` / `live_connect` parameters. */
 export interface RpcLiveStartOptions {
 	voice?: string;
+	instructions?: string;
 	/** Caller-owned WebRTC offer; result carries its SDP answer. */
 	sdpOffer?: string;
 }
 
+/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
 export interface RpcLiveStartResult {
-	voice: string;
+	voice?: string;
 	sdpAnswer?: string;
 }
 
@@ -63,8 +54,6 @@ export class RpcLiveBridge {
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
-	/** Holds the slot while the call profile loads; stop clears it so that start never opens the call. */
-	#starting: object | undefined;
 	#closing: Promise<void> | undefined;
 	#pendingLevels: { input: number; output: number } | undefined;
 	#levelsTimer: NodeJS.Timeout | undefined;
@@ -84,42 +73,19 @@ export class RpcLiveBridge {
 
 	/** Whether a session is connecting, active, or closing. */
 	get active(): boolean {
-		return this.#controller !== undefined || this.#starting !== undefined;
+		return this.#controller !== undefined;
 	}
 
 	/** Connects a live session and resolves once it is recording (or, with `sdpOffer`, once the call is signaled). */
 	async start(options: RpcLiveStartOptions = {}): Promise<RpcLiveStartResult> {
 		if (this.active) throw new Error("A live session is already active");
-		const token = {};
-		this.#starting = token;
-		let profile: LiveCallProfile;
-		try {
-			profile = await resolveLiveCallProfile(this.#session.settings, options.voice);
-		} finally {
-			if (this.#starting === token) this.#starting = undefined;
-			else throw new Error("The live session was stopped before it started");
-		}
-		const { voice } = profile;
+		const voice = resolveLiveVoice(this.#session.settings, options.voice);
 		let terminated = false;
 		const controller = this.#createSession({
 			session: this.#session,
 			extractAssistantText: extractVisibleAssistantText,
 			voice,
-			model: profile.model,
-			codexInstructions: profile.codex?.instructions,
-			blockDelegateKeyword: cfgLiveBlockDelegateKeyword.get(this.#session.settings),
-			delegationDelivery: () => cfgLiveDelegationDelivery.get(this.#session.settings),
-			delegationKeywords: () => ({
-				suppress: cfgLiveSuppressDelegateKeyword.get(this.#session.settings),
-				force: cfgLiveForceUtteranceKeyword.get(this.#session.settings),
-			}),
-			holdMode: () => cfgLiveHoldMode.get(this.#session.settings),
-			quietFloorMs: () => cfgLiveQuietFloorMs.get(this.#session.settings),
-			transcriptKeywords: () => ({
-				submit: cfgLiveSubmitKeyword.get(this.#session.settings),
-				force: cfgLiveForceDelegateKeyword.get(this.#session.settings),
-				silenceMs: cfgLiveSubmitSilenceMs.get(this.#session.settings),
-			}),
+			instructions: options.instructions,
 			sdpOffer: options.sdpOffer,
 			callbacks: {
 				onPhase: phase => this.#output({ type: "live_phase", phase }),
@@ -164,7 +130,6 @@ export class RpcLiveBridge {
 	/** Stops the active session; resolves once it has stopped. No-op without one. */
 	async stop(): Promise<void> {
 		const controller = this.#controller;
-		this.#starting = undefined;
 		if (!controller) return;
 		await this.#retire(controller);
 	}

@@ -8,7 +8,6 @@
 # native inputs than the checkout now holds; otherwise the build is fast.
 #
 # Environment:
-#   OMP_NATIVE_X64_VARIANT   modern | baseline (default: modern iff the CPU has AVX2)
 #   NPI_FORCE_NATIVE=1       rebuild the native addon unconditionally
 #   NPI_CARGO_JOBS=N         Cargo parallelism (default 6); only a dedicated build host should raise it
 set -euo pipefail
@@ -36,25 +35,9 @@ export CARGO_BUILD_JOBS=$cargo_jobs
 native_dir=packages/natives/native
 version=$(bun -p 'require("./packages/natives/package.json").version')
 
-# The addon must match the libc of the Bun that loads it; scripts/host-detect.ts
-# reads the same ELF interpreter. There is no modern musl x64 addon.
-musl=0
-LC_ALL=C grep -aq '/ld-musl-' <(head -c 8192 -- "$(readlink -f -- "$(command -v bun)")") && musl=1
-
+# Upstream builds one addon per platform; x64 no longer has baseline/modern variants.
 case $(uname -m) in
-x86_64)
-	variant=${OMP_NATIVE_X64_VARIANT:-}
-	if ((musl)); then
-		[[ -z $variant || $variant == baseline ]] || die "musl hosts build only the baseline x64 addon"
-		variant=baseline
-	elif [[ -z $variant ]]; then
-		if grep -qiw avx2 /proc/cpuinfo; then variant=modern; else variant=baseline; fi
-	fi
-	[[ $variant == modern || $variant == baseline ]] || die "OMP_NATIVE_X64_VARIANT must be modern or baseline"
-	# The native driver's child builds detect the variant on their own; pin them to this one.
-	export OMP_NATIVE_X64_VARIANT=$variant
-	addon_name="pi_natives.linux-x64-$variant.node"
-	;;
+x86_64) addon_name=pi_natives.linux-x64.node ;;
 aarch64) addon_name=pi_natives.linux-arm64.node ;;
 *) die "unsupported architecture $(uname -m)" ;;
 esac
@@ -211,8 +194,8 @@ record_native_phase() {
 # Record failed builds too, without letting a ledger error mask the build error.
 trap 'record_native_phase "$?"' EXIT
 
-# The binary build embeds every addon variant present; build.sh can vouch only
-# for the host one. Anything else is stale output from another build.
+# The binary build embeds every addon present; build.sh can vouch only for the
+# host one. Anything else is stale output from another build.
 shopt -s nullglob
 for other in "$native_dir"/pi_natives.*.node; do
 	[[ $other == "$addon" ]] && continue

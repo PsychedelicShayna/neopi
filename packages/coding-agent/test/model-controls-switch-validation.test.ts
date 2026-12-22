@@ -11,7 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgEffortRules } from "../src/config/effort-policy";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "../src/thinking/levels";
 
 describe("model switch effort preflight", () => {
 	const source = getBundledModel("anthropic", "claude-opus-4-6");

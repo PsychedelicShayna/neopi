@@ -1,19 +1,17 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A titled report (changelog, stats, diagnostics) over the transcript: a
- * scrolling body and a Close button. Scroll keys (page, line, home/end) move
- * the body; natively they are forwarded to the body's scroller, and the sheet
- * around the panel is the frame and carries the title (the `omp.report` role
- * is the terminal box, so it is not sent).
+ * A titled report (changelog, stats, diagnostics): a scrolling body and Close. Scroll keys move the body (natively
+ * forwarded to its scroller); natively the surrounding sheet frames it and carries the title, so no role is sent.
  */
 import { type Accessor, type JSXNode, type KeyEvent, nativeRendering, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
 import "../../styles/panels/report-panel";
+import type { ReportGeometry } from "../../styles/panels/report-panel";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { t } from "@oh-my-pi/pi-utils/i18n";
 import { actionKeyId, cancelKbd } from "../../keys/hints";
 import { hotkeyNavigation } from "../../keys/hotkeys";
 import { bindingGlyph, keyTitle } from "../../styles/panels/common";
 import { ActionButton } from "./common";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 export interface ReportPanelProps {
 	readonly title: string;
@@ -29,18 +27,18 @@ export interface ReportPanelProps {
 }
 
 /** Rows of the panel's chrome around its body (borders, blank rows, the hint). */
-export const REPORT_CHROME_ROWS = 5;
+const REPORT_CHROME_ROWS = 5;
 
 export function reportNavigation(props: Pick<ReportPanelProps, "viewport" | "maxRows" | "focused" | "onClose">, chrome: number) {
 	const request = signal<ScrollRequest | undefined>(undefined);
 	/** First body row shown (the terminal clamps it to the body). */
 	const navigation = hotkeyNavigation(getKeybindings(), props.onClose);
 	const offset = signal(props.viewport?.offset ?? 0);
-	let paintedOffset = offset.peek();
+	const geometry: ReportGeometry = { maxOffset: Number.POSITIVE_INFINITY };
 	const viewport = () => Math.max(1, (props.maxRows?.() ?? Number.POSITIVE_INFINITY) - chrome);
 	const scroll = (by: ScrollRequest["by"]) => {
 		const page = Math.max(1, untrack(viewport) - 1);
-		const at = paintedOffset;
+		const at = Math.min(offset.peek(), geometry.maxOffset);
 		const moves: Record<ScrollRequest["by"], number> = {
 			"page-down": at + page,
 			"page-up": at - page,
@@ -49,21 +47,19 @@ export function reportNavigation(props: Pick<ReportPanelProps, "viewport" | "max
 			end: Number.MAX_SAFE_INTEGER,
 			start: 0,
 		};
-		offset.set(Math.max(0, moves[by]));
+		offset.set(Math.max(0, Math.min(geometry.maxOffset, moves[by])));
+		if (props.viewport && props.focused?.() !== false) props.viewport.offset = offset.peek();
 		request.set({ by, n: (untrack(request)?.n ?? 0) + 1 });
 	};
 	return {
 		navigation, request,
 		position: () => ({
 				offset: navigation.help() ? 0 : offset(),
-				onOffset: navigation.help() ? undefined : (start: number) => {
-					paintedOffset = start;
-					if (props.viewport && props.focused?.() !== false) props.viewport.offset = start;
-				},
+				geometry,
 		}),
 		key: (key: KeyEvent) => navigation.key(key, scroll, delta => {
 				const rows = untrack(viewport);
-				if (Number.isFinite(rows)) offset.set(Math.max(0, paintedOffset + delta * Math.max(1, Math.floor(rows / 2))));
+				if (Number.isFinite(rows)) offset.set(Math.max(0, Math.min(offset.peek(), geometry.maxOffset) + delta * Math.max(1, Math.floor(rows / 2))));
 		}),
 	};
 }

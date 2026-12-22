@@ -14,14 +14,15 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import type { RpcGoalResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import type { RpcJobLifecycleFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-jobs";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcNavigateTreeResult, RpcTreeAskReanswer } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-tree";
-import type { AskToolDetails, AskItemNote, QuestionResult } from "@oh-my-pi/pi-tui/tools/ask";
-import type { FormBlock, FormField, FormSection } from "@oh-my-pi/pi-tui/html-form/parse";
+import type { AskToolDetails, AskItemNote, QuestionResult } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
+import type { FormBlock, FormField, FormSection } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
 	RpcAbortAndRestoreQueueResult,
@@ -272,6 +273,9 @@ export type State = Assert<
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
+		advisorInfo: Outbound<RpcSessionState["advisors"][number], Wire.AdvisorInfo>;
+		advisorModel: Outbound<NonNullable<RpcSessionState["advisors"][number]["model"]>, Wire.AdvisorModel>;
+		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;

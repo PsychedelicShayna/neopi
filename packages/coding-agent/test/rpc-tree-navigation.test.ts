@@ -381,7 +381,6 @@ describe("native RPC tree navigation", () => {
 				onHostToolUpdate: () => {},
 				onHostUriResult: () => {},
 				onToolApprovalResponse: () => {},
-				onPlanProposalResponse: () => {},
 			},
 		});
 		dispatcher.dispatch({ id: "tree", type: "navigate_tree", targetId: target, summarize: true, ...before });
@@ -435,8 +434,10 @@ describe("native RPC tree navigation", () => {
 		expect(probe).toMatchObject({
 			outcome: "ask_reopen",
 			leafId: oldLeaf,
-			reopenAsk: { toolCallId: "ask-1", questions },
+			reopenAsk: { toolCallId: "ask-1", html: expect.stringContaining('name="target"') },
 		});
+		expect(probe.reopenAsk?.html).toContain('value="staging"');
+		expect(probe.reopenAsk?.html).toContain('value="production"');
 		expect(probe.resumeToken).toBeUndefined();
 		expect(admitted).not.toHaveBeenCalled();
 		const committed = await navigateRpcTree(f.session, {
@@ -446,11 +447,10 @@ describe("native RPC tree navigation", () => {
 			reanswerAskResult: {
 				content: [{ type: "text", text: "production" }],
 				details: {
-					question: "Where?",
-					selectedOptions: ["production"],
+					answers: [{ name: "target", question: "Where?", answer: "production" }],
 					notes: [
-						{ option: "staging", note: "Wait for the deployment window" },
-						{ option: "production", note: "Use the approved rollout" },
+						{ option: "staging", name: "target", unchosen: true, question: "Where?", text: "Wait for the deployment window" },
+						{ option: "production", name: "target", value: "production", question: "Where?", text: "Use the approved rollout" },
 					],
 				},
 			},
@@ -465,8 +465,8 @@ describe("native RPC tree navigation", () => {
 				role: "toolResult",
 				details: {
 					notes: [
-						{ option: "staging", note: "Wait for the deployment window" },
-						{ option: "production", note: "Use the approved rollout" },
+						{ option: "staging", name: "target", unchosen: true, question: "Where?", text: "Wait for the deployment window" },
+						{ option: "production", name: "target", value: "production", question: "Where?", text: "Use the approved rollout" },
 					],
 				},
 			},

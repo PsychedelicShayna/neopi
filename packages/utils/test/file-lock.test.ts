@@ -7,12 +7,12 @@ import {
 	acquireFileLock,
 	FileLockContentionError,
 	type FileLockHandle,
-	withFileLock,
 	tryAcquireFileLock,
+	withFileLock,
 	withFileLockSync,
 } from "../src/file-lock";
-import { isEnoent } from "../src/fs-error";
 import { removeWithRetries } from "../src/temp";
+import { waitForReadyFile } from "./helpers/Uutils2";
 
 const { tryAcquireLock, getLockPath } = __internalsForTesting;
 
@@ -184,19 +184,7 @@ describe("native file-lock ownership", () => {
 		);
 
 		try {
-			for (;;) {
-				try {
-					await fs.access(readyPath);
-					break;
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
-					if (holder.exitCode !== null) {
-						throw new Error(
-							`lock holder exited before readiness (${holder.exitCode}): ${await new Response(holder.stderr).text()}`,
-						);
-					}
-				}
-			}
+			await waitForReadyFile(readyPath, holder);
 
 			holder.kill();
 			expect(await holder.exited).not.toBe(0);

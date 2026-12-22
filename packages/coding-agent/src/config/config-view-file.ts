@@ -12,7 +12,7 @@ export interface ConfigViewFiles {
 		getConfigFile(scope?: "global" | "project"): string;
 		mirrorState(): { readonly sessionSettingsPath: string | undefined };
 	};
-	models: { getConfigFile(): string };
+	models: { modelsConfigPath(): string };
 }
 
 /** Map each view to files its current loader actually reads. */
@@ -36,7 +36,7 @@ export async function resolveConfigViewFile(
 			break;
 		case "models":
 			settingsFile = target.section !== "overrides";
-			filePath = settingsFile ? files.settings.getConfigFile(target.scope) : files.models.getConfigFile();
+			filePath = settingsFile ? files.settings.getConfigFile(target.scope) : files.models.modelsConfigPath();
 			break;
 		case "advisor":
 		case "agent":

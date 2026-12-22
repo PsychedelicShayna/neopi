@@ -30,50 +30,29 @@ function createSession(id: string, title: string): SessionInfo {
 }
 
 describe("component escape bindings", () => {
-	it("dismisses the embedded session selector on Escape, not Ctrl+C or Ctrl+D", () => {
+	it.each([false, true])("uses the session selector cancel binding (remapped: %s)", remapped => {
+		setKeybindings(KeybindingsManager.inMemory(remapped ? { "app.interrupt": "alt+x" } : {}));
 		const onCancel = vi.fn();
+		const onExit = vi.fn();
 		const selector = mountLayer(() =>
 			SessionSelector({
-				sessions: [createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
+				sessions: [createSession("session-a", "Alpha")],
 				onSelect: () => {},
 				onCancel,
+				onExit,
 			}),
 		);
-		selector.handleInput("\x03");
-		selector.handleInput("\x04");
-		expect(onCancel).not.toHaveBeenCalled();
-		selector.handleInput("\x1b");
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		selector.dispose();
-	});
-
-	it("remaps standalone picker dismissal without closing on Ctrl+C or Ctrl+D", () => {
-		const keybindings = KeybindingsManager.inMemory({
-			"app.navigation.dismiss": "alt+x",
-		});
-		setKeybindings(keybindings);
-
-		const onCancel = vi.fn();
-		const selector = mountLayer(() =>
-			SessionSelector({
-				sessions: [createSession("session-a", "Alpha"), createSession("session-b", "Beta")],
-				onSelect: () => {},
-				onCancel,
-				standalone: true,
-			}),
-		);
-
-		selector.handleInput("\x1b");
-		expect(onCancel).not.toHaveBeenCalled();
-
-		selector.handleInput("\x03");
-		expect(onCancel).not.toHaveBeenCalled();
-		selector.handleInput("\x04");
-		expect(onCancel).not.toHaveBeenCalled();
-
-		selector.handleInput("\x1bx");
-		expect(onCancel).toHaveBeenCalledTimes(1);
-		selector.dispose();
+		try {
+			selector.handleInput("\x1b");
+			expect(onCancel).toHaveBeenCalledTimes(remapped ? 0 : 1);
+			if (remapped) selector.handleInput("\x1bx");
+			expect(onCancel).toHaveBeenCalledTimes(1);
+			expect(onExit).not.toHaveBeenCalled();
+			selector.handleInput("\x03");
+			expect(onExit).toHaveBeenCalledTimes(1);
+		} finally {
+			selector.dispose();
+		}
 	});
 
 	it("uses tui.select.cancel for model selector cancellation", () => {
@@ -98,7 +77,7 @@ describe("component escape bindings", () => {
 			getError: () => undefined,
 			getDiscoverableProviders: () => [],
 			getProviderDiscoveryState: () => undefined,
-			refresh: async () => {},
+			refreshIfStale: async () => false,
 			refreshProvider: async () => {},
 			authStorage: { keys: { source: () => undefined } },
 		} as unknown as ModelRegistry;

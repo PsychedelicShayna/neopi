@@ -7,10 +7,8 @@
  * Terminal look: `grep` (`src/ui/styles/tools/grep.ts`): a status-glyph head
  * line and a branch tree of files and their match rows.
  */
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import type { TspText } from "@oh-my-pi/pi-wire";
 import { highlightSpans } from "@oh-my-pi/pi-tui/text/highlight";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import {
@@ -23,7 +21,8 @@ import {
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { toPathList } from "../../utils/render-utils";
 import { registerToolPresenter } from "./registry";
-import { countText, inlineErrorView, StatsFoot } from "./search-common";
+import { countText, inlineErrorView, spansText, StatsFoot } from "./search-common";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** The args grep shows. */
 export interface GrepArgs {
@@ -68,18 +67,8 @@ const PREVIEW_LINES = 12;
 
 /** A pattern highlighted by the regex grammar, tabs drawn as spaces; plain text when nothing is styled. */
 export function patternText(pattern: string): TspText {
-	const spans: TspSpan[] = [];
-	const push = (span: TspSpan): void => {
-		const last = spans[spans.length - 1];
-		if (last && last.s === span.s) spans[spans.length - 1] = { ...last, t: last.t + span.t };
-		else spans.push(span);
-	};
-	highlightSpans(pattern, "Regular Expression").forEach((line, i) => {
-		if (i > 0) push({ t: "\n" });
-		for (const span of line) push({ ...span, t: replaceTabs(span.t) });
-	});
-	if (spans.length === 0) return "";
-	return spans.length === 1 && spans[0]!.s === undefined ? spans[0]!.t : spans;
+	const lines = highlightSpans(pattern, "Regular Expression");
+	return spansText(lines.flatMap((line, i) => (i === 0 ? line : [{ t: "\n" }, ...line])));
 }
 
 /** The searched paths. */
@@ -178,6 +167,8 @@ export type GrepTerm = {
 	readonly look: "grep";
 	/** Searched paths (`in src`), from the args. */
 	readonly scope?: string;
+	/** The file that owns a headerless result. */
+	readonly headerlessFile?: string;
 	/** Output rows (detailed results: the grouped output; plain results: the non-empty lines). */
 	readonly output?: string;
 	/** The result carried match counts. */
@@ -242,9 +233,10 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 		}
 		const lines = text.split("\n");
 		const fileCount = details?.fileCount ?? 0;
-		const singleFile = scope !== undefined && fileCount === 1 && !lines.some(isGroupedHeader);
+		const headerlessFile =
+			details?.files?.length === 1 && !lines.some(isGroupedHeader) ? details.files[0] : undefined;
 		const counts = detailed
-			? singleFile
+			? scope !== undefined && headerlessFile !== undefined
 				? countText(matchCount, "match")
 				: `${countText(matchCount, "match")} · ${countText(fileCount, "file")}`
 			: undefined;
@@ -259,16 +251,18 @@ export const grepPresenter: ToolPresenter<GrepArgs, GrepDetails> = {
 			body: [
 				groupedOutputNodes(lines, {
 					...(state.expanded ? {} : { maxFiles: COLLAPSED_FILES }),
-					...(details?.files?.length === 1 ? { file: details.files[0] } : {}),
+					file: headerlessFile,
 				}),
 				<StatsFoot
 					notes={[hidden > 0 ? countText(hidden, "more file") : undefined, ...footNotes]}
 					meta={details?.meta}
 				/>,
 			],
-			term: detailed
-				? term(args, { output: text, detailed, matchCount, notes: rowNotes, ...resultLinks(args, details) })
-				: term(args, { output: text, ...resultLinks(args, details) }),
+			term: term(args, {
+				output: text,
+				...(detailed && { headerlessFile, detailed, matchCount, notes: rowNotes }),
+				...resultLinks(args, details),
+			}),
 		};
 	},
 };

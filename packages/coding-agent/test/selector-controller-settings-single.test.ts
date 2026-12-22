@@ -24,8 +24,28 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 /** A screen standing in for a menu's view: one `picker` node. */
-function screen(): JSXNode {
-	return jsx("picker", {});
+const screen = (): JSXNode => jsx("picker", {});
+const settingsSession = { getAvailableThinkingLevels: () => [], getAvailableModels: () => [], getToolInventory: () => [] };
+/** A session whose usage reports come from `fetchUsageReports` and whose stored credentials are `credentials`. */
+function usageSession(
+	fetchUsageReports: () => Promise<unknown>,
+	credentials: unknown[],
+	usage: Record<string, unknown>,
+) {
+	spyOn(activityClient, "loadDailyActivity").mockResolvedValue(undefined);
+	return {
+		model: undefined,
+		getUsageReportingModelSelectors: () => [],
+		fetchUsageReports,
+		settings: Settings.isolated(),
+		modelRegistry: {
+			authStorage: {
+				credentials: { snapshot: () => ({ credentials }) },
+				usage,
+				oauth: { identity: () => undefined },
+			},
+		},
+	};
 }
 
 /** A shell whose overlays are the real stack, focus a plain signal. */
@@ -42,6 +62,7 @@ function shellContext(extra: Record<string, unknown> = {}) {
 			native: () => false,
 		},
 		settings: Settings.instance,
+		sessionManager: { getCwd: () => process.cwd(), getSessionId: () => "test", getSessionFile: () => undefined },
 		keybindings: { keysFor: () => [] },
 		statusLine: { previewSettings: vi.fn() },
 		...extra,
@@ -84,16 +105,13 @@ describe("single-instance menus", () => {
 	// from Tern's native composer while the menu was open) stacked another
 	// fullscreen settings menu on top of the first.
 	it("focuses the open menu instead of stacking a second one", async () => {
-		const themes = Promise.resolve(["dark"]);
-		spyOn(themeLoader, "listThemes").mockReturnValue(themes);
+		spyOn(themeLoader, "listThemes").mockResolvedValue(["dark"]);
 		const mounted = Promise.withResolvers<void>();
 		const windows = spyOn(settingsModule, "SettingsWindow").mockImplementation(() => {
 			mounted.resolve();
 			return jsx("prefs", {});
 		});
-		const { ctx, overlays, focused } = shellContext({
-			session: { getAvailableThinkingLevels: () => [], getAvailableModels: () => [] },
-		});
+		const { ctx, overlays, focused } = shellContext({ session: settingsSession });
 		const controller = new SelectorController(ctx);
 
 		controller.showSettingsSelector();
@@ -112,8 +130,7 @@ describe("single-instance menus", () => {
 
 	it("docks settings on an aside-capable terminal and returns the keys to the clicked field or prefs", async () => {
 		await using ui = await nativeShell();
-		const themes = Promise.resolve(["dark"]);
-		spyOn(themeLoader, "listThemes").mockReturnValue(themes);
+		spyOn(themeLoader, "listThemes").mockResolvedValue(["dark"]);
 		const mounted = Promise.withResolvers<void>();
 		const view = settingsModule.SettingsWindow;
 		spyOn(settingsModule, "SettingsWindow").mockImplementation(props => {
@@ -132,7 +149,7 @@ describe("single-instance menus", () => {
 		const ctx = {
 			shell: ui.shell,
 			settings: Settings.instance,
-			session: { getAvailableThinkingLevels: () => [], getAvailableModels: () => [], getToolInventory: () => [] },
+			session: settingsSession,
 			statusLine: { previewSettings: () => {}, facts: corpusStatusFacts, settings: () => ({}) },
 			statusLinePreviewRow: () => "",
 		} as unknown as InteractiveModeContext;
@@ -159,7 +176,7 @@ describe("single-instance menus", () => {
 	it.each([
 		["/settings", "session"],
 		["/settings global", "global"],
-	])("opens %s at %s scope", async (command, scope) => {
+	] as const)("opens %s at %s scope", async (command, scope) => {
 		const opened = Promise.withResolvers<settingsModule.SettingsContext>();
 		spyOn(themeLoader, "listThemes").mockResolvedValue(["dark"]);
 		spyOn(settingsModule, "SettingsWindow").mockImplementation(props => {
@@ -219,8 +236,7 @@ describe("single-instance menus", () => {
 		let pending = true;
 		const { ctx } = shellContext({
 			session: {
-				getAvailableThinkingLevels: () => [],
-				getAvailableModels: () => [],
+				...settingsSession,
 				extensionRunner: { getTodoBackends: () => backends },
 				get hasPendingDeferredExtensions() {
 					return pending;
@@ -298,11 +314,12 @@ describe("single-instance menus", () => {
 		const failed = Promise.withResolvers<void>();
 		let load: () => Promise<void> = () => failed.promise;
 		const view = agentsHubModule.AgentsHub;
-  const hubs = spyOn(agentsHubModule, "AgentsHub").mockImplementation(props =>
-   view({ ...props, ref: hub => props.ref?.({ ...hub, reload: () => load() }) }),
-  );
-		const ctx = createInteractiveModeContext({ session: { effectiveExtensionRoots: [] } });
-		const { overlays } = ctx.shell;
+		const hubs = spyOn(agentsHubModule, "AgentsHub").mockImplementation(props =>
+			view({ ...props, ref: hub => props.ref?.({ ...hub, reload: () => load() }) }),
+		);
+		const { ctx, overlays } = shellContext({
+			session: { model: undefined, modelRegistry: {}, effectiveExtensionRoots: [] },
+		});
 		const controller = new SelectorController(ctx);
 
 		const first = controller.showAgentsDashboard();
@@ -318,24 +335,38 @@ describe("single-instance menus", () => {
 		expect(overlays.nodes()).toHaveLength(1);
 	});
 
+	it("refreshes rejected-account hints with the dashboard's reports, in overview and details", async () => {
+		const dashboards = spyOn(usageDashboardModule, "UsageDashboard").mockImplementation(() => jsx("col", {}));
+		const reports = [{ provider: "opencode-go", fetchedAt: Date.now(), limits: [] }];
+		let rejected = true;
+		const session = usageSession(
+			async () => {
+				rejected = false;
+				return reports;
+			},
+			[{ id: 9, provider: "opencode-go", credential: { type: "api_key", key: "test" } }],
+			{
+				providerFor: () => ({}),
+				authRejection: (_provider: string, id: number) => (rejected && id === 9 ? 401 : undefined),
+			},
+		);
+		const { ctx } = shellContext({ session });
+		new SelectorController(ctx).showUsageDashboard([]);
+		const { model } = dashboards.mock.calls[0]![0];
+		expect(model.cards[0]?.unavailableAccounts[0]).toContain("usage auth rejected (401)");
+		expect(model.detailLines(160).join("\n")).toContain("usage auth rejected (401)");
+		await model.refresh();
+		expect(model.cards[0]?.unavailableAccounts).toEqual([]);
+		expect(model.detailLines(160).join("\n")).not.toContain("usage auth rejected");
+		model.close();
+	});
+
 	// Regression: a second /usage (or status-line cost click) while the dashboard
 	// was open stacked another fullscreen dashboard on top of the first.
 	it("opens one usage dashboard per close, focusing it on repeat requests", () => {
-		spyOn(activityClient, "loadDailyActivity").mockResolvedValue(undefined);
 		const dashboards = spyOn(usageDashboardModule, "UsageDashboard").mockImplementation(() => jsx("col", {}));
 		const { ctx, overlays, focused } = shellContext({
-			session: {
-				model: undefined,
-				getUsageReportingModelSelectors: () => [],
-				fetchUsageReports: async () => null,
-				modelRegistry: {
-					authStorage: {
-						credentials: { all: () => ({}) },
-						usage: { providerFor: () => undefined },
-						oauth: { identity: () => undefined },
-					},
-				},
-			},
+			session: usageSession(async () => null, [], { providerFor: () => undefined }),
 		});
 		const controller = new SelectorController(ctx);
 		const reports = [{ provider: "anthropic", fetchedAt: Date.now(), limits: [] }];

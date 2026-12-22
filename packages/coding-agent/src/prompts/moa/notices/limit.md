@@ -1,3 +1,3 @@
-⏹ {{mixture}} stopped after {{hops}} hops: {{reason}}.{{#if output}} Last output ({{member}}):
+⏹ {{ mixture }} stopped after {{ hops }} hops: {{ reason }}.{% if output %} Last output ({{ member }}):
 
-{{output}}{{/if}}
+{{ output }}{% endif %}

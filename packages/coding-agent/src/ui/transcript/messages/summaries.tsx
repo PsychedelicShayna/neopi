@@ -1,25 +1,28 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * History-collapse points: compaction, handoff and branch summaries. Each is
- * a collapsible `section` headed by its label with the summary under it; a
- * text terminal draws a slim labeled rule (`─── 📷 compacted · ⌃O ───`) and,
- * expanded, the summary in a filled box below it.
+ * History-collapse points: compaction, handoff and branch summaries, and the
+ * shared context a subagent was spawned with. Each is a collapsible `section`
+ * headed by its label with the summary under it; a text terminal draws a slim
+ * labeled rule with the expansion hint and, expanded, the summary in a filled
+ * box below it.
  *
- * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch`
+ * Terminal look: `omp.compaction` / `omp.handoff` / `omp.branch` / `omp.task.context`
  * (`src/ui/styles/messages/summary.ts`).
  */
-import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import { computed, type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { compactionLabel, compactionSummaryLabel } from "../../../session/compaction/labels";
 import { cardExpansion } from "../expansion";
 import { Notice } from "./notices";
 
 /** What a summary divider shows in a text terminal. */
 export interface SummaryTerm {
 	/** Symbol key of the label's glyph. */
-	readonly glyph: string;
+	readonly glyph?: string;
 	readonly label: string;
 	/** A warning glyph ends the label. */
 	readonly warning?: boolean;
@@ -30,7 +33,7 @@ export interface SummaryTerm {
 /** A collapsible history-collapse summary. */
 export function SummaryDivider(props: {
 	role: string;
-	head: readonly TspSpan[];
+	head: Reactive<readonly TspSpan[]>;
 	expanded: Reactive<boolean>;
 	term: Reactive<SummaryTerm>;
 	onToggle?: (expanded: boolean) => void;
@@ -57,32 +60,24 @@ export interface CompactionSummary {
 	readonly tokensBefore: number;
 	readonly tokensAfter?: number;
 	readonly method?: string;
+	readonly idle?: IdleCompactionInfo;
 	readonly warning?: string;
 	readonly images?: readonly unknown[];
 }
 
-/** Divider labels per compaction method; unknown or legacy methods read "compacted". */
-const METHOD_LABELS: Readonly<Record<string, string>> = {
-	remote: "remote-compacted",
-	soft: "soft-compacted",
-	handoff: "handed-off",
-	snapcompact: "snap-compacted",
-	shake: "shaken",
-};
-
-function compactionDetail(message: CompactionSummary): string {
+function compactionDetail(message: CompactionSummary, frames: number): string {
+	const name = compactionSummaryLabel(message);
 	const before = message.tokensBefore.toLocaleString();
 	const after = message.tokensAfter?.toLocaleString();
 	const tokenLine =
 		message.tokensBefore > 0
 			? after !== undefined
-				? t("overlays.compaction_summary_message.compacted_range", { toLocaleString: before, toLocaleString2: after })
-				: t("overlays.compaction_summary_message.compacted_from", { toLocaleString: before })
+				? `${name} from ${before} to ${after} tokens`
+				: `${name} from ${before} tokens`
 			: after !== undefined
-				? t("overlays.compaction_summary_message.compacted_to", { toLocaleString: after })
-				: t("overlays.compaction_summary_message.compacted_context");
-	const frames = message.images?.length ?? 0;
-	const frameNote = frames > 0 ? t("overlays.compaction_summary_message.attached_frames", { frameCount: frames, plural: frames === 1 ? "" : "s" }) : "";
+				? `${name} to ${after} tokens`
+				: `${name} context`;
+	const frameNote = frames > 0 ? `\n\n_${frames} snapcompact frame${frames === 1 ? "" : "s"} attached_` : "";
 	const warning = message.warning
 		? t("overlays.compaction_summary_message.warning", { warning: currentTheme().symbols.icon("status.warning"), warning2: message.warning })
 		: "";
@@ -92,33 +87,34 @@ function compactionDetail(message: CompactionSummary): string {
 /** A compaction point: the method that fired and the before → after amounts. */
 export function CompactionSummaryBlock(props: {
 	message: CompactionSummary;
+	/** A replay viewer keeps the frame count without holding the archived image payloads. */
+	frameCount?: number;
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const message = props.message;
-	const name = (message.method && METHOD_LABELS[message.method]) || "compacted";
-	const amounts = message.tokensAfter !== undefined && message.tokensBefore > 0;
-	const head: TspSpan[] = [{ t: `${name[0]!.toUpperCase()}${name.slice(1)}`, s: "muted" }];
-	if (amounts) {
-		head.push(
-			{ t: ` · ${formatNumber(message.tokensBefore)}`, s: "muted mono" },
-			{ t: " → ", s: "dim" },
-			{ t: t("overlays.compaction_summary_message.token_count", { tokensAfter: formatNumber(message.tokensAfter!) }), s: "muted mono" },
-		);
-	}
-	if (message.warning)
-		head.push({
-			t: ` ${currentTheme().symbols.icon("status.warning")}`,
-			s: "warning",
-		});
-	const frames = message.images?.length ?? 0;
+	const name = computed(() => compactionSummaryLabel(message, currentTheme().symbols));
+	const amounts =
+		message.tokensAfter !== undefined && message.tokensBefore > 0
+			? { before: formatNumber(message.tokensBefore), after: formatNumber(message.tokensAfter) }
+			: undefined;
+	const head = (): TspSpan[] => {
+		const spans: TspSpan[] = [{ t: name(), s: "muted" }];
+		if (amounts)
+			spans.push(
+				{ t: ` · ${amounts.before}`, s: "muted mono" },
+				{ t: " → ", s: "dim" },
+				{ t: `${amounts.after} tokens`, s: "muted mono" },
+			);
+		if (message.warning) spans.push({ t: ` ${currentTheme().symbols.icon("status.warning")}`, s: "warning" });
+		return spans;
+	};
+	const frames = props.frameCount ?? message.images?.length ?? 0;
 	const caption =
 		frames > 0
-			? t("overlays.compaction_summary_message.summary_frames", { frames, plural: frames === 1 ? "" : "s" })
-			: t("overlays.compaction_summary_message.earlier_summary");
-	const label = amounts
-		? `${name} · ${formatNumber(message.tokensBefore)}→${formatNumber(message.tokensAfter!)}`
-		: name;
+			? `Summary · ${frames} snapcompact frame${frames === 1 ? "" : "s"} attached`
+			: "Summary of the earlier conversation";
+	const tokenSuffix = amounts ? ` · ${amounts.before}→${amounts.after}` : "";
 	return (
 		<SummaryDivider
 			role="omp.compaction"
@@ -126,10 +122,9 @@ export function CompactionSummaryBlock(props: {
 			expanded={props.expanded}
 			onToggle={props.onToggle}
 			term={() => ({
-				glyph: "icon.camera",
-				label,
+				label: name() + tokenSuffix,
 				warning: !!message.warning,
-				detail: compactionDetail(message),
+				detail: compactionDetail(message, frames),
 			})}
 		>
 			<text propKey="caption" role="omp.compaction.caption" spans={[{ t: caption, s: "dim" }]} />
@@ -161,16 +156,34 @@ export function HandoffSummaryBlock(props: {
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
-	const detail = t("overlays.compaction_summary_message.handoff_context", { value: handoffDocument(contentText(props.content)) || "_No handoff content._" });
+	const detail = `**Handoff context**\n\n${handoffDocument(contentText(props.content)) || "_No handoff content._"}`;
+	const label = computed(() => compactionLabel("handoff", "done", currentTheme().symbols));
 	return (
 		<SummaryDivider
 			role="omp.handoff"
-			head={[{ t: t("overlays.compaction_summary_message.handed_off"), s: "muted" }]}
+			head={() => [{ t: label(), s: "muted" }]}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
-			term={{ glyph: "icon.context", label: t("overlays.compaction_summary_message.handoff_label", { context: "" }).trim(), detail }}
+			term={() => ({ label: label(), detail })}
 		>
 			<md text={detail} />
+		</SummaryDivider>
+	);
+}
+
+/**
+ * The shared `context` of the `task` call that spawned a subagent, opening the
+ * subagent's view: only its system prompt carries it, so its transcript can't.
+ */
+export function SharedContextBlock(props: { context: string; expanded: Reactive<boolean> }): JSXNode {
+	return (
+		<SummaryDivider
+			role="omp.task.context"
+			head={[{ t: "Shared context", s: "muted" }]}
+			expanded={props.expanded}
+			term={{ glyph: "icon.context", label: "shared context", detail: props.context }}
+		>
+			<md text={props.context} />
 		</SummaryDivider>
 	);
 }

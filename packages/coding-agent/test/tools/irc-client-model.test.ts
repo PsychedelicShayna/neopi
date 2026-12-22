@@ -8,7 +8,7 @@ import { setMenuSearchVimMode } from "../../src/ui/keys/menu-navigation";
 import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { mountLayer } from "../helpers/layer-terminal";
 import type { TspNode } from "@oh-my-pi/pi-wire";
-import { findNode } from "../../src/ui/styles/panels/common";
+import { findNode } from "../../src/ui/node-tree";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 const theme = currentTheme();
 import type { IrcLogEntry } from "../../src/irc/irc-types";

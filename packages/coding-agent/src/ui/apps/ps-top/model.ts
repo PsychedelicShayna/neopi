@@ -11,7 +11,7 @@ import type { TspScrollBy } from "@oh-my-pi/pi-wire";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import { MenuKeyReader, menuScrollBy } from "../../keys/menu-navigation";
 import { MenuSearchField } from "../../keys/menu-search-field";
-import { applyTextEdit } from "../git/text-edit";
+import { applyEdit } from "../../overlays/panels/common";
 import type { UnitScope, UnitSnapshot } from "../../../daemon/daemon-types";
 import { type PsBoard, type PsScopeReport, type PsTarget, tableCells, unitLabel, unitName } from "../../../cli/ps-model";
 import type { PsTopHost, PsUnitInfo } from "../../../modes/view-model/apps/ps-top";
@@ -337,7 +337,7 @@ export class PsTopModel {
 
 	editSearch(edit: TextEdit): boolean {
 		if (this.#disposed || this.view.peek() !== "table" || this.help.peek()) return false;
-		const next = applyTextEdit({ text: this.#field.value, cursor: this.#field.cursor }, edit);
+		const next = applyEdit({ text: this.#field.value, cursor: this.#field.cursor }, edit);
 		if (!next) return false;
 		if (!this.#field.focused) this.#field.focus();
 		this.#field.replaceDraft(next);

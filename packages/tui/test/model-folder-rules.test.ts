@@ -5,7 +5,7 @@ import {
 	createModelFolderMatcher,
 	type ModelFolderCondition,
 	type ModelFolderFacts,
-} from "../src/overlays/model-folder-rules";
+} from "../../coding-agent/src/modes/view-model/overlays/model-folder-rules";
 
 const facts: ModelFolderFacts = {
 	slug: "openai-codex/gpt-test",

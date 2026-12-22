@@ -160,12 +160,12 @@ export function createAgentsHubDeps(
 			return info.hidden ? [] : [{ id, label: info.name, description: info.description }];
 		});
 	const sessionDir = () => editorContext?.sessionDir() ?? undefined;
-	const discover = () => discoverAgents(cwd, undefined, extensionRoots(), { sessionDir: sessionDir() });
+	const discover = () => discoverAgents(cwd, undefined, extensionRoots(), undefined, { sessionDir: sessionDir() });
 	const refresh = () => refreshAgentDiscovery(cwd, extensionRoots(), sessionDir());
 	/** The directory each scope writes to: discovery's nearest project directory wins over the cwd's. */
 	const scopeDirs = (discovery?: DiscoveryResult): Record<AgentDefinitionScope, string | undefined> => {
 		const omp = (options: { user: boolean; project: boolean }) =>
-			getConfigDirs("agents", { ...options, cwd }).find(dir => dir.source === ".omp")?.path;
+			getConfigDirs("agents", { ...options, cwd })[0]?.path;
 		const session = sessionDir();
 		return {
 			user: discovery?.userAgentsDir ?? omp({ user: true, project: false }),
@@ -393,11 +393,11 @@ export function createAgentsHubDeps(
 			cfgTaskAgentModelOverrides.setEntry(settings, name, value);
 			cfgTaskAgentModelOverrides.clearOverride(settings);
 			const persisted = cfgTaskAgentModelOverrides.get(settings);
-			const picks = Object.entries(active).filter(
-				([agent, pick]) => agent !== name && JSON.stringify(pick) !== JSON.stringify(persisted[agent]),
+			const sessionPicks = Object.entries(active).filter(
+				([agent, pick]) => agent !== name && !Bun.deepEquals(pick, persisted[agent]),
 			);
-			if (picks.length)
-				cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(picks) });
+			if (sessionPicks.length)
+				cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(sessionPicks) });
 		},
 		editor: {
 			get tools() {

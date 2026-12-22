@@ -336,7 +336,7 @@ describe("subagent policy context", () => {
 			enableLsp: false,
 		});
 		const revive = await factory(ref);
-		if (!revive) throw new Error("Expected a persisted subagent reviver");
+		if (typeof revive !== "function") throw new Error("Expected a persisted subagent reviver");
 		const cold = localSession(await revive(ref));
 		expect(systemPrompt(cold)).toBe(before);
 		cold.setAdvisorEnabled(true);

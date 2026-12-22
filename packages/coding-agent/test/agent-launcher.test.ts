@@ -189,7 +189,7 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 			showSpawnAssignment,
 			showStatus,
 			showError,
-			composer: { setText },
+			composer: { setText, clearDraft: vi.fn() },
 		},
 	} as unknown as TuiSlashCommandRuntime;
 	const submit = (args: string, owner = session) =>

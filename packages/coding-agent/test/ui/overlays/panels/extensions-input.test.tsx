@@ -12,18 +12,22 @@ const rule: Extension = {
 	source: { provider: "native", providerName: "Native", level: "native" }, state: "active", raw: { content: "rule body" },
 };
 
-test("extension filter and inspector cannot toggle a rule; a list toggle blocks history until live refresh settles", async () => {
+test("extension filter and inspector cannot toggle a rule; a list toggle blocks history while saving and refreshes the dashboard", async () => {
 	const gate = Promise.withResolvers<void>();
 	let refreshes = 0;
 	let disabled: string[] = [];
 	const runtime: ExtensionDashboardRuntime = {
 		getDisabledExtensions: () => disabled,
-		setDisabledExtensions: ids => { disabled = ids; },
-		getProviders: () => [{ id: "native", displayName: "Native", enabled: true, userSourceEnabled: true, foreignUserSource: false }],
-		loadExtensions: async ids => [ids.includes(rule.id) ? { ...rule, state: "disabled", disabledReason: "item-disabled" } : rule],
-		onRulesChanged: () => { refreshes++; return gate.promise; },
+		getToggleBlocks: () => ({ ids: new Map() }),
+		setExtensionDisabled: (id, value) => { disabled = value ? [id] : []; },
+		getProviders: () => [{ id: "native", displayName: "Native", enabled: true }],
+		loadExtensions: async ids => {
+			if (!ids.includes(rule.id)) return [rule];
+			refreshes++;
+			await gate.promise;
+			return [{ ...rule, state: "disabled", disabledReason: "item-disabled" }];
+		},
 		toggleProvider: () => { throw Error("unexpected provider change"); },
-		toggleUserSource: () => { throw Error("unexpected source change"); },
 		persistMcpToggle: async () => { throw Error("unexpected MCP change"); },
 		applyMcpToggle: async () => { throw Error("unexpected MCP change"); },
 		subscribeMcpChanges: () => [],

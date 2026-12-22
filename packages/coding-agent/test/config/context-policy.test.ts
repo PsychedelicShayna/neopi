@@ -12,16 +12,18 @@ import { Settings, resetSettingsForTest } from "../../src/config/settings";
 import { cfgCompactionModelThresholds, cfgCompactionThresholdTokens } from "../../src/session/context-settings";
 import {
 	describeModelCompactionPoint,
-	planModelCompactionPoint,
+	previewModelCompactionPoint,
 	resolveEffectiveContextWindow,
 	resolveModelCompactionSettings,
 } from "../../src/session/model-compaction-threshold";
 import { runCompactionControl } from "../../src/session/compaction-controls";
 import { compactionThresholdSettings, createSubagentSettings } from "../../src/task/executor";
 import { createModelBrowserSource } from "../../src/modes/model-browser-source";
-import { ModelBrowser, buildBrowserItems } from "@oh-my-pi/pi-tui/overlays/model-browser";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { stripVTControlCharacters } from "node:util";
+import { buildBrowserItems } from "../../src/modes/view-model/overlays/model-browser";
+import { ModelBrowserState } from "../../src/ui/overlays/pickers/model-browser-state";
+import { modelPreview } from "../../src/ui/overlays/pickers/model-browser";
+import { printRows } from "../../src/ui/print-rows";
+import { initTheme } from "../../src/ui/theme/service";
 
 const model = buildModel({
 	provider: "test",
@@ -221,7 +223,7 @@ describe("context rules", () => {
 		}
 		expect(model.contextWindow).toBe(200_000);
 		cfgCompactionModelThresholds.override(settings, { "test/reasoner": 80_000 });
-		expect(planModelCompactionPoint(settings, model, "", undefined)?.trigger?.tokens).toBe(170_000);
+		expect(previewModelCompactionPoint(settings, model, "", undefined)).toContain("compacts at 170K");
 	});
 
 	test("effort rules constrain saved fixed defaults and implicit subagents but not explicit caller efforts", () => {
@@ -245,8 +247,8 @@ describe("context rules", () => {
 
 test("disabled compaction retains capacity and context rules never open an extended window", () => {
 	const settings = Settings.isolated({ "context.rules": [{ selector: "test/*", limit: 900_000 }] });
-	expect(planModelCompactionPoint(settings, model, "", { standard: 200_000, extended: 1_000_000 })?.window).toBe(
-		200_000,
+	expect(previewModelCompactionPoint(settings, model, "", { standard: 200_000, extended: 1_000_000 })).toContain(
+		"compacts at 170K",
 	);
 	const disabled = Settings.isolated({
 		"compaction.enabled": false,
@@ -257,19 +259,19 @@ test("disabled compaction retains capacity and context rules never open an exten
 });
 
 test("renders an effective context column apart from catalog capacity and refreshes it after edits", async () => {
-	await initTheme(false);
+	initTheme();
 	const settings = Settings.isolated({ "context.rules": [{ selector: "test/*", limit: 100_000 }] });
-	const browser = new ModelBrowser(createModelBrowserSource(settings));
+	const browser = new ModelBrowserState(createModelBrowserSource(settings));
 	const items = buildBrowserItems([model]);
 	browser.setItems(items);
 	browser.setMaxVisible(5);
-	expect(stripVTControlCharacters(browser.render(220).join("\n"))).toContain("100k*");
+	expect(browser.rowView(items[0]!).ctx).toBe("100k*");
 	expect(browser.pickerItems(items).items[0]?.facts?.ctx).toBe("100k*");
-	const preview = JSON.stringify(browser.modelPreview(items[0]!, "full", undefined));
+	const preview = Bun.stripANSI(printRows(() => modelPreview(browser, items[0]!, "full", undefined), 220).join("\n"));
 	expect(preview).toContain("200,000");
-	expect(preview).toContain("Effective context *");
+	expect(preview).toMatch(/Effective context\s+100k\*/);
 	cfgCompactionModelThresholds.override(settings, { "test/reasoner": 80_000 });
-	expect(stripVTControlCharacters(browser.render(220).join("\n"))).toContain("80k*");
+	expect(browser.rowView(items[0]!).ctx).toBe("80k*");
 	const update = browser.pickerItems(items);
 	expect((update.itemsAdd ?? update.items)[0]?.facts?.ctx).toBe("80k*");
 });

@@ -8,6 +8,7 @@ import { Shell } from "../src/ui/shell";
 import type { AgentRecordLike } from "../src/registry/agent-hub-types";
 import type { ObservableSession } from "../src/task/session-observer-registry";
 import { initTheme } from "../src/ui/theme/service";
+import { CONSERVATIVE_EMOJI } from "@oh-my-pi/pi-tui/theme/contract";
 import { cfgSidebarEnabled, cfgSidebarSide, cfgSidebarWidthColumns } from "../src/modes/settings";
 
 function ref(id: string, overrides: Partial<AgentRecordLike> = {}): AgentRecordLike {
@@ -81,7 +82,7 @@ function harness(
 }
 
 beforeAll(() => {
-	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true } });
+	initTheme({ capabilities: { truecolor: true, colors: 16_777_216, dark: true, emoji: CONSERVATIVE_EMOJI, styledUnderlines: true, italics: true } });
 });
 
 describe("AgentsSection", () => {

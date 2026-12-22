@@ -4,7 +4,7 @@ import type {
 	PersonaConfigDoc,
 	PersonaConfigVariant,
 	PersonaGenerationDeps,
-} from "@oh-my-pi/pi-tui/overlays/persona-config";
+} from "../modes/view-model/overlays/persona-config";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { compilePromptAsset, renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { resolveAuthorTarget } from "../config/author-target";

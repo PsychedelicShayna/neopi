@@ -8,12 +8,13 @@
  * Terminal look: `yield` (`src/ui/styles/tools/yield.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { formatCount } from "../../tools/localized-count";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
+import { formatCount } from "../../tools/localized-count";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 const TITLE = "Submit Result";
 /** Levels of the data tree open natively. */
@@ -33,10 +34,6 @@ export interface YieldDetails {
 	readonly status?: string;
 	readonly error?: string;
 	readonly schemaOverridden?: boolean;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function sizeMeta(data: unknown): string | undefined {

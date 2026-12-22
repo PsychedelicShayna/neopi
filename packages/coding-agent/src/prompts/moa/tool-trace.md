@@ -1,3 +1,3 @@
-{{#each calls}}
-- {{name}}: {{summary}}
-{{/each}}
+{% for call in calls %}
+- {{ call.name }}: {{ call.summary }}
+{% endfor %}

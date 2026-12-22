@@ -751,7 +751,7 @@ const STRINGS = {
 	"preset.envelope": "Envelope",
 	"preset.envelopes": "<b>Envelopes</b> wrap what travels along a path into the next model's message.",
 	"preset.hint.envelope":
-		"{{topic}} is the original request. {{x.output}}, {{x.reasoning}} and the rest are the parts a path carries. {{> moa-parts}} prints every carried part.",
+		"{{topic}} is the original request. {{x.output}}, {{x.reasoning}} and the rest are the parts a path carries.",
 	"preset.hint.role": "An empty role is allowed: the model then runs with no system prompt of its own.",
 	"preset.name": "Name",
 	"preset.name.empty": "A preset needs a name.",

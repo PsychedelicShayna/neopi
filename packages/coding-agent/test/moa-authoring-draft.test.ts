@@ -6,7 +6,7 @@ import { mixtureSources } from "@oh-my-pi/pi-coding-agent/moa/authoring-files";
 import { parseMixturesDoc } from "@oh-my-pi/pi-coding-agent/moa/config";
 import type { MixtureRegistrationContext } from "@oh-my-pi/pi-coding-agent/moa/registration";
 import { serializeMixturesConfig } from "@oh-my-pi/pi-coding-agent/moa/toml";
-import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixturesConfigDoc } from "../src/modes/view-model/overlays/mixture-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { COURTROOM_TOML, createMoaFixture, DRAFT_THEN_EDIT_TOML, type MoaFixture } from "./helpers/moa-setup";
 

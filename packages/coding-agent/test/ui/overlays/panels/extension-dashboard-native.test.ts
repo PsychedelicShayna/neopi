@@ -38,13 +38,16 @@ function fixture(
 ): Fixture {
 	const disabled: string[] = [];
 	const providers: ExtensionProvider[] = [
-		{ id: "native", displayName: "OMP", enabled: true, userSourceEnabled: true, foreignUserSource: false },
-		{ id: "claude", displayName: "Claude Code", enabled: true, userSourceEnabled: true, foreignUserSource: false },
+		{ id: "native", displayName: "OMP", enabled: true },
+		{ id: "claude", displayName: "Claude Code", enabled: true },
 	];
 	const runtime: ExtensionDashboardRuntime = {
 		getDisabledExtensions: () => disabled,
-		setDisabledExtensions: ids => {
-			disabled.splice(0, disabled.length, ...ids);
+		getToggleBlocks: () => ({ ids: new Map() }),
+		setExtensionDisabled: (id, value) => {
+			const index = disabled.indexOf(id);
+			if (value && index < 0) disabled.push(id);
+			if (!value && index >= 0) disabled.splice(index, 1);
 		},
 		getProviders: () => providers,
 		loadExtensions: async ids =>
@@ -52,7 +55,6 @@ function fixture(
 				ids.includes(ext.id) ? { ...ext, state: "disabled", disabledReason: "item-disabled" } : ext,
 			),
 		toggleProvider: () => true,
-		toggleUserSource: () => true,
 		persistMcpToggle: async () => {},
 		applyMcpToggle: async () => {},
 		subscribeMcpChanges: () => [],
@@ -331,15 +333,17 @@ describe("ExtensionDashboard menu navigation", () => {
 		dashboard.dispose();
 	});
 
-	test("persists rule toggles before awaiting the live session refresh", async () => {
+	test("persists rule toggles before awaiting the dashboard reload", async () => {
 		const fx = fixture([extension("rule", "guard", "native")]);
 		const applied: string[][] = [];
 		const pending = Promise.withResolvers<void>();
-		fx.runtime.onRulesChanged = async () => {
+		const dashboard = await modelFor(fx);
+		const load = fx.runtime.loadExtensions;
+		fx.runtime.loadExtensions = async ids => {
 			applied.push([...fx.disabled]);
 			await pending.promise;
+			return load(ids);
 		};
-		const dashboard = await modelFor(fx);
 		try {
 			press(dashboard, "G");
 			press(dashboard, " ");

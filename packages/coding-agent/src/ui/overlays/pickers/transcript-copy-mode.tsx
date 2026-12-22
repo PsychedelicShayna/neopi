@@ -2,13 +2,14 @@
 import { computed, getOwner, type JSXNode, type KeyEvent, onCleanup, runWithOwner, signal, untrack } from "@oh-my-pi/pi-tui";
 import { defineRolePainter, paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
-import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
 import { type CopyBlock, type CopyBlockKind, type CopyModeMode, CopyModeState } from "../../../session/transcript/copy-mode";
 import { recentTranscriptEntries, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
-import { getSegmenter, replaceTabs, sliceByColumn } from "../../../utils/text-width";
+import { replaceTabs } from "../../../utils/text-width";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TranscriptBlock } from "../../shell/transcript";
 
 function inverse(text: string): string {
@@ -28,10 +29,10 @@ const MODE_LABELS: Record<CopyModeMode, string> = {
 /** Repaint cells `[start, end)` of a styled row with `paint`, padding past the row's end. */
 function paintCells(row: string, start: number, end: number, paint: (text: string) => string): string {
 	const width = visibleWidth(row);
-	const before = start <= width ? sliceByColumn(row, 0, start) : row + " ".repeat(start - width);
-	const covered = Bun.stripANSI(sliceByColumn(row, start, end - start));
+	const before = start <= width ? sliceColumns(row, 0, start) : row + " ".repeat(start - width);
+	const covered = Bun.stripANSI(sliceColumns(row, start, end));
 	const pad = Math.max(0, end - start - visibleWidth(covered));
-	const after = end < width ? sliceByColumn(row, end, width - end) : "";
+	const after = end < width ? sliceColumns(row, end, width) : "";
 	return `${before}${paint(covered + " ".repeat(pad))}${after}`;
 }
 
@@ -90,7 +91,7 @@ export function TranscriptCopyMode(props: CopyProps): JSXNode {
 	const onKey = (key: KeyEvent) => {
 		if (key.kind === "release") return false;
 		layout();
-		const keys = key.text ? Array.from(getSegmenter().segment(key.text), part => part.segment) : [key.id];
+		const keys = key.text ? Array.from(segmentGraphemes(key.text), part => part.segment) : [key.id];
 		for (const id of keys) {
 			const result = state.handleKey(id);
 			if (result.yank !== undefined) props.onYank(result.yank);

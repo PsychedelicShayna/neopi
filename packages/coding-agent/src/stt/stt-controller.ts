@@ -1,6 +1,7 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -13,10 +14,10 @@ import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
-import { sharedAudioCapture } from "./shared-audio-capture";
+import { rmsLevel } from "./wav";
 import { WavFileRecorder } from "./wav-file-recorder";
 
-import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { cfgSttEnabled, cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -24,7 +25,11 @@ export type SttState = "idle" | "recording" | "transcribing";
 export interface SttCallbacks {
 	showWarning(msg: string): void;
 	showStatus(msg: string): void;
+	/** Withdraw a stale dictation status (e.g. "No speech detected."): this capture's text landed. */
+	clearStatus(): void;
 	onStateChange(state: SttState): void;
+	/** The microphone's loudness (RMS, 0–1) for each captured chunk while recording. */
+	onLevel?(level: number): void;
 	/** Keep this capture as a draft, without interpreting submit commands. */
 	manualSubmit?: boolean;
 }
@@ -42,7 +47,20 @@ interface CaptureHandle {
 	stop(): void;
 }
 
-type CaptureFactory = (onAudio: (error: Error | null, samples: Float32Array) => void) => CaptureHandle;
+/** Opens the microphone; `signal` aborts a start the OS has not answered yet (an unanswered permission prompt). */
+type CaptureFactory = (
+	onAudio: (error: Error | null, samples: Float32Array) => void,
+	signal: AbortSignal,
+) => Promise<CaptureHandle>;
+
+/** Closes a microphone that opened after its start was cancelled; the capture is already torn down. */
+function stopLateRecorder(recorder: CaptureHandle): void {
+	try {
+		recorder.stop();
+	} catch (err) {
+		logger.debug("stt: late recorder stop failed", { error: err instanceof Error ? err.message : String(err) });
+	}
+}
 
 interface SttRegistry extends ModelBrowserRegistry, XAIHttpTransportRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
@@ -53,6 +71,31 @@ export interface STTControllerDependencies {
 	registry: SttRegistry;
 	getSessionId?: () => string;
 	getSessionProvider?: () => string | undefined;
+}
+
+/** First `modelRoles.dictation` candidate; offline mode keeps only the session provider's models. */
+function resolveDictationCandidate(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): RoleChainCandidate | undefined {
+	const pool = roleCandidatePool("dictation", settings, registry);
+	return resolveRoleChain("dictation", settings, pool).find(
+		candidate => !cfgOffline.get(settings) || candidate.model.provider === sessionProvider,
+	);
+}
+
+/**
+ * Whether dictation can start: `stt.enabled` is on and, in offline mode, a dictation model matches the session
+ * provider. Online without a candidate, the built-in local model runs.
+ */
+export function isDictationAvailable(
+	settings: Settings,
+	registry: ModelBrowserRegistry,
+	sessionProvider: string | undefined,
+): boolean {
+	if (!cfgSttEnabled.get(settings)) return false;
+	return !cfgOffline.get(settings) || resolveDictationCandidate(settings, registry, sessionProvider) !== undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -66,6 +109,8 @@ export class STTController {
 	/** Cancels the start in flight: its model preflight wait and whatever start step follows it. */
 	#startAbort: AbortController | null = null;
 	#disposed = false;
+	/** The accelerated-device fallback warning is shown once per controller. */
+	#deviceFallbackWarned = false;
 	readonly #createCapture: CaptureFactory;
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
@@ -103,7 +148,7 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			this.#createCapture = onAudio => sharedAudioCapture(16_000, onAudio);
+			this.#createCapture = openMicrophone;
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
@@ -195,10 +240,7 @@ export class STTController {
 
 	#resolveCandidate(): RoleChainCandidate | undefined {
 		if (!this.#registry) return undefined;
-		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
-		return resolveRoleChain("dictation", this.#settings, pool).find(
-			candidate => !cfgOffline.get(this.#settings) || candidate.model.provider === this.#getSessionProvider?.(),
-		);
+		return resolveDictationCandidate(this.#settings, this.#registry, this.#getSessionProvider?.());
 	}
 
 	/** Transcribe a complete wake recording once, using the same dictation role. */
@@ -323,7 +365,7 @@ export class STTController {
 		}
 		let model = first?.model;
 		if (model && isTranscriptionApi(model.api)) {
-			this.#startBuffered(editor, options, model);
+			await this.#startBuffered(editor, options, model, signal);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -339,7 +381,7 @@ export class STTController {
 			return;
 		}
 		if (model && isTranscriptionApi(model.api)) {
-			this.#startBuffered(editor, options, model);
+			await this.#startBuffered(editor, options, model, signal);
 			return;
 		}
 		if (model && model.api !== "local-inference") {
@@ -355,7 +397,7 @@ export class STTController {
 			options.showWarning("Dictation is unavailable: the active session provider changed in offline mode.");
 			return;
 		}
-		await this.#startStreaming(editor, options, modelKey);
+		await this.#startStreaming(editor, options, modelKey, signal);
 	}
 
 	async #stop(options: SttCallbacks): Promise<void> {
@@ -365,7 +407,12 @@ export class STTController {
 
 	// ── Buffered cloud transcription ────────────────────────────────
 
-	#startBuffered(editor: SttTarget, options: SttCallbacks, model: Model<Api>): void {
+	async #startBuffered(
+		editor: SttTarget,
+		options: SttCallbacks,
+		model: Model<Api>,
+		signal: AbortSignal,
+	): Promise<void> {
 		this.#streamEditor = editor;
 		this.#streamCallbacks = options;
 		this.#streamCommitted = false;
@@ -373,14 +420,16 @@ export class STTController {
 		this.#streamAbort = new AbortController();
 		this.#cloudModel = model;
 
+		let recorder: CaptureHandle;
 		try {
 			const file = new WavFileRecorder();
 			this.#cloudFile = file;
-			this.#streamRecorder = this.#createCapture((error, samples) => {
+			recorder = await this.#createCapture((error, samples) => {
 				if (this.#disposed || this.#cloudModel !== model || this.#state !== "recording") return;
 				if (!error) {
 					try {
 						file.append(samples);
+						options.onLevel?.(rmsLevel(samples));
 						return;
 					} catch (cause) {
 						error = cause instanceof Error ? cause : new Error(String(cause));
@@ -404,15 +453,24 @@ export class STTController {
 					options.showWarning(error.message);
 					return;
 				}
-			});
+			}, signal);
 		} catch (err) {
 			this.#streamAbort?.abort();
 			this.#cleanupCloud();
+			// A cancelled start is not a capture failure.
+			if (signal.aborted) return;
 			const msg = err instanceof Error ? err.message : "Failed to start microphone capture";
 			options.showWarning(msg);
 			logger.error("STT recording failed to start", { error: msg });
 			return;
 		}
+		if (signal.aborted) {
+			this.#streamAbort?.abort();
+			this.#cleanupCloud();
+			stopLateRecorder(recorder);
+			return;
+		}
+		this.#streamRecorder = recorder;
 
 		this.#setState("recording", options);
 		logger.debug("STT buffered recording started", { model: `${model.provider}/${model.id}` });
@@ -430,7 +488,6 @@ export class STTController {
 		}
 
 		this.#setState("transcribing", options);
-		options.showStatus("Transcribing...");
 		try {
 			recorder?.stop();
 		} catch (err) {
@@ -472,6 +529,37 @@ export class STTController {
 		this.#setState("idle", options);
 	}
 
+	/**
+	 * Await the final transcript, warn on failure unless disposed meanwhile, then insert it,
+	 * run `cleanup`, and return to idle; a disposed controller only cleans up.
+	 */
+	async #settleTranscript(
+		options: SttCallbacks,
+		kind: "cloud" | "live",
+		transcribe: () => Promise<string>,
+		cleanup: () => void,
+	): Promise<void> {
+		let failed = false;
+		let finalText = "";
+		try {
+			finalText = (await transcribe()).trim();
+		} catch (err) {
+			failed = true;
+			if (!this.#disposed) {
+				const msg = err instanceof Error ? err.message : "Transcription failed";
+				options.showWarning(msg);
+				logger.error(`STT ${kind} transcription failed`, { error: msg });
+			}
+		}
+		if (this.#disposed) {
+			cleanup();
+			return;
+		}
+		this.#finishTranscript(finalText, failed, options);
+		cleanup();
+		this.#setState("idle", options);
+	}
+
 	#cleanupCloud(): void {
 		this.#cloudModel = null;
 		this.#cloudFile?.dispose();
@@ -494,7 +582,12 @@ export class STTController {
 		return this.#streamCommitted ? ` ${normalized}` : normalized;
 	}
 
-	async #startStreaming(editor: SttTarget, options: SttCallbacks, modelKey: SttModelKey): Promise<void> {
+	async #startStreaming(
+		editor: SttTarget,
+		options: SttCallbacks,
+		modelKey: SttModelKey,
+		signal: AbortSignal,
+	): Promise<void> {
 		const language = cfgSttLanguage.get(this.#settings);
 		this.#streamEditor = editor;
 		this.#streamCallbacks = options;
@@ -507,6 +600,13 @@ export class STTController {
 			onPartial: text => {
 				if (this.#disposed || this.#state !== "recording") return;
 				this.#streamEditor?.setVolatileText(this.#prefixed(text));
+			},
+			onDeviceFallback: ({ device, fallbackDevice, error }) => {
+				if (this.#disposed || this.#deviceFallbackWarned) return;
+				this.#deviceFallbackWarned = true;
+				options.showWarning(
+					`Dictation model could not load on ${device} (${error.split("\n")[0]}); running on ${fallbackDevice} instead, which may be slower.`,
+				);
 			},
 			onSegment: text => {
 				if (this.#disposed) return;
@@ -523,7 +623,7 @@ export class STTController {
 		this.#stream = stream;
 		let recorder: CaptureHandle;
 		try {
-			recorder = this.#createCapture((error, samples) => {
+			recorder = await this.#createCapture((error, samples) => {
 				if (this.#disposed || this.#stream !== stream || this.#state !== "recording") return;
 				if (error) {
 					logger.error("Native microphone capture failed", { error: error.message });
@@ -544,14 +644,23 @@ export class STTController {
 					options.showWarning(error.message);
 					return;
 				}
+				options.onLevel?.(rmsLevel(samples));
 				stream.pushAudio(samples);
-			});
+			}, signal);
 		} catch (err) {
 			stream.cancel();
 			this.#cleanupStream();
+			// A cancelled start is not a capture failure.
+			if (signal.aborted) return;
 			const msg = err instanceof Error ? err.message : "Failed to start microphone capture";
 			options.showWarning(msg);
 			logger.error("STT recording failed to start", { error: msg });
+			return;
+		}
+		if (signal.aborted) {
+			stream.cancel();
+			this.#cleanupStream();
+			stopLateRecorder(recorder);
 			return;
 		}
 		this.#streamRecorder = recorder;
@@ -577,25 +686,12 @@ export class STTController {
 		}
 		this.#streamRecorder = null;
 
-		let failed = false;
-		let finalText = "";
-		try {
-			finalText = (await stream.stop()).trim();
-		} catch (err) {
-			failed = true;
-			if (!this.#disposed) {
-				const msg = err instanceof Error ? err.message : "Transcription failed";
-				options.showWarning(msg);
-				logger.error("STT live transcription failed", { error: msg });
-			}
-		}
-		if (this.#disposed) {
-			this.#cleanupStream();
-			return;
-		}
-		this.#finishTranscript(finalText, failed, options);
-		this.#cleanupStream();
-		this.#setState("idle", options);
+		await this.#settleTranscript(
+			options,
+			"live",
+			() => stream.stop(),
+			() => this.#cleanupStream(),
+		);
 	}
 
 	#cleanupStream(): void {
@@ -617,7 +713,10 @@ export class STTController {
 		} else {
 			this.#streamEditor?.clearVolatileText();
 		}
-		if (!failed) options.showStatus(this.#streamCommitted ? "" : "No speech detected.");
+		if (!failed) {
+			if (this.#streamCommitted) options.clearStatus();
+			else options.showStatus("No speech detected.");
+		}
 
 		if (!options.manualSubmit && this.#streamCommitted && !failed && this.#streamEditor) {
 			const trigger = cfgSttSubmitTrigger.get(this.#settings);

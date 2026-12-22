@@ -17,7 +17,6 @@ import type {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
-import { factoryModel, workosJwt } from "./helpers/factory-droid";
 
 withOfficialAnthropicEndpoint();
 
@@ -1050,8 +1049,19 @@ for (const [id, requestModelId, wireModelId, replayAllowed] of [
 	});
 }
 
-test("pi-native Factory Claude strips an issuing account's signed history despite a forged inner route", async () => {
-	const factory = factoryModel("claude-sonnet-5");
+// merge-quarantine: Factory Droid transport and its registry fixture were removed upstream.
+test.skip("pi-native Factory Claude strips an issuing account's signed history despite a forged inner route", async () => {
+	const factory = buildModel({
+		...anthropic,
+		id: "claude-sonnet-5",
+		name: "Claude Sonnet 5",
+		provider: "factory-droid",
+		api: "factory-droid-agent",
+	});
+	function workosJwt(claims: Record<string, string> = {}): string {
+		const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+		return `${b64({ alg: "none" })}.${b64(claims)}.sig`;
+	}
 	const firstKey = workosJwt({ external_org_id: "org-fixture-a" });
 	const secondKey = workosJwt({ external_org_id: "org-fixture-b" });
 	const signature = claudeSignature(factory.id);

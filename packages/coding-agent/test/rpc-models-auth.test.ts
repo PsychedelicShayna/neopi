@@ -332,7 +332,7 @@ describe("native provider and account RPC contracts", () => {
 			providerId: "openai-codex",
 			credentialId: second,
 		});
-		expect(response).toEqual({ id: "activate", type: "response", command: "activate_account", success: true });
+		expect<Record<string, unknown>>(response).toEqual({ id: "activate", type: "response", command: "activate_account", success: true });
 		expect(auth.oauth.accounts("openai-codex", session.sessionId).find(account => account.active)?.credentialId).toBe(
 			second,
 		);

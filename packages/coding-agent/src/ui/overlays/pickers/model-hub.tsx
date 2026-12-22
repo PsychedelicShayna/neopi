@@ -36,7 +36,7 @@ import type {
 } from "../../../modes/view-model/overlays/model-hub";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-hub";
-import { compactionNotice, type ModelHubTerm } from "../../styles/pickers/model-hub";
+import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
 	compactionConfirmPending,
@@ -68,6 +68,7 @@ export interface ModelHubProps {
 	readonly options?: ModelHubOptions;
 	/** Terminal height (the hub fills it; default 40 rows). */
 	readonly terminalRows?: () => number;
+	/** Terminal width: a wide one shows the frontier chart in the preview (default none). */
 	readonly terminalColumns?: () => number;
 	/** Receives the hub's state (hosts call `refreshAfterExternalMutation` after async writes). */
 	readonly onState?: (hub: ModelHubState) => void;
@@ -85,33 +86,25 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 			case "roles":
 				scopes.push({ id: entry.id, label: "Roles", icon: "sparkles", count: hub.visibleRoleIds().length });
 				break;
-			case "all":
-				scopes.push({
-					id: entry.id,
-					label: "All models",
-					icon: "list",
-					count: counts ? hub.searchTotal : hub.availableItems.length,
-				});
+			case "all": {
+				const count = counts ? hub.searchTotal : hub.availableItems.length;
+				scopes.push({ id: entry.id, label: "All models", icon: "list", count });
 				break;
-			case "effort": case "context":
-				scopes.push({ id: entry.id, label: entry.label, count: Number(entry.annotation) });
-				break;
-			case "folder":
-				scopes.push({ id: entry.id, icon: "folder", label: entry.label, count: Number(entry.annotation), group: t("overlaysModel.hub.sidebar.folders") });
-				break;
+			}
 			case "newModels":
-				scopes.push({ id: entry.id, icon: "folder", count: Number(entry.annotation),
-					label: [{ t: entry.label }, { t: uiProvenanceSuffix("features", "new-models"), s: provenanceColor(uiProvenance("features", "new-models")) }],
-					group: t("overlaysModel.hub.sidebar.folders") });
-				break;
-			case "recent":
 				scopes.push({
 					id: entry.id,
-					label: "Recent",
-					icon: "clock",
-					count: counts ? hub.recentSearchCount : hub.recentItems.length,
+					icon: "folder",
+					count: Number(entry.annotation),
+					label: [{ t: entry.label }, { t: uiProvenanceSuffix("features", "new-models"), s: provenanceColor(uiProvenance("features", "new-models")) }],
+					group: t("overlaysModel.hub.sidebar.folders"),
 				});
 				break;
+			case "recent": {
+				const count = counts ? hub.recentSearchCount : hub.recentItems.length;
+				scopes.push({ id: entry.id, label: "Recent", icon: "clock", count });
+				break;
+			}
 			case "provider": {
 				const providerId = entry.providerId ?? entry.label;
 				const mark = providerMark(providerId);
@@ -147,22 +140,24 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 	return scopes;
 }
 
+const DISCOVERY_DOTS: Readonly<Record<string, TspPickerScope["dot"]>> = {
+	ok: "success",
+	cached: "warning",
+	empty: "warning",
+	unavailable: "error",
+	unauthenticated: "muted",
+};
+
 /** Discovery state as a scope dot: refreshing, ok, cached/empty, unavailable, signed out. */
 function providerDot(hub: ModelHubState, providerId: string): TspPickerScope["dot"] {
 	if (hub.isRefreshing(providerId)) return "pending";
-	switch (hub.registry.getProviderDiscoveryState(providerId)?.status) {
-		case "ok":
-			return "success";
-		case "cached":
-		case "empty":
-			return "warning";
-		case "unavailable":
-			return "error";
-		case "unauthenticated":
-			return "muted";
-		default:
-			return undefined;
-	}
+	const status = hub.registry.getProviderDiscoveryState(providerId)?.status;
+	return status && Object.hasOwn(DISCOVERY_DOTS, status) ? DISCOVERY_DOTS[status] : undefined;
+}
+
+/** `actions` without the ones the view leaves out. */
+function present(actions: readonly (TspPickerAction | undefined)[]): TspPickerAction[] {
+	return actions.filter((action): action is TspPickerAction => action !== undefined);
 }
 
 /** The action bar for the current view; each button runs the path of the key it shows. */
@@ -181,13 +176,12 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 
 function viewActions(hub: ModelHubState): TspPickerAction[] {
 	const strip = hub.strip;
-	const cancel = (label: string): TspPickerAction => closeAction(label);
 	if (hub.assignmentPending) return [closeAction()];
-	if (hub.configPanel) return hub.configPanel.pending ? [] : [pickerAction("configConfirm", hub.configPanel.list.confirmation ?? "Select", "enter", { primary: true }), cancel("Back")];
+	if (hub.configPanel) return hub.configPanel.pending ? [] : [pickerAction("configConfirm", hub.configPanel.list.confirmation ?? "Select", "enter", { primary: true }), closeAction("Back")];
 	if (hub.ruleEditor) {
 		const actions = [pickerAction("ruleConfirm", hub.ruleEditor.editing ? "Apply" : "Edit", "enter", { primary: true })];
 		if (!hub.ruleEditor.editing) actions.push(pickerAction("ruleDelete", "Delete", "x"), pickerAction("ruleUp", "Move up", "["), pickerAction("ruleDown", "Move down", "]"));
-		return [...actions, cancel(hub.ruleEditor.editing ? "Back" : "Close")];
+		return [...actions, closeAction(hub.ruleEditor.editing ? "Back" : "Close")];
 	}
 	if (strip) {
 		const apply =
@@ -211,12 +205,13 @@ function viewActions(hub: ModelHubState): TspPickerAction[] {
 						"enter",
 						{ primary: true },
 					);
-		return [apply, cancel("Cancel")];
+		return [apply, closeAction(strip.kind === "thinking" ? "Keep" : "Cancel")];
 	}
 	const entry = hub.activeEntry();
 	const refresh =
-		!hub.scoped && entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "alt+r") : undefined;
-	const refreshAll = hub.scoped ? undefined : pickerAction("refreshAll", "Refresh all", "ctrl+r");
+		entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
+	const manage = hub.manageUrl() ? pickerAction("manage", "Manage access", "f6") : undefined;
+	const icon = hub.iconProviderId() ? pickerAction("icon", "Set icon", "f7") : undefined;
 	const assigning = hub.assigning;
 	if (assigning !== null) {
 		const label =
@@ -225,9 +220,7 @@ function viewActions(hub: ModelHubState): TspPickerAction[] {
 				: assigning.kind === "fallbackKey"
 					? "Pick protected model"
 					: "Assign";
-		return [pickerAction("assign", label, confirmKbd(), { primary: true }), refresh, refreshAll, cancel("Cancel")].filter(
-			(action): action is TspPickerAction => action !== undefined,
-		);
+		return present([pickerAction("assign", label, confirmKbd(), { primary: true }), refresh, closeAction("Cancel")]);
 	}
 	if (hub.rolesView()) {
 		const row = hub.rolesRows[hub.roleIndex];
@@ -284,13 +277,15 @@ function viewActions(hub: ModelHubState): TspPickerAction[] {
 				actions.push(action("pick", "New role", "enter", true));
 				break;
 		}
-		return [...actions, closeAction()].filter((value): value is TspPickerAction => value !== undefined);
+		return present([...actions, closeAction()]);
 	}
 	if (hub.lockedView())
-		return entry.oauth
-			? [pickerAction("login", "Log in", confirmKbd(), { primary: true }), closeAction()]
-			: [closeAction()];
-	return [
+		return present([
+			entry.oauth ? pickerAction("login", "Log in", confirmKbd(), { primary: true }) : undefined,
+			icon,
+			closeAction(),
+		]);
+	return present([
 		pickerAction(
 			"assign",
 			hub.sessionOnly ? "Use model" : "Assign role",
@@ -298,9 +293,10 @@ function viewActions(hub: ModelHubState): TspPickerAction[] {
 			hub.browser.pickerSelected ? { primary: true } : { primary: true, disabled: "No model selected" },
 		),
 		refresh,
-		refreshAll,
-		hub.browser.query.length > 0 ? cancel("Clear search") : closeAction(),
-	].filter((value): value is TspPickerAction => value !== undefined);
+		manage,
+		icon,
+		closeAction(hub.browser.query.length > 0 ? "Clear search" : undefined),
+	]);
 }
 
 /** The open strip as the picker's chip strip (or its name field). */
@@ -319,11 +315,13 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 				items: [],
 			};
 		}
+		const notice = strip.purpose === "role" || strip.purpose === "preset" ? nameNotice(strip) : undefined;
 		return {
 			label: [
 				{ s: "muted", t: strip.purpose === "pattern" ? "Selector " : strip.purpose === "roleBudget" ? `${strip.role} token budget ` : strip.purpose === "description" ? `${strip.role} description ` : strip.purpose === "preset" ? "Preset name " : "New role name " },
 				{ s: "mono", t: strip.field.text },
 				{ s: "accent", t: "▏" },
+				...(notice ? [{ s: notice.style, t: `  ${notice.text}` }] : []),
 			],
 			items: [],
 		};
@@ -572,6 +570,14 @@ function hubProps(hub: ModelHubState, columns: number): TspPickerProps {
 		if (hub.configError && entry.kind !== "provider") return [{ s: "error", t: hub.configError }];
 		if (entry.kind === "provider" && hub.isRefreshing(entry.providerId))
 			return `${entry.label} · refreshing model list…`;
+		const manageUrl = hub.manageUrl(entry);
+		if (manageUrl && entry.providerId) {
+			const off = hub.accessOff(entry.providerId);
+			return [
+				{ s: off ? "warning" : "muted", t: off ? "Off for this account · " : "On · " },
+				{ s: "muted", t: `F6 manages access at ${manageUrl}` },
+			];
+		}
 		const presets = rolesView ? hub.presets() : undefined;
 		if (presets && presets.names.length > 0)
 			return [
@@ -684,14 +690,45 @@ function hubProps(hub: ModelHubState, columns: number): TspPickerProps {
 	};
 }
 
-/** The side preview for the current view. */
-function hubPreview(hub: ModelHubState): JSXNode[] {
+/**
+ * Pane columns from which the hub draws the frontier chart in its preview. Tern keeps the preview
+ * beside the rows only on a sheet at least 980px wide (narrower, it moves under the rows, then
+ * hides): about 120 columns of a default-size font, so a narrower pane keeps the rows whole.
+ */
+const CHART_MIN_COLUMNS = 120;
+
+/** The side preview for the current view; on All models a wide pane leads it with the frontier chart. */
+function hubPreview(hub: ModelHubState, columns: number): JSXNode[] {
 	hub.version();
 	if (hub.configPanel || hub.ruleEditor) return [];
 	if (hub.rolesView()) return rolePreview(hub, hub.rolesRows[hub.roleIndex]);
 	if (hub.lockedView()) return lockedPreview(hub);
 	const selected = hub.browser.selected();
-	return selected ? modelPreview(hub.browser, selected, "full", hub.currentSelector) : [];
+	const facts = selected ? modelPreview(hub.browser, selected, "full", hub.currentSelector) : [];
+	return hub.activeEntry().kind === "all" && columns >= CHART_MIN_COLUMNS
+		? [...frontierPreview(hub, selected), ...facts]
+		: facts;
+}
+
+/** The scope's models' price vs Int, role holders tagged with their roles, the selected model ringed. */
+function frontierPreview(hub: ModelHubState, selected: ModelBrowserItem | undefined): JSXNode[] {
+	const chart = hub.frontierChart();
+	if (chart.points.length === 0) return [];
+	return [
+		<chart
+			key="frontier"
+			kind="scatter"
+			frontier="up-left"
+			size="lg"
+			xLog
+			xUnit="$"
+			xLabel="$/M"
+			yLabel="Int"
+			points={chart.points}
+			selected={selected ? chart.pointIds.get(selected.selector) : undefined}
+			onSelect={id => hub.selectFrontierPoint(id)}
+		/>,
+	];
 }
 
 export function ModelHub(props: ModelHubProps): JSXNode {
@@ -746,7 +783,7 @@ export function ModelHub(props: ModelHubProps): JSXNode {
 			onActivate={item => hub.handleEvent({ type: "activate", item })}
 			onAction={(act, event) => hub.handleEvent({ type: "action", act, value: event.value })}
 		>
-			{() => hubPreview(hub)}
+			{() => hubPreview(hub, props.terminalColumns?.() ?? 0)}
 		</picker>
 	);
 }

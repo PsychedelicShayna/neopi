@@ -13,7 +13,7 @@ import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayWarning } from "../../utils/render-utils";
-import type { ToolPresenter, ToolView } from "./contract";
+import type { ToolPresenter, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 
@@ -146,6 +146,10 @@ export type GithubTerm = {
 	/** Failed jobs' log tails, in a `failed logs` section under the runs. */
 	readonly failedLogs?: readonly GithubTermFailedLog[];
 	readonly error?: string;
+	/** Optional symbol key override (defaults to `tool.gh`). */
+	readonly icon?: string;
+	/** Optional watch placeholder text (defaults to `waiting for workflow data...`). */
+	readonly waitText?: string;
 };
 
 /** Body rows shown while collapsed. */
@@ -171,17 +175,30 @@ const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
 	unknown: "muted",
 };
 
-/** `GitHub`, `GitHub Search Issues`. */
-export function githubTitle(op: string | undefined): string {
+/**
+ * `brand`, or `brand` and the op's title: a known title, else its `_` words
+ * capitalized (known acronyms kept); shared by the GitHub and GitLab tools.
+ */
+export function forgeOpTitle(
+	brand: string,
+	op: string | undefined,
+	opTitles: Readonly<Record<string, string>>,
+	wordTitles: Readonly<Record<string, string>>,
+): string {
 	const name = op?.trim();
-	if (!name) return "GitHub";
+	if (!name) return brand;
 	const title =
-		OP_TITLES[name] ??
+		opTitles[name] ??
 		name
 			.split("_")
-			.map(word => WORD_TITLES[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
+			.map(word => wordTitles[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
 			.join(" ");
-	return title ? `GitHub ${title}` : "GitHub";
+	return title ? `${brand} ${title}` : brand;
+}
+
+/** `GitHub`, `GitHub Search Issues`. */
+export function githubTitle(op: string | undefined): string {
+	return forgeOpTitle("GitHub", op, OP_TITLES, WORD_TITLES);
 }
 
 /** What a call is about: a watch's run/branch, else its query and repo. */
@@ -196,14 +213,14 @@ function callSubject(args: GithubArgs | undefined): string[] {
 	return parts;
 }
 
-function label(title: string, subject: readonly string[] = []): TspSpan[] {
+export function label(title: string, subject: readonly string[] = []): TspSpan[] {
 	const spans: TspSpan[] = [{ s: "toolTitle strong", t: title }];
 	for (const part of subject) spans.push({ t: " " }, { s: "muted", t: part });
 	return spans;
 }
 
 /** Output lines without leading and trailing blank ones. */
-function outputLines(text: string): string[] {
+export function outputLines(text: string): string[] {
 	const lines = text.split("\n");
 	while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
 	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
@@ -223,7 +240,7 @@ function statusText(status: string | undefined, conclusion: string | null | unde
 	return (status ?? "unknown").replace(/_/g, " ");
 }
 
-function seconds(value: number | undefined): string | undefined {
+export function seconds(value: number | undefined): string | undefined {
 	if (value === undefined) return undefined;
 	if (value < 60) return `${Math.round(value)}s`;
 	return `${Math.floor(value / 60)}m${Math.round(value % 60)}s`;
@@ -340,17 +357,14 @@ function FailedLogs(props: { readonly logs: readonly GithubTermFailedLog[] }) {
 	);
 }
 
-function watchView(watch: GithubWatch, title: string, expanded: boolean, failed: boolean): ToolView {
+function watchView(watch: GithubWatch, title: string, state: ToolViewState, failed: boolean): ToolView {
 	const runs = watch.mode === "commit" ? (watch.runs ?? []) : watch.run ? [watch.run] : [];
-	const watching = watch.state === "watching";
-	const repo = watch.repo ?? "";
+	const live = state.isPartial && !state.cancelled;
+	const verb = live ? "watching" : state.cancelled ? "cancelled" : "watched";
 	const subject =
 		watch.mode === "commit"
-			? t(watching ? "tools.github.watching_commit" : "tools.github.commit_runs", {
-					commit: formatShortSha(watch.headSha) ?? t("tools.github.this_commit"),
-					repo,
-				})
-			: t(watching ? "tools.github.watching_run" : "tools.github.repo_run", { id: watch.run?.id ?? "?", repo });
+			? `${verb} ${(watch.headSha ?? "").slice(0, 12)} on ${watch.repo ?? ""}`
+			: `${verb} run #${watch.run?.id ?? "?"} on ${watch.repo ?? ""}`;
 	const termRuns = runs.map(run => ({
 		id: run.id,
 		name: replaceTabs(
@@ -365,8 +379,7 @@ function watchView(watch: GithubWatch, title: string, expanded: boolean, failed:
 		label: label(title, [subject]),
 		...(failed ? { tone: "error" as const } : {}),
 		body: [
-			termRuns.length === 0 ? <text spans={[{ s: "muted", t: t("tools.github.waiting_runs") }]} /> : undefined,
-			...termRuns.map(run => <RunSection run={run} expanded={expanded} />),
+			...termRuns.map(run => <RunSection run={run} expanded={state.expanded} />),
 			failedLogs.length > 0 ? <FailedLogs logs={failedLogs} /> : undefined,
 		],
 		term: {
@@ -403,7 +416,7 @@ export const githubPresenter: ToolPresenter<GithubArgs, GithubDetails> = {
 	result(result, state, args): ToolView {
 		const title = githubTitle(args?.op);
 		const watch = result.details?.watch;
-		if (watch) return watchView(watch, title, state.expanded, result.isError === true);
+		if (watch) return watchView(watch, title, state, result.isError === true);
 		const text = resultText(result);
 		const parts = callSubject(args);
 		const subject = parts.length > 0 ? parts.join(" · ") : undefined;

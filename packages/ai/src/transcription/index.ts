@@ -4,8 +4,8 @@ import { transcribeAssemblyAi } from "./assemblyai-stt";
 import { transcribeElevenLabs } from "./elevenlabs-stt";
 import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcriptions";
 import { transcribeSoniox } from "./soniox-stt";
-import { transcribeXai } from "./xai-stt";
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
+import { transcribeXai } from "./xai-stt";
 
 export { BilledTranscriptionError, TranscriptionApiError } from "./errors";
 export * from "./assemblyai-stt";
@@ -15,7 +15,7 @@ export * from "./soniox-stt";
 export * from "./types";
 export * from "./xai-stt";
 
-/** Catalog APIs {@link transcribeAudio} serves; dictation records a file and sends it through one of these. */
+/** Catalog APIs {@link transcribeAudio} serves; dictation and the gateway gate on these. */
 export const TRANSCRIPTION_APIS = [
 	"openai-transcriptions",
 	"xai-stt",
@@ -25,9 +25,9 @@ export const TRANSCRIPTION_APIS = [
 ] as const satisfies readonly Api[];
 export type TranscriptionApi = (typeof TRANSCRIPTION_APIS)[number];
 
-/** Whether a catalog API transcribes recorded audio through a cloud transport. */
+/** Whether a catalog API transcribes audio through a cloud transport (local inference streams on-device). */
 export function isTranscriptionApi(api: Api): api is TranscriptionApi {
-	return (TRANSCRIPTION_APIS as readonly Api[]).includes(api);
+	return TRANSCRIPTION_APIS.some(id => id === api);
 }
 
 /** Dispatch an audio transcription through the transport selected by the catalog model. */

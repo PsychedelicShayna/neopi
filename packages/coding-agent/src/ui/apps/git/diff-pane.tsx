@@ -57,10 +57,10 @@ export function GitDiffPane(props: { readonly model: DiffPaneModel; readonly nod
 		<diff
 			key={props.nodeKey ?? "diff"}
 			role="omp.app.git.diff"
-			scroll={pane.nativeScroll}
 			path={() => pane.doc?.filePath}
 			mode={() => (pane.mode === "split" ? "split" : "unified")}
 			wrap={() => pane.wrap}
+			scroll={() => pane.nativeScroll}
 			text={() => (pane.doc ? unifiedText(pane.doc, pane.mode === "file") : "")}
 			term={{ pane }}
 		/>

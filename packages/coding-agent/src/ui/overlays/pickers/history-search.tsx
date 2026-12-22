@@ -4,11 +4,12 @@
  * (each word must appear), with query hits marked. Enter confirms the field;
  * Enter in the list inserts a prompt. Delete removes an entry only in the list.
  *
- * When the host gives a scheduler, query edits search after a quiet period;
- * navigation and picks run a pending search first so they act on the
+ * When the host gives a scheduler, query edits search after a quiet period
+ * and the search runs in short slices between keys, so typing never waits on
+ * it; navigation and picks finish a pending search first so they act on the
  * current query's results.
  */
-import { batch, onCleanup, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { TspPickerAction, TspPickerItem } from "@oh-my-pi/pi-wire";
 import "../../styles/pickers/history";
@@ -24,6 +25,7 @@ import { PICKER_MAX_ROWS, scrollWindow } from "@oh-my-pi/pi-tui/term/painters/pi
 import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { menuHelpLines } from "../../keys/menu-hints";
+import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 
 /** A past prompt the search shows. */
 export interface HistorySearchEntry {
@@ -34,12 +36,19 @@ export interface HistorySearchEntry {
 	readonly cwd?: string;
 }
 
+/** A search run in steps: each `next()` does a bounded slice of it, the last returns the results. */
+export type HistorySearchSteps = Iterator<void, readonly HistorySearchEntry[], void>;
+
 /** Searchable prompt history. */
 export interface HistorySource {
-	search(query: string, limit: number): readonly HistorySearchEntry[];
+	/** Search for `query` in steps (`HistoryStorage.searchSteps`); `return()` abandons it. */
+	searchSteps(query: string, limit: number): HistorySearchSteps;
 	getRecent(limit: number): readonly HistorySearchEntry[];
 	delete(id: number): void;
 }
+
+/** Runs `run` after `ms`; returns its cancel. */
+type Schedule = (run: () => void, ms: number) => () => void;
 
 export interface HistoryNavigation {
 	readonly field: LineState;
@@ -58,13 +67,21 @@ export interface HistorySearchProps {
 	onCancel(): void;
 	/** The clock ages are measured against (default `Date.now`). */
 	now?(): number;
-	/** Run `search` after `ms` of quiet; returns its cancel. Absent: every edit searches at once. */
-	schedule?(search: () => void, ms: number): () => void;
+	/** Timers for the quiet period and the slices. Absent: every edit searches at once, to the end. */
+	schedule?: Schedule;
 }
 
 const RESULT_LIMIT = 100;
+/** Quiet time after an edit before its search starts. */
 const DEBOUNCE_MS = 100;
-const normalizedQuery = (raw: string) => compileMenuRegex(raw) ? raw : raw.trim();
+/** Longest a search runs before letting keys and frames through. */
+const SLICE_MS = 8;
+/** Characters of a prompt a row can show: prompts can be megabytes, and the rest never reaches the screen. */
+const SHOWN_CHARS = 1024;
+const actions = (): TspPickerAction[] => [
+	pickerAction("insert", "Insert", confirmKbd(), { primary: true }),
+	pickerAction("close", "Close", cancelKbd(), { end: true }),
+];
 
 /** Query words as the history store splits them. */
 function queryTokens(query: string): string[] {
@@ -75,9 +92,42 @@ function queryTokens(query: string): string[] {
 		.filter(token => token.length > 0);
 }
 
-/** A key-path safe id stable across queries (prompts may hold `/` and newlines). */
-function entryKey(entry: HistorySearchEntry): string {
-	return `${entry.created_at}-${Bun.hash(entry.prompt).toString(36)}`;
+/** A result as the list draws it, derived once per search. */
+interface ResultRow {
+	/** Item id: the entry's id, unique within a result set. */
+	readonly key: string;
+	readonly entry: HistorySearchEntry;
+	/** The first line, whitespace collapsed. */
+	readonly label: string;
+	/** The prompt on one line. */
+	readonly line: string;
+}
+
+function resultRow(entry: HistorySearchEntry): ResultRow {
+	const head = entry.prompt.slice(0, SHOWN_CHARS);
+	return {
+		key: String(entry.id),
+		entry,
+		label: head.trim().split("\n", 1)[0]!.replace(/\s+/g, " ").trim(),
+		line: head.replace(/\s+/g, " ").trim(),
+	};
+}
+
+/** What the list shows. */
+interface Results {
+	/** The trimmed query the rows answer; empty for recent history. */
+	readonly query: string;
+	readonly tokens: readonly string[];
+	readonly rows: readonly ResultRow[];
+	/** Each row's {@link ResultRow.line} by key, as the terminal look reads it. */
+	readonly prompts: Readonly<Record<string, string>>;
+}
+
+/** A search under way: its query, its steps once started, and the cancel of its next scheduled run. */
+interface Search {
+	readonly query: string;
+	steps?: HistorySearchSteps;
+	cancel?: () => void;
 }
 
 /** List navigation for the picker widget after leaving the field. */
@@ -98,74 +148,100 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 	const top = signal<number | undefined>(undefined);
 	const help = signal(false);
 	const queryError = () => compileMenuRegex(line().text)?.error;
-	const actions = (): TspPickerAction[] => [
-		pickerAction("insert", t("overlays.history_search.history_search_insert"), confirmKbd(), { primary: true }),
-		pickerAction("close", t(editing() ? "tui.picker.back_to_list" : "tui.picker.close"), cancelKbd(), { end: true }),
-	];
 	let confirmed = props.initial?.confirmed ?? line();
 	let pendingG = false;
-	const results = signal<readonly HistorySearchEntry[]>([]);
-	/** The trimmed query `results` belong to. */
-	const resultsQuery = signal("");
+	const currentQuery = () => compileMenuRegex(line().text) ? line().text : line().text.trim();
+	const results = signal<Results>({ query: "", tokens: [], rows: [], prompts: {} });
 	const selected = signal<string | null>(null);
-	let cancelPending: (() => void) | undefined;
+	let running: Search | undefined;
 
-	const update = (): void => {
-		cancelPending?.();
-		cancelPending = undefined;
-		const query = normalizedQuery(line().text);
-		const found = queryError() ? [] : query ? props.source.search(query, RESULT_LIMIT) : props.source.getRecent(RESULT_LIMIT);
+	const show = (query: string, found: readonly HistorySearchEntry[]): void => {
+		const rows = found.map(resultRow);
+		const prompts: Record<string, string> = {};
+		for (const row of rows) prompts[row.key] = row.line;
 		batch(() => {
-			resultsQuery.set(query);
-			results.set(found);
+			results.set({ query, tokens: queryTokens(query), rows, prompts });
 			top.set(undefined);
-			selected.set(found[0] ? entryKey(found[0]) : null);
+			selected.set(rows[0]?.key ?? null);
 		});
 	};
+	/** Drops the search under way, releasing the source's scan. */
+	const stop = (): void => {
+		running?.cancel?.();
+		running?.steps?.return?.();
+		running = undefined;
+	};
+	/** Runs `search` to the end, or with `schedule` for one slice whose rest it schedules; done, its results show. */
+	const advance = (search: Search, schedule?: Schedule): void => {
+		search.cancel?.();
+		search.cancel = undefined;
+		const steps = (search.steps ??= props.source.searchSteps(search.query, RESULT_LIMIT));
+		const deadline = performance.now() + SLICE_MS;
+		for (;;) {
+			const step = steps.next();
+			if (step.done) {
+				if (running === search) running = undefined;
+				show(search.query, step.value);
+				return;
+			}
+			if (schedule && performance.now() >= deadline) {
+				search.cancel = schedule(() => advance(search, schedule), 0);
+				return;
+			}
+		}
+	};
+	/** Finishes the search under way, so a pick sees the current query's results. */
 	const flush = (): void => {
-		if (cancelPending) update();
+		if (running) advance(running);
 	};
-	const schedule = (): void => {
-		const query = normalizedQuery(line().text);
-		if (query === resultsQuery()) {
-			cancelPending?.();
-			cancelPending = undefined;
+	/** Shows the current query's results now. */
+	const refresh = (): void => {
+		stop();
+		const query = currentQuery();
+		if (queryError()) return show(query, []);
+		if (query) advance({ query });
+		else show("", props.source.getRecent(RESULT_LIMIT));
+	};
+	/** Searches for the edited query once the typing pauses (at once without a scheduler). */
+	const edited = (): void => {
+		const query = currentQuery();
+		if (queryError()) return refresh();
+		if (query === running?.query) return;
+		stop();
+		if (query === results().query) return;
+		const schedule = props.schedule;
+		if (!query || !schedule) {
+			refresh();
 			return;
 		}
-		if (!query || !props.schedule || queryError()) {
-			update();
-			return;
-		}
-		cancelPending?.();
-		cancelPending = props.schedule(() => {
-			cancelPending = undefined;
-			update();
-		}, DEBOUNCE_MS);
+		const search: Search = { query };
+		running = search;
+		search.cancel = schedule(() => advance(search, schedule), DEBOUNCE_MS);
 	};
-	update();
-
-	const entryById = (id: string): HistorySearchEntry | undefined => results().find(entry => entryKey(entry) === id);
-	if (props.initial?.selected && entryById(props.initial.selected)) {
+	refresh();
+	if (props.initial?.selected && results().rows.some(row => row.key === props.initial?.selected)) {
 		selected.set(props.initial.selected);
 		top.set(props.initial.top);
 	}
 	onCleanup(() => {
-		cancelPending?.();
+		stop();
 		props.onLeave?.({ field: line(), confirmed, editing: editing(), selected: selected(), top: top() });
 	});
+
+	const rowByKey = (key: string | null): ResultRow | undefined => results().rows.find(row => row.key === key);
 	const insert = (): void => {
+		if (queryError()) return;
+		if (editing()) { confirmed = line(); editing.set(false); flush(); return; }
 		flush();
-		const entry = entryById(selected() ?? "");
-		if (entry) {
-			cancelPending?.();
-			props.onSelect(entry.prompt);
-		}
+		const row = rowByKey(selected());
+		if (row) props.onSelect(row.entry.prompt);
 	};
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return true;
-		if (help() || (!editing() && key.text === "?")) {
-			help.set(!help());
-			pendingG = false;
+		if (help() || (!editing() && key.text === "?")) { help.set(!help()); pendingG = false; return true; }
+		if (matchesAppInterrupt(key)) {
+			stop();
+			props.onCancel();
 			return true;
 		}
 		if (editing()) {
@@ -173,7 +249,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				if (key.id === "ctrl+c") confirmed = { text: "", cursor: 0 };
 				line.set(confirmed);
 				editing.set(false);
-				update();
+				refresh();
 			} else if (!key.text && (selectKeyId(key) === "enter" || key.id === "tab")) {
 				if (queryError()) return true;
 				confirmed = line();
@@ -183,7 +259,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				const next = editLine(line(), key);
 				if (next) {
 					line.set(next);
-					schedule();
+					edited();
 				}
 			}
 			return true;
@@ -197,9 +273,9 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			if (line().text && key.id !== "ctrl+c") {
 				confirmed = { text: "", cursor: 0 };
 				line.set(confirmed);
-				update();
+				refresh();
 			} else {
-				cancelPending?.();
+				stop();
 				props.onCancel();
 			}
 			return true;
@@ -210,8 +286,9 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			const first = id === "g" && pendingG;
 			pendingG = id === "g" && !pendingG;
 			if (pendingG) return true;
-			const rows = results();
-			const index = rows.findIndex(row => entryKey(row) === selected());
+			flush();
+			const rows = results().rows;
+			const index = rows.findIndex(row => row.key === selected());
 			if (id === "ctrl+e" || id === "ctrl+y") {
 				const start = top() ?? scrollWindow(rows.length, index, PICKER_MAX_ROWS).start;
 				top.set(Math.max(0, Math.min(rows.length - PICKER_MAX_ROWS, start + (id === "ctrl+e" ? 1 : -1))));
@@ -222,7 +299,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				: id === "ctrl+d" ? index + half : id === "ctrl+u" ? index - half : undefined;
 			if (target !== undefined) {
 				const entry = rows[Math.max(0, Math.min(rows.length - 1, target))];
-				if (entry) selected.set(entryKey(entry));
+				if (entry) selected.set(entry.key);
 				top.set(undefined);
 				return true;
 			}
@@ -234,24 +311,23 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 		}
 		if (key.id === "delete") {
 			flush();
-			const entry = entryById(selected() ?? "");
-			if (entry) {
-				props.source.delete(entry.id);
-				update();
+			const row = rowByKey(selected());
+			if (row) {
+				props.source.delete(row.entry.id);
+				refresh();
 			}
 			return true;
 		}
-		return true;
+		return false;
 	};
 
 	const items = (): TspPickerItem[] => {
-		const tokens = queryTokens(resultsQuery());
+		const { rows, tokens } = results();
 		const at = now();
-		return results().map(entry => {
-			const label = entry.prompt.trim().split("\n", 1)[0]!.replace(/\s+/g, " ").trim();
+		return rows.map(({ key, entry, label }) => {
 			const hits = tokenHits(label, tokens);
 			return {
-				id: entryKey(entry),
+				id: key,
 				label,
 				...(entry.cwd ? { detail: shortenHome(entry.cwd) } : {}),
 				facts: { when: pickerAge(entry.created_at * 1000, at) },
@@ -261,9 +337,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 		});
 	};
 	const term = (): HistoryLookTerm => {
-		const prompts: Record<string, string> = {};
-		for (const entry of results()) prompts[entryKey(entry)] = entry.prompt.replace(/\s+/g, " ").trim();
-		const query = resultsQuery();
+		const { query, tokens, prompts } = results();
 		return {
 			look: "omp.history",
 			title: t("overlays.history_search.history_search_title"),
@@ -273,7 +347,7 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 			editing: editing(),
 			top: top(),
 			prompts,
-			tokens: queryTokens(query),
+			tokens,
 			searched: query.length > 0,
 			wrap: false,
 		};
@@ -296,33 +370,34 @@ export function HistorySearch(props: HistorySearchProps): JSXNode {
 				columns={[{ id: "when", format: "time" }]}
 				items={items}
 				selected={selected}
-				empty={() => resultsQuery() ? t("overlays.history_search.history_search_no_matches") : t("overlays.history_search.history_search_empty")}
+				empty={() => results().query ? t("overlays.history_search.history_search_no_matches") : t("overlays.history_search.history_search_empty")}
 				actions={actions}
 				term={term}
 				onKey={onKey}
 				onSelect={id => {
 					if (help()) return;
 					flush();
-					top.set(undefined);
-					if (entryById(id)) selected.set(id);
+					if (rowByKey(id)) selected.set(id);
 				}}
 				onActivate={id => {
 					if (help()) return;
+					if (editing() || queryError()) { insert(); return; }
 					flush();
-					const entry = entryById(id);
-					if (!entry) return;
+					const row = rowByKey(id);
+					if (!row) return;
 					selected.set(id);
-					props.onSelect(entry.prompt);
+					props.onSelect(row.entry.prompt);
 				}}
 				onAction={act => {
 					if (help()) { help.set(false); return; }
 					if (act === "close") {
-						onKey({ kind: "press", id: "escape", raw: "\x1b" });
+						stop();
+						props.onCancel();
 					} else if (act === "insert") insert();
 					else if (act === "clear") {
 						confirmed = { text: "", cursor: 0 };
 						line.set(confirmed);
-						update();
+						refresh();
 					}
 				}}
 			/>

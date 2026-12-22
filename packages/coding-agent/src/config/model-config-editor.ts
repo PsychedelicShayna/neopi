@@ -1,4 +1,4 @@
-import type { HubModelConfigEntry } from "@oh-my-pi/pi-tui/overlays/model-overrides";
+import type { HubModelConfigEntry } from "../modes/view-model/overlays/model-overrides";
 import type { ModelConfigFieldSchema } from "../modes/view-model/overlays/model-config-fields";
 import { getModelsConfigSchemaBundle } from "./models-config-schema-bundle";
 import type { ConfigFile } from "./config-file";

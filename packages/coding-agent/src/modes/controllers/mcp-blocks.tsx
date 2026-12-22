@@ -2,9 +2,11 @@
 /** Transcript blocks the `/mcp` command controller mounts (OAuth prompt, connection spinner, test hint). */
 import { type Accessor, type JSXNode, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { sanitizeMcpStatusText } from "../../mcp/startup-events";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { AnsiText } from "../../ui/transcript/ansi-text";
 import { McpAuthorizationLink } from "../../ui/transcript/messages/mcp-auth";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 
 /** One styled line one cell in. */
@@ -56,12 +58,14 @@ export function mcpConnectingBlock(name: string, status: Accessor<string | undef
 		if (status() === undefined) frame.set(frame() + 1);
 		else clearInterval(timer);
 	}, 80);
+	timer.unref?.();
 	onCleanup(() => clearInterval(timer));
 	const text = (): string => {
 		const done = status();
 		if (done !== undefined) return done;
 		const frames = currentTheme().symbols.spinnerFrames;
-		return currentTheme().fg("muted", t("commands.mcpController.connecting", { spinner: frames[frame() % frames.length] ?? "|", name }));
+		const safeName = sanitizeMcpStatusText(name, TRUNCATE_LENGTHS.SHORT);
+		return currentTheme().fg("muted", `${frames[frame() % frames.length] ?? "|"} Connecting to "${safeName}"...`);
 	};
 	return (
 		<col>

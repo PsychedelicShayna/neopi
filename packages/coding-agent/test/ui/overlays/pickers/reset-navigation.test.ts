@@ -46,7 +46,7 @@ it("refuses unavailable credits and stale native activations", () => {
 	try {
 		const root = term.surface.layer()[0]!;
 		const picker = findKind(root, "picker")!;
-		const activate = (id: number) => bubbleEvent([root, picker], { type: "activate", key: "picker", item: "anthropic:" + id + ":credit", mods: [] });
+		const activate = (id: number) => bubbleEvent([root, picker], { type: "activate", key: "picker", item: "anthropic:" + id + ":credit" });
 		activate(1); activate(1);
 		expect((picker.props() as TspPickerProps).confirm).toBeNull();
 		term.type("/Alpha"); term.press("enter");

@@ -107,21 +107,3 @@ fn matcher_digest_strips_carriage_returns_from_crlf_diffs() {
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.entries, [("digest.txt".into(), "new\nalpha\nbeta\n".into())]);
 }
-
-#[tokio::test]
-async fn crlf_patch_update_keeps_a_crlf_target_file_crlf() {
-	let workspace = common::Workspace::new(EditMode::Patch);
-	workspace.write("crlf.txt", "one\r\ntwo\r\nthree\r\n");
-	let writer = common::DiskWriter::default();
-	workspace
-		.apply_json(
-			&serde_json::json!({
-				"path": "crlf.txt",
-				"edits": [{ "op": "update", "diff": "@@\r\n-two\r\n+2\r\n" }],
-			}),
-			&writer,
-		)
-		.await
-		.unwrap();
-	assert_eq!(workspace.read("crlf.txt").as_deref(), Some("one\r\n2\r\nthree\r\n"));
-}

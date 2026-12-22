@@ -17,7 +17,7 @@ import type { ToolSession } from "../../src/tools";
 import { resolveApproval } from "../../src/tools/approval";
 import { ReadTool } from "../../src/tools/read";
 import { WriteTool } from "../../src/tools/write";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 const fixtureResult: ModelInfoLookup = {
@@ -161,7 +161,6 @@ describe("model:// session lookup", () => {
 				ruleCount: 0,
 				securityEnabled: false,
 				settingsApproval: false,
-				outReplies: false,
 				subagent: false,
 			})
 			.join("\n");

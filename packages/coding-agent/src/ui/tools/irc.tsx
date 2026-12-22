@@ -10,6 +10,8 @@
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { cleanText } from "./agent-common";
 import { ircRemotePartyLabel, type IrcOutgoingTranscript } from "../../irc/irc-types";
 import { outgoingMessage } from "../../tools/irc-renderer";
@@ -23,48 +25,52 @@ export interface IrcMessage extends Omit<IrcMessageView, "kind"> {
 	readonly mode?: string;
 }
 
-/** `IRC ⟵ Anna`, `IRC ➤ Ben`, `Pool p ➤ Ben`, `IRC Anna ➤ Ben`. */
-function ircTitle(card: IrcMessage): string {
+/** An IRC heading with the given preset's directional glyph. */
+export function ircTitle(card: IrcMessage, theme: Theme): string {
 	const remote = card.remote;
-	const from = remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : card.from?.trim() || "?";
-	const to = remote?.direction === "outbound" ? ircRemotePartyLabel(remote) : card.group && card.sentToGroup ? `#${card.group}` : card.to?.trim() || "?";
+	const from = cleanText(remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : card.from?.trim() || "?");
+	const to = cleanText(remote?.direction === "outbound" ? ircRemotePartyLabel(remote) : card.group && card.sentToGroup ? `#${card.group}` : card.to?.trim() || "?");
 	switch (card.kind) {
 		case "incoming":
-			return card.sentToGroup && card.group ? `IRC ${from} ➤ ${to}` : `IRC ⟵ ${from}`;
+			return card.sentToGroup && card.group ? `IRC ${from} ${theme.symbols.symbol("nav.selected")} ${to}` : `IRC ${theme.symbols.symbol("nav.back")} ${from}`;
 		case "autoreply":
-			return `IRC ➤ ${to}`;
+			return `IRC ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "workpool":
-			return `Pool ${card.pool?.trim() || "?"} ➤ ${to}`;
+			return `Pool ${cleanText(card.pool?.trim() || "?")} ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "outgoing":
 		case "relay":
-			return `IRC ${from} ➤ ${to}`;
+			return `IRC ${from} ${theme.symbols.symbol("nav.selected")} ${to}`;
 	}
 }
 
-/** One IRC message as a card. `expanded` is the transcript's expand state. */
+/**
+ * One IRC message as a card. `expanded` is the transcript's expand state. A note on the work around it:
+ * standing in Tern's transcript, it folds into the work run before it instead of splitting it.
+ */
 export function IrcMessageCard(props: { readonly notice?: boolean; readonly message: IrcMessage; readonly expanded?: () => boolean }): JSXNode {
 	const card = props.message;
 	const peer = !props.notice && (card.kind === "incoming" || card.kind === "relay" || card.kind === "outgoing");
 	const sender = card.remote?.direction === "inbound" ? card.remote.actingId : card.from;
 	const body = typeof card.body === "string" ? cleanText(card.body) : "";
-	const head: TspSpan[] = [{ s: "toolTitle strong", t: cleanText(ircTitle(card)) }];
-	if (card.kind === "autoreply") head.push({ s: "muted", t: " auto" });
-	if (card.kind === "workpool" && card.mode) head.push({ s: "muted", t: ` ${card.mode}` });
-	if (card.replyTo) head.push({ s: "muted", t: " reply" });
-	if (card.progress) head.push({ s: "muted", t: " progress" });
-	if (card.wakeRelay) head.push({ s: "muted", t: " relay" });
-	if (card.group && !card.sentToGroup) head.push({ s: "muted", t: cleanText(` #${card.group}`) });
-	if (card.broadcast && !card.group) head.push({ s: "muted", t: " broadcast" });
-	if (card.sharedGroups?.length) head.push({ s: "muted", t: cleanText(` shared #${card.sharedGroups.join(" #")}`) });
+	const tail: TspSpan[] = [];
+	if (card.kind === "autoreply") tail.push({ s: "muted", t: " auto" });
+	if (card.kind === "workpool" && card.mode) tail.push({ s: "muted", t: ` ${cleanText(card.mode)}` });
+	if (card.replyTo) tail.push({ s: "muted", t: " reply" });
+	if (card.progress) tail.push({ s: "muted", t: " progress" });
+	if (card.wakeRelay) tail.push({ s: "muted", t: " relay" });
+	if (card.group && !card.sentToGroup) tail.push({ s: "muted", t: cleanText(` #${card.group}`) });
+	if (card.broadcast && !card.group) tail.push({ s: "muted", t: " broadcast" });
+	if (card.sharedGroups?.length) tail.push({ s: "muted", t: cleanText(` shared #${card.sharedGroups.join(" #")}`) });
 	const expanded = props.expanded;
 	return (
 		<card
 			role={`omp.irc.${card.kind}`}
+			chatPart="note"
 			tone="info"
-			head={head}
+			head={() => [{ s: "toolTitle strong", t: ircTitle(card, currentTheme()) }, ...tail]}
 			collapsible={!peer && body.trim().length > 0}
 			preview={peer ? undefined : { lines: 3 }}
-			term={() => ({ expanded: peer || expanded?.() === true, sender: peer && typeof sender === "string" ? cleanText(sender).replace(/\s+/g, " ") : undefined })}
+			term={() => ({ message: card, expanded: peer || expanded?.() === true, sender: peer && typeof sender === "string" ? cleanText(sender).replace(/\s+/g, " ") : undefined })}
 		>
 			{card.timestamp ? (
 				<row gap="xs">

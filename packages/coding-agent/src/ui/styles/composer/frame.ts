@@ -13,9 +13,11 @@
 import type { EditorProps } from "@oh-my-pi/pi-tui/term/painters/editor";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type Cell, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { type ComposerChromeContext, type ComposerStatus, caretOverflow, composerShape } from "./shapes";
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
 
 /** Terminal-only facts of the composer node (its `term` prop). */
 export type ComposerTerm = {
@@ -32,20 +34,14 @@ export type ComposerTerm = {
 	readonly borderFaint?: boolean;
 	/** Dim every cell. */
 	readonly faint?: boolean;
+	/** Move the box bottom border to its own row while the hardware cursor is active (macOS IME preedit). */
+	readonly imeSafeCursor?: boolean;
 };
-
-const MARK = "\u0000";
-
-/** The escapes `styled` wraps around its text. */
-function sgrPair(styled: string): [string, string] {
-	const at = styled.indexOf(MARK);
-	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
-}
 
 /** Background and text color over `text`, reopened after the resets inside it. */
 function surface(cx: PaintContext, text: string): string {
-	const [bg] = sgrPair(cx.theme.bg("userMessageBg", MARK));
-	const [fg] = sgrPair(cx.theme.fgResolved("text", MARK));
+	const [bg] = sgrPair(inner => cx.theme.bg("userMessageBg", inner));
+	const [fg] = sgrPair(inner => cx.theme.fgResolved("text", inner));
 	const body = text.replace(/\x1b\[(0|39|49)?m/g, reset =>
 		reset === "\x1b[39m" ? `${reset}${fg}` : reset === "\x1b[49m" ? `${reset}${bg}` : `${reset}${bg}${fg}`,
 	);
@@ -103,6 +99,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 	if (top !== undefined) rows.push(top);
 	let cursor: Cell | undefined;
 	const fieldRows = block.rows.length > 0 ? block.rows : [""];
+	const imeSafeCursorTail = term.imeSafeCursor === true && shape.sideBorders;
 	for (let i = 0; i < fieldRows.length; i++) {
 		const imeSafeCursorTail = term.imeSafeCursorTail && shape.sideBorders && block.cursor?.row === i && i === fieldRows.length - 1;
 		let prompt = i === 0 ? gutter : " ".repeat(gutterWidth);
@@ -116,25 +113,35 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		}
 		const text = imeSafeCursorTail ? truncate(fieldRows[i]!, block.cursor!.col, "") : fieldRows[i]!;
 		const width = visibleWidth(text);
-		if (block.cursor?.row === i) cursor = { row: rows.length, col: side + gutterWidth + block.cursor.col };
-		rows.push(
-			...shape.row({
-				...chrome,
-				...(imeSafeCursorTail ? { imeSafeCursorTail } : {}),
-				text,
-				pad: " ".repeat(Math.max(0, contentWidth - width)),
-				gutter: prompt,
-				first: i === 0,
-				last: i === fieldRows.length - 1,
-				overflow: Math.max(0, width - contentWidth),
-			}),
-		);
+		const rendered = shape.row({
+			...chrome,
+			text,
+			pad: " ".repeat(Math.max(0, contentWidth - width)),
+			gutter: i === 0 ? gutter : " ".repeat(gutterWidth),
+			first: i === 0,
+			last: i === fieldRows.length - 1,
+			imeSafeCursorTail: i === fieldRows.length - 1 && imeSafeCursorTail,
+			overflow: Math.max(0, width - contentWidth),
+		});
+		const textFirst = Array.isArray(rendered);
+		if (block.cursor?.row === i) {
+			cursor = {
+				row: rows.length + (textFirst ? 0 : rendered.textRow),
+				col: side + gutterWidth + block.cursor.col,
+			};
+		}
+		rows.push(...(textFirst ? rendered : rendered.rows));
 	}
 	const bottom = shape.bottom?.(chrome);
 	if (bottom !== undefined) rows.push(bottom);
 
 	// The popup covers the transcript above the composer rather than taking room from it.
-	const popup = node.children().find(child => child.kind === "overlay");
+	const popup = node.children().find(child => {
+		if (child.kind === "overlay") return true;
+		if (child.kind !== "picker") return false;
+		const childProps = child.props();
+		return "modal" in childProps && childProps.modal === false;
+	});
 	const covering = popup ? cx.paint(popup, cx.width).rows : [];
 	rows.push(...covering);
 	return {

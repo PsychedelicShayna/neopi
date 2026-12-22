@@ -11,7 +11,7 @@ import { controlHostFor } from "../control/host";
 import { controlSessionsDir } from "../control/registry";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
-import { scopeEnvCommand } from "../subprocess/terminal-launch";
+import { scopeEnvCommand } from "../subprocess/terminal-launch/scope-env";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { cfgMonitorIncludeAdvisors, readMonitorLayout } from "./settings";
 import { TmuxMonitorError, TmuxMonitorManager, type TmuxMonitorStatus } from "./tmux-manager";

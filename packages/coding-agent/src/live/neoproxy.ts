@@ -17,7 +17,7 @@ export interface NeoProxyLiveEndpoint {
 
 /** Resolve only stored, origin-bound credentials; model discovery cannot establish a Live grant. */
 export async function resolveNeoProxyLiveEndpoint(
-	registry: Pick<ModelRegistry, "getConfigFile">,
+	registry: Pick<ModelRegistry, "modelsConfigPath">,
 	auth: AuthStorage,
 	signal: AbortSignal | undefined,
 	canUse: () => boolean,
@@ -25,7 +25,7 @@ export async function resolveNeoProxyLiveEndpoint(
 	signal?.throwIfAborted();
 	const keys = auth.credentials.list(NEOPROXY_PROVIDER_ID);
 	if (keys.length === 0) return undefined;
-	const loaded = ModelsConfigFile.relocate(registry.getConfigFile()).tryLoad(true);
+	const loaded = ModelsConfigFile.relocate(registry.modelsConfigPath()).tryLoad(true);
 	const baseUrl = loaded.status === "error" ? undefined : loaded.value?.providers?.[NEOPROXY_PROVIDER_ID]?.baseUrl;
 	if (!baseUrl) return undefined;
 	const target = URL.parse(baseUrl);

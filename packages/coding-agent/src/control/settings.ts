@@ -2,8 +2,8 @@
  * Control-socket settings (issue #171).
  *
  * `control.enabled` publishes the socket. `control.approvals` (default off)
- * lets a control connection settle tool approvals; the pane's human owns them
- * otherwise. `control.secretInput` (default off) gates secret login prompts.
+ * lets a control connection answer a mounted approval once by id. The pane owns
+ * the approval handler. `control.secretInput` (default off) gates secret login prompts.
  */
 import { register } from "../config/registry";
 
@@ -30,7 +30,7 @@ export const cfgControlApprovals = register({
 		group: "Control",
 		label: "Control approvals",
 		description:
-			"Let control clients answer tool approvals, register an approval handler, or edit protected settings, including control.secretInput. Does not change auto-approval rules.",
+			"Let control clients answer individual tool approvals by dialog ID or edit protected settings, including control.secretInput. Does not change auto-approval rules.",
 	},
 });
 

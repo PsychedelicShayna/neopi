@@ -1,12 +1,10 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { Settings } from "../src/config/settings";
 import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../src/extensibility/extensions";
-
 import type { ToolSession } from "../src/tools";
-import { AskTool, type AskToolInput } from "../src/tools/ask";
+import { AskTool } from "../src/tools/ask";
 import { HookSelector } from "../src/ui/overlays/pickers/hook-selector";
 import { mountLayer } from "./helpers/layer-terminal";
 
@@ -17,14 +15,11 @@ type AskSelect = (
 	dialogOptions?: ExtensionUIDialogOptions,
 ) => Promise<string | undefined>;
 
-const DB_QUESTIONS: AskToolInput["questions"] = [
-	{
-		id: "db",
-		question: "Which database?",
-		options: [{ label: "SQLite" }, { label: "Postgres" }],
-		recommended: 1,
-	},
-];
+const DB_FORM = `<form>
+  <p>Which database?</p>
+  <label><input type="radio" name="db" value="sqlite"> SQLite</label>
+  <label><input type="radio" name="db" value="postgres" checked> Postgres</label>
+</form>`;
 
 async function drainMicrotasks(): Promise<void> {
 	await Promise.resolve();
@@ -53,10 +48,10 @@ function selectContext(select: AskSelect, extra: Record<string, unknown> = {}) {
 	return { context, abort };
 }
 
-function runAsk(questions: AskToolInput["questions"], context: AgentToolContext) {
+function runAsk(html: string, context: AgentToolContext) {
 	const outcome: { result?: AskExecutionResult; rejection?: unknown } = {};
 	void createAskTool()
-		.execute("ask-timeout", { questions }, undefined, undefined, context)
+		.execute("ask-timeout", { html }, undefined, undefined, context)
 		.then(
 			value => {
 				outcome.result = value;
@@ -74,109 +69,51 @@ describe("AskTool timeout", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("submits the recommended option when the selector does not settle", async () => {
-		vi.useFakeTimers();
-		const select = vi.fn<AskSelect>(() => Promise.withResolvers<string | undefined>().promise);
-		const { context, abort } = selectContext(select);
-		const outcome = runAsk(DB_QUESTIONS, context);
+	beforeEach(() => vi.useFakeTimers());
 
+	it.each(["automatic", "reset", "queued"] as const)("submits the fallback from a %s countdown", async mode => {
+		let controls: ExtensionUIDialogOptions | undefined;
+		const { context, abort } = selectContext(
+			(_title, _options, options) => {
+				controls = options;
+				if (mode === "reset") options?.onTimeoutStart?.();
+				return Promise.withResolvers<string | undefined>().promise;
+			},
+			{ timeoutStartsOnPresentation: mode === "queued" },
+		);
+		const outcome = runAsk(DB_FORM, context);
 		await drainMicrotasks();
-		vi.advanceTimersByTime(10);
+		if (mode === "reset") {
+			vi.advanceTimersByTime(9);
+			controls?.onTimeoutReset?.();
+			vi.advanceTimersByTime(9);
+		} else if (mode === "queued") {
+			vi.advanceTimersByTime(10);
+		}
 		await drainMicrotasks();
-
+		expect(outcome.result).toBeUndefined();
+		if (mode === "queued") controls?.onTimeoutStart?.();
+		vi.advanceTimersByTime(mode === "reset" ? 1 : 10);
+		await drainMicrotasks();
 		expect(outcome.rejection).toBeUndefined();
-		expect(outcome.result?.details?.selectedOptions).toEqual(["Postgres"]);
-		expect(outcome.result?.details?.timedOut).toBe(true);
+		expect(outcome.result?.details).toMatchObject({
+			answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
+			timedOut: true,
+		});
 		expect(abort).not.toHaveBeenCalled();
 	});
 
-	it("honors selector timeout resets before using the fallback timeout", async () => {
-		vi.useFakeTimers();
-		let selector: ReturnType<typeof mountLayer> | undefined;
-		const select = vi.fn<AskSelect>(
-			(title, options, dialogOptions) =>
-				new Promise(resolve => {
-					selector = mountLayer(() => HookSelector({
-						title, options, onSelect: resolve, onCancel: () => resolve(undefined),
-						timeout: dialogOptions?.timeout,
-						onTimeout: dialogOptions?.onTimeout,
-						onTimeoutStart: dialogOptions?.onTimeoutStart,
-						onTimeoutReset: dialogOptions?.onTimeoutReset,
-					}));
-				}),
-		);
-		const { context, abort } = selectContext(select);
-		const outcome = runAsk(DB_QUESTIONS, context);
-
-		try {
-			await drainMicrotasks();
-			if (!selector) throw new Error("Ask did not present its selector");
-
-			vi.advanceTimersByTime(9);
-			selector.handleInput("j");
-			vi.advanceTimersByTime(9);
-			await drainMicrotasks();
-			expect(outcome.result).toBeUndefined();
-
-			vi.advanceTimersByTime(1);
-			await drainMicrotasks();
-			expect(outcome.rejection).toBeUndefined();
-			expect(outcome.result?.details?.selectedOptions).toEqual(["Postgres"]);
-			expect(outcome.result?.details?.timedOut).toBe(true);
-			expect(abort).not.toHaveBeenCalled();
-		} finally {
-			selector?.dispose();
-		}
-	});
-
-	it("does not run the fallback timeout while the selector is queued", async () => {
-		vi.useFakeTimers();
-		let startTimeout: (() => void) | undefined;
-		const select = vi.fn<AskSelect>((_title, _options, dialogOptions) => {
-			startTimeout = dialogOptions?.onTimeoutStart;
+	it("keeps answered fields and defaults the rest when a later field times out", async () => {
+		const select = vi.fn<AskSelect>(async (title, _options, dialogOptions) => {
+			if (title === "Which database?") return "SQLite";
+			dialogOptions?.onTimeoutStart?.();
 			return Promise.withResolvers<string | undefined>().promise;
 		});
-		const { context, abort } = selectContext(select, { timeoutStartsOnPresentation: true });
-		const outcome = runAsk(DB_QUESTIONS, context);
-
-		await drainMicrotasks();
-		expect(startTimeout).toBeDefined();
-
-		vi.advanceTimersByTime(10);
-		await drainMicrotasks();
-
-		expect(outcome.result).toBeUndefined();
-
-		startTimeout?.();
-		vi.advanceTimersByTime(10);
-		await drainMicrotasks();
-
-		expect(outcome.rejection).toBeUndefined();
-		expect(outcome.result?.details?.timedOut).toBe(true);
-		expect(abort).not.toHaveBeenCalled();
-	});
-
-	it("keeps an answered question when a later question times out", async () => {
-		vi.useFakeTimers();
-		const select = vi
-			.fn<AskSelect>((_title, _options, dialogOptions) => {
-				dialogOptions?.onTimeoutStart?.();
-				return Promise.withResolvers<string | undefined>().promise;
-			})
-			.mockImplementationOnce(async () => "SQLite");
 		const { context, abort } = selectContext(select);
-		const outcome = runAsk(
-			[
-				...DB_QUESTIONS,
-				{
-					id: "auth",
-					question: "Which auth?",
-					options: [{ label: "JWT" }, { label: "OAuth" }],
-					recommended: 0,
-				},
-			],
-			context,
-		);
+		const tail = `<p>Which auth?</p>
+  <label><input type="radio" name="auth" value="jwt" checked> JWT</label>
+  <label>Notes <textarea name="notes">none</textarea></label>`;
+		const outcome = runAsk(DB_FORM.replace("</form>", `${tail}</form>`), context);
 
 		await drainMicrotasks();
 		await drainMicrotasks();
@@ -185,21 +122,20 @@ describe("AskTool timeout", () => {
 		await drainMicrotasks();
 
 		expect(outcome.rejection).toBeUndefined();
-		expect(
-			outcome.result?.details?.results?.map(({ id, selectedOptions, timedOut }) => ({
-				id,
-				selectedOptions,
-				timedOut,
-			})),
-		).toEqual([
-			{ id: "db", selectedOptions: ["SQLite"], timedOut: undefined },
-			{ id: "auth", selectedOptions: ["JWT"], timedOut: true },
-		]);
+		expect(select).toHaveBeenCalledTimes(2);
+		expect(outcome.result?.content[0]).toEqual({
+			type: "text",
+			text: `No answer before the timeout; submitted the form's current values:\n${JSON.stringify(
+				{ db: "sqlite", auth: "jwt", notes: "none" },
+				null,
+				2,
+			)}`,
+		});
+		expect(outcome.result?.details?.timedOut).toBe(true);
 		expect(abort).not.toHaveBeenCalled();
 	});
 
 	it("notifies callers when the selector countdown starts and resets", () => {
-		vi.useFakeTimers();
 		const onTimeoutStart = vi.fn();
 		const onTimeoutReset = vi.fn();
 		const selector = mountLayer(() =>
@@ -220,13 +156,4 @@ describe("AskTool timeout", () => {
 		expect(onTimeoutReset).toHaveBeenCalledTimes(1);
 		selector.dispose();
 	});
-});
-
-let previousVimMode: boolean;
-beforeEach(() => {
-	previousVimMode = getMenuSearchVimMode();
-	setMenuSearchVimMode(true);
-});
-afterEach(() => {
-	setMenuSearchVimMode(previousVimMode);
 });

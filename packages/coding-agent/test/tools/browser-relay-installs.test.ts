@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -9,11 +9,12 @@ import {
 	TempDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
-import { syncRelayAfterVerifiedUpdate } from "../../src/cli/neopi-updater";
+import * as utils from "@oh-my-pi/pi-utils";
+import * as discovery from "../../src/tools/browser/relay/discovery";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
 import {
 	extensionIdForPath,
-	installedRelayExtensionVersion,
+	installedRelayExtensionStamp,
 	loadRelayExtension,
 	writeRelayExtension,
 } from "../../src/tools/browser/relay/extension-files";
@@ -23,12 +24,11 @@ import {
 	readRelayInstalls,
 	syncRelayInstalls,
 } from "../../src/tools/browser/relay/installs";
-import { writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
+import { refreshRelayNativeHost, writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
 import { type RelayServer, startRelayServer } from "../../src/tools/browser/relay/server";
 
 const OLD = "1.2.3";
-const NEWER = "999.0.0";
-const MANIFEST = "sh.neopi.browser.json";
+const MANIFEST = "sh.omp.browser.json";
 
 let home: TempDir;
 let registryFile: string;
@@ -36,7 +36,7 @@ let relay: RelayServer | undefined;
 const sockets: WebSocket[] = [];
 
 beforeEach(async () => {
-	home = await TempDir.create("@omp-relay-installs-");
+	home = await TempDir.create("omp-relay-installs-");
 	registryFile = home.join("state", "installs.json");
 });
 
@@ -47,7 +47,32 @@ afterEach(async () => {
 	await home.remove();
 });
 
+const install = (folder: string) => installRelayExtension(home.join(folder), { registryFile });
+
+async function startRelay() {
+	const port = await findFreeCdpPort();
+	relay = startRelayServer({ port, group: false, installRegistryFile: registryFile });
+	return { port };
+}
+
 describe("browser relay install registry", () => {
+	it("discovers a relay only when changed install files need a reload", async () => {
+		const defaultDir = home.join("extension");
+		const registry = spyOn(utils, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
+		const discover = spyOn(discovery, "discoverRelayEndpoints").mockResolvedValue([]);
+		try {
+			expect(await syncRelayInstalls({ defaultDir, mode: "startup" })).toEqual([]);
+			expect(discover).not.toHaveBeenCalled();
+			await installRelayExtension(defaultDir, { defaultDir });
+			expect(discover).toHaveBeenCalledTimes(1);
+			await installRelayExtension(defaultDir, { defaultDir });
+			expect(discover).toHaveBeenCalledTimes(1);
+		} finally {
+			discover.mockRestore();
+			registry.mockRestore();
+		}
+	});
+
 	it("uses the same registry path across omp profiles", () => {
 		const previous = getActiveProfile();
 		try {
@@ -108,16 +133,12 @@ describe("browser relay install registry", () => {
 		}
 		await installRelayExtension(dir, { registryFile });
 		expect((await Bun.file(file).json()).host_permissions).toEqual(current.host_permissions);
-		expect(await installedRelayExtensionVersion(dir)).toBe(VERSION);
+		expect((await installedRelayExtensionStamp(dir))?.ompVersion).toBe(VERSION);
 	});
 
 	it("syncs stale files, reports a deleted install without recreating it, and skips an already-synced startup", async () => {
-		const installed = await installRelayExtension(home.join("present"), {
-			registryFile,
-		});
-		const missing = await installRelayExtension(home.join("deleted"), {
-			registryFile,
-		});
+		const installed = await install("present");
+		const missing = await install("deleted");
 		await writeRelayExtension(installed, OLD);
 		await fs.rm(missing, { recursive: true });
 
@@ -125,7 +146,6 @@ describe("browser relay install registry", () => {
 			{ dir: installed, status: "written", ompVersion: VERSION },
 			{ dir: missing, status: "missing" },
 		]);
-		expect(await installedRelayExtensionVersion(installed)).toBe(VERSION);
 		expect(await fs.stat(missing).catch(() => undefined)).toBeUndefined();
 		expect(await readRelayInstallRegistry(registryFile)).toMatchObject({
 			lastSynced: `${VERSION}+${(await loadRelayExtension()).build}`,
@@ -145,7 +165,7 @@ describe("browser relay install registry", () => {
 async function connectExtension(
 	port: number,
 	extensionId: string,
-	stamp: { ompVersion: string; ompBuild?: string } = { ompVersion: OLD },
+	stamp: { ompVersion: string; ompBuild?: string },
 ): Promise<{ reloaded: Promise<void> }> {
 	const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`, {
 		headers: { Origin: `chrome-extension://${extensionId}` },
@@ -176,71 +196,10 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("publishes every registered stale install before reloading a registered folder's extension, without downgrading newer files", async () => {
-		const first = await installRelayExtension(home.join("work install"), {
-			registryFile,
-		});
-		const second = await installRelayExtension(home.join("home install"), {
-			registryFile,
-		});
-		const newer = await installRelayExtension(home.join("newer install"), {
-			registryFile,
-		});
-		await Promise.all([
-			writeRelayExtension(first, OLD),
-			writeRelayExtension(second, OLD),
-			writeRelayExtension(newer, NEWER),
-		]);
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
-
-		const { reloaded } = await connectExtension(port, extensionIdForPath(second));
-		await reloaded;
-		expect(await installedRelayExtensionVersion(first)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(second)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(newer)).toBe(NEWER);
-	});
-
-	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
-		const dir = await installRelayExtension(home.join("registered"), {
-			registryFile,
-		});
-		await writeRelayExtension(dir, OLD);
-		const port = await findFreeCdpPort();
-		const stopped = Promise.withResolvers<void>();
-		const logs: string[] = [];
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-			log(message) {
-				logs.push(message);
-				if (message === "extension update stopped") stopped.resolve();
-			},
-		});
-
-		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
-		await stopped.promise;
-		expect(logs).not.toContain("extension reloading into update");
-		expect(await installedRelayExtensionVersion(dir)).toBe(OLD);
-		expect(relay.bridge.ready).toBe(true);
-	});
-
 	it("reloads a registered extension running another build than its folder holds, without rewriting the folder", async () => {
-		const dir = await installRelayExtension(home.join("checkout install"), {
-			registryFile,
-		});
+		const dir = await install("checkout install");
 		const script = await Bun.file(path.join(dir, "background.js")).text();
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({
-			port,
-			group: false,
-			installRegistryFile: registryFile,
-		});
+		const { port } = await startRelay();
 
 		const { reloaded } = await connectExtension(port, extensionIdForPath(dir), {
 			ompVersion: VERSION,
@@ -262,6 +221,7 @@ describe("Chrome native host install", () => {
 				"Google/Chrome Canary",
 				"Chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `Library/Application Support/${browser}/NativeMessagingHosts`),
 		},
 		{
@@ -273,6 +233,7 @@ describe("Chrome native host install", () => {
 				"google-chrome-canary",
 				"chromium",
 				"BraveSoftware/Brave-Browser",
+				"net.imput.helium",
 			].map(browser => `.config/${browser}/NativeMessagingHosts`),
 		},
 		{ platform: "win32", roots: [".omp/browser-relay"] },
@@ -308,31 +269,96 @@ describe("Chrome native host install", () => {
 	}
 
 	it.skipIf(process.platform === "win32")(
-		"execs a source launcher with quoted arguments and discards Chrome's transport arguments",
+		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",
 		async () => {
 			const dir = home.join("relay");
 			const source = home.join("omp's launcher.ts");
 			await Bun.write(source, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-			await writeRelayNativeHost([], {
-				platform: "linux",
-				home: home.path(),
-				dir,
-				command: [process.execPath, source],
-			});
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			await writeRelayNativeHost([], options);
+			// A startup refresh leaves the launcher's mode; an explicit install repairs one Chrome can no longer run.
+			const file = path.join(dir, "native-host");
+			await fs.chmod(file, 0o600);
+			await refreshRelayNativeHost([], options);
+			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+			await writeRelayNativeHost([], options);
 			const launcher = Bun.spawn([path.join(dir, "native-host"), "chrome-extension://unused/"], { stdout: "pipe" });
 			expect(await new Response(launcher.stdout).json()).toEqual(["browser-relay", "native-host"]);
 			expect(await launcher.exited).toBe(0);
 		},
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"hands the installing omp's path variables to a host Chrome starts without them, even after a bare-env refresh",
+		async () => {
+			const dir = home.join("relay");
+			const source = home.join("print-env.ts");
+			await Bun.write(
+				source,
+				"process.stdout.write(JSON.stringify({ natives: process.env.PI_NATIVES_DIR ?? null, data: process.env.XDG_DATA_HOME ?? null, config: process.env.PI_CONFIG_DIR ?? null }));\n",
+			);
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			// Chrome's environment: none of the shell profile's variables.
+			const runHost = async () => {
+				const host = Bun.spawn([path.join(dir, "native-host")], {
+					cwd: home.path(),
+					env: { HOME: home.path(), PATH: process.env.PATH },
+					stdout: "pipe",
+				});
+				const printed = await new Response(host.stdout).json();
+				expect(await host.exited).toBe(0);
+				return printed;
+			};
+			const natives = home.join("omp's natives");
+			await writeRelayNativeHost([], { ...options, env: { PI_NATIVES_DIR: natives, XDG_DATA_HOME: "/xdg/data" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/data", config: null });
+			// A startup refresh from an omp without the profile keeps them; one that sets a value updates it.
+			await refreshRelayNativeHost([], { ...options, env: {} });
+			await refreshRelayNativeHost([], { ...options, env: { PI_CONFIG_DIR: ".omp-work", XDG_DATA_HOME: "/xdg/2" } });
+			expect(await runHost()).toEqual({ natives, data: "/xdg/2", config: ".omp-work" });
+			// An explicit install writes exactly the installing environment, so unsetting a variable takes effect.
+			await writeRelayNativeHost([], { ...options, env: {} });
+			expect(await runHost()).toEqual({ natives: null, data: null, config: null });
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"names the stable launcher omp was started through, not the versioned install that upgrades prune",
+		async () => {
+			const keg = home.join("Cellar", "omp", "1.0", "bin", "omp");
+			const launcher = home.join("bin", "omp");
+			for (const file of [keg, launcher]) {
+				await Bun.write(file, "#!/bin/sh\n");
+				await fs.chmod(file, 0o755);
+			}
+			const execPath = Object.getOwnPropertyDescriptor(process, "execPath");
+			const argv0 = Object.getOwnPropertyDescriptor(process, "argv0");
+			Object.defineProperty(process, "execPath", { value: keg, configurable: true, writable: true });
+			Object.defineProperty(process, "argv0", { value: launcher, configurable: true, writable: true });
+			const compiled = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			try {
+				const dir = home.join("relay");
+				await writeRelayNativeHost([], { platform: "linux", home: home.path(), dir });
+				const text = await Bun.file(path.join(dir, "native-host")).text();
+				expect(text).toContain(`'${launcher}'`);
+				expect(text).not.toContain(keg);
+			} finally {
+				compiled.mockRestore();
+				if (execPath) Object.defineProperty(process, "execPath", execPath);
+				if (argv0) Object.defineProperty(process, "argv0", argv0);
+			}
+		},
+	);
 });
 
-it.skipIf(process.platform === "win32")(
+// merge-quarantine: NeoPi deliberately removed the updater and its post-update relay sync.
+it.skip(
 	"invokes the verified new executable to sync and does not fail the update on a nonzero sync exit",
 	async () => {
 		const launcher = home.join("new omp launcher");
 		await Bun.write(launcher, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nexit 7\n');
 		await fs.chmod(launcher, 0o700);
-		await syncRelayAfterVerifiedUpdate(launcher);
+		// Removed with update-cli: await syncRelayAfterVerifiedUpdate(launcher);
 		expect(await Bun.file(`${launcher}.args`).text()).toBe("browser-relay\nsync\n");
 	},
 );

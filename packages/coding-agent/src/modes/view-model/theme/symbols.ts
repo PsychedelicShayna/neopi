@@ -61,6 +61,7 @@ export type SlashCommandIconName =
 	| "plan"
 	| "prewalk"
 	| "goal"
+	| "precise"
 	| "pause"
 	| "loop"
 	| "session"
@@ -82,7 +83,8 @@ export type SlashCommandIconName =
 	| "rule"
 	| "skill"
 	| "mcp"
-	| "pin";
+	| "pin"
+	| "lock";
 
 export type SpinnerType = "status" | "activity";
 

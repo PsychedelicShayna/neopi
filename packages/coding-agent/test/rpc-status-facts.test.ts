@@ -15,8 +15,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { countBackgroundJobsOutsideBadge } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
-import { ActiveTimeMeter } from "@oh-my-pi/pi-tui/status-line/active-time-meter";
+import { countBackgroundJobsOutsideBadge } from "../src/modes/view-model/overlays/running-subagent-badge";
+import { ActiveTimeMeter } from "../src/modes/view-model/status-line/active-time-meter";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 describe("ActiveTimeMeter", () => {

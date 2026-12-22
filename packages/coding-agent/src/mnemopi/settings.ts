@@ -277,6 +277,14 @@ export const cfgMnemopiEmbeddingInputType = register({
 	},
 });
 
+export const cfgMnemopiDenseMinCosine = register({
+	id: "mnemopi.denseMinCosine",
+	type: "number",
+	default: undefined,
+	// Undefined leaves the dense-cosine floor to Mnemopi's family default.
+	env: { name: "MNEMOPI_DENSE_MIN_COSINE", fallback: "blank" },
+});
+
 export const cfgMnemopiLlmMode = register({
 	id: "mnemopi.llmMode",
 	type: "enum",
@@ -287,7 +295,7 @@ export const cfgMnemopiLlmMode = register({
 		group: "Mnemopi",
 		label: "Mnemopi LLM Mode",
 		description:
-			"None skips LLM extraction and summaries. Memory role uses memory, usually with tiny or smol as fallbacks. Remote can send memory text to the configured endpoint.",
+			"Use no LLM, an online model (the MEMORY role from /models, else TINY, else @smol), or a remote OpenAI-compatible endpoint",
 		condition: "mnemopiActive",
 		options: [
 			{
@@ -297,8 +305,8 @@ export const cfgMnemopiLlmMode = register({
 			},
 			{
 				value: "smol",
-				label: "Memory role",
-				description: "Use the memory role. It can select a local or hosted model.",
+				label: "Online (memory role)",
+				description: "Use an online model (the MEMORY role from /models, else TINY, else @smol)",
 			},
 			{ value: "remote", label: "Remote", description: "Use the configured LLM endpoint or MNEMOPI_LLM_BASE_URL." },
 		],

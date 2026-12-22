@@ -1,4 +1,3 @@
-import { interpolate } from "./i18n";
 /**
  * Guest-side session replica for the collab web client.
  *
@@ -19,6 +18,7 @@ import type {
 	AssistantMessage,
 	CollabUiRequest,
 	CollabUiResponseValue,
+	CompactionEntry,
 	HostFrame,
 	ImageContent,
 	SessionEntry,
@@ -28,8 +28,14 @@ import type {
 	SubagentProgressPayload,
 } from "@oh-my-pi/pi-wire";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import {
+	IDLE_COMPACTION_MARKER_MESSAGE_TYPE,
+	type IdleCompactionMarkerInfo,
+	isIdleCompactionMarkerInfo,
+} from "../../../coding-agent/src/session/compaction/labels";
 import { importRoomKey } from "./codec";
-import { COLLAB_PROTO, encodeBase64Url, requireGuestLink } from "./link";
+import { compactionNotice } from "./compaction";
+import { COLLAB_PROTO, encodeBase64Url, parseCollabLink } from "./link";
 import { CollabSocket } from "./socket";
 
 export type ConnectionPhase = "connecting" | "waiting" | "live" | "reconnecting" | "ended";
@@ -47,8 +53,9 @@ export interface Notice {
 	id: number;
 	level: "info" | "warning" | "error";
 	message: string;
-	localization?: { key: string; english: string; values?: Readonly<Record<string, string | number>> };
 	at: number;
+	/** Lets progress indicators track a pass independently of its displayed method or outcome. */
+	compaction?: "running" | "ended";
 }
 
 export interface GuestSnapshot {
@@ -160,6 +167,8 @@ export class GuestClient {
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
 	#notices: readonly Notice[] = [];
+	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
+	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
 	#snapshot: GuestSnapshot;
 	/**
 	 * Published entries array, cached across commits: rebuilt only when
@@ -174,7 +183,8 @@ export class GuestClient {
 
 	/** @throws Error when the link does not parse. */
 	constructor(link: string, displayName: string) {
-		const parsed = requireGuestLink(link);
+		const parsed = parseCollabLink(link);
+		if ("error" in parsed) throw new Error(parsed.error);
 		this.#name = displayName;
 		this.#writeToken = parsed.writeToken ? encodeBase64Url(parsed.writeToken) : undefined;
 		this.#socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: importRoomKey(parsed.key) });
@@ -390,9 +400,7 @@ export class GuestClient {
 				else this.#end(reason);
 				return;
 			}
-			this.#pushLocalizedNotice("error", "viewer.toasts.failed_frame", "failed to apply {type} frame", {
-				type: frame.t,
-			});
+			this.#pushNotice("error", `failed to apply ${frame.t} frame`);
 			this.#commit();
 		}
 	}
@@ -424,6 +432,7 @@ export class GuestClient {
 				this.#lifecycle = new Map();
 				this.#unlistedBusIds.clear();
 				this.#working = working;
+				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
@@ -460,6 +469,18 @@ export class GuestClient {
 				break;
 			}
 			case "entry":
+				if (this.#compactionRecord !== undefined) {
+					const entry = frame.entry;
+					if (entry.type === "compaction") this.#compactionRecord = entry;
+					else if (
+						entry.type === "custom_message" &&
+						entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE &&
+						entry.display &&
+						isIdleCompactionMarkerInfo(entry.details)
+					) {
+						this.#compactionRecord = entry.details;
+					}
+				}
 				// The committed row supersedes the finished stream ghost, even when
 				// the row is buffered behind an in-flight snapshot.
 				if (this.#streamDone && frame.entry.type === "message" && frame.entry.message.role === "assistant") {
@@ -649,57 +670,26 @@ export class GuestClient {
 				this.#pushNotice(event.level, event.message);
 				break;
 			case "auto_retry_start":
-				this.#pushLocalizedNotice("info", "viewer.toasts.retry", "retry {attempt}/{max}: {error}", {
-					attempt: event.attempt,
-					max: event.maxAttempts,
-					error: event.errorMessage,
-				});
+				this.#pushNotice("info", `retry ${event.attempt}/${event.maxAttempts}: ${event.errorMessage}`);
 				break;
 			case "auto_retry_end":
-				if (!event.success) {
-					if (event.finalError !== undefined) this.#pushNotice("error", event.finalError);
-					else this.#pushLocalizedNotice("error", "viewer.toasts.retry_failed", "retry failed");
-				}
+				if (!event.success) this.#pushNotice("error", event.finalError ?? "retry failed");
 				break;
 			case "auto_compaction_start":
-				this.#pushLocalizedNotice("info", "viewer.toasts.compacting", "compacting context ({reason})", {
-					reason: event.reason,
-				});
+			case "auto_compaction_end": {
+				const notice = compactionNotice(event, this.#compactionRecord ?? undefined);
+				this.#compactionRecord = event.type === "auto_compaction_start" ? null : undefined;
+				this.#pushNotice(notice.level, notice.message, notice.compaction);
 				break;
-			case "auto_compaction_end":
-				if (!event.skipped) {
-					if (event.aborted)
-						this.#pushLocalizedNotice("info", "viewer.toasts.compaction_aborted", "compaction aborted");
-					else if (event.errorMessage)
-						this.#pushLocalizedNotice("info", "viewer.toasts.compaction_failed", "compaction failed: {error}", {
-							error: event.errorMessage,
-						});
-					else this.#pushLocalizedNotice("info", "viewer.toasts.compaction_done", "context compacted");
-				}
-				break;
+			}
 			default:
 				// turn_start/turn_end/thinking_level_changed/unknown — ignore
 				break;
 		}
 	}
 
-	#pushLocalizedNotice(
-		level: Notice["level"],
-		key: string,
-		english: string,
-		values?: Readonly<Record<string, string | number>>,
-	): void {
-		this.#pushNotice(level, interpolate(english, values), { key, english, values });
-	}
-
-	#pushNotice(level: Notice["level"], message: string, localization?: Notice["localization"]): void {
-		const notice: Notice = {
-			id: ++this.#noticeSeq,
-			level,
-			message,
-			at: Date.now(),
-			...(localization ? { localization } : {}),
-		};
+	#pushNotice(level: Notice["level"], message: string, compaction?: Notice["compaction"]): void {
+		const notice: Notice = { id: ++this.#noticeSeq, level, message, at: Date.now(), compaction };
 		const next = [...this.#notices, notice];
 		if (next.length > MAX_NOTICES) next.splice(0, next.length - MAX_NOTICES);
 		this.#notices = next;

@@ -9,10 +9,10 @@ import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/ter
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
-import { bindingGlyph, boxRows, findNode, keyGlyph, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
-import { appApproveKeys, appInterruptKeys, appToolsExpandKeys } from "../../../config/keybindings/matchers";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { canonicalKeyId } from "../../../config/keybindings/key-id";
+import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
+import { findNode } from "../../node-tree";
+import { appApproveKeys } from "../../../config/keybindings/matchers";
+import { expandKeyLabel } from "../../keys/hints";
 
 const DETAIL_ROWS = 8;
 
@@ -20,12 +20,14 @@ interface ApprovalTerm {
 	readonly title: string;
 	readonly drafting: boolean;
 	readonly draftHost: boolean;
+	/** Only a click, the approve keys and cancel answer; Enter never sends the draft. */
+	readonly strict: boolean;
 	readonly expandable: boolean;
 	readonly expanded: boolean;
 	readonly offset: number;
 }
 
-defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
+defineRolePainter("col", "omp.approval", (node, cx): Block => {
 	const theme = cx.theme;
 	if (cx.width < 8) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
@@ -59,34 +61,43 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		const props = propsOf<TspItemProps & { tone?: string }>(choice);
 		let label = plainText(props.label);
 		const id = choice.key();
-		if (id === "deny" && term.drafting) label = t("tui.approval.deny_send");
+		if (id === "deny" && term.drafting && !term.strict) label = "Deny and send message";
 		if (id === selected)
-			content.push(theme.style("strong", theme.fg(props.tone === "error" ? "error" : "accent", `❯ ${label}`)));
+			content.push(
+				theme.style(
+					"strong",
+					theme.fg(props.tone === "error" ? "error" : "accent", `${theme.symbols.symbol("nav.cursor")} ${label}`),
+				),
+			);
 		else content.push(`  ${label}`);
 	}
-	const keys = (ids: readonly string[]) => ids.map(key => keyGlyph(canonicalKeyId(key))).join("/");
-	const hints = [term.drafting
-		? `${bindingGlyph("tui.input.submit", "enter")} ${t("tui.approval.hint.deny_send")}`
-		: t("overlays.approval_dialog.choose_select_hint", {
-			editorKeys: selectNavGlyphs(), editorKey: bindingGlyph("tui.select.confirm", "enter"),
-		}),
-		`${keys(appApproveKeys())} ${t("tui.approval.hint.approve")}`,
-	];
-	const deny = keys(appInterruptKeys());
-	if (deny) hints.push(`${deny} ${t("tui.approval.hint.deny")}`);
-	if (term.expandable) hints.push(`${keys(appToolsExpandKeys())} ${t(term.expanded ? "tui.approval.hint.less" : "tui.approval.hint.details")}`);
-	let footer = hints.join(" · ");
+	const approve = `${keyLabels(theme, appApproveKeys())} approve`;
+	const deny = `${bindingGlyph("tui.select.cancel", "escape", theme)} deny`;
+	// Strict: Enter and the arrows answer nothing, so only the approve and deny keys are hinted.
+	const hints = term.strict
+		? [approve, deny]
+		: term.drafting
+			? [`${bindingGlyph("tui.input.submit", "enter", theme)} deny and send`, approve, deny]
+			: [
+					`${selectNavGlyphs(theme)} choose`,
+					`${bindingGlyph("tui.select.confirm", "enter", theme)} select`,
+					approve,
+					deny,
+				];
+	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
+	// A draft holds the keys: no scrolling, and typing already steers.
 	if (!term.drafting) {
-		if (lines.length > DETAIL_ROWS) footer += t("overlays.approval_dialog.scroll_hint", {
-			editorKeys: `${bindingGlyph("tui.select.pageUp", "pageUp")}/${bindingGlyph("tui.select.pageDown", "pageDown")}`,
-		});
-		if (term.draftHost) footer += t("overlays.approval_dialog.deny_steer_hint");
+		if (lines.length > DETAIL_ROWS)
+			hints.push(
+				`${bindingGlyph("tui.select.pageUp", "pageUp", theme)}/${bindingGlyph("tui.select.pageDown", "pageDown", theme)} scroll`,
+			);
+		if (term.draftHost && !term.strict) hints.push("type to deny and steer");
 	}
 	const box = theme.symbols.box;
 	const rows = boxRows(
 		theme,
 		term.title ?? "",
-		[...content, "\u0000", truncate(theme.fg("dim", footer), inner, theme.symbols.ellipsis)],
+		[...content, "\u0000", truncate(theme.fg("dim", hints.join(" · ")), inner, theme.symbols.ellipsis)],
 		cx.width,
 	);
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));

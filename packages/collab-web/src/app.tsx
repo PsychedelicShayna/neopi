@@ -1,4 +1,3 @@
-import { GuestLinkError } from "./lib/link";
 import { useTranslation } from "./lib/i18n";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -39,9 +38,8 @@ function hashLink(): string | null {
 }
 
 export function App(): ReactNode {
-	const tr = useTranslation();
 	const [client, setClient] = useState<GuestClient | null>(null);
-	const [connectError, setConnectError] = useState<Error | null>(null);
+	const [connectError, setConnectError] = useState<string | null>(null);
 	const credsRef = useRef<Creds | null>(null);
 
 	const connect = useCallback((link: string, name: string): void => {
@@ -49,7 +47,7 @@ export function App(): ReactNode {
 		try {
 			next = new GuestClient(link, name);
 		} catch (err) {
-			setConnectError(err instanceof Error ? err : new Error(String(err)));
+			setConnectError(err instanceof Error ? err.message : String(err));
 			return;
 		}
 		next.connect();
@@ -111,9 +109,7 @@ export function App(): ReactNode {
 	}, [client]);
 
 	if (!client) {
-		const error =
-			connectError instanceof GuestLinkError ? connectError.localized(tr) : (connectError?.message ?? null);
-		return <ConnectScreen defaultName={storedName()} error={error} onConnect={connect} />;
+		return <ConnectScreen defaultName={storedName()} error={connectError} onConnect={connect} />;
 	}
 	return <Session client={client} onLeave={leave} onRejoin={rejoin} />;
 }

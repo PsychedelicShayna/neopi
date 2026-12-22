@@ -1,38 +1,38 @@
-{{#if modePrompt}}
-{{modePrompt}}
-{{/if}}
-{{#if contextFiles.length}}
+{% if modePrompt %}
+{{ modePrompt }}
+{% endif %}
+{% if contextFiles %}
 
 <context-files>
 Background for this conversation (setting, characters, lore, and conventions):
-{{#each contextFiles}}
-<file path="{{path}}">
-{{content}}
+{% for contextFile in contextFiles %}
+<file path="{{ contextFile.path }}">
+{{ contextFile.content }}
 </file>
-{{/each}}
+{% endfor %}
 </context-files>
-{{/if}}
-{{#if cwd}}
+{% endif %}
+{% if cwd %}
 
-Working directory: {{cwd}}
-{{/if}}
-{{#if skills.length}}
+Working directory: {{ cwd }}
+{% endif %}
+{% if skills %}
 
 <skills>
-{{#each skills}}
-- {{name}}: {{description}}
-{{/each}}
+{% for skill in skills %}
+- {{ skill.name }}: {{ skill.description }}
+{% endfor %}
 </skills>
-{{/if}}
-{{#if rules.length}}
+{% endif %}
+{% if rules %}
 
 <rules>
-{{#each rules}}
-{{content}}
-{{/each}}
+{% for rule in rules %}
+{{ rule.content }}
+{% endfor %}
 </rules>
-{{/if}}
-{{#if appendPrompt}}
+{% endif %}
+{% if appendPrompt %}
 
-{{appendPrompt}}
-{{/if}}
+{{ appendPrompt }}
+{% endif %}

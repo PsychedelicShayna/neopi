@@ -7,12 +7,10 @@ import { SESSION_DELETE_REARM_MS } from "../../../src/ui/overlays/pickers/sessio
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-/** The rows from the one naming `title` (its label and metadata lines). */
-function sessionSection(rendered: string, title: string): string {
-	const lines = rendered.split("\n");
-	const idx = lines.findIndex(line => line.includes(title));
-	expect(idx).toBeGreaterThan(-1);
-	return lines.slice(idx, idx + 3).join("\n");
+function titleRow(rendered: string, title: string): string {
+	const row = rendered.split("\n").find(line => line.includes(title));
+	expect(row).toBeDefined();
+	return row!;
 }
 
 describe("session selector current session", () => {
@@ -23,22 +21,36 @@ describe("session selector current session", () => {
 		const picker = mountSessionSelector({ sessions: [newer, older] });
 		const rendered = picker.screen();
 		picker.term.dispose();
-		expect(sessionSection(rendered, "Newer session")).not.toContain("current");
-		expect(sessionSection(rendered, "Older session")).not.toContain("current");
+		expect(titleRow(rendered, "Newer session")).not.toContain("current");
+		expect(titleRow(rendered, "Older session")).not.toContain("current");
 	});
 
-	it("labels only the live session current on the metadata line", () => {
-		const picker = mountSessionSelector({ sessions: [newer, older], currentSessionPath: older.path });
-		const rendered = picker.screen();
-		picker.term.dispose();
-		expect(sessionSection(rendered, "Older session")).toContain("current");
-		expect(sessionSection(rendered, "Newer session")).not.toContain("current");
+	it("keeps ages and meaningful status badges on the title rather than adding metadata rows", () => {
+		const picker = mountSessionSelector({
+			sessions: [
+				{ ...newer, status: "complete" },
+				{ ...older, status: "interrupted" },
+			],
+			now: () => Date.parse("2024-01-04T00:00:00Z"),
+			currentSessionPath: older.path,
+		});
+		try {
+			const rendered = picker.screen();
+			const first = titleRow(rendered, "Newer session");
+			const live = titleRow(rendered, "Older session");
+			expect(first).toContain("1d");
+			expect(first).not.toMatch(/current|done/);
+			expect(live).toMatch(/current.*interrupted.*2d/);
+			expect(rendered).toContain(`${first}\n${live}`);
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("focuses the live session even when it is not the most recent row", () => {
 		const picker = mountSessionSelector({ sessions: [newer, older], currentSessionPath: older.path });
-		expect(sessionSection(picker.screen(), "Older session")).toContain("❯ Older session");
-		expect(sessionSection(picker.screen(), "Newer session")).not.toContain("❯ Newer session");
+		expect(titleRow(picker.screen(), "Older session")).toContain("❯ Older session");
+		expect(titleRow(picker.screen(), "Newer session")).not.toContain("❯ Newer session");
 		expect(picker.enter()?.id).toBe("older");
 		picker.term.dispose();
 	});
@@ -50,8 +62,8 @@ describe("session selector current session", () => {
 		const picker = mountSessionSelector({ sessions: [work, live, other], currentSessionPath: live.path });
 		picker.term.type("/alpha");
 		picker.press("enter");
-		expect(sessionSection(picker.screen(), "Alpha work")).toContain("❯ Alpha work");
-		expect(sessionSection(picker.screen(), "Alpha other")).not.toContain("❯ Alpha other");
+		expect(titleRow(picker.screen(), "Alpha work")).toContain("❯ Alpha work");
+		expect(titleRow(picker.screen(), "Alpha other")).not.toContain("❯ Alpha other");
 		expect(picker.enter()?.id).toBe("work");
 		picker.term.dispose();
 	});
@@ -73,8 +85,8 @@ describe("session selector current session", () => {
 		await deleted.promise;
 		await Promise.resolve();
 		expect(picker.screen()).not.toContain("Alpha");
-		expect(sessionSection(picker.screen(), "Bravo")).toContain("❯ Bravo");
-		expect(sessionSection(picker.screen(), "Charlie live")).not.toContain("❯ Charlie live");
+		expect(titleRow(picker.screen(), "Bravo")).toContain("❯ Bravo");
+		expect(titleRow(picker.screen(), "Charlie live")).not.toContain("❯ Charlie live");
 		expect(picker.enter()?.id).toBe("bravo");
 		picker.term.dispose();
 	});
@@ -103,8 +115,8 @@ describe("session selector current session", () => {
 		await deleted.promise;
 		await Promise.resolve();
 		expect(picker.screen()).not.toContain("Alpha bravo");
-		expect(sessionSection(picker.screen(), "Alpha charlie")).toContain("❯ Alpha charlie");
-		expect(sessionSection(picker.screen(), "Alpha work")).not.toContain("❯ Alpha work");
+		expect(titleRow(picker.screen(), "Alpha charlie")).toContain("❯ Alpha charlie");
+		expect(titleRow(picker.screen(), "Alpha work")).not.toContain("❯ Alpha work");
 		expect(picker.enter()?.id).toBe("charlie");
 		picker.term.dispose();
 	});
@@ -113,8 +125,8 @@ describe("session selector current session", () => {
 		const picker = mountSessionSelector({ sessions: [newer, older], currentSessionPath: older.path });
 		picker.term.type("/x");
 		picker.press("backspace", "enter");
-		expect(sessionSection(picker.screen(), "Older session")).toContain("❯ Older session");
-		expect(sessionSection(picker.screen(), "Newer session")).not.toContain("❯ Newer session");
+		expect(titleRow(picker.screen(), "Older session")).toContain("❯ Older session");
+		expect(titleRow(picker.screen(), "Newer session")).not.toContain("❯ Newer session");
 		expect(picker.enter()?.id).toBe("older");
 		picker.term.dispose();
 	});
@@ -150,8 +162,8 @@ describe("session selector current session", () => {
 			expect(rendered).toContain("(all projects)");
 			expect(rendered).toContain("Other project");
 			expect(rendered).not.toContain("Charlie live");
-			expect(sessionSection(rendered, "Alpha")).not.toContain("current");
-			expect(sessionSection(rendered, "Other project")).not.toContain("current");
+			expect(titleRow(rendered, "Alpha")).not.toContain("current");
+			expect(titleRow(rendered, "Other project")).not.toContain("current");
 		} finally {
 			picker.term.dispose();
 		}

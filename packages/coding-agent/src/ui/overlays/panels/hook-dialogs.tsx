@@ -10,13 +10,23 @@
  * Escape first leaves Insert mode, and only a quiet Normal mode cancels.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, type JSXNode, onCleanup, type Signal, signal, type TextEdit, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	type Signal,
+	signal,
+	type TextEdit,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { EditorTerm } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizePaste } from "../../composer/draft-text";
-import { type Atom, atomRanges, collapsesPaste, expandAtoms, pasteMarker } from "../../composer/attachments";
 import type { HookEditorOptions } from "../../../modes/view-model/overlays/hook-editor";
 import {
 	compactImageMarkers,
@@ -24,6 +34,9 @@ import {
 	visionMarkerRanges,
 } from "../../../modes/view-model/prompt/composer-attachments";
 import { extractImagePastePathsFromText } from "../../../modes/view-model/prompt/custom-editor";
+import { extractAtFilePrefix } from "../../../autocomplete/tokens";
+import type { AutocompleteItem } from "../../composer/autocomplete";
+import { CompletionPopup } from "../../composer/completion-popup";
 import "../../styles/forms";
 import "../../styles/panels/hook-dialogs";
 import { ActionButton, applyEdit, applyMaskedEdit, feedField, maskSecret, maskedCursor, type LineValue } from "./common";
@@ -78,6 +91,13 @@ export interface HookInputProps {
 	onCancel(): void;
 }
 
+/** Mask of a secret value, one bullet per character. */
+const mask = (text: string) => {
+	let length = 0;
+	for (const _ of text) length++;
+	return "•".repeat(length);
+};
+
 export function HookInput(props: HookInputProps): JSXNode {
 	const { head, detail } = splitTitle(props.title);
 	const timeout = props.options?.timeout;
@@ -112,15 +132,6 @@ export function HookInput(props: HookInputProps): JSXNode {
 	};
 	restart();
 	onCleanup(stop);
-	const submit = () => {
-		try {
-			props.onSubmit(untrack(line).text);
-		} catch (reason) {
-			// A validator may quote its input. Never echo a secret back to either surface.
-			error.set(secret ? t("status.chrome.error") : stripEscapes(reason instanceof Error ? reason.message : String(reason)));
-			restart();
-		}
-	};
 	const undo = () => {
 		wordEnd = -1;
 		const before = history.undo(untrack(line));
@@ -141,6 +152,17 @@ export function HookInput(props: HookInputProps): JSXNode {
 		line.set(next);
 		error.set("");
 		restart();
+	};
+	const submit = () => {
+		const value = untrack(line).text;
+		if (secret) line.set({ text: "", cursor: 0 });
+		try {
+			props.onSubmit(value);
+		} catch (reason) {
+			// A validator may quote its input. Never echo a secret back to either surface.
+			error.set(secret ? t("status.chrome.error") : stripEscapes(reason instanceof Error ? reason.message : String(reason)));
+			restart();
+		}
 	};
 	const submitKey = getKeybindings().keysFor("tui.input.submit")[0] ?? "enter";
 	const placeholder = props.placeholder?.trim() ? props.placeholder : undefined;
@@ -260,22 +282,15 @@ function vimTerm(vim: VimEditor): EditorTerm {
 
 /** Editor rows when the caller sets no height. */
 const DEFAULT_MAX_LINES = 18;
-const graphemes = new Intl.Segmenter();
 function typedWord(field: TextEdit): boolean {
 	return field.from === field.to && field.cursor === field.from + field.text.length && /^\S/u.test(field.text) &&
-		(field.text.length === 1 || graphemes.segment(field.text).containing(0)?.segment === field.text);
+		isSingleGrapheme(field.text);
 }
 
 /** `edit` with a deletion that reaches into an attached image's marker widened to the whole marker. */
-function widenOverMarkers(edit: TextEdit, text: string, images: number, pastes: readonly Atom[]): TextEdit {
+function widenOverMarkers(edit: TextEdit, text: string, images: number): TextEdit {
 	if (edit.text !== "" || edit.from >= edit.to) return edit;
 	let { from, to } = edit;
-	for (const range of atomRanges(text, pastes)) {
-		if (range.from < to && range.to > from) {
-			from = Math.min(from, range.from);
-			to = Math.max(to, range.to);
-		}
-	}
 	for (const range of visionMarkerRanges(text, images)) {
 		if (range.from < to && range.to > from) {
 			from = Math.min(from, range.from);
@@ -337,17 +352,11 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 	onCleanup(() => {
 		open = false;
 	});
-	const pastes: Atom[] = [];
+	let editingExternal = false;
 	const insertPaste = (value: string) => {
 		if (!open) return;
 		value = sanitizePaste(value);
 		const { text, cursor } = untrack(line);
-		if (collapsesPaste(value)) {
-			const n = pastes.length + 1;
-			const label = pasteMarker(n, value);
-			pastes.push({ label, kind: "marker", n, expansion: value });
-			value = label;
-		}
 		edit({ text: text.slice(0, cursor) + value + text.slice(cursor), cursor: cursor + value.length });
 	};
 	props.ref?.({
@@ -366,7 +375,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 	});
 	/** The text and the images its markers still reference, renumbered by appearance (path pastes land out of order). */
 	const value = (): { text: string; images: readonly ImageContent[] } => {
-		const text = expandAtoms(untrack(line).text, pastes);
+		const text = untrack(line).text;
 		const attached = untrack(images);
 		const compacted = compactImageMarkers(text, attached.length, { byAppearance: true });
 		return compacted
@@ -394,13 +403,90 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 		for (const path of paths) void options.onPasteImagePath(path);
 		return true;
 	};
-	let editingExternal = false;
+	// `@` paths, from the composer's completion source: a popup under the caret, the selected path's rest as ghost text.
+	const provider = options.autocomplete;
+	const completion = signal<{
+		readonly items: readonly AutocompleteItem[];
+		readonly prefix: string;
+		readonly selected: number;
+		readonly at: LineValue;
+	} | null>(null);
+	let request: AbortController | undefined;
+	const closeCompletion = () => {
+		request?.abort();
+		request = undefined;
+		if (untrack(completion)) completion.set(null);
+	};
+	const position = ({ text, cursor }: LineValue) => {
+		const above = text.slice(0, cursor).split("\n");
+		return { lines: text.split("\n"), line: above.length - 1, col: above.at(-1)!.length, before: above.at(-1)! };
+	};
+	const complete = async () => {
+		closeCompletion();
+		const at = untrack(line);
+		const { lines, line: row, col, before } = position(at);
+		if (!provider || (vim && vim.mode() !== "insert") || extractAtFilePrefix(before) === null) return;
+		const controller = new AbortController();
+		request = controller;
+		const show = (result: { readonly items: readonly AutocompleteItem[]; readonly prefix: string } | null) => {
+			if (request !== controller || untrack(line) !== at) return;
+			const selected = untrack(completion)?.selected ?? 0;
+			completion.set(
+				result?.items.length
+					? {
+							items: result.items,
+							prefix: result.prefix,
+							selected: Math.min(selected, result.items.length - 1),
+							at,
+						}
+					: null,
+			);
+		};
+		show(await provider.getSuggestions(lines, row, col, controller.signal, show));
+	};
+	const acceptCompletion = (index: number) => {
+		const open = untrack(completion);
+		const item = open?.items[index];
+		closeCompletion();
+		if (!provider || !open || !item || untrack(line) !== open.at) return;
+		const { lines, line: row, col } = position(open.at);
+		const result = provider.applyCompletion(lines, row, col, item, open.prefix);
+		let cursor = result.cursorCol;
+		for (let i = 0; i < result.cursorLine; i++) cursor += result.lines[i]!.length + 1;
+		edit({ text: result.lines.join("\n"), cursor });
+		result.onApplied?.();
+		// A directory keeps completing into itself; a file's trailing space ends the token and closes it.
+		void complete();
+	};
+	const completionKey = (key: KeyEvent): boolean => {
+		const open = untrack(completion);
+		if (!open || key.kind === "release") return false;
+		const bindings = getKeybindings();
+		const count = open.items.length;
+		if (bindings.matches(key, "tui.select.cancel")) closeCompletion();
+		else if (bindings.matches(key, "tui.select.up"))
+			completion.set({ ...open, selected: (open.selected + count - 1) % count });
+		else if (bindings.matches(key, "tui.select.down"))
+			completion.set({ ...open, selected: (open.selected + 1) % count });
+		else if (bindings.matches(key, "tui.input.tab") || bindings.matches(key, "tui.input.submit"))
+			acceptCompletion(open.selected);
+		else return false;
+		return true;
+	};
+	const ghost = (): string | undefined => {
+		const open = completion();
+		const item = open?.items[open.selected];
+		const { text, cursor } = line();
+		if (!item || (cursor < text.length && text[cursor] !== "\n") || !item.value.startsWith(open.prefix))
+			return undefined;
+		return item.value.slice(open.prefix.length) || undefined;
+	};
 	const external = async () => {
 		if (!open || editingExternal || !options.externalEditor) return;
 		const before = untrack(line);
 		editingExternal = true;
 		try {
-			const edited = await options.externalEditor(expandAtoms(before.text, pastes));
+			const edited = await options.externalEditor(before.text);
 			if (open && edited !== null && untrack(line).text === before.text) edit({ text: edited, cursor: edited.length });
 		} finally {
 			editingExternal = false;
@@ -465,26 +551,29 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 					cursor={() => line().cursor}
 					sendable={false}
 					maxLines={options.maxHeight ?? DEFAULT_MAX_LINES}
-					onPaste={paste => {
-						if (pasteImages(paste.text)) return true;
-						if (!collapsesPaste(paste.text)) return false;
-						insertPaste(paste.text);
-						return true;
-					}}
+					onPaste={paste => pasteImages(paste.text)}
 					placeholder={() => (line().text === "" ? [{ t: placeholder() }] : undefined)}
 					onEdit={event => {
 						const current = untrack(line);
-						const next = applyEdit(current, widenOverMarkers(event, current.text, untrack(images).length, pastes));
-						if (next) edit(next, event);
+						const text = event.paste ? sanitizePaste(event.text) : event.text;
+						const change = text === event.text ? event : { ...event, text, cursor: event.from + text.length };
+						const next = applyEdit(current, widenOverMarkers(change, current.text, untrack(images).length));
+						if (!next) return;
+						edit(next, event);
+						void complete();
 					}}
-					// Vim takes its keys first: Escape leaves Insert mode before the dialog cancels on it.
+					// An open completion takes its keys first, then Vim: Escape closes the popup, then
+					// leaves Insert mode, before the dialog cancels on it.
 					onKey={key => {
 						if (key.kind === "release") return false;
 						if (props.onInterrupt && !key.text && matchesAppInterrupt(key)) {
 							props.onInterrupt();
 							return true;
 						}
-						if (vim?.handle(key)) return true;
+						if (completionKey(key)) return true;
+						const handled = vim?.handle(key) ?? false;
+						if (vim && vim.mode() !== "insert") closeCompletion();
+						if (handled) return true;
 						const direction = jump;
 						jump = undefined;
 						if (direction && key.text) {
@@ -500,6 +589,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 						else if (bindings.matches(key, "tui.editor.jumpBackward")) jump = "backward";
 						return jump !== undefined;
 					}}
+					ghost={ghost}
 					onUndo={() => {
 						wordEnd = -1;
 						if (vim) vim.undo();
@@ -512,6 +602,23 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 					anchor={() => vim?.anchorOffset() ?? undefined}
 					term={() => (vim ? vimTerm(vim) : undefined)}
 				/>
+				{() => {
+					const open = completion();
+					if (!open) return null;
+					// The typed part of the token's last path segment, lowercased: marked on the rows.
+					const typed = open.prefix.replace(/^@"?/, "");
+					return (
+						<CompletionPopup
+							items={open.items}
+							selected={open.selected}
+							mark={typed.slice(typed.lastIndexOf("/") + 1).toLowerCase()}
+							caret="input"
+							maxLines={10}
+							term={{ columns: [32, 32] }}
+							onPick={acceptCompletion}
+						/>
+					);
+				}}
 			</col>
 			<row key="actions" role="omp.actions" align="center" gap="sm">
 				{options.externalEditor && (

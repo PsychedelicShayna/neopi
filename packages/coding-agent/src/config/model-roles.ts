@@ -9,11 +9,12 @@ import {
 	type ModelBrowserRegistry,
 	type ModelRole,
 } from "../modes/view-model/overlays/model-browser";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import type { ModelRegistry } from "./model-registry";
 import type { Settings } from "./settings";
 import { cfgCycleOrder, cfgModelTags, type ModelTagsSettings } from "./model-settings";
 import { isForegroundKey } from "@oh-my-pi/pi-tui/theme/schema";
 import type { ModelBrowserRoleInfo } from "../modes/view-model/overlays/model-browser";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 /** Canonical prefix for a configured model role selector. */
 export const MODEL_ROLE_ALIAS_PREFIX = "@";
@@ -172,6 +173,16 @@ export function roleCandidatePool(role: string, settings: Settings, registry: Mo
 	return registry.getAvailable("all").filter(getRoleInfo(role, settings).accepts);
 }
 
+/** {@link roleCandidatePool} over one provider's catalog, without reading the others. */
+export function providerRoleCandidatePool(
+	role: string,
+	settings: Settings,
+	registry: Pick<ModelRegistry, "getAvailableForProviders">,
+	provider: string,
+): Model[] {
+	return registry.getAvailableForProviders(new Set([provider]), "all").filter(getRoleInfo(role, settings).accepts);
+}
+
 /**
  * Return the canonical set of known roles for selector/carousel UI.
  *
@@ -216,8 +227,7 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 			tag: builtIn?.tag,
 			name: configured.name || builtIn?.name || role,
 			color: configured.color && isForegroundKey(configured.color) ? configured.color : builtIn?.color,
-			description: configured.description ?? builtIn?.description,
-			hidden: configured.hidden ?? builtIn?.hidden,
+			hidden: configured.hidden,
 			accepts: builtIn?.accepts ?? acceptsChat,
 			section: builtIn?.section ?? "chat",
 		};

@@ -1,6 +1,4 @@
-/**
- * A bordered preview can compose Unicode placeholder cells, never cursor-moving placements.
- */
+/** The snapcompact preview: the muted caption and a notice where the (native-only) sample image would be. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspImageProps, TspTextProps } from "@oh-my-pi/pi-wire";
@@ -20,7 +18,7 @@ defineRolePainter("col", "omp.preview.snapcompact-shape", (node, cx): Block => {
 		: t("overlays.snapcompact_shape_preview.kitty_placeholder_required");
 	const fallback = theme.fg("dim", truncate(notice, cx.width, theme.symbols.ellipsis));
 	const sample = image && term.graphics && term.state === "ready"
-		? paintPicture({ ...(image.props() as TspImageProps), placeholdersOnly: true }, cx, fallback).rows : [fallback];
+		? paintPicture(image.props() as TspImageProps, cx, fallback).rows : [fallback];
 	return {
 		rows: [
 			theme.fg("muted", truncate(`  ${text}`, cx.width, theme.symbols.ellipsis)),

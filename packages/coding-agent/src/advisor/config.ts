@@ -7,7 +7,7 @@ import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { parseSettingsToml, patchSettingsToml, stringifySettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
-import { Document, isMap, isNode, isSeq, type ParsedNode, type YAMLMap, type YAMLSeq } from "yaml";
+import { createFileReader } from "../capability/fs";
 import { expandAtImports } from "../discovery/at-imports";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import { writeFileAtomically } from "../utils/atomic-file";
@@ -26,6 +26,7 @@ import {
 	slugifyAdvisorName,
 	type WatchdogConfigDoc,
 } from "./advisor-config-types";
+import { Document, isMap, isNode, isSeq, type ParsedNode, type YAMLMap, type YAMLSeq } from "yaml";
 
 export {
 	ADVISOR_REVIEW_MODES,
@@ -405,6 +406,7 @@ export async function discoverAdvisorConfigs(
 		}
 	}
 	const files: DiscoveredAdvisors["files"] = items.map(item => ({ path: item.path, scope: item.level }));
+	const imports = { readFile: createFileReader() };
 	const advisors = new Map<string, AdvisorConfig>();
 	const effective = new Map<string, EffectiveAdvisorConfig>();
 	const sources = new Map<string, { path: string; scope: AdvisorConfigScope }>();
@@ -450,7 +452,7 @@ export async function discoverAdvisorConfigs(
 			hasEnabledRoster = true;
 
 		if (instructions?.trim()) {
-			const expanded = (await expandAtImports(instructions, item.path)).trim();
+			const expanded = (await expandAtImports(instructions, item.path, imports)).trim();
 			if (expanded) sharedParts.push(expanded);
 		}
 
@@ -463,7 +465,7 @@ export async function discoverAdvisorConfigs(
 			const slug = slugifyAdvisorName(entry.name);
 			sources.set(slug, { path: item.path, scope: item.level });
 			const entryInstructions = entry.instructions?.trim()
-				? (await expandAtImports(entry.instructions, item.path)).trim() || undefined
+				? (await expandAtImports(entry.instructions, item.path, imports)).trim() || undefined
 				: undefined;
 			const key = duplicateId ? `duplicate:${item.path}:${index}` : entry.id ? `id:${entry.id}` : `name:${slug}`;
 			effective.set(key, { name: entry.name, enabled: entry.enabled, sourceFile: item.path, scope: item.level });

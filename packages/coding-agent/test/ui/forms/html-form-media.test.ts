@@ -134,7 +134,6 @@ async function kittyForm(html: string, budget = 1, protocol: "kitty" | null = "k
 		},
 		async cell(h: number) {
 			cellHeight.set(h);
-			media.setCell({ w: 10, h });
 			await figureWorkSettled();
 			await frame();
 		},
@@ -290,7 +289,7 @@ it("shows both picture labels without clipped frames when the driver has no imag
 	expect(v.screen()).toContain("[Image: first");
 	expect(v.screen()).toContain("[Image: second");
 	expect(v.screen()).not.toContain("▣");
-	expect(v.model.pictureViewport).toBeUndefined();
+	expect(v.vt.term.graphicsPlacements()).toEqual([]);
 });
 
 it("replaces the bands of the same PNG when only terminal cell height changes", async () => {

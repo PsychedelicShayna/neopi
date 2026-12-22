@@ -27,6 +27,7 @@ interface ParsedCleanseArgs {
 }
 
 const cleanseUsage = () => t("overlays.cleanse_command_controller.usage");
+const CUSTOM_REQUEST_OPTION = "Describe what to fix…";
 
 export class CleanseCommandController {
 	#active: ActiveCleanse | undefined;
@@ -123,33 +124,28 @@ export class CleanseCommandController {
 	}
 
 	async #pickTarget(checkers: readonly CleanseCheckerDescriptor[]): Promise<CleanseTargetChoice> {
-		const allLabel = t("overlays.cleanse_command_controller.run_all", {
-			part1: `${checkers.length}`,
-			part2: `${checkers.length === 1 ? "" : "s"}`,
-		});
-		const choice = await this.ctx.showHookSelector(t("overlays.cleanse_command_controller.select"), [
-			{ value: "all", label: allLabel },
-			...checkers.map(checker => ({
-				value: `checker:${checker.id}`,
-				label: `${checker.label} — ${checker.command}`,
-			})),
-			{ value: "request", label: t("overlays.cleanse_command_controller.describe_fix") },
-		]);
+		const allOption = `Run all ${checkers.length} discovered checker${checkers.length === 1 ? "" : "s"}`;
+		const labels = checkers.map(checker => `${checker.label} — ${checker.command}`);
+		const choice = await this.ctx.showHookSelector(
+			"Select what to cleanse",
+			[allOption, ...labels, CUSTOM_REQUEST_OPTION],
+			undefined,
+			{ kind: "user" },
+		);
 		if (choice === undefined) return { kind: "cancel" };
-		if (choice === "all") return { kind: "all" };
-		if (choice === "request") {
+		if (choice === allOption) return { kind: "all" };
+		if (choice === CUSTOM_REQUEST_OPTION) {
 			const request = await this.#promptRequest();
 			return request === null ? { kind: "cancel" } : { kind: "request", request };
 		}
-		const checker = checkers.find(checker => `checker:${checker.id}` === choice);
+		const checker = checkers[labels.indexOf(choice)];
 		return checker ? { kind: "checker", id: checker.id } : { kind: "cancel" };
 	}
 
 	async #promptRequest(): Promise<string | null> {
-		const answer = await this.ctx.showHookInput(
-			t("overlays.cleanse_command_controller.describe"),
-			t("overlays.cleanse_command_controller.example"),
-		);
+		const answer = await this.ctx.showHookInput("Describe what to detect and fix", 'e.g. "ts errors"', undefined, {
+			kind: "user",
+		});
 		const trimmed = answer?.trim();
 		return trimmed ? trimmed : null;
 	}
@@ -158,7 +154,7 @@ export class CleanseCommandController {
 		if (this.#active !== run) return;
 		this.#active = undefined;
 		run.panel.close();
-		this.ctx.shell.dock.slot("cleanse").clear();
+		this.ctx.shell.dismissDock("cleanse");
 	}
 }
 

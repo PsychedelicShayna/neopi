@@ -1,16 +1,21 @@
 /**
- * Pictures of a form: an inline `<svg>` is ready at once (its markup, sized
- * from its viewBox) and rasterized in the background for terminals; an
- * `<img>` loads from its source (an http(s) or `data:`
- * URL, a `file:` URL, or a path relative to the working directory).
+ * Pictures of a form and of its `<booldeck>` cards: an inline `<svg>` is ready
+ * at once (its markup in the theme's colors, sized from its viewBox) and
+ * rasterized in the background for terminals; an `<img>` loads from its source (an http(s) or
+ * `data:` URL, a `file:` URL, or a path relative to the working directory).
+ * A card's pictures also decode to a few pixels, which the terminal draws
+ * onto the card as characters.
  */
 import * as os from "node:os";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils";
 import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";
-import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { HtmlForm } from "../../../tools/html-form/parse";
+import type { FormBlock, HtmlForm } from "../../../tools/html-form/parse";
+import { decodePixels, type RgbaPixels } from "../../../utils/image-resize";
 import {
 	DEFAULT_FIGURE_CELL,
 	type FigureCell,
@@ -28,23 +33,31 @@ export type MediaState =
 			readonly kind: "ready";
 			readonly blob: string;
 			readonly mime: string;
-			/** Terminal picture: absent while drawing an SVG, null without usable dimensions. */
+			/** An `<img>`'s size in pixels, when its header says. */
+			readonly w?: number;
+			readonly h?: number;
+			/** An svg's terminal raster: absent while drawing, null when it does not draw. */
 			readonly raster?: FigureRaster | null;
+			/** A card picture's pixels, at most {@link CARD_PIXELS} on a side, once decoded. */
+			readonly pixels?: RgbaPixels;
 	  }
 	| { readonly kind: "failed"; readonly message: string };
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+type ReadyMedia = Extract<MediaState, { readonly kind: "ready" }>;
 
-/** An inline svg as a standalone document: a namespace, and a size from its viewBox when it has none. */
-function standaloneSvg(markup: string): string {
+/**
+ * An inline svg as a standalone document drawn in `theme`: its figure tokens (`var(--fg)` …) resolved
+ * ({@link prepareSvg}), since a native host draws the markup as is, and a size from its viewBox when it has none.
+ * The ask panel and the terminal's streaming ask preview draw form pictures from it.
+ */
+export function standaloneSvg(markup: string, theme: Theme): string {
 	const open = /<svg\b[^>]*>/i.exec(markup)?.[0];
-	if (!open) return markup;
-	const added: string[] = [];
-	if (!/\bxmlns\s*=/i.test(open)) added.push(`xmlns="${SVG_NAMESPACE}"`);
-	const box = /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open);
-	if (box && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open))
-		added.push(`width="${box[1]}"`, `height="${box[2]}"`);
-	return added.length > 0 ? markup.replace(/<svg\b/i, `<svg ${added.join(" ")}`) : markup;
+	const box =
+		open && !/\swidth\s*=/i.test(open) && !/\sheight\s*=/i.test(open)
+			? /\bviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)\s*["']/i.exec(open)
+			: null;
+	const sized = box ? markup.replace(/<svg\b/i, `<svg width="${box[1]}" height="${box[2]}"`) : markup;
+	return prepareSvg(sized, figurePalette(theme));
 }
 
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
@@ -65,6 +78,15 @@ async function readSource(src: string, cwd: string): Promise<Uint8Array> {
 	return new Uint8Array(await handle.arrayBuffer());
 }
 
+async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array; mime: string; w?: number; h?: number }> {
+	const bytes = await readSource(src, cwd);
+	if (bytes.byteLength > MAX_MEDIA_BYTES) throw new Error(`larger than ${MAX_MEDIA_BYTES >> 20} MiB`);
+	const raster = parseImageMetadata(bytes);
+	if (raster) return { bytes, mime: raster.mimeType, w: raster.width, h: raster.height };
+	if (/<svg[\s>]/i.test(new TextDecoder().decode(bytes.subarray(0, 4096)))) return { bytes, mime: "image/svg+xml" };
+	throw new Error("not a PNG, JPEG, GIF, WebP or SVG image");
+}
+
 /** The local file `src` names: a `file:` URL, or a path (`~/`-relative, absolute, or relative to `cwd`). */
 function mediaPath(src: string, cwd: string): string {
 	if (/^file:/i.test(src)) return Bun.fileURLToPath(src);
@@ -82,6 +104,17 @@ function decodeDataUri(uri: string): Uint8Array {
 	return new TextEncoder().encode(decodeURIComponent(payload));
 }
 
+/** Rows a picture takes on a tall terminal. */
+export const MAX_PICTURE_ROWS = 14;
+
+/** Longest side of a card picture's pixels: more than a terminal card has character cells for it. */
+const CARD_PIXELS = 128;
+
+/** Rows a picture may take on a terminal `terminalRows` tall: at most 14, fewer when the card (70% of it) is short. */
+export function pictureRowLimit(terminalRows: number): number {
+	return Math.max(1, Math.min(MAX_PICTURE_ROWS, Math.floor(terminalRows * 0.7) - 4));
+}
+
 /** How svg rasters are drawn for the terminal. */
 export interface FormMediaOptions {
 	/** The terminal cell in device pixels (the default figure cell when unknown). */
@@ -90,7 +123,10 @@ export interface FormMediaOptions {
 	readonly maxRows?: number;
 }
 
-/** The pictures of `form` by content key (`c<section>.<block>`), loading in the background. */
+/**
+ * The pictures of `form` by content key (`c<section>.<block>`, and `k<card>.<block>` in its cards), loading in
+ * the background.
+ */
 export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions = {}) {
 	const states = signal<ReadonlyMap<string, MediaState>>(new Map());
 	const set = (key: string, state: MediaState): void => {
@@ -98,64 +134,64 @@ export function formMedia(form: HtmlForm, cwd: string, options: FormMediaOptions
 		next.set(key, state);
 		states.set(next);
 	};
-	let cell = options.cell ?? DEFAULT_FIGURE_CELL;
-	const drawings = new Map<string, string>();
-	const drawing = (key: string, markup: string) => {
-		drawings.set(key, markup);
-		const size = cell;
-		const svg = standaloneSvg(markup);
-		const ready = {
-			kind: "ready",
-			blob: registerBlob(new TextEncoder().encode(svg), "image/svg+xml"),
-			mime: "image/svg+xml",
-		} as const;
-		set(key, ready);
+	/** Ready `state` gains the pixels of `bytes`; one that does not decode keeps none (the card shows its alt). */
+	const decode = (key: string, state: ReadyMedia, bytes: Uint8Array | undefined): void => {
+		if (!bytes) return;
 		void trackFigureWork(
-			rasterizeFigure(prepareSvg(svg, figurePalette(currentTheme())), size, options.maxRows).then(
-				raster => {
-					if (cell === size) set(key, { ...ready, raster });
+			decodePixels(bytes, CARD_PIXELS).then(
+				pixels => {
+					if (pixels) set(key, { ...state, pixels });
 				},
-				() => {
-					if (cell === size) set(key, { ...ready, raster: null });
-				},
+				(error: unknown) => logger.debug("Card picture does not decode to pixels", { key, error: String(error) }),
 			),
 		);
 	};
-	const load = async (key: string, src: string) => {
-		try {
-			const bytes = await readSource(src, cwd);
-			if (bytes.byteLength > MAX_MEDIA_BYTES) throw new Error(`larger than ${MAX_MEDIA_BYTES >> 20} MiB`);
-			const raster = parseImageMetadata(bytes);
-			if (raster) {
-				const blob = registerBlob(bytes, raster.mimeType);
-				set(key, {
-					kind: "ready",
-					blob,
-					mime: raster.mimeType,
-					raster: raster.width && raster.height ? { blob, w: raster.width, h: raster.height } : null,
-				});
-			} else if (/<svg[\s>]/i.test(new TextDecoder().decode(bytes.subarray(0, 4096)))) {
-				drawing(key, new TextDecoder().decode(bytes));
-			} else throw new Error("not a PNG, JPEG, GIF, WebP or SVG image");
-		} catch (error) {
-			set(key, { kind: "failed", message: error instanceof Error ? error.message : String(error) });
+	const load = (key: string, block: FormBlock, { pixels }: { pixels: boolean }): void => {
+		if (block.kind === "svg") {
+			const svg = standaloneSvg(block.markup, currentTheme());
+			const ready = {
+				kind: "ready",
+				blob: registerBlob(new TextEncoder().encode(svg), "image/svg+xml"),
+				mime: "image/svg+xml",
+			} as const;
+			set(key, ready);
+			void trackFigureWork(
+				rasterizeFigure(svg, options.cell ?? DEFAULT_FIGURE_CELL, options.maxRows).then(
+					raster => {
+						const rastered = { ...ready, raster };
+						set(key, rastered);
+						if (pixels) decode(key, rastered, getBlob(raster.blob)?.bytes);
+					},
+					() => set(key, { ...ready, raster: null }),
+				),
+			);
+		} else if (block.kind === "image") {
+			set(key, { kind: "loading" });
+			void trackFigureWork(
+				loadImage(block.src, cwd).then(
+					({ bytes, mime, w, h }) => {
+						if (mime === "image/svg+xml") {
+							load(key, { kind: "svg", markup: new TextDecoder().decode(bytes), alt: block.alt, last: false }, { pixels });
+							return;
+						}
+						const ready: ReadyMedia = {
+							kind: "ready",
+							blob: registerBlob(bytes, mime),
+							mime,
+							...(w && h ? { w, h } : {}),
+						};
+						set(key, ready);
+						if (pixels) decode(key, ready, bytes);
+					},
+					(error: unknown) =>
+						set(key, { kind: "failed", message: error instanceof Error ? error.message : String(error) }),
+				),
+			);
 		}
 	};
-	form.sections.forEach((section, s) => {
-		section.blocks.forEach((block, b) => {
-			const key = `c${s}.${b}`;
-			if (block.kind === "svg") drawing(key, block.markup);
-			else if (block.kind === "image") {
-				set(key, { kind: "loading" });
-				void load(key, block.src);
-			}
-		});
-	});
-	return Object.assign(states, {
-		setCell(next: FigureCell = DEFAULT_FIGURE_CELL) {
-			if (next.w === cell.w && next.h === cell.h) return;
-			cell = next;
-			for (const [key, markup] of drawings) drawing(key, markup);
-		},
-	});
+	form.sections.forEach((section, s) =>
+		section.blocks.forEach((block, b) => load(`c${s}.${b}`, block, { pixels: false })),
+	);
+	form.cards.forEach((card, k) => card.blocks.forEach((block, b) => load(`k${k}.${b}`, block, { pixels: true })));
+	return states;
 }

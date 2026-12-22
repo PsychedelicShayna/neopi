@@ -1,8 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * Where to save a plan: a path field (empty saves to the suggested path),
- * Save (enter) and Cancel (ctrl+g, escape).
- */
+/** Where to save a plan: a path field (empty saves to the suggested path), Save (enter), Cancel (ctrl+g, escape). */
 import { type Accessor, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { PlanSaveOverlayResult } from "../../../modes/view-model/overlays/plan-save-overlay";
 import "../../styles/panels/plan-save";
@@ -11,6 +8,8 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { kbdOf } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { rowsRole, type SheetAttributes } from "../sheet";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { matchesSelectCancel } from "../../../config/keybindings/matchers";
 
 /** Tern's sheet: a small one at the bottom edge, where the plan review's dock is. */
 export const PLAN_SAVE_SHEET: SheetAttributes = {
@@ -29,26 +28,21 @@ export interface PlanSaveProps {
 
 export function PlanSave(props: PlanSaveProps): JSXNode {
 	const line = signal<LineValue>({ text: "", cursor: 0 });
-	const save = () => {
-		const text = untrack(line).text.trim();
-		props.onDone({ path: text || untrack(props.suggestedPath) });
-	};
-	const cancel = () => props.onDone(undefined);
+	const save = () => props.onDone({ path: untrack(line).text.trim() || untrack(props.suggestedPath) });
 	return (
 		<col
 			role={rowsRole("omp.planSave")}
 			gap="md"
 			term={() => ({ suggested: props.suggestedPath() })}
 			onKey={key => {
-				if (key.kind === "release" || key.kind === "repeat") return false;
-				if (key.id === "enter" || key.raw === "\n") save();
-				else if (key.id === "escape" || key.id === "ctrl+g" || key.id === "ctrl+c") cancel();
+				if (getKeybindings().matches(key, "tui.input.submit")) save();
+				else if (key.id === "ctrl+g" || matchesSelectCancel(key)) props.onDone(undefined);
 				else return false;
 				return true;
 			}}
 			onAction={act => {
 				if (act === "save") save();
-				else if (act === "cancel") cancel();
+				else if (act === "cancel") props.onDone(undefined);
 			}}
 		>
 			<input

@@ -18,7 +18,7 @@ const PROGRESS_COALESCE_MS = 250;
 export interface RpcJobInfo {
 	/** Stable `bg_N` id. */
 	id: string;
-	type: "bash" | "task" | "eval" | "chronicle";
+	type: AsyncJobSnapshotItem["type"];
 	label: string;
 	/** Full command line of a job that runs a process; `label` is cut to 120 characters. */
 	command?: string;

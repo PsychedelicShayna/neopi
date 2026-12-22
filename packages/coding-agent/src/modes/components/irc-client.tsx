@@ -535,14 +535,13 @@ export class IrcClientComponent {
 			},
 		});
 		const composer = editor;
-		editor.onSubmit = async text => {
+		editor.onSubmit = async (text, richText) => {
 			if (text) {
 				const sent = await this.#act({ kind: "send", conversationId: id, text });
 				if (this.#disposed) return;
-				if (sent) composer.addToHistory(text);
-				else composer.restoreSubmittedDraft();
+				if (sent || composer.text()) composer.addToHistory(text, richText);
+				else composer.setRichText(richText ?? text);
 			}
-			composer.clearSubmittedDraft();
 			if (this.#open) this.#invalidate();
 		};
 		this.#editors.set(id, editor);

@@ -22,9 +22,9 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { getOriginalProcessEnv } from "@oh-my-pi/pi-utils/env";
 import type { ControlMonitorService } from "../control/monitor-service";
 import type { AgentRef, AgentRegistry } from "../registry/agent-registry";
+import { processCli } from "../subprocess/terminal-launch/shared";
 import {
 	createTerminalLauncher,
-	processCli,
 	type TerminalLaunchCliRunner,
 	type TerminalLaunchRequest,
 	type TerminalLaunchResult,

@@ -4,11 +4,33 @@ export type AudioSink = (error: Error | null, samples: Float32Array) => void;
 type CaptureHandle = { stop(): void };
 type CaptureFactory = (sampleRate: number, callback: AudioSink) => CaptureHandle;
 
+function openCapture(sampleRate: number, callback: AudioSink): CaptureHandle {
+	const opening = AudioCapture.open(sampleRate, callback);
+	let capture: AudioCapture | undefined;
+	let stopped = false;
+	void opening.wait().then(
+		opened => {
+			if (stopped) opened.stop();
+			else capture = opened;
+		},
+		error => {
+			if (!stopped) callback(error instanceof Error ? error : new Error(String(error)), new Float32Array());
+		},
+	);
+	return {
+		stop() {
+			stopped = true;
+			if (capture) capture.stop();
+			else opening.cancel();
+		},
+	};
+}
+
 /** One 16 kHz microphone stream for live voice and both composer dictation paths.
  * Subscribers receive the same frames; stopping one never closes another's mic.
  */
 export function createSharedAudioCapture(
-	open: CaptureFactory = (sampleRate, callback) => new AudioCapture(sampleRate, callback),
+	open: CaptureFactory = openCapture,
 ): CaptureFactory {
 	const subscribers = new Set<AudioSink>();
 	let capture: CaptureHandle | undefined;

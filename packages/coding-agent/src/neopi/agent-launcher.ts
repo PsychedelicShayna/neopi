@@ -86,9 +86,13 @@ export function isSpawnName(value: string): boolean {
 /** Real native types only; a model selector cannot crew an external harness. */
 async function discoverSpawnTypes(session: AgentSession): Promise<Map<string, AgentDefinition>> {
 	const spawnSession = session.getAgentLauncherSession();
-	const discovery = await discoverAgents(spawnSession.cwd, undefined, spawnSession.effectiveExtensionRoots?.(), {
-		sessionDir: spawnSession.getSessionDefinitionsRoot?.().dir ?? undefined,
-	});
+	const discovery = await discoverAgents(
+		spawnSession.cwd,
+		undefined,
+		spawnSession.effectiveExtensionRoots?.(),
+		undefined,
+		{ sessionDir: spawnSession.getSessionDefinitionsRoot?.().dir ?? undefined },
+	);
 	const disabled = new Set(cfgTaskDisabledAgents.get(session.settings));
 	const agents = new Map<string, AgentDefinition>();
 	for (const agent of [...discovery.agents, ...(spawnSession.getSessionAgents?.() ?? [])]) {

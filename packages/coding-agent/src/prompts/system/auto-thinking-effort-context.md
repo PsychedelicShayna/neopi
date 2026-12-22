@@ -1,11 +1,11 @@
-{{#if diary}}Committed diary:
-{{#each diary}}### {{#if carry}}Carry{{else}}{{title}}{{/if}}
-{{{body}}}{{#unless @last}}
+{% if diary %}Committed diary:
+{% for item in diary %}### {% if item.carry %}Carry{% else %}{{ item.title }}{% endif %}
+{{ item.body }}{% if not loop.last %}
 
-{{/unless}}{{/each}}
+{% endif %}{% endfor %}
 
-{{/if}}{{#if history}}Uncovered active-branch transcript:
-{{{history}}}
+{% endif %}{% if history %}Uncovered active-branch transcript:
+{{ history }}
 
-{{/if}}Current request:
-{{{request}}}
+{% endif %}Current request:
+{{ request }}

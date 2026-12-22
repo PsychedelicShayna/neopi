@@ -143,7 +143,9 @@ function parseCooperativeOwner(text: string, lockPath: string): CooperativeOwner
 
 async function readCooperativeOwner(lockPath: string): Promise<CooperativeOwner | undefined> {
 	try {
-		return parseCooperativeOwner(await Bun.file(lockPath).text(), lockPath);
+		const text = await Bun.file(lockPath).text();
+		// Native flock backends leave an empty lock file, not owner metadata.
+		return text.length === 0 ? undefined : parseCooperativeOwner(text, lockPath);
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		throw error;
@@ -209,6 +211,8 @@ async function writeCooperativeOwner(lockPath: string, owner: CooperativeOwner):
 
 async function tryAcquireCooperativeLock(filePath: string): Promise<FileLockHandle | null> {
 	const lockPath = getLockPath(filePath);
+	// The claim is a real file, so its directory must exist before the first lease.
+	await fs.promises.mkdir(path.dirname(lockPath), { recursive: true });
 	const claim = tryAcquireLock(`${lockPath}.claim`);
 	if (!claim) return null;
 	try {
@@ -300,7 +304,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 	);
 }
 
-function acquireLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
+/** Acquire an exclusive lease, sleeping the thread between attempts; throws once `retries` attempts fail. */
+export function acquireFileLockSync(filePath: string, options: FileLockOptions = {}): FileLockHandle {
 	const opts = { ...DEFAULT_OPTIONS, ...options };
 	if (!Number.isInteger(opts.retries) || opts.retries < 1)
 		throw new RangeError("Lock retries must be a positive integer");
@@ -331,7 +336,7 @@ export async function withFileLock<T>(
 
 /** Run synchronous `fn` while holding an OS-backed exclusive lock for `filePath`. */
 export function withFileLockSync<T>(filePath: string, fn: () => T, options: FileLockOptions = {}): T {
-	const lock = acquireLockSync(filePath, options);
+	const lock = acquireFileLockSync(filePath, options);
 	try {
 		return fn();
 	} finally {

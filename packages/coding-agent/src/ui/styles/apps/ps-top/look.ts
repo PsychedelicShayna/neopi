@@ -18,9 +18,7 @@ import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { APP_NAME, formatDuration } from "@oh-my-pi/pi-utils";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { menuHelpLines, menuHintLines } from "../../../keys/menu-hints";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import {
 	collapseCommand,
 	flagsCell,
@@ -35,6 +33,10 @@ import {
 } from "../../../../cli/ps-model";
 import type { UnitScope, UnitSnapshot } from "../../../../daemon/daemon-types";
 import type { PsStatusTone, PsTopModel } from "../../../apps/ps-top/model";
+import { APP_NAME } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { menuHelpLines } from "../../../keys/menu-hints";
+import { menuHintLines } from "../../../keys/menu-hints";
 
 /** Terminal palette slots of the status tones. */
 const GREEN = 2;
@@ -102,7 +104,8 @@ const clampTop = (top: number, total: number, height: number) => Math.max(0, Mat
 defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 	const model = (node.props() as { term?: { ps?: PsTopModel } }).term?.ps;
 	if (!model) return { rows: [] };
-	const pen = penOf(cx.theme);
+	const theme = cx.theme;
+	const pen = penOf(theme);
 	const width = cx.width;
 	const height = Math.max(6, model.screenRows());
 	const now = cx.now();
@@ -155,7 +158,11 @@ defineRolePainter("col", "omp.app.ps", (node, cx): Block => {
 		}
 		model.infoTop = clampTop(model.infoTop, body.length, bodyHeight);
 		return {
-			rows: [header(t("cli.commands.ps.info.titleAnsi")), ...window(body, model.infoTop, bodyHeight, width), ...footer],
+			rows: [
+				header("unit info"),
+				...window(body, model.infoTop, bodyHeight, width),
+				...footer,
+			],
 		};
 	}
 

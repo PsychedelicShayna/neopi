@@ -4,9 +4,8 @@
  * standalone startup splash as fullscreen apps, and binds the scenes to the
  * application's settings, theme service and model registry.
  */
-import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { type JSXNode, jsx, type PageProps, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils";
 import { cfgDisabledProviders, cfgModelRoleStorage } from "../config/model-settings";
 import type { Settings } from "../config/settings";
@@ -14,8 +13,7 @@ import { CURRENT_SETUP_VERSION } from "../config/setup-version";
 import { presentFullscreen } from "../ui/apps/fullscreen";
 import { StartupSplash } from "../ui/setup/splash";
 import type { GlyphPreset, SetupHost, SetupScene, ThemeLook } from "../ui/setup/types";
-import { ALL_SCENES, SetupWizard } from "../ui/setup/wizard";
-import { copyToClipboard } from "../utils/clipboard";
+import { ALL_SCENES, SetupWizard, wizardFocus } from "../ui/setup/wizard";
 import {
 	endThemePreview,
 	getAvailableThemesWithPaths,
@@ -29,6 +27,7 @@ import { createModelBrowserSource } from "./model-browser-source";
 import {
 	cfgColorBlindMode,
 	cfgComposerShape,
+	cfgMotionResolved,
 	cfgSetupVersion,
 	cfgSymbolPreset,
 	cfgThemeDark,
@@ -40,6 +39,7 @@ import {
 	type SetupSceneSelectionOptions,
 	setupWizardAllowed,
 } from "./view-model/setup/wizard";
+import { copyToClipboard } from "../utils/clipboard";
 
 export type { SetupScene } from "../ui/setup/types";
 export { ALL_SCENES, CURRENT_SETUP_VERSION, setupWizardAllowed };
@@ -63,7 +63,8 @@ const TERMINAL_ONLY_SCENES: Record<string, true> = {
 /** Scenes whose question only applies on some installs. */
 const SCENE_APPLIES: Record<string, () => boolean | Promise<boolean>> = {
 	// A terminal serving Glyph Protocol draws omp's icons without a Nerd Font.
-	"glyph-mode": () => !terminalIdentity().glyphs,
+	"glyph-mode": () => !terminalCapabilities().glyphs,
+	"auto-update": () => false,
 };
 
 /** Bind application preferences and runtime effects to the setup presentation. */
@@ -138,9 +139,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 			await ctx.settings.flush();
 		},
 		refreshProvider: async provider => {
-			// An OAuth alias (`openai-codex-device`) stores its credential under the base provider.
-			await ctx.session.modelRegistry.refreshProvider(getOAuthCredentialProvider(provider), "online");
-			await ctx.session.refreshScopedModels();
+			await ctx.session.refreshAfterLogin(provider);
 		},
 		openInBrowser: url => ctx.openInBrowser(url),
 		copyToClipboard,
@@ -169,6 +168,12 @@ export async function selectSetupScenes(
 	return selected;
 }
 
+/** A clock frozen at its start, for setup without animation. */
+function stillClock(): { now: () => number; stop(): void } {
+	const start = Date.now();
+	return { now: () => start, stop: () => {} };
+}
+
 /** A ticking clock for setup animations; `stop` ends it. */
 function setupClock(): { now: () => number; stop(): void } {
 	const now = signal(Date.now());
@@ -190,7 +195,9 @@ export async function runSetupWizard(
 	const shown = ctx.shell.native() ? scenes.filter(scene => !TERMINAL_ONLY_SCENES[scene.id]) : scenes;
 	if (shown.length > 0) {
 		const host = createSetupHost(ctx);
-		const clock = setupClock();
+		// Reduced or no motion: no splash, dissolve or outro, so nothing needs the ticking clock.
+		const animate = cfgMotionResolved.get(ctx.settings).effects;
+		const clock = animate ? setupClock() : stillClock();
 		await presentFullscreen<void>(ctx.shell, screen => {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			return {
@@ -201,16 +208,21 @@ export async function runSetupWizard(
 						version: VERSION,
 						now: clock.now,
 						rows: screen.rows,
+						animate,
 						focus: (node: UiNode) => ctx.shell.focus(node),
 						onDone: () => resolve(),
 					}),
 				done: promise,
+				// Without the splash the wizard opens on a scene: keys go to it from the start.
+				focus: root => wizardFocus(root.children()[0] ?? root),
 				page: SETUP_PAGE,
 				mouse: "click",
 				dispose: () => clock.stop(),
 			};
 		});
 	}
+	ctx.statusLine.refresh();
+	ctx.updateEditorBorderColor();
 	if (options.markComplete !== false) await markSetupWizardComplete(ctx.settings);
 	if (options.playWelcomeIntro !== false) ctx.playWelcomeIntro();
 }

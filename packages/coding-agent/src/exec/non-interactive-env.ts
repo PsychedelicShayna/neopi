@@ -19,7 +19,10 @@ export const NON_INTERACTIVE_ENV: Readonly<Record<string, string>> = {
 	HOMEBREW_PAGER: "cat",
 	LESS: "FRX",
 	NO_COLOR: "1",
-	PYTHONUNBUFFERED: "1",
+	// Python output reaches the preview as it is written. `2`, not `1`, marks the value as the
+	// agent's: the shell hands it only to Python launchers, whose hooks keep it from the processes
+	// they start (`crates/shell/src/host/python.rs`).
+	PYTHONUNBUFFERED: "2",
 	// Disable editor and terminal credential prompts.
 	GIT_EDITOR: "true",
 	VISUAL: "true",

@@ -11,6 +11,7 @@ import {
 	runWithoutDetachedDraft,
 } from "@oh-my-pi/pi-tui/draft-scope";
 import { formatVisionMarker } from "../modes/view-model/prompt/composer-attachments";
+import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { logger } from "@oh-my-pi/pi-utils";
 import { currentControlActor } from "../control/actor";
@@ -69,8 +70,6 @@ import { runProxySlash } from "./proxy";
 import type { SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 const deferCancelValues = argumentValues("cancel");
-
-// Compile the static wrapper without prompt.format(), which would rewrite payload whitespace.
 
 const PERSONA_DEFS: SubcommandDef[] = PERSONA_SUBCOMMANDS.map(item => ({ ...item }));
 const LOADOUT_DEFS: SubcommandDef[] = [
@@ -375,9 +374,10 @@ async function personalityPrompt(settings: Settings, name: string, cwd: string):
 }
 
 function operatorNotice(text: string): string {
-	return prompt.compile(
+	return prompt.render(
 		resolvePromptAsset("system/operator-notice.md", noticeTemplate, { kind: "notice" }).text.trimEnd(),
-	)({ text });
+		{ text },
+	);
 }
 
 function noticeOptions(rawText: string) {
@@ -389,6 +389,15 @@ function noticeOptions(rawText: string) {
 		expandPromptTemplates: false,
 		streamingBehavior: "steer" as const,
 	};
+}
+
+function personalityListing(settings: Settings): string {
+	return [
+		t("commands.neopi.personality", { name: currentPersonalityName(settings) }),
+		t("commands.neopi.available"),
+		...listPersonalityNames(settings).map(name => `  ${name}`),
+		t("commands.neopi.personalityUsage"),
+	].join("\n");
 }
 
 function personalityCompletions(names: readonly string[], prefix: string) {
@@ -421,17 +430,8 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		// dialog; the cache impact the terminal asks about is reported after the change instead.
 		handle: async (command, runtime) => {
 			const requested = command.args.trim();
-			const current = currentPersonalityName(runtime.settings);
 			if (!requested) {
-				const names = listPersonalityNames(runtime.settings);
-				await runtime.output(
-					[
-						t("commands.neopi.personality", { name: current }),
-						t("commands.neopi.available"),
-						...names.map(name => `  ${name}`),
-						t("commands.neopi.personalityUsage"),
-					].join("\n"),
-				);
+				await runtime.output(personalityListing(runtime.settings));
 				return commandConsumed();
 			}
 			try {
@@ -458,7 +458,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			const requested = command.args.trim();
 			if (!requested) {
-				ctx.showPersonalityManager();
+				ctx.showStatus(personalityListing(ctx.settings));
 				return;
 			}
 			try {
@@ -589,6 +589,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const images = runtime.input?.images ? [...runtime.input.images] : [];
 			const imageLinks = runtime.input?.imageLinks ? [...runtime.input.imageLinks] : images.map(() => undefined);
+			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - parsed.input.length) ?? [parsed.input];
 			const id = schedules.schedule(
 				parsed.delayMs,
 				() =>
@@ -603,7 +604,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 								draft.imageLinks = [...imageLinks];
 								// Enter has already removed the submitted text; only refusal paths put it back.
 								try {
-									await ctx.composer.onSubmit?.(parsed.input);
+									await ctx.composer.onSubmit?.(parsed.input, richText);
 								} catch (error) {
 									ctx.composer.setText(parsed.input);
 									draft.images = [...images];
@@ -663,7 +664,6 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const notice = operatorNotice(text);
 			const options = noticeOptions(command.text);
-			ctx.composer.clearSubmittedDraft();
 			if (!runtime.focusedSession && ctx.onInputCallback && !target.isStreaming) {
 				ctx.onInputCallback({ text: notice, ...options, cancelled: false, started: true });
 				return;
@@ -708,12 +708,8 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const ctx = runtime.ctx;
 			clearSubmittedText(runtime);
 			const parsed = parsePersonaCommand(command.args);
-			if (!parsed.verb) {
-				if (runtime.focusedSession) {
-					await focusedRuntimeChoice(runtime, "persona");
-					return;
-				}
-				ctx.showPersonaConfigure("persona");
+			if (!parsed.verb && runtime.focusedSession) {
+				await focusedRuntimeChoice(runtime, "persona");
 				return;
 			}
 			try {
