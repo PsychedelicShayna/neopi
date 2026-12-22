@@ -4,7 +4,6 @@
  */
 import type { Database } from "bun:sqlite";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
 import {
 	getDbBusyTimeoutMs,
 	getModelDbPath,
@@ -657,43 +656,77 @@ function rekeyByPolicy(db: Database): void {
 	}).immediate();
 }
 
-/**
- * A cacheable materialized model. Also checked on the write side against
- * in-memory models, so optional keys may be present as `undefined`.
- */
-const MaterializedModel = type({
-	id: "string > 0",
-	name: "string > 0",
-	api: "string > 0",
-	provider: "string > 0",
-	// Empty is legitimate: Azure-style providers resolve the endpoint from
-	// configuration at request time, and their bundled rows carry "".
-	baseUrl: "string",
-	reasoning: "boolean",
-	input: "('text' | 'image')[] > 0",
-	"headers?": "undefined",
-	supportsComputerUseConfig: "boolean | null",
-	contextWindow: "number > 0 | null",
-	maxTokens: "number > 0 | null",
-	identity: { class: "string" },
-	"compat?": type("object")
-		.narrow(compat => !Array.isArray(compat))
-		.or("undefined"),
-	cost: { input: "number", output: "number", cacheRead: "number", cacheWrite: "number" },
-});
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
+function isNonEmptyString(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
+}
+
+function isValidNumber(value: unknown): value is number {
+	return typeof value === "number" && !Number.isNaN(value);
+}
+
+function isPositiveOrNull(value: unknown): value is number | null {
+	return value === null || (typeof value === "number" && value > 0);
+}
+
+/**
+ * Hand-written guard matching the persisted materialized model schema.
+ * Runs in a tight loop over hundreds of cached models on startup without
+ * compiling or invoking an omptype schema validator.
+ */
 function isMaterializedModel(value: unknown): value is PersistedModel<Api> {
-	return MaterializedModel.allows(value);
+	if (!isPlainRecord(value)) return false;
+	if (
+		!isNonEmptyString(value.id) ||
+		!isNonEmptyString(value.name) ||
+		!isNonEmptyString(value.api) ||
+		!isNonEmptyString(value.provider) ||
+		typeof value.baseUrl !== "string" ||
+		typeof value.reasoning !== "boolean" ||
+		value.headers !== undefined ||
+		(value.supportsComputerUseConfig !== null && typeof value.supportsComputerUseConfig !== "boolean") ||
+		!isPositiveOrNull(value.contextWindow) ||
+		!isPositiveOrNull(value.maxTokens)
+	) {
+		return false;
+	}
+	const input = value.input;
+	if (!Array.isArray(input) || input.length === 0) return false;
+	for (let i = 0; i < input.length; i++) {
+		const modality = input[i];
+		if (modality !== "text" && modality !== "image") return false;
+	}
+	const identity = value.identity;
+	if (!isPlainRecord(identity) || typeof identity.class !== "string") return false;
+	if (value.compat !== undefined && !isPlainRecord(value.compat)) return false;
+	const cost = value.cost;
+	if (
+		!isPlainRecord(cost) ||
+		!isValidNumber(cost.input) ||
+		!isValidNumber(cost.output) ||
+		!isValidNumber(cost.cacheRead) ||
+		!isValidNumber(cost.cacheWrite)
+	) {
+		return false;
+	}
+	return true;
 }
 
 function parseMaterializedModels<TApi extends Api>(serialized: string): Model<TApi>[] | null {
 	try {
 		const parsed: unknown = JSON.parse(serialized);
-		if (!Array.isArray(parsed) || !parsed.every(isMaterializedModel)) return null;
-		return parsed.map(model => ({
-			...model,
-			supportsComputerUseConfig: model.supportsComputerUseConfig ?? undefined,
-		})) as Model<TApi>[];
+		if (!Array.isArray(parsed)) return null;
+		for (let i = 0; i < parsed.length; i++) {
+			const model = parsed[i];
+			if (!isMaterializedModel(model)) return null;
+			if (model.supportsComputerUseConfig === null) {
+				(model as { supportsComputerUseConfig: boolean | undefined }).supportsComputerUseConfig = undefined;
+			}
+		}
+		return parsed as Model<TApi>[];
 	} catch {
 		return null;
 	}
@@ -775,12 +808,7 @@ export function readModelCache<TApi extends Api>(
 
 /** This build's row for `providerId`; rows of other materialization policies are invisible. */
 function queryRow<T>(db: Database, sql: string, providerId: string): T | null {
-	const stmt = db.query<T, [string, string]>(sql);
-	try {
-		return stmt.get(providerId, materializationPolicy());
-	} finally {
-		stmt.finalize();
-	}
+	return db.query<T, [string, string]>(sql).get(providerId, materializationPolicy());
 }
 
 /**

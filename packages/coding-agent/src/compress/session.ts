@@ -15,6 +15,34 @@ import type { AgentSession } from "../session/agent-session";
 import systemPrompt from "./prompts/system.md" with { type: "text" };
 import type { CompressProtocol } from "./protocol";
 
+import type { Api, Model } from "@oh-my-pi/pi-ai";
+import type { AuthStorage } from "../session/auth-storage";
+
+/** Pre-initialized services shared across files in a batch compress run. */
+export interface SharedCompressServices {
+	settings: Settings;
+	authStorage: AuthStorage;
+	modelRegistry: ModelRegistry;
+	resolvedModel?: Model<Api>;
+}
+
+/** Initialize settings, auth, model registry, and CLI model resolution once for a compress batch. */
+export async function createSharedCompressServices(options: {
+	cwd?: string;
+	model?: string;
+}): Promise<SharedCompressServices> {
+	const cwd = options.cwd ?? getProjectDir();
+	const settings = await Settings.init({ cwd });
+	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const modelRegistry = new ModelRegistry(authStorage);
+	await modelRegistry.refresh();
+	const resolved = options.model ? resolveCliModel({ cliModel: options.model, modelRegistry, settings }) : undefined;
+	if (resolved && (resolved.error || !resolved.model)) {
+		throw new Error(resolved.error ?? `Model "${options.model}" not found`);
+	}
+	return { settings, authStorage, modelRegistry, resolvedModel: resolved?.model };
+}
+
 /** A live compress session plus the resolved model label used in reporting. */
 export interface CompressSession {
 	session: AgentSession;
@@ -28,25 +56,23 @@ export async function createCompressSession(options: {
 	protocol: CompressProtocol;
 	/** Distinct per concurrent session; agent ids must be unique within a process. */
 	agentId?: string;
+	shared?: SharedCompressServices;
 }): Promise<CompressSession> {
 	const cwd = options.cwd ?? getProjectDir();
-	const settings = await Settings.init({ cwd });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
-	const modelRegistry = new ModelRegistry(authStorage);
-	await modelRegistry.refresh();
-	// An absent selector means "whatever the session is configured to use", which
-	// resolveCliModel reports as a model-less, error-less result.
-	const resolved = options.model ? resolveCliModel({ cliModel: options.model, modelRegistry, settings }) : undefined;
-	if (resolved && (resolved.error || !resolved.model)) {
-		throw new Error(resolved.error ?? `Model "${options.model}" not found`);
-	}
+	const services =
+		options.shared ??
+		(await createSharedCompressServices({
+			cwd,
+			model: options.model,
+		}));
+	const { settings, authStorage, modelRegistry, resolvedModel } = services;
 	const { session } = await createAgentSession({
 		cwd,
 		settings,
 		authStorage,
 		modelRegistry,
 		cacheWarming: "off",
-		...(resolved?.model ? { model: resolved.model } : {}),
+		...(resolvedModel ? { model: resolvedModel } : {}),
 		customTools: [options.protocol.rewriteTool(), options.protocol.approveTool()],
 		toolNames: ["rewrite", "approve"],
 		restrictToolNames: true,
@@ -70,6 +96,6 @@ export async function createCompressSession(options: {
 		agentId: options.agentId ?? "Compress",
 		agentDisplayName: "compress",
 	});
-	const active = resolved?.model ?? session.model;
+	const active = resolvedModel ?? session.model;
 	return { session, model: active ? formatModelString(active) : "session default" };
 }
