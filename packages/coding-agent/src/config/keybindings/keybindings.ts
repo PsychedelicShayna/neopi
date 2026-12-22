@@ -245,6 +245,11 @@ export class KeybindingsManager {
 		return [...(this.#keys.get(action) ?? [])];
 	}
 
+	/** Whether the user's own keymap binds (or unbinds) `action`, rather than leaving its default. */
+	customized(action: Keybinding): boolean {
+		return action !== "app.stt.toggle" && this.#userBindings[action] !== undefined;
+	}
+
 	getSequences(action: Keybinding): readonly (readonly [string, string])[] {
 		return this.#sequences.get(action) ?? [];
 	}
