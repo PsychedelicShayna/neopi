@@ -1,7 +1,6 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
-import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -14,6 +13,7 @@ import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
 import { evaluateSubmitTrigger } from "./submit-trigger";
+import { sharedAudioCapture } from "./shared-audio-capture";
 import { rmsLevel } from "./wav";
 import { WavFileRecorder } from "./wav-file-recorder";
 
@@ -148,7 +148,8 @@ export class STTController {
 			this.#getSessionId = dependencies?.getSessionId;
 			this.#getSessionProvider = dependencies?.getSessionProvider;
 		} else {
-			this.#createCapture = openMicrophone;
+			// One microphone stream serves live voice and every dictation path; a failed open reports through `onAudio`.
+			this.#createCapture = async onAudio => sharedAudioCapture(16_000, onAudio);
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;

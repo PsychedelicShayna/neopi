@@ -157,8 +157,9 @@ describe("STTController cloud transcription", () => {
 				text: "please review this submit.",
 				usage: ZERO_USAGE,
 			});
-			const { stt, editor, options } = capture();
+			const { stt, editor, options, samples } = capture();
 			await stt.start(editor, { ...options, manualSubmit });
+			samples(new Float32Array([0.25]));
 			await stt.stop();
 
 			expect(editor.commitVolatileText).toHaveBeenCalledWith("please review this submit.");
@@ -193,8 +194,10 @@ describe("STTController cloud transcription", () => {
 	it("keeps the mic off after a hold that begins and ends while the previous clip is transcribing", async () => {
 		const transcribed = Promise.withResolvers<TranscriptionResult>();
 		vi.spyOn(transcription, "transcribeAudio").mockReturnValue(transcribed.promise);
-		const { stt, microphone, editor, options } = capture();
+		const { stt, microphone, editor, options, samples } = capture();
 		await stt.start(editor, options);
+		// An empty recording is never transcribed, so the first clip carries audio.
+		samples(new Float32Array([0.25]));
 		const transcribing = stt.stop();
 		await stt.start(editor, options);
 		transcribed.resolve({ text: "first clip", usage: ZERO_USAGE });

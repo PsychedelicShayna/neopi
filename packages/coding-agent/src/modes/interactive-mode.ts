@@ -8596,10 +8596,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler {
 		return {
 			// Reactive (a field's `hold` prop follows it): the frame's dictation state is set exactly while stt.enabled is.
-			enabled: () => this.#frame.dictation() !== undefined,
+			// A cadence hold engages only while no capture runs; a hosted one must keep its `hold` prop until release.
+			enabled: () =>
+				this.#frame.dictation() !== undefined && (this.shell.host?.feature("hold") === true || this.sttIdle),
 			hosted: () => this.shell.host?.feature("hold") === true,
-			onStart: () => void this.#readySTTController()?.start(target, this.#dictationCallbacks(target)),
-			onEnd: () => void this.#sttController?.stop(),
+			onStart: () => void this.#readySTTController()?.holdStart(target, this.#dictationCallbacks(target)),
+			onEnd: () => void this.#sttController?.holdEnd(),
+			onLatch: () =>
+				this.showStatus(translate("overlays.interactive_mode.dictation_latched"), { key: "dictation" }),
 		};
 	}
 

@@ -1151,6 +1151,8 @@ export interface InteractiveModeContext {
 	handleLiveDestinationCycle(): void;
 	/** Whether a live voice call of either engine is connected, connecting, or closing. */
 	readonly liveCallActive: boolean;
+	/** `/voice` is on: it speaks each reply itself, so automatic speech stays quiet. */
+	readonly localVoiceActive: boolean;
 	/** Whether that call is `/neolive`, which types speech into the composer and routes its submits. */
 	readonly neoLiveActive: boolean;
 	/** Route submitted text by the `/neolive` input destination. */

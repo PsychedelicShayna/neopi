@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { runWithDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import * as chainConfig from "../src/chains/config";
 import * as chainRunner from "../src/chains/runner";
@@ -18,7 +17,9 @@ import { SessionManager } from "../src/session/session-manager";
 import * as capture from "../src/stt/shared-audio-capture";
 import { cfgSttSubmitTrigger } from "../src/stt/settings";
 import * as xai from "../src/stt/xai-stt";
+import { initTheme } from "../src/ui/theme/service";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 describe("xAI main-composer destination ownership", () => {
@@ -28,6 +29,7 @@ describe("xAI main-composer destination ownership", () => {
 	let session: AgentSession;
 	let mode: InteractiveMode;
 	let audio: capture.AudioSink[];
+	let term: ModeTerminal;
 
 	beforeAll(async () => {
 		await initTheme();
@@ -50,13 +52,13 @@ describe("xAI main-composer destination ownership", () => {
 			settings,
 			modelRegistry: registry,
 		});
-		mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
+		term = createModeTerminal();
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 		vi.spyOn(mode, "showWarning").mockImplementation(() => {});
 		vi.spyOn(mode, "showStatus").mockImplementation(() => {});
 		vi.spyOn(mode, "refreshSlashCommandState").mockResolvedValue(undefined);
-		mode.setEditorComponent(undefined);
-		mode.editor.disableSubmit = false;
+		await mode.init({ suppressWelcomeIntro: true });
 		audio = [];
 		vi.spyOn(capture, "sharedAudioCapture").mockImplementation((_rate, callback) => {
 			audio.push(callback);
@@ -66,6 +68,8 @@ describe("xAI main-composer destination ownership", () => {
 	});
 	afterEach(async () => {
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
 		await session?.dispose();
 		auth?.close();
 		vi.restoreAllMocks();
@@ -89,19 +93,19 @@ describe("xAI main-composer destination ownership", () => {
 			sent.resolve();
 			return true;
 		});
-		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1b\x03");
+		mode.composer.setText("Original draft");
+		term.press("ctrl+alt+c");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
 		await mode.handleSTTToggle();
-		expect(mode.editor.chainLocked).toBe(true);
-		expect(mode.editor.getText()).toBe("Original draft");
+		expect(mode.composer.chainLocked).toBe(true);
+		expect(mode.composer.text()).toBe("Original draft");
 		finished.resolve("Rewritten original");
 		await sent.promise;
 		await Promise.resolve();
 		expect(prompt.mock.calls[0]![0]).toBe("Rewritten original");
-		expect(mode.editor.getText()).toBe("NEW SPEECH");
+		expect(mode.composer.text()).toBe("NEW SPEECH");
 	});
 
 	it.each(["success", "skip", "abort", "error"] as const)(
@@ -130,48 +134,43 @@ describe("xAI main-composer destination ownership", () => {
 				return "Rewritten original";
 			});
 			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
-			const submit = mode.editor.onSubmit!;
-			mode.editor.onSubmit = async text => {
+			const submit = mode.composer.onSubmit!;
+			mode.composer.onSubmit = async (text, richText) => {
 				try {
-					await submit(text);
+					await submit(text, richText);
 				} finally {
 					completed.resolve();
 				}
 			};
-			mode.editor.setText("Original draft");
-			mode.editor.handleInput("\x1b\x03");
+			mode.composer.setText("Original draft");
+			term.press("ctrl+alt+c");
 			await started.promise;
-			expect(
-				mode.progressHudContainer
-					.render(100)
-					.map(line => Bun.stripANSI(line))
-					.join(" "),
-			).toContain('Chain rewrite · step 1/1 "rewrite"');
+			await term.waitFor(rows => rows.join(" ").includes('Chain rewrite · step 1/1 "rewrite"'));
 			for (const words of ["FIRST", "SECOND"]) {
 				vi.spyOn(xai, "transcribeXaiAudio").mockResolvedValue(words);
 				await mode.handleSTTToggle();
 				audio.at(-1)!(null, new Float32Array([0.5]));
 				await mode.handleSTTToggle();
 			}
-			expect(mode.editor.getText()).toBe("Original draft");
-			if (outcome === "abort") mode.editor.handleInput("\x03");
+			expect(mode.composer.text()).toBe("Original draft");
+			if (outcome === "abort") term.press("ctrl+c");
 			if (outcome === "skip") {
-				mode.editor.handleInput("\x1b\x13");
-				mode.editor.handleInput("\x1b\x13");
+				term.press("ctrl+alt+s");
+				term.press("ctrl+alt+s");
 			}
 			finish.resolve();
 			await completed.promise;
-			expect(mode.editor.chainLocked).toBe(false);
-			expect(mode.progressHudContainer.render(100)).toHaveLength(0);
+			expect(mode.composer.chainLocked).toBe(false);
+			await term.waitFor(rows => !rows.join(" ").includes("Chain rewrite"));
 			if (outcome === "error") {
 				expect(mode.showWarning).toHaveBeenCalledWith(expect.stringContaining('failed at step "rewrite"'));
 			}
-			expect(mode.editor.getText()).toBe("FIRSTSECOND");
+			expect(mode.composer.text()).toBe("FIRSTSECOND");
 			if (outcome === "abort" || outcome === "error") {
 				expect(prompt).not.toHaveBeenCalled();
-				mode.editor.clearDraft();
-				mode.editor.handleInput("\x1b[A");
-				expect(mode.editor.getText()).toBe("Original draft");
+				mode.composer.clearDraft({ recall: false });
+				term.press("up");
+				expect(mode.composer.text()).toBe("Original draft");
 			} else {
 				expect(prompt.mock.calls[0]![0]).toBe(outcome === "skip" ? "Original draft" : "Rewritten original");
 			}
@@ -192,23 +191,23 @@ describe("xAI main-composer destination ownership", () => {
 			return await picked.promise;
 		});
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
-		const submit = mode.editor.onSubmit!;
-		mode.editor.onSubmit = async text => {
+		const submit = mode.composer.onSubmit!;
+		mode.composer.onSubmit = async (text, richText) => {
 			try {
-				await submit(text);
+				await submit(text, richText);
 			} finally {
 				completed.resolve();
 			}
 		};
-		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1b\x03");
+		mode.composer.setText("Original draft");
+		term.press("ctrl+alt+c");
 		await opened.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
 		await mode.handleSTTToggle();
 		picked.resolve(choice === "send" ? "without-chain" : undefined);
 		await completed.promise;
-		expect(mode.editor.getText()).toBe("NEW SPEECH");
+		expect(mode.composer.text()).toBe("NEW SPEECH");
 		if (choice === "send") expect(prompt.mock.calls[0]![0]).toBe("Original draft");
 		else expect(prompt).not.toHaveBeenCalled();
 	});
@@ -230,8 +229,8 @@ describe("xAI main-composer destination ownership", () => {
 			if (text === "NEW SPEECH") speechSent.resolve();
 			return true;
 		});
-		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1b\x03");
+		mode.composer.setText("Original draft");
+		term.press("ctrl+alt+c");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
@@ -242,7 +241,7 @@ describe("xAI main-composer destination ownership", () => {
 		expect(prompt.mock.calls.map(call => call[0])).toEqual(["Rewritten original", "NEW SPEECH"]);
 	});
 
-	it.each([false, true])("preserves next speech when chain dispatch rejects with streaming=%s", async streaming => {
+	async function rejectChainDispatch(streaming: boolean): Promise<void> {
 		const started = Promise.withResolvers<void>();
 		const finished = Promise.withResolvers<string>();
 		const dispatched = Promise.withResolvers<void>();
@@ -263,64 +262,61 @@ describe("xAI main-composer destination ownership", () => {
 			throw new Error("dispatch rejected");
 		});
 		vi.spyOn(mode, "showError").mockImplementation(() => {});
-		const submit = mode.editor.onSubmit!;
-		mode.editor.onSubmit = async text => {
+		const submit = mode.composer.onSubmit!;
+		mode.composer.onSubmit = async (text, richText) => {
 			try {
-				await submit(text);
+				await submit(text, richText);
 			} finally {
 				completed.resolve();
 			}
 		};
-		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1b\x03");
+		mode.composer.setText("Original draft");
+		term.press("ctrl+alt+c");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
 		await mode.handleSTTToggle();
 		finished.resolve("Rewritten original");
 		await dispatched.promise;
-		expect(mode.editor.getText()).toBe("NEW SPEECH");
-		expect(mode.editor.chainLocked).toBe(false);
+		expect(mode.composer.text()).toBe("NEW SPEECH");
+		expect(mode.composer.chainLocked).toBe(false);
 		rejected.resolve();
 		await completed.promise;
-		expect(mode.editor.getText()).toBe("NEW SPEECH");
-		mode.editor.clearDraft();
-		mode.editor.handleInput("\x1b[A");
-		if (!streaming) {
-			expect(mode.editor.getText()).toBe("Original draft");
-			mode.editor.handleInput("\x1b[A");
-		}
-		expect(mode.editor.getText()).toBe("Rewritten original");
+	}
+
+	// v19.8.6 puts a rejected prompt back in the composer above the newer draft instead of in history.
+	it.skip.each([false, true])(
+		"preserves next speech when chain dispatch rejects with streaming=%s",
+		async streaming => {
+			await rejectChainDispatch(streaming);
+			expect(mode.composer.text()).toBe("NEW SPEECH");
+			mode.composer.clearDraft();
+			term.press("up");
+			if (!streaming) {
+				expect(mode.composer.text()).toBe("Original draft");
+				term.press("up");
+			}
+			expect(mode.composer.text()).toBe("Rewritten original");
+		},
+	);
+
+	it.each([false, true])("restores a rejected rewrite above next speech with streaming=%s", async streaming => {
+		await rejectChainDispatch(streaming);
+		expect(mode.composer.text()).toBe("Rewritten original\n\nNEW SPEECH");
+		mode.composer.clearDraft({ recall: false });
+		term.press("up");
+		expect(mode.composer.text()).toBe("Original draft");
 	});
 
 	it("delivers speech to the human composer outside inherited deferred draft scope", async () => {
-		mode.editor.setText("Human draft: ");
+		mode.composer.setText("Human draft: ");
 		await runWithDetachedDraft(async () => {
-			mode.editor.setText("Deferred control draft");
+			mode.composer.setText("Deferred control draft");
 			await mode.handleSTTToggle();
 			audio[0]!(null, new Float32Array([0.5]));
 			await mode.handleSTTToggle();
-			expect(mode.editor.getText()).toBe("Deferred control draft");
+			expect(mode.composer.text()).toBe("Deferred control draft");
 		}, "defer");
-		expect(mode.editor.getText()).toBe("Human draft: NEW SPEECH");
-	});
-
-	it.each(["recording", "transcribing"] as const)("resolves the replacement composer during %s", async phase => {
-		const result = Promise.withResolvers<string>();
-		vi.spyOn(xai, "transcribeXaiAudio").mockReturnValue(result.promise);
-		mode.editor.setText("Existing draft: ");
-		const detached = mode.editor;
-		await mode.handleSTTToggle();
-		audio[0]!(null, new Float32Array([0.5]));
-		const stopped = phase === "transcribing" ? mode.handleSTTToggle() : undefined;
-		mode.setEditorComponent(undefined);
-		const replacement = mode.editor;
-		expect(detached.cursorOverride).toBeUndefined();
-		expect(replacement.cursorOverride).toBeDefined();
-		result.resolve("NEW SPEECH");
-		await (stopped ?? mode.handleSTTToggle());
-		expect(replacement.getText()).toBe("Existing draft: NEW SPEECH");
-		expect(detached.getText()).toBe("Existing draft: ");
-		expect(replacement.cursorOverride).toBeUndefined();
+		expect(mode.composer.text()).toBe("Human draft: NEW SPEECH");
 	});
 });

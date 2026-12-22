@@ -249,6 +249,8 @@
 ### Fixed
 
 - `Ctrl+R` and `Alt+U` redo again in the composer's Vim Normal mode.
+- `/voice` no longer reads replies twice when automatic speech is also on.
+- Push-to-talk stops only the recording it started, and Backspace during the hold says that dictation is latched. Dictation shares one microphone with live voice again.
 - Prompt chains send the rewritten prompt to the model again instead of what was typed, and Up recalls what was typed.
 - HTML forms in Kitty remove their pictures on close and resize without removing matching images already in scrollback.
 - `/hotkeys` shows colored shortcut provenance in the terminal and updates native navigation hints when Vim mode changes.
