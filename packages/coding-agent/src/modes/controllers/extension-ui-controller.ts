@@ -709,93 +709,102 @@ export class ExtensionUiController {
 		});
 		try {
 			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
-				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
-					const composer = this.ctx.composer;
-					const grants = prompt.grants ?? [];
-					const answer = (choice: ApprovalChoice): void => {
-						if (choice.kind === "once") settle(onceLabel);
-						else if (choice.kind === "session") settle(sessionLabel);
-						else {
-							const grant = grants[choice.index];
-							settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
-						}
-					};
-					// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
-					const field = composer.field;
-					const path = pathTo([composer.node], field);
-					const fieldContext = () =>
-						widgetContext(path, {
-							focus: node => this.ctx.shell.focus(node),
-							pageRows: this.ctx.shell.size().rows,
-						});
-					this.ctx.closeLinkBrowser();
-					this.ctx.closeTranscriptCopyMode();
-					// Right over the composer, which stays and takes the typing the dialog hands it.
-					const slot = this.ctx.shell.dock.slot("approval");
-					let node: UiNode | undefined;
-					slot.set(
-						() =>
-							(node = singleNode(
-								ApprovalDialog({
-									prompt: prompt.compact,
-									onApprove: answer,
-									onDeny: () => settle("Deny"),
-									options: {
-										fullPrompt: prompt.full,
-										shellCommand: prompt.shellCommand,
-										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
-										timeout: dialogOptions?.timeout,
-										onTimeout: dialogOptions?.onTimeout,
-										onTimeoutStart: dialogOptions?.onTimeoutStart,
-										onTimeoutReset: dialogOptions?.onTimeoutReset,
-										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
-										...(grants.length > 0 ? { grants } : {}),
-										draft: {
-											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
-											handleInput: key => {
-												if (this.ctx.keybindings.matches(key, "app.interrupt")) composer.clearDraft();
-												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
-													void this.ctx.handleImagePaste();
-												else if (!composer.handleDraftKey(key))
-													widgetFor(field)?.key?.(field, key, fieldContext());
-											},
-											handlePaste: paste => {
-												if (!bubblePaste(path, paste))
-													widgetFor(field)?.paste?.(field, paste, fieldContext());
+				this.#presentDialog(
+					{ kind: "permission", msg: prompt.compact },
+					signal,
+					settle => {
+						const composer = this.ctx.composer;
+						const grants = prompt.grants ?? [];
+						const answer = (choice: ApprovalChoice): void => {
+							if (choice.kind === "once") settle(onceLabel);
+							else if (choice.kind === "session") settle(sessionLabel);
+							else {
+								const grant = grants[choice.index];
+								settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
+							}
+						};
+						// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
+						const field = composer.field;
+						const path = pathTo([composer.node], field);
+						const fieldContext = () =>
+							widgetContext(path, {
+								focus: node => this.ctx.shell.focus(node),
+								pageRows: this.ctx.shell.size().rows,
+							});
+						this.ctx.closeLinkBrowser();
+						this.ctx.closeTranscriptCopyMode();
+						// Right over the composer, which stays and takes the typing the dialog hands it.
+						const slot = this.ctx.shell.dock.slot("approval");
+						let node: UiNode | undefined;
+						slot.set(
+							() =>
+								(node = singleNode(
+									ApprovalDialog({
+										prompt: prompt.compact,
+										onApprove: answer,
+										onDeny: () => settle("Deny"),
+										options: {
+											fullPrompt: prompt.full,
+											shellCommand: prompt.shellCommand,
+											strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
+											timeout: dialogOptions?.timeout,
+											onTimeout: dialogOptions?.onTimeout,
+											onTimeoutStart: dialogOptions?.onTimeoutStart,
+											onTimeoutReset: dialogOptions?.onTimeoutReset,
+											...(sessionLabel ? { session: { label: sessionLabel } } : {}),
+											...(grants.length > 0 ? { grants } : {}),
+											draft: {
+												hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+												handleInput: key => {
+													if (this.ctx.keybindings.matches(key, "app.interrupt")) composer.clearDraft();
+													else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
+														void this.ctx.handleImagePaste();
+													else if (!composer.handleDraftKey(key))
+														widgetFor(field)?.key?.(field, key, fieldContext());
+												},
+												handlePaste: paste => {
+													if (!bubblePaste(path, paste))
+														widgetFor(field)?.paste?.(field, paste, fieldContext());
+												},
 											},
 										},
-									},
-								}),
-							)),
-					);
-					// The dialog holds focus, so the draft's terminal caret follows the dialog's focus.
-					const releaseCaretFocus = node ? composer.lendCaretFocus(node) : () => {};
-					if (node) this.ctx.shell.focus(node);
-					// Its submissions steer this (main) session, even from a focused agent's view.
-					this.ctx.approvalOwnsComposer = true;
-					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
-					return () => {
-						this.ctx.approvalOwnsComposer = false;
-						releaseCaretFocus();
-						releaseComposerOwner();
-						slot.clear();
-						this.#focusComposer();
-					};
-				}, {
-					family: "approval",
-					kind: "approval",
-					title: prompt.tool ? `Approve ${prompt.tool.name}?` : prompt.compact,
-					schema: prompt.tool ? { toolName: prompt.tool.name, details: prompt.tool.details } : undefined,
-					canSettle: () => !prompt.tool?.interactiveOnly && cfgControlApprovals.get(session.settings) === true,
-					convert: value => {
-						const decision = typeof value === "object" && value !== null && "approved" in value ? value.approved : value;
-						if (decision === false || decision === "Deny") return "Deny";
-						if (decision !== true && decision !== "Approve") return undefined;
-						const actor = currentControlActor();
-						if (actor) this.ctx.showStatus(`⌁ ${actor.label}#${actor.connectionId} approved ${prompt.tool?.name ?? prompt.compact}`);
-						return onceLabel;
+									}),
+								)),
+						);
+						// The dialog holds focus, so the draft's terminal caret follows the dialog's focus.
+						const releaseCaretFocus = node ? composer.lendCaretFocus(node) : () => {};
+						if (node) this.ctx.shell.focus(node);
+						// Its submissions steer this (main) session, even from a focused agent's view.
+						this.ctx.approvalOwnsComposer = true;
+						const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
+						return () => {
+							this.ctx.approvalOwnsComposer = false;
+							releaseCaretFocus();
+							releaseComposerOwner();
+							slot.clear();
+							this.#focusComposer();
+						};
 					},
-				}),
+					{
+						family: "approval",
+						kind: "approval",
+						title: prompt.tool ? `Approve ${prompt.tool.name}?` : prompt.compact,
+						schema: prompt.tool ? { toolName: prompt.tool.name, details: prompt.tool.details } : undefined,
+						canSettle: () => !prompt.tool?.interactiveOnly && cfgControlApprovals.get(session.settings) === true,
+						convert: value => {
+							const decision =
+								typeof value === "object" && value !== null && "approved" in value ? value.approved : value;
+							if (decision === false || decision === "Deny") return "Deny";
+							if (decision !== true && decision !== "Approve") return undefined;
+							const actor = currentControlActor();
+							if (actor)
+								this.ctx.showStatus(
+									`⌁ ${actor.label}#${actor.connectionId} approved ${prompt.tool?.name ?? prompt.compact}`,
+								);
+							return onceLabel;
+						},
+					},
+				),
 			);
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
@@ -877,9 +886,11 @@ export class ExtensionUiController {
 		const remoteSignal = linkedSignal(signal, remoteAbort);
 		const remoteResult = control
 			? control(remoteSignal).then((value): GuestResult<T | undefined> =>
-				value === "unavailable" ? { kind: "unavailable" } : { kind: "answered", value },
-			)
-			: host ? remote(host, remoteSignal) : null;
+					value === "unavailable" ? { kind: "unavailable" } : { kind: "answered", value },
+				)
+			: host
+				? remote(host, remoteSignal)
+				: null;
 		if (!remoteResult) return local(signal);
 		const localAbort = new AbortController();
 		const localWinner = local(linkedSignal(signal, localAbort)).then(value => ({ remote: false, value }));
@@ -1062,8 +1073,18 @@ export class ExtensionUiController {
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints, ...controls, keepsOpenOnSteer: !!detachSignal, detached: !!detachSignal?.aborted };
-		const detach = () => { ask.detached = true; };
+		const ask: MountedAsk = {
+			node: node!,
+			cancel,
+			setFocused,
+			keyHints,
+			...controls,
+			keepsOpenOnSteer: !!detachSignal,
+			detached: !!detachSignal?.aborted,
+		};
+		const detach = () => {
+			ask.detached = true;
+		};
 		detachSignal?.addEventListener("abort", detach, { once: true });
 		this.#ask.set(ask);
 		const composerInPlace = () => !ask.detached || !this.#dialogActive;
@@ -1105,87 +1126,93 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: first && fieldQuestions(form).get(first),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
-			const model = new HtmlFormModel(
-				form,
-				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
-					onAction: id => settle(id === "decline" ? "decline" : undefined),
-					onTimeout: result => {
-						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(
+			prompt,
+			signal,
+			settle => {
+				const model = new HtmlFormModel(
+					form,
+					{
+						onSubmit: result => settle(result),
+						onCancel: () => settle(undefined),
+						onAction: id => settle(id === "decline" ? "decline" : undefined),
+						onTimeout: result => {
+							dialogOptions.onTimeout?.();
+							settle({ ...result, timedOut: true });
+						},
+						claimKeys: () => this.focusAsk(),
+						releaseKeys: () => this.#focusComposer(),
+						typeDraft: text => this.#typeDraft(text),
+						// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
+						onPasteClipboard: () => this.ctx.handleImagePaste(),
+						...(dialogOptions.acceptImages
+							? {
+									onPasteImage: () => void this.ctx.handleImagePaste(),
+									onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
+								}
+							: {}),
 					},
-					claimKeys: () => this.focusAsk(),
-					releaseKeys: () => this.#focusComposer(),
-					typeDraft: text => this.#typeDraft(text),
-					// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
-					onPasteClipboard: () => this.ctx.handleImagePaste(),
-					...(dialogOptions.acceptImages
-						? {
-								onPasteImage: () => void this.ctx.handleImagePaste(),
-								onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
-							}
-						: {}),
-				},
-				{
-					focused: false,
-					vim: this.ctx.dialogVim(),
-					native: () => this.ctx.shell.native(),
-					actions: declinable ? DECLINE_ACTIONS : undefined,
-				},
-			);
-			const media = formMedia(form, this.ctx.sessionManager.getCwd());
-			const timeout = dialogOptions.timeout;
-			const unmount = this.#mountAsk(
-				() =>
-					HtmlFormDialog({
-						model,
-						media,
-						now: askClock(timeout),
-						timeout,
-						terminalRows: () => this.ctx.shell.size().rows,
-						skipNotice: () => this.#skipNotice(),
-						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
-						terminalCursor: () => this.ctx.composer.caret() === "terminal",
-					}),
-				() => settle(undefined),
-				focused => model.focused.set(focused),
-				() => htmlFormKeyHints(model),
-				dialogOptions.detach,
-			);
-			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
-			const askNode = this.#ask.peek()?.node;
-			const stopImagePaste =
-				dialogOptions.acceptImages && askNode
-					? createRoot(dispose => {
-							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
-								node: askNode,
-								attachImage: (image, dims) => void model.attachImage(image, dims),
-								setText: text => void model.setBoxText(text),
-								insertText: text => model.insertText(text),
-							};
-							const takesImages = computed(() => model.imagesTaken());
-							effect(() => {
-								if (takesImages()) this.ctx.promptPasteTarget = target;
-								else this.#releasePromptPasteTarget(askNode);
-							});
-							return () => {
-								dispose();
-								this.#releasePromptPasteTarget(askNode);
-							};
-						})
-					: undefined;
-			return () => {
-				stopImagePaste?.();
-				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (dialogOptions.signal?.aborted) {
-					const given = givenFormAnswers(form, model.result());
-					if (given) dialogOptions.onAbandon?.(given);
-				}
-				unmount();
-			};
-		}, undefined, dialogOptions.detach);
+					{
+						focused: false,
+						vim: this.ctx.dialogVim(),
+						native: () => this.ctx.shell.native(),
+						actions: declinable ? DECLINE_ACTIONS : undefined,
+					},
+				);
+				const media = formMedia(form, this.ctx.sessionManager.getCwd());
+				const timeout = dialogOptions.timeout;
+				const unmount = this.#mountAsk(
+					() =>
+						HtmlFormDialog({
+							model,
+							media,
+							now: askClock(timeout),
+							timeout,
+							terminalRows: () => this.ctx.shell.size().rows,
+							skipNotice: () => this.#skipNotice(),
+							// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
+							terminalCursor: () => this.ctx.composer.caret() === "terminal",
+						}),
+					() => settle(undefined),
+					focused => model.focused.set(focused),
+					() => htmlFormKeyHints(model),
+					dialogOptions.detach,
+				);
+				// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
+				const askNode = this.#ask.peek()?.node;
+				const stopImagePaste =
+					dialogOptions.acceptImages && askNode
+						? createRoot(dispose => {
+								const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+									node: askNode,
+									attachImage: (image, dims) => void model.attachImage(image, dims),
+									setText: text => void model.setBoxText(text),
+									insertText: text => model.insertText(text),
+								};
+								const takesImages = computed(() => model.imagesTaken());
+								effect(() => {
+									if (takesImages()) this.ctx.promptPasteTarget = target;
+									else this.#releasePromptPasteTarget(askNode);
+								});
+								return () => {
+									dispose();
+									this.#releasePromptPasteTarget(askNode);
+								};
+							})
+						: undefined;
+				return () => {
+					stopImagePaste?.();
+					// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
+					if (dialogOptions.signal?.aborted) {
+						const given = givenFormAnswers(form, model.result());
+						if (given) dialogOptions.onAbandon?.(given);
+					}
+					unmount();
+				};
+			},
+			undefined,
+			dialogOptions.detach,
+		);
 	}
 
 	/** A `<booldeck>` deck in the composer's place ({@link SwipeDeckDialog}). */
@@ -1198,47 +1225,53 @@ export class ExtensionUiController {
 			kind: "question",
 			msg: cardQuestion(form.cards[0]!),
 		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
-			const model = new SwipeDeckModel(
-				form,
-				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
-					onTimeout: result => {
-						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
+		return this.#presentDialog<ExtensionFormDialogResult>(
+			prompt,
+			signal,
+			settle => {
+				const model = new SwipeDeckModel(
+					form,
+					{
+						onSubmit: result => settle(result),
+						onCancel: () => settle(undefined),
+						onTimeout: result => {
+							dialogOptions.onTimeout?.();
+							settle({ ...result, timedOut: true });
+						},
+						claimKeys: () => this.focusAsk(),
+						releaseKeys: () => this.#focusComposer(),
 					},
-					claimKeys: () => this.focusAsk(),
-					releaseKeys: () => this.#focusComposer(),
-				},
-				{ focused: false, native: () => this.ctx.shell.native() },
-			);
-			const media = formMedia(form, this.ctx.sessionManager.getCwd());
-			const timeout = dialogOptions.timeout;
-			const unmount = this.#mountAsk(
-				() =>
-					SwipeDeckDialog({
-						model,
-						media,
-						now: askClock(timeout),
-						timeout,
-						terminalRows: () => this.ctx.shell.size().rows,
-						skipNotice: () => this.#skipNotice(),
-					}),
-				() => settle(undefined),
-				focused => model.focused.set(focused),
-				() => swipeDeckKeyHints(model),
-				dialogOptions.detach,
-			);
-			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
-				if (dialogOptions.signal?.aborted) {
-					const given = givenFormAnswers(form, model.result());
-					if (given) dialogOptions.onAbandon?.(given);
-				}
-				unmount();
-			};
-		}, undefined, dialogOptions.detach);
+					{ focused: false, native: () => this.ctx.shell.native() },
+				);
+				const media = formMedia(form, this.ctx.sessionManager.getCwd());
+				const timeout = dialogOptions.timeout;
+				const unmount = this.#mountAsk(
+					() =>
+						SwipeDeckDialog({
+							model,
+							media,
+							now: askClock(timeout),
+							timeout,
+							terminalRows: () => this.ctx.shell.size().rows,
+							skipNotice: () => this.#skipNotice(),
+						}),
+					() => settle(undefined),
+					focused => model.focused.set(focused),
+					() => swipeDeckKeyHints(model),
+					dialogOptions.detach,
+				);
+				return () => {
+					// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+					if (dialogOptions.signal?.aborted) {
+						const given = givenFormAnswers(form, model.result());
+						if (given) dialogOptions.onAbandon?.(given);
+					}
+					unmount();
+				};
+			},
+			undefined,
+			dialogOptions.detach,
+		);
 	}
 
 	/**
@@ -1424,140 +1457,146 @@ export class ExtensionUiController {
 			convert: value => controlAnswerToAskResult(questions, value),
 		};
 		const prompt = { kind: "question", msg: questions[0]?.question } as const;
-		return this.#presentDialog<ExtensionAskDialogResult>(prompt, signal, settle => {
-			let promptEditor: OverlayHandle | undefined;
-			let promptResolve: ((value: PromptAnswer) => void) | undefined;
-			let closed = false;
+		return this.#presentDialog<ExtensionAskDialogResult>(
+			prompt,
+			signal,
+			settle => {
+				let promptEditor: OverlayHandle | undefined;
+				let promptResolve: ((value: PromptAnswer) => void) | undefined;
+				let closed = false;
 
-			const closePrompt = (value: PromptAnswer): void => {
-				const resolvePrompt = promptResolve;
-				if (!resolvePrompt) return;
-				promptResolve = undefined;
-				if (promptEditor) {
-					this.#releasePromptPasteTarget(promptEditor.node);
-					promptEditor.close();
-				}
-				promptEditor = undefined;
-				resolvePrompt?.(value);
-			};
+				const closePrompt = (value: PromptAnswer): void => {
+					const resolvePrompt = promptResolve;
+					if (!resolvePrompt) return;
+					promptResolve = undefined;
+					if (promptEditor) {
+						this.#releasePromptPasteTarget(promptEditor.node);
+						promptEditor.close();
+					}
+					promptEditor = undefined;
+					resolvePrompt?.(value);
+				};
 
-			const finishPrompt = (value: PromptAnswer): void => {
-				closePrompt(value);
-				// Let the ask apply the answer and clear its prompt guard before making it
-				// interactive again (the composer back, the keys to the ask). This single-hop
-				// deferral relies on the model clearing its prompt guard in the synchronous resume
-				// after its lone `await` of the prompt (no await before the `finally`); adding one
-				// there reopens the drop-Enter race, so revisit this deferral then.
-				queueMicrotask(() => {
-					if (!closed) this.focusAsk();
-				});
-			};
+				const finishPrompt = (value: PromptAnswer): void => {
+					closePrompt(value);
+					// Let the ask apply the answer and clear its prompt guard before making it
+					// interactive again (the composer back, the keys to the ask). This single-hop
+					// deferral relies on the model clearing its prompt guard in the synchronous resume
+					// after its lone `await` of the prompt (no await before the `finally`); adding one
+					// there reopens the drop-Enter race, so revisit this deferral then.
+					queueMicrotask(() => {
+						if (!closed) this.focusAsk();
+					});
+				};
 
-			// The answer goes through `map` inside the resolve itself: no extra hop the deferral above relies on.
-			const askPrompt = <V>(
-				prompt: AskDialogPrompt,
-				prefill: string | undefined,
-				options: HookEditorOptions,
-				map: (value: PromptAnswer) => V | undefined,
-			): Promise<V | undefined> => {
-				if (closed) return Promise.resolve(undefined);
-				const { promise, resolve } = Promise.withResolvers<V | undefined>();
-				promptResolve = value => resolve(map(value));
-				let editor: HookEditorHandle | undefined;
-				promptEditor = this.#showEditorAreaDialog(
-					() =>
-						HookEditor({
-							terminalCursor: () => cfgShowHardwareCursor.get(this.ctx.settings),
-							ref: handle => {
-								editor = handle;
+				// The answer goes through `map` inside the resolve itself: no extra hop the deferral above relies on.
+				const askPrompt = <V>(
+					prompt: AskDialogPrompt,
+					prefill: string | undefined,
+					options: HookEditorOptions,
+					map: (value: PromptAnswer) => V | undefined,
+				): Promise<V | undefined> => {
+					if (closed) return Promise.resolve(undefined);
+					const { promise, resolve } = Promise.withResolvers<V | undefined>();
+					promptResolve = value => resolve(map(value));
+					let editor: HookEditorHandle | undefined;
+					promptEditor = this.#showEditorAreaDialog(
+						() =>
+							HookEditor({
+								terminalCursor: () => cfgShowHardwareCursor.get(this.ctx.settings),
+								ref: handle => {
+									editor = handle;
+								},
+								title: prompt.title,
+								prefill,
+								options: {
+									promptStyle: true,
+									externalEditor: this.#editDialogExternally,
+									question: prompt.question,
+									saveOnEscape: prompt.saveOnEscape,
+									maxHeight: this.#dialogEditorRows(),
+									autocomplete: this.ctx.composer.autocomplete(),
+									...options,
+								},
+								vim: this.ctx.dialogVim(),
+								onSubmit: (text, images) => finishPrompt({ text, images: images && [...images] }),
+								onCancel: (text, images) =>
+									finishPrompt({
+										draft: { text, images: images && [...images] },
+									}),
+							}),
+						focusKind("editor"),
+					);
+					// Image pastes (the paste-image key, an image-only clipboard, dropped paths) attach to the answer.
+					if (options.acceptImages)
+						this.ctx.promptPasteTarget = {
+							node: promptEditor.node,
+							attachImage: (image, dims) => {
+								const marker = editor?.attachImage(image, dims);
+								if (marker) editor?.paste(marker);
 							},
-							title: prompt.title,
-							prefill,
-							options: {
-								promptStyle: true,
-								externalEditor: this.#editDialogExternally,
-								question: prompt.question,
-								saveOnEscape: prompt.saveOnEscape,
-								maxHeight: this.#dialogEditorRows(),
-								autocomplete: this.ctx.composer.autocomplete(),
-								...options,
-							},
-							vim: this.ctx.dialogVim(),
-							onSubmit: (text, images) => finishPrompt({ text, images: images && [...images] }),
-							onCancel: (text, images) =>
-								finishPrompt({
-									draft: { text, images: images && [...images] },
-								}),
-						}),
-					focusKind("editor"),
+							setText: text => editor?.setText(text),
+							insertText: text => editor?.paste(text),
+						};
+					return promise;
+				};
+				const model = new AskDialogModel(
+					questions,
+					{
+						onSubmit: result => settle(result),
+						onCancel: () => settle(undefined),
+						onPrompt: (prompt, prefill) =>
+							askPrompt(prompt, prefill, {}, value =>
+								value === undefined || "draft" in value ? value : value.text,
+							),
+						onImagePrompt: dialogOptions.acceptImages
+							? (prompt, prefill) =>
+									askPrompt(
+										prompt,
+										prefill?.text,
+										{
+											acceptImages: true,
+											images: prefill?.images,
+											onPasteImage: () => this.ctx.handleImagePaste(),
+											onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
+										},
+										value => value,
+									)
+							: undefined,
+					},
+					{
+						timeout: dialogOptions.timeout,
+						onTimeout: dialogOptions.onTimeout,
+						skipNotice: () => this.#skipNotice(),
+						claimKeys: () => this.focusAsk(),
+						releaseKeys: () => this.#focusComposer(),
+						typeDraft: text => this.#typeDraft(text),
+						terminalRows: () => this.ctx.shell.size().rows,
+					},
 				);
-				// Image pastes (the paste-image key, an image-only clipboard, dropped paths) attach to the answer.
-				if (options.acceptImages)
-					this.ctx.promptPasteTarget = {
-						node: promptEditor.node,
-						attachImage: (image, dims) => {
-							const marker = editor?.attachImage(image, dims);
-							if (marker) editor?.paste(marker);
-						},
-						setText: text => editor?.setText(text),
-						insertText: text => editor?.paste(text),
-					};
-				return promise;
-			};
-			const model = new AskDialogModel(
-				questions,
-				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
-					onPrompt: (prompt, prefill) =>
-						askPrompt(prompt, prefill, {}, value =>
-							value === undefined || "draft" in value ? value : value.text,
-						),
-					onImagePrompt: dialogOptions.acceptImages
-						? (prompt, prefill) =>
-								askPrompt(
-									prompt,
-									prefill?.text,
-									{
-										acceptImages: true,
-										images: prefill?.images,
-										onPasteImage: () => this.ctx.handleImagePaste(),
-										onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
-									},
-									value => value,
-								)
-						: undefined,
-				},
-				{
-					timeout: dialogOptions.timeout,
-					onTimeout: dialogOptions.onTimeout,
-					skipNotice: () => this.#skipNotice(),
-					claimKeys: () => this.focusAsk(),
-					releaseKeys: () => this.#focusComposer(),
-					typeDraft: text => this.#typeDraft(text),
-					terminalRows: () => this.ctx.shell.size().rows,
-				},
-			);
-			const unmount = this.#mountAsk(
-				() => AskDialog({ model }),
-				() => settle(undefined),
-				undefined,
-				undefined,
-				dialogOptions.detach,
-				{
-					hidden: () => model.hidden,
-					setHidden: hidden => model.setHidden(hidden),
-					closePrompt: () => closePrompt(undefined),
-					promptOpen: () => promptEditor !== undefined,
-				},
-			);
+				const unmount = this.#mountAsk(
+					() => AskDialog({ model }),
+					() => settle(undefined),
+					undefined,
+					undefined,
+					dialogOptions.detach,
+					{
+						hidden: () => model.hidden,
+						setHidden: hidden => model.setHidden(hidden),
+						closePrompt: () => closePrompt(undefined),
+						promptOpen: () => promptEditor !== undefined,
+					},
+				);
 
-			return () => {
-				closed = true;
-				closePrompt(undefined);
-				unmount();
-			};
-		}, undefined, dialogOptions.detach);
+				return () => {
+					closed = true;
+					closePrompt(undefined);
+					unmount();
+				};
+			},
+			undefined,
+			dialogOptions.detach,
+		);
 	}
 
 	async #runGuestAskDialog(
@@ -1846,7 +1885,9 @@ export class ExtensionUiController {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
-						ref: handle => { editor = handle; },
+						ref: handle => {
+							editor = handle;
+						},
 						terminalCursor: () => cfgShowHardwareCursor.get(this.ctx.settings),
 						title,
 						prefill,
@@ -1863,7 +1904,11 @@ export class ExtensionUiController {
 				focusKind("editor"),
 			);
 			const handle = this.ctx.hookEditor;
-			this.ctx.promptPasteTarget = { node: handle.node, setText: text => editor?.setText(text), insertText: text => editor?.paste(text) };
+			this.ctx.promptPasteTarget = {
+				node: handle.node,
+				setText: text => editor?.setText(text),
+				insertText: text => editor?.paste(text),
+			};
 			return () => {
 				if (this.ctx.hookEditor === handle) this.hideHookEditor();
 			};

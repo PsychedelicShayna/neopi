@@ -97,7 +97,10 @@ async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 4; i++) await Promise.resolve();
 }
 
-type Harness = Pick<InteractiveModeContext, "composer"> & { ctx: InteractiveModeContext; controller: ExtensionUiController };
+type Harness = Pick<InteractiveModeContext, "composer"> & {
+	ctx: InteractiveModeContext;
+	controller: ExtensionUiController;
+};
 
 function installInput(harness: Harness, readText: () => Promise<string> = async () => "") {
 	const { controller, ctx } = harness;
@@ -107,14 +110,20 @@ function installInput(harness: Harness, readText: () => Promise<string> = async 
 		focusAsk: () => controller.focusAsk(),
 		toggleAskHidden: () => controller.toggleAskHidden(),
 	});
-	const input = new InputController(ctx, { readImage: async () => null, readText, readMacFileUrls: async () => [], isTerminalLocal: () => true });
+	const input = new InputController(ctx, {
+		readImage: async () => null,
+		readText,
+		readMacFileUrls: async () => [],
+		isTerminalLocal: () => true,
+	});
 	input.setupKeyHandlers();
 	return input;
 }
 
 function focusedPrompt(harness: Harness) {
 	const node = harness.ctx.shell.focused();
-	if (!node || node.kind !== "editor" || node === harness.composer.field) throw new Error("Expected the custom answer editor");
+	if (!node || node.kind !== "editor" || node === harness.composer.field)
+		throw new Error("Expected the custom answer editor");
 	return node;
 }
 
@@ -200,7 +209,9 @@ describe("ExtensionUiController form dialog", () => {
 		const result = await pending;
 		expect(result?.timedOut).toBe(true);
 		expect(result?.data).toEqual({ db: "sqlite" });
-		expect(result?.notes).toEqual([{ name: "db", question: "Database", option: "SQLite", value: "sqlite", text: "local store" }]);
+		expect(result?.notes).toEqual([
+			{ name: "db", question: "Database", option: "SQLite", value: "sqlite", text: "local store" },
+		]);
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		expect(h.askSlot()).toBe(false);
 	});
@@ -258,7 +269,6 @@ describe("ExtensionUiController form dialog", () => {
 		expect(harness.askSlot()).toBe(false);
 		expect(harness.composerFocused()).toBe(true);
 	});
-
 
 	it("takes the keys; a draft in the composer would skip it, a click on the form takes them back", async () => {
 		const harness = makeHarness();
@@ -407,7 +417,22 @@ describe("ExtensionUiController ask dialog", () => {
 		h.composer.setText("");
 		expect(h.controller.askHoldsKeys()).toBe(true);
 		h.term.press("enter");
-		expect(await pending).toEqual({ kind: "submit", results: [{ id: "confirm", question: "Continue?", options: ["Yes", "No"], multi: false, selectedOptions: ["Yes"], customInput: undefined, customInputImages: undefined, notes: undefined, timedOut: undefined }] });
+		expect(await pending).toEqual({
+			kind: "submit",
+			results: [
+				{
+					id: "confirm",
+					question: "Continue?",
+					options: ["Yes", "No"],
+					multi: false,
+					selectedOptions: ["Yes"],
+					customInput: undefined,
+					customInputImages: undefined,
+					notes: undefined,
+					timedOut: undefined,
+				},
+			],
+		});
 		expect(h.askSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 	});
@@ -493,7 +518,10 @@ describe("ExtensionUiController ask dialog", () => {
 		Object.assign(h.ctx, { handleSTTToggle: toggle });
 		installInput(h);
 		const sent: string[] = [];
-		h.composer.onSubmit = text => { sent.push(text); h.composer.setText(""); };
+		h.composer.onSubmit = text => {
+			sent.push(text);
+			h.composer.setText("");
+		};
 		const pending = h.controller.showAskDialog(confirmQuestion);
 		h.term.press("ctrl+space");
 		expect(toggle).toHaveBeenCalledTimes(1);
@@ -529,7 +557,10 @@ describe("ExtensionUiController ask dialog", () => {
 		const h = makeHarness();
 		installInput(h);
 		const sent: string[] = [];
-		h.composer.onSubmit = text => { sent.push(text); h.composer.setText(""); };
+		h.composer.onSubmit = text => {
+			sent.push(text);
+			h.composer.setText("");
+		};
 		const pending = h.controller.showAskDialog(confirmQuestion);
 		h.term.press("alt+h");
 		expect(h.screen()).toContain("Ctrl+C cancel");
@@ -593,7 +624,6 @@ describe("ExtensionUiController image paste into prompts", () => {
 		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 		"base64",
 	);
-
 
 	/** A harness whose image pastes run through a real input controller reading `PNG` from the clipboard. */
 	function imageHarness() {
@@ -991,10 +1021,13 @@ describe("ExtensionUiController custom view", () => {
 		const ui = await h.init();
 		const dispose = vi.fn();
 		let finish!: () => void;
-		const pending = ui.custom<void>((_ui, _theme, _keys, done) => {
-			finish = done;
-			return { render: () => ["custom lifetime"], dispose };
-		}, { overlay: true });
+		const pending = ui.custom<void>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["custom lifetime"], dispose };
+			},
+			{ overlay: true },
+		);
 		await flushMicrotasks();
 		expect(h.ctx.shell.overlays.open()).toBe(true);
 		expect(h.screen()).toContain("custom lifetime");

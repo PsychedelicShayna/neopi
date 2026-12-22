@@ -756,7 +756,15 @@ export class InputController {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, audios, richText, commandActor: controlOperationActor(undefined), ...live.options }),
+				() =>
+					this.ctx.session.prompt(text, {
+						streamingBehavior: "steer",
+						images,
+						audios,
+						richText,
+						commandActor: controlOperationActor(undefined),
+						...live.options,
+					}),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			live.settle(forwarded);
@@ -836,8 +844,10 @@ export class InputController {
 		const composer = this.ctx.composer;
 		this.ctx.shell.readsDoublePress = key =>
 			this.ctx.keybindings.matches(key, "app.interrupt") ||
-			(this.#composerFocused() && this.ctx.keybindings.matches(key, "app.navigation.dismiss") &&
-				!composer.completing() && !composer.vimConsumesEscape());
+			(this.#composerFocused() &&
+				this.ctx.keybindings.matches(key, "app.navigation.dismiss") &&
+				!composer.completing() &&
+				!composer.vimConsumesEscape());
 		this.#draftText ??= composer.text();
 		this.#keyHooks.push(
 			composer.addKeyHandler(key => this.#onComposerKey(key)),
@@ -930,7 +940,8 @@ export class InputController {
 			if (key.id === "space") {
 				const now = performance.now();
 				// Legacy terminals encode auto-repeat as bare spaces. Kitty reports fresh presses explicitly.
-				const swallow = (key.kind === "repeat" || key.raw === " ") && now - this.#speechSpaceAt <= SPACE_HOLD_RELEASE_MS;
+				const swallow =
+					(key.kind === "repeat" || key.raw === " ") && now - this.#speechSpaceAt <= SPACE_HOLD_RELEASE_MS;
 				this.#speechSpaceAt = swallow ? now : undefined;
 				if (swallow || key.kind === "release") return true;
 			} else if (key.kind !== "release") this.#speechSpaceAt = undefined;
@@ -957,7 +968,10 @@ export class InputController {
 			this.ctx.navigateMenuHistory(matches("app.navigation.back") ? -1 : 1);
 			return true;
 		}
-		if (matches("app.interrupt") && ((this.ctx.isShuttingDown && this.ctx.cancelPendingClose()) || this.ctx.cancelAsk())) {
+		if (
+			matches("app.interrupt") &&
+			((this.ctx.isShuttingDown && this.ctx.cancelPendingClose()) || this.ctx.cancelAsk())
+		) {
 			this.#copyModeSequence.reset();
 			return true;
 		}
@@ -1101,8 +1115,20 @@ export class InputController {
 			["app.irc.viewer", () => this.ctx.showIrcViewer()],
 			["app.irc.traffic", () => this.ctx.showIrcViewer("traffic")],
 			["app.irc.quickReply", () => this.ctx.showIrcViewer("quickReply")],
-			["app.ask.hide", () => { if (!this.ctx.toggleAskHidden()) this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting")); }],
-			["app.ask.cancel", () => { if (!this.ctx.cancelAsk()) this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting")); }],
+			[
+				"app.ask.hide",
+				() => {
+					if (!this.ctx.toggleAskHidden())
+						this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting"));
+				},
+			],
+			[
+				"app.ask.cancel",
+				() => {
+					if (!this.ctx.cancelAsk())
+						this.ctx.showStatus(translate("overlays.input_controller.no_question_waiting"));
+				},
+			],
 			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => this.#toggleLiveCall()],
 			["app.neolive.toggle", () => void this.ctx.handleNeoLiveCommand()],
@@ -1191,13 +1217,19 @@ export class InputController {
 			void this.handleImagePaste();
 			return true;
 		}
-		if (km.matches(key, "app.sidebar.toggle") &&
-			(this.ctx.sidePanel.fullscreenActive || (!this.ctx.shell.overlays.open() && (this.#composerFocused() || this.ctx.sidePanel.active)))) {
+		if (
+			km.matches(key, "app.sidebar.toggle") &&
+			(this.ctx.sidePanel.fullscreenActive ||
+				(!this.ctx.shell.overlays.open() && (this.#composerFocused() || this.ctx.sidePanel.active)))
+		) {
 			if (key.kind === "press") this.ctx.sidePanel.toggleFocus();
 			return true;
 		}
 		if (this.ctx.shell.overlays.open()) return false;
-		if (this.ctx.sidePanel.docked && (km.matches(key, "app.sidebar.scrollUp") || km.matches(key, "app.sidebar.scrollDown"))) {
+		if (
+			this.ctx.sidePanel.docked &&
+			(km.matches(key, "app.sidebar.scrollUp") || km.matches(key, "app.sidebar.scrollDown"))
+		) {
 			this.ctx.sidePanel.scrollBy(km.matches(key, "app.sidebar.scrollUp") ? -3 : 3);
 			return true;
 		}
@@ -1612,7 +1644,8 @@ export class InputController {
 		const wasBtwMode = this.ctx.isBtwMode;
 		const trimmed = text.trimStart();
 		this.ctx.isBashMode = trimmed.startsWith("!");
-		this.ctx.isPythonMode = parseReplEvalInput(trimmed, this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined;
+		this.ctx.isPythonMode =
+			parseReplEvalInput(trimmed, this.ctx.session.extensionRunner?.getEvalBackendAliases()) !== undefined;
 		this.ctx.isBtwMode = parseBtwShortcutInput(trimmed) !== undefined;
 		if (
 			wasBashMode !== this.ctx.isBashMode ||
@@ -1639,8 +1672,7 @@ export class InputController {
 				if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
 				return true;
 			case "app.agent.menu":
-				if (!this.ctx.isTeardownCommitted && (!this.#composerFocused() || this.#chainLock))
-					return false;
+				if (!this.ctx.isTeardownCommitted && (!this.#composerFocused() || this.#chainLock)) return false;
 				this.handleCtrlD();
 				return true;
 			case "app.suspend":
@@ -1779,7 +1811,12 @@ export class InputController {
 
 	/** Open from the composer only; the browser handles its own keys. */
 	#handleLinkHintInput(event: InputEvent): boolean {
-		if (event.type !== "key" || event.key.kind !== "press" || !this.ctx.keybindings.matches(event.key, "app.links.hint")) return false;
+		if (
+			event.type !== "key" ||
+			event.key.kind !== "press" ||
+			!this.ctx.keybindings.matches(event.key, "app.links.hint")
+		)
+			return false;
 		if (this.ctx.shell.overlays.open() || !this.#composerFocused()) return false;
 		return this.ctx.startLinkHints();
 	}
@@ -2576,10 +2613,12 @@ export class InputController {
 					this.ctx.queueCompactionMessage(text, "steer", images, { richText });
 					return;
 				}
-				if (await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
+				if (
+					await this.#invokeSkillCommand(text, "steer", inputImages, inputImageLinks, {
 						richText,
 						entryId: neoLive ? this.#reserveLiveEntryId() : undefined,
-					})) {
+					})
+				) {
 					// The dispatch above ran the turn inline without resolving the input
 					// callback, so nothing re-enters `getUserInput` to arm the next
 					// iteration. Arm it here, now that the turn has settled.
@@ -2653,7 +2692,12 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages, audios: inputAudios, richText, commandActor: controlOperationActor(undefined) });
+					await this.ctx.session.prompt(text, {
+						images: inputImages,
+						audios: inputAudios,
+						richText,
+						commandActor: controlOperationActor(undefined),
+					});
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -2763,7 +2807,15 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, audios: inputAudios, streamingBehavior: "steer", entryId: neoLive ? this.#reserveLiveEntryId() : undefined },
+					{
+						text,
+						richText,
+						images,
+						imageLinks: inputImageLinks,
+						audios: inputAudios,
+						streamingBehavior: "steer",
+						entryId: neoLive ? this.#reserveLiveEntryId() : undefined,
+					},
 					{ clearEditor: false },
 				);
 				submission.commandActor = controlOperationActor(undefined);
@@ -2957,7 +3009,8 @@ export class InputController {
 					const target = this.ctx.viewSession;
 					const main = this.ctx.session;
 					if (!(await this.#confirmFocusedCommand(name, effect))) return;
-					if (this.ctx.focusedAgentId !== focused || this.ctx.viewSession !== target || this.ctx.session !== main) return;
+					if (this.ctx.focusedAgentId !== focused || this.ctx.viewSession !== target || this.ctx.session !== main)
+						return;
 				}
 			}
 			const result = await executeInlineBuiltinSlashCommand(name, argument, this.ctx, focused ? "focused" : "main");
@@ -3002,10 +3055,15 @@ export class InputController {
 				const { effect } = focusedCommandRoute(builtin.name, parsed.args);
 				if (effect) {
 					const confirmed = await this.#confirmFocusedCommand(parsed.name, effect);
-					if (this.ctx.focusedAgentId !== focusedId || this.ctx.viewSession !== target || this.ctx.session !== main)
+					if (
+						this.ctx.focusedAgentId !== focusedId ||
+						this.ctx.viewSession !== target ||
+						this.ctx.session !== main
+					)
 						return;
 					if (!confirmed) {
-						if (!this.ctx.composer.text()) restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+						if (!this.ctx.composer.text())
+							restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
 						return;
 					}
 				}
@@ -3051,7 +3109,13 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText, commandActor: controlOperationActor(undefined) }),
+					() =>
+						target.prompt(text, {
+							streamingBehavior,
+							images,
+							richText,
+							commandActor: controlOperationActor(undefined),
+						}),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -3107,7 +3171,11 @@ export class InputController {
 
 	captureExitInput(): (() => void) | undefined {
 		return this.ctx.shell.host?.driver.captureExitInput(event => {
-			if (event.type === "key" && event.key.kind === "press" && this.ctx.keybindings.matches(event.key, "app.agent.menu")) {
+			if (
+				event.type === "key" &&
+				event.key.kind === "press" &&
+				this.ctx.keybindings.matches(event.key, "app.agent.menu")
+			) {
 				this.#forceShutdown();
 			}
 		});
@@ -5175,7 +5243,9 @@ export class InputController {
 
 		const currentText = this.ctx.composer.expandedText();
 		try {
-			const result = await this.ctx.suspend(() => openInEditor(editorCmd, currentText, { extension: ".omp.md", env }));
+			const result = await this.ctx.suspend(() =>
+				openInEditor(editorCmd, currentText, { extension: ".omp.md", env }),
+			);
 			if (result !== null) this.ctx.composer.setText(result);
 		} catch (error) {
 			this.ctx.showWarning(
