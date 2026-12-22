@@ -175,17 +175,9 @@ provider "openai" {
 	}
 	// First-party GPT-5.6 whole-request long-context tiers (>272K input): 2x
 	// input and cache rates, 1.5x output over the standard card.
-	models "gpt-5.6" "gpt-5.6-sol*" {
-		long-context-cost {
-			input-threshold 272000
-			input 8.0
-			output 30.0
-			cache-read 0.8
-			cache-write 10.0
-		}
-	}
-	// Daybreak Blue keeps the pre-2026-08-21 $5/$30 Sol base.
-	models "daybreak-blue-latest" {
+	// GPT-5.6 Sol is back at $5/$30, which Daybreak Blue always kept.
+	// https://developers.openai.com/api/docs/models/gpt-5.6-sol (2026-12-22)
+	models "gpt-5.6" "gpt-5.6-sol*" "daybreak-blue-latest" {
 		long-context-cost {
 			input-threshold 272000
 			input 10.0
