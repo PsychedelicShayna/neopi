@@ -136,11 +136,13 @@ describe("openai-responses system prompt routing", () => {
 			expect(input.every(m => m.role !== "developer" && m.role !== "system")).toBe(true);
 		});
 
-		// GPT-6.2 bills `instructions` at the full input rate every turn (openai/codex#62312).
-		it("sends GPT-6.2 system prompts as input[role=developer] on a non-official endpoint", async () => {
+		// From GPT-6.2 on, `instructions` bill at the full input rate every turn (openai/codex#62312).
+		it.each(["gpt-6.2-sol", "gpt-6.3-astra"])("sends %s system prompts as input[role=developer] on a non-official endpoint", async id => {
 			const sol = getBundledModel("openai", "gpt-6.2-sol") as Model<"openai-responses">;
 			const proxyModel: Model<"openai-responses"> = buildModel({
 				...sol,
+				id,
+				identity: undefined,
 				baseUrl: "https://proxy.example.com/v1",
 				compat: sol.compatConfig,
 			} as ModelSpec<"openai-responses">);
