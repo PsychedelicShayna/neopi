@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Claude models newer than the installed build get their context window, output limit and image support from Anthropic instead of having none, so they auto-compact ([#23844](https://github.com/can1357/oh-my-pi/pull/23844)).
 - Unbundled `gpt-image-*` models are no longer dropped from OpenAI discovery, and unbundled Jev models from OpenCode Zen route as judgments instead of chat. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - Catalog capabilities drop unsupported sampling fields on Responses endpoints and affected OpenCode Go DeepSeek deployments without dropping the fields they accept ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).
 - Preserved an existing intelligence or speed score when catalog enrichment fills the other missing metric.
