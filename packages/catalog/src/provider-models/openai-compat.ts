@@ -491,6 +491,12 @@ function buildAnthropicDiscoveryHeaders(apiKey: string, baseUrl: string): Record
 	return headers;
 }
 
+/** Input modalities from a `/v1/models` row's `capabilities`. */
+function anthropicInputCapabilities(capabilities: unknown): ("text" | "image")[] {
+	const imageInput = isRecord(capabilities) ? capabilities.image_input : undefined;
+	return isRecord(imageInput) && imageInput.supported === true ? ["text", "image"] : ["text"];
+}
+
 function buildAnthropicReferenceMap(
 	modelsDevModels: readonly ModelSpec<"anthropic-messages">[],
 ): Map<string, ModelSpec<"anthropic-messages">> {
@@ -498,8 +504,8 @@ function buildAnthropicReferenceMap(
 	for (const model of modelsDevModels) {
 		merged.set(model.id, model);
 	}
-	// Anthropic /v1/models does not carry token limits, so bundled metadata stays canonical
-	// for known models while models.dev only fills gaps for newly discovered ids.
+	// Bundled metadata stays canonical for known models; models.dev only fills gaps for
+	// newly discovered ids.
 	const bundledModels = getBundledModels("anthropic").filter(
 		(model): model is Model<"anthropic-messages"> => model.api === "anthropic-messages",
 	);
@@ -7264,6 +7270,7 @@ export function anthropicModelManagerOptions(
 					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
 					.catch(() => []);
 				const references = buildAnthropicReferenceMap(modelsDevModels);
+				const bundledIds = new Set<string>(getBundledModels("anthropic").map(model => model.id));
 				return (
 					fetchOpenAICompatibleModels({
 						api: "anthropic-messages",
@@ -7276,21 +7283,22 @@ export function anthropicModelManagerOptions(
 							_context: OpenAICompatibleModelMapperContext<"anthropic-messages">,
 						): ModelSpec<"anthropic-messages"> => {
 							const discoveredName = typeof entry.display_name === "string" ? entry.display_name : defaults.name;
-							const reference = references.get(defaults.id);
-							if (!reference) {
-								return {
-									...defaults,
-									name: discoveredName,
-									baseUrl,
-								};
-							}
+							// A model released after this build has no reference row, or a partial one, until models.dev completes it.
+							const known = references.get(defaults.id) ?? defaults;
 							return {
-								...reference,
+								...known,
 								id: defaults.id,
 								name: discoveredName,
 								api: "anthropic-messages",
 								provider: "anthropic",
 								baseUrl,
+								// A bundled row states its modalities; models.dev may have left them out.
+								input:
+									bundledIds.has(defaults.id) || known.input.includes("image")
+										? known.input
+										: anthropicInputCapabilities(entry.capabilities),
+								contextWindow: known.contextWindow ?? toPositiveNumber(entry.max_input_tokens, null),
+								maxTokens: known.maxTokens ?? toPositiveNumber(entry.max_tokens, null),
 							};
 						},
 						fetch: config?.fetch,
