@@ -36,11 +36,12 @@ describe("plan review document identity", () => {
 			{ onPick: noop, onCancel: noop, onCopyPlan: noop, onExternalEditor: noop },
 			{ theme: env.theme, size: () => ({ columns: 120, rows: 30 }) },
 		);
-		model.setNativeHost({ dock: true, doc: true });
 		createRoot(dispose => {
 			try {
 				const [root] = resolveChildren(<PlanReview model={model} />)();
 				if (!root) throw new Error("built nothing");
+				// The mounted review reads its host; this environment has none, so name the controls after it.
+				model.setNativeHost({ dock: true, doc: true });
 				expect(model.sidebarShown()).toBe(true);
 				const before = docPath(describeTree(root, env) as NativeNode);
 				expect(before).toEqual(["split", "body", "doc"]);

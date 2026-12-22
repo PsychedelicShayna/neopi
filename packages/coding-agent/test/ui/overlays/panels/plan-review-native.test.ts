@@ -107,6 +107,14 @@ it("makes Enter run the advertised main action, not the hidden seeded option", a
 	expect(p.onChange.mock.calls).toEqual([[1], [0]]);
 	expect(p.onPick.mock.calls).toEqual([["execute"]]);
 });
+it("ignores an Enter still held from before the review opened", async () => {
+	await using p = await open();
+	p.type("\x1b[13;1:2u");
+	p.type("\x1b[13;1:3u");
+	expect(p.onPick).not.toHaveBeenCalled();
+	p.type("\x1b[13;1:1u");
+	expect(p.onPick.mock.calls).toEqual([["execute"]]);
+});
 it("cancels review on Escape", async () => {
 	await using p = await open();
 	p.type("\x1b[27u");

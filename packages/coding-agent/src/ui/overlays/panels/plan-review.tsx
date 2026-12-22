@@ -15,11 +15,11 @@ import type { TspMenuItem } from "@oh-my-pi/pi-wire";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
 import "../../styles/panels/plan-review";
-import { feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
+import { ActionButton, feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import { annotationWhere } from "./plan-review-frame";
 import type { PlanReviewModel } from "./plan-review-model";
 import type { SheetAttributes } from "../sheet";
-import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { effect, nativeRendering, nativeSupports } from "@oh-my-pi/pi-tui";
 
 const UP_DOWN = [["up"], ["down"]];
 
@@ -42,7 +42,14 @@ export function planReviewSheet(model: PlanReviewModel): SheetAttributes {
 export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
+	// The model's keys follow the controls the host draws: under the dock Enter runs its main button.
+	effect(() => {
+		const dock = nativeSupports("buttons") && nativeSupports("menu");
+		model.setNativeHost({ dock, doc: nativeSupports("doc"), bar: nativeRendering() && !dock });
+	});
 	const onKey = (key: KeyEvent): boolean => {
+		// A held Enter must not approve the plan it opened on.
+		if (key.kind === "release" || (key.kind === "repeat" && key.id === "enter")) return true;
 		if (!model.key(key.id, key.text, key.raw)) feedNoteEditor(model, root, { key });
 		return true;
 	};
@@ -390,6 +397,14 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				}
 			}}
 		>
+			{() => (
+				rev(),
+				model.nativeBar && model.canDecide && (
+					<row key="tools" role="omp.plan.tools" justify="end">
+						<ActionButton id="cancel" label={t("tui.components.loader.cancel")} keys={keysOf(model.cancelKey)} />
+					</row>
+				)
+			)}
 			{/* The document keeps its place (split/body) whether or not the Contents shows, so commenting
 			    (which hides the Contents for the margin) never remounts it and loses its scroll. */}
 			<row key="split" gap="lg" align="start">
@@ -402,6 +417,12 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				}
 				{doc()}
 			</row>
+			{() => (
+				rev(),
+				model.nativeBar && model.promptTitle && (
+					<text key="prompt" role="omp.plan.prompt" tone="muted" text={model.promptTitle} />
+				)
+			)}
 			{() => {
 				switch (footerMode()) {
 					case "committed":
