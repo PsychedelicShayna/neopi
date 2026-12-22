@@ -2663,6 +2663,7 @@ export class InputController {
 			// Post-processing chain: only plain prompts reach here. The typed text
 			// stays in history so Up recalls what was written, not the rewrite.
 			const typedText = text;
+			const typedRichText = richText;
 			if (forceChain || (isSettingsInitialized() && cfgChainingAuto.get(settings))) {
 				this.ctx.composer.chainLocked = true;
 				try {
@@ -2687,7 +2688,11 @@ export class InputController {
 						}
 						return;
 					}
-					text = outcome.text;
+					if (outcome.text !== typedText) {
+						text = outcome.text;
+						// The typed document would win over the rewrite; chains exchange provider-style media references.
+						richText = inputImages?.length ? flattenRichText(legacyTextToRichText(text)) : undefined;
+					}
 				} finally {
 					runWithoutDetachedDraft(() => this.#releaseChainComposer());
 				}
@@ -2695,7 +2700,7 @@ export class InputController {
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.ctx.session.isStreaming) {
-				this.ctx.composer.addToHistory(text, richText);
+				this.ctx.composer.addToHistory(typedText, typedRichText);
 				// Enter already cleared the editor synchronously. A later clear here
 				// can erase the tail of an unbracketed paste arriving after Enter.
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
@@ -2791,7 +2796,7 @@ export class InputController {
 				);
 				this.ctx.updatePendingMessagesDisplay();
 			}
-			this.ctx.composer.addToHistory(text, richText);
+			this.ctx.composer.addToHistory(typedText, typedRichText);
 		};
 		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
 		// expansion, `/queue`, mode commands), the same as for the follow-up key. The returned promise
