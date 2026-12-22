@@ -1529,16 +1529,13 @@ class TreeAskQuestionResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class TreeAskAnswer:
-    name: str
-    question: str
-    answer: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
 class TreeAskDetails:
-    answers: tuple[TreeAskAnswer, ...]
-    notes: tuple[FormOptionNote, ...] | None = None
+    question: str | None = None
+    options: tuple[str, ...] | None = None
+    multi: bool | None = None
+    selected_options: tuple[str, ...] | None = None
+    custom_input: str | None = None
+    notes: tuple[TreeAskItemNote, ...] | None = None
     timed_out: bool | None = None
     results: tuple[TreeAskQuestionResult, ...] | None = None
     chat_redirect: bool | None = None
@@ -1555,7 +1552,7 @@ class TreeAskReanswer:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class TreeAskReopen:
     tool_call_id: str
-    html: str
+    questions: tuple[AskQuestion, ...]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2834,24 +2831,6 @@ class AskAnswer:
     id: str
     selected_options: tuple[str, ...]
     custom_input: str | None = None
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormNoteImage:
-    type: Literal["image"] = "image"
-    data: str
-    mime_type: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormOptionNote:
-    name: str
-    question: str
-    option: str
-    text: str
-    value: str | bool | None = None
-    unchosen: bool | None = None
-    images: tuple[FormNoteImage, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -4186,20 +4165,15 @@ def parse_tree_ask_question_result(value: object, path: str = "TreeAskQuestionRe
     )
 
 
-def parse_tree_ask_answer(value: object, path: str = "TreeAskAnswer") -> TreeAskAnswer:
-    payload = expect_object(value, path)
-    return TreeAskAnswer(
-        name=required(payload, "name", decode_str, path),
-        question=required(payload, "question", decode_str, path),
-        answer=required(payload, "answer", decode_str, path),
-    )
-
-
 def parse_tree_ask_details(value: object, path: str = "TreeAskDetails") -> TreeAskDetails:
     payload = expect_object(value, path)
     return TreeAskDetails(
-        answers=required(payload, "answers", array(parse_tree_ask_answer), path),
-        notes=optional(payload, "notes", array(parse_form_option_note), path),
+        question=optional(payload, "question", decode_str, path),
+        options=optional(payload, "options", array(decode_str), path),
+        multi=optional(payload, "multi", decode_bool, path),
+        selected_options=optional(payload, "selectedOptions", array(decode_str), path),
+        custom_input=optional(payload, "customInput", decode_str, path),
+        notes=optional(payload, "notes", array(parse_tree_ask_item_note), path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
         results=optional(payload, "results", array(parse_tree_ask_question_result), path),
         chat_redirect=optional(payload, "chatRedirect", decode_bool, path),
@@ -4220,7 +4194,7 @@ def parse_tree_ask_reopen(value: object, path: str = "TreeAskReopen") -> TreeAsk
     payload = expect_object(value, path)
     return TreeAskReopen(
         tool_call_id=required(payload, "toolCallId", decode_str, path),
-        html=required(payload, "html", decode_str, path),
+        questions=required(payload, "questions", array(parse_ask_question), path),
     )
 
 
@@ -5614,28 +5588,6 @@ def parse_ask_answer(value: object, path: str = "AskAnswer") -> AskAnswer:
         id=required(payload, "id", decode_str, path),
         selected_options=required(payload, "selectedOptions", array(decode_str), path),
         custom_input=optional(payload, "customInput", decode_str, path),
-    )
-
-
-def parse_form_note_image(value: object, path: str = "FormNoteImage") -> FormNoteImage:
-    payload = expect_object(value, path)
-    required(payload, "type", cast('Decoder[Literal["image"]]', literal(frozenset({"image"}))), path)
-    return FormNoteImage(
-        data=required(payload, "data", decode_str, path),
-        mime_type=required(payload, "mimeType", decode_str, path),
-    )
-
-
-def parse_form_option_note(value: object, path: str = "FormOptionNote") -> FormOptionNote:
-    payload = expect_object(value, path)
-    return FormOptionNote(
-        name=required(payload, "name", decode_str, path),
-        question=required(payload, "question", decode_str, path),
-        option=required(payload, "option", decode_str, path),
-        text=required(payload, "text", decode_str, path),
-        value=optional(payload, "value", cast('Decoder[str | bool]', _wire_union((decode_str, decode_bool,))), path),
-        unchosen=optional(payload, "unchosen", decode_bool, path),
-        images=optional(payload, "images", array(parse_form_note_image), path),
     )
 
 
@@ -7218,8 +7170,6 @@ __all__ = [
     "FileMentionItem",
     "FileMentionMessage",
     "FollowUpResult",
-    "FormNoteImage",
-    "FormOptionNote",
     "FormUiRequest",
     "GetModelsConfigurationResult",
     "GetSessionLeaseResult",
@@ -7437,7 +7387,6 @@ __all__ = [
     "ToolLoadMode",
     "ToolResultMessage",
     "ToolStreamUpdateEvent",
-    "TreeAskAnswer",
     "TreeAskDetails",
     "TreeAskItemNote",
     "TreeAskQuestionResult",
@@ -7537,8 +7486,6 @@ __all__ = [
     "parse_file_mention_item",
     "parse_file_mention_message",
     "parse_follow_up_result",
-    "parse_form_note_image",
-    "parse_form_option_note",
     "parse_form_ui_request",
     "parse_get_models_configuration_result",
     "parse_get_session_lease_result",
@@ -7725,7 +7672,6 @@ __all__ = [
     "parse_tool_execution_update_event",
     "parse_tool_result_message",
     "parse_tool_stream_update_event",
-    "parse_tree_ask_answer",
     "parse_tree_ask_details",
     "parse_tree_ask_item_note",
     "parse_tree_ask_question_result",

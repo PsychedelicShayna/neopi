@@ -4679,17 +4679,19 @@ pub struct TreeAskQuestionResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TreeAskAnswer {
-	pub name: String,
-	pub question: String,
-	pub answer: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TreeAskDetails {
-	pub answers: Vec<TreeAskAnswer>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub notes: Option<Vec<FormOptionNote>>,
+	pub question: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub options: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub multi: Option<bool>,
+	#[serde(rename = "selectedOptions", default, skip_serializing_if = "Option::is_none")]
+	pub selected_options: Option<Vec<String>>,
+	#[serde(rename = "customInput", default, skip_serializing_if = "Option::is_none")]
+	pub custom_input: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub notes: Option<Vec<TreeAskItemNote>>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4713,7 +4715,7 @@ pub struct TreeAskReanswer {
 pub struct TreeAskReopen {
 	#[serde(rename = "toolCallId")]
 	pub tool_call_id: String,
-	pub html: String,
+	pub questions: Vec<AskQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

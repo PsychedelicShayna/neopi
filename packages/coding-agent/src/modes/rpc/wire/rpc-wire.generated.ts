@@ -1236,15 +1236,13 @@ export interface TreeAskQuestionResult {
 	timedOut?: boolean;
 }
 
-export interface TreeAskAnswer {
-	name: string;
-	question: string;
-	answer: string;
-}
-
 export interface TreeAskDetails {
-	answers: TreeAskAnswer[];
-	notes?: FormOptionNote[];
+	question?: string;
+	options?: string[];
+	multi?: boolean;
+	selectedOptions?: string[];
+	customInput?: string;
+	notes?: TreeAskItemNote[];
 	timedOut?: boolean;
 	results?: TreeAskQuestionResult[];
 	chatRedirect?: boolean;
@@ -1259,7 +1257,7 @@ export interface TreeAskReanswer {
 
 export interface TreeAskReopen {
 	toolCallId: string;
-	html: string;
+	questions: AskQuestion[];
 }
 
 export interface NavigateTreeResult {

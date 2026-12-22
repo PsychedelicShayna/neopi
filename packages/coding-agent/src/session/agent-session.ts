@@ -910,7 +910,7 @@ import {
 } from "../registry/subagent-controls";
 import type { ExecutorBackendResult } from "../eval/backend";
 import type { SubagentTranscriptSelection } from "../registry/agent-registry";
-import { recoverAskHtml } from "../tools/ask";
+import { type AskToolInput, recoverAskQuestions } from "../tools/ask";
 import type { LiveAdvisor } from "./session-advisors";
 
 /** Advisor settings whose edit toggles or rebuilds a running advisor. */
@@ -1042,7 +1042,7 @@ export interface NavigateTreeResult {
 	 * reanswerAskResult })` with the produced result to actually branch
 	 * (issue #5642).
 	 */
-	reopenAsk?: { toolCallId: string; html: string };
+	reopenAsk?: { toolCallId: string; questions: AskToolInput["questions"] };
 	/**
 	 * `true` when this call committed a new sibling answer for an `ask`
 	 * re-answer (`reanswerAskResult` was applied). The interactive caller
@@ -20625,11 +20625,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.message.toolName === "ask"
 		) {
 			const toolCallId = targetEntry.message.toolCallId;
-			const html = this.#recoverAskReanswerHtml(targetEntry.parentId, toolCallId);
-			if (html !== undefined) {
+			const questions = this.#recoverAskReanswerQuestions(targetEntry.parentId, toolCallId);
+			if (questions !== undefined) {
 				return {
 					cancelled: false,
-					reopenAsk: { toolCallId, html },
+					reopenAsk: { toolCallId, questions },
 					navigationState: this.#treeNavigationState(options.expected),
 				};
 			}
@@ -20985,7 +20985,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `ask` toolCall, or the arguments can't be resolved — the caller falls
 	 * back to a plain leaf move rather than opening a picker with bad data.
 	 */
-	#recoverAskReanswerHtml(parentId: string | null, toolCallId: string): string | undefined {
+	#recoverAskReanswerQuestions(parentId: string | null, toolCallId: string): AskToolInput["questions"] | undefined {
 		let current = parentId;
 		while (current !== null) {
 			const entry = this.sessionManager.getEntry(current);
@@ -20997,7 +20997,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 					if (!toolCall) return undefined;
 					if (toolCall.name !== "ask") return undefined;
-					return recoverAskHtml(toolCall.arguments);
+					return recoverAskQuestions(toolCall.arguments);
 				}
 				if (entry.message.role === "user") return undefined;
 			}

@@ -120,7 +120,7 @@ import { loadDailyActivity } from "../../stats/activity-client";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
-import { AskTool } from "../../tools/ask";
+import { AskTool, type AskToolInput } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
 import { liveDeviceSettingOptions } from "../../live/devices";
 import { type AskToolDetails } from "../../tools/details/ask";
@@ -2364,7 +2364,7 @@ export class SelectorController {
 			// becomes a sibling branch (issue #5642).
 			if (result.reopenAsk) {
 				done();
-				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
+				const reanswer = await this.#reanswerAsk(result.reopenAsk.questions);
 				if (!reanswer) return;
 				result = await this.ctx.session.navigateTree(entryId, {
 					summarize,
@@ -2633,16 +2633,18 @@ export class SelectorController {
 	}
 
 	/**
-	 * Re-open the `ask` form with the original `html` (issue #5642):
+	 * Re-open the `ask` picker with the original `questions` (issue #5642):
 	 * runs a standalone `AskTool.execute()` outside a normal agent turn,
 	 * reusing the same dialog primitives a live `ask` tool call gets.
 	 * Returns `undefined` when the user cancels — mirrors `navigateTree`'s
 	 * cancellation contract instead of throwing.
 	 */
-	async #reanswerAsk(html: string): Promise<AgentToolResult<AskToolDetails> | undefined> {
+	async #reanswerAsk(
+		questions: AskToolInput["questions"],
+	): Promise<AgentToolResult<AskToolDetails> | undefined> {
 		const uiContext = this.ctx.getToolUIContext();
 		if (!uiContext) {
-			this.ctx.showError("Ask tool UI is not ready");
+			this.ctx.showError(t("overlaysModel.controller.session.ask_not_ready"));
 			return undefined;
 		}
 		const toolSession: ToolSession = {
@@ -2655,12 +2657,20 @@ export class SelectorController {
 		};
 		const askTool = new AskTool(toolSession);
 		const context = this.ctx.session.buildAskReanswerContext(uiContext);
+		let result: AgentToolResult<AskToolDetails>;
 		try {
-			return await askTool.execute("tree-reanswer", { html }, undefined, undefined, context);
+			result = await askTool.execute("tree-reanswer", { questions }, undefined, undefined, context);
 		} catch (error) {
 			if (error instanceof ToolAbortError) return undefined;
 			throw error;
 		}
+		// A standalone re-answer has no live agent turn to consume a Chat redirect.
+		// Do not commit a sibling answer that silently discards the user's intent.
+		if (result.details?.chatRedirect) {
+			this.ctx.showError(t("overlaysModel.controller.session.ask_chat_unavailable"));
+			return undefined;
+		}
+		return result;
 	}
 
 	async showSessionSelector(source?: ForeignSessionSource): Promise<void> {

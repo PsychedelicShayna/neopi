@@ -249,6 +249,7 @@
 ### Fixed
 
 - `Ctrl+R` and `Alt+U` redo again in the composer's Vim Normal mode.
+- The `ask` tool asks NeoPi's typed questions again, with previews, per-option notes and Chat about this. A question stays open when you send a message instead of answering, and its answer follows later.
 - `/voice` no longer reads replies twice when automatic speech is also on.
 - Push-to-talk stops only the recording it started, and Backspace during the hold says that dictation is latched. Dictation shares one microphone with live voice again.
 - Prompt chains send the rewritten prompt to the model again instead of what was typed, and Up recalls what was typed.

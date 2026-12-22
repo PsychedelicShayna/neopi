@@ -5803,38 +5803,34 @@
 				"selectedOptions"
 			]
 		},
-		"TreeAskAnswer": {
-			"type": "object",
-			"properties": {
-				"name": {
-					"type": "string"
-				},
-				"question": {
-					"type": "string"
-				},
-				"answer": {
-					"type": "string"
-				}
-			},
-			"required": [
-				"name",
-				"question",
-				"answer"
-			]
-		},
 		"TreeAskDetails": {
 			"type": "object",
 			"properties": {
-				"answers": {
+				"question": {
+					"type": "string"
+				},
+				"options": {
 					"type": "array",
 					"items": {
-						"$ref": "#/$defs/TreeAskAnswer"
+						"type": "string"
 					}
+				},
+				"multi": {
+					"type": "boolean"
+				},
+				"selectedOptions": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"customInput": {
+					"type": "string"
 				},
 				"notes": {
 					"type": "array",
 					"items": {
-						"$ref": "#/$defs/FormOptionNote"
+						"$ref": "#/$defs/TreeAskItemNote"
 					}
 				},
 				"timedOut": {
@@ -5855,10 +5851,7 @@
 						"type": "string"
 					}
 				}
-			},
-			"required": [
-				"answers"
-			]
+			}
 		},
 		"TreeAskReanswer": {
 			"type": "object",
@@ -5886,13 +5879,16 @@
 				"toolCallId": {
 					"type": "string"
 				},
-				"html": {
-					"type": "string"
+				"questions": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AskQuestion"
+					}
 				}
 			},
 			"required": [
 				"toolCallId",
-				"html"
+				"questions"
 			]
 		},
 		"NavigateTreeResult": {

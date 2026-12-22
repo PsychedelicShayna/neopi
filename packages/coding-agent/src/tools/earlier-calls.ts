@@ -111,7 +111,7 @@ export function fileWriteOrder(
  * @throws The abort reason, through the returned promise, when `signal` aborts first.
  */
 export function earlierCalls(
-	context: AgentToolContext | undefined,
+	context: Pick<AgentToolContext, "toolCall"> | undefined,
 	signal: AbortSignal | undefined,
 	matches: (call: EarlierToolCall) => boolean,
 ): Promise<void> | undefined {

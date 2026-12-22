@@ -5476,36 +5476,17 @@ func (v *TreeAskQuestionResult) decodeFrom(raw map[string]json.RawMessage) error
 	return nil
 }
 
-type TreeAskAnswer struct {
-	Name     string `json:"name"`
-	Question string `json:"question"`
-	Answer   string `json:"answer"`
-}
-
-func (v *TreeAskAnswer) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "TreeAskAnswer", v.decodeFrom)
-}
-
-func (v *TreeAskAnswer) decodeFrom(raw map[string]json.RawMessage) error {
-	var out TreeAskAnswer
-	d := fieldDecoder{raw: raw, owner: "TreeAskAnswer"}
-	d.required("name", &out.Name)
-	d.required("question", &out.Question)
-	d.required("answer", &out.Answer)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
 type TreeAskDetails struct {
-	Answers      []TreeAskAnswer         `json:"answers"`
-	Notes        []FormOptionNote        `json:"notes,omitempty"`
-	TimedOut     *bool                   `json:"timedOut,omitempty"`
-	Results      []TreeAskQuestionResult `json:"results,omitempty"`
-	ChatRedirect *bool                   `json:"chatRedirect,omitempty"`
-	Questions    []string                `json:"questions,omitempty"`
+	Question        *string                 `json:"question,omitempty"`
+	Options         []string                `json:"options,omitempty"`
+	Multi           *bool                   `json:"multi,omitempty"`
+	SelectedOptions []string                `json:"selectedOptions,omitempty"`
+	CustomInput     *string                 `json:"customInput,omitempty"`
+	Notes           []TreeAskItemNote       `json:"notes,omitempty"`
+	TimedOut        *bool                   `json:"timedOut,omitempty"`
+	Results         []TreeAskQuestionResult `json:"results,omitempty"`
+	ChatRedirect    *bool                   `json:"chatRedirect,omitempty"`
+	Questions       []string                `json:"questions,omitempty"`
 }
 
 func (v *TreeAskDetails) UnmarshalJSON(data []byte) error {
@@ -5515,7 +5496,11 @@ func (v *TreeAskDetails) UnmarshalJSON(data []byte) error {
 func (v *TreeAskDetails) decodeFrom(raw map[string]json.RawMessage) error {
 	var out TreeAskDetails
 	d := fieldDecoder{raw: raw, owner: "TreeAskDetails"}
-	d.required("answers", &out.Answers)
+	d.optional("question", &out.Question)
+	d.optional("options", &out.Options)
+	d.optional("multi", &out.Multi)
+	d.optional("selectedOptions", &out.SelectedOptions)
+	d.optional("customInput", &out.CustomInput)
 	d.optional("notes", &out.Notes)
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("results", &out.Results)
@@ -5552,8 +5537,8 @@ func (v *TreeAskReanswer) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type TreeAskReopen struct {
-	ToolCallID string `json:"toolCallId"`
-	HTML       string `json:"html"`
+	ToolCallID string        `json:"toolCallId"`
+	Questions  []AskQuestion `json:"questions"`
 }
 
 func (v *TreeAskReopen) UnmarshalJSON(data []byte) error {
@@ -5564,7 +5549,7 @@ func (v *TreeAskReopen) decodeFrom(raw map[string]json.RawMessage) error {
 	var out TreeAskReopen
 	d := fieldDecoder{raw: raw, owner: "TreeAskReopen"}
 	d.required("toolCallId", &out.ToolCallID)
-	d.required("html", &out.HTML)
+	d.required("questions", &out.Questions)
 	if d.err != nil {
 		return d.err
 	}
@@ -10570,98 +10555,6 @@ func (v *AnswersUiResponse) decodeFrom(raw map[string]json.RawMessage) error {
 func (v AnswersUiResponse) MarshalJSON() ([]byte, error) {
 	type plain AnswersUiResponse
 	return encodeObject(plain(v), `"type":"extension_ui_response"`, nil)
-}
-
-type FormNoteImage struct {
-	Data     string `json:"data"`
-	MimeType string `json:"mimeType"`
-}
-
-func (v *FormNoteImage) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "FormNoteImage", v.decodeFrom)
-}
-
-func (v *FormNoteImage) decodeFrom(raw map[string]json.RawMessage) error {
-	var out FormNoteImage
-	d := fieldDecoder{raw: raw, owner: "FormNoteImage"}
-	d.constant("type", "image")
-	d.required("data", &out.Data)
-	d.required("mimeType", &out.MimeType)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-func (v FormNoteImage) MarshalJSON() ([]byte, error) {
-	type plain FormNoteImage
-	return encodeObject(plain(v), `"type":"image"`, nil)
-}
-
-type FormOptionNote struct {
-	Name     string           `json:"name"`
-	Question string           `json:"question"`
-	Option   string           `json:"option"`
-	Text     string           `json:"text"`
-	Value    *StringOrBoolean `json:"value,omitempty"`
-	Unchosen *bool            `json:"unchosen,omitempty"`
-	Images   []FormNoteImage  `json:"images,omitempty"`
-}
-
-func (v *FormOptionNote) UnmarshalJSON(data []byte) error {
-	return decodeWith(data, "FormOptionNote", v.decodeFrom)
-}
-
-func (v *FormOptionNote) decodeFrom(raw map[string]json.RawMessage) error {
-	var out FormOptionNote
-	d := fieldDecoder{raw: raw, owner: "FormOptionNote"}
-	d.required("name", &out.Name)
-	d.required("question", &out.Question)
-	d.required("option", &out.Option)
-	d.required("text", &out.Text)
-	d.optional("value", &out.Value)
-	d.optional("unchosen", &out.Unchosen)
-	d.optional("images", &out.Images)
-	if d.err != nil {
-		return d.err
-	}
-	*v = out
-	return nil
-}
-
-// StringOrBoolean holds exactly one of its fields, chosen by the JSON kind of the value.
-type StringOrBoolean struct {
-	String  *string
-	Boolean *bool
-}
-
-func (v StringOrBoolean) MarshalJSON() ([]byte, error) {
-	switch {
-	case v.String != nil:
-		return json.Marshal(*v.String)
-	case v.Boolean != nil:
-		return json.Marshal(*v.Boolean)
-	}
-	return nil, emptyUnion("StringOrBoolean")
-}
-
-func (v *StringOrBoolean) UnmarshalJSON(data []byte) error {
-	var out StringOrBoolean
-	var err error
-	switch jsonKind(data) {
-	case '"':
-		err = json.Unmarshal(data, &out.String)
-	case 't':
-		err = json.Unmarshal(data, &out.Boolean)
-	default:
-		return unexpectedKind("StringOrBoolean", data)
-	}
-	if err != nil {
-		return err
-	}
-	*v = out
-	return nil
 }
 
 // Submits a form, keyed by field name. The server restores its own hidden input values.

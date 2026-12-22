@@ -1,5 +1,5 @@
 /**
- * `/tree` re-answer for a past `ask` toolResult (issue #5642): a probe hands back the original form
+ * `/tree` re-answer for a past `ask` toolResult (issue #5642): a probe hands back the original questions
  * (`reopenAsk`) without moving the leaf, and `reanswerAskResult` branches a new sibling toolResult.
  * Only callers opting in via `allowAskReopen` get this; everyone else keeps the plain leaf move (#5895).
  */
@@ -11,23 +11,25 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AskToolInput } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 
 const TEST_MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const ASK_ID = "ask-call-1";
 const READ_ID = "read-call-1";
-const ORIGINAL_HTML = `<form>
-  <fieldset>
-    <legend>Which deploy target?</legend>
-    <label><input type="radio" name="deploy_target" value="staging" checked> staging</label>
-    <label><input type="radio" name="deploy_target" value="production"> production</label>
-  </fieldset>
-</form>`;
+const ORIGINAL_QUESTIONS: AskToolInput["questions"] = [
+	{
+		id: "deploy_target",
+		question: "Which deploy target?",
+		options: [{ label: "staging" }, { label: "production" }],
+		recommended: 0,
+	},
+];
 
 type ToolCallSpec = [id: string, name: string, args: Record<string, unknown>];
 type SeedOptions = { calls?: ToolCallSpec[]; between?: (sm: SessionManager) => void; reply?: boolean };
 
-const ASK_CALL: ToolCallSpec = [ASK_ID, "ask", { html: ORIGINAL_HTML }];
+const ASK_CALL: ToolCallSpec = [ASK_ID, "ask", { questions: ORIGINAL_QUESTIONS }];
 const READ_CALL: ToolCallSpec = [READ_ID, "read", { path: "config.txt" }];
 const sessions: AgentSession[] = [];
 
@@ -97,8 +99,13 @@ function toolResultMsg(toolCallId: string, toolName: string, text: string, detai
 
 function answer(target: string): AgentToolResult<AskToolDetails> {
 	return {
-		content: [{ type: "text", text: `User answers:\n{\n  "deploy_target": "${target}"\n}` }],
-		details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: target }] },
+		content: [{ type: "text", text: `User selected: ${target}` }],
+		details: {
+			question: "Which deploy target?",
+			options: ["staging", "production"],
+			multi: false,
+			selectedOptions: [target],
+		},
 	};
 }
 
@@ -140,7 +147,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 
 		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
-		expect(result).toMatchObject({ cancelled: false, reopenAsk: { toolCallId: ASK_ID, html: ORIGINAL_HTML } });
+		expect(result).toMatchObject({ cancelled: false, reopenAsk: { toolCallId: ASK_ID, questions: ORIGINAL_QUESTIONS } });
 		expect(result.askReanswerCommitted).toBeFalsy();
 		expect(sm.getLeafId()).toBe(leafBeforeProbe);
 	});
@@ -156,7 +163,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		const leafBeforeProbe = sm.getLeafId();
 
 		const probe = await session.navigateTree(tr1Id, { allowAskReopen: true });
-		expect(probe.reopenAsk?.html).toBe(ORIGINAL_HTML);
+		expect(probe.reopenAsk?.questions).toEqual(ORIGINAL_QUESTIONS);
 		expect(sm.getLeafId()).toBe(leafBeforeProbe);
 
 		const result = await session.navigateTree(tr1Id, {
@@ -191,7 +198,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 
 	it.each<[string, (sm: SessionManager) => string, { allowAskReopen?: boolean }]>([
 		["a non-ask toolResult", seedRead, { allowAskReopen: true }],
-		// Neither form `html` nor a legacy `questions[]` entry with its question text.
+		// A question without its text or options.
 		[
 			"an ask whose arguments can't be recovered",
 			sm => seedAsk(sm, { calls: [[ASK_ID, "ask", { questions: [{ id: "deploy_target" }] }]] }).tr1Id,
@@ -251,15 +258,14 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		const obfuscatedQuestion = obfuscator.obfuscate(plainQuestion);
 		expect(obfuscatedQuestion).not.toContain(SECRET);
 		const { session, sm } = createTestSession({ obfuscator });
-		// A replacer function: the `$$…$$` placeholder would read as `$` escapes in a replacement string.
-		const html = ORIGINAL_HTML.replace("Which deploy target?", () => obfuscatedQuestion);
-		const { tr1Id } = seedAsk(sm, { calls: [[ASK_ID, "ask", { html }]] });
+		const questions = [{ ...ORIGINAL_QUESTIONS[0]!, question: obfuscatedQuestion }];
+		const { tr1Id } = seedAsk(sm, { calls: [[ASK_ID, "ask", { questions }]] });
 
 		const result = await session.navigateTree(tr1Id, { allowAskReopen: true });
 
 		// Secrets stay masked on every surface; only tool execution sees plaintext.
-		expect(result.reopenAsk?.html).toBe(html);
-		expect(result.reopenAsk?.html).not.toContain(SECRET);
+		expect(result.reopenAsk?.questions).toEqual(questions);
+		expect(JSON.stringify(result.reopenAsk)).not.toContain(SECRET);
 	});
 
 	it("coalesces concurrent continuation sources instead of calling a busy agent", async () => {

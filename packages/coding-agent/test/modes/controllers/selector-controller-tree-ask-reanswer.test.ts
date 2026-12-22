@@ -17,8 +17,8 @@ const ASK_RESULT = {
 	role: "toolResult",
 	toolCallId: "call-1",
 	toolName: "ask",
-	content: [{ type: "text", text: 'User answers:\n{\n  "deploy_target": "staging"\n}' }],
-	details: { answers: [{ name: "deploy_target", question: "Which deploy target?", answer: "staging" }] },
+	content: [{ type: "text", text: "User selected: staging" }],
+	details: { question: "Which deploy target?", options: ["staging"], multi: false, selectedOptions: ["staging"] },
 	isError: false,
 	timestamp: 0,
 };
@@ -90,9 +90,8 @@ describe("SelectorController.showTreeSelector re-answering the active ask leaf",
 	});
 
 	it("falls through to navigateTree with allowAskReopen when the active leaf is an ask toolResult", async () => {
-		const html =
-			'<form><label><input type="radio" name="deploy_target" value="staging" checked> staging</label></form>';
-		const { ctx, navigateTree } = await pick(ASK_RESULT, "leaf", { reopenAsk: { toolCallId: "call-1", html } });
+		const questions = [{ id: "deploy_target", question: "Which deploy target?", options: [{ label: "staging" }] }];
+		const { ctx, navigateTree } = await pick(ASK_RESULT, "leaf", { reopenAsk: { toolCallId: "call-1", questions } });
 		expect(ctx.showStatus).not.toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).toHaveBeenCalledWith("leaf", expect.objectContaining({ allowAskReopen: true }));
 		expect(ctx.showError).toHaveBeenCalledWith("Ask tool UI is not ready");
