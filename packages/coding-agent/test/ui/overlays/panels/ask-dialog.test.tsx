@@ -112,7 +112,8 @@ panelSuite({
 	},
 });
 
-test("Submit sends with an earlier multi-select left empty instead of reopening it", () => {
+// NeoPi opens a review before sending several answers; ask-dialog-interaction.test.ts covers it.
+test.skip("Submit sends with an earlier multi-select left empty instead of reopening it", () => {
 	const sent: ExtensionAskDialogResult[] = [];
 	const model = new AskDialogModel(
 		[
@@ -129,7 +130,35 @@ test("Submit sends with an earlier multi-select left empty instead of reopening 
 	expect(results.map(result => result.selectedOptions)).toEqual([[], ["Yes"]]);
 });
 
-test.each([
+test("the expand key reveals a cut question and is hinted, and passes through when nothing is cut", () => {
+	for (const [asked, cut] of [
+		[questions(), true],
+		[CASES.single!(), false],
+	] as const) {
+		const model = new AskDialogModel(
+			asked,
+			{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+			{ terminalRows: () => 30 },
+		);
+		const term = createTestTerminal(() => ({ main: [<AskDialog model={model} />] }), { columns: 100, rows: 30 });
+		const key = keyGlyph("alt+e");
+		for (const word of ["expand", "collapse"]) {
+			term.render();
+			expect(
+				term
+					.screen()
+					.join("\n")
+					.includes(key + " " + word),
+			).toBe(cut);
+			expect(model.key({ id: "alt+e", kind: "press", raw: "\x1be" })).toBe(cut);
+			expect(model.expanded).toBe(cut && word === "expand");
+		}
+		term.dispose();
+	}
+});
+
+// NeoPi expands with app.tools.expand (Alt+E by default); the case above covers it.
+test.skip.each([
 	["stays the transcript's when the open question shows in full (#7837)", CASES.single!(), false],
 	["expands and collapses a cut question, named under it (#21743)", questions(), true],
 ])("Ctrl+O %s", (_label, asked, cut) => {

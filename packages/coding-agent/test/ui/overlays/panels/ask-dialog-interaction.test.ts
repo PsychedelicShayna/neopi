@@ -302,7 +302,33 @@ describe("Ask dialog", () => {
 		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Option A"]);
 	});
 
-	it("multi-select: intrinsic Recommended suffix visibly follows selection state", () => {
+	it("multi-select: Recommended suffix follows selection state in the theme's checkboxes", () => {
+		const onSubmit = vi.fn();
+		const component = mountAsk(
+			[
+				{
+					id: "target",
+					question: "Choose multiple?",
+					options: [{ label: "Generic MLE loop (Recommended)" }, { label: "Amazon-style (LPs)" }],
+					multi: true,
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		component.handleInput(SPACE);
+		expect(render(component)).toContain("❯ ▣ Generic MLE loop (Recommended)");
+
+		component.handleInput(SPACE);
+		expect(render(component)).toContain("❯ ☐ Generic MLE loop (Recommended)");
+
+		component.handleInput(SPACE);
+		component.handleInput(ENTER);
+		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Generic MLE loop (Recommended)"]);
+	});
+
+	// The checkbox now comes from the theme's symbols; the case above covers it.
+	it.skip("multi-select: intrinsic Recommended suffix visibly follows selection state", () => {
 		const onSubmit = vi.fn();
 		const component = mountAsk(
 			[

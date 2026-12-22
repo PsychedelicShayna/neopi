@@ -90,6 +90,17 @@ it("keeps the Spanish denial action and the original tool prompt", () => {
 	expect(d.deny).toHaveBeenCalledTimes(1);
 	expect(d.approve).not.toHaveBeenCalled();
 });
+it("names the key that denies, and what Enter does on the highlighted choice while drafting", () => {
+	const draft = signal(false);
+	const d = approval({ draft: { hasDraft: draft, handleInput: vi.fn(), handlePaste: vi.fn() } });
+	expect(d.text(160)).toMatch(/Ctrl\+C deny/i);
+	expect(d.text(160)).not.toMatch(/Esc\w* deny/i);
+	draft.set(true);
+	expect(d.text(160)).toContain("deny and send");
+	d.press("up", "up");
+	expect(d.selected()).toBe("once");
+	expect(d.text(160)).not.toContain("deny and send");
+});
 it("arms keys, native buttons, session and grant rows at 500 ms, never delaying denial", () => {
 	expect(APPROVE_ARM_MS).toBe(500);
 	for (const method of ["enter", "ctrl+enter", "ctrl+q", "approve", "once", "session", "grant0"]) {
@@ -161,7 +172,8 @@ it("orders session and grant choices and remembers only the chosen scope", () =>
 	expect(d.approve).toHaveBeenCalledWith({ kind: "grant", index: 1, remember: true });
 	expect(d.approve).toHaveBeenCalledTimes(1);
 });
-it("routes arrows and Enter to a live draft and restores approval when it empties", () => {
+// v19.8.6 lets Up and Down reach the choices while a draft is open; approval-dialog-draft-navigation.test.tsx covers it.
+it.skip("routes arrows and Enter to a live draft and restores approval when it empties", () => {
 	const draft = signal(false),
 		keys: string[] = [];
 	const d = approval(

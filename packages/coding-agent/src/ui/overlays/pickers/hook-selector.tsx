@@ -53,7 +53,12 @@ import { confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { ActionButton } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { appExternalEditorKeys, matchesAnyKey, matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import {
+	appExternalEditorKeys,
+	matchesAnyKey,
+	matchesSelectCancel,
+	selectKeyId,
+} from "../../../config/keybindings/matchers";
 
 export interface HookSelectorOption {
 	label: string;
@@ -115,6 +120,7 @@ function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 	const description = option.description?.trim();
 	return {
 		label: option.label,
+		...(option.value !== undefined ? { value: option.value } : {}),
 		...(description ? { description } : {}),
 		...(option.icon ? { icon: option.icon } : {}),
 	};
@@ -165,20 +171,30 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	const snapshot = () => ({ text: field.value, cursor: field.cursor, focused: field.focused, query: field.query });
 	const search = signal(snapshot());
 	const queryError = () => compileMenuRegex(search().text)?.error;
-	const controls = () => t("overlays.hook_selector.hook_selector_controls", {
-		editorKeys: selectNavGlyphs(), value: bindingGlyph("tui.select.confirm", "enter"),
-		editorKey: bindingGlyph("tui.select.cancel", "escape"),
-		value2: props.selectionMarker === "checkbox" ? t("overlays.hook_selector.hook_selector_toggle_hint") : "",
-		value3: slider ? t("overlays.hook_selector.hook_selector_tier_hint") : props.onLeft || props.onRight ? t("overlays.hook_selector.hook_selector_question_hint") : "",
-		value4: searchable ? t("overlays.hook_selector.hook_selector_search_hint") : "",
-	});
-	const hints = () => help() ? controls() : t("overlays.hook_selector.hook_selector_help_hint", { controlsHint: props.helpText ?? controls() });
+	const controls = () =>
+		t("overlays.hook_selector.hook_selector_controls", {
+			editorKeys: selectNavGlyphs(),
+			value: bindingGlyph("tui.select.confirm", "enter"),
+			editorKey: bindingGlyph("tui.select.cancel", "escape"),
+			value2: props.selectionMarker === "checkbox" ? t("overlays.hook_selector.hook_selector_toggle_hint") : "",
+			value3: slider
+				? t("overlays.hook_selector.hook_selector_tier_hint")
+				: props.onLeft || props.onRight
+					? t("overlays.hook_selector.hook_selector_question_hint")
+					: "",
+			value4: searchable ? t("overlays.hook_selector.hook_selector_search_hint") : "",
+		});
+	const hints = () =>
+		help()
+			? controls()
+			: t("overlays.hook_selector.hook_selector_help_hint", { controlsHint: props.helpText ?? controls() });
 	const visible = computed<readonly number[]>(() => {
 		const query = search().query;
 		const all = options.map((_, index) => index);
 		if (!query) return all;
 		const pattern = compileMenuRegex(query)?.regex;
-		if (pattern) return all.filter(index => pattern.test(`${options[index]!.label} ${options[index]!.description ?? ""}`));
+		if (pattern)
+			return all.filter(index => pattern.test(`${options[index]!.label} ${options[index]!.description ?? ""}`));
 		return fuzzyFilter(all, query, index => `${options[index]!.label} ${options[index]!.description ?? ""}`);
 	});
 	const isDisabled = (position: number): boolean => disabled.has(visible()[position] ?? -1);
@@ -214,7 +230,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			clearInterval(ticker);
 			props.onTimeout?.();
 			const index = selectedIndex();
-			if (index !== undefined && !disabled.has(index)) props.onSelect(options[index]!.value ?? options[index]!.label);
+			if (index !== undefined && !disabled.has(index))
+				props.onSelect(options[index]!.value ?? options[index]!.label);
 			else props.onCancel();
 		}, timeout);
 	};
@@ -251,14 +268,15 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		sliderIndex.set(next);
 		slider.onChange?.(next);
 	};
-	const syncSearch = (): void => batch(() => {
-		const changed = search().query !== field.query;
-		search.set(snapshot());
-		if (changed) {
-			offset.set(0);
-			cursor.set(menuCoerce(visible().length, 0, 1, isDisabled));
-		}
-	});
+	const syncSearch = (): void =>
+		batch(() => {
+			const changed = search().query !== field.query;
+			search.set(snapshot());
+			if (changed) {
+				offset.set(0);
+				cursor.set(menuCoerce(visible().length, 0, 1, isDisabled));
+			}
+		});
 	const clearSearch = (): void => {
 		field.restoreNavigation({ value: "", query: "" });
 		syncSearch();
@@ -340,12 +358,22 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			return true;
 		}
 		offset.set(0);
-		if (action.kind === "search" && (searchable || wrappedOverflow || field.query ||
-			(props.terminalColumns && hookOptionsOverflow(currentTheme(), term(), Math.max(1, props.terminalColumns() - 4))))) {
+		if (
+			action.kind === "search" &&
+			(searchable ||
+				wrappedOverflow ||
+				field.query ||
+				(props.terminalColumns &&
+					hookOptionsOverflow(currentTheme(), term(), Math.max(1, props.terminalColumns() - 4))))
+		) {
 			field.focus();
 			syncSearch();
 		} else if (action.kind === "cancel") props.onCancel();
-		else if (action.kind === "confirm" || (action.kind === "toggle" && props.selectionMarker === "checkbox" && (selectedIndex() ?? markable) < markable)) pick();
+		else if (
+			action.kind === "confirm" ||
+			(action.kind === "toggle" && props.selectionMarker === "checkbox" && (selectedIndex() ?? markable) < markable)
+		)
+			pick();
 		else if (action.kind === "horizontal" || action.kind === "context") {
 			if (slider) moveSlider(action.delta);
 			else if (action.delta < 0) props.onLeft?.();
@@ -397,9 +425,13 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			total: options.length,
 			maxVisible,
 			searchable,
-			onOverflow: compact => { wrappedOverflow = compact; },
+			onOverflow: compact => {
+				wrappedOverflow = compact;
+			},
 			query: search(),
-			help: hints(), offset: offset(), error: queryError(),
+			help: hints(),
+			offset: offset(),
+			error: queryError(),
 		};
 	};
 

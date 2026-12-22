@@ -98,7 +98,29 @@ describe("composer under a waiting ask", () => {
 	});
 
 	// An extension command or `agent_end` handler opens it with no turn to interrupt and no signal.
-	it("cancels an ask opened with no turn running on the composer's Esc (#21272)", async () => {
+	it("keeps an ask open on Esc with no turn running; the interrupt key cancels it", async () => {
+		const form = h.mode.getToolUIContext()?.formDialog?.(FORM);
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		let settled = false;
+		const result = form.then(value => {
+			settled = true;
+			return value;
+		});
+		await h.term.settle();
+		for (let i = 0; i < 2; i++) {
+			h.term.press("escape");
+			await h.term.settle();
+			expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
+			expect(settled).toBe(false);
+		}
+		h.term.press("ctrl+c");
+		await h.term.settle();
+		expect(settled).toBe(true);
+		expect(await result).toBeUndefined();
+	});
+
+	// In NeoPi Esc only navigates and Ctrl+C cancels; the case above covers it.
+	it.skip("cancels an ask opened with no turn running on the composer's Esc (#21272)", async () => {
 		const form = h.mode.getToolUIContext()?.formDialog?.(FORM);
 		if (!form) throw new Error("the interactive mode offers no form dialog");
 		let settled = false;

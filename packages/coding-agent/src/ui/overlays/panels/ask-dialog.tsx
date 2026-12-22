@@ -541,6 +541,7 @@ export class AskDialogModel {
 		if (this.reviewing) {
 			if (enter) this.finishSubmit();
 			else if (action?.kind !== "toggle" && text && !/[\x00-\x1f\x7f]/.test(text)) this.options.typeDraft?.(text);
+			else if (!action) return false;
 			return true;
 		}
 		const question = this.questions[this.current];
@@ -565,6 +566,8 @@ export class AskDialogModel {
 			else if (enter || (action?.kind === "toggle" && question.multi && row.kind === "option"))
 				this.commit(row, enter);
 			else if (action?.kind !== "toggle" && text && !/[\x00-\x1f\x7f]/.test(text)) this.options.typeDraft?.(text);
+			// Unbound: app-wide shortcuts (the display reset) still work while the question holds the keys.
+			else if (!action) return false;
 		}
 		this.touch();
 		return true;

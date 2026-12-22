@@ -399,6 +399,7 @@ function askContext(): InteractiveModeContext {
 		interceptInput: ui.interceptInput,
 		dialogVim: ui.dialogVim,
 		closeLinkBrowser: () => {},
+		closeTranscriptCopyMode: () => {},
 	});
 }
 
