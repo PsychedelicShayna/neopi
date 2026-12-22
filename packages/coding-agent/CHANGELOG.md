@@ -245,6 +245,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- `Ctrl+R` and `Alt+U` redo again in the composer's Vim Normal mode.
 - HTML forms in Kitty remove their pictures on close and resize without removing matching images already in scrollback.
 - `/hotkeys` shows colored shortcut provenance in the terminal and updates native navigation hints when Vim mode changes.
 

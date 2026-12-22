@@ -243,6 +243,9 @@ const NAV_KEYS: Record<string, string | undefined> = {
 
 const editing = (mode: VimMode): boolean => mode === "insert" || mode === "replace";
 
+/** Normal mode's own redo keys, whatever `tui.editor.redo` (the composer's redo outside Vim) is bound to. */
+const VIM_REDO_KEYS: ReadonlySet<string> = new Set(["ctrl+r", "alt+u"]);
+
 /** See the module docs. */
 export class VimEditor {
 	readonly #host: VimEditorHost;
@@ -368,7 +371,8 @@ export class VimEditor {
 		if (awaiting && mapped !== undefined) return this.#run("escape");
 		if (mapped !== undefined) return this.#run(mapped);
 		// Redo belongs to Normal mode only. A pending character target still takes the next printable key.
-		if (this.#modeNow() === "normal" && !awaiting && getKeybindings().matches(key, "tui.editor.redo")) {
+		const redo = VIM_REDO_KEYS.has(key.id) || getKeybindings().matches(key, "tui.editor.redo");
+		if (this.#modeNow() === "normal" && !awaiting && redo) {
 			return this.#run("ctrl+r");
 		}
 		// Control chords, Enter and Tab stay with the app; a half-typed command is cancelled first so it
