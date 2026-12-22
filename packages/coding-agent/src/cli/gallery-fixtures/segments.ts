@@ -277,6 +277,14 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "not cached — model changed", session: { promptCache: GALLERY_PROMPT_CACHE.coldModel } },
 				{ label: "hidden (nothing to report)" },
 			];
+		case "irc_unread":
+		case "irc_unread_k":
+		case "irc_unread_hex":
+			return [
+				{ label: "new since IRC was opened", context: { ircUnread: { count: 1340, fresh: true } } },
+				{ label: "seen", context: { ircUnread: { count: 1340, fresh: false } } },
+				{ label: "hidden (nothing unviewed)" },
+			];
 		default:
 			return [{ label: "canonical" }];
 	}

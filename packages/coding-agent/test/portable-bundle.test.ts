@@ -62,7 +62,7 @@ describe("portable bundle gate", () => {
 		temps.push(links);
 		const link = path.join(links, "npi");
 		await fs.symlink(binary, link);
-		expect(await resolvePortableBundleDirectory({}, link)).toBe(dir);
+		expect(await resolvePortableBundleDirectory({}, link)).toBe(await fs.realpath(dir));
 	});
 
 	test("refuses source, host, and modern builds", async () => {

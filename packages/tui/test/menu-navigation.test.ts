@@ -180,4 +180,19 @@ describe("menu viewport visual lines", () => {
 		view.scroll(-1);
 		expect(view.layout([1, 1, 1, 1, 1], 0, 2)).toMatchObject({ startIndex: 1, lineOffset: 0, rowOffset: 1 });
 	});
+
+	it("reveals a selection below a clipped top by dropping whole leading items of mixed heights", () => {
+		const view = new MenuViewport();
+		const rows = [2, 1, 3, 0, 2, 1, 2, 2];
+		view.setTop({ item: 0, lineOffset: 1 });
+		view.reveal();
+		// Items 0–2 leave; the zero-height item 3 stays as top above the revealed item 4.
+		expect(view.layout(rows, 4, 4)).toEqual({
+			startIndex: 3,
+			endIndex: 7,
+			lineOffset: 0,
+			rowOffset: 6,
+			totalRows: 13,
+		});
+	});
 });

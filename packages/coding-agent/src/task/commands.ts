@@ -4,7 +4,7 @@
  * Commands are embedded at build time via Bun's import with { type: "text" }.
  */
 import * as path from "node:path";
-import { parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { FrontmatterSidecarError, parseFrontmatter, parseFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { loadCapability } from "../discovery";
@@ -73,10 +73,19 @@ export async function discoverCommands(cwd: string): Promise<WorkflowCommand[]> 
 	for (const cmd of result.items) {
 		if (seen.has(cmd.name)) continue;
 
-		const { frontmatter, body } = parseFrontmatter(cmd.content, {
-			source: cmd.path ?? `workflow-command:${cmd.name}`,
-			level: cmd.level === "native" ? "fatal" : "warn",
-		});
+		const level = cmd.level === "native" ? "fatal" : "warn";
+		let parsed: { frontmatter: Record<string, unknown>; body: string };
+		try {
+			parsed = parseFrontmatterFile(cmd.path, cmd.content, {
+				source: cmd.path ?? `workflow-command:${cmd.name}`,
+				level,
+			});
+		} catch (error) {
+			// An unusable TOML sidecar skips its command (already logged); it never falls back to YAML.
+			if (error instanceof FrontmatterSidecarError && level !== "fatal") continue;
+			throw error;
+		}
+		const { frontmatter, body } = parsed;
 
 		// Map capability levels to WorkflowCommand source
 		const source: "bundled" | "user" | "project" = cmd.level === "native" ? "bundled" : cmd.level;

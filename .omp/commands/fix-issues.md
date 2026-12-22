@@ -1,6 +1,6 @@
 # Fix Issues Command
 
-Diagnose, reproduce, then fix reproducible open GitHub issues in parallel: one clean worktree/issue; symlink build artifacts to avoid rebuilds. Commits, branches, PRs, and merging follow `docs/agents/policy.md`.
+Diagnose, reproduce, then fix open GitHub issues in parallel, one ovnfs checkout per issue. Commits, checkouts, PRs and merges follow `docs/agents/policy.md`.
 
 ## Arguments
 
@@ -34,86 +34,39 @@ Each subagent MUST:
 1. Read `issue://<N>`; cross-repo: `issue://<owner>/<repo>/<N>`. Includes body/comments; comments often contain repro/fix hints. Append `?comments=0` only to explicitly skip comments.
 2. Run `gh search prs` for issue number. Reasonable existing PR → review per `.omp/commands/review-prs.md`, report `existing-pr`; do NOT create competing fix.
 
-### b. Diagnose/reproduce
+### b. Checkout and diagnose
 
-MUST reproduce in current cwd on `nightly`, before any worktree.
+Create an ovnfs checkout from fetched `origin/nightly` following
+[policy](../../docs/agents/policy.md#branches-and-topic-checkouts). Use
+`fix/issue-<N>` (`fix/issue-<N>-<slug>` for multiple fixes).
 
 1. Read relevant checkout source; state concrete 1–2-sentence failure hypothesis.
 2. Under affected package, create focused `repro-issue-<N>-<slug>.test.ts` (or `.rs`, etc.): unique, greppable, deletable.
 3. Run only that file, never suite; confirm expected failure.
 
-- Reproduced → c.
-- Not reproduced → stop; delete test; report `unreproduced`: hypothesis, non-failure evidence, unblockers (versions, OS, config, author repro snippet). No worktree/commit.
-- Out-of-scope/not bug (user-config error, intended behavior, dup) → stop; report `not-a-bug` with issue-postable explanation.
+- Reproduced → fix.
+- Not reproduced → remove the temporary test and checkout; report `unreproduced` with hypothesis, observed evidence and missing details.
+- Out-of-scope/not bug → remove the temporary test and checkout; report `not-a-bug` with evidence.
 
-### c. Worktree
+### c. Fix
 
-Confirmed local repro required.
+1. Fix the root cause; follow `AGENTS.md` and preserve scope.
+2. Run the repro until passing. Keep it as a focused regression test when it protects the contract; otherwise remove it.
+3. Run the affected checks directly; format changed files.
 
-```bash
-MAIN="$(git rev-parse --show-toplevel)"
-ENC="$(printf '%s' "$MAIN" | sed 's|[/\\:]|-|g')"
-WT="$HOME/.omp/wt/${ENC}/fix-issue-<N>"
+### d. Commit and file
 
-git -C "$MAIN" fetch origin nightly
-git -C "$MAIN" worktree add -B "fix/issue-<N>" "$WT" origin/nightly
-```
+Commit each logical fix with `Fixes #<N>`, signed and attributed per
+`docs/agents/policy.md`. Push and file the PR into `nightly`. Follow policy for
+review, delivery and checkout cleanup.
 
-Branch: `fix/issue-<N>`; `fix/issue-<N>-<slug>` for multiple fixes. Worktree path follows `pr_checkout` convention; the workspace policy's `<repo-parent>/<repo>-wt-<slug>` layout is equally valid.
-
-### d. Symlink artifacts
-
-Before any worktree build/test, use absolute paths:
-
-```bash
-cd "$WT"
-ln -snf "$MAIN/target"       "$WT/target"
-ln -snf "$MAIN/node_modules" "$WT/node_modules"
-
-# Only the .node binaries are expensive to rebuild. The rest of
-# packages/natives/native/ is tracked by git, so folder-level symlinks would
-# shadow real source files and break the fix.
-for f in "$MAIN"/packages/natives/native/*.node; do
-  [ -e "$f" ] && ln -snf "$f" "$WT/packages/natives/native/"
-done
-```
-
-MUST NOT symlink whole `packages/natives/native/`: shadows tracked source.
-
-### e. Fix
-
-1. Move, never copy, failing test from main into same worktree path; remove it from main.
-2. Confirm failure in worktree/current branch.
-3. Fix source, following `AGENTS.md` patterns: root cause, not symptom; no product-code stubs/mocks.
-4. Re-run repro until passing.
-5. If real contract changed, add/adjust adjacent unit/contract tests; run only affected files, never full suite.
-6. `bun fmt` union of edited files.
-
-### f. Commit
-
-One logical conventional commit with `Fixes #<N>`, signed and trailered per `docs/agents/policy.md`:
-
-```bash
-git add -A
-git commit -S"$HOME/.ssh/id_ed25519_github_signing_agents.pub" -m "fix(<scope>): <one-line summary>
-
-<short body explaining root cause and the fix, and the repro test run>
-
-Fixes #<N>.
-
-Model: <provider>/<model-id>
-Co-authored-by: <Model Name> <noreply@<provider-domain>>"
-```
-
-Then push the topic branch and open the PR into `nightly` per `docs/agents/policy.md`; the Assignee babysits it with `babysit-pr`.
-
-### g. Report
+### e. Report
 
 ```
 Issue #<N>  <title>
 Status:    fixed | unreproduced | not-a-bug | existing-pr (#<M>)
-Repro:     <test path inside worktree>            (if applicable)
-Worktree:  ~/.omp/wt/.../fix-issue-<N>            (if created)
+Repro:     <test path inside checkout>            (if applicable)
+Checkout:  <ovnfs path>                           (if retained)
 Branch:    fix/issue-<N>                          (if created)
 Commits:   <shas + one-liners>                    (if any)
 Notes:     <root cause in one sentence; or what info is missing>
@@ -128,12 +81,7 @@ After all subagents, print:
 |---|-------|--------|----------------|
 ```
 
-Group worktree paths by status, `fixed` first.
+Group retained checkout paths by status, `fixed` first.
 
-## Rules
-
-MUST: reproduce on current-cwd `nightly` before worktree; parallel one-issue subagents; check existing PR first and divert reasonable ones to `review-prs`; symlink `target`, `node_modules`, native `*.node` before worktree builds/tests; conventional commits with body `Fixes #<N>`.
-
-MUST NOT: symlink entire `packages/natives/native/`; comment on issues or PRs other than per `docs/agents/policy.md`; ship stubs, product-code mocks, or `TODO: implement` placeholders; expand beyond reported bug into adjacent code smells.
-
-Failed repro → delete temporary cwd test before yielding; leave original checkout clean.
+Check for existing PRs before working; do not duplicate their claims. Do not
+publish outside your authority or expand beyond the reported bug.

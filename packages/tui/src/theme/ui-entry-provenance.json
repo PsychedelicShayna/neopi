@@ -3,6 +3,7 @@
 		"tag": "v18.10.3+build.40993232157.1",
 		"commit": "4f821b135cda8a46ab7669c8522f9e58fe4a84d0"
 	},
+	"forkRevision": "c0b17f45c9125c34de1296d4cc59b9f365af24a9",
 	"fork": {
 		"stable": {
 			"keybindings": [
@@ -31,16 +32,12 @@
 				"tui.select.search",
 				"tui.select.toggle"
 			],
-			"statusSegments": [
-				"context_bar",
-				"live"
-			],
+			"statusSegments": ["context_bar", "live", "usage:<provider>:<windowId>[:<tier>]"],
 			"roles": [
 				"agent-author",
 				"chronicler",
 				"chronicler-recall",
 				"chronicler-summary",
-				"classifier",
 				"compaction",
 				"deck-inbox",
 				"effort",
@@ -48,27 +45,78 @@
 				"prose",
 				"title"
 			],
-			"composerShapes": []
+			"composerShapes": [],
+			"features": ["irc-viewer", "model-hub"]
 		},
 		"nightly": {
-			"keybindings": [],
-			"statusSegments": [],
+			"keybindings": [
+				"app.agent.menu",
+				"app.ask.cancel",
+				"app.chain.skipStep",
+				"app.irc.quickReply",
+				"app.irc.traffic",
+				"app.navigation.dismiss",
+				"app.settings.open",
+				"app.transcript.copyMode",
+				"tui.editor.redo"
+			],
+			"statusSegments": ["irc_unread", "irc_unread_hex", "irc_unread_k", "live_meter"],
 			"roles": [],
-			"composerShapes": []
+			"composerShapes": [],
+			"features": [
+				"advisor-activation-sets",
+				"advisor-scope-section",
+				"agent-definition-editor",
+				"agent-menu",
+				"author-generation",
+				"irc-client",
+				"moa-web-editor",
+				"model-folder-rules",
+				"model-folders",
+				"model-variants",
+				"neoproxy-panel",
+				"new-models",
+				"persona-inherit",
+				"personality-editor",
+				"proxy-admin",
+				"proxy-login",
+				"settings-tool-catalogue",
+				"side-panel-filters",
+				"spawn-screen",
+				"task-model-picker",
+				"transcript-copy-mode"
+			]
 		}
 	},
 	"upstream": [
 		{
-			"version": "18.18.8",
+			"version": "19.0.0",
+			"previous": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",
+			"through": "028f1d6b495425022db0a417e4bb134a919cfed3",
 			"entries": {
 				"keybindings": [],
 				"statusSegments": [],
 				"roles": [],
-				"composerShapes": []
+				"composerShapes": [],
+				"features": ["activity-tray", "btw-note"]
+			}
+		},
+		{
+			"version": "18.18.8",
+			"previous": "31147f9d1a76608549821c3759f8487b4d66c72d",
+			"through": "679691a78141de0dd6ba1b7a5d5c1b1d7d967a63",
+			"entries": {
+				"keybindings": ["app.ask.note", "app.btw.inject"],
+				"statusSegments": ["cache"],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["html-form", "link-browser", "shell-visualizer", "spotlight-sheet"]
 			}
 		},
 		{
 			"version": "18.14.0",
+			"previous": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
+			"through": "31147f9d1a76608549821c3759f8487b4d66c72d",
 			"entries": {
 				"keybindings": [
 					"app.approval.approve",
@@ -78,10 +126,249 @@
 					"app.session.unpin"
 				],
 				"statusSegments": [],
-				"roles": [
-					"widget"
-				],
-				"composerShapes": []
+				"roles": ["widget"],
+				"composerShapes": [],
+				"features": ["approval-dialog", "context-viewer", "local-file-picker"]
+			}
+		},
+		{
+			"version": "18.10.3",
+			"previous": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"through": "81e1d8927a3c16cfaff2e9456baa8c060e1e0e9b",
+			"entries": {
+				"keybindings": ["app.ask.hide", "app.tree.nextBranch", "app.tree.previousBranch"],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.10",
+			"previous": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"through": "cb0d5295e5edd48d000c1979e195186ec92aac79",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.9",
+			"previous": "2b023d1b80133c523d66412602d99b5427408395",
+			"through": "d3a32f6c9e2db84a54741464099422b8f2b2ad51",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.4+main.20260930",
+			"previous": "5a4dde457446bfb7dc0c41fcc323afdcdbbe2e05",
+			"through": "2b023d1b80133c523d66412602d99b5427408395",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.4.4+main.20260929",
+			"previous": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"through": "5a4dde457446bfb7dc0c41fcc323afdcdbbe2e05",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["jobs-panel"]
+			}
+		},
+		{
+			"version": "18.3.2",
+			"previous": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"through": "7853b4e499936f9dcc13c9b64adb55f6b342aabf",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": ["annotation-overlay"]
+			}
+		},
+		{
+			"version": "18.2.11",
+			"previous": "37273117021129e96bd05d8277b140ec3fd61990",
+			"through": "e4151593ace2781d1dc2f06d760301f88af3e9dc",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": ["dictation", "image", "judge", "memory", "speech", "web"],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.2.5",
+			"previous": "acf943d3c8dc1ed135b42aa33fef4d9d2ff61c9a",
+			"through": "37273117021129e96bd05d8277b140ec3fd61990",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": ["stream"],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.2.1",
+			"previous": "a33cc26824e3c91edd9fa42d681f10dceb4ac2f0",
+			"through": "acf943d3c8dc1ed135b42aa33fef4d9d2ff61c9a",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": ["vim"],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.1.15",
+			"previous": "daf07999c2fee9b22edc7bf8fea1fb6272e0df5e",
+			"through": "a33cc26824e3c91edd9fa42d681f10dceb4ac2f0",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.1.14",
+			"previous": "5964a0f7649275bcde818f20073193fd032451f2",
+			"through": "daf07999c2fee9b22edc7bf8fea1fb6272e0df5e",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.1.10",
+			"previous": "86bf72f52947f62ecaf9bd28e35572812e725a92",
+			"through": "5964a0f7649275bcde818f20073193fd032451f2",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": ["status"],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.1.2",
+			"previous": "b8ce33a58911c26bed1d84f0db9a5e2e727c49a2",
+			"through": "86bf72f52947f62ecaf9bd28e35572812e725a92",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.11",
+			"previous": "33cc6b9a043a74e00a157e72ca909272796d8461",
+			"through": "b8ce33a58911c26bed1d84f0db9a5e2e727c49a2",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.10",
+			"previous": "6be4a1bec9c53ed9eef33e65a70a060970f30cce",
+			"through": "33cc6b9a043a74e00a157e72ca909272796d8461",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": ["band"],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.7",
+			"previous": "b4e8e856ad40294167679a3f88417c07429fe59b",
+			"through": "6be4a1bec9c53ed9eef33e65a70a060970f30cce",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.6",
+			"previous": "160ed439ac0df594347e7d7018b813a7ffdb5e81",
+			"through": "b4e8e856ad40294167679a3f88417c07429fe59b",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.3",
+			"previous": "68874ddd906440da213ff9ee630d6822051ca219",
+			"through": "160ed439ac0df594347e7d7018b813a7ffdb5e81",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
+			}
+		},
+		{
+			"version": "18.0.0",
+			"previous": "37eee71978951fccf66b21f7e3e2b74596ac9d74",
+			"through": "68874ddd906440da213ff9ee630d6822051ca219",
+			"entries": {
+				"keybindings": ["tui.editor.spellingSuggestions"],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": ["borderless", "box", "claude", "field", "pi", "rail", "rule"],
+				"features": []
+			}
+		},
+		{
+			"version": "17.3.5",
+			"previous": "45e12e5bb758198a920c6070e7e64cb33b21beac",
+			"through": "37eee71978951fccf66b21f7e3e2b74596ac9d74",
+			"entries": {
+				"keybindings": [],
+				"statusSegments": [],
+				"roles": [],
+				"composerShapes": [],
+				"features": []
 			}
 		}
 	]

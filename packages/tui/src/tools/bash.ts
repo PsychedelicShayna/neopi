@@ -1,6 +1,7 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Component } from "../tui";
-import { getProjectDir, jsonContainerEnd, sanitizeText } from "@oh-my-pi/pi-utils";
-import { highlightCode, type Theme } from "../theme/theme";
+import { getProjectDir, jsonContainerEnd, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
+import { getThemeEpoch, highlightCode, type Theme } from "../theme/theme";
 import { renderStatusLine } from "../render/status-line";
 import { framedToolCard, type ToolCardSnapshot } from "../render/tool-card";
 import { formatOutputPaneLines } from "../render/output-pane";
@@ -84,7 +85,7 @@ export interface BashToolDetails {
 	/** Text the command wrote to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
 	/**
-	 * The embedded shell's live trace of the command (pi-shell `RunTrace`): every frame carries the
+	 * The embedded shell's live trace of the command (omp-shell `RunTrace`): every frame carries the
 	 * latest snapshot and the final result the last one. Absent on the PTY and user-shell paths.
 	 */
 	trace?: ShellTrace;
@@ -295,9 +296,14 @@ export function getBashEnvForDisplay(args: BashRenderArgs): Record<string, unkno
  * `theme.fg("dim", ...)` form render only the first line as dim.
  */
 export function formatBashCommandLines(args: BashRenderArgs, uiTheme: Theme): string[] {
-	const command = replaceTabs(sanitizeText(args.command || "…"));
-	const prefix = bashCommandPrefix(args, uiTheme);
-	const highlightedLines = highlightCode(command, "bash");
+	return prefixBashCommandLines(bashCommandPrefix(args, uiTheme), highlightCode(bashDisplayCommand(args), "bash"));
+}
+
+function bashDisplayCommand(args: BashRenderArgs): string {
+	return replaceTabs(sanitizeText(args.command || "…"));
+}
+
+function prefixBashCommandLines(prefix: string, highlightedLines: readonly string[]): string[] {
 	if (highlightedLines.length === 0) return [prefix.trimEnd()];
 	return highlightedLines.map((line, i) => (i === 0 ? `${prefix}${line}` : line));
 }
@@ -365,36 +371,44 @@ function bashStatsParts(
 	const wallTimeMs = details?.wallTimeMs;
 	const statsParts: string[] = [];
 	if (details?.async?.state === "running") {
-		statsParts.push(`Backgrounded: ${details.async.jobId}`);
+		statsParts.push(t("tools.bash.backgrounded", { job: details.async.jobId }));
 	}
 	if (details?.service) {
 		const service = details.service;
-		statsParts.push(`Service: ${service.name}`, `State: ${service.state}`);
-		statsParts.push(`Ready: ${service.ready ? "yes" : service.timedOut ? "timed out" : "no"}`);
-		if (service.pid !== undefined) statsParts.push(`PID: ${service.pid}`);
+		statsParts.push(t("tools.bash.service", { name: service.name }), t("tools.bash.state", { state: service.state }));
+		statsParts.push(
+			t(
+				service.ready
+					? "tools.bash.ready_yes"
+					: service.timedOut
+						? "tools.bash.ready_timed_out"
+						: "tools.bash.ready_no",
+			),
+		);
+		if (service.pid !== undefined) statsParts.push(t("tools.bash.pid", { pid: service.pid }));
 	}
 	if (wallTimeMs !== undefined) {
-		statsParts.push(`Wall: ${formatWallTimeSeconds(wallTimeMs)}s`);
+		statsParts.push(t("tools.bash.wall", { seconds: formatWallTimeSeconds(wallTimeMs) }));
 	}
 	if (timeoutDisabled) {
-		statsParts.push("Timeout: disabled");
+		statsParts.push(t("tools.bash.timeout_disabled"));
 	}
 	if (typeof timeoutSeconds === "number") {
 		statsParts.push(
 			requestedTimeoutSeconds !== undefined && requestedTimeoutSeconds !== timeoutSeconds
-				? `Timeout: ${timeoutSeconds}s (requested ${requestedTimeoutSeconds}s clamped)`
-				: `Timeout: ${timeoutSeconds}s`,
+				? t("tools.bash.timeout_clamped", { seconds: timeoutSeconds, requested: requestedTimeoutSeconds })
+				: t("tools.bash.timeout", { seconds: timeoutSeconds }),
 		);
 	}
 	if (artifactId) {
-		statsParts.push(`Artifact: ${artifactId}`);
+		statsParts.push(t("tools.common.full_output", { path: spillUrl(artifactId) }));
 	}
 	const minimized = details?.meta?.minimized;
 	if (minimized) {
-		statsParts.push(`Minimized: ${formatMinimizedMeta(minimized)}`);
+		statsParts.push(t("tools.bash.minimized", { details: formatMinimizedMeta(minimized) }));
 	}
 	if (isError && typeof details?.exitCode === "number") {
-		statsParts.push(`Exit: ${details.exitCode}`);
+		statsParts.push(t("tools.bash.exit", { code: details.exitCode }));
 	}
 	return statsParts;
 }
@@ -419,7 +433,7 @@ function shellToolHead(
 		targetKind: intent ? "text" : undefined,
 		command,
 		exit,
-		note: settled && details?.timedOut === true ? "timed out" : undefined,
+		note: settled && details?.timedOut === true ? t("tools.common.timed_out") : undefined,
 	};
 }
 
@@ -434,16 +448,22 @@ function callIntent(args: unknown): string | undefined {
 /** The run foot's facts under shell output: background job, service state and the full-output artifact. */
 function shellFootParts(details: BashToolDetails | undefined, artifactId: string | undefined): string[] {
 	const parts: string[] = [];
-	if (details?.async?.state === "running") parts.push(`Job ${details.async.jobId}`);
+	if (details?.async?.state === "running") parts.push(t("tools.bash.job_bare", { id: details.async.jobId }));
 	const service = details?.service;
 	if (service) {
-		parts.push(`Service ${service.name}`, service.state);
-		parts.push(service.ready ? "ready" : service.timedOut ? "ready timed out" : "not ready");
-		if (service.pid !== undefined) parts.push(`PID ${service.pid}`);
+		parts.push(t("tools.bash.service_bare", { name: service.name }), service.state);
+		parts.push(
+			service.ready
+				? t("tools.bash.ready")
+				: service.timedOut
+					? t("tools.bash.ready_timeout")
+					: t("tools.bash.not_ready"),
+		);
+		if (service.pid !== undefined) parts.push(t("tools.bash.pid_bare", { pid: service.pid }));
 	}
-	if (artifactId) parts.push(`Artifact ${artifactId}`);
+	if (artifactId) parts.push(t("tools.bash.artifact", { artifactId }));
 	const minimized = details?.meta?.minimized;
-	if (minimized) parts.push(`Minimized ${formatMinimizedMeta(minimized)}`);
+	if (minimized) parts.push(t("tools.bash.minimized_bare", { details: formatMinimizedMeta(minimized) }));
 	return parts;
 }
 
@@ -501,42 +521,91 @@ function executedScriptArgs(args: BashRenderArgs, details: BashToolDetails | und
 	return details?.cwd === undefined ? args : { ...args, cwd: details.cwd, cdSeparator: details.cdSeparator };
 }
 
+const bashHighlightCacheKey = Symbol("bashHighlightCache");
+
+/**
+ * Highlighted command rows kept on the tool component's persistent render
+ * options: `ToolExecutionComponent` rebuilds its renderers on every streamed
+ * args/result update and spinner frame, and re-highlighting an unchanged
+ * command each time is the expensive part. Only the highlighting is shared;
+ * each renderer still builds its own dim prefix, which also depends on cwd
+ * and on parsed or streamed env.
+ */
+interface BashHighlightCacheEntry {
+	command: string;
+	themeEpoch: number;
+	lines: readonly string[];
+}
+
+interface BashHighlightCacheCarrier {
+	[bashHighlightCacheKey]?: BashHighlightCacheEntry;
+}
+
+/** Command rows for one renderer: the current prefix over the shared highlighted command. */
+function cachedBashCommandLines(options: RenderResultOptions, renderArgs: BashRenderArgs, uiTheme: Theme): string[] {
+	const carrier = options as BashHighlightCacheCarrier;
+	const command = bashDisplayCommand(renderArgs);
+	const themeEpoch = getThemeEpoch();
+	let entry = carrier[bashHighlightCacheKey];
+	if (entry === undefined || entry.command !== command || entry.themeEpoch !== themeEpoch) {
+		entry = { command, themeEpoch, lines: highlightCode(command, "bash") };
+		carrier[bashHighlightCacheKey] = entry;
+	}
+	return prefixBashCommandLines(bashCommandPrefix(renderArgs, uiTheme), entry.lines);
+}
+
 /** Builds a shell transcript renderer with caller-supplied command labels. */
 export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 	return {
 		renderCall(args: TArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 			const renderArgs = toBashRenderArgs(args, config);
-			// Highlighting the whole (possibly still-streaming) command is the
-			// expensive part: defer it to the first paint, once per component,
-			// so a rebuild that is replaced before painting never pays for it.
+			// Defer command rows to the first paint, once per component, so a
+			// rebuild replaced before painting never pays for them; the
+			// highlighting itself is shared across rebuilds through `options`.
 			let cmdLines: string[] | undefined;
-			return framedToolCard(uiTheme, ({ contentWidth }) => {
-				const presentation = options.shellPresentation;
-				cmdLines = presentation
-					? visualCommandLines(presentation, renderArgs, undefined, uiTheme, contentWidth)
-					: (cmdLines ?? formatBashCommandLines(renderArgs, uiTheme));
-				const header =
-					config.showHeader === false
-						? undefined
-						: renderStatusLine(
-								{
-									icon: options.spinnerFrame !== undefined ? "running" : "pending",
-									spinnerFrame: options.spinnerFrame,
-									title: config.resolveTitle(args, options),
-								},
-								uiTheme,
-							);
-				const elapsedMs = options.executionStarted ? options.elapsedMs : undefined;
-				return {
-					header,
-					phase: options.spinnerFrame !== undefined ? "running" : "pending",
-					footerMeta:
-						elapsedMs === undefined || elapsedMs < 1000
+			const dropCommandLines = () => {
+				cmdLines = undefined;
+			};
+			const releaseCommandLines = () => {
+				cmdLines = undefined;
+				delete (options as BashHighlightCacheCarrier)[bashHighlightCacheKey];
+			};
+			return framedToolCard(
+				uiTheme,
+				({ contentWidth }) => {
+					const presentation = options.shellPresentation;
+					const commandLines = presentation
+						? visualCommandLines(presentation, renderArgs, undefined, uiTheme, contentWidth)
+						: (cmdLines ??= cachedBashCommandLines(options, renderArgs, uiTheme));
+					const header =
+						config.showHeader === false
 							? undefined
-							: uiTheme.fg("dim", `elapsed ${formatDuration(Math.floor(elapsedMs / 1000) * 1000)}`),
-					sections: [{ content: capPreviewLines(cmdLines, uiTheme, { expanded: options.expanded }) }],
-				};
-			});
+							: renderStatusLine(
+									{
+										icon: options.spinnerFrame !== undefined ? "running" : "pending",
+										spinnerFrame: options.spinnerFrame,
+										title: config.resolveTitle(args, options),
+									},
+									uiTheme,
+								);
+					const elapsedMs = options.executionStarted ? options.elapsedMs : undefined;
+					return {
+						header,
+						phase: options.spinnerFrame !== undefined ? "running" : "pending",
+						footerMeta:
+							elapsedMs === undefined || elapsedMs < 1000
+								? undefined
+								: uiTheme.fg(
+										"dim",
+										t("tools.bash.elapsed", {
+											duration: formatDuration(Math.floor(elapsedMs / 1000) * 1000),
+										}),
+									),
+						sections: [{ content: capPreviewLines(commandLines, uiTheme, { expanded: options.expanded }) }],
+					};
+				},
+				{ onInvalidate: dropCommandLines, onReleaseRenderCaches: releaseCommandLines },
+			);
 		},
 
 		renderResult(
@@ -593,6 +662,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			let cachedTraceKey: string | undefined;
 			let cachedPresentation: ShellVizPresentation | undefined;
 			const dropSnapshot = () => {
+				cmdLines = undefined;
 				cachedSnapshot = undefined;
 				cachedWidth = undefined;
 				cachedPreviewLines = undefined;
@@ -612,13 +682,21 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					const { renderContext } = options;
 					const expanded = renderContext?.expanded ?? options.expanded;
 					const previewLines = renderContext?.previewLines ?? BASH_DEFAULT_PREVIEW_LINES;
+					// A traced command redraws on every folded event; its running
+					// glyphs spin with the frame (only while the run is live). A result
+					// without a trace yet (a call that returned as a background job before
+					// the first trace poll) keeps the call's untraced presentation.
+					const trace = options.shellTrace ?? details?.trace;
+					const presentation = options.shellPresentation;
+					// Without a trace the presentation parsed the raw command, `cd` and all.
+					const scriptDetails = trace === undefined ? undefined : details;
 
 					// Get output from context (preferred) or fall back to result content.
 					// Strip the LLM-facing notice appended by wrappedExecute so we don't
 					// double-print it alongside the styled warning line below.
 					const rawOutput =
-						options.shellTrace && options.shellPresentation
-							? sanitizeText(options.shellPresentation.output)
+						options.shellTrace && presentation
+							? sanitizeText(presentation.output)
 							: (renderContext?.output ?? result.content?.find(c => c.type === "text")?.text ?? "");
 
 					const isPartial = options.isPartial === true;
@@ -628,9 +706,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					// second instead of rebuilding every spinner frame.
 					const liveElapsedMs = isPartial && details?.wallTimeMs === undefined ? options.elapsedMs : undefined;
 					const elapsedSecond = liveElapsedMs === undefined ? undefined : Math.floor(liveElapsedMs / 1000);
-					// A traced command redraws on every folded event; its running
-					// glyphs spin with the frame (only while the run is live).
-					const trace = options.shellTrace ?? details?.trace;
 					const traceKey =
 						trace === undefined
 							? undefined
@@ -646,7 +721,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						cachedPreviewWindow === previewWindow &&
 						cachedElapsedSecond === elapsedSecond &&
 						cachedTraceKey === traceKey &&
-						cachedPresentation === options.shellPresentation
+						cachedPresentation === presentation
 					) {
 						return cachedSnapshot;
 					}
@@ -662,7 +737,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 						isError,
 					);
 					if (elapsedSecond !== undefined && elapsedSecond > 0) {
-						statsParts.unshift(`elapsed ${formatDuration(elapsedSecond * 1000)}`);
+						statsParts.unshift(t("tools.bash.elapsed", { duration: formatDuration(elapsedSecond * 1000) }));
 					}
 					const footerMeta =
 						statsParts.length > 0 ? uiTheme.fg("dim", statsParts.join(uiTheme.sep.dot)) : undefined;
@@ -688,6 +763,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 							visual: true,
 							width: contentWidth,
 							styleLine: line => uiTheme.fg("toolOutput", replaceTabs(line)),
+							balancedPlainStyle: true,
 							uncapSixel: true,
 						},
 						uiTheme,
@@ -710,22 +786,16 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 								// Viewport-sized tail window in every state — streaming and final
 								// render identically; only the expansion action uncaps.
 								content: capPreviewLines(
-									trace !== undefined && options.shellPresentation
-										? visualCommandLines(
-												options.shellPresentation,
-												renderArgs,
-												details,
-												uiTheme,
-												contentWidth,
-											)
+									presentation
+										? visualCommandLines(presentation, renderArgs, scriptDetails, uiTheme, contentWidth)
 										: args
-											? (cmdLines ??= formatBashCommandLines(renderArgs, uiTheme))
+											? (cmdLines ??= cachedBashCommandLines(options, renderArgs, uiTheme))
 											: [],
 									uiTheme,
 									{ expanded },
 								),
 							},
-							{ label: uiTheme.fg("toolTitle", "Output"), content: outputLines },
+							{ label: uiTheme.fg("toolTitle", t("tools.common.output")), content: outputLines },
 						],
 					};
 
@@ -737,11 +807,17 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					cachedPreviewWindow = previewWindow;
 					cachedElapsedSecond = elapsedSecond;
 					cachedTraceKey = traceKey;
-					cachedPresentation = options.shellPresentation;
+					cachedPresentation = presentation;
 					cachedSnapshot = snapshot;
 					return snapshot;
 				},
-				{ onInvalidate: dropSnapshot, onReleaseRenderCaches: dropSnapshot },
+				{
+					onInvalidate: dropSnapshot,
+					onReleaseRenderCaches: () => {
+						dropSnapshot();
+						delete (options as BashHighlightCacheCarrier)[bashHighlightCacheKey];
+					},
+				},
 			);
 		},
 		describeCall(args: TArgs, options: RenderResultOptions): NativeToolView {
@@ -762,6 +838,7 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 											lang: "bash",
 											replayEpoch: options.shellReplayEpoch,
 											liveOrigin: options.executionStarted,
+											stream: options.argsComplete !== true && options.cancelled !== true,
 											preview: { lines: RUN_INPUT_PREVIEW_LINES },
 										},
 										undefined,
@@ -810,15 +887,21 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					? undefined
 					: (details?.wallTimeMs ?? options.elapsedMs);
 			const meta = details?.meta;
-			// Native hosts render the same engine-produced presentation as the ANSI inspector.
+			// Native hosts render the same engine-produced presentation as the ANSI inspector,
+			// including the untraced one of a result that landed before the first trace poll.
 			const trace = options.shell === true ? (options.shellTrace ?? details?.trace) : undefined;
-			const presentation = options.shell === true && trace ? options.shellPresentation : undefined;
+			const presentation = options.shell === true ? options.shellPresentation : undefined;
 			// The shell node is the command pane only; the run's ordinary output
 			// segment draws what ran: the live result, or the output retained up
-			// to the replay cursor while one is held.
-			const shownOutput = presentation?.preferences.cursor !== undefined ? presentation.output.trimEnd() : output;
+			// to the replay cursor while one is held. An untraced run has nothing to
+			// replay, so a cursor set on it never hides the result.
+			const shownOutput =
+				trace !== undefined && presentation?.preferences.cursor !== undefined
+					? presentation.output.trimEnd()
+					: output;
+			// Without a trace the presentation parsed the raw command, `cd` and all.
 			const displayWorkdir = formatToolWorkingDirectory(
-				executedScriptArgs(renderArgs, details).cwd,
+				executedScriptArgs(renderArgs, trace === undefined ? undefined : details).cwd,
 				getProjectDir(),
 			);
 			const box = runBox(

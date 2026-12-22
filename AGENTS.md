@@ -18,9 +18,9 @@ Use the [neopi-development skill](.agents/skills/neopi-development/SKILL.md) for
 | User-facing changes | [Changelog](docs/agents/changelog.md) |
 | Fork behavior, upstream integration | [Fork maintenance](docs/agents/fork-maintenance.md), [Upstream sync](docs/agents/upstream-sync.md) |
 | Agent, role or lifecycle design | [Design philosophy](docs/agents/philosophy.md) |
-| Issue classification or reconciliation | [Triage](docs/agents/triage.md), [Label meanings](docs/agents/triage-labels.md) |
+| Issue classification or reconciliation | [Triage](docs/agents/triage.md), [Label meanings](docs/agents/issue-labels.md) |
 | Issue tracker or publication seat | [Issue tracker](docs/agents/issue-tracker.md), [Issue Funnel](docs/agents/issue-funnel.md) |
 | Domain documentation | [Domain workflow](docs/agents/domain.md) |
-| Request review or assess merge eligibility | [Review mechanics](docs/agents/pr-review-bots.md) |
+| Local review or executing PR code | [Review](docs/agents/review.md) |
 
 These files are the repository's policy home for any harness or fresh clone.

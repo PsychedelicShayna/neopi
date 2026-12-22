@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { compileCascade } from "../scripts/compat-compiler/compile-cascade";
 import { AmbiguousOverlapError, globMatch, resolveCascade, resolveCascadeRules } from "../src/compat/cascade";
+import { clampsContextOverride, resolveMaxContextWindow } from "../src/compat/context-window";
+import { resolveCatalogAxes } from "../src/compat/resolve";
 import type { CompiledCascade, ResolveTarget } from "../src/compat/types";
+import { getBundledModel, getBundledModels, getBundledProviders } from "../src/models";
+import { toModelSpec } from "../src/provider-models/bundled-references";
 
 function compile(text: string) {
 	return compileCascade([{ file: "classes/test.kdl", text }]);
@@ -312,5 +316,45 @@ describe("resolveCascade over committed rules", () => {
 		expect(globMatch("gpt-*-codex", "xgpt-5.2-codex")).toBe(false);
 		expect(globMatch("gpt-*-codex", "gpt-5.2-codex-mini")).toBe(false);
 		expect(globMatch("*sonnet*", "claude-sonnet-4-5")).toBe(true);
+	});
+});
+
+describe("context-window catalog axes", () => {
+	test("provider scoping agrees with full resolution across the bundled catalog", () => {
+		for (const provider of getBundledProviders()) {
+			for (const model of getBundledModels(provider)) {
+				const axes = resolveCatalogAxes(toModelSpec(model));
+				const rule = axes.maxContextWindow;
+				const curated = typeof rule === "number" && rule > 0 ? rule : undefined;
+				expect(resolveMaxContextWindow({ ...model, maxContextWindow: undefined })).toBe(curated);
+				expect(clampsContextOverride(model)).toBe(axes.clampContextOverride === true);
+			}
+		}
+	});
+
+	test("rows differing only in providerType keep their own maxima in either order", () => {
+		const base = getBundledModel("openai-codex", "gpt-6-astra");
+		if (!base) throw new Error("Expected the bundled openai-codex gpt-6-astra row");
+		const row = (providerType: string, provider: string) => ({
+			...base,
+			provider,
+			providerType,
+			maxContextWindow: undefined,
+		});
+		for (const order of [
+			["openai-codex", "github-copilot"],
+			["github-copilot", "openai-codex"],
+		]) {
+			const provider = `custom-host-${order[0]}`;
+			const expected = (providerType: string) => {
+				const maximum = resolveCatalogAxes(toModelSpec(row(providerType, provider))).maxContextWindow;
+				return typeof maximum === "number" ? maximum : undefined;
+			};
+			expect(expected("openai-codex")).not.toBe(expected("github-copilot"));
+			for (const providerType of order) {
+				expect(resolveMaxContextWindow(row(providerType, provider))).toBe(expected(providerType));
+			}
+			expect(resolveMaxContextWindow(row("anthropic", provider))).toBeUndefined();
+		}
 	});
 });

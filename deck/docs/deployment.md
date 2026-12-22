@@ -100,6 +100,7 @@ Before exposing the deck on a network anyone else can reach:
 cd /path/to/neopi
 git pull
 bun install --frozen-lockfile
+bun --cwd=deck install --frozen-lockfile
 bun deck/scripts/native-addon.ts --native-dir /path/to/matching-neopi-checkout
 # Or after ./build.sh: bun deck/scripts/native-addon.ts --built
 ```

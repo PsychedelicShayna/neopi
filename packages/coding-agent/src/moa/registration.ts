@@ -13,7 +13,7 @@ import { configCandidatePaths } from "../advisor/watchdog";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { discoverMixtures, MIXTURES_FILE_NAME, parseMixturesDoc } from "./config";
 import { MixtureCatalog, type MixtureScope } from "./provider";
-import { resolveMixture } from "./resolve";
+import { type MixtureModelPool, resolveMixture } from "./resolve";
 import { serializeMixturesConfig } from "./toml";
 import type { MixtureIssue, ResolvedMixture } from "./types";
 import {
@@ -36,11 +36,13 @@ export function checkMixture(
 	ctx: MixtureRegistrationContext,
 	preparedPresets: PreparedDocumentPresets,
 	names: readonly string[],
+	modelPool?: () => MixtureModelPool,
 ): MixtureValidation & { resolved: ResolvedMixture } {
 	const resolved = resolveMixture(definition, {
 		registry: ctx.registry,
 		settings: ctx.settings,
 		preparedPresets,
+		modelPool,
 	});
 	return { resolved, ...validateMixture(resolved, { settings: ctx.settings, names }) };
 }
@@ -176,7 +178,7 @@ export async function discoverRegistrableMixtures(ctx: MixtureRegistrationContex
 			}
 			continue;
 		}
-		registrable.push(resolved);
+		registrable.push({ ...resolved, sourcePath: entry.path });
 	}
 	return registrable;
 }

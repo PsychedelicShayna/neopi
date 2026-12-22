@@ -2,15 +2,21 @@ import {
 	type ApiKeyResolution,
 	type ApiKeyResolver,
 	createOAuthProvenance,
-	markAfterSiblingWait,
+	resolveAfterRotation,
 } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { isUsageLimitOutcome } from "@oh-my-pi/pi-ai/error/rate-limit";
 import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
-export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id">;
+export type ApiKeyResolverModel = Pick<Model<Api>, "provider" | "baseUrl" | "id" | "variant" | "codexVariant">;
+
+/** Account eligibility and rate limiting follow the deployed model, not the harness alias. */
+export function modelRequestCredentialId(model: ApiKeyResolverModel): string {
+	return model.variant?.request.serviceTier !== undefined && model.codexVariant
+		? model.codexVariant.baseModelId
+		: (model.variant?.baseModelId ?? model.id);
+}
 
 export interface ApiKeyResolverOptions {
 	/** Session id for credential stickiness; read at resolve time by the caller. */
@@ -95,19 +101,11 @@ export function createApiKeyResolver(
 			const rotation = await registry.authStorage.limits.rotate(provider, sessionId, {
 				error,
 				modelId,
+				baseUrl,
 				signal,
 				apiKey: previousKey,
 			});
-			if (!rotation.switched) {
-				const status = AIError.status(error);
-				const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-				// No sibling for an account-quota failure: stop so the outer
-				// whole-turn retry layer can honor the recorded backoff. A hard
-				// auth decline can instead mean a peer refreshed the bearer.
-				if (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message)) return undefined;
-			}
-			const resolved = await resolveKey(undefined);
-			return rotation.afterSiblingWait ? markAfterSiblingWait(resolved) : resolved;
+			return resolveAfterRotation(rotation, error, () => resolveKey(undefined));
 		}
 		return resolveKey(true, signal, AIError.status(error) === 401 ? "auth-recovery" : undefined, rejectedAccessToken);
 	};

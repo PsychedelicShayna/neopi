@@ -1,4 +1,5 @@
-import { PRODUCT_NAME } from "@oh-my-pi/pi-utils";
+import { isInteractiveHost, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
 import { combine, register } from "../config/registry";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgChroniclerRecallEnabled } from "../chronicler/settings";
@@ -6,7 +7,6 @@ import { cfgBashEnabled } from "../exec/settings";
 import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
-import { cfgIdaAvailable } from "../ida/install";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
@@ -20,7 +20,8 @@ export const cfgToolsArtifactSpillThreshold = register({
 		tab: "tools",
 		group: "Output Limits",
 		label: "Artifact Spill Threshold (KB)",
-		description: "Tool output above this size is saved as an artifact; tail is kept inline",
+		description:
+			"Set the threshold for eligible text-result excerpts and file-read paging. Streaming shell and eval output use a separate spill threshold.",
 		options: [
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
@@ -45,8 +46,9 @@ export const cfgToolsArtifactTailBytes = register({
 	ui: {
 		tab: "tools",
 		group: "Output Limits",
-		label: "Artifact Tail Size (KB)",
-		description: "Amount of tail content kept inline when output spills to artifact",
+		label: "Inline Excerpt Tail (KB)",
+		description:
+			"Keep up to this many KB at the end of an excerpt when a tool result spills. Streaming previews have a separate limit.",
 		options: [
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
@@ -69,9 +71,9 @@ export const cfgToolsArtifactHeadBytes = register({
 		group: "Output Limits",
 		label: "Artifact Head Size (KB)",
 		description:
-			"Amount of head content kept inline alongside the tail when output spills to artifact (middle elision). 0 disables — keep tail only.",
+			"Keep up to this many KB from the start of an output excerpt. Zero keeps only the tail. Streaming excerpts may keep less; this does not cap the saved file.",
 		options: [
-			{ value: "0", label: "0 KB", description: "Disabled; tail-only truncation" },
+			{ value: "0", label: "0 KB", description: "Keep only the tail." },
 			{ value: "1", label: "1 KB", description: "~250 tokens" },
 			{ value: "2.5", label: "2.5 KB", description: "~625 tokens" },
 			{ value: "5", label: "5 KB", description: "~1.25K tokens" },
@@ -93,7 +95,7 @@ export const cfgToolsOutputMaxColumns = register({
 		group: "Output Limits",
 		label: "Output Column Cap",
 		description:
-			"Per-line byte cap for streaming tool outputs (bash, python, js eval) and `read`. Lines wider than this are ellipsis-truncated; remaining bytes up to the next newline are dropped. 0 disables.",
+			"Clip lines by bytes in streaming output and by UTF-16 units in formatted read. 0 turns this off. It does not affect read :raw or saved streaming output.",
 		options: [
 			{ value: "0", label: "Off", description: "No per-line cap" },
 			{ value: "256", label: "256", description: "Tight" },
@@ -113,16 +115,17 @@ export const cfgToolsArtifactTailLines = register({
 	ui: {
 		tab: "tools",
 		group: "Output Limits",
-		label: "Artifact Tail Lines",
-		description: "Maximum lines of tail content kept inline when output spills to artifact",
+		label: "Inline Excerpt Lines per End",
+		description:
+			"Set how many lines an excerpt keeps from each end of a spilled tool result, or just the tail if the head is disabled.",
 		options: [
-			{ value: "50", label: "50 lines", description: "~250 tokens" },
-			{ value: "100", label: "100 lines", description: "~500 tokens" },
-			{ value: "250", label: "250 lines", description: "~1.25K tokens" },
-			{ value: "500", label: "500 lines", description: "Default; ~2.5K tokens" },
-			{ value: "1000", label: "1000 lines", description: "~5K tokens" },
-			{ value: "2000", label: "2000 lines", description: "~10K tokens" },
-			{ value: "5000", label: "5000 lines", description: "~25K tokens" },
+			{ value: "50", label: "50 lines" },
+			{ value: "100", label: "100 lines" },
+			{ value: "250", label: "250 lines" },
+			{ value: "500", label: "500 lines", description: "Default" },
+			{ value: "1000", label: "1000 lines" },
+			{ value: "2000", label: "2000 lines" },
+			{ value: "5000", label: "5000 lines" },
 		],
 	},
 });
@@ -136,9 +139,9 @@ export const cfgToolsArtifactMaxBytes = register({
 		group: "Output Limits",
 		label: "Artifact File Cap (MB)",
 		description:
-			"Maximum size of the artifact file saved for streaming tool output (bash, python, js eval). Larger output keeps its beginning (up to 3 MB) and its most recent remainder, with a truncation notice between them. 0 = unlimited.",
+			"Set the MB of streaming shell or eval output kept in a saved artifact. Oversized output keeps both ends; the gap notice is extra. 0 removes the size limit.",
 		options: [
-			{ value: "0", label: "Unlimited", description: "Save the complete output" },
+			{ value: "0", label: "Unlimited", description: "No size cap on saved streaming output." },
 			{ value: "4", label: "4 MB" },
 			{ value: "16", label: "16 MB", description: "Default" },
 			{ value: "64", label: "64 MB" },
@@ -199,7 +202,8 @@ export const cfgReadSummarizeEnabled = register({
 		tab: "files",
 		group: "Read Summaries",
 		label: "Read Summaries",
-		description: "Return structural code summaries when read is called without an explicit selector",
+		description:
+			"Outline supported code read without a selector when useful. This may download a grammar on first use. The Spotlight experiment bypasses these summaries.",
 	},
 });
 
@@ -211,7 +215,8 @@ export const cfgReadSummarizeProse = register({
 		tab: "files",
 		group: "Read Summaries",
 		label: "Prose Summaries",
-		description: "Return structural summaries for Markdown and plain text reads",
+		description:
+			"Let read outline supported prose such as Markdown when Read Summaries is on. Plain .txt without a recognized language still uses normal read limits.",
 	},
 });
 
@@ -223,7 +228,8 @@ export const cfgReadSummarizeMinBodyLines = register({
 		tab: "files",
 		group: "Read Summaries",
 		label: "Read Summary Body Lines",
-		description: "Minimum multiline body or literal length before read summaries collapse it",
+		description:
+			"Minimum lines to fold a block, multiline value or run of imports. Use a nonnegative integer; 0 and 1 count as 2.",
 	},
 });
 
@@ -235,7 +241,8 @@ export const cfgReadSummarizeMinCommentLines = register({
 		tab: "files",
 		group: "Read Summaries",
 		label: "Read Summary Comment Lines",
-		description: "Minimum multiline block comment length before read summaries collapse it",
+		description:
+			"Minimum lines to fold a recognized multiline comment. Use a nonnegative integer; 0 through 3 count as 4.",
 	},
 });
 
@@ -247,7 +254,8 @@ export const cfgReadSummarizeMinTotalLines = register({
 		tab: "files",
 		group: "Read Summaries",
 		label: "Read Summary Minimum File Length",
-		description: "Files with fewer total lines are read verbatim instead of structurally summarized",
+		description:
+			"Consider outlines only for files at least this many lines long. Shorter files use the normal read limits.",
 	},
 });
 
@@ -260,7 +268,7 @@ export const cfgReadSummarizeUnfoldUntil = register({
 		group: "Read Summaries",
 		label: "Read Summary Unfold Target",
 		description:
-			"BFS-unfold elidable spans until the summary is at least this many visible lines. 0 keeps only the outermost elisions.",
+			"Expand the outline until at least this many source lines are visible or no more blocks fit within the expansion limit. 0 leaves eligible blocks folded.",
 	},
 });
 
@@ -273,7 +281,7 @@ export const cfgReadSummarizeUnfoldLimit = register({
 		group: "Read Summaries",
 		label: "Read Summary Unfold Ceiling",
 		description:
-			"Hard ceiling on summary size while BFS-unfolding. An unfold whose revealed lines would exceed this is skipped (that span stays folded) and unfolding continues with the remaining spans.",
+			"Skip an expansion if it would leave more than this many source lines visible. This doesn’t reduce the starting outline or cap rendered rows.",
 	},
 });
 
@@ -285,7 +293,8 @@ export const cfgReadToolResultPreview = register({
 		tab: "files",
 		group: "Reading",
 		label: "Inline Read Previews",
-		description: "Render read tool results inline in the transcript instead of summary rows",
+		description:
+			"Show an inline preview of read results in chat instead of just the summary row. This changes the display, not what the agent receives.",
 	},
 });
 
@@ -303,7 +312,7 @@ export const cfgToolsApproval = register({
 		group: "Approvals",
 		label: "Tool Approval Policies",
 		description:
-			"Per-tool approval policies. Set to 'allow' to auto-approve, 'prompt' to require confirmation, or 'deny' to block. Overrides are honored in every approval mode.",
+			"Set allow, prompt or deny per tool or supported device. Tool-specific rules can still apply. Restricted folders ask again for calls that are not denied.",
 	},
 });
 
@@ -323,30 +332,27 @@ export const cfgToolsApprovalMode = register({
 		group: "Approvals",
 		label: "Tool Approval",
 		description:
-			"Default approval behavior for tool calls. 'Always ask' auto-approves read-only tools only. 'Ask and remember' also asks before file reads, and can remember a file or folder. 'Write' auto-approves read and workspace-write tools. 'Yolo' auto-approves all tiers; user policy may still prompt or block.",
+			"Default approval: Always ask allows reads; Ask and remember can save file grants; Write also allows writes; Yolo allows all tiers. Restrictions still apply.",
 		options: [
 			{
 				value: "always-ask",
 				label: "Always ask",
-				description: "Auto-approve read-only tools; require confirmation for write and exec tools.",
+				description: "Allow read-tier calls by default; ask for writes and execution.",
 			},
 			{
 				value: "always-ask-cached",
 				label: "Ask and remember",
-				description:
-					"Ask before reading or writing a file, with answers that remember the file or its folder for this session or every session; require confirmation for exec tools.",
+				description: "Ask for unapproved targets and allow remembering a file or folder.",
 			},
 			{
 				value: "write",
 				label: "Write",
-				description:
-					"Auto-approve read-only and write tools; require confirmation for exec tools such as bash, eval, browser, and task.",
+				description: "Allow reads and writes by default; ask for execution.",
 			},
 			{
 				value: "yolo",
 				label: "Yolo",
-				description:
-					"Auto-approve read, write, and exec tools. User policy can still require confirmation or block calls.",
+				description: "Allow all tiers by default; tool rules, user policies and restricted folders still apply.",
 			},
 		],
 	},
@@ -363,7 +369,7 @@ export const cfgToolsRestrictedFolders = register({
 		label: "Restricted Folders",
 		editor: "json",
 		description:
-			'Folders where every read, write, edit, search, or command needs an explicit approval, whatever the approval mode or a remembered grant. The folder and everything under it is restricted; commands are matched by the directory they run in. A JSON list of paths, e.g. ["~/secrets"].',
+			"List restricted folders in JSON. Non-denied calls there or below ask per call, including recursive searches. Shell checks its cwd argument or session cwd, not command text.",
 	},
 	validate: raw => {
 		if (raw === undefined) return;
@@ -414,6 +420,33 @@ export const cfgTodoRemindersMax = register({
 			{ value: "2", label: "2 reminders" },
 			{ value: "3", label: "3 reminders" },
 			{ value: "5", label: "5 reminders" },
+		],
+	},
+});
+
+export const cfgTodoMidRunNudges = register({
+	id: "todo.midRunNudges",
+	type: "enum",
+	values: ["off", "capped", "backoff"] as const,
+	default: "capped",
+	ui: {
+		tab: "tools",
+		group: "Todos",
+		label: "Mid-Run Todo Nudges",
+		description: "How often a long turn is reminded to update its todo list while it keeps changing things",
+		options: [
+			{ value: "off", label: "Off", description: "Never nudge mid-run" },
+			{
+				value: "capped",
+				label: "Capped",
+				description:
+					"Nudge after 12 edits or commands, at most twice until the todo list changes or you send a message",
+			},
+			{
+				value: "backoff",
+				label: "Backoff",
+				description: "Keep nudging with a doubling gap: after 12, 24, 48, 96, then every 192 edits or commands",
+			},
 		],
 	},
 });
@@ -470,7 +503,7 @@ export const cfgGlobEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Glob",
-		description: "Enable the glob tool for glob-based file lookup",
+		description: "Let the agent find files by name or path pattern, such as all files ending in .ts.",
 	},
 });
 
@@ -489,7 +522,7 @@ export const cfgGrepEnabled = register({
 export const cfgGrepContextBefore = register({
 	id: "grep.contextBefore",
 	type: "number",
-	default: 1,
+	default: 0,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -508,7 +541,7 @@ export const cfgGrepContextBefore = register({
 export const cfgGrepContextAfter = register({
 	id: "grep.contextAfter",
 	type: "number",
-	default: 3,
+	default: 0,
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
@@ -533,7 +566,8 @@ export const cfgAstGrepEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "AST Grep",
-		description: "Enable the ast_grep tool for structural AST search",
+		description:
+			"Let the agent search code by structure instead of exact text. The first search that needs a grammar may download it.",
 	},
 });
 
@@ -545,7 +579,22 @@ export const cfgAstEditEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "AST Edit",
-		description: "Enable the ast_edit tool for structural AST rewrites",
+		description:
+			"Let the agent rewrite code by structure. A preview may download a grammar the first time it is needed.",
+	},
+});
+
+export const cfgFindVerifyModel = register({
+	id: "find.verifyModel",
+	modelSelectors: "value",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Find",
+		label: "Find Verification Model",
+		description:
+			"Try this model first for passage verification. The judge chain can take over. This leaves initial ranking unchanged but can change the final hits and their order.",
 	},
 });
 
@@ -559,16 +608,34 @@ export const cfgFindEnabled = register({
 		group: "Available Tools",
 		label: "Find (semantic grep)",
 		description:
-			"Enable the find tool: natural-language search for files and line ranges, judged by the judge model role. Auto enables it only when the judge role resolves to a native TypeSafe jev model",
+			"Search files by meaning. Excerpts may go to a model provider. Auto enables find only when the judge role leads with a usable native backend.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Enable when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable only when the judge role first resolves to a usable native backend.",
 			},
 			{ value: "on", label: "On", description: "Always enable, whichever model the judge role resolves to" },
 			{ value: "off", label: "Off", description: "Disable the find tool" },
 		],
+	},
+});
+
+/**
+ * Verified-passage probability at or above which `find` reports a file as a hit, and the floor for the
+ * line ranges it lists. Unset keeps the cascade's built-in threshold (0.2), which suits TypeSafe Jev; other
+ * decision models calibrate differently, so a judge that scores unrelated passages high needs a higher one.
+ */
+export const cfgFindHitThreshold = register({
+	id: "find.hitThreshold",
+	type: "number",
+	default: undefined,
+	// The registry reads a non-number config value as the default, so quoted text must fail here.
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !(raw > 0 && raw <= 1)) {
+			throw new Error(`Invalid find.hitThreshold: expected a number above 0, up to 1, got ${Bun.inspect(raw)}.`);
+		}
 	},
 });
 
@@ -582,7 +649,8 @@ export const cfgDebugEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Debug",
-		description: "Enable the debug tool for DAP-based debugging",
+		description:
+			"Let the agent inspect or control programs in a DAP debugger. Launching, attaching, changing state and evaluating expressions use execution approval rules.",
 	},
 });
 
@@ -598,6 +666,16 @@ export const cfgLaunchEnabled = register({
 	},
 });
 
+// A service normally ends with the last omp process in its project: the broker shuts
+// down once no client remains and stops every non-persistent service. Print, RPC and
+// ACP hosts override this on: their caller outlives the omp process and uses the
+// servers a run left running.
+export const cfgLaunchPersist = register({
+	id: "launch.persist",
+	type: "boolean",
+	default: false,
+});
+
 export const cfgSpeechgenEnabled = register({
 	id: "speechgen.enabled",
 	type: "boolean",
@@ -606,7 +684,7 @@ export const cfgSpeechgenEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Speech Generation",
-		description: "Enable the tts tool for on-device (Kokoro) or xAI Grok Voice speech-file synthesis",
+		description: "Enable the tts tool for on-device (Phonon) or xAI Grok Voice speech-file synthesis",
 	},
 });
 
@@ -643,7 +721,8 @@ export const cfgRatchetEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Ratchet",
-		description: "Enable the ratchet eval/hillclimb prelude; /ratchet turns it on for the current session",
+		description:
+			"Enable the Ratchet helper for repeated evaluations of candidate changes. /ratchet can enable it for this session when eval and task are available.",
 	},
 });
 
@@ -657,6 +736,19 @@ export const cfgArchiveEnabled = register({
 		label: "Archive",
 		description:
 			"Enable the read-only archive eval prelude: prompt history, recent projects, past sessions and recaps",
+	},
+});
+
+export const cfgCommitEnabled = register({
+	id: "commit.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Selective commit",
+		description:
+			"Enable the commit eval prelude and /commit: commit only the lines this agent and its subagents wrote",
 	},
 });
 
@@ -680,7 +772,8 @@ export const cfgComputerMaxWidth = register({
 		tab: "tools",
 		group: "Computer",
 		label: "Computer Screenshot Width",
-		description: "Maximum screenshot width in pixels",
+		description:
+			"Set desktop screenshot width in pixels. Some models use a lower maximum to keep pointer positions accurate.",
 	},
 });
 
@@ -692,7 +785,8 @@ export const cfgComputerMaxHeight = register({
 		tab: "tools",
 		group: "Computer",
 		label: "Computer Screenshot Height",
-		description: "Maximum screenshot height in pixels",
+		description:
+			"Set desktop screenshot height in pixels. Some models use a lower maximum to keep pointer positions accurate.",
 	},
 });
 
@@ -706,13 +800,13 @@ export const cfgComputerBackgroundFallback = register({
 		group: "Computer",
 		label: "Computer Background Fallback",
 		description:
-			"What window input does when its background route is unavailable: rerun it in takeover and return focus to your app (macOS; elsewhere plain takeover), or refuse, which also keeps the agent from taking the foreground or opening macOS menus itself",
+			"Refuse blocks desktop input and focus-taking Computer actions. Takeover can retry unavailable background input and tries to restore focus where supported.",
 		options: [
 			{
 				value: "takeover",
 				label: "Takeover",
 				description:
-					"Briefly bring the target forward for that one call, then return focus to your app (on macOS even if you kept typing)",
+					"Retry eligible input in the foreground, then attempt to restore focus; keyboard focus may not return.",
 			},
 			{
 				value: "refuse",
@@ -733,7 +827,7 @@ export const cfgImagesQuestionTimeoutMs = register({
 		group: "Execution",
 		label: "Image Question Timeout",
 		description:
-			"Per-request timeout for the vision-model call behind read's ?q= image questions, in milliseconds. A stalled provider fails fast with a timeout error instead of blocking until manual abort. Set to 0 to disable the timeout.",
+			"Send the image and question from read ?q= to a vision model; the call may be billed. Cancel the request after this many ms. 0 disables the timeout.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "60000", label: "1 minute" },
@@ -778,7 +872,7 @@ export const cfgVaultEnabled = register({
 		group: "Available Tools",
 		label: "Obsidian Vault",
 		description:
-			"Enable the vault:// internal URL for reading and editing Obsidian vault content via the Obsidian CLI. When disabled, vault:// resolution is refused and the vault:// entry is omitted from the system prompt.",
+			"Let the agent read and edit Obsidian notes through vault://. Requires the Obsidian CLI; Off removes that route.",
 	},
 });
 
@@ -803,7 +897,8 @@ export const cfgGithubCacheEnabled = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub View Cache",
-		description: "Cache rendered issue/PR view output in ~/.omp/cache/github-cache.db so repeated reads are free",
+		description:
+			"Save and reuse GitHub views and GitHub or GitLab diffs locally to avoid repeat requests. Turning this off does not erase the existing cache.",
 	},
 });
 
@@ -815,7 +910,8 @@ export const cfgGithubCacheSoftTtlSec = register({
 		tab: "tools",
 		group: "GitHub",
 		label: "GitHub Cache Soft TTL",
-		description: "Within this window, cached issue/PR view rows are returned directly (seconds; default 5 minutes)",
+		description:
+			"After this many seconds, start refreshing cached views and diffs on lookup. Open GitHub issues and PRs get at most 15 seconds. Stale entries may still be shown.",
 	},
 });
 
@@ -828,7 +924,7 @@ export const cfgGithubCacheHardTtlSec = register({
 		group: "GitHub",
 		label: "GitHub Cache Hard TTL",
 		description:
-			"Past the soft TTL the cached row is returned and refreshed in the background; past the hard TTL it is dropped (seconds; default 7 days)",
+			"Stop reusing cached results after this many seconds, even offline. Pinned results age from when pinned. Lookups can remove expired entries; there is no timer.",
 	},
 });
 
@@ -891,9 +987,15 @@ export const cfgToolsIntentTracing = register({
 		tab: "tools",
 		group: "Execution",
 		label: "Intent Tracing",
-		description: "Ask the agent to describe the intent of each tool call before executing it",
+		description:
+			"Ask the agent to describe the intent of each tool call before executing it. Unset: on in the interactive TUI, off in print, RPC, ACP, and SDK sessions",
 	},
 });
+
+/** Explicit settings win; otherwise only interactive sessions request tool intents. */
+export function intentTracingActive(settings: Settings): boolean {
+	return cfgToolsIntentTracing.isConfigured(settings) ? cfgToolsIntentTracing.get(settings) : isInteractiveHost();
+}
 
 export const cfgToolsAbortOnFabricatedResult = register({
 	id: "tools.abortOnFabricatedResult",
@@ -904,7 +1006,7 @@ export const cfgToolsAbortOnFabricatedResult = register({
 		group: "Execution",
 		label: "Abort On Fabricated Tool Result",
 		description:
-			"With in-band tool calls, stop the model immediately when it starts hallucinating a tool result mid-turn. Disable to let the model finish generating and discard the fabricated continuation instead.",
+			"In text tool-call formats, stop generation when the model starts a fake tool result. Off lets generation finish, but still drops everything from that point.",
 	},
 });
 
@@ -917,7 +1019,7 @@ export const cfgToolsSpeculativeExecutionEnabled = register({
 		group: "Execution",
 		label: "Experimental Speculative Execution",
 		description:
-			"Enable the discard-safe first slice: validated local reads through direct read calls and nested eval. Network requests, provider completions, and live filesystem writes are not part of this baseline.",
+			"An auto-approved read of a local text file like notes.txt can start while the call streams, even in eval. Canceling can waste work. Code outlines may download grammars.",
 	},
 });
 
@@ -929,7 +1031,8 @@ export const cfgToolsSpeculativeExecutionMaxInFlight = register({
 		tab: "tools",
 		group: "Execution",
 		label: "Speculative Execution Concurrency",
-		description: "Maximum number of validated local reads allowed to run before normal dispatch.",
+		description:
+			"Limit how many local file reads can run early at once. More may reduce waiting but waste disk work. Normal reads are unaffected.",
 		options: [
 			{ value: "1", label: "1 operation" },
 			{ value: "2", label: "2 operations" },
@@ -993,7 +1096,7 @@ export const cfgAsyncPrintWake = register({
 		group: "Execution",
 		label: "Wake Print Mode on Job Results",
 		description:
-			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs",
+			"In print mode, let background results or child messages resume the run. The --max-time limit still applies. Off cancels unfinished jobs at exit.",
 	},
 });
 
@@ -1006,7 +1109,7 @@ export const cfgAsyncWidgets = register({
 		group: "Execution",
 		label: "Live Job Widgets",
 		description:
-			"Draw a live widget for each running background job (charts, bars, status grids derived from its output) in the wait card, the jobs pill and the jobs sheet, and caption long shell commands with one line on what they do. The `widget` model role (default: `smol`) writes one spec and at most one caption per job; updates need no further model calls",
+			"Send redacted job details and output samples to a helper model for progress widgets and captions. These requests may be billed. Off stops new requests, not jobs.",
 	},
 });
 
@@ -1019,7 +1122,7 @@ export const cfgToolsXdev = register({
 		group: "Discovery & MCP",
 		label: "xd:// Tools",
 		description:
-			"Mount rarely-used (discoverable) tools under xd:// device URLs driven via read/write instead of shipping their schemas on every request. Sessions whose explicit tool list grants read but omits write mount devices through a device-only write transport (only local:// scratch stays writable besides devices). Disable to expose every enabled tool top-level.",
+			"Mount eligible tools under xd://; Off keeps them direct. Explicit lists with read but no write can use xd:// and local:// without normal file writes, unless host-restricted.",
 	},
 });
 
@@ -1033,13 +1136,13 @@ export const cfgToolsXdevDocs = register({
 		group: "Discovery & MCP",
 		label: "xd:// Prompt Docs",
 		description:
-			"Choose which mounted-device docs and schemas are inlined in the system prompt. Built-ins keeps core tools inline while MCP and extension tools stay on-demand.",
+			"Choose which mounted tools have full instructions included in the system prompt. Fewer instructions save space; omitted help can still be looked up.",
 		options: [
-			{ value: "inline", label: "All Devices", description: "Inline docs and schemas for every mounted device." },
+			{ value: "inline", label: "All Devices", description: "Inline docs and schemas when space permits." },
 			{
 				value: "builtins",
 				label: "Built-ins Only",
-				description: "Inline built-in docs; fetch MCP and extension docs on demand.",
+				description: "Inline built-in and pattern-matched docs that fit; fetch the rest on demand.",
 			},
 			{ value: "catalog", label: "Catalog Only", description: "List every device; fetch all docs on demand." },
 		],
@@ -1055,7 +1158,7 @@ export const cfgToolsXdevInlineDevices = register({
 		group: "Discovery & MCP",
 		label: "xd:// Inline Devices",
 		description:
-			"When xd:// Prompt Docs is Built-ins Only, inline dynamic devices whose names match these glob patterns (for example mcp__context_mode_*). Catalog Only ignores this setting.",
+			"In Built-ins Only, use glob patterns to include full docs for matching mounted tools when space allows. Other modes ignore these patterns.",
 	},
 });
 
@@ -1082,7 +1185,7 @@ export const cfgDevAutoqa = register({
 		group: "Developer",
 		label: "Auto QA",
 		description:
-			"Automated tool issue reporting (xd://report_issue). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
+			"If undecided, the TUI asks before saving or sending reports. When Auto QA is on, PI_AUTO_QA_PUSH can bypass those checks.",
 	},
 });
 
@@ -1144,7 +1247,6 @@ export const cfgBuiltinToolGates = combine({
 	github: cfgGithubEnabled,
 	glob: cfgGlobEnabled,
 	grep: cfgGrepEnabled,
-	ida: cfgIdaAvailable,
 	launch: cfgLaunchEnabled,
 	lsp: cfgLspEnabled,
 	security: cfgSecurityEnabled,

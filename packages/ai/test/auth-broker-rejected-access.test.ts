@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
@@ -7,8 +7,10 @@ import {
 	RemoteAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
+import { logger } from "@oh-my-pi/pi-utils";
 import { pinnedCredential } from "../src/switch/credential";
 
 const PROVIDER = "unit-broker-rejected-access";
@@ -24,12 +26,122 @@ describe("broker rejected access recovery", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		setSystemTime();
 		for (const storage of storages.splice(0)) storage.close();
 		for (const remote of remotes.splice(0)) remote.close();
 		await broker?.close();
 		tokenServer?.stop(true);
 		store?.close();
 		unregisterOAuthProviders(SOURCE);
+	});
+
+	test.each([
+		["invalid_grant", "Auth credential disabled", 400],
+		["store_busy", "OAuth exchanged token save hit a busy store; retrying", undefined],
+		["lease_lost", "OAuth exchanged token not saved before the save deadline", undefined],
+		["refresh_failed", "OAuth exchanged token could not be saved", undefined],
+		["peer_replaced", "OAuth exchanged token not saved", undefined],
+	] as const)("reports %s without exposing refresh secrets", async (reason, diagnostic, upstreamStatus) => {
+		const secret = "fixture-refresh-diagnostic-secret";
+		const encoded = Buffer.from(secret).toString("base64");
+		const echo = `${secret} ${encoded}`;
+		registerOAuthProvider({
+			id: PROVIDER,
+			name: "Refresh Diagnostic Test",
+			sourceId: SOURCE,
+			async login() {
+				throw new Error("test does not log in");
+			},
+			async refreshToken() {
+				logger.warn("test provider echoed a credential", { echo });
+				if (reason === "invalid_grant") {
+					throw new OAuthError(`invalid_grant: ${echo}`, { kind: "token-refresh", status: 400, definitive: true });
+				}
+				return { access: "replacement-access", refresh: "replacement-refresh", expires: Date.now() + HOUR_MS };
+			},
+			getApiKey: credential => credential.access,
+		});
+		const localStore = new SqliteAuthCredentialStore(new Database(":memory:"));
+		store = localStore;
+		await localStore.saveOAuth(PROVIDER, { access: "original-access", refresh: secret, expires: 0 });
+		const id = localStore.listAuthCredentials(PROVIDER)[0]!.id;
+		if (reason === "lease_lost" || reason === "peer_replaced") {
+			const update = localStore.tryUpdateAuthCredentialIfMatches.bind(localStore);
+			vi.spyOn(localStore, "tryUpdateAuthCredentialIfMatches").mockImplementationOnce((...args) => {
+				// Another process acquires the expired lease before this write reaches its fence.
+				setSystemTime(new Date(Date.now() + 61_000));
+				expect(localStore.tryAcquireCredentialRefreshLease(id, "fixture-peer", Date.now() + HOUR_MS)).toBe(true);
+				if (reason === "peer_replaced") {
+					localStore.updateAuthCredential(id, {
+						type: "oauth",
+						access: "peer-access",
+						refresh: "peer-refresh",
+						expires: Date.now() + HOUR_MS,
+					});
+				}
+				return update(...args);
+			});
+		} else if (reason === "refresh_failed") {
+			vi.spyOn(localStore, "tryUpdateAuthCredentialIfMatches").mockImplementation(() => {
+				throw new Error(`database write failed: ${echo} HTTP 418`);
+			});
+		} else if (reason === "store_busy") {
+			vi.spyOn(localStore, "tryUpdateAuthCredentialIfMatches").mockImplementation(() => {
+				// Reach the persistence retry deadline without making the test wait for it.
+				setSystemTime(new Date(Date.now() + 61_000));
+				throw Object.assign(new Error(`database is locked: ${echo}`), { code: "SQLITE_BUSY" });
+			});
+		}
+		const storage = new AuthStorage(localStore);
+		storages.push(storage);
+		await storage.credentials.reload();
+		const bearer = "fixture-broker-diagnostic-bearer";
+		broker = startAuthBroker({
+			storage,
+			bind: "127.0.0.1:0",
+			bearerTokens: [bearer],
+			disableRefresher: true,
+		});
+		const events: logger.LogEvent[] = [];
+		const unsubscribe = logger.registerLogSink(event => events.push(event));
+		try {
+			const result = await fetch(`${broker.url}/v1/credential/${id}/refresh?reason=expiry`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${bearer}` },
+			});
+			if (reason === "peer_replaced") {
+				expect(result.status).toBe(200);
+				expect(await result.json()).toMatchObject({ entry: { credential: { access: "peer-access" } } });
+			} else {
+				expect(result.status).toBe(500);
+				expect(await result.json()).toEqual({ error: reason });
+				expect(events).toContainEqual(
+					expect.objectContaining({
+						message: "auth-broker refresh failed",
+						context: expect.objectContaining({ id, reason, upstreamStatus }),
+					}),
+				);
+			}
+			expect(events).toContainEqual(
+				expect.objectContaining({ message: diagnostic, context: expect.objectContaining({ credentialId: id }) }),
+			);
+			const disabled = await storage.credentials.listDisabled(PROVIDER);
+			if (reason === "invalid_grant") {
+				expect(disabled).toContainEqual(
+					expect.objectContaining({ id, cause: "oauth refresh failed: invalid_grant" }),
+				);
+			} else {
+				expect(disabled).toHaveLength(0);
+				expect(localStore.listAuthCredentials(PROVIDER)[0]?.credential).toMatchObject({
+					access: reason === "peer_replaced" ? "peer-access" : "original-access",
+				});
+			}
+			const diagnostics = JSON.stringify({ events, disabled });
+			expect(diagnostics).not.toContain(secret);
+			expect(diagnostics).not.toContain(encoded);
+		} finally {
+			unsubscribe();
+		}
 	});
 
 	for (const mode of ["refresh-by-id", "pool", "override", "switch", "expiry"] as const) {
@@ -172,9 +284,9 @@ describe("broker rejected access recovery", () => {
 					return result.entry.credential.type === "oauth" ? result.entry.credential.access : undefined;
 				});
 				const ordinaryRefreshes = consumers.map(storage => recover(storage, "fake-access-0"));
-				expect(await Promise.all([usageRefresh, ...lateRefreshes, ...ordinaryRefreshes])).toEqual(
-					Array(7).fill("fake-access-1"),
-				);
+				expect(
+					(await Promise.all([usageRefresh, ...lateRefreshes, ...ordinaryRefreshes])) as (string | undefined)[],
+				).toEqual(Array(7).fill("fake-access-1"));
 				// A gateway refresh arriving after that single flight must reuse it too.
 				const delayed = await client.refreshCredential(id, undefined, "expiry");
 				expect(delayed.entry.credential).toMatchObject({ access: "fake-access-1" });

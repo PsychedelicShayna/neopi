@@ -28,52 +28,77 @@ app.history.search: []
 
 | Action ID                    | Default                                                               | Meaning                                                                                                                                                                              |
 | ---------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `app.interrupt` | `Ctrl+C` | Cancel active work, including a pending ask, without quitting or clearing the draft |
+| `app.navigation.dismiss` | `Esc` | Leave the current view or Vim mode; does not cancel active work |
+| `app.agent.menu` | `Ctrl+D` | Open the Agent Menu from an empty composer, or force exit once teardown is committed |
+| `tui.editor.deleteCharForward` | `Delete`, `Ctrl+D` | Delete the character forward (`Ctrl+D` opens the Agent Menu from an empty composer) |
+| `tui.editor.redo` | `Ctrl+R`, `Alt+U` | Redo an undone edit in Vim Normal mode |
 | `app.model.cycleForward`     | `Ctrl+P`                                                              | Cycle role models forward                                                                                                                                                            |
 | `app.model.cycleBackward`    | `Shift+Ctrl+P`                                                        | Cycle role models backward                                                                                                                                                           |
 | `app.model.selectTemporary`  | `Alt+P`                                                               | Open the session-only model picker (`/model`): Big Pickle by default, or Small picker via `models.sessionPicker` |
 | `app.model.select`           | `Alt+M`                                                               | Open the role-management hub (`/roles`)                                                                                                                                                |
+| `app.settings.open`          | `Alt+S`                                                               | Open Settings without changing the draft |
 | `app.plan.toggle`            | `Alt+Shift+P`                                                         | Toggle plan mode                                                                                                                                                                     |
-| `app.history.search`         | `Ctrl+R`                                                              | Search prompt history                                                                                                                                                                |
+| `app.history.search` | `Ctrl+H` | Search prompt history. Kitty and xterm modifyOtherKeys can distinguish `Ctrl+H` from Backspace. If your terminal sends the same byte for both, Backspace keeps editing the draft; remap this action to an unused key. |
 | `app.navigation.back`        | `Ctrl+O`                                                              | Return to the previously visited menu (with its state) or the conversation; see [Menu navigation](#menu-navigation)                                                                 |
 | `app.navigation.forward`     | `Ctrl+I`, `Alt+O`                                                     | Go forward in the menu history. `Ctrl+I` arrives distinct from `Tab` only under the Kitty keyboard protocol or xterm modifyOtherKeys; `Alt+O` works everywhere                       |
 | `app.tools.expand`           | `Alt+E`                                                               | Toggle tool-output expansion                                                                                                                                                         |
 | `app.tools.toggleVisibility` | `Ctrl+Shift+O`                                                        | Show or hide tool activity                                                                                                                                                           |
-| `app.ask.hide`               | `Alt+H`                                                               | Hide a pending `ask` question to one line (the Hide button in Tern); the same key, `Enter`, or Show brings it back                                                                   |
+| `app.ask.hide`               | `Alt+H`                                                               | Hide a pending `ask` question to one line and hand the keys to the composer (the Hide button in Tern); the same key shows it again from the ask or the composer, as does `Enter` on the hidden row |
+| `app.ask.cancel` | `Alt+X` | Dedicated alternative to `Ctrl+C` to cancel a pending ask. `Esc` returns focus to the composer without cancelling. |
 | `app.ask.note` | `N`, `Alt+N` | Add or edit a note on the highlighted `ask` option; dropdowns use the first key that does not type text, since letters jump to options. |
 | `app.thinking.toggle`        | `Ctrl+T`                                                              | Toggle thinking-block visibility                                                                                                                                                     |
 | `app.thinking.cycle`         | `Shift+Tab`                                                           | Cycle thinking level                                                                                                                                                                 |
 | `app.editor.external`        | `Ctrl+G`                                                              | Edit the draft in `$VISUAL` / `$EDITOR`                                                                                                                                              |
 | `app.message.followUp`       | `Ctrl+Q`, `Ctrl+Enter`                                                | Queue a follow-up message                                                                                                                                                            |
-| `app.message.chain`          | `Alt+C`                                                               | Send the composer text through the active post-processing chain (see `/chain`); asks which chain when none is active                                                               |
+| `app.message.chain`          | `Ctrl+Alt+C`                                                          | Send the composer text through the active post-processing chain (see `/chain`); asks which chain when none is active |
+| `app.chain.skipStep`         | `Ctrl+Alt+S`                                                          | While a chain runs, skip its current step: that step's input passes on to the next step unchanged. Each press skips one step and never aborts. `Ctrl+C` aborts the chain without sending. |
 | `app.repl.toggle`            | `Alt+Shift+R`                                                         | Toggle REPL mode between the agent and the last kernel (see `/repl`)                                                                                                                 |
 | `app.repl.execute`           | `Ctrl+Q`, `Ctrl+Enter`                                                | In REPL mode, run the composer in the selected kernel; outside REPL mode these chords stay follow-up                                                                                 |
 | `app.message.dequeue`        | `Alt+Up`, `Shift+Up`                                                  | Dequeue a queued message back into the editor                                                                                                                                        |
-| `app.btw.inject` | Unbound | Send a `/btw` answer's steering prompt to the main session (needs `btw.inject`); assign a key in keybindings. NeoPi retains `Alt+I` for the IRC viewer. |
-| `app.retry`                  | `F5`, `Alt+R`                                                         | Retry the last failed assistant turn                                                                                                                                                 |
+| `app.btw.inject` | `Alt+I` in the `/btw` answer sheet | Send a `/btw` answer's steering prompt to the main session (needs `btw.inject`); in the main composer `Alt+I` opens the IRC client. |
+| `app.retry` | `Ctrl+Alt+R` | Retry the last failed assistant turn |
 | `app.display.reset`          | `Alt+L`                                                               | Reset terminal display                                                                                                                                                               |
 | `app.clipboard.copyLine`     | `Alt+Shift+L`                                                         | Copy the current line                                                                                                                                                                |
 | `app.clipboard.copyPrompt`   | `Alt+Shift+C`                                                         | Copy the whole prompt                                                                                                                                                                |
 | `app.clipboard.pasteTextRaw` | `Ctrl+Shift+V`, `Alt+Shift+V`                                         | Paste clipboard text without collapsing it                                                                                                                                           |
 | `app.clipboard.pasteImage`   | Linux: `Ctrl+V`; macOS: `Ctrl+V`, `Cmd+V`; Windows: `Ctrl+V`, `Alt+V` | Paste from the clipboard (image preferred, text fallback)                                                                                                                            |
+| `app.stt.pushToTalk` | `Space` | Hold to record and release to transcribe. Remap this action or set it to `[]` to disable push-to-talk without disabling speech-to-text. |
 | `app.stt.toggle`             | `ctrl+space` (reserved)                                              | Record a complete utterance for native xAI transcription. Press once to record and again to stop; pauses never split the recording. Uses existing xAI credentials independently of configured dictation. Ctrl+Space is system-reserved: user overrides of this binding are ignored, Ctrl+Space is stripped from every other binding, and extension shortcuts on it are refused. |
 | `app.dictation.toggle`       | `ctrl+alt+space`                                                      | Toggle the configured Dictation model. The separate Space-hold gesture also uses this pipeline and requires `stt.enabled`: hold Space to talk, release to stop. Press Backspace while holding Space to latch the recording; after releasing, tap Space or Backspace to stop. Neither route stops a Ctrl+Space recording. |
 | `app.live.toggle`            | `Ctrl+L`                                                              | Start or stop live voice mode (same as `/live`). The composer stays usable during the call; your speech types into it.                                                                |
 | `app.live.mute`              | `Alt+Shift+M`                                                         | Mute or unmute the microphone during live voice mode                                                                                                                                 |
 | `app.live.destination.cycle` | `Ctrl+Alt+L`                                                          | During live voice mode, cycle where Enter sends composer text: main agent (default) → voice agent only → both. Slash, `!`, and `$` commands always go to the harness. The status-line mic shows `voice` or `both` when not sending to the main agent. |
-| `app.agents.hub`             | `Alt+A`                                                               | [Open the Agent Hub](./agent-hub.md)                                                                                                                                                 |
-| `app.irc.viewer`             | `Alt+I`                                                               | [Open the IRC communications viewer](./agent-hub.md#irc-viewer)                                                                                                                      |
-| `app.sidebar.toggle`         | `Alt+T`                                                               | [Side panel view chord](#side-panel-views): then `t` Todo, `a` Agents, `i` IRC                                                                                                        |
+| `app.agents.hub`             | `Alt+A`                                                               | [Open the Agent Hub](./agent-hub.md); in its roster, `Shift+R` restarts the selected live advisor. |
+| `app.session.delete` | `Backspace`, `Delete` | Ask to delete the selected session in the resume picker; a key that also deletes backward edits a typed search query instead |
+| `app.irc.viewer` | `Alt+I` | [Open or close the IRC client](./agent-hub.md#irc-client) |
+| `app.irc.traffic` | `Alt+Shift+I` | Open IRC Traffic at the newest message |
+| `app.irc.quickReply` | `Alt+R` | From the main composer, reply to the latest IRC notification, or open the ordinary IRC client if there was none. In IRC, reply to the selected message's room or privately to its sender. Esc closes quick reply without discarding the draft. |
+| `app.sidebar.toggle` | `Alt+T` | [Open and focus the side panel](#side-panel-views); Tab cycles Todo, Agents, and IRC |
 | `app.tree.previousBranch`    | Unbound                                                               | Jump to the previous visible branch in `/tree` ([details](./tree.md))                                                                                                                |
 | `app.tree.nextBranch`        | Unbound                                                               | Jump to the next visible branch in `/tree` ([details](./tree.md))                                                                                                                    |
 | `app.links.hint` | Unbound | Tag visible extension links to pick them; press the binding again or `Page Up` to browse all. Assign a binding in keybindings; NeoPi retains `Alt+O` for menu history forward. |
-| `app.approval.approve` | `Ctrl+Enter`, `Ctrl+Q` | Approve a pending tool call; Esc denies. |
+| `app.transcript.copyMode` | `Ctrl+\` `Ctrl+N` (in Vim Normal mode) | Open [copy mode](#copy-mode) over the whole transcript. The two keys are an ordered sequence pressed while the composer is in Vim Normal mode; neither does anything alone. Rebind it with a space-separated pair such as `"ctrl+\\ ctrl+n"`. |
+| `app.approval.approve` | `Ctrl+Enter`, `Ctrl+Q` | Approve a pending tool call; `Ctrl+C` denies. |
 | `app.local.open` | `Alt+G` | Pick a session local file for the external editor. |
 | `app.session.pin` | `Alt+K` | Pin the selected resume-picker session. |
 | `app.session.unpin` | `Alt+Shift+K` | Unpin the selected resume-picker session. |
 
 `Ctrl+G` opens `$VISUAL` / `$EDITOR` with the currently painted terminal viewport above `<!-- omp:message starts here -->`. The visible conversation and status are reference only: saving sends just the text below that marker back to the composer. Keep the marker intact; removing it leaves the original draft unchanged.
 
+In the `/spawn` multiline assignment editor, `Ctrl+G` instead opens just the
+assignment. For bare `/spawn`, `Esc` returns from a field editor to the launch
+screen; `Ctrl+C` cancels the launch. See [launch an agent yourself](./task-agent-discovery.md#launch-an-agent-yourself).
+
 Inside either session-model picker, press the configured `app.model.selectTemporary` shortcut again (normally `Alt+P`) to switch between the session model and a temporary Task-subagent override. The Task target has a red frame and a session-only cue; it does not change saved role assignments.
+
+Model hubs open from cache. Moving the sidebar highlight does not start discovery; entering a provider refreshes it only when its catalog is stale. In the fullscreen hub, `Alt+R` forces a refresh of the current provider (including command-backed credentials), and `Ctrl+R` refreshes all catalogs where available. Cached rows remain usable during discovery. See [Models](./models.md#assigning-roles) for the background cadence and staleness settings.
+
+### Agent Menu
+
+`Ctrl+D` opens the Agent Menu from an empty startup or main composer; with text in the composer it deletes forward instead. A rebinding of `app.agent.menu` that does not also bind forward-delete can open the menu with a draft. **Detach from Agent** and **Reattach to Agent** are disabled pending NeoCore. **Shutdown Agent** is selected by default and runs the same graceful close as `/exit`. **Restart Agent** runs `/restart`. **Force Shutdown** restores the terminal and exits immediately without waiting for normal teardown. Use Up/Down (`j`/`k` with Vim mode), Enter to choose, and Esc or `q` to return without taking action.
+
+While `/exit` still waits for confirmation, `Ctrl+D` opens the menu normally. Once teardown is committed, `Ctrl+D` restores the terminal and exits with status 130 without opening the menu, even during final process cleanup. `Ctrl+C` never exits. If you customized `app.exit`, move that binding to `app.agent.menu`; `app.clear` has been removed. Move an old Escape remap from `app.interrupt` to `app.navigation.dismiss` if you want it to stay a navigation key.
 
 ## Menu navigation
 
@@ -85,7 +110,7 @@ Without Vim mode, arrows, PageUp/PageDown, Home/End, Enter, Esc, `/` search focu
 | --- | --- |
 | `j` / `k` | Next / previous row |
 | `h` / `l` | Surface-dependent: switch pane, collapse/expand, reorder, or adjust a value (the hint line names it) |
-| `Ctrl+D` / `Ctrl+U` (`tui.select.halfPageDown` / `halfPageUp`) | Half page down / up; PageDown / PageUp move a full page |
+| `Ctrl+D` / `Ctrl+U` (`tui.select.halfPageDown` / `halfPageUp`) | Half page down / up where the surface owns those keys; PageDown / PageUp move a full page. The interactive agent menu binding defaults to `Ctrl+D`. |
 | `gg` / `G` (also `tui.select.first` / `last`: Home / End) | First / last row |
 | `Ctrl+E` / `Ctrl+Y` (`tui.select.scrollDown` / `scrollUp`) | Scroll the view one line; the selection stays put until the next motion |
 | `Space` (`tui.select.toggle`) | Toggle a checkbox or existing radio control, or confirm a nondestructive single-choice row; destructive and credential actions require Enter |
@@ -94,9 +119,11 @@ Without Vim mode, arrows, PageUp/PageDown, Home/End, Enter, Esc, `/` search focu
 
 While a search, rename, or form field has focus, every printable key (including `h`, `j`, `k`, `l`, `g`, `/`, Space) types literally and the field keeps its editing keys. Search fields consume navigation keys while editing: arrows and page keys do not move the list. Enter confirms the pattern and returns to navigation without activating a result; Esc clears the search and returns to the unfiltered list. Press `/` again to edit the retained pattern. Rename and form fields keep their own submit/cancel behavior. Esc on a nested page returns to its parent; Esc at the root closes.
 
-The prompt-history search (`Ctrl+R`) and move-path chooser are search-first exceptions: their text field opens focused. With Vim mode enabled, pure viewers use `j`/`k` and `Ctrl+E`/`Ctrl+Y` to scroll a line, half/page keys for larger movement, and `gg`/`G` for top/bottom. Ordinary arrow, page and boundary navigation does not require Vim mode.
+The prompt-history search (`Ctrl+H` by default) and move-path chooser are search-first exceptions: their text field opens focused. With Vim mode enabled, pure viewers use `j`/`k` and `Ctrl+E`/`Ctrl+Y` to scroll a line, half/page keys for larger movement, and `gg`/`G` for top/bottom. Ordinary arrow, page and boundary navigation does not require Vim mode.
 
 With Vim mode enabled, advisor, chain, and persona roots use `h`/`l` to switch between their list and preview; the preview accepts viewer motions, and Enter on the list opens a detail page. Existing radio-with-editor rows keep Space activation and Enter editing in either mode. Inside nested configuration pages, Vim `h` returns to the parent and `l` opens a navigable child, never an action; ordinary arrow/context keys and Esc remain available without Vim mode.
+
+In `/agents`, Tab and Shift+Tab switch between the roster and the definition without closing the draft or moving the selected field. Enter on an agent focuses its definition; Enter on a field edits it. Press `n` from navigation to start a new agent. Search and edit fields keep Tab and printable keys for text entry.
 
 In model Roles, Vim `y`/`Y`/`p` copy an entry, copy its fallback chain, or append copied entries. `Alt+Y`, `Alt+Shift+Y` and `Alt+P` provide the same actions in either mode.
 
@@ -141,19 +168,30 @@ This is not a complete Vim engine. Unknown atoms, numeric/positional `%` atoms, 
 
 ## Side panel views
 
-`app.sidebar.toggle` (`Alt+T`) is a chord prefix. The next key picks what the side panel shows:
+`Alt+T` (`app.sidebar.toggle`) opens the side panel and gives it keyboard focus, showing Agents by default or the last view you chose. With the panel open, `Alt+T` moves focus back and forth between the panel and the transcript; clicking inside the panel also focuses it. The selected view persists as `sidebar.view`.
 
-| Chord | View |
+While the panel has focus:
+
+| Key | Action |
 | --- | --- |
-| `Alt+T` `t` | Todo list |
-| `Alt+T` `a` | Agents: this session's subagents and advisors, as in the Agent Hub |
-| `Alt+T` `i` | IRC: the newest agent-to-agent messages, from the same history as `Alt+I` |
+| `Tab` / `Shift+Tab` | Next / previous view: Todo → Agents → IRC (right-click cycles too) |
+| `↑` / `↓` | Select the previous / next agent or message (Todo scrolls) |
+| `→` / `Enter` | Open the selection: an agent's transcript, or the selected message in the IRC client |
+| `←` / `Esc` / `Ctrl+C` | Return focus to the transcript; the panel stays open |
+| `q` | Close the panel |
+| `i` | Agents: message the selected agent (fills `/irc <agent> ` in the composer) |
+| `r` / `x` | Agents: revive / kill the selected agent, as in the Agent Hub |
+| `f` | Agents: filter popup; arrows move, `Space` toggles a filter, autoscroll or the sort direction live, `Esc` closes |
+| `?` | Help: navigation keys and the panel's own keys |
 
-From hidden, a chord opens the panel on that view; with another view showing, it switches; the chord of the view already showing hides the panel. The view key also works with `Alt` still held (`Alt+T` `Alt+A`). The prefix waits two seconds. `Esc` cancels it, and any other key cancels it and keeps its usual meaning. A right-click inside the panel cycles Todo → Agents → IRC. The chosen view persists as `sidebar.view`.
+With Vim navigation (`tui.vimMode`), `j`/`k`, `h`/`l`, `gg`/`G`, `Ctrl+U`/`Ctrl+D` and `Ctrl+E`/`Ctrl+Y` work as they do in menus. Two digits jump by percentage (`3` `0` jumps to 30%). The bottom of the focused panel lists only the current view's own keys and `?`.
 
-Wide terminals dock the panel beside the chat; below `sidebar.splitAt` the chord opens it fullscreen instead. While docked, the Todo view replaces the todo list above the editor and the Agents view replaces the pinned subagents list; each comes back when the panel closes or switches view. Other activity rows, such as waiting on subagents, stay where they are.
+Wide terminals dock the panel beside the chat; below `sidebar.splitAt` it opens fullscreen, where returning focus to the transcript closes it. With `tui.mouse` on, drag the divider to resize the docked panel; the width is kept as `sidebar.width.columns`, and right-clicking the divider returns to the ratio and bounds (`sidebar.width.*`). While docked, Todo replaces the todo list above the editor and Agents replaces the pinned subagents list; each comes back when the panel closes or switches views. Other activity rows, such as waiting on subagents, stay where they are.
 
-In the Agents view, hovering highlights a row. Clicking a subagent shows its transcript in the main area, the same as selecting it in the Agent Hub; clicking it again, or empty panel space, returns to the main session. Advisors and aborted agents are read-only transcripts, so clicking one opens the Agent Hub. Clicking the IRC view opens the full IRC viewer.
+The Agents view starts with running subagents and advisors. Its bottom filter row shows and toggles running, idle, parked, advisors, ended agents, and autoscroll; click a control (`tui.mouse` is required when docked) or press `f`, whose popup also holds the sort direction. Filters and autoscroll are remembered. The **Agent order** appearance setting (`sidebar.agents.order`) puts the latest state changes at the bottom by default, or at the top. Parked agents stay grouped and a revived agent returns to the newest end of its new group. Autoscroll pauses while an agent is selected.
+
+Clicking a subagent opens its transcript; clicking it again or clicking empty panel space returns to the main session. Advisors and aborted agents open their read-only transcripts in the Agent Hub. Clicking an IRC message opens that message in the IRC client.
+
 ### Click to dictate in Tern
 
 With `stt.enabled` on, the native composer shows a microphone beside Send. Click it to start recording without holding a key. While the speech model loads, the button shows **Starting…**; click it again to cancel. Once it changes to **Recording · Stop**, click it to stop, then wait for **Transcribing…** to finish.
@@ -165,7 +203,7 @@ For live English transcription, select **Nemotron 0.6B (live streaming, English)
 
 Press `Ctrl+C` to clear an unsent composer draft, then `Up` to recall it. Older drafts and submitted prompts share the existing Up/Down navigation. Recalled drafts remain editable and are never sent until you submit them.
 
-Cleared drafts preserve whitespace, collapsed pastes, and image attachments in the current editor's bounded history (100 entries). They are not written to persistent prompt history and do not appear in `Ctrl+R` search. Closing the process discards these canceled drafts; the separate save-on-exit behavior still applies to text currently in the composer. This is not a per-agent stash: history follows the editor, including when Agent Hub changes focus.
+Cleared drafts preserve whitespace, collapsed pastes, and image attachments in the current editor's bounded history (100 entries). They are not written to persistent prompt history and do not appear in prompt-history search. Closing the process discards these canceled drafts; the separate save-on-exit behavior still applies to text currently in the composer. This is not a per-agent stash: history follows the editor, including when Agent Hub changes focus.
 
 The existing double-`Ctrl+C` exit behavior is unchanged. Empty clears do not add history entries.
 
@@ -243,11 +281,36 @@ A selection that would cut through an attachment placeholder such as `[Image #1,
 
 ### Escape
 
-`Escape` is shared with the app-level interrupt, so Vim mode takes it only when it has something to do:
+`Escape` navigates without cancelling active work:
 
 - **Insert mode** → switch to Normal mode (an open autocomplete popup gets the first Escape to dismiss it).
 - **Visual mode**, or a half-typed count or operator → cancel back to a quiet Normal mode.
 - **Replace mode** (`R`) → switch to Normal mode, stepping back onto the last overwritten character.
-- **Normal mode with nothing pending** → falls through to app behavior: dismiss autocomplete, abort active work, or run the configured double-Escape action with an empty editor. An idle main-session draft is preserved; bash/python and focused-agent views have their own Escape behavior.
+- **Normal mode with nothing pending** → dismiss autocomplete or a view, or run the configured double-Escape navigation with an empty editor. The draft is preserved.
 
-Vim keys never shadow app chords: `Ctrl`-combinations, `Enter`, and `Tab` keep their normal behavior in every mode, so `Enter` still submits from Normal mode. Such a key also cancels a half-typed command (`d`, `r`, `f`) first, so the command never carries over into the next prompt. Prompt history stays on `Up`/`Down` in Insert mode only — in Normal mode those keys are `k` and `j`, so navigating a multi-line draft never loads a previous prompt.
+`Ctrl+C` cancels active work in either mode without clearing the draft. In Normal mode, `u` undoes an edit and `Ctrl+R` or `Alt+U` redoes it. Neither redo chord is bound by default in Insert mode or with Vim mode off.
+
+Vim keys do not shadow app chords: `Enter` still submits from Normal mode, and `Tab` and app shortcuts keep their normal behavior. A shortcut also cancels a half-typed command (`d`, `r`, `f`) first, so the command never carries over into the next prompt. Prompt history stays on `Up`/`Down` in Insert mode only — in Normal mode those keys are `k` and `j`, so navigating a multi-line draft never loads a previous prompt.
+
+## Copy mode
+
+Copy mode replays the whole session transcript fullscreen as a read-only buffer, so text that has scrolled away in a terminal without scrollback (such as Tern) can be read and copied again. With Vim editing on, press `Ctrl+\` then `Ctrl+N` (Neovim's terminal escape) while the composer is in Normal mode. The draft is left as it was. The footer shows the mode (`COPY`, `VISUAL`, `V-LINE`, `V-BLOCK`), any pending keys or search prompt, and `line:column/lines`.
+
+| Keys | Meaning |
+| --- | --- |
+| `h` `j` `k` `l`, arrows | Move by character and line |
+| `w` `b` `e`, `W` `B` `E` | Word motions, across lines |
+| `0` `^` `$` | Line start / first non-blank / line end |
+| `f` `F` `t` `T` + char, `;` `,` | Find on the line, repeat, reverse |
+| `gg` `G`, `H` `M` `L`, `%`, `{` `}` | Top / bottom (with a count, that line), screen top / middle / bottom, matching bracket (with a count, that percentage), paragraphs |
+| `Ctrl+D` `Ctrl+U`, `Ctrl+F` `Ctrl+B`, `Ctrl+E` `Ctrl+Y`, `zz` `zt` `zb` | Scroll half a page, a page, a line; put the cursor line at the middle, top or bottom |
+| `]]` `[[`, `]u` `[u`, `]t` `[t`, `]c` `[c` | Next / previous message, prompt, tool call, code block |
+| `m` + letter, `'` / `` ` `` + letter, `''` | Set a mark, jump to its line / position, jump back |
+| `/` `?`, `n` `N`, `*` `#` | Search forward / backward (matches highlight as you type; an uppercase letter makes it case-sensitive), next / previous, whole word under the cursor |
+| `v` `V` `Ctrl+V` | Character / line / block selection; `o` swaps its ends |
+| `y` | Copy the selection and return to Normal mode; copy mode stays open |
+| `yy` `Y`, `y` + motion, `y` + text object | Copy lines, over a motion, or a text object |
+| `Enter` in a selection | Copy it and close copy mode |
+| `q`, `Esc` | Close (`Esc` first cancels a selection or pending keys); `Ctrl+C` always closes |
+
+Counts work with motions and `yy`. Text objects are those of the composer (`iw`, `i"`, `i(`, `ip`, …) plus `im` / `am` for the message under the cursor and `ic` / `ac` for the code block. Copied lines lose the transcript's indent; a block selection drops trailing spaces. Copies go through the same clipboard path as the composer's `y`, including OSC 52 over SSH and Tern. Editing, registers, macros and `.` are left out: there is nothing to edit.

@@ -90,7 +90,7 @@ describe("xAI main-composer destination ownership", () => {
 			return true;
 		});
 		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1bc");
+		mode.editor.handleInput("\x1b\x03");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
@@ -117,6 +117,7 @@ describe("xAI main-composer destination ownership", () => {
 			});
 			vi.spyOn(chainRunner, "runChain").mockImplementation(async (_chain, original, options) => {
 				const signal = options.control!.beginStep();
+				options.onStep?.(step, 0, 1);
 				started.resolve();
 				await finish.promise;
 				if (outcome === "abort" || outcome === "error") throw new Error("chain stopped");
@@ -138,8 +139,14 @@ describe("xAI main-composer destination ownership", () => {
 				}
 			};
 			mode.editor.setText("Original draft");
-			mode.editor.handleInput("\x1bc");
+			mode.editor.handleInput("\x1b\x03");
 			await started.promise;
+			expect(
+				mode.progressHudContainer
+					.render(100)
+					.map(line => Bun.stripANSI(line))
+					.join(" "),
+			).toContain('Chain rewrite · step 1/1 "rewrite"');
 			for (const words of ["FIRST", "SECOND"]) {
 				vi.spyOn(xai, "transcribeXaiAudio").mockResolvedValue(words);
 				await mode.handleSTTToggle();
@@ -149,12 +156,16 @@ describe("xAI main-composer destination ownership", () => {
 			expect(mode.editor.getText()).toBe("Original draft");
 			if (outcome === "abort") mode.editor.handleInput("\x03");
 			if (outcome === "skip") {
-				mode.editor.handleInput("\x1b");
-				mode.editor.handleInput("\x1b");
+				mode.editor.handleInput("\x1b\x13");
+				mode.editor.handleInput("\x1b\x13");
 			}
 			finish.resolve();
 			await completed.promise;
 			expect(mode.editor.chainLocked).toBe(false);
+			expect(mode.progressHudContainer.render(100)).toHaveLength(0);
+			if (outcome === "error") {
+				expect(mode.showWarning).toHaveBeenCalledWith(expect.stringContaining('failed at step "rewrite"'));
+			}
 			expect(mode.editor.getText()).toBe("FIRSTSECOND");
 			if (outcome === "abort" || outcome === "error") {
 				expect(prompt).not.toHaveBeenCalled();
@@ -190,12 +201,12 @@ describe("xAI main-composer destination ownership", () => {
 			}
 		};
 		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1bc");
+		mode.editor.handleInput("\x1b\x03");
 		await opened.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
 		await mode.handleSTTToggle();
-		picked.resolve(choice === "send" ? "Send without a chain" : undefined);
+		picked.resolve(choice === "send" ? "without-chain" : undefined);
 		await completed.promise;
 		expect(mode.editor.getText()).toBe("NEW SPEECH");
 		if (choice === "send") expect(prompt.mock.calls[0]![0]).toBe("Original draft");
@@ -220,7 +231,7 @@ describe("xAI main-composer destination ownership", () => {
 			return true;
 		});
 		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1bc");
+		mode.editor.handleInput("\x1b\x03");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));
@@ -261,7 +272,7 @@ describe("xAI main-composer destination ownership", () => {
 			}
 		};
 		mode.editor.setText("Original draft");
-		mode.editor.handleInput("\x1bc");
+		mode.editor.handleInput("\x1b\x03");
 		await started.promise;
 		await mode.handleSTTToggle();
 		audio[0]!(null, new Float32Array([0.5]));

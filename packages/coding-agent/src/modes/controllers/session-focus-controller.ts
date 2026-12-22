@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
@@ -215,7 +216,12 @@ export class SessionFocusController {
 		const dead = event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted");
 		if (!gone && !dead) return;
 		void this.#detachToMain().then(() => {
-			this.ctx.showStatus(`Agent ${event.ref.id} is ${gone ? "gone" : event.ref.status}; returned to main session`);
+			this.ctx.showStatus(
+				t("overlays.session_focus_controller.agent_returned_main", {
+					id: `${event.ref.id}`,
+					value: `${gone ? "gone" : event.ref.status}`,
+				}),
+			);
 		});
 	}
 
@@ -328,8 +334,12 @@ export class SessionFocusController {
 		this.ctx.statusLine.setSession(target, this.#focusedAgentId);
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
-		if (target.isStreaming) await this.ctx.eventController.handleEvent({ type: "agent_start" });
-		else {
+		// A run paused between loops (awaiting jobs, child agents or queued input) is
+		// still active: program status stays `working`, not idle because nothing streams.
+		if (target.isStreaming || target.runStartedAt !== undefined) {
+			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+		} else {
 			setRunStatus({ state: "idle" });
 			this.ctx.eventController.markViewIdle();
 		}

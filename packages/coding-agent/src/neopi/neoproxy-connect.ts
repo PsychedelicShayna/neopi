@@ -1,4 +1,5 @@
 import { type ApiKeyCredential, apiKeyAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
+import { NATIVE_PROXY_PROVIDER_ID, parseAuthGatewayCatalog } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { registerOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { ApiKeyLoginResult, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import {
@@ -11,14 +12,25 @@ import { NEOPROXY_PROVIDER_ID } from "../config/model-discovery";
 import type { ModelRegistry } from "../config/model-registry";
 import { ModelsConfigFile } from "../config/models-config";
 
+const neoProxy = { id: NEOPROXY_PROVIDER_ID, name: "NeoProxy" } as const;
+const nativeProxy = { id: NATIVE_PROXY_PROVIDER_ID, name: "NeoPi Proxy", loginFeatureId: "proxy-login" } as const;
+type ProxyLoginProvider = typeof neoProxy | typeof nativeProxy;
+
 /** Validate an assigned inference key; ordinary login storage owns credential persistence. */
-export function registerNeoProxyLogin(registry: ModelRegistry, url?: string): void {
+function registerProxyLogin(registry: ModelRegistry, provider: ProxyLoginProvider, url?: string): void {
 	registerOAuthProvider({
-		id: NEOPROXY_PROVIDER_ID,
-		name: "NeoProxy",
+		...provider,
 		loginKind: "custom",
-		login: callbacks => connect(registry, callbacks, url),
+		login: callbacks => connect(registry, provider, callbacks, url),
 	});
+}
+
+export function registerNeoProxyLogin(registry: ModelRegistry, url?: string): void {
+	registerProxyLogin(registry, neoProxy, url);
+}
+
+export function registerNativeProxyLogin(registry: ModelRegistry, url?: string): void {
+	registerProxyLogin(registry, nativeProxy, url);
 }
 
 /**
@@ -38,14 +50,14 @@ export async function withNeoProxyLoginUrl<T>(
 	}
 }
 
-function serverUrl(value: string): string {
+function serverUrl(value: string, name: string): string {
 	const url = new URL(value.trim());
 	if (url.username || url.password || url.search || url.hash) {
-		throw new Error("NeoProxy URL must not contain credentials, a query, or a fragment.");
+		throw new Error(`${name} URL must not contain credentials, a query, or a fragment.`);
 	}
 	const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
 	if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
-		throw new Error("NeoProxy requires HTTPS; HTTP is allowed only on loopback.");
+		throw new Error(`${name} requires HTTPS; HTTP is allowed only on loopback.`);
 	}
 	url.pathname = url.pathname.replace(/\/v1\/?$/, "").replace(/\/+$/, "");
 	return url.href.replace(/\/+$/, "");
@@ -53,29 +65,32 @@ function serverUrl(value: string): string {
 
 async function connect(
 	registry: ModelRegistry,
+	provider: ProxyLoginProvider,
 	callbacks: OAuthLoginCallbacks,
 	suppliedUrl?: string,
 ): Promise<ApiKeyLoginResult> {
+	const { id, name } = provider;
 	callbacks.signal?.throwIfAborted();
 	const file = ModelsConfigFile.relocate(registry.getConfigFile());
 	const loaded = file.tryLoad(true);
 	if (loaded.status === "error") throw loaded.error;
 	const previous = loaded.value ?? null;
-	const configured = previous?.providers?.neoproxy?.baseUrl;
+	const configured = previous?.providers?.[id]?.baseUrl;
 	const enteredUrl =
 		suppliedUrl ??
 		(await callbacks.onPrompt({
-			message: "NeoProxy server URL (HTTPS, or loopback HTTP)",
-			placeholder: configured ?? "https://neoproxy.example.com",
+			message: `${name} server URL (HTTPS, or loopback HTTP)`,
+			placeholder:
+				configured ?? (id === NEOPROXY_PROVIDER_ID ? "https://neoproxy.example.com" : "https://proxy.example.com"),
 			allowEmpty: !!configured,
 		}));
-	const root = serverUrl(enteredUrl || configured || "");
+	const root = serverUrl(enteredUrl || configured || "", name);
 	callbacks.signal?.throwIfAborted();
 	let tlsTrust: ProviderTlsTrust | undefined;
 	if (new URL(root).protocol === "https:") {
 		const certificate = await inspectProviderCertificate(root, callbacks.signal);
 		const confirmation = {
-			title: `Trust NeoProxy certificate for ${new URL(root).origin}?`,
+			title: `Trust ${name} certificate for ${new URL(root).origin}?`,
 			message: `Hostname: ${certificate.hostname}\nOrigin: ${new URL(root).origin}\nServer certificate SHA-256: ${certificate.serverFingerprint256}\nCA SHA-256: ${certificate.caFingerprint256}\nCompare both fingerprints with your administrator through a trusted channel before accepting. Trust is stored only beside this provider's credential, never in the global certificate store.`,
 		};
 		const confirmed = callbacks.onConfirm
@@ -90,16 +105,17 @@ async function connect(
 		callbacks.signal?.throwIfAborted();
 		if (confirmed !== true)
 			throw new DOMException(
-				"NeoProxy certificate trust was declined; no API key was requested or sent.",
+				`${name} certificate trust was declined; no API key was requested or sent.`,
 				"AbortError",
 			);
 		tlsTrust = certificate.trust;
 	}
-	const key = (await callbacks.onPrompt({ message: "NeoProxy administrator-assigned API key", secret: true })).trim();
-	if (!key) throw new Error("An existing administrator-assigned NeoProxy API key is required.");
+	const key = (await callbacks.onPrompt({ message: `${name} administrator-assigned API key`, secret: true })).trim();
+	if (!key) throw new Error(`An existing administrator-assigned ${name} API key is required.`);
+	if (/\s/.test(key)) throw new Error(`${name} API keys must not contain whitespace.`);
 	const baseFetch = callbacks.fetch ?? fetch;
 	const fetcher = tlsTrust === undefined ? baseFetch : wrapFetchForProviderTls(baseFetch, tlsTrust);
-	callbacks.onProgress?.("Validating your NeoProxy API key and discovering granted models.");
+	callbacks.onProgress?.(`Validating your ${name} API key and discovering granted models.`);
 	callbacks.signal?.throwIfAborted();
 	const response = await fetcher(`${root}/v1/models`, {
 		method: "GET",
@@ -111,47 +127,52 @@ async function connect(
 	if (!response.ok) {
 		const reason =
 			response.status === 401
-				? "invalid or revoked API key; ask your NeoProxy administrator for an assigned key"
+				? `invalid or revoked API key; ask your ${name} administrator for an assigned key`
 				: response.status === 403
-					? "access denied; ask your NeoProxy administrator for access"
+					? `access denied; ask your ${name} administrator for access`
 					: "model discovery failed";
-		throw new Error(`NeoProxy GET /v1/models: HTTP ${response.status} (${reason}).`);
+		throw new Error(`${name} GET /v1/models: HTTP ${response.status} (${reason}).`);
 	}
 	let models: unknown;
 	try {
 		models = await response.json();
 	} catch {
 		callbacks.signal?.throwIfAborted();
-		throw new Error("Invalid NeoProxy model catalogue.");
+		throw new Error(`Invalid ${name} model catalogue.`);
 	}
-	if (
-		!isRecord(models) ||
-		!Array.isArray(models.data) ||
-		models.data.some(model => !isRecord(model) || typeof model.id !== "string" || !model.id.trim())
-	) {
-		throw new Error("Invalid NeoProxy model catalogue.");
+	let count: number;
+	if (id === NATIVE_PROXY_PROVIDER_ID) {
+		count = parseAuthGatewayCatalog(models).length;
+	} else {
+		if (
+			!isRecord(models) ||
+			!Array.isArray(models.data) ||
+			models.data.some(model => !isRecord(model) || typeof model.id !== "string" || !model.id.trim())
+		) {
+			throw new Error(`Invalid ${name} model catalogue.`);
+		}
+		count = models.data.length;
 	}
 	callbacks.signal?.throwIfAborted();
 	const config = structuredClone(previous ?? {});
 	const providers = (config.providers ??= {});
 	// Persist only endpoint/discovery settings; AuthStorage saves the returned key.
-	providers.neoproxy = {
-		...providers.neoproxy,
+	providers[id] = {
+		...providers[id],
 		baseUrl: `${root}/v1`,
 		auth: "apiKey",
+		...(id === NATIVE_PROXY_PROVIDER_ID && { transport: "pi-native" }),
 		discovery: { type: "proxy" },
 	};
-	delete providers.neoproxy.apiKey;
+	delete providers[id].apiKey;
 	callbacks.onProgress?.(
-		`${models.data.length} granted model(s). After connecting, use /model or /roles to select a model or assign a role.`,
+		`${count} granted model(s). After connecting, use /model or /roles to select a model or assign a role.`,
 	);
-	if (models.data.length === 0)
-		callbacks.onProgress?.(
-			"No models are granted yet; ask your NeoProxy administrator to assign models to this key.",
-		);
+	if (count === 0)
+		callbacks.onProgress?.(`No models are granted yet; ask your ${name} administrator to assign models to this key.`);
 	callbacks.signal?.throwIfAborted();
 	const origin = new URL(root).origin;
-	const replaceExisting = await chooseKeyReplacement(registry, callbacks, origin, key);
+	const replaceExisting = await chooseKeyReplacement(registry, provider, callbacks, origin, key);
 	callbacks.signal?.throwIfAborted();
 	return {
 		type: "api_key",
@@ -164,7 +185,7 @@ async function connect(
 				await file.save(config, previous);
 			} catch {
 				throw new Error(
-					"The validated NeoProxy credential was stored for the requested origin, but saving endpoint configuration did not complete. The new key remains origin-bound and cannot be sent to a different previous origin. Check the endpoint settings and reconnect after fixing the configuration write.",
+					`The validated ${name} credential was stored for the requested origin, but saving endpoint configuration did not complete. The new key remains origin-bound and cannot be sent to a different previous origin. Check the endpoint settings and reconnect after fixing the configuration write.`,
 				);
 			}
 		},
@@ -180,21 +201,22 @@ async function connect(
  */
 async function chooseKeyReplacement(
 	registry: ModelRegistry,
+	provider: ProxyLoginProvider,
 	callbacks: OAuthLoginCallbacks,
 	origin: string,
 	key: string,
 ): Promise<boolean> {
-	const keys = storedNeoProxyKeys(registry);
+	const keys = storedProxyKeys(registry, provider.id);
 	const others = keys.filter(credential => credential.key !== key);
 	if (keys.some(credential => (credential.requestOrigin ?? credential.tlsTrust?.origin) !== origin)) {
 		callbacks.onProgress?.(
-			`Switching NeoProxy to ${origin}: ${others.length} stored key(s) for the previous server will be replaced; keys only work with the server that issued them.`,
+			`Switching ${provider.name} to ${origin}: ${others.length} stored key(s) for the previous server will be replaced; keys only work with the server that issued them.`,
 		);
 		return true;
 	}
 	if (others.length === 0) return false;
 	const answer = await callbacks.onPrompt({
-		message: `${others.length} other NeoProxy key(s) are stored for ${origin}. Press Enter to add this key beside them (models granted to every key are combined), or type replace to remove them.`,
+		message: `${others.length} other ${provider.name} key(s) are stored for ${origin}. Press Enter to add this key beside them (models granted to every key are combined), or type replace to remove them.`,
 		placeholder: "add",
 		allowEmpty: true,
 	});
@@ -204,8 +226,8 @@ async function chooseKeyReplacement(
 	return false;
 }
 
-function storedNeoProxyKeys(registry: ModelRegistry): ApiKeyCredential[] {
-	const stored = registry.authStorage.credentials.all().neoproxy;
+function storedProxyKeys(registry: ModelRegistry, provider: ProxyLoginProvider["id"]): ApiKeyCredential[] {
+	const stored = registry.authStorage.credentials.all()[provider];
 	return (Array.isArray(stored) ? stored : stored ? [stored] : []).filter(
 		(credential): credential is ApiKeyCredential => credential.type === "api_key",
 	);
@@ -218,7 +240,7 @@ function storedNeoProxyKeys(registry: ModelRegistry): ApiKeyCredential[] {
 export function describeNeoProxy(registry: ModelRegistry): string {
 	const loaded = ModelsConfigFile.relocate(registry.getConfigFile()).tryLoad(true);
 	const baseUrl = loaded.status === "error" ? undefined : loaded.value?.providers?.neoproxy?.baseUrl;
-	const keys = storedNeoProxyKeys(registry);
+	const keys = storedProxyKeys(registry, NEOPROXY_PROVIDER_ID);
 	if (!baseUrl && keys.length === 0) {
 		return "NeoProxy is not connected. Run /login neoproxy <url> (or `npi login neoproxy --url <url>`) with an administrator-assigned API key.";
 	}

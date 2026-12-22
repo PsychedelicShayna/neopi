@@ -60,14 +60,15 @@ NPI deck is the cockpit that holds all of that. The chat surface stays at parity
 
 ## Quickstart
 
-NPI deck lives under `deck/` in the NeoPi repository. Install dependencies at
-the repository root, stage a matching native addon, and select this checkout
-as the runtime backend:
+NPI deck lives under `deck/` in the NeoPi repository. Install NeoPi and Deck
+from their respective lockfiles, stage a matching native addon, and select
+this checkout as the runtime backend:
 
 ```sh
 git clone https://github.com/PsychedelicShayna/neopi.git
 cd neopi
 bun install --frozen-lockfile
+bun --cwd=deck install --frozen-lockfile
 bun deck/scripts/native-addon.ts --native-dir /path/to/matching-neopi-checkout
 # Or after ./build.sh: bun deck/scripts/native-addon.ts --built
 NPI_DECK_BACKEND="$PWD" bun --cwd=deck run dev

@@ -10,6 +10,10 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { CompactionQueuedMessage } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -45,7 +49,10 @@ describe("flushCompactionQueue failure", () => {
 	});
 
 	/** A session whose first turn is still streaming (a 60 s mock delay the abort cancels). */
-	async function startStreamingSession(): Promise<{ live: AgentSession; running: Promise<boolean> }> {
+	async function startStreamingSession(options?: {
+		promptTemplates?: PromptTemplate[];
+		registerLitCommand?: boolean;
+	}): Promise<{ live: AgentSession; running: Promise<boolean> }> {
 		const started = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			responses: [
@@ -64,11 +71,29 @@ describe("flushCompactionQueue failure", () => {
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
+		const sessionManager = SessionManager.inMemory();
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		let extensionRunner: ExtensionRunner | undefined;
+		if (options?.registerLitCommand) {
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.registerCommand("litcmd", { description: "test", handler: async () => {} });
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				"literal-admission-test",
+			);
+			extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
+		}
 		const live = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry,
+			promptTemplates: options?.promptTemplates ?? [],
+			extensionRunner,
 		});
 		session = live;
 		const running = live.prompt("first task");
@@ -369,6 +394,151 @@ describe("flushCompactionQueue failure", () => {
 		// The skill invocation was never sent, so it returns to the batch instead of being lost.
 		expect(ctx.compactionQueuedMessages).toEqual(typed);
 
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("fires a later held message's dispatch after a soft first-prompt admission failure", async () => {
+		const { live, running } = await startStreamingSession();
+		vi.spyOn(live, "prompt").mockResolvedValue(true);
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		await Bun.sleep(1);
+		expect(secondDispatched).toHaveBeenCalledTimes(1);
+		await live.abort();
+		await running.catch(() => {});
+	});
+
+	it("never fires a later held message's dispatch when the first prompt rejects late", async () => {
+		const { live, running } = await startStreamingSession();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await gate.promise;
+			throw new Error("late failure");
+		});
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const reported = Promise.withResolvers<void>();
+		const ctx = flushContext(live, typed, () => reported.resolve());
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(secondDispatched).not.toHaveBeenCalled();
+		gate.resolve();
+		await reported.promise;
+		expect(secondDispatched).not.toHaveBeenCalled();
+		expect(ctx.compactionQueuedMessages.map(m => m.text)).toContain("typed second");
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("never fires a later held message's dispatch after the operator dequeues it before the first prompt settles", async () => {
+		const { live, running } = await startStreamingSession();
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await gate.promise;
+			return true;
+		});
+		const secondDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer" },
+			{ text: "typed second", mode: "steer", onDispatched: secondDispatched },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(live.getQueuedMessages().steering).toEqual(["typed second"]);
+		// Operator takes the queued message back before the first prompt settles.
+		live.clearQueue();
+		gate.resolve();
+		await Bun.sleep(1);
+		expect(secondDispatched).not.toHaveBeenCalled();
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("never fires a queued first held prompt's dispatch after the operator removes it during later delivery", async () => {
+		const { live, running } = await startStreamingSession();
+		const firstQueuedMessage = {
+			role: "user",
+			content: [{ type: "text", text: "typed first" }],
+			attribution: "user",
+			timestamp: Date.now(),
+		} as never;
+		live.agent.steer(firstQueuedMessage);
+		const firstGate = Promise.withResolvers<void>();
+		vi.spyOn(live, "prompt").mockImplementation(async (_text, options) => {
+			options?.onPromptQueued?.([firstQueuedMessage]);
+			options?.onPromptAdmitted?.();
+			options?.onPromptDispatched?.();
+			await firstGate.promise;
+			return true;
+		});
+		const steer = live.steer.bind(live);
+		const secondEntered = Promise.withResolvers<void>();
+		const secondGate = Promise.withResolvers<void>();
+		vi.spyOn(live, "steer").mockImplementationOnce(async (text, images, options) => {
+			secondEntered.resolve();
+			await secondGate.promise;
+			return steer(text, images, options);
+		});
+		const firstDispatched = vi.fn();
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "typed first", mode: "steer", onDispatched: firstDispatched },
+			{ text: "typed second", mode: "steer" },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		const flushing = new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		await secondEntered.promise;
+		live.clearQueue();
+		secondGate.resolve();
+		await flushing;
+		firstGate.resolve();
+		await Bun.sleep(1);
+		expect(firstDispatched).not.toHaveBeenCalled();
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("delivers a literal queue payload /quit as prompt text without invoking shutdown", async () => {
+		const { live, running } = await startStreamingSession();
+		const shutdown = vi.fn(async () => {});
+		const typed: CompactionQueuedMessage[] = [{ text: "/quit", mode: "followUp", literalPayload: true }];
+		const ctx = flushContext(live, typed, () => {});
+		ctx.shutdown = shutdown;
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: true });
+		expect(shutdown).not.toHaveBeenCalled();
+		expect(live.getQueuedMessages().followUp).toEqual(["/quit"]);
+		await live.abort();
+		await running.catch(() => {});
+	});
+	it("admits literal held rest items without template expansion or extension-command rejection", async () => {
+		const { live, running } = await startStreamingSession({
+			promptTemplates: [{ name: "greet", description: "t", content: "EXPANDED TEMPLATE", source: "test" }],
+			registerLitCommand: true,
+		});
+		// Normal admission retains its behavior.
+		await expect(live.followUp("/litcmd normal")).rejects.toThrow("cannot be queued");
+		await live.followUp("/prompts:greet");
+		expect(live.getQueuedMessages().followUp.join(" ")).toContain("EXPANDED TEMPLATE");
+		live.clearQueue();
+
+		const typed: CompactionQueuedMessage[] = [
+			{ text: "first", mode: "steer" },
+			{ text: "/prompts:greet", mode: "followUp", literalPayload: true },
+			{ text: "/litcmd hello", mode: "steer", literalPayload: true },
+		];
+		const ctx = flushContext(live, typed, () => {});
+		await new UiHelpers(ctx).flushCompactionQueue({ willRetry: false });
+		expect(live.getQueuedMessages().followUp).toEqual(["/prompts:greet"]);
+		expect(live.getQueuedMessages().steering).toContain("/litcmd hello");
 		await live.abort();
 		await running.catch(() => {});
 	});

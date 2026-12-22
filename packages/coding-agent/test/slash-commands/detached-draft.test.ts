@@ -30,6 +30,7 @@ function createHarness(draft: string): Harness {
 const COMMANDS: ReadonlyArray<readonly [string, (h: Harness) => void]> = [
 	["/record", h => expect(h.toggleRecording).toHaveBeenCalledTimes(1)],
 	["/skills search", h => expect(h.showError).toHaveBeenCalledWith("Usage: /skills search <query>")],
+	["/proxy invalid", h => expect(h.showError).toHaveBeenCalledWith(expect.stringContaining("Usage: /proxy"))],
 ];
 
 describe("builtin commands and detached drafts", () => {

@@ -139,7 +139,7 @@ export const stateDefs = {
 		id: "string",
 		"description?": "string",
 		"show?": "'always' | 'never' | 'final'",
-		"kind?": "'model'",
+		"kind?": "'model' | 'agent'",
 		model: "string",
 		"role?": "string",
 		"systemPrompt?": "string",
@@ -230,7 +230,7 @@ export const stateDefs = {
 		"'full' | 'delta'",
 		"`set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches.",
 	),
-	TodoStatus: "'pending' | 'in_progress' | 'completed' | 'abandoned' | 'blocked'",
+	TodoStatus: "'pending' | 'in_progress' | 'completed' | 'abandoned'",
 	GoalOp: "'get' | 'create' | 'resume' | 'pause' | 'drop'",
 	GoalStatus: "'active' | 'paused' | 'budget-limited' | 'complete' | 'dropped'",
 	SlashCommandSource: "'builtin' | 'skill' | 'extension' | 'custom' | 'mcp_prompt' | 'file'",
@@ -238,13 +238,12 @@ export const stateDefs = {
 		"'off' | 'progress' | 'events'",
 		"Forwarded subagent frames: none, lifecycle and progress, or also raw session events.",
 	),
-	AgentSource: "'bundled' | 'user' | 'project'",
+	AgentSource: "'bundled' | 'user' | 'project' | 'session'",
 	SubagentStatus: "'pending' | 'running' | 'completed' | 'failed' | 'aborted'",
 
 	TodoItem: {
 		content: "string",
 		status: "TodoStatus",
-		"blocker?": doc("string", "What a `blocked` task is waiting on."),
 		"details?": "string",
 		"notes?": "string[]",
 	},
@@ -367,7 +366,10 @@ export const stateDefs = {
 			0,
 		),
 		hasPendingAsyncWork: absentAs(
-			doc("boolean", "Background jobs or deliveries can still inject a follow-up and wake the session."),
+			doc(
+				"boolean",
+				"Background jobs, their deliveries, child agents or queued peer messages can still wake the session.",
+			),
 			false,
 		),
 		isSettled: absentAs(
@@ -419,6 +421,20 @@ export const stateDefs = {
 		"trace?": doc(
 			JSON_OBJECT,
 			"The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.",
+		),
+		"fork?": doc(
+			"ShellForkOutcome",
+			"Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.",
+		),
+	},
+	ShellForkOutcome: {
+		carried: doc(
+			"boolean",
+			"What the command set carried back into the session's shell; `false`: it stayed in the fork.",
+		),
+		jobs: doc(
+			"boolean",
+			"It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them.",
 		),
 	},
 	LineRange: { first: "number.integer", last: "number.integer" },
@@ -537,7 +553,7 @@ export const stateDefs = {
 		"nextCursor?": doc("string", "Opaque cursor for the next page; absent on the last page."),
 	},
 	SessionTree: doc({ tree: `${JSON_OBJECT}[]`, leafId: "string | null" }, "Raw session tree roots."),
-	TreeAskOptionNote: { option: "string", note: "string" },
+	TreeAskItemNote: { "option?": "string", note: "string" },
 	TreeAskQuestionResult: {
 		id: "string",
 		question: "string",
@@ -545,9 +561,7 @@ export const stateDefs = {
 		multi: "boolean",
 		selectedOptions: "string[]",
 		"customInput?": "string",
-		"note?": "string",
-		"optionNotes?": "TreeAskOptionNote[]",
-		"noteOption?": "string",
+		"notes?": "TreeAskItemNote[]",
 		"timedOut?": "boolean",
 	},
 	TreeAskDetails: {
@@ -556,9 +570,7 @@ export const stateDefs = {
 		"multi?": "boolean",
 		"selectedOptions?": "string[]",
 		"customInput?": "string",
-		"note?": "string",
-		"optionNotes?": "TreeAskOptionNote[]",
-		"noteOption?": "string",
+		"notes?": "TreeAskItemNote[]",
 		"timedOut?": "boolean",
 		"results?": "TreeAskQuestionResult[]",
 		"chatRedirect?": "boolean",

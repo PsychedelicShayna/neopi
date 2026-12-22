@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Database } from "bun:sqlite";
 import {
 	assessDevice,
 	buildRamFilter,
@@ -20,8 +21,12 @@ import {
 	rewriteGrubDefaults,
 	rewriteMkinitcpioHooks,
 	STICK_PACKAGES,
+	stagePayload,
 	verifyPayload,
 } from "../src/cli/flash-cli";
+import { Settings } from "../src/config/settings";
+import { resolveSelectedLivePersona } from "../src/live/personas";
+import { migrateDefinitions } from "../src/neopi/definition-migration";
 
 const temps: string[] = [];
 afterEach(async () => Promise.all(temps.splice(0).map(temp => fs.rm(temp, { recursive: true, force: true }))));
@@ -82,8 +87,7 @@ describe("flash device policy", () => {
 });
 
 describe("boot configuration", () => {
-	const hooks =
-		"HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)";
+	const hooks = "HOOKS=(base udev microcode modconf keyboard keymap consolefont block encrypt filesystems npi_ram)";
 
 	test("replaces systemd initramfs hooks with the pinned udev encrypt set", () => {
 		const output = rewriteMkinitcpioHooks("MODULES=()\nHOOKS=(base systemd autodetect block filesystems)\n");
@@ -106,6 +110,10 @@ describe("boot configuration", () => {
 			"opus",
 			"sqlite",
 			"python",
+			"neovim",
+			"tmux",
+			"arch-install-scripts",
+			"squashfs-tools",
 			"qemu-img",
 		]) {
 			expect(STICK_PACKAGES).toContain(pkg);
@@ -122,7 +130,7 @@ describe("resumable phases", () => {
 
 	test("accepts only a prefix of the declared phase order", () => {
 		const base = {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			devicePath: "/dev/sdc",
 			diskModel: "USB",
 			diskSizeBytes: 16e9,
@@ -140,6 +148,11 @@ describe("resumable phases", () => {
 		expect(() => parseFlashState({ ...base, completedPhases: ["partitioned", "base-installed"] })).toThrow(
 			"Invalid NeoPi flash state schema",
 		);
+		const beforeImages = FLASH_PHASES.slice(0, -2);
+		expect(() => parseFlashState({ ...base, completedPhases: [...beforeImages, "complete"] })).toThrow(
+			"Invalid NeoPi flash state schema",
+		);
+		expect(parseFlashState({ ...base, completedPhases: FLASH_PHASES }).completedPhases).toEqual([...FLASH_PHASES]);
 	});
 
 	test("reads legacy state without mutating it and refuses ambiguous or corrupt state", async () => {
@@ -158,7 +171,7 @@ describe("resumable phases", () => {
 			portableVersion: "18.1.2",
 			binarySha256: "a".repeat(64),
 			nativeSha256: "b".repeat(64),
-			completedPhases: ["partitioned", "formatted"],
+			completedPhases: FLASH_PHASES.filter(phase => phase !== "system-images-installed"),
 			warnings: [],
 			updatedAt: "2026-09-02T00:00:00.000Z",
 		};
@@ -180,6 +193,86 @@ describe("resumable phases", () => {
 });
 
 describe("portable payload", () => {
+	test("seeds synthetic history, credentials and user-level discovery without reading the owner's profile", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "portable-seed-"));
+		temps.push(home);
+		const agent = path.join(home, ".omp", "agent");
+		await fs.mkdir(path.join(agent, "sessions"), { recursive: true });
+		await fs.mkdir(path.join(agent, "blobs"));
+		await fs.mkdir(path.join(home, ".agents"));
+		for (const name of ["agent.db", "history.db"]) {
+			const db = new Database(path.join(agent, name));
+			db.exec("CREATE TABLE state (value TEXT); INSERT INTO state VALUES ('synthetic-only')");
+			db.close();
+		}
+		await Bun.write(path.join(agent, "sessions", "session.jsonl"), '{"synthetic":true}\n');
+		await Bun.write(path.join(agent, "blobs", "attachment"), "synthetic-attachment");
+		await Bun.write(path.join(home, ".omp", "auth-broker.token"), "synthetic-token");
+		await Bun.write(path.join(home, ".agents", "AGENTS.md"), "Synthetic fixture context.");
+		const payload = await stagePayload({ name: "fixture", home });
+		temps.push(payload.root);
+		const seeded = path.join(payload.root, "home");
+		expect(await Bun.file(path.join(seeded, ".omp", "agent", "sessions", "session.jsonl")).text()).toBe(
+			'{"synthetic":true}\n',
+		);
+		expect(await Bun.file(path.join(seeded, ".omp", "agent", "blobs", "attachment")).text()).toBe(
+			"synthetic-attachment",
+		);
+		expect(await Bun.file(path.join(seeded, ".omp", "auth-broker.token")).text()).toBe("synthetic-token");
+		expect(await Bun.file(path.join(seeded, ".agents", "AGENTS.md")).text()).toBe("Synthetic fixture context.");
+		for (const name of ["agent.db", "history.db"]) {
+			const db = new Database(path.join(seeded, ".omp", "agent", name), { readonly: true });
+			try {
+				expect(db.query("SELECT value FROM state").get()).toEqual({ value: "synthetic-only" });
+			} finally {
+				db.close();
+			}
+		}
+		expect(await verifyPayload(seeded, payload.entries)).toEqual([]);
+	});
+
+	test("seeds both pending Live inputs but never replays already imported stores", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "portable-live-"));
+		temps.push(home);
+		const agent = path.join(home, ".omp", "agent");
+		await fs.mkdir(agent, { recursive: true });
+		const db = new Database(path.join(agent, "agent.db"));
+		db.exec("CREATE TABLE fixture (value TEXT)");
+		db.close();
+		const config = "live:\n  persona: voice\n";
+		await Bun.write(path.join(agent, "config.yml"), config);
+		for (const [prefix, name] of [
+			["neopi", "voice"],
+			["omomp", "other"],
+		]) {
+			await Bun.write(
+				path.join(agent, `${prefix}-live-personas.json`),
+				JSON.stringify({
+					schemaVersion: 1,
+					personas: { [name]: { instructions: name } },
+				}),
+			);
+		}
+		const payload = await stagePayload({ name: "fixture", home });
+		temps.push(payload.root);
+		const cwd = path.join(payload.root, "home");
+		const agentDir = path.join(cwd, ".omp", "agent");
+		const settings = await Settings.loadIsolated({ cwd, agentDir });
+		await migrateDefinitions(settings, cwd);
+		expect(resolveSelectedLivePersona(await Settings.loadReadOnly({ cwd, agentDir }))).toMatchObject({
+			active: "voice",
+			state: { personas: { voice: { instructions: "voice" }, other: { instructions: "other" } } },
+		});
+		expect(await Bun.file(path.join(agent, "config.yml")).text()).toBe(config);
+		const journal = path.join(agent, "definition-migration.json");
+		expect(await Bun.file(journal).exists()).toBe(false);
+		await Bun.write(journal, JSON.stringify({ done: ["User live personas"] }));
+		const migrated = await stagePayload({ name: "fixture", home });
+		temps.push(migrated.root);
+		expect(migrated.entries.some(entry => entry.path.endsWith("-live-personas.json"))).toBe(false);
+		expect(migrated.entries.some(entry => entry.path.endsWith("definition-migration.json"))).toBe(false);
+	});
+
 	test("uses one manifest for seed and RAM scopes", () => {
 		const names = PORTABLE_AGENT_MANIFEST.map(entry => `${entry.root}/${entry.source}`);
 		for (const required of [
@@ -188,7 +281,6 @@ describe("portable payload", () => {
 			"agent/models.yml",
 			"agent/neopi-persona.json",
 			"agent/neopi-loadout.json",
-			"agent/neopi-live-personas.json",
 			"agent/sessions",
 			"agent/blobs",
 			"omp/install-id",

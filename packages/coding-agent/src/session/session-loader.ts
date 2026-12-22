@@ -1,16 +1,16 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
 	ConcatSink,
 	getBlobsDir,
 	isEisdir,
 	isEnoent,
 	isEnotdir,
-	jsonContainerEnd,
+	isRecord,
 	parseJsonlLenient,
 	peekFile,
-	tryParseJson,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
@@ -29,6 +29,7 @@ import { hasUnindexedSessionEntries, migrateToCurrentVersion } from "./session-m
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
+import { SESSION_HEADER_READ_LIMIT, sessionHeaderFromPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -41,6 +42,11 @@ const LF = new Uint8Array([0x0a]);
 const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
+/**
+ * Bytes per read of the streaming loader. Reads at ConcatSink's 1 MiB retain
+ * limit keep its buffer reused; larger ones make it reallocate per read.
+ */
+const STREAM_READ_BYTES = 1 * 1024 * 1024;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
@@ -182,13 +188,33 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
-/** Upper bound on the bytes read to find a header: real headers (and the title slot before them) are far smaller. */
-const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 /** First read; holds the title slot and any real header, so the full limit is read only for outliers. */
 const SESSION_HEADER_FIRST_READ = 16 * 1024;
 
 /** {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. */
 const HEADER_INCOMPLETE = Symbol("header-incomplete");
+
+/**
+ * The leading session header in `filePath`, or `undefined` when there is no
+ * file there or it does not start with a valid session header. Reads
+ * {@link SESSION_HEADER_FIRST_READ} bytes, and up to
+ * {@link SESSION_HEADER_READ_LIMIT} only when the first record runs past them.
+ */
+export async function readSessionHeader(filePath: string): Promise<SessionHeader | undefined> {
+	try {
+		const header = await peekFile(filePath, SESSION_HEADER_FIRST_READ, prefix =>
+			prefix.length < SESSION_HEADER_FIRST_READ
+				? sessionHeaderFromPrefix(prefix)
+				: (sessionHeaderFromPrefix(prefix) ?? HEADER_INCOMPLETE),
+		);
+		if (header !== HEADER_INCOMPLETE) return header;
+		const full = await peekFile(filePath, SESSION_HEADER_READ_LIMIT, prefix => sessionHeaderFromPrefix(prefix));
+		return full ?? undefined;
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
+		throw err;
+	}
+}
 
 /**
  * The session id in `filePath`'s header, or `undefined` when there is no file
@@ -197,50 +223,7 @@ const HEADER_INCOMPLETE = Symbol("header-incomplete");
  * {@link SESSION_HEADER_READ_LIMIT} only when the first record runs past them.
  */
 export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
-	try {
-		const id = await peekFile(filePath, SESSION_HEADER_FIRST_READ, prefix =>
-			sessionHeaderIdFromPrefix(prefix, prefix.length < SESSION_HEADER_FIRST_READ),
-		);
-		if (id !== HEADER_INCOMPLETE) return id;
-		const full = await peekFile(filePath, SESSION_HEADER_READ_LIMIT, prefix =>
-			sessionHeaderIdFromPrefix(prefix, true),
-		);
-		return full === HEADER_INCOMPLETE ? undefined : full;
-	} catch (err) {
-		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
-		throw err;
-	}
-}
-
-/**
- * The header id from a file's leading bytes, past the optional title slot
- * line. Parses only the first record, which may span lines (a pretty-printed
- * header). {@link HEADER_INCOMPLETE} when that record runs past `prefix` and
- * `final` is false (more of the file can be read).
- */
-function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string | undefined | typeof HEADER_INCOMPLETE {
-	let records = prefix;
-	const newline = prefix.indexOf(0x0a);
-	if (newline !== -1) {
-		const firstLine = new TextDecoder().decode(prefix.subarray(0, newline)).trim();
-		if (firstLine && parseTitleSlotLine(firstLine)) records = prefix.subarray(newline + 1);
-	}
-	// Like the full parser, skip blank lines (and other JSON whitespace) before the first record.
-	let start = 0;
-	while (start < records.length) {
-		const byte = records[start];
-		if (byte !== 0x20 && byte !== 0x0a && byte !== 0x0d && byte !== 0x09) break;
-		start++;
-	}
-	records = records.subarray(start);
-	if (records.length === 0) return final ? undefined : HEADER_INCOMPLETE;
-	// A header is an object; anything else is not a session file.
-	if (records[0] !== 0x7b) return undefined;
-	const text = new TextDecoder().decode(records);
-	const end = jsonContainerEnd(text, 0);
-	if (end === -1) return final ? undefined : HEADER_INCOMPLETE;
-	const entry = tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined;
-	return isValidSessionHeader(entry) ? entry.id : undefined;
+	return (await readSessionHeader(filePath))?.id;
 }
 
 /** Parse session JSONL and visit each entry without retaining prior entries. */
@@ -278,7 +261,7 @@ export async function visitEntriesFromFileStream(
 		}
 		bytesSinceYield = 0;
 		entriesSinceYield = 0;
-		await Bun.sleep(0);
+		await setImmediate();
 	};
 
 	const hasPayload = (bytes: Uint8Array, start: number, end: number): boolean => {
@@ -392,16 +375,20 @@ export async function visitEntriesFromFileStream(
 		sink.consume(consumed);
 	};
 
+	let handle: fs.FileHandle | undefined;
 	try {
-		const file = Bun.file(filePath);
-		// A sliced BunFile stream can yield its byte limit without reaching EOF.
-		// Cap each chunk from the ordinary stream and cancel once the budget is spent.
-		for await (const sourceChunk of file.stream()) {
-			if (stopped || remainingBytes === 0) break;
-			const chunk = sourceChunk.byteLength <= remainingBytes ? sourceChunk : sourceChunk.subarray(0, remainingBytes);
-			remainingBytes -= chunk.byteLength;
-			bytesSinceYield += chunk.byteLength;
-			options.onBytesConsumed?.(chunk.byteLength);
+		// One reused buffer read through the file handle, not Bun.file().stream(),
+		// whose chunk size depends on the platform. sink.append copies each chunk,
+		// so the next read may overwrite it. No read exceeds the remaining byte budget.
+		handle = await fs.open(filePath, "r");
+		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, remainingBytes));
+		while (remainingBytes > 0 && !stopped) {
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readBuffer.length, remainingBytes), null);
+			if (bytesRead === 0) break;
+			const chunk = readBuffer.subarray(0, bytesRead);
+			remainingBytes -= bytesRead;
+			bytesSinceYield += bytesRead;
+			options.onBytesConsumed?.(bytesRead);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -414,7 +401,6 @@ export async function visitEntriesFromFileStream(
 				}
 				sink.append(chunk);
 				await yieldToMacrotask();
-				if (remainingBytes === 0) break;
 				continue;
 			}
 			sink.append(chunk);
@@ -442,7 +428,6 @@ export async function visitEntriesFromFileStream(
 			// sink keeps that remainder for the next chunk.
 			await drain();
 			await yieldToMacrotask();
-			if (remainingBytes === 0) break;
 		}
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
@@ -459,6 +444,8 @@ export async function visitEntriesFromFileStream(
 			return undefined;
 		}
 		throw err;
+	} finally {
+		await handle?.close();
 	}
 
 	return titleSlot;
@@ -617,6 +604,179 @@ export async function visitEntriesFromFile(
 	}
 }
 
+function hexDigit(byte: number): number {
+	if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
+	if (byte >= 0x41 && byte <= 0x46) return byte - 0x37;
+	if (byte >= 0x61 && byte <= 0x66) return byte - 0x57;
+	return -1;
+}
+
+/**
+ * The ways JSON text can spell one string: verbatim, or with some UTF-16 units as `\uXXXX` escapes. Only
+ * for strings without `"`, `\`, `/` or control characters, which JSON also spells with short escapes.
+ */
+interface StringSpellings {
+	/** The string's JSON form with no escapes. */
+	quoted: Buffer;
+	/** `\uXXX` (all but the last hex digit, each letter in either case) of an escaped unit, and its value. */
+	escapes: { prefix: Buffer; high: number }[];
+	units: ReadonlySet<number>;
+}
+
+function stringSpellings(value: string): StringSpellings {
+	const units = new Set<number>();
+	for (let index = 0; index < value.length; index++) units.add(value.charCodeAt(index));
+	const escapes = new Map<string, number>();
+	for (const unit of units) {
+		let spellings = ["\\u"];
+		for (const digit of unit.toString(16).padStart(4, "0").slice(0, 3)) {
+			const upper = digit.toUpperCase();
+			spellings = spellings.flatMap(head => (upper === digit ? [head + digit] : [head + digit, head + upper]));
+		}
+		for (const spelling of spellings) escapes.set(spelling, unit >> 4);
+	}
+	return {
+		quoted: Buffer.from(JSON.stringify(value), "utf8"),
+		escapes: Array.from(escapes, ([prefix, high]) => ({ prefix: Buffer.from(prefix, "latin1"), high })),
+		units,
+	};
+}
+
+/**
+ * Whether the JSON text in `line` may hold a string equal to the one `spellings` describes: verbatim, or
+ * with at least one of its units escaped as `\uXXXX`. Lines with neither cannot hold it.
+ */
+function mayHoldString(line: Buffer, spellings: StringSpellings): boolean {
+	if (line.indexOf(spellings.quoted) !== -1) return true;
+	for (const { prefix, high } of spellings.escapes) {
+		for (let at = line.indexOf(prefix); at !== -1; at = line.indexOf(prefix, at + 1)) {
+			const last = at + prefix.length < line.length ? hexDigit(line[at + prefix.length]) : -1;
+			if (last !== -1 && spellings.units.has(high * 16 + last)) return true;
+		}
+	}
+	return false;
+}
+
+function isJsonWhitespace(byte: number): boolean {
+	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+
+/**
+ * The header and the entries a large journal's lines may hold an entry of `type` in, in file order, without
+ * decoding or parsing the other lines. `null` when the journal is not framed one record per line (a record
+ * spanning lines, a line that is not an object) or its header does not parse on its own line: skipping
+ * lines is sound only for line-framed records, so the caller visits the whole journal instead.
+ */
+async function scanEntriesOfType(filePath: string, type: string): Promise<FileEntry[] | null> {
+	const spellings = stringSpellings(type);
+	const entries: FileEntry[] = [];
+	let titleSlot: SessionTitleUpdate | undefined;
+	let sawFirstLine = false;
+	let sawHeader = false;
+	let framed = true;
+
+	/** Scan one newline-terminated line, clearing `framed` once the journal proves not line-framed. */
+	const scanLine = (line: Buffer): void => {
+		if (!sawFirstLine) {
+			sawFirstLine = true;
+			const slot = parseTitleSlotLine(line.toString("utf8").trim());
+			if (slot) {
+				titleSlot = titleUpdateFromSlot(slot);
+				return;
+			}
+		}
+		let start = 0;
+		while (start < line.length && isJsonWhitespace(line[start])) start++;
+		if (start === line.length) return;
+		let end = line.length - 1;
+		while (isJsonWhitespace(line[end])) end--;
+		// A record spanning lines leaves a line that does not both open and close an object: after a
+		// line closing a value, JSON continues with `,`, `}` or `]`, never `{`.
+		if (line[start] !== 0x7b || line[end] !== 0x7d) {
+			framed = false;
+			return;
+		}
+		if (!sawHeader) {
+			const { values, error } = Bun.JSONL.parseChunk(line);
+			const header = values[0] as FileEntry | undefined;
+			if (error || values.length !== 1 || !isValidSessionHeader(header)) {
+				framed = false;
+				return;
+			}
+			sawHeader = true;
+			applyTitleSlot(header, titleSlot);
+			entries.push(header);
+			return;
+		}
+		if (!mayHoldString(line, spellings)) return;
+		// Like the full parser, keep the records before a malformed one and skip the rest of its line.
+		for (const value of Bun.JSONL.parseChunk(line).values) entries.push(value as FileEntry);
+	};
+
+	const sink = new ConcatSink();
+	const scanBuffered = (): void => {
+		const view = sink.flush();
+		if (!view) return;
+		const buffered = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+		let offset = 0;
+		while (framed) {
+			const newline = buffered.indexOf(0x0a, offset);
+			if (newline === -1) break;
+			scanLine(buffered.subarray(offset, newline + 1));
+			offset = newline + 1;
+		}
+		sink.consume(offset);
+	};
+
+	const handle = await fs.open(filePath, "r");
+	try {
+		const readBuffer = Buffer.allocUnsafe(STREAM_READ_BYTES);
+		let bytesSinceYield = 0;
+		while (framed) {
+			const { bytesRead } = await handle.read(readBuffer, 0, readBuffer.length, null);
+			if (bytesRead === 0) break;
+			const chunk = readBuffer.subarray(0, bytesRead);
+			sink.append(chunk);
+			if (chunk.lastIndexOf(0x0a) !== -1) scanBuffered();
+			bytesSinceYield += bytesRead;
+			if (bytesSinceYield >= STREAM_YIELD_BYTES) {
+				bytesSinceYield = 0;
+				await setImmediate();
+			}
+		}
+	} finally {
+		await handle.close();
+	}
+	// A trailing record without a final newline.
+	if (framed && !sink.isEmpty) {
+		sink.append(LF);
+		scanBuffered();
+	}
+	return framed && sawHeader ? entries : null;
+}
+
+/**
+ * Visit the session header and every entry of `type`, as {@link visitEntriesFromFile} would, plus possibly
+ * other entries. A large file-backed journal framed one record per line is scanned without decoding or
+ * parsing the lines that cannot hold such an entry; any other journal is visited in full.
+ */
+export async function visitEntriesOfTypeFromFile(
+	filePath: string,
+	type: string,
+	visit: (entry: FileEntry) => void | boolean,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<void> {
+	const size = storage.statSync(filePath).size;
+	const scanned = shouldStreamEntries(storage, size) ? await scanEntriesOfType(filePath, type) : null;
+	if (!scanned) {
+		await visitEntriesFromFile(filePath, visit, storage);
+		return;
+	}
+	for (const entry of scanned) {
+		if (visit(entry) === false) return;
+	}
+}
+
 function hasImageUrl(value: unknown): value is { image_url: string } {
 	return typeof value === "object" && value !== null && "image_url" in value && typeof value.image_url === "string";
 }
@@ -663,20 +823,33 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
  * Early-exits on the first hit, so blob-free entries skip the
  * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
  * non-resolved position still returns true, which only costs an extra (no-op) walk.
+ * `skip` is a subtree known to hold only unresolved refs.
  */
-function containsBlobRef(value: unknown): boolean {
+function containsBlobRef(value: unknown, skip?: unknown): boolean {
 	if (typeof value === "string") return isBlobRef(value);
+	if (value === skip) return false;
 	if (Array.isArray(value)) {
 		for (const item of value) {
-			if (containsBlobRef(item)) return true;
+			if (containsBlobRef(item, skip)) return true;
 		}
 		return false;
 	}
 	if (typeof value !== "object" || value === null) return false;
-	for (const key in value) {
-		if (containsBlobRef((value as Record<string, unknown>)[key])) return true;
+	const holder = value as Record<string, unknown>;
+	for (const key in holder) {
+		if (containsBlobRef(holder[key], skip)) return true;
 	}
 	return false;
+}
+
+/**
+ * The frames of a compaction's snapcompact archive: their image refs stay unresolved until context
+ * rebuilding selects them, and frames hold nothing else that resolves.
+ */
+function snapcompactArchiveFrames(value: unknown): unknown {
+	if (!isRecord(value) || value.type !== "compaction" || !isRecord(value.preserveData)) return undefined;
+	const slot = value.preserveData[snapcompact.PRESERVE_KEY];
+	return isRecord(slot) ? slot.frames : undefined;
 }
 
 /**
@@ -703,7 +876,7 @@ function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
 function blobRefSites(values: readonly unknown[]): BlobRefSite[] {
 	const sites: BlobRefSite[] = [];
 	for (const value of values) {
-		if (containsBlobRef(value)) collectBlobRefSites(value, sites);
+		if (containsBlobRef(value, snapcompactArchiveFrames(value))) collectBlobRefSites(value, sites);
 	}
 	return sites;
 }

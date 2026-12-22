@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { streamOpenAIResponses as streamWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import type {
 	AssistantMessageEvent,
@@ -566,6 +568,64 @@ describe("OpenAI Responses transient stream retry", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		});
 		expect(result.ttft).toBeUndefined();
+	});
+
+	it("returns priced response.failed usage when the caller aborts during the retry wait", async () => {
+		const controller = new AbortController();
+		const retryRequested = Promise.withResolvers<void>();
+		const releaseRetry = Promise.withResolvers<void>();
+		const fetchMock = vi.fn(async () =>
+			createSseResponse([
+				{
+					type: "response.failed",
+					response: {
+						id: "resp_failed",
+						status: "failed",
+						error: { code: "overloaded_error", message: "Server overloaded" },
+						usage: {
+							input_tokens: 1800,
+							output_tokens: 500,
+							total_tokens: 2300,
+							input_tokens_details: { cached_tokens: 800 },
+						},
+					},
+				},
+			]),
+		);
+		const result = streamWithWatchdog(
+			{ ...model, cost: { input: 3, output: 10, cacheRead: 1.25, cacheWrite: 0 } },
+			context,
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+				signal: controller.signal,
+				providerRetryWait: () => {
+					retryRequested.resolve();
+					return releaseRetry.promise;
+				},
+			},
+		).result();
+		const deadline = AbortSignal.timeout(2_000);
+		try {
+			await raceWithSignal(retryRequested.promise, deadline);
+			controller.abort();
+			const reply = await raceWithSignal(result, deadline);
+			expect(reply).toMatchObject({
+				stopReason: "aborted",
+				usage: {
+					input: 1000,
+					output: 500,
+					cacheRead: 800,
+					totalTokens: 2300,
+					cost: { input: 0.003, output: 0.005, cacheRead: 0.001 },
+				},
+			});
+			expect(reply.usage.cost.total).toBeCloseTo(0.009, 12);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+		} finally {
+			controller.abort();
+			releaseRetry.resolve();
+		}
 	});
 
 	for (const error of [

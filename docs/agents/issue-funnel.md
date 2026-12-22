@@ -10,7 +10,7 @@ Read in this order, then work:
 
 1. This file.
 2. `docs/agents/issue-tracker.md` (publication mechanics) and `docs/agents/triage.md` (assessment and reconciliation).
-3. `docs/agents/triage-labels.md` (composable vocabulary and open decisions).
+3. `docs/agents/issue-labels.md` (label meanings and routing).
 4. Session anchors in the vision-diary repo, if that tree is mounted:
    - `handoffs/funnel-queue.md` (queue contract)
    - `handoffs/funnel-ledger.md` (resume here)
@@ -50,19 +50,10 @@ Pronouns: copy the brief. Treatise "she/you/I" stays defined in the issue if the
 
 ## Compositional labels
 
-Type, priority, estimates, relationships and readiness describe different
-facts. Apply the supported labels from `triage-labels.md`; do not replace
-them all with a readiness marker.
-
-- Type: `bug`, `enhancement`, `documentation` or another applicable category.
-- Priority: one `priority: p0`–`priority: p3` where the repository defines the scale; do not claim those meanings were newly decided here.
-- Estimates: grounded difficulty and time with estimator and original-unit provenance; normalize fresh agent frames once per `triage.md`.
-- `idea` and `spec`: preserve the distinction between an undecided possibility and an implementation specification. Neither alone authorizes work.
-- `entangled`: true incompatible alternatives whose choice supersedes siblings, not every dependency. Preserve the owner decision.
-
-Publish new submissions with `needs-triage` for remaining assessment. Actor
-claims and pending/started/finished states follow `triage.md`; neither a
-specification nor a completed actor part establishes whole-change acceptance.
+Use the kind, state, surface and markers in [issue-labels.md](issue-labels.md).
+Route proposed ideas through grilling; keep thoughts too undeveloped to grill
+in **Scribbles**. Route concrete work through triage or to the owner when it
+needs her decision.
 
 ## Dedupe and amend
 
@@ -72,25 +63,25 @@ specification nor a completed actor part establishes whole-change acceptance.
 
 **Label-only** when the contract is fine and taxonomy is broken. Taxonomy-broken issues may be label-amended without a body change.
 
-**Entangled cluster:** each body names the other numbers and states that implementing one closes siblings as superseded. Create the `entangled` label with `gh label create` **before** `gh issue create --label entangled` (missing labels hard-fail). Catppuccin mauve `#CBA6F7` is the existing color.
+**Alternatives:** One issue describes incompatible choices under `needs decision`; link any earlier records that explain those choices.
 
 Override: body-amend only when Captain orders it.
 
 ## Publish
 
 1. `gh issue list` — confirm no owner.
-2. `gh issue create --repo PsychedelicShayna/neopi --title "..." --body-file ...` with house labels (and `entangled` if the cluster requires it).
+2. `gh issue create --repo PsychedelicShayna/neopi --title "..." --body-file ...` with the applicable labels.
 3. Append the ledger **after each** publication.
 4. One IRC line to Main: `#N Title`. If hub-to-Main fails, ledger + yield are the channel. Do not broadcast.
 5. Sequential items. Stop between items if context pressure; leave the ledger current.
 
 ## Hard stops
 
-Close an issue only when Captain or the current assignment orders it (entangled supersession is such an order, and only after that alternative has actually shipped).
+Close an issue only when the owner or the current assignment authorizes it.
 
 Do not comment on GitHub except as funnel duty (new issue bodies, ordered amendments, ordered label fixes).
 
-Do not create labels unless Captain ordered that label (or the brief names the cluster label to create). `entangled` was that exception.
+Use existing labels; only the owner authorizes changes to the vocabulary.
 
 Do not file held or out-of-scope findings. Standing exclusions have included: WATCHDOG-attaches-to-subagent-sessions; provider-fallback reserved tool name breakage; hub-send-to-Main unaddressability; prewalk downgrade persistence on no-write seats — until Captain says otherwise.
 

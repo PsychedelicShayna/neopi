@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -8,16 +10,23 @@ import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/o
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { RpcSubagentRegistry, resolveOwnedLiveSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isCurrentSessionRosterRef } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionInUseError } from "@oh-my-pi/pi-coding-agent/session/session-lease";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
-import type { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, type TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
 
 describe("task sibling prompt-cache routing", () => {
@@ -186,6 +195,10 @@ describe("task sibling prompt-cache routing", () => {
 		async (_name, provider, modelId, parentCacheKey, parentTaskKey, expected) => {
 			using directory = TempDir.createSync("@omp-task-cache-");
 			vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
+			// Antigravity is paused in its auth rules; its transport stays for when it is turned back on.
+			if (provider === "google-antigravity") {
+				vi.spyOn(compatAuth, "providerDisabledReason").mockReturnValue(undefined);
+			}
 			const authStorage = await AuthStorage.create(directory.join("auth.db"));
 			const parentOverride = unoptedParentLanes[_name];
 			const [parentProvider, parentModelId] = parentOverride ?? [provider, modelId];
@@ -320,6 +333,7 @@ describe("task sibling prompt-cache routing", () => {
 					const result = await tool.execute(name, {
 						name,
 						task: `Review ${name}.`,
+						outputSchema: {},
 					});
 					expect(result.isError, JSON.stringify(result)).not.toBe(true);
 					expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
@@ -521,7 +535,11 @@ describe("task sibling prompt-cache routing", () => {
 				// boundary verbatim; only the derivation step may decline to use it.
 				expect(parent.getPromptCacheKeyForModel(parent.agent.state.model)).toBe("");
 				const tool = parent.getToolByName("task") as TaskTool;
-				const result = await tool.execute(childName, { name: childName, task: "Review the sibling." });
+				const result = await tool.execute(childName, {
+					name: childName,
+					task: "Review the sibling.",
+					outputSchema: {},
+				});
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			}
@@ -579,6 +597,7 @@ describe("task sibling prompt-cache routing", () => {
 					name: "task",
 					description: "Review",
 					systemPrompt: "Review the assignment.",
+					spawns: "*",
 					source: "bundled",
 				},
 			],
@@ -616,10 +635,11 @@ describe("task sibling prompt-cache routing", () => {
 				slowMode,
 			),
 		);
-		async function createParent(lineage: string, model: Model, explicitKey?: string) {
+		async function createParent(lineage: string, model: Model, explicitKey?: string, subagentEventBus?: EventBus) {
 			const { session } = await sdk.createAgentSession({
 				agentId: `CacheParent${Bun.randomUUIDv7()}`,
 				cwd: directory.path(),
+				subagentEventBus,
 				agentDir: directory.path(),
 				authStorage,
 				modelRegistry,
@@ -643,7 +663,7 @@ describe("task sibling prompt-cache routing", () => {
 		async function runTask(tool: TaskTool, name: string) {
 			inTaskExecute = true;
 			try {
-				const result = await tool.execute(name, { name, task: `Review ${name}.` });
+				const result = await tool.execute(name, { name, task: `Review ${name}.`, outputSchema: {} });
 				expect(result.isError, JSON.stringify(result)).not.toBe(true);
 				expect(result.details?.results[0]?.exitCode, JSON.stringify(result)).toBe(0);
 			} finally {
@@ -667,6 +687,538 @@ describe("task sibling prompt-cache routing", () => {
 			childFor,
 		};
 	}
+
+	it("#1052 binds RPC controls to the moved child when queued IRC delays started", async () => {
+		using directory = TempDir.createSync("@omp-task-move-rpc-");
+		const { authStorage, initialModel, createParent, runTask } = await createUnoptedTaskFixture(directory);
+		const events = new EventBus();
+		const roster = new RpcSubagentRegistry(events, () => {});
+		try {
+			const root = await createParent("before", initialModel, undefined, events);
+			await root.sessionManager.ensureOnDisk();
+			const registry = AgentRegistry.global();
+			const bus = IrcBus.global();
+			const sync = registry.syncSessionStatus.bind(registry);
+			let movedFile: string | undefined;
+			let startedFile: string | undefined;
+			let controlled = false;
+			vi.spyOn(registry, "syncSessionStatus").mockImplementationOnce((id, child) => {
+				bus.park({ from: root.getAgentId()!, to: id, body: "queued" });
+				vi.spyOn(child, "deliverIrcMessage").mockImplementationOnce(async () => {
+					await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+					movedFile = child.sessionManager.getSessionFile();
+					return "injected";
+				});
+				return sync(id, child);
+			});
+			events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, () => {
+				const snapshot = roster.getSubagents()[0];
+				if (!snapshot) return;
+				startedFile = snapshot.sessionFile;
+				controlled = !!resolveOwnedLiveSubagent(roster, snapshot.id);
+			});
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			expect(movedFile).toBeDefined();
+			expect(startedFile).toBe(movedFile);
+			expect(controlled).toBe(true);
+		} finally {
+			roster.dispose();
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it("keeps a live child and its next grandchild writing under the moved root", async () => {
+		using directory = TempDir.createSync("@omp-task-move-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			const manager = root.sessionManager;
+			await manager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const oldRoot = manager.getArtifactsDir()!;
+			const oldChild = child.sessionManager.getSessionFile()!;
+			await runTask(child.getToolByName("task") as TaskTool, "ExistingGrandchild");
+			const existing = childFor(requests.at(-1)?.sessionId);
+			const oldExisting = existing.sessionManager.getSessionFile()!;
+			const before = manager.captureState();
+			const destination = directory.join("after");
+			await manager.moveTo(directory.path(), destination);
+
+			await child.prompt("Child wrote after the move.");
+			await runTask(child.getToolByName("task") as TaskTool, "Grandchild");
+			const grandchild = childFor(requests.at(-1)?.sessionId);
+			const rootFile = manager.getSessionFile()!;
+			const childFile = path.join(manager.getArtifactsDir()!, path.relative(oldRoot, oldChild));
+			const existingFile = path.join(manager.getArtifactsDir()!, path.relative(oldRoot, oldExisting));
+			const grandchildFile = path.join(childFile.slice(0, -".jsonl".length), `${grandchild.getAgentId()}.jsonl`);
+			for (const [session, file, text] of [
+				[child, childFile, "Child wrote after the move."],
+				[existing, existingFile, "Review ExistingGrandchild."],
+				[grandchild, grandchildFile, "Review Grandchild."],
+			] as const) {
+				const ref = AgentRegistry.global().get(session.getAgentId()!)!;
+				expect(session.sessionManager.getSessionFile()).toBe(file);
+				expect(ref.sessionFile).toBe(file);
+				expect(ref.ownerSessionFile).toBe(rootFile);
+				expect(isCurrentSessionRosterRef(ref, rootFile)).toBe(true);
+				expect(await Bun.file(file).text()).toContain(text);
+			}
+			expect(await Bun.file(oldChild).exists()).toBe(false);
+
+			await manager.rollbackMove(before);
+			await existing.prompt("Grandchild wrote after the move back.");
+			expect(existing.sessionManager.getSessionFile()).toBe(oldExisting);
+			expect(await Bun.file(oldExisting).text()).toContain("Grandchild wrote after the move back.");
+			expect(await Bun.file(existingFile).exists()).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	async function saveUnregisteredChild(root: SessionManager): Promise<string> {
+		const saved = SessionManager.create(root.getCwd(), root.getArtifactsDir()!);
+		try {
+			saved.appendMessage({ role: "user", content: "Previously saved sibling", timestamp: Date.now() });
+			await saved.ensureOnDisk();
+			return saved.getSessionFile()!;
+		} finally {
+			await saved.close();
+		}
+	}
+
+	it.each(["/new", "fork", "entry fork", "reload", "switch"] as const)(
+		"runs a child's %s after its in-flight move",
+		async operation => {
+			using directory = TempDir.createSync("@omp-task-move-new-");
+			const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+				await createUnoptedTaskFixture(directory);
+			try {
+				const root = await createParent("before", initialModel);
+				const manager = root.sessionManager;
+				await manager.ensureOnDisk();
+				await runTask(root.getToolByName("task") as TaskTool, "Child");
+				const childSession = childFor(requests.at(-1)?.sessionId);
+				const child = childSession.sessionManager;
+				const oldChild = child.getSessionFile()!;
+				const oldRoot = manager.getArtifactsDir()!;
+				const selected = operation === "switch" ? await saveUnregisteredChild(manager) : undefined;
+				const moving = Promise.withResolvers<void>();
+				const continueMove = Promise.withResolvers<void>();
+				const rename = fs.promises.rename.bind(fs.promises);
+				const paused = vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					if (from === oldRoot) {
+						moving.resolve();
+						await continueMove.promise;
+					}
+				});
+				const move = manager.moveTo(directory.path(), directory.join("after"));
+				await moving.promise;
+				const reachedPlacement = Promise.withResolvers<void>();
+				const registry = AgentRegistry.global();
+				const reserve = registry.reserveSubagentTranscript.bind(registry);
+				const watched = vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((...args) => {
+					if (args[0] === childSession.getAgentId()) reachedPlacement.resolve();
+					return reserve(...args);
+				});
+				const entry = child.getBranch().find(row => row.type === "message" && row.message.role === "user");
+				const transition = (() => {
+					switch (operation) {
+						case "/new":
+							return child.newSession();
+						case "fork":
+							return child.fork({ copyArtifacts: true });
+						case "entry fork":
+							return childSession.fork(entry!.id);
+						case "reload":
+							return childSession.reload();
+						case "switch":
+							return childSession.switchSession(selected!);
+					}
+				})();
+				try {
+					await Promise.race([reachedPlacement.promise, transition]);
+					expect(child.getSessionFile()).toBe(oldChild);
+				} finally {
+					continueMove.resolve();
+					await Promise.allSettled([move, transition]);
+					paused.mockRestore();
+					watched.mockRestore();
+				}
+				await move;
+				await transition;
+				const newFile = child.getSessionFile()!;
+				expect(newFile).not.toBe(oldChild);
+				expect(path.dirname(newFile)).toBe(manager.getArtifactsDir()!);
+				if (operation === "reload") expect(path.basename(newFile)).toBe(path.basename(oldChild));
+				expect(await Bun.file(newFile).exists()).toBe(true);
+				if (operation === "switch") {
+					expect(path.basename(newFile)).toBe(path.basename(selected!));
+					expect(await Bun.file(newFile).text()).toContain("Previously saved sibling");
+					expect(await Bun.file(selected!).exists()).toBe(false);
+				}
+			} finally {
+				await Promise.all(sessions.splice(0).map(session => session.dispose()));
+				authStorage.close();
+			}
+		},
+	);
+
+	it.each(["new", "fork"] as const)("#1052 reports and drops the post-drain file for %s", async operation => {
+		using directory = TempDir.createSync("@omp-task-whole-session-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			await root.sessionManager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const source = child.sessionFile!;
+			const reported: Array<string | undefined> = [];
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_switch", event => {
+						reported.push(event.previousSessionFile);
+					});
+				},
+				directory.path(),
+				new EventBus(),
+				new ExtensionRuntime(),
+			);
+			await child.extensionRunner!.addExtensions([extension]);
+			const drain = operation === "new" ? "abort" : "flushToDisk";
+			const original = child[drain].bind(child);
+			vi.spyOn(child, drain).mockImplementationOnce(async () => {
+				await original();
+				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+			});
+			expect(await (operation === "new" ? child.newSession({ drop: true }) : child.fork())).toBe(true);
+			const moved = path.join(root.sessionManager.getArtifactsDir()!, path.basename(source));
+			expect(reported).toEqual([moved]);
+			expect(await Bun.file(moved).exists()).toBe(operation === "fork");
+			expect(await Bun.file(source).exists()).toBe(false);
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it("loads a saved sibling when the move finishes while the old turn is draining", async () => {
+		using directory = TempDir.createSync("@omp-task-move-drain-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		try {
+			const root = await createParent("before", initialModel);
+			await root.sessionManager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			const selected = await saveUnregisteredChild(root.sessionManager);
+			const draining = Promise.withResolvers<void>();
+			const finishDrain = Promise.withResolvers<void>();
+			const placement = vi.spyOn(AgentRegistry.global(), "reserveSubagentTranscript");
+			const abort = child.abort.bind(child);
+			vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
+				expect(placement).not.toHaveBeenCalled();
+				draining.resolve();
+				await finishDrain.promise;
+				return abort(...args);
+			});
+			const switched = child.switchSession(selected);
+			await Promise.race([draining.promise, switched]);
+			const move = root.sessionManager.moveTo(directory.path(), directory.join("after"));
+			try {
+				await move;
+				expect(await Bun.file(selected).exists()).toBe(false);
+			} finally {
+				finishDrain.resolve();
+				await Promise.allSettled([move, switched]);
+			}
+			expect(await switched).toBe(true);
+			const loadedFile = path.join(root.sessionManager.getArtifactsDir()!, path.basename(selected));
+			expect(child.sessionManager.getSessionFile()).toBe(loadedFile);
+			expect(await Bun.file(loadedFile).text()).toContain("Previously saved sibling");
+		} finally {
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it.each([
+		["reopens the moved transcript for two queued direct reloads", "direct"],
+		["reopens the moved transcript for two queued extension reloads", "extension"],
+		["loads a saved sibling queued behind a reload after the root moves", "switch"],
+		["checks a moved saved sibling's lease before invoking the switch hook or aborting", "locked"],
+		["does not open a blank transcript when the rebased saved sibling disappears", "missing"],
+		["#1052 rejects a vanished selection requested after the rename", "late"],
+		["#1052 refuses a different transcript installed after the rename", "replaced"],
+		["keeps its own async jobs when an explicit reopen follows the moved current transcript", "current"],
+	] as const)("%s", async (_, entry) => {
+		using directory = TempDir.createSync("@omp-task-move-reload-");
+		const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+			await createUnoptedTaskFixture(directory);
+		let holder: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+		const finishJob = Promise.withResolvers<string>();
+		try {
+			const root = await createParent("before", initialModel);
+			await root.sessionManager.ensureOnDisk();
+			await runTask(root.getToolByName("task") as TaskTool, "Child");
+			const child = childFor(requests.at(-1)?.sessionId);
+			let reload = child.reload.bind(child);
+			if (entry === "extension") {
+				const initialize = vi.spyOn(child.extensionRunner!, "initialize");
+				await initializeExtensions(child, { reportSendError: () => {}, reportRuntimeError: () => {} });
+				const actions = initialize.mock.calls[0]?.[2];
+				if (!actions) throw new Error("Expected extension command actions for the child");
+				reload = actions.reload;
+				initialize.mockRestore();
+			}
+			const source = child.sessionFile!;
+			const sessionId = child.sessionManager.getSessionId();
+			const selected =
+				entry === "direct" || entry === "extension"
+					? undefined
+					: entry === "current"
+						? source
+						: await saveUnregisteredChild(root.sessionManager);
+			const jobManager = child.asyncJobManager;
+			let jobId: string | undefined;
+			if (entry === "current") {
+				const ownerId = child.getAgentId();
+				if (!jobManager || !ownerId) throw new Error("Expected an async job owner for the Task child");
+				jobId = jobManager.register("task", "Child's background work", () => finishJob.promise, {
+					ownerId,
+					foreground: true,
+				});
+				expect(jobManager.getJob(jobId)?.status).toBe("running");
+			}
+			const hookTargets: Array<string | undefined> = [];
+			const foreign = entry === "replaced" ? await Bun.file(source).text() : undefined;
+			if (selected !== undefined && entry !== "current") {
+				const extension = await loadExtensionFromFactory(
+					pi =>
+						pi.on("session_before_switch", async event => {
+							hookTargets.push(event.targetSessionFile);
+							if (
+								(entry === "missing" || entry === "late") &&
+								hookTargets.length === 2 &&
+								event.targetSessionFile
+							) {
+								await fs.promises.unlink(event.targetSessionFile);
+							}
+							if (foreign && hookTargets.length === 2 && event.targetSessionFile)
+								await Bun.write(event.targetSessionFile, foreign);
+						}),
+					directory.path(),
+					new EventBus(),
+					new ExtensionRuntime(),
+				);
+				await child.extensionRunner!.addExtensions([extension]);
+			}
+			const draining = Promise.withResolvers<void>();
+			const finishDrain = Promise.withResolvers<void>();
+			const abort = child.abort.bind(child);
+			const abortSpy = vi.spyOn(child, "abort").mockImplementationOnce(async (...args) => {
+				draining.resolve();
+				await finishDrain.promise;
+				return abort(...args);
+			});
+			const reopen = vi.spyOn(child.sessionManager, "setSessionFile");
+			const first = reload();
+			await Promise.race([draining.promise, first]);
+			let second: Promise<boolean | void> | undefined;
+			if (entry === "late" || entry === "replaced") {
+				const artifacts = root.sessionManager.getArtifactsDir()!;
+				const rename = fs.promises.rename.bind(fs.promises);
+				vi.spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+					await rename(from, to);
+					if (from === artifacts) second = child.switchSession(selected!);
+				});
+			} else second = selected === undefined ? reload() : child.switchSession(selected);
+			let destination: string;
+			let target: string;
+			try {
+				await root.sessionManager.moveTo(directory.path(), directory.join("after"));
+				const movedRoot = root.sessionManager.getArtifactsDir()!;
+				destination = path.join(movedRoot, path.basename(source));
+				target = selected === undefined ? destination : path.join(movedRoot, path.basename(selected));
+				if (entry === "locked") {
+					holder = Bun.spawn(
+						["bun", path.join(import.meta.dir, "../session/fixtures/hold-session-lease.ts"), target],
+						{
+							env: { ...Bun.env, PI_CODING_AGENT_DIR: directory.path() },
+							stdin: "ignore",
+							stdout: "pipe",
+							stderr: "pipe",
+						},
+					);
+					const lines = readLines(holder.stdout, AbortSignal.timeout(5_000));
+					try {
+						expect(new TextDecoder().decode((await lines.next()).value)).toBe("held");
+					} finally {
+						await lines.return(undefined);
+					}
+				}
+				expect(reopen).not.toHaveBeenCalled();
+			} finally {
+				finishDrain.resolve();
+				await Promise.allSettled([first, second]);
+			}
+			await first;
+			if (!second) throw new Error("The rename did not enqueue a switch");
+			if (entry === "locked") {
+				await expect(second).rejects.toMatchObject({
+					name: SessionInUseError.name,
+					pid: holder!.pid,
+					sessionFile: target,
+				});
+				expect(hookTargets).toEqual([source]);
+				expect(abortSpy).toHaveBeenCalledTimes(1);
+				expect(reopen.mock.calls.map(([file]) => file)).toEqual([destination]);
+				expect(child.sessionFile).toBe(destination);
+				return;
+			}
+			if (selected !== undefined && entry !== "current") expect(hookTargets).toEqual([source, target]);
+			if (entry === "replaced") {
+				await expect(second).rejects.toThrow("the selected transcript was replaced");
+				expect(child.sessionFile).toBe(destination);
+				expect(await Bun.file(target).text()).toBe(foreign!);
+				return;
+			}
+			if (entry === "missing" || entry === "late") {
+				await expect(second).rejects.toThrow("the session file holds no entries");
+				expect(child.sessionFile).toBe(destination);
+				expect(child.sessionManager.getSessionId()).toBe(sessionId);
+				expect(await Bun.file(target).exists()).toBe(false);
+				expect(await Bun.file(selected!).exists()).toBe(false);
+				return;
+			}
+			const switched = await second;
+			expect(reopen.mock.calls.map(([file]) => file)).toEqual([destination, target]);
+			expect(child.sessionFile).toBe(target);
+			if (selected === undefined || entry === "current") {
+				expect(child.sessionManager.getSessionId()).toBe(sessionId);
+				expect(await Bun.file(target).text()).toContain("Review Child.");
+				if (entry === "current") {
+					expect(switched).toBe(true);
+					expect(jobManager!.getJob(jobId!)?.status).toBe("running");
+				}
+			} else {
+				expect(switched).toBe(true);
+				expect(child.sessionManager.getBranch()).toContainEqual(
+					expect.objectContaining({
+						type: "message",
+						message: expect.objectContaining({ role: "user", content: "Previously saved sibling" }),
+					}),
+				);
+				expect(await Bun.file(selected).exists()).toBe(false);
+			}
+			expect(await Bun.file(source).exists()).toBe(false);
+		} finally {
+			finishJob.resolve("Child's background work finished");
+			holder?.kill("SIGKILL");
+			await holder?.exited;
+			await Promise.all(sessions.splice(0).map(session => session.dispose()));
+			authStorage.close();
+		}
+	});
+
+	it.each(["session_switch", "reconciler", "ancestor move"] as const)(
+		"allows nested switch work to settle while a root move waits (%s)",
+		async callback => {
+			using directory = TempDir.createSync("@omp-task-move-reentry-");
+			const { authStorage, initialModel, requests, createParent, runTask, childFor } =
+				await createUnoptedTaskFixture(directory);
+			try {
+				const root = await createParent("before", initialModel);
+				await root.sessionManager.ensureOnDisk();
+				await runTask(root.getToolByName("task") as TaskTool, "Child");
+				const child = childFor(requests.at(-1)?.sessionId);
+				const original = root.sessionFile!;
+				const registry = AgentRegistry.global();
+				const moveWaiting = Promise.withResolvers<void>();
+				const begin = registry.beginTranscriptMove.bind(registry);
+				vi.spyOn(registry, "beginTranscriptMove").mockImplementation(source => {
+					const move = begin(source);
+					if (source === original) moveWaiting.resolve();
+					return move;
+				});
+
+				// Break the old deadlock after a failing assertion so the fixture can dispose.
+				const reserve = registry.reserveSubagentTranscript.bind(registry);
+				let releaseOuter: (() => void) | undefined;
+				vi.spyOn(registry, "reserveSubagentTranscript").mockImplementation((...args) => {
+					const held = reserve(...args);
+					if (!releaseOuter && args[0] === child.getAgentId() && !(held instanceof Promise)) {
+						releaseOuter = held.release;
+					}
+					return held;
+				});
+
+				const entered = Promise.withResolvers<void>();
+				const nested = Promise.withResolvers<boolean | string>();
+				let requested = false;
+				const reenter = async () => {
+					if (requested) return;
+					requested = true;
+					entered.resolve();
+					await moveWaiting.promise;
+					if (callback === "ancestor move") {
+						try {
+							await root.moveSession(directory.path(), directory.join("reentrant"));
+							nested.resolve("unexpectedly moved");
+						} catch (error) {
+							nested.resolve(String(error));
+						}
+					} else {
+						nested.resolve(await child.newSession());
+					}
+				};
+				if (callback === "session_switch") {
+					const extension = await loadExtensionFromFactory(
+						pi =>
+							pi.on("session_switch", async event => {
+								if (event.reason === "resume") await reenter();
+							}),
+						directory.path(),
+						new EventBus(),
+						new ExtensionRuntime(),
+					);
+					await child.extensionRunner!.addExtensions([extension]);
+				} else {
+					child.setSessionSwitchReconciler(reenter);
+				}
+
+				const switching = child.reload();
+				let moving: Promise<void> | undefined;
+				try {
+					await Promise.race([entered.promise, switching]);
+					moving = root.moveSession(directory.path(), directory.join("after"));
+					const [outcome] = await withTimeout(
+						Promise.all([nested.promise, switching, moving]),
+						1_000,
+						"Move and child transition deadlocked",
+					);
+					expect(outcome).toBe(
+						callback === "ancestor move"
+							? "Error: Cannot move this session from a callback that is still switching a transcript it contains."
+							: true,
+					);
+					expect(path.dirname(root.sessionFile!)).toBe(directory.join("after"));
+				} finally {
+					moveWaiting.resolve();
+					releaseOuter?.();
+					await Promise.allSettled([switching, moving]);
+				}
+			} finally {
+				await Promise.all(sessions.splice(0).map(session => session.dispose()));
+				authStorage.close();
+			}
+		},
+	);
 
 	// The executor seeds the sibling family candidate from the nonempty parent
 	// lineage once the child session exists; the per-request policy gate then
@@ -785,7 +1337,7 @@ describe("task sibling prompt-cache routing", () => {
 					agentDir: directory.path(),
 					authStorage,
 					modelPattern: requested,
-					modelPatternAuthFallback: `${provider}/${modelId}`,
+					modelPatternParentFallback: `${provider}/${modelId}`,
 					taskPromptCacheKey: "parent:task",
 					sessionManager: SessionManager.inMemory(directory.path()),
 					settings: Settings.isolated({

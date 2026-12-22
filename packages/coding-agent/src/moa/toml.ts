@@ -117,6 +117,7 @@ function pushMember(lines: string[], member: MixtureMember): void {
 		}
 		return;
 	}
+	if (member.kind === "agent") lines.push(`kind = "agent"`);
 	lines.push(`model = ${tomlString(member.model)}`);
 	if (member.role !== undefined) lines.push(`role = ${tomlString(member.role)}`);
 	if (member.systemPrompt !== undefined) lines.push(`system_prompt = ${tomlString(member.systemPrompt)}`);

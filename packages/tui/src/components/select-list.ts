@@ -1,4 +1,6 @@
 import { popLoopPhase, pushLoopPhase } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { resolveListState, type ListSourceState, type ListState } from "./list-state";
 import { MenuSelection } from "./menu-selection";
 import {
 	applyMenuMotion,
@@ -16,8 +18,17 @@ import { plainLine } from "../native/spans";
 import type { TspProps } from "@oh-my-pi/pi-wire";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import type { SymbolTheme } from "../symbols";
+import { type EntryProvenance, provenanceColor, provenanceGlyph, provenanceSuffix } from "../theme/provenance";
 import type { Component } from "../tui";
-import { Ellipsis, padding, replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
+import {
+	Ellipsis,
+	getWidthConfigEpoch,
+	padding,
+	replaceTabs,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../utils";
 import { ScrollView } from "./scroll-view";
 
 const DEFAULT_PRIMARY_COLUMN_WIDTH = 32;
@@ -46,6 +57,8 @@ export interface SelectItem {
 	value: string;
 	label: string;
 	description?: string;
+	/** Display-only origin; not included in matching or activation. */
+	provenance?: EntryProvenance;
 	/** Optional type-indicator glyph rendered in an aligned column before the label */
 	icon?: string;
 	/** Named icon a TSP terminal draws from its own set (replaces the {@link icon} glyph natively). */
@@ -63,6 +76,8 @@ export interface SelectItem {
 	/** Additional text included by the default fuzzy filter without being rendered. */
 	searchText?: string;
 }
+
+const EMPTY_ITEMS: readonly SelectItem[] = [];
 
 export interface SelectListTheme {
 	selectedPrefix: (text: string) => string;
@@ -121,10 +136,12 @@ export interface SelectListLayoutOptions {
 	renderItem?: (context: SelectListRenderItemContext) => readonly string[];
 	/** Cheap row measurement for custom renderers; defaults to calling renderItem and reading its length. */
 	measureItem?: (context: SelectListRenderItemContext) => number;
-	/** Empty-list message (before a query is entered). */
+	/** How to create or configure the first item, when this collection is empty. */
 	emptyText?: string;
 	/** No-match message (after filtering). */
 	noMatchText?: string;
+	/** Initial status if this collection is not ready to show choices. */
+	sourceState?: ListSourceState;
 	/** Optional status renderer. Return undefined to omit the status row. */
 	statusText?: (context: SelectListStatusContext) => string | undefined;
 	/** Whether single-step keyboard navigation wraps at the edges. Defaults to true. */
@@ -186,7 +203,9 @@ export class SelectList implements Component, MouseRoutable {
 		{ sourceLabel: string; sourceDescription: string | undefined; label: string; description: string | undefined }
 	>();
 	#maxVisible: number;
+	#preferredRows: number;
 	#selection: MenuSelection<SelectItem>;
+	#sourceState: ListSourceState | undefined;
 	#hoveredIndex: number | null = null;
 	/** Per-render map of 0-based output line → filtered-item index. */
 	#hitRows: (number | undefined)[] = [];
@@ -198,6 +217,13 @@ export class SelectList implements Component, MouseRoutable {
 	readonly #search = new MenuSearchField();
 	readonly #keys = new MenuKeyReader();
 	readonly #viewport = new MenuViewport();
+	#columnMetricsCache?: {
+		items: readonly SelectItem[];
+		widthEpoch: number;
+		primaryColumnWidth: number;
+		iconColumnWidth: number;
+		rowCounts?: { width: number; counts: readonly number[] };
+	};
 
 	onSelect?: (item: SelectItem) => void;
 	onCancel?: () => void;
@@ -210,6 +236,8 @@ export class SelectList implements Component, MouseRoutable {
 		private readonly layout: SelectListLayoutOptions = {},
 	) {
 		this.#maxVisible = Math.max(1, Math.trunc(maxVisible));
+		this.#preferredRows = this.#maxVisible;
+		this.#sourceState = layout.sourceState;
 		this.#selection = new MenuSelection(items, {
 			getKey: item => item.value,
 			getSearchText: item => this.#getFilterText(item),
@@ -288,16 +316,57 @@ export class SelectList implements Component, MouseRoutable {
 	/** Refit the visible row budget (hosts clamp the list to available height). */
 	setMaxVisible(rows: number): void {
 		this.#maxVisible = Math.max(1, Math.trunc(rows));
+		this.#preferredRows = this.#maxVisible;
+	}
+
+	/** Space for one choice plus a status/filter row when the choices overflow. */
+	get minimumRows(): number {
+		return this.#shouldRenderSearchStatus(1) ? 2 : 1;
+	}
+
+	/** Fit both the choices and their search/status row into a form's remaining space. */
+	fitRows(rows: number): void {
+		const candidate = Math.max(1, Math.min(this.#preferredRows, rows));
+		const budget = this.#shouldRenderSearchStatus(candidate)
+			? Math.max(1, Math.min(this.#preferredRows, rows - 1))
+			: candidate;
+		if (budget < this.#maxVisible) this.#viewport.reveal();
+		this.#maxVisible = budget;
+	}
+
+	/** Report a blocked source without replacing the rows that will return when it is ready. */
+	setSourceState(state: ListSourceState | undefined): void {
+		this.#sourceState = state;
+		this.#selection.cancelConfirmation();
+		this.#hitRows = [];
+	}
+
+	listState(): ListState | undefined {
+		const visibleCount = this.#selection.visibleItems.length;
+		const filterError = compileMenuRegex(this.#search.value)?.error;
+		if (visibleCount > 0 && !this.#sourceState && !filterError) return undefined;
+		return resolveListState({
+			sourceCount: this.#selection.items.length,
+			visibleCount,
+			filtered: this.#selection.query.trim().length > 0,
+			filterError,
+			source: this.#sourceState,
+			empty: this.layout.emptyText,
+			noMatches: this.layout.noMatchText,
+		});
 	}
 
 	/** Replace the filter text (caret to end) and refilter. */
 	setFilter(filter: string): void {
+		this.#selection.cancelConfirmation();
 		this.#search.setValue(filter);
 		this.#setFilter(this.#search.query, true);
 	}
 
 	/** Replace controlled items while retaining the selected value when possible. */
 	setItems(items: readonly SelectItem[]): void {
+		// Controlled lists may repopulate the same array or edit items in place.
+		this.invalidate();
 		if (this.#selection.setItems(items)) {
 			this.#viewport.reveal();
 			this.#notifySelectionChange();
@@ -311,6 +380,16 @@ export class SelectList implements Component, MouseRoutable {
 	/** Select a visible item by its stable value. */
 	setSelectedValue(value: string): void {
 		if (this.#selection.setSelectedKey(value)) this.#viewport.reveal();
+	}
+
+	/** Leave the rows available, but do not replace a missing target with another. */
+	clearSelection(): void {
+		this.#selection.clearSelection();
+	}
+
+	/** Every item, before filtering. */
+	get items(): readonly SelectItem[] {
+		return this.#selection.items;
 	}
 
 	getFilter(): string {
@@ -328,10 +407,11 @@ export class SelectList implements Component, MouseRoutable {
 		readonly query: string;
 		readonly cursor: number;
 	} {
+		const blocked = this.#isBlocked();
 		return {
-			items: this.#selection.visibleItems,
-			selected: this.#selection.selectedKey ?? null,
-			pending: this.#selection.pendingKey ?? null,
+			items: blocked ? EMPTY_ITEMS : this.#selection.visibleItems,
+			selected: blocked ? null : (this.#selection.selectedKey ?? null),
+			pending: blocked ? null : (this.#selection.pendingKey ?? null),
 			query: this.#search.value,
 			cursor: this.#search.cursor,
 		};
@@ -357,6 +437,7 @@ export class SelectList implements Component, MouseRoutable {
 
 	/** Mouse click: select the item under the pointer and request activation. */
 	clickItem(index: number): void {
+		if (this.#isBlocked()) return;
 		const item = this.#selection.visibleItems[index];
 		if (!item || item.disabled) return;
 		if (this.#selection.setSelectedIndex(index)) this.#notifySelectionChange();
@@ -374,16 +455,16 @@ export class SelectList implements Component, MouseRoutable {
 	 */
 	describe(_cx: DescribeContext): NativeNode {
 		const items: NativeNode[] = [];
-		for (const item of this.#selection.visibleItems) items.push(this.#describeItem(item));
+		const state = this.listState();
+		if (!state) {
+			for (const item of this.#selection.visibleItems) items.push(this.#describeItem(item));
+		}
 		const query = this.#selection.query;
 		const cachedMax = this.#nativeList?.props.max;
 		const props: TspProps<"list"> = {
-			selected: this.#selection.selectedKey ?? null,
-			filter: this.#nativeMark === undefined ? query.trim() || undefined : undefined,
-			empty:
-				query.trim().length > 0
-					? (this.layout.noMatchText ?? "No matching items")
-					: (this.layout.emptyText ?? "No items"),
+			selected: state ? null : (this.#selection.selectedKey ?? null),
+			filter: !state && this.#nativeMark === undefined ? query.trim() || undefined : undefined,
+			empty: state?.text,
 			max:
 				typeof cachedMax === "object" && cachedMax.lines === this.#maxVisible
 					? cachedMax
@@ -431,13 +512,15 @@ export class SelectList implements Component, MouseRoutable {
 		const state = item.state ? plainLine(item.state) : "";
 		const mark = this.#nativeMark ?? "";
 		const marked = mark.length > 0 && label.toLowerCase().startsWith(mark.toLowerCase()) ? mark.length : 0;
+		const glyph = item.provenance ? provenanceGlyph(item.provenance) : "";
 		const signature =
 			`${label}\0${detail}\0${icon}\0${item.iconName}\0${state}\0${marked}\0` +
-			`${item.disabled === true}\0${pending}`;
+			`${item.disabled === true}\0${pending}\0${item.provenance}\0${glyph}`;
 		const cached = item[kNativeItem];
 		if (cached?.signature === signature) return cached.node;
 		const name = marked === 0 ? [span(label)] : [span(label.slice(0, marked), "mark")];
 		if (marked > 0 && marked < label.length) name.push(span(label.slice(marked)));
+		if (glyph) name.push(span(` ${glyph}`, provenanceColor(item.provenance)));
 		const described = node(
 			"item",
 			{
@@ -457,29 +540,39 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	invalidate(): void {
-		// No cached state to invalidate currently
+		this.#columnMetricsCache = undefined;
 	}
 
-	render(width: number): readonly string[] {
+	render(width: number, showSelection = true): readonly string[] {
 		const lines: string[] = [];
 		this.#hitRows = [];
 		let showSearchStatus = this.#shouldRenderSearchStatus();
 
-		// If no items match filter, distinguish an empty data set from no search matches.
-		if (this.#selection.visibleItems.length === 0) {
+		const state = this.listState();
+		if (state) {
 			if (showSearchStatus) {
 				lines.push(this.#renderStatusLine(width));
 			}
-			const message =
-				this.#selection.query.trim().length > 0
-					? (this.layout.noMatchText ?? "No matching items")
-					: (this.layout.emptyText ?? "No items");
-			lines.push(this.theme.noMatch(`  ${message}`));
+			const indent = width > 2 ? "  " : "";
+			for (const line of wrapTextWithAnsi(state.text, Math.max(1, width - indent.length))) {
+				lines.push(this.theme.noMatch(`${indent}${line}`));
+			}
 			return lines;
 		}
 
-		const primaryColumnWidth = this.#getPrimaryColumnWidth();
-		const iconColumnWidth = this.#getIconColumnWidth();
+		const visibleItems = this.#selection.visibleItems;
+		const widthEpoch = getWidthConfigEpoch();
+		let columnMetrics = this.#columnMetricsCache;
+		if (!columnMetrics || columnMetrics.items !== visibleItems || columnMetrics.widthEpoch !== widthEpoch) {
+			columnMetrics = {
+				items: visibleItems,
+				widthEpoch,
+				primaryColumnWidth: this.#getPrimaryColumnWidth(),
+				iconColumnWidth: this.#getIconColumnWidth(),
+			};
+			this.#columnMetricsCache = columnMetrics;
+		}
+		const { primaryColumnWidth, iconColumnWidth } = columnMetrics;
 		const wrapEnabled = this.layout.wrapDescription === true;
 		// `maxVisible` is the picker's visual row budget. For non-wrap layouts
 		// every item is one row, so the budget matches the original item count.
@@ -489,22 +582,49 @@ export class SelectList implements Component, MouseRoutable {
 		// assume the scrollbar column might be reserved). For non-wrap layouts
 		// every count is 1, so total visual rows equal the visible item count.
 		const conservativeRowWidth = Math.max(0, width - 1);
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const rowCounts = new Array<number>(this.#selection.visibleItems.length);
-		for (let i = 0; i < this.#selection.visibleItems.length; i++) {
-			const item = this.#selection.visibleItems[i];
-			if (!item) {
-				rowCounts[i] = 0;
-				continue;
+		let rowCounts: readonly number[];
+		if (this.layout.measureItem || this.layout.renderItem) {
+			// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+			const counts = new Array<number>(visibleItems.length);
+			for (let i = 0; i < visibleItems.length; i++) {
+				const item = visibleItems[i];
+				// Custom callbacks may depend on selection or reuse a scratch buffer.
+				if (!item) {
+					counts[i] = 0;
+					continue;
+				}
+				const context = this.#renderContext(item, i, conservativeRowWidth);
+				counts[i] = this.layout.measureItem
+					? Math.max(1, Math.trunc(this.layout.measureItem(context)))
+					: Math.max(1, this.layout.renderItem!(context).length);
 			}
-			const context = this.#renderContext(item, i, conservativeRowWidth);
-			rowCounts[i] = this.layout.measureItem
-				? Math.max(1, Math.trunc(this.layout.measureItem(context)))
-				: this.layout.renderItem
-					? Math.max(1, this.layout.renderItem(context).length)
-					: wrapEnabled
-						? this.#computeItemRowCount(item, conservativeRowWidth, primaryColumnWidth, iconColumnWidth)
-						: 1;
+			rowCounts = counts;
+		} else {
+			// Row counts depend on the same items, width profile and columns, plus the available width.
+			const cachedCounts = columnMetrics.rowCounts;
+			if (cachedCounts?.width === conservativeRowWidth) {
+				rowCounts = cachedCounts.counts;
+			} else {
+				// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+				const counts = new Array<number>(visibleItems.length);
+				for (let i = 0; i < visibleItems.length; i++) {
+					const item = visibleItems[i];
+					if (!item) {
+						counts[i] = 0;
+					} else if (wrapEnabled) {
+						counts[i] = this.#computeItemRowCount(
+							item,
+							conservativeRowWidth,
+							primaryColumnWidth,
+							iconColumnWidth,
+						);
+					} else {
+						counts[i] = 1;
+					}
+				}
+				columnMetrics.rowCounts = { width: conservativeRowWidth, counts };
+				rowCounts = counts;
+			}
 		}
 
 		const window = this.#viewport.layout(rowCounts, this.#selection.selectedIndex, visualBudget);
@@ -522,14 +642,13 @@ export class SelectList implements Component, MouseRoutable {
 		// scrollbar carries the offscreen rows.
 		const rows: string[] = [];
 		for (let i = startIndex; i < endIndex && rows.length < visualBudget; i++) {
-			const item = this.#selection.visibleItems[i];
+			const item = visibleItems[i];
 			if (!item) continue;
 			const isSelected = i === this.#selection.selectedIndex;
 			const hovered = i === this.#hoveredIndex && !isSelected;
-			const context = this.#renderContext(item, i, rowWidth);
 			const itemRows = this.layout.renderItem
-				? [...this.layout.renderItem(context)]
-				: this.#renderItem(item, isSelected, rowWidth, primaryColumnWidth, iconColumnWidth);
+				? this.layout.renderItem(this.#renderContext(item, i, rowWidth))
+				: this.#renderItem(item, isSelected && showSelection, rowWidth, primaryColumnWidth, iconColumnWidth);
 			for (let line = i === startIndex ? window.lineOffset : 0; line < itemRows.length; line++) {
 				const row = itemRows[line]!;
 				if (rows.length >= visualBudget) break;
@@ -578,10 +697,13 @@ export class SelectList implements Component, MouseRoutable {
 		this.#keys.reset();
 		switch (action.kind) {
 			case "search":
-				if (this.#canEditSearch()) this.#search.focused = true;
+				if (this.#canEditSearch()) {
+					this.#selection.cancelConfirmation();
+					this.#search.focused = true;
+				}
 				return;
 			case "cancel":
-				if (this.#selection.query) this.setFilter("");
+				if (this.#search.value) this.setFilter("");
 				else if (!this.#selection.cancelConfirmation()) this.onCancel?.();
 				return;
 			case "toggle":
@@ -662,6 +784,7 @@ export class SelectList implements Component, MouseRoutable {
 		// keep the cheap path uniform for items outside the visible window.
 		const layout = this.#computeItemLayout(item, false, width, primaryColumnWidth, iconColumnWidth);
 		if (layout.kind !== "description") return 1;
+		if (visibleWidth(layout.descriptionSingleLine) <= layout.remainingWidth) return 1;
 		const wrapped = this.#wrapDescription(layout.descriptionSingleLine, layout.remainingWidth);
 		return Math.max(1, wrapped.length);
 	}
@@ -735,9 +858,15 @@ export class SelectList implements Component, MouseRoutable {
 
 	#getPrimaryColumnWidth(): number {
 		const { min, max } = this.#getPrimaryColumnBounds();
-		const widestPrimary = this.#selection.visibleItems.reduce((widest, item) => {
-			return Math.max(widest, visibleWidth(this.#getDisplayValue(item)) + PRIMARY_COLUMN_GAP);
-		}, 0);
+		if (min === max) return min;
+		let widestPrimary = 0;
+		for (const item of this.#selection.visibleItems) {
+			const width = visibleWidth(this.#getDisplayValue(item)) + PRIMARY_COLUMN_GAP;
+			if (width > widestPrimary) {
+				widestPrimary = width;
+				if (widestPrimary >= max) return max;
+			}
+		}
 
 		return clamp(widestPrimary, min, max);
 	}
@@ -770,7 +899,8 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	#getDisplayValue(item: SelectItem): string {
-		return this.#sanitizedLabel(item);
+		const label = this.#sanitizedLabel(item);
+		return item.provenance ? label + provenanceSuffix(item.provenance) : label;
 	}
 
 	#sanitizedLabel(item: SelectItem): string {
@@ -809,19 +939,17 @@ export class SelectList implements Component, MouseRoutable {
 			this.#selection.pendingKey === undefined &&
 			(this.#search.focused || this.#selection.query.length > 0)
 		) {
-			return `  ${this.#search.render(avail, { muted: this.theme.scrollInfo })}`;
+			return `  ${this.#search.render(avail, { muted: this.theme.scrollInfo, showRegexError: false })}`;
 		}
 		return this.theme.scrollInfo(truncateToWidth(this.#statusText(), avail, Ellipsis.Omit));
 	}
 
 	#statusText(): string {
-		const error = compileMenuRegex(this.#selection.query)?.error;
-		if (error) return `Invalid regex: ${error}`;
 		const pendingItem =
 			this.#selection.pendingKey === undefined
 				? undefined
 				: this.#selection.visibleItems.find(item => item.value === this.#selection.pendingKey);
-		const query = sanitizeSingleLine(this.#selection.query);
+		const query = sanitizeSingleLine(this.#search.value);
 		const custom = this.layout.statusText?.({
 			query,
 			selectedIndex: this.#selection.selectedIndex,
@@ -833,22 +961,26 @@ export class SelectList implements Component, MouseRoutable {
 			? (custom ?? "")
 			: (pendingItem?.confirmation ??
 					(query
-						? `  Search: ${query}${this.#search.focused ? " · Enter confirm · Esc clear" : " · / edit · Esc clear"}`
+						? t(this.#search.focused ? "tui.components.search.list_focused" : "tui.components.search.list_idle", {
+								query,
+							})
 						: this.#canEditSearch()
-							? this.#search.focused
-								? "  Search: type to narrow · Enter confirm · Esc clear"
-								: "  / search"
+							? t(
+									this.#search.focused
+										? "tui.components.search.list_empty_focused"
+										: "tui.components.search.list_empty_idle",
+								)
 							: ""));
 	}
 
-	#shouldRenderSearchStatus(): boolean {
+	#shouldRenderSearchStatus(visibleRows = this.#maxVisible): boolean {
 		const policy = this.layout.search ?? (this.layout.overflowSearch === false ? "never" : "overflow");
 		return (
 			this.#search.focused ||
 			this.#selection.pendingKey !== undefined ||
 			this.layout.statusText !== undefined ||
-			(policy !== "never" && this.#selection.query.length > 0) ||
-			(this.#canEditSearch() && this.#selection.items.length > this.#maxVisible)
+			(policy !== "never" && this.#search.value.length > 0) ||
+			(policy !== "never" && this.#selection.items.length > visibleRows)
 		);
 	}
 
@@ -858,6 +990,7 @@ export class SelectList implements Component, MouseRoutable {
 	}
 
 	#setFilter(filter: string, notify: boolean): void {
+		this.invalidate();
 		let changed: boolean;
 		if (filter.trim()) {
 			pushLoopPhase("ui.select-filter");
@@ -899,19 +1032,24 @@ export class SelectList implements Component, MouseRoutable {
 		};
 	}
 
+	#isBlocked(): boolean {
+		return this.#sourceState !== undefined || compileMenuRegex(this.#search.value)?.error !== undefined;
+	}
+
 	#activateSelected(): void {
+		if (this.#isBlocked()) return;
 		const activation = this.#selection.requestActivation();
 		if (activation.kind === "confirmed") this.onSelect?.(activation.item);
 	}
 
 	#notifySelectionChange(): void {
-		const selectedItem = this.#selection.selectedItem;
+		const selectedItem = this.getSelectedItem();
 		if (selectedItem && this.onSelectionChange) {
 			this.onSelectionChange(selectedItem);
 		}
 	}
 
 	getSelectedItem(): SelectItem | null {
-		return this.#selection.selectedItem ?? null;
+		return this.#isBlocked() ? null : (this.#selection.selectedItem ?? null);
 	}
 }

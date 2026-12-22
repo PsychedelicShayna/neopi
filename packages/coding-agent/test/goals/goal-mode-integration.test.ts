@@ -137,6 +137,30 @@ async function waitForMicrotasks(): Promise<void> {
 	await Promise.resolve();
 }
 
+async function armGoalCompletionInput(mode: InteractiveMode): Promise<{
+	nextTurn: Promise<SubmittedUserInput>;
+	submitNextTurn: NonNullable<InteractiveMode["onInputCallback"]>;
+}> {
+	const armed = Promise.withResolvers<NonNullable<InteractiveMode["onInputCallback"]>>();
+	// Goal exit awaits tool roster refresh before getUserInput installs its callback.
+	Object.defineProperty(mode, "onInputCallback", {
+		configurable: true,
+		enumerable: true,
+		set(callback: InteractiveMode["onInputCallback"]) {
+			Object.defineProperty(mode, "onInputCallback", { value: callback, writable: true });
+			if (callback) armed.resolve(callback);
+		},
+	});
+	const nextTurn = mode.getUserInput();
+	const submitNextTurn = await Promise.race([
+		armed.promise,
+		nextTurn.then(() => {
+			throw new Error("Input resolved before the test submitted the next turn");
+		}),
+	]);
+	return { nextTurn, submitNextTurn };
+}
+
 async function armInputWaiter(mode: InteractiveMode): Promise<{
 	inputPromise: Promise<void>;
 	getResolvedInput: () => SubmittedUserInput | undefined;
@@ -525,80 +549,6 @@ describe("InteractiveMode goal mode integration", () => {
 		await waiter.inputPromise;
 	});
 
-	it("waits for input rather than continuing an active goal with only blocked work", async () => {
-		await harness.mode.handleGoalModeCommand("Ship the release");
-		harness.session.setTodoPhases([
-			{
-				name: "Approval",
-				tasks: [
-					{ content: "Prepare the proposal", status: "completed" },
-					{ content: "Apply the approved change", status: "blocked", blocker: "Awaiting user approval" },
-				],
-			},
-		]);
-
-		vi.useFakeTimers();
-		const waiter = await armInputWaiter(harness.mode);
-		vi.advanceTimersByTime(800);
-		await waitForMicrotasks();
-		expect(waiter.getResolvedInput()).toBeUndefined();
-
-		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "Approved" }));
-		await waiter.inputPromise;
-	});
-
-	it("drops an armed continuation when work becomes blocked, then resumes after input", async () => {
-		await harness.mode.handleGoalModeCommand("Ship the release");
-		harness.session.setTodoPhases([
-			{ name: "Approval", tasks: [{ content: "Apply the change", status: "pending" }] },
-		]);
-
-		vi.useFakeTimers();
-		const waiter = await armInputWaiter(harness.mode);
-		harness.session.setTodoPhases([
-			{
-				name: "Approval",
-				tasks: [{ content: "Apply the change", status: "blocked", blocker: "Awaiting user approval" }],
-			},
-		]);
-		vi.advanceTimersByTime(800);
-		await waitForMicrotasks();
-		expect(waiter.getResolvedInput()).toBeUndefined();
-
-		const approval = harness.mode.startPendingSubmission({ text: "Approved" });
-		harness.mode.onInputCallback?.(approval);
-		await waiter.inputPromise;
-		harness.mode.finishPendingSubmission(approval);
-		harness.session.setTodoPhases([
-			{ name: "Approval", tasks: [{ content: "Apply the change", status: "pending" }] },
-		]);
-		const resumed = await armInputWaiter(harness.mode);
-		vi.advanceTimersByTime(800);
-		await waitForMicrotasks();
-		expect(resumed.getResolvedInput()?.customType).toBe("goal-continuation");
-		await resumed.inputPromise;
-	});
-
-	it("continues an active goal when actionable work remains alongside blocked work", async () => {
-		await harness.mode.handleGoalModeCommand("Ship the release");
-		harness.session.setTodoPhases([
-			{
-				name: "Release",
-				tasks: [
-					{ content: "Get approval", status: "blocked", blocker: "Awaiting user approval" },
-					{ content: "Run independent checks", status: "pending" },
-				],
-			},
-		]);
-
-		vi.useFakeTimers();
-		const waiter = await armInputWaiter(harness.mode);
-		vi.advanceTimersByTime(800);
-		await waitForMicrotasks();
-		expect(waiter.getResolvedInput()?.customType).toBe("goal-continuation");
-		await waiter.inputPromise;
-	});
-
 	it("stops repeated goal continuations when identical tool evidence adds no new signal", async () => {
 		vi.spyOn(vcs, "repo").mockReturnValue(null);
 		vi.spyOn(vcs, "git").mockReturnValue(null);
@@ -799,12 +749,7 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(harness.session.getGoalModeState()?.enabled).toBe(false);
 		expect(await toolNamesFor(harness)).not.toContain("goal");
 
-		const nextTurn = harness.mode.getUserInput();
-		// getUserInput observes mode === "exiting" and awaits #exitGoalMode before
-		// arming onInputCallback. Drain microtasks until that side-effect lands.
-		for (let i = 0; i < 100 && harness.session.getGoalModeState() !== undefined; i++) {
-			await Bun.sleep(0);
-		}
+		const { nextTurn, submitNextTurn } = await armGoalCompletionInput(harness.mode);
 		expect(harness.mode.goalModeEnabled).toBe(false);
 		expect(harness.mode.goalModePaused).toBe(false);
 		expect(harness.session.getGoalModeState()).toBeUndefined();
@@ -818,7 +763,58 @@ describe("InteractiveMode goal mode integration", () => {
 			}),
 		);
 
-		harness.mode.onInputCallback?.(harness.mode.startPendingSubmission({ text: "next turn" }));
+		submitNextTurn(harness.mode.startPendingSubmission({ text: "next turn" }));
 		await nextTurn;
 	});
+	const lateToolExitCases: Array<{
+		name: string;
+		exit: (mode: InteractiveMode, session: AgentSession, toolSession: ToolSession) => Promise<void>;
+	}> = [
+		{
+			name: "completing the goal",
+			exit: async (mode, session, toolSession) => {
+				const goalTool = (await createTools(toolSession, session.getActiveToolNames())).find(
+					tool => tool.name === "goal",
+				);
+				if (!goalTool) throw new Error("expected goal tool to be active");
+				await goalTool.execute("call-1", { op: "complete" });
+				const { nextTurn, submitNextTurn } = await armGoalCompletionInput(mode);
+				submitNextTurn(mode.startPendingSubmission({ text: "next turn" }));
+				await nextTurn;
+			},
+		},
+		{
+			name: "pausing the goal",
+			exit: async mode => {
+				vi.spyOn(mode, "showHookSelector").mockResolvedValue("Pause");
+				await mode.handleGoalModeCommand();
+			},
+		},
+		{
+			name: "dropping the goal",
+			exit: async mode => {
+				vi.spyOn(mode, "showHookSelector").mockResolvedValue("Drop");
+				vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+				await mode.handleGoalModeCommand();
+			},
+		},
+	];
+
+	for (const testCase of lateToolExitCases) {
+		it(`keeps a tool enabled after it registers when ${testCase.name}`, async () => {
+			await harness.mode.handleGoalModeCommand("Ship the release");
+			expect(await toolNamesFor(harness)).not.toContain("todo");
+
+			// A deferred extension registers and enables its tool after goal entry.
+			await harness.session.setActiveToolsByName([...harness.session.getEnabledToolNames(), "todo"]);
+			expect(await toolNamesFor(harness)).toContain("todo");
+			expect(await toolNamesFor(harness)).toContain("goal");
+
+			await testCase.exit(harness.mode, harness.session, harness.toolSession);
+
+			// Only `goal` goes away; the late tool stays enabled and dispatchable.
+			expect(await toolNamesFor(harness)).toContain("todo");
+			expect(await toolNamesFor(harness)).not.toContain("goal");
+		});
+	}
 });

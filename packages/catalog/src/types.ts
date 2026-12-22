@@ -18,11 +18,13 @@ export type KnownApi =
 	| "google-generative-ai"
 	| "google-gemini-cli"
 	| "google-vertex"
+	| "kiro-api"
 	| "ollama-chat"
 	| "cursor-agent"
 	| "factory-droid-agent"
 	| "gitlab-duo-agent"
 	| "devin-agent"
+	| "antigravity-acp"
 	| "apple-foundation-models";
 export type Api = KnownApi | (string & {});
 
@@ -53,7 +55,10 @@ export const RUNNER_APIS = [
 	"typesafe",
 	"openrouter-decisions",
 	"openai-decisions",
+	"google-decisions",
 	"workers-ai-systemone",
+	"liquid-systemone",
+	"nace-systemone",
 	"openai-images",
 	"openrouter-images",
 	"xai-tts",
@@ -63,6 +68,12 @@ export const RUNNER_APIS = [
 	"openrouter-video",
 	"openai-transcriptions",
 	"xai-stt",
+	"assemblyai-stt",
+	"assemblyai-tts",
+	"elevenlabs-stt",
+	"elevenlabs-tts",
+	"soniox-stt",
+	"soniox-tts",
 ] as const;
 /** Kind each single-purpose runner API serves; `local-inference` hosts several kinds. */
 export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "local-inference">, ModelKind> = {
@@ -70,7 +81,10 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	typesafe: "judge",
 	"openrouter-decisions": "judge",
 	"openai-decisions": "judge",
+	"google-decisions": "judge",
 	"workers-ai-systemone": "judge",
+	"liquid-systemone": "judge",
+	"nace-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
 	"xai-tts": "tts",
@@ -80,6 +94,12 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"openrouter-video": "video",
 	"openai-transcriptions": "stt",
 	"xai-stt": "stt",
+	"assemblyai-stt": "stt",
+	"assemblyai-tts": "tts",
+	"elevenlabs-stt": "stt",
+	"elevenlabs-tts": "tts",
+	"soniox-stt": "stt",
+	"soniox-tts": "tts",
 };
 
 const RUNNER_API_KIND_BY_API: ReadonlyMap<Api, ModelKind> = new Map(Object.entries(RUNNER_API_KINDS));
@@ -195,9 +215,9 @@ export interface ThinkingConfig {
 	requiresEffort?: boolean;
 	/**
 	 * The catalog has no evidence this model reasons (unclassified id, no
-	 * capability metadata). The ladder is offered for the user to opt into:
-	 * sessions leave thinking unset until the user picks an effort, and a
-	 * request without an effort goes out as non-reasoning (see
+	 * capability metadata). The provisional ladder follows the session/default
+	 * effort until live discovery verifies its controls. A request without an
+	 * effort goes out as non-reasoning (see
 	 * `withoutUnverifiedThinking`).
 	 */
 	unverified?: boolean;
@@ -268,6 +288,10 @@ export interface Usage {
 		/** Final committed ACU cost, when reported. */
 		acuCost?: number;
 	};
+	/** Billed speech quantities, priced by {@link ModelCost.speech} rather than token rates. */
+	speech?: SpeechUsage;
+	/** USD charge explicitly reported by the upstream, including a reported zero. */
+	billedUsd?: number;
 	cost: {
 		input: number;
 		output: number;
@@ -1312,11 +1336,19 @@ export interface DevinCompat {
 	supportsParallelToolCalls?: boolean;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/**
+	 * Smallest explicit `temperature` this wire accepts. Cascade rejects
+	 * `temperature: 0` with an opaque `invalid_argument` while any positive
+	 * value works, so callers that pin 0 for deterministic decoding (session
+	 * titles, memory extraction) would fail and silently fall back to another
+	 * model. Unset sends the caller's value through unchanged.
+	 */
+	temperatureFloor?: number;
 }
 
 /** Fully-resolved devin-agent compat view. */
-export type ResolvedDevinCompat = Required<Omit<DevinCompat, "supportsSamplingParams">> &
-	Pick<DevinCompat, "supportsSamplingParams">;
+export type ResolvedDevinCompat = Required<Omit<DevinCompat, "supportsSamplingParams" | "temperatureFloor">> &
+	Pick<DevinCompat, "supportsSamplingParams" | "temperatureFloor">;
 /**
  * Compatibility settings for the Google API family (google-generative-ai,
  * google-vertex, google-gemini-cli). Class-driven defaults come from the
@@ -1511,6 +1543,28 @@ export type ModelPromptCache = Partial<Record<"short" | "long", number>>;
 export interface ModelCost extends TokenCost {
 	longContext?: LongContextTokenCost;
 	timeBased?: TimeBasedCost;
+	/** Duration and character rates for speech models; added to the token cost when usage reports {@link Usage.speech}. */
+	speech?: SpeechUnitCost;
+}
+
+/** USD rates for speech models billed by audio duration or input characters instead of tokens. */
+export interface SpeechUnitCost {
+	/** USD per hour of input audio (speech-to-text). */
+	audioInputPerHour?: number;
+	/** USD per hour of generated audio (text-to-speech). */
+	audioOutputPerHour?: number;
+	/** USD per million input characters (text-to-speech). */
+	inputCharactersPerMillion?: number;
+}
+
+/** Speech quantities a provider bills; `undefined` means not reported, not zero. */
+export interface SpeechUsage {
+	/** Seconds of input audio transcribed. */
+	audioInputSeconds?: number;
+	/** Seconds of audio generated. */
+	audioOutputSeconds?: number;
+	/** Characters of input text synthesized. */
+	inputCharacters?: number;
 }
 
 /**
@@ -1575,10 +1629,51 @@ export interface AntigravityModelWireProfile {
 	/** Fixed `generationConfig.maxOutputTokens` the client always sends. */
 	maxOutputTokens?: number;
 	/** SKU thinking level; the native client sends it in preference to a budget. */
-	thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
+	thinkingLevel?: "LOW" | "MEDIUM" | "HIGH" | "xhigh";
 	/** SKU thinking budget (`-1` is dynamic), sent when no level is advertised. */
 	thinkingBudget?: number;
 }
+/** Request settings carried by a locally declared model variant. */
+export interface ModelVariantRequestOverrides {
+	/** Negative sampling values explicitly select the provider default. */
+	temperature?: number;
+	topP?: number;
+	topK?: number;
+	minP?: number;
+	presencePenalty?: number;
+	repetitionPenalty?: number;
+	hideThinkingSummary?: boolean;
+	textVerbosity?: "low" | "medium" | "high";
+	serviceTier?: "none" | "auto" | "default" | "flex" | "scale" | "priority" | "ultrafast";
+	thinkingBudgets?: Partial<Record<Effort, number>>;
+	thinkingLevel?: Effort | "off" | "auto";
+	cacheRetention?: "auto" | "none" | "short" | "long";
+}
+
+export interface ModelVariant {
+	/** Catalog identity used for dispatch and account selection. */
+	readonly baseModelId: string;
+	/** Sparse overrides for registered harness settings, keyed by dotted setting ID. */
+	readonly settings: Readonly<Record<string, unknown>>;
+	readonly request: Readonly<ModelVariantRequestOverrides>;
+}
+
+/**
+ * Explicit availability facts a provider catalog reported for one model.
+ * Absent fields are unknown: neither `available` nor `subscriptionIncluded`
+ * may be inferred from omission, price, or a failed catalog lookup.
+ */
+export interface ModelCatalogAvailability {
+	/** The catalog explicitly marks the model callable (`true`) or not callable (`false`). */
+	available?: boolean;
+	/** The catalog explicitly includes or excludes the model from subscription billing. */
+	subscriptionIncluded?: boolean;
+	/** Bounded, sanitized provider reason code for an explicit unavailability; display layers localize known codes. */
+	unavailableReason?: string;
+	/** Base URL of the catalog that reported these facts. */
+	baseUrl?: string;
+}
+
 // Model interface for the unified model system
 export interface Model<TApi extends Api = Api> {
 	/** Discovery supplied a text-only placeholder rather than reported input modalities. */
@@ -1590,6 +1685,8 @@ export interface Model<TApi extends Api = Api> {
 	/** Discovery conservatively disabled effort until optional facts establish reasoning support. */
 	discoveryMissingReasoningEffort?: boolean;
 	id: string;
+	/** User-declared selection identity with a separate, ordinary provider target. */
+	variant?: ModelVariant;
 	/** Role-specific runner capability; omitted for ordinary chat models. */
 	kind?: ModelKind;
 	/**
@@ -1640,6 +1737,8 @@ export interface Model<TApi extends Api = Api> {
 	 * everything local (selection, caching, usage attribution) keys on `id`.
 	 */
 	requestModelId?: string;
+	/** Exact selector from a NeoPi gateway catalog. Only the pi-native transport consumes it. */
+	gatewayModelId?: string;
 	/**
 	 * Fixed policy of a derived Codex catalog slug. Explicit slug policy wins
 	 * over ambient tier/context settings; the unsuffixed row retains legacy controls.
@@ -1828,6 +1927,8 @@ export interface Model<TApi extends Api = Api> {
 	 * publishes no per-model tier list.
 	 */
 	serviceTiers?: readonly string[];
+	/** Explicit availability facts reported by the provider catalog that supplied this row; absent means unknown. */
+	catalogAvailability?: ModelCatalogAvailability;
 	/** Preferred model to switch to when context promotion is triggered (model id or provider/id). */
 	contextPromotionTarget?: string;
 	/** Preferred model to use only for compaction (model id or provider/id); the active session model is unchanged. */
@@ -1918,6 +2019,7 @@ export interface Model<TApi extends Api = Api> {
 export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	Model<TApi>,
 	| "compat"
+	| "reasoning"
 	| "identity"
 	| "compatConfig"
 	| "requiresGlyphTokenization"
@@ -1927,6 +2029,8 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 	| "supportsAssistantPrefill"
 	| "supportsComputerUseConfig"
 > {
+	/** Authored capability: undefined means no evidence; false explicitly rules out reasoning. */
+	reasoning?: boolean;
 	/** Sparse compatibility overrides; resolved into `Model.compat` by `buildModel`. */
 	compat?: CompatConfigOf<TApi>;
 }

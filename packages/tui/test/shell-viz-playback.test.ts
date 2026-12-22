@@ -5,6 +5,8 @@ import { setChatTranscriptDisplayPreferences } from "@oh-my-pi/pi-tui/chat/displ
 import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { activeThemeSymbol } from "../src/theme/active-symbols";
+import type { Component, TUI } from "../src/tui";
 
 const context: DescribeContext = {
 	cols: 100,
@@ -51,7 +53,7 @@ function presentation(component: ToolExecutionComponent): ShellVizPresentation {
 	return value;
 }
 
-function tool(trace: ShellTrace, pending = false): ToolExecutionComponent {
+function tool(trace: ShellTrace, pending = false, showOverlay?: TUI["showOverlay"]): ToolExecutionComponent {
 	const component = new ToolExecutionComponent(
 		"bash",
 		{ command: trace.script },
@@ -61,6 +63,7 @@ function tool(trace: ShellTrace, pending = false): ToolExecutionComponent {
 			requestRender() {},
 			requestComponentRender() {},
 			resetDisplay() {},
+			showOverlay,
 		},
 	);
 	components.push(component);
@@ -126,6 +129,27 @@ describe("bash visualization playback", () => {
 		} finally {
 			setChatTranscriptDisplayPreferences({ shellVisualization: true });
 		}
+	});
+
+	it("opens a silver-marked native shell inspector through the existing inspect action", () => {
+		let inspector: Component | undefined;
+		const component = tool(completedTrace(), false, overlay => {
+			inspector = overlay;
+			return { hide() {}, setHidden() {}, isHidden: () => false };
+		});
+
+		component.handleNativeEvent({ type: "action", key: "input", act: "shell-viz", value: "inspect", mods: [] });
+
+		const page = inspector?.describe?.(context);
+		const [heading, shell] = page?.c ?? [];
+		if (!heading || !("k" in heading) || heading.k !== "text") throw new Error("Expected a visible native title");
+		expect(heading.p?.spans).toContainEqual({
+			t: ` ${activeThemeSymbol("provenance.star")}`,
+			s: "provenanceSilver",
+		});
+		if (!shell || !("k" in shell) || shell.k !== "shell") throw new Error("Expected native shell contents");
+		expect(shell.p).toMatchObject({ inspector: true, lang: "bash", replayEpoch: 0, liveOrigin: false });
+		expect(shell.p?.presentation).toBe(presentation(component));
 	});
 
 	it("renders a saved trace the engine cannot restore as plain command and output", () => {

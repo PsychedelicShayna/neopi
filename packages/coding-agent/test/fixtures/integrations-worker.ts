@@ -8,13 +8,12 @@ import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-
 import { MCPManager } from "../../src/mcp/manager";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
+import type { SessionDefinitionsRoot } from "../../src/task/session-definitions";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
-import { authService } from "../../src/thread/services/auth";
-import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
-import { settingsThreadService } from "../../src/thread/services/settings";
+import { INTEGRATIONS_WORKER_SERVICES } from "./integrations-worker-services";
 
 /** Outcome of one tool call made from the worker. */
 export interface ToolCallOutcome {
@@ -51,7 +50,6 @@ export interface IntegrationsProbe {
 	/** Read bridged executor options synchronously, as the child does. */
 	readOptions(options: ExecutorOptions): Promise<{
 		roots: unknown;
-		suffix: string | undefined;
 		localRoot: string;
 		approvalTargets: readonly string[] | undefined;
 	}>;
@@ -59,6 +57,10 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	/** Keep a main-side Session definitions provider, as a child revived in this worker does. */
+	holdDefinitionsRoot(provider: () => SessionDefinitionsRoot): Promise<void>;
+	/** Read the held provider synchronously now, as the child's discovery does. */
+	readHeldDefinitionsRoot(): Promise<{ owner: string; dir: string | null }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -115,6 +117,7 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
+	let heldDefinitionsRoot: (() => SessionDefinitionsRoot) | undefined;
 	return {
 		mcpGlobal: async () => {
 			const manager = MCPManager.instance();
@@ -187,7 +190,6 @@ function buildProbe(): IntegrationsProbe {
 		},
 		readOptions: async options => ({
 			roots: options.extensionRoots?.(),
-			suffix: options.preparedSession?.promptSuffix("model-x"),
 			localRoot: options.localProtocolOptions ? resolveLocalRoot(options.localProtocolOptions) : "",
 			approvalTargets: options.customTools?.[0]?.approvalCacheTargets?.({ path: "a.txt" }),
 		}),
@@ -198,6 +200,14 @@ function buildProbe(): IntegrationsProbe {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
 			};
+		},
+		holdDefinitionsRoot: async provider => {
+			heldDefinitionsRoot = provider;
+		},
+		readHeldDefinitionsRoot: async () => {
+			if (!heldDefinitionsRoot) throw new Error("no Session definitions provider held");
+			const { owner, dir } = heldDefinitionsRoot();
+			return { owner, dir };
 		},
 	};
 }
@@ -218,11 +228,10 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "integrations-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
-	const services = [settingsThreadService, authService, integrationsThreadService];
-	for (const service of services) service.installWorker?.(link);
+	for (const service of INTEGRATIONS_WORKER_SERVICES) service.installWorker?.(link);
 	link.handle("ping", nonce => nonce);
 	link.handle("boot", async globals => {
-		for (const service of services) await service.boot?.(globals[service.name], link);
+		for (const service of INTEGRATIONS_WORKER_SERVICES) await service.boot?.(globals[service.name], link);
 		const test = globals.test;
 		if (!isTestGlobals(test)) throw new Error("integrations fixture: missing test globals");
 		await test.ready(buildProbe());

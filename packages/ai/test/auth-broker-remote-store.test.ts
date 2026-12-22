@@ -13,6 +13,8 @@ import {
 	type SnapshotResponse,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { decodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import { removeWithRetries } from "../../utils/src/temp";
 import { withEnv } from "./helpers";
 
@@ -481,6 +483,49 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		expect(remote.snapshot.credentials[0]?.identityKey).toBe(allowed.identityKey);
 	});
 
+	test("shows tagged usage for visible NanoGPT API keys without admitting unattributed reports", async () => {
+		await storage!.credentials.upsert("nanogpt", { type: "api_key", key: "fixture-nanogpt-key" });
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await client.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected initial snapshot");
+		const entry = initialResult.snapshot.credentials.find(row => row.provider === "nanogpt");
+		const oauth = initialResult.snapshot.credentials.find(row => row.provider === "anthropic");
+		if (!oauth?.identityKey || oauth.credential.type !== "oauth") throw new Error("expected OAuth row");
+		if (!entry) throw new Error("expected API-key row");
+		const base = { provider: "nanogpt", fetchedAt: Date.now(), limits: [] };
+		const visible = { ...base, metadata: { credentialId: entry.id, paidSpendAllowed: false } };
+		const matchingOAuth = {
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits: [],
+			metadata: { email: oauth.credential.email, accountId: oauth.credential.accountId, credentialId: entry.id },
+		};
+		const mock = vi.spyOn(client, "fetchUsage").mockResolvedValue({
+			generatedAt: Date.now(),
+			reports: [
+				visible,
+				{ ...base, metadata: { credentialId: -1 } },
+				base,
+				matchingOAuth,
+				{ ...matchingOAuth, metadata: { email: "outside-pool@example.test", credentialId: oauth.id } },
+			],
+		});
+		try {
+			remote = new RemoteAuthCredentialStore({
+				client,
+				initialSnapshot: initialResult.snapshot,
+				streamSnapshots: false,
+				accountPool: new Map([
+					["nanogpt", new Set<string>()],
+					["anthropic", new Set([oauth.identityKey])],
+				]),
+			});
+			expect(await remote.fetchUsageReports()).toEqual([visible, matchingOAuth]);
+		} finally {
+			mock.mockRestore();
+		}
+	});
+
 	test("treats a missing provider as unrestricted and an empty provider pool as OAuth-disabled", async () => {
 		await storage!.credentials.upsert("openai-codex", mintOAuthCredential("codex", Date.now() + 120_000));
 		const client = new AuthBrokerClient({ url: handle!.url, token });
@@ -495,6 +540,40 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 
 		expect(remote.listAuthCredentials("anthropic")).toEqual([]);
 		expect(remote.listAuthCredentials("openai-codex")).toHaveLength(1);
+	});
+
+	test("a broker-refreshed Kiro login keeps the routing fields its API key needs", async () => {
+		const kiro = getProviderDefinition("kiro")!;
+		vi.spyOn(kiro, "refreshToken").mockImplementation(async current => ({
+			...current,
+			access: "access-fresh",
+			expires: Date.now() + 3_600_000,
+		}));
+		await storage!.credentials.upsert("kiro", {
+			type: "oauth",
+			access: "access-stale",
+			refresh: "refresh-kiro",
+			expires: Date.now() - 1_000,
+			region: "us-east-1",
+			accountId: "login-a",
+		});
+		remote = new RemoteAuthCredentialStore({ client: new AuthBrokerClient({ url: handle!.url, token }) });
+		await waitUntil(() => remote!.snapshot.credentials.some(entry => entry.provider === "kiro"));
+		const clientStorage = new AuthStorage(remote);
+		try {
+			await clientStorage.credentials.reload();
+			// `accessAll` refreshes the expired row in `tryOAuth`, without the key-selection preflight.
+			const [access] = await clientStorage.oauth.accessAll("kiro");
+			expect(access).toMatchObject({ ok: true, accessToken: "access-fresh", accountId: "login-a" });
+			const apiKey = await clientStorage.keys.get("kiro", "kiro-session");
+			expect(decodeKiroCredential(apiKey ?? "", {})).toMatchObject({
+				token: "access-fresh",
+				region: "us-east-1",
+				loginId: "login-a",
+			});
+		} finally {
+			clientStorage.close();
+		}
 	});
 
 	test("an allow-list pool hides unlisted providers and API keys over snapshots and SSE", async () => {

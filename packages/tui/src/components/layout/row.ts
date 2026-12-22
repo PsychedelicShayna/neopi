@@ -2,7 +2,7 @@ import type { MouseRoutable, SgrMouseEvent } from "../../mouse";
 import { col, row } from "../../native/describe";
 import type { DescribeContext, NativeNode } from "../../native/node";
 import type { Component } from "../../tui";
-import { padding, visibleWidth } from "../../utils";
+import { getWidthConfigEpoch, padding, visibleWidth } from "../../utils";
 import {
 	allocateLayoutSpace,
 	equalLayoutInsets,
@@ -57,12 +57,16 @@ export interface RowHit {
 
 interface RowMemo {
 	width: number;
+	/** Width configuration (e.g. Hangul jamo width) the result was measured under. */
+	widthEpoch: number;
 	height: number | undefined;
 	prefix: string;
 	gap: string;
 	suffix: string;
 	widths: readonly number[];
 	lines: readonly (readonly string[])[];
+	/** Slot contents each result line showed, `childCount` per line. */
+	contents: readonly string[];
 	result: readonly string[];
 }
 
@@ -278,43 +282,85 @@ export class Row implements Component, MouseRoutable {
 		});
 
 		const memo = this.#memo;
-		if (
-			memo &&
+		const widthEpoch = getWidthConfigEpoch();
+		const sameFrame =
+			memo !== undefined &&
 			memo.width === width &&
+			memo.widthEpoch === widthEpoch &&
 			memo.height === this.#height &&
 			memo.prefix === prefix &&
 			memo.gap === gap &&
 			memo.suffix === suffix &&
 			memo.widths.length === widths.length &&
-			memo.widths.every((value, index) => value === widths[index]) &&
+			memo.widths.every((value, index) => value === widths[index]);
+		if (
+			sameFrame &&
 			memo.lines.length === childLines.length &&
 			memo.lines.every((lines, index) => lines === childLines[index])
 		) {
 			return memo.result;
 		}
 
+		// Within an unchanged frame a row line is a pure function of the child
+		// lines it shows, so lines whose slot contents all match the last render
+		// (the static pane beside a streaming one) reuse that render's output.
+		const childCount = this.#children.length;
+		const previous = sameFrame ? memo : undefined;
+		const contents: string[] = [];
+		const suffixWidth = visibleWidth(suffix);
 		const result: string[] = [];
 		for (let line = 0; line < rowHeight; line++) {
-			let rendered = prefix;
-			for (let index = 0; index < this.#children.length; index++) {
+			const base = line * childCount;
+			let unchanged = previous !== undefined && base + childCount <= previous.contents.length;
+			for (let index = 0; index < childCount; index++) {
 				const child = this.#children[index]!;
 				const inset = insets[index]!;
-				const slotWidth = widths[index] ?? 0;
-				const contentWidth = Math.max(0, slotWidth - inset.left - inset.right);
 				const lines = childLines[index]!;
 				const viewportHeight = Math.max(0, rowHeight - inset.top - inset.bottom);
 				const visibleHeight = Math.min(viewportHeight, lines.length);
 				const offset = layoutAlignmentOffset(viewportHeight - visibleHeight, child.align ?? this.#align);
 				const childLine = line - inset.top - offset;
 				const content = childLine >= 0 && childLine < visibleHeight ? (lines[childLine] ?? "") : "";
-				rendered += padding(inset.left) + fitLayoutLine(content, contentWidth) + padding(inset.right);
-				if (index + 1 < this.#children.length) rendered += gap;
+				contents.push(content);
+				if (unchanged && previous?.contents[base + index] !== content) unchanged = false;
 			}
-			const currentWidth = visibleWidth(rendered) + visibleWidth(suffix);
-			rendered += padding(Math.max(0, width - currentWidth)) + suffix;
+			const reused = unchanged ? previous?.result[line] : undefined;
+			if (reused !== undefined) {
+				result.push(reused);
+				continue;
+			}
+			let rendered = prefix;
+			for (let index = 0; index < childCount; index++) {
+				const inset = insets[index]!;
+				const contentWidth = Math.max(0, (widths[index] ?? 0) - inset.left - inset.right);
+				rendered +=
+					padding(inset.left) + fitLayoutLine(contents[base + index]!, contentWidth) + padding(inset.right);
+				if (index + 1 < childCount) rendered += gap;
+			}
+			// Graphemes can merge across slot seams (VS16, ZWJ, U+20E3), so the row
+			// width is always measured on the joined string, never summed from slots.
+			// Fitted slots usually fill the row exactly; without a suffix that one
+			// measurement already proves the final fit would return `rendered`.
+			const renderedWidth = visibleWidth(rendered);
+			if (suffix === "" && renderedWidth === width) {
+				result.push(rendered);
+				continue;
+			}
+			rendered += padding(Math.max(0, width - renderedWidth - suffixWidth)) + suffix;
 			result.push(fitLayoutLine(rendered, width));
 		}
-		this.#memo = { width, height: this.#height, prefix, gap, suffix, widths, lines: childLines, result };
+		this.#memo = {
+			width,
+			widthEpoch,
+			height: this.#height,
+			prefix,
+			gap,
+			suffix,
+			widths,
+			lines: childLines,
+			contents,
+			result,
+		};
 		return result;
 	}
 }

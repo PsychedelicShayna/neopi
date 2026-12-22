@@ -1,0 +1,29 @@
+name: "Hash native addon build inputs"
+description: >
+   The one definition of "same native sources": a hash of every native build
+   input (toolchain and build settings plus crates/** and BUILD.bazel). Push
+   runs key each target's addon on it (native-addon), and PRs look up the
+   linux-x64 pair main saved for it (native_addons in ci.yml), so it must stay
+   identical on every event. The addon build recipe itself is not hashed: bump
+   the `v1` in the consumers' keys when it changes.
+
+outputs:
+   hash:
+      description: Hash of every native build input
+      value: ${{ steps.hash.outputs.hash }}
+
+runs:
+   using: composite
+   steps:
+      - name: Hash native build inputs
+        id: hash
+        shell: bash
+        env:
+           NATIVE_INPUTS_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', 'MODULE.bazel', 'MODULE.bazel.lock', 'rust-toolchain.toml', 'rustfmt.toml', '.bazelrc', '.bazelignore', '.bazelversion', 'bazel/**', 'crates/**', 'BUILD.bazel') }}
+        run: |
+           set -euo pipefail
+           if [ -z "$NATIVE_INPUTS_HASH" ]; then
+             echo "::error::No native build inputs found to hash; is the repository checked out?"
+             exit 1
+           fi
+           echo "hash=$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"

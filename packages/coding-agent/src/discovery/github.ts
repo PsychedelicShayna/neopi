@@ -16,7 +16,7 @@
  * - skills: <name>/SKILL.md in .github/skills/ (GitHub Agent Skills layout)
  */
 import * as path from "node:path";
-import { parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { parseFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { isUserSourceEnabled, registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
 import { readFile } from "../capability/fs";
@@ -139,7 +139,7 @@ function transformInstruction(name: string, content: string, filePath: string, s
 		return null;
 	}
 
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	const { frontmatter, body } = parseFrontmatterFile(filePath, content, { source: filePath });
 
 	// Extract applyTo glob pattern from frontmatter
 	const applyTo = typeof frontmatter.applyTo === "string" ? frontmatter.applyTo : undefined;
@@ -200,7 +200,7 @@ function transformInstructionRule(
 		return null;
 	}
 
-	const { frontmatter } = parseFrontmatter(content, { source: filePath });
+	const { frontmatter } = parseFrontmatterFile(filePath, content, { source: filePath });
 	const applyToGlobs = normalizeApplyToGlobs(frontmatter.applyTo);
 	if (!applyToGlobs) {
 		warnings.push(`Missing applyTo in ${filePath}; loaded without GitHub glob scoping.`);
@@ -256,7 +256,7 @@ function transformPrompt(name: string, content: string, filePath: string, source
 	// Prompt files are `*.prompt.md`; ignore other markdown that may share the dir.
 	if (!name.endsWith(".prompt.md")) return null;
 
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	const { frontmatter, body } = parseFrontmatterFile(filePath, content, { source: filePath });
 	const promptName =
 		typeof frontmatter.name === "string" && frontmatter.name ? frontmatter.name : path.basename(name, ".prompt.md");
 

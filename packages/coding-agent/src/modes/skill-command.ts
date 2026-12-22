@@ -50,6 +50,12 @@ interface InvokeSkillCommandOptions {
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
 	followUps?: string[];
+	/** Without `queueOnly`: reserved entry id for the skill prompt's message. */
+	entryId?: string;
+	/** Without `queueOnly`: reserved entry ids for `followUps`, by index. */
+	followUpEntryIds?: string[];
+	/** Without `queueOnly`: called once the session admits the skill prompt (see `PromptOptions.onPromptAdmitted`). */
+	onPromptAdmitted?: () => void;
 }
 
 /** Built custom-message payload and delivery options for a `/skill:` command. */
@@ -110,7 +116,13 @@ export async function invokeSkillCommandFromText(
 		}
 		const promptOptions = options?.queueOnly
 			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			: {
+					...built.options,
+					followUps: options?.followUps,
+					entryId: options?.entryId,
+					followUpEntryIds: options?.followUpEntryIds,
+					onPromptAdmitted: options?.onPromptAdmitted,
+				};
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

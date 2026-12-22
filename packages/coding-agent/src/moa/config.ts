@@ -200,8 +200,8 @@ function parseMember(raw: unknown, where: string, warnings: string[]): MixtureMe
 		if (render) member.render = render;
 		return member;
 	}
-	if (raw.kind !== undefined && raw.kind !== "model") {
-		warnings.push(`${at}: kind must be model or verdict — member dropped`);
+	if (raw.kind !== undefined && raw.kind !== "model" && raw.kind !== "agent") {
+		warnings.push(`${at}: kind must be model, agent, or verdict — member dropped`);
 		return undefined;
 	}
 	const model = stringField(raw.model)?.trim();
@@ -210,6 +210,7 @@ function parseMember(raw: unknown, where: string, warnings: string[]): MixtureMe
 		return undefined;
 	}
 	const member: MixtureMember = { id, model };
+	if (raw.kind === "agent") member.kind = "agent";
 	if (description) member.description = description;
 	if (show) member.show = show;
 	const role = stringField(raw.role)?.trim();

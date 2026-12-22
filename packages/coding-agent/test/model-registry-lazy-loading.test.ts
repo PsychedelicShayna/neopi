@@ -5,6 +5,11 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	cfgModelFactsEnabled,
+	cfgModelFactsOverrides,
+	cfgModelFactsSources,
+} from "@oh-my-pi/pi-coding-agent/config/model-facts";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -134,6 +139,150 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(registry.find(provider, "second")).toBe(second[0]);
 	});
 
+	test("multi-provider snapshots share rows with find after a modifier-gated refresh", async () => {
+		const tempDir = TempDir.createSync("@model-registry-multi-snapshot-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
+		const definition = (id: string) => ({
+			id,
+			name: id,
+			reasoning: false,
+			input: ["text"] as ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		});
+		// A registered modifier without an OAuth login cannot run, so scoped lookups stay cached.
+		registry.registerProvider("gated-fixture", {
+			api: "openai-completions",
+			baseUrl: "https://example.invalid/v1",
+			apiKey: "test-key",
+			models: [definition("gated")],
+			oauth: {
+				name: "Gated",
+				login: async () => ({ access: "a", refresh: "r", expires: Date.now() + 60_000 }),
+				refreshToken: async credentials => credentials,
+				getApiKey: credentials => credentials.access,
+				modifyModels: models => models,
+			},
+		});
+		for (const provider of ["static-a", "static-b"]) {
+			registry.registerProvider(provider, {
+				api: "openai-completions",
+				baseUrl: "https://example.invalid/v1",
+				apiKey: "test-key",
+				models: [definition(`${provider}-model`)],
+			});
+		}
+		const providers = new Set(["static-a", "static-b"]);
+		const warm = registry.getAvailableForProviders(providers, "all");
+		expect(warm.map(model => model.id)).toEqual(["static-a-model", "static-b-model"]);
+		expect(registry.getAvailableForProviders(providers, "all")[0]).toBe(warm[0]);
+
+		// Unchanged models.yml with a registered modifier drops interned rows and provider snapshots.
+		await registry.refreshProvider("static-a", "offline");
+		const found = registry.find("static-a", "static-a-model");
+		expect(found).toBeDefined();
+		const after = registry.getAvailableForProviders(providers, "all");
+		expect(after.find(model => model.provider === "static-a")).toBe(found);
+		expect(after.find(model => model.provider === "static-b")).toBe(registry.find("static-b", "static-b-model"));
+	});
+
+	test("multi-provider snapshots follow a provider's re-registration", async () => {
+		const tempDir = TempDir.createSync("@model-registry-multi-reregister-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
+		const register = (provider: string, id: string) =>
+			registry.registerProvider(provider, {
+				api: "openai-completions",
+				baseUrl: "https://example.invalid/v1",
+				apiKey: "test-key",
+				models: [
+					{
+						id,
+						name: id,
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 8192,
+						maxTokens: 1024,
+					},
+				],
+			});
+		register("multi-a", "a-first");
+		register("multi-b", "b-first");
+		const providers = new Set(["multi-a", "multi-b"]);
+		expect(registry.getAvailableForProviders(providers).map(model => model.id)).toEqual(["a-first", "b-first"]);
+		register("multi-b", "b-second");
+		const after = registry.getAvailableForProviders(providers);
+		expect(after.map(model => model.id)).toEqual(["a-first", "b-second"]);
+		expect(registry.find("multi-b", "b-second")).toBe(after[1]);
+		expect(registry.getAvailableForProviders(new Set(["multi-missing", "other-missing"]))).toEqual([]);
+	});
+
+	test("multi-provider lookups reflect live model fact edits, including override-only rows", async () => {
+		const tempDir = TempDir.createSync("@model-registry-multi-facts-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const settings = Settings.isolated();
+		cfgModelFactsSources.set(settings, []);
+		const configPath = tempDir.join("models.yml");
+		const baseUrl = "https://empty.invalid/v1";
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				providers: {
+					"empty-discovery": {
+						api: "openai-completions",
+						baseUrl,
+						auth: "none",
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, configPath, { settings, cacheDbPath: tempDir.join("models.db") });
+		const providers = new Set(["anthropic", "openai", "empty-discovery"]);
+		const available = () => registry.getAvailableForProviders(providers, "all");
+		const original = available().find(model => model.provider === "openai");
+		if (!original) throw new Error("Expected the authenticated OpenAI fixture");
+		const id = "override-only-fixture";
+		cfgModelFactsEnabled.set(settings, true);
+		cfgModelFactsOverrides.set(settings, { [`openai/${original.id}`]: { contextWindow: 12_345 } });
+		const revised = available();
+		expect(revised.find(model => model.provider === "openai" && model.id === original.id)?.contextWindow).toBe(
+			12_345,
+		);
+		expect(revised.some(model => model.id === id)).toBe(false);
+		cfgModelFactsOverrides.set(settings, {
+			[`openai/${id}`]: { contextWindow: 54_321 },
+			"empty-discovery/manual": { contextWindow: 32_768 },
+		});
+		const added = available();
+		expect(added.find(model => model.id === id)).toMatchObject({ provider: "openai", contextWindow: 54_321 });
+		expect(added.find(model => model.provider === "empty-discovery")).toMatchObject({
+			id: "manual",
+			baseUrl,
+			contextWindow: 32_768,
+		});
+		expect(added.find(model => model.provider === "openai" && model.id === original.id)?.contextWindow).toBe(
+			original.contextWindow,
+		);
+		cfgModelFactsEnabled.set(settings, false);
+		expect(available().some(model => model.id === id || model.provider === "empty-discovery")).toBe(false);
+	});
+
 	test("policy refresh invalidates scoped catalogs after models config edits", async () => {
 		const tempDir = TempDir.createSync("@model-registry-scoped-refresh-");
 		tempDirs.push(tempDir);
@@ -164,6 +313,48 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(after.contextWindow).toBe(16384);
 		expect(after).not.toBe(before);
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
+	});
+
+	test("missing config stays current while creation, deletion and policy changes invalidate catalogs", async () => {
+		const tempDir = TempDir.createSync("@model-registry-missing-config-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const configPath = path.join(tempDir.path(), "models.yml");
+		const localSettings = Settings.isolated();
+		const registry = new ModelRegistry(authStorage, configPath, { settings: localSettings });
+		const providers = new Set(["anthropic"]);
+		const initial = registry.getAvailableForProviders(providers)[0];
+		if (!initial) throw new Error("Expected the authenticated bundled Anthropic fixture");
+		expect(await registry.refreshIfStale()).toBe(false);
+
+		cfgDisabledProviders.override(localSettings, ["anthropic"]);
+		await registry.reapplyModelPolicies();
+		expect(registry.getAvailableForProviders(providers)).toEqual([]);
+		cfgDisabledProviders.override(localSettings, []);
+		await registry.reapplyModelPolicies();
+		expect(registry.getAvailableForProviders(providers).some(model => model.id === initial.id)).toBe(true);
+
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				providers: {
+					"created-fixture": {
+						api: "openai-completions",
+						apiKey: "test-key",
+						baseUrl: "https://example.invalid/v1",
+						models: [{ id: "created-model", name: "Created", contextWindow: 8192, maxTokens: 1024 }],
+					},
+				},
+			}),
+		);
+		expect(await registry.refreshIfStale()).toBe(true);
+		expect(registry.find("created-fixture", "created-model")?.name).toBe("Created");
+		await Bun.file(configPath).delete();
+		expect(await registry.refreshIfStale()).toBe(true);
+		expect(registry.find("created-fixture", "created-model")).toBeUndefined();
+		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
 	test("query order preserves ordering, snapshots, and model identity", async () => {

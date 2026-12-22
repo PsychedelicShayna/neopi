@@ -25,26 +25,37 @@ test("model listing exposes one provider-qualified route per upstream model", as
 		expect(response.status).toBe(200);
 		expect(await response.json()).toEqual({
 			object: "list",
+			pi_catalog: 1,
 			data: [
 				{
 					id: "anthropic/shared-model",
 					object: "model",
 					owned_by: "anthropic",
+					model_id: "shared-model",
 					api: "mock",
 					display_name: "shared-model",
 					context_length: 200_000,
 					max_output_tokens: 32_768,
 					input_modalities: ["text"],
+					reasoning: false,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					pricing_status: "unknown",
+					price_disposition: "unknown",
 				},
 				{
 					id: "devin/shared-model",
 					object: "model",
 					owned_by: "devin",
+					model_id: "shared-model",
 					api: "mock",
 					display_name: "shared-model",
 					context_length: 200_000,
 					max_output_tokens: 32_768,
 					input_modalities: ["text"],
+					reasoning: false,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					pricing_status: "unknown",
+					price_disposition: "unknown",
 				},
 			],
 		});

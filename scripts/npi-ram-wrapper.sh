@@ -24,6 +24,97 @@ if [[ ! -x "$REAL_NPI" ]]; then
 	printf 'npi: portable executable is missing or not executable: %s\n' "$REAL_NPI" >&2
 	exit 127
 fi
+
+# On a full-system boot, the executable and every profile path are already
+# in RAM. Do not nest the legacy per-profile copy/sync protocol.
+if [[ -e /run/npi/ram-root ]]; then
+	# Refuse before entering Bun/native code on pre-x86-64-v2 CPUs.
+	cpu_flags="$(awk -F ': ' '/^flags[[:space:]]*:/ { print $2; exit }' /proc/cpuinfo)"
+	missing_isa=""
+	for feature in cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2; do
+		case " $cpu_flags " in
+			*" $feature "*) ;;
+			*) missing_isa="$missing_isa $feature" ;;
+		esac
+	done
+	if [[ -n "$missing_isa" ]]; then
+		printf 'npi: this portable binary requires x86-64-v2; missing CPU features:%s. Recovery tools remain available.\n' "$missing_isa" >&2
+		exit 78
+	fi
+	umask 077
+	case "$SYNC_POLICY" in ask | always | never) ;; *)
+		printf 'npi: NPI_RAM_SYNC must be ask, always, or never\n' >&2
+		exit 2 ;;
+	esac
+	runtime="${XDG_RUNTIME_DIR:-/dev/shm/npi-${UID}}"
+	mkdir -p -- "$runtime"
+	exec 9>"$runtime/npi-system-session.lock"
+	if ! flock -n 9; then
+		printf 'npi: another portable NPI session is active; exit it before saving shared state\n' >&2
+		exit 75
+	fi
+	if [[ -t 0 && -t 1 && -z "${TMUX:-}" && -z "${NPI_TMUX_BOOTSTRAPPED:-}" ]]; then
+		flock -u 9
+		exec 9>&-
+		env_file="$runtime/.npi-tmux-env-$$"
+		export -p >"$env_file"
+		set +e
+		tmux new-session -s "npi-${UID}-$$" -- env NPI_TMUX_BOOTSTRAPPED=1 NPI_TMUX_ENV_FILE="$env_file" "$0" "$@"
+		result=$?
+		set -e
+		rm -f -- "$env_file"
+		exit "$result"
+	fi
+	# A service owns every subprocess, including detached kernels/workers.
+	# systemd kills remaining descendants when its main process exits, before
+	# --wait returns. The wrapper/tmux terminal is outside that service.
+	session_unit="npi-portable-${UID}-$$"
+	env_file="$runtime/.npi-session-env-$$"
+	export -p >"$env_file"
+	io=--pipe
+	if [[ -t 0 && -t 1 ]]; then io=--pty; fi
+	set +e
+	systemd-run --user --wait --quiet "$io" --collect --service-type=exec --expand-environment=no \
+		--unit="$session_unit" --property=KillMode=control-group \
+		--working-directory="$PWD" /bin/bash -c \
+		'source "$1"; shift; exec "$@"' npi-session "$env_file" "$REAL_NPI" "$@"
+	result=$?
+	systemctl --user stop "$session_unit.service" 2>/dev/null
+	stop_result=$?
+	set -e
+	rm -f -- "$env_file"
+	if [[ "$stop_result" -ne 0 ]] && systemctl --user is-active --quiet "$session_unit.service"; then
+		printf 'npi: session writers could not be stopped; refusing save, RAM state retained\n' >&2
+		exit 75
+	fi
+	answer=""
+	case "$SYNC_POLICY" in
+		always) answer=save ;;
+		ask)
+			if [[ -t 0 && -t 1 ]]; then
+				printf '\nSave whole RAM root (other applications are only crash-consistent)? [s/N = leave volatile; d = discard and reboot] ' >/dev/tty
+				IFS= read -r answer </dev/tty || answer=""
+			fi ;;
+	esac
+	case "$answer" in
+		s | S | save)
+			if ! sudo /usr/local/bin/npi-system save; then
+				printf 'npi: save was not confirmed; live state remains in RAM\n' >&2
+				if [[ -t 0 && -t 1 ]]; then
+					printf 'Leaving a recovery shell open; retry with sudo npi-system save.\n' >&2
+					flock -u 9
+					exec 9>&-
+					exec /bin/bash -i
+				fi
+				exit 75
+			fi ;;
+		d | D)
+			sudo /usr/local/bin/npi-system discard-and-reboot ;;
+		*)
+			printf 'npi: not saved; changes remain in RAM until reboot (not discarded yet)\n' >&2 ;;
+	esac
+	exit "$result"
+fi
 if [[ ! -r "$FILTER_FILE" ]]; then
 	printf 'npi: RAM filter is missing or unreadable: %s\n' "$FILTER_FILE" >&2
 	exit 78

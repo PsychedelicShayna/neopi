@@ -6,6 +6,7 @@ import {
 	openAIErrorResponse,
 	resolvePromptCacheKey,
 } from "../auth-gateway/http";
+import { publicStopDetails, safetyStop, terminalRefusalText } from "../utils/provider-stop-details";
 /**
  * Parsed inbound OpenAI chat-completions request, ready to feed into pi-ai
  * `stream(model, context, options)`.
@@ -78,11 +79,12 @@ function rejectUnsupportedExplicitPromptCacheFields(body: unknown): void {
 // ---------------------------------------------------------------------------
 
 export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
-	// Header capture is centralized in `auth-gateway/server.ts` (allow-listed
-	// headers like openai-organization/openai-project/openai-beta/x-stainless-*
-	// land on `options.headers` automatically). We consult `headers` here too
-	// for `resolvePromptCacheKey` to pull a cache identity out of inbound
-	// vendor-neutral headers when the body doesn't carry one.
+	// The gateway forwards allow-listed request headers (openai-organization,
+	// openai-project, openai-beta, x-stainless-*, …) itself, for the gateway
+	// token only (`applyCallerTrust` in `auth-gateway/caller-options.ts`). We
+	// consult `headers` here for `resolvePromptCacheKey` to pull a cache
+	// identity out of inbound vendor-neutral headers when the body doesn't
+	// carry one.
 	rejectUnsupportedExplicitPromptCacheFields(body);
 	const request =
 		typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
@@ -439,14 +441,14 @@ function normalizeToolChoice(value: OpenAIChatToolChoice | undefined): ParsedReq
 // ---------------------------------------------------------------------------
 
 export function encodeResponse(message: AssistantMessage, requestedModelId: string): Record<string, unknown> {
-	const { text, reasoning, toolCalls } = flattenAssistant(message);
+	const { text, reasoning, refusal, toolCalls } = flattenAssistant(message);
+	const blocked = safetyStop(message);
+	const details = blocked ? publicStopDetails(message) : undefined;
 
 	const responseMessage: Record<string, unknown> = {
 		role: "assistant",
 		content: text.length > 0 ? text : null,
-		// pi-ai does not surface real refusals yet; emit `null` so SDKs that
-		// probe `.refusal` see the documented field shape rather than missing.
-		refusal: null,
+		refusal: refusal || terminalRefusalText(message) || null,
 	};
 	if (reasoning.length > 0) {
 		// DeepSeek-style / o-series reasoning channel.
@@ -476,7 +478,9 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 			{
 				index: 0,
 				message: responseMessage,
-				finish_reason: mapFinishReason(message.stopReason, toolCalls.length > 0),
+				finish_reason: blocked ? "content_filter" : mapFinishReason(message.stopReason, toolCalls.length > 0),
+				...(details ? { stop_details: details } : {}),
+				...(message.stopSequence !== undefined ? { stop_sequence: message.stopSequence } : {}),
 				logprobs: null,
 			},
 		],
@@ -500,31 +504,35 @@ function buildUsage(message: AssistantMessage): Record<string, unknown> {
 
 function flattenAssistant(message: AssistantMessage): {
 	text: string;
+	refusal: string;
 	reasoning: string;
 	toolCalls: ToolCall[];
 } {
 	let text = "";
+	let refusal = "";
 	let reasoning = "";
 	const toolCalls: ToolCall[] = [];
 	for (const part of message.content) {
 		switch (part.type) {
 			case "text":
-				text += part.text;
+				if (part.refusalParts) {
+					for (const content of part.refusalParts) {
+						if (content.type === "refusal") refusal += content.refusal;
+						else text += content.text;
+					}
+				} else {
+					text += part.text;
+				}
 				break;
 			case "thinking":
 				reasoning += part.thinking;
-				break;
-			case "redactedThinking":
-				// Opaque blob — surface verbatim on the reasoning channel so the
-				// concatenation round-trips through clients that just echo it.
-				reasoning += part.data;
 				break;
 			case "toolCall":
 				toolCalls.push(part);
 				break;
 		}
 	}
-	return { text, reasoning, toolCalls };
+	return { text, refusal, reasoning, toolCalls };
 }
 
 function isOnlyRaw(args: Record<string, unknown>): boolean {
@@ -547,8 +555,6 @@ function stringifyArgs(args: Record<string, unknown>): string {
 function mapFinishReason(reason: StopReason, hasToolCalls: boolean): string {
 	if (reason === "toolUse" || (hasToolCalls && reason === "stop")) return "tool_calls";
 	if (reason === "length") return "length";
-	// pi-ai's StopReason does not currently carry a content-filter signal;
-	// when it does, map it to "content_filter" here.
 	return "stop";
 }
 
@@ -590,13 +596,22 @@ export function encodeStream(
 		}
 	};
 
-	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null) => ({
+	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, terminal?: AssistantMessage) => ({
 		id,
 		object: "chat.completion.chunk",
 		created,
 		model: requestedModelId,
 		system_fingerprint: null,
-		choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+		choices: [
+			{
+				index: 0,
+				delta,
+				finish_reason: finishReason,
+				logprobs: null,
+				...(terminal && safetyStop(terminal) ? { stop_details: publicStopDetails(terminal) } : {}),
+				...(terminal?.stopSequence !== undefined ? { stop_sequence: terminal.stopSequence } : {}),
+			},
+		],
 		...(includeUsage ? { usage: null } : {}),
 	});
 
@@ -629,6 +644,19 @@ export function encodeStream(
 			let nextToolIndex = 0;
 			let hasToolCalls = false;
 			let finishReason: string = "stop";
+			let refusalSent: Map<number, string> | undefined;
+			const reconcileRefusal = (index: number, block: AssistantMessage["content"][number] | undefined) => {
+				if (block?.type !== "text" || !block.refusalParts) return;
+				let text = "";
+				for (const part of block.refusalParts) {
+					if (part.type === "refusal") text += part.refusal;
+				}
+				const sent = refusalSent?.get(index) ?? "";
+				// Append-only streams cannot retract a corrected provider snapshot.
+				if (text.length <= sent.length || !text.startsWith(sent)) return;
+				(refusalSent ??= new Map()).set(index, text);
+				writeSse(controller, baseChunk({ refusal: text.slice(sent.length) }, null));
+			};
 
 			keepaliveTimer = setInterval(() => {
 				try {
@@ -656,8 +684,20 @@ export function encodeStream(
 					switch (event.type) {
 						case "text_delta":
 							if (event.delta.length > 0) {
-								writeSse(controller, baseChunk({ content: event.delta }, null));
+								if (event.refusal) {
+									(refusalSent ??= new Map()).set(
+										event.contentIndex,
+										(refusalSent?.get(event.contentIndex) ?? "") + event.delta,
+									);
+								}
+								writeSse(
+									controller,
+									baseChunk(event.refusal ? { refusal: event.delta } : { content: event.delta }, null),
+								);
 							}
+							break;
+						case "text_end":
+							reconcileRefusal(event.contentIndex, event.partial.content[event.contentIndex]);
 							break;
 
 						case "thinking_delta":
@@ -766,30 +806,30 @@ export function encodeStream(
 							break;
 						}
 
-						case "done":
-							finishReason =
-								event.reason === "toolUse"
-									? "tool_calls"
-									: event.reason === "length"
-										? "length"
-										: hasToolCalls
-											? "tool_calls"
-											: "stop";
-							writeSse(controller, baseChunk({}, finishReason));
-							if (includeUsage) writeUsage(controller, event.message);
+						case "error":
+						case "done": {
+							const message = event.type === "done" ? event.message : event.error;
+							const blocked = safetyStop(message);
+							if (event.type === "error" && !blocked) {
+								const msg = message.errorMessage ?? "stream error";
+								writeSse(controller, { error: { message: msg, type: "upstream_error" } });
+								controller.close();
+								return;
+							}
+							for (let index = 0; index < message.content.length; index++)
+								reconcileRefusal(index, message.content[index]);
+							const refusal = terminalRefusalText(message);
+							if (refusal !== undefined)
+								writeSse(controller, baseChunk({ refusal, refusal_terminal: true }, null));
+							finishReason = blocked ? "content_filter" : mapFinishReason(message.stopReason, hasToolCalls);
+							writeSse(controller, baseChunk({}, finishReason, message));
+							if (includeUsage) writeUsage(controller, message);
 							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
-							controller.close();
-							return;
-
-						case "error": {
-							const msg = event.error.errorMessage ?? "stream error";
-							writeSse(controller, { error: { message: msg, type: "upstream_error" } });
 							controller.close();
 							return;
 						}
 
-						// Drop start / *_start and text/thinking *_end — chat-completions
-						// wire only surfaces deltas and the terminal finish_reason.
+						// Chat has no start or thinking-end payload on this wire.
 						default:
 							break;
 					}

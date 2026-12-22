@@ -1,6 +1,7 @@
 /** Agent class that uses the agent-loop directly.
  * No transport abstraction - calls streamSimple via the loop.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { isPromise } from "node:util/types";
 import {
 	type ApiKey,
@@ -33,6 +34,7 @@ import {
 	agentLoopContinue,
 	agentToolCall,
 	createSyntheticToolResultMessage,
+	lastContextMessage,
 	normalizeMessagesForProvider,
 	normalizeTools,
 	resolveOwnedDialectFromEnv,
@@ -41,7 +43,7 @@ import {
 } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
-import { isProviderRefusalMessage } from "./replay-policy";
+import { filterProviderReplayMessages } from "./replay-policy";
 import { SentToolDefinitions } from "./sent-tool-definitions";
 import { Tokenizer } from "./tokenizer";
 import {
@@ -76,10 +78,12 @@ import { isSoftToolRequirement } from "./types";
  * Default convertToLlm: Keep only LLM-compatible replay messages.
  */
 function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
-	return messages.filter((m): m is Message => {
-		if (m.role === "assistant") return !isProviderRefusalMessage(m);
-		return m.role === "user" || m.role === "developer" || m.role === "toolResult";
-	});
+	return filterProviderReplayMessages(
+		messages.filter(
+			(m): m is Message =>
+				m.role === "assistant" || m.role === "user" || m.role === "developer" || m.role === "toolResult",
+		),
+	);
 }
 
 function refreshToolChoiceForActiveTools(
@@ -519,6 +523,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#turnInput = new AsyncLocalStorage<() => readonly AgentMessage[]>();
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1047,7 +1052,10 @@ export class Agent {
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
-		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
+		if (this.#beforeQueuedMessageDequeueHooks.size === 0) return;
+		return this.runWithUnattributedTurn(async () => {
+			for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
+		});
 	}
 
 	async #dequeueSteeringMessagesAfterHooks(signal: AbortSignal, liveOnly = false): Promise<AgentMessage[]> {
@@ -1074,42 +1082,50 @@ export class Agent {
 		const runController = this.#abortController;
 		if (!prepare) {
 			this.#queuedMessageDeliveries.add({ queue, controller: runController, messages, next: 0, additional: [] });
-			this.#emitQueueChanged();
+			this.#turnInput.run(
+				() => (signal.aborted || this.#abortController !== runController ? [] : messages),
+				() => this.#emitQueueChanged(),
+			);
 			return messages;
 		}
 
 		const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
 		this.#queuedMessageClaims[queue] = claim;
 		const preparationSignal = AbortSignal.any([signal, claim.controller.signal]);
-		this.#emitQueueChanged();
-		try {
-			const preparation = await prepare(messages, preparationSignal, queue);
-			signal.throwIfAborted();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			const additional = preparation?.commit();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			if (preparation && additional === undefined) {
-				// Stop this attempt before the loop can immediately reclaim the restored batch.
-				runController?.abort();
-				throw new DOMException("Queued message preparation cancelled", "AbortError");
-			}
-			delete this.#queuedMessageClaims[queue];
-			this.#queuedMessageDeliveries.add({
-				queue,
-				controller: runController,
-				messages,
-				next: 0,
-				additional: additional ?? [],
-			});
-			this.#emitQueueChanged();
-			return additional?.length ? [...messages, ...additional] : messages;
-		} catch (error) {
-			if (signal.aborted) throw error;
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			throw error;
-		} finally {
-			if (this.#queuedMessageClaims[queue] === claim) this.#cancelQueuedMessagePreparation(queue, true);
-		}
+		return this.#turnInput.run(
+			() => (preparationSignal.aborted || this.#abortController !== runController ? [] : messages),
+			async () => {
+				try {
+					this.#emitQueueChanged();
+					const preparation = await prepare(messages, preparationSignal, queue);
+					signal.throwIfAborted();
+					if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
+					const additional = preparation?.commit();
+					if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
+					if (preparation && additional === undefined) {
+						// Stop this attempt before the loop can immediately reclaim the restored batch.
+						runController?.abort();
+						throw new DOMException("Queued message preparation cancelled", "AbortError");
+					}
+					delete this.#queuedMessageClaims[queue];
+					this.#queuedMessageDeliveries.add({
+						queue,
+						controller: runController,
+						messages,
+						next: 0,
+						additional: additional ?? [],
+					});
+					this.#emitQueueChanged();
+					return additional?.length ? [...messages, ...additional] : messages;
+				} catch (error) {
+					if (signal.aborted) throw error;
+					if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
+					throw error;
+				} finally {
+					if (this.#queuedMessageClaims[queue] === claim) this.#cancelQueuedMessagePreparation(queue, true);
+				}
+			},
+		);
 	}
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
@@ -1257,6 +1273,21 @@ export class Agent {
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	/** Input attributed to this operation; empty when unattributed, undefined outside a model run. */
+	get turnInput(): readonly AgentMessage[] | undefined {
+		return this.#turnInput.getStore()?.();
+	}
+
+	/** Attribute work preparing a new model turn to its prospective input. */
+	runWithTurnInput<T>(input: () => readonly AgentMessage[], run: () => T): T {
+		return this.#turnInput.run(input, run);
+	}
+
+	/** Run model-related work without attributing it to an ambient caller. */
+	runWithUnattributedTurn<T>(run: () => T): T {
+		return this.#turnInput.run(() => [], run);
 	}
 
 	/**
@@ -1823,7 +1854,7 @@ export class Agent {
 			promptOptions = imagesOrOptions as AgentPromptOptions | undefined;
 		}
 
-		await this.#inLogContext(() => this.#runLoop(msgs, promptOptions));
+		await this.#inLogContext(() => this.runWithUnattributedTurn(() => this.#runLoop(msgs, promptOptions)));
 	}
 
 	/**
@@ -1849,7 +1880,7 @@ export class Agent {
 
 	continue(signal?: AbortSignal): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal));
+		return this.#inLogContext(() => this.runWithUnattributedTurn(() => this.#continue(signal)));
 	}
 
 	async #continue(signal?: AbortSignal) {
@@ -1869,11 +1900,25 @@ export class Agent {
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const messages = this.#state.messages;
-			if (messages.length === 0) {
+			const literalTail = messages.at(-1);
+			// Rows kept out of context (`!!` runs, excluded extension rows) may trail the last message the
+			// model sees. A queued steer/follow-up is delivered as if they were absent; with nothing queued,
+			// continue from them as before and leave the tail to the caller's recovery.
+			const tail = lastContextMessage(messages);
+			if (!tail || tail.role === "assistant") {
+				// A tail with unpaired runnable tool calls resumes by re-executing
+				// them (see `unpairedToolCallTail` in agent-loop). This must win over
+				// queued-message delivery: injecting a message between the tool_use
+				// blocks and their results would break the provider's pairing
+				// invariant. Queued messages drain inside the resumed loop instead.
+				if (tail && unpairedToolCallTail([tail])) {
+					await this.#runLoop(undefined, undefined, signal, true);
+					return;
+				}
 				// An empty transcript has nothing to resume, but a queued steer/follow-up
-				// must still be delivered as the opening turn — mirroring the assistant-tail
-				// branch below. Throwing here leaves the message undeliverable, and idle-drain
-				// callers (AgentSession#scheduleQueuedMessageDrain) re-arm continue() on every
+				// must still be delivered as the opening turn. Throwing here leaves the
+				// message undeliverable, and idle-drain callers
+				// (AgentSession#scheduleQueuedMessageDrain) re-arm continue() on every
 				// microtask because hasQueuedMessages() never clears, spinning an unbounded
 				// allocation loop until OOM (issue #6344).
 				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
@@ -1882,30 +1927,6 @@ export class Agent {
 					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
 					return;
 				}
-				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
-				if (this.#abortController !== continuationAbortController) return;
-				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
-					return;
-				}
-				throw new Error("No messages to continue from");
-			}
-			if (messages[messages.length - 1].role === "assistant") {
-				// A tail with unpaired runnable tool calls resumes by re-executing
-				// them (see `unpairedToolCallTail` in agent-loop). This must win over
-				// queued-message delivery: injecting a message between the tool_use
-				// blocks and their results would break the provider's pairing
-				// invariant. Queued messages drain inside the resumed loop instead.
-				if (unpairedToolCallTail(messages)) {
-					await this.#runLoop(undefined, undefined, signal, true);
-					return;
-				}
-				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
-				if (this.#abortController !== continuationAbortController) return;
-				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
-					return;
-				}
 
 				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
@@ -1914,7 +1935,8 @@ export class Agent {
 					return;
 				}
 
-				throw new Error("Cannot continue from message role: assistant");
+				if (!literalTail) throw new Error("No messages to continue from");
+				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
 			await this.#runLoop(undefined, undefined, signal, true);
@@ -2135,6 +2157,11 @@ export class Agent {
 			onSseEvent: this.#onSseEvent,
 			getApiKey: this.getApiKey,
 			getToolContext: this.#getToolContext,
+			runWithTurnInput: (input, run) =>
+				this.#turnInput.run(
+					() => (this.#abortController === loopAbortController && !loopSignal.aborted ? input() : []),
+					run,
+				),
 			syncContextBeforeModelCall: async (context, signal) => {
 				await this.#runBeforeModelCallHooks(signal, context);
 				if (this.#listeners.size > 0) {

@@ -43,7 +43,7 @@ function decodeUsage(model: Model<Api>, raw: unknown): Usage {
 		cacheRead: 0,
 		cacheWrite: 0,
 		totalTokens,
-		...(reportedCost !== undefined && { credits: { cost: reportedCost } }),
+		...(reportedCost !== undefined && { billedUsd: reportedCost, credits: { cost: reportedCost } }),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: reportedCost ?? 0 },
 	};
 	if (reportedCost === undefined) calculateCost(model, usage);

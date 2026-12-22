@@ -54,26 +54,56 @@ Before extension discovery, startup runs a one-time migration in the active agen
 
 | Command | State file (agent dir) |
 | --- | --- |
-| `/persona` | `neopi-persona.json` |
-| `/persona live` | `neopi-live-personas.json` |
+| `/persona` | `neopi-persona.json` in the chosen configuration scope |
+| `/live configure` | `live.personaDefinitions` and `live.persona` in the chosen settings layer |
 | `/loadout` | `neopi-loadout.json` |
 | `/repl`, `/kernel` | none (per TUI session) |
 | `/notice <text>` | current session transcript |
 
-Each store is schema-v1 JSON written atomically with a `.bak` of the previous file. A missing `neopi-*` file falls back to the pre-rename `omomp-*` file.
+Persona and loadout JSON writes are atomic and keep a `.bak` of the previous file. Loadouts still recognize the old file name.
+
+At startup NeoPi imports old Persona stores into the owning User, Project or Session directory and moves shared live personas into User settings. Session imports happen before resume discovery, including `--session-dir`. Project imports run when the project is first opened, including through ACP, `/move` or resume. Missing or unsafe Markdown prompts appear with `repair required:` in `/persona`; replace the marked path with a valid file in the owning scope or switch to inline instructions. Until then, previews, copies that read the file and prompt application cannot use it. Existing definitions win their names; imported collisions receive ` (migrated)` with a number if needed. Quote a numeric clone target to distinguish it from the suffix, e.g. `/persona clone iris (migrated) "2"`. The originals and older archives are not used as ongoing configuration. Back up your agent directory, project configuration and session artifacts before upgrading.
+
+The agent directory records the minimum definition layout in `definition-layout-version`. The release updater, source installer and installed nightly rollback helper require support for the highest layout used by the default profile, named profiles and the selected agent directory, even if the package version is identical. First publication and the final check and binary swap are mutually exclusive. Contenders wait briefly; retry if the other operation outlasts the wait.
+
+Recovery checks both the configuration root and agent directory recorded by the updater and those in use at recovery time. If an interrupted update cannot safely restore the original reader, recovery keeps a verified compatible replacement and moves the journal and original to a `.retained-update-…` directory beside the executable. Launches and forward updates can then continue. Without a verified compatible replacement, recovery stops and preserves the files. Do not bypass the check by manually restoring an older executable.
+
+Before first publication NeoPi checks for active updater locks and pending legacy swaps beside the running executable and `NPI_DEST`, and beside both `npi` and `npi.exe` in `~/.local/bin`, `~/.local/lib/npi-nightly`, `PI_INSTALL_DIR` and `LOCALAPPDATA/omp`. Wait for running updates to finish. Run `npi update` for each interrupted installation before migrating, including installations elsewhere that NeoPi cannot discover. If the Windows executable is missing, use that installation's recovery helper before migrating.
+
+**Do not update from old builds or run old recovery helpers after migration.** They do not honor the layout lock. The scan cannot prevent an old updater from starting afterward.
 
 ### Personas
 
-`/persona` opens a fullscreen editor in the style of `/chain configure`: personas on the left, the highlighted definition on the right. Keys are listed in the footer: Enter edits, Space makes the highlighted persona active (again to turn it off), Delete twice removes, `s` saves and applies, and Esc closes (it asks once before discarding unsaved changes). A persona has a mode (replace, prepend, append, or literal-substitute), an inline text or a file path inside the agent directory, and an inherit-to-tasks flag.
+`/persona` opens a fullscreen editor with the roster on the left and the highlighted definition on the right. Ctrl+S advances through **User → Project → Session**, Ctrl+Shift+S goes back, and Tab moves between the roster and preview without changing scope. The strip isn't a focus stop, and an open or unsaved edit stays in its original scope.
 
-`/persona live` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions.
+Only definitions owned by the selected scope are listed; press `c` to copy one to a different scope. Agents, personas, personalities, live personas, advisors and chains all open the same destination picker. The copy is saved inactive as `Name (copy)` (or `Name (copy) 2`, etc.) before its rename field opens. Esc keeps the independent copy without activating it. A file-backed definition copied to another scope becomes inline text so the copy keeps its original instructions. Each layer has its own `neopi-persona.json`: the user agent directory, the project's `.omp` directory, or the session's own artifacts directory. Saving a Session persona before the first turn creates its transcript first. Relative file sources resolve in that layer's directory. A session configured not to save a transcript can keep inline Session definitions in memory but has no directory for file sources. A same-name definition resolves Session, then Project, then User.
+
+User and Project personas may share a store, including through links to dotfiles. If a store link is repointed while an editor is open, reopen the editor before saving. Session Persona stores and backups must be regular files in that conversation's own artifacts directory. No scope can read or edit another conversation's private artifacts.
+
+Enter edits, Space selects a persona for the current session (again to turn it off), Delete twice removes the highlighted definition, `s` saves, and Esc closes (confirming unsaved changes). A definition-only save leaves the selection alone; seeing the active name in the editor isn't a new selection. A persona has a mode (replace, prepend, append, or literal-substitute), inline text or a file source, and an inherit-to-tasks flag.
+
+When a User or Project persona is renamed, other sessions resolve their selection at their live location the next time they apply it. Project renames don't change selections in a different project, and a Session definition that shadows the old name stays selected.
+A pending Project rename remains pending when the session visits a different project. Deleting a Project persona lets affected selections fall back below Project, or turns them off if there is no fallback; a later Project replacement with the same name does not take over.
+A User fallback follows its definition's new name even if the session applies or makes the rename from a different project.
+
+`/live configure` opens the same editor for the live voice model. The bundled default is read-only; clone it to customize. A new live persona starts from the default instructions. **Codex** is an optional built-in persona with its own prompt, requested model, and voice. The scope strip selects where both the definitions and the selection are saved. Each roster shows its own custom entries alongside the built-ins. The same selection appears in `/settings` as **Live Persona**, and Session overrides Project, which overrides User. A selection naming a persona that no longer exists falls back to the default with a warning.
 
 Choose **Generate live persona** to select a generator model, then reference prompts with Space, then describe the persona and press Enter. The reference pool includes the default live template, all custom live and session personas, and discovered prompt templates. Nothing is selected automatically. Use the default template alone, existing prompts alone, or both. Generation opens the new entry in the existing editor with Name selected. Its instructions and context sources remain editable, and Save & apply persists it without changing any running voice session. Esc cancels generation or returns to the preceding step.
 
 The live pane's Sources settings include **Seed primary transcript on call start**, off by default, and **History seed token budget**, default 8000 tokens with a range of 128 to 64000. Both persist per persona, including the bundled default, and apply on the next call. Seeding copies the current session's recent authored prose in chronological order, retaining role/provenance labels and summaries but excluding tool output, image payloads, and private reasoning. Whole recent blocks are preferred; an oversized latest block keeps its beginning and end with a truncation marker. Each transport chunk is labelled as silent history, is not spoken, and does not request delegation. Labels count toward the token budget.
-Both scopes take the same subcommands: `set <name>`, `off` (live: back to the default), `list`, `show <name>`, `status`, `clone <source> <name>`, and `delete <name>`. For example, `/persona set reviewer` or `/persona live set iris`. Changing the active persona invalidates the prompt cache, so switch deliberately.
+`/persona` takes these subcommands: `set <name>`, `off`, `list`, `show <name>`, `status`, `clone <source> <name>`, and `delete <name>`. For example, `/persona set reviewer`. Changing the active persona invalidates the prompt cache, so switch deliberately.
 
-The session persona is selected per session id. `AgentSession` applies it while preparing each turn, before extension `before_agent_start` handlers, so extensions see and may further change the persona prompt. A persona that cannot apply (missing file, literal not found) leaves the base prompt in place and shows a warning.
+The active persona is selected by name per session. Deleting its definition reveals any lower-priority definition with that name; it does not change other sessions' selections. `AgentSession` applies the resolved persona before extension `before_agent_start` handlers, so extensions see and may further change the persona prompt. If a selection cannot resolve or apply, NeoPi leaves the base prompt in place and shows a warning.
+
+### Agent definitions
+
+`/agents` uses the same scope strip and shortcuts. Create and edit project agents in `.omp/agents`, user agents in the profile's `agents` directory, and Session agents in the top-level conversation's artifacts `agents` directory. Nested tasks discover that conversation's Session definitions, not definitions beside a borrowed artifact directory. Saving a Session agent before the first turn creates the transcript first. In sessions configured not to save a transcript, Session stays visible but can't store agent definitions. A same-name session definition wins over project, then user, then extension and marketplace plugin definitions, then bundled. Lower-priority definitions remain reachable from their own scope.
+
+Space toggles the selected writable file. If `task.disabledAgents` bans the name globally, press `b` on that row to clear the ban without enabling parked files. Bundled and plugin definitions can be copied to any writable scope. Quote names with spaces or spec punctuation in `/spawn`, for example `/spawn "scout (copy)"@slow Inspect the draft`.
+
+Explicitly saved Session agents and personas keep their transcript and definitions even if you clear a resumed draft and quit without sending a turn. A session with saved definitions but no messages appears in `/resume` and is eligible for `--continue`. Removing the last definition can make an otherwise empty session eligible for cleanup when you quit; user files such as notes or Markdown persona sources prevent that cleanup. Session definitions cannot be read or saved through links into another conversation's artifacts, including links to individual definition files. Links to unrelated dotfiles still work.
+
+Saving, deleting, and opening an agent in the external editor use the directory the draft opened from. If an `agents` symlink is repointed, reopen `/agents` before acting on the new target. Links into another scope's definitions or another conversation's transcript or artifacts are refused, including when the other conversation uses a custom `--session-dir`. A link to an unrelated dotfiles directory can still be edited.
 
 ### Loadouts
 
@@ -115,6 +145,10 @@ Use `/live model` to show the requested realtime model slug, or `/live model <sl
 
 Provenance: `c7bb908557`, `7a87cfe115`, `3b4dd762b6`, `6fa90d9a09`, `14c6e4406f`, `21b0e7cf7e`, `6983ee1a60`, `990964437a`, `4eb5e2594f`, `a991cf58d0`.
 
+### Transcript-aware live calls (issue #816)
+
+`/live` hands the conversation so far to the main agent when Iris delegates. Brief replies from Iris don't discard earlier speech unless it was addressed to Iris. Ending the call queues the remaining transcript as context for the next turn without starting one. The selected live persona drives the call; the Codex persona's prompt, model, and voice apply only when Codex is selected. See the [design notes](specs/live-transcript.md) and [audio meter settings](settings.md#live-audio-meter).
+
 ### Live composer (issue #41)
 
 `/live` leaves the ordinary composer mounted and focused. Speech appears as a volatile preview while speaking, then the final transcript replaces it. A sent speech batch clears the entire draft and saves the exact delivered text in composer history; Up recalls it even when Iris answered without delegating.
@@ -135,8 +169,9 @@ Iris's in-flight reply appears in a single-row **Voice:** caption above the stat
 - Per-utterance routing remains separate from submission timing: a leading `live.suppressDelegateKeyword` direct address or a `live.blockDelegateKeyword` keeps that utterance with Iris; `live.forceUtteranceKeyword` anywhere in ordinary finalized speech requires delegation once the input is released. Direct address and block take precedence over force-utterance. An empty keyword disables its action.
 - Iris-only speech is removed from the composer and added to history only after its sanitized message reaches the voice transport. Its receipt removes only that utterance's unchanged spoken spans: newer typed text, partial/final speech, attachments, and operator rewrites remain in the composer. If the call stops or delivery fails first, the sanitized text stays for manual recovery. Stopping after the main agent accepts a handoff records that speech in history exactly once.
 
-- `/persona live` stores context-source defaults per live persona. Open a persona's **Context sources** pane to choose IRC, subagent depth and voiced slots, classifier timing, catalog effort alerts, advisor notes, reasoning/progress/final-answer relays, and delegation provenance; the built-in default has editable source settings too. **Importance classifier** and **Effort red alerts (catalog)** are independent switches: disabling ranking does not disable authorization checks. Turning **Primary final answers** (`relayFinalAnswers`) off also silences delegated answers returned to Iris.
-- Importance scoring uses the `classifier` model role followed by the configured global fallback chain. Effort alerts consult the schema-v1 model catalog (the configured path supports `~` expansion): a present `null` model/effort slot means no policy recommendation, while an absent model or slot is reported as missing metadata. Authorization attempts each candidate model up to three times before falling through. Cooperative timeout/backoff arithmetic does not bound real latency because provider setup, prior single-flight work, and streams that ignore abort may wait indefinitely. When alert bookkeeping overflows, Iris receives a counted `authorization not checked` notice; the client never blocks or kills those agents.
+- `/live configure` stores context-source defaults per live persona. Open a persona's **Context sources** pane to choose IRC, subagent depth and voiced slots, classifier timing, catalog effort alerts, advisor notes, reasoning/progress/final-answer relays, and delegation provenance; the built-in default has editable source settings too. **Importance classifier** and **Effort red alerts (catalog)** are independent switches: disabling ranking does not disable authorization checks. Turning **Primary final answers** (`relayFinalAnswers`) off also silences delegated answers returned to Iris.
+- Importance scoring and deployment authorization use the `judge` model role and its fallback chain. Native decision models such as JEV answer structured questions; chat fallbacks return JSON. Effort alerts consult the schema-v1 model catalog (the configured path supports `~` expansion): a present `null` model/effort slot means no policy recommendation, while an absent model or slot is reported as missing metadata. Authorization attempts each candidate model up to three times before falling through. Cooperative timeout/backoff arithmetic does not bound real latency because provider setup, prior single-flight work, and requests that ignore abort may wait indefinitely. When alert bookkeeping overflows, Iris receives a counted `authorization not checked` notice; the client never blocks or kills those agents.
+- Native decision attempts use `judgment.attemptTimeoutMs`; chat attempts retain the 60-second deadline. A native decision requires at least 50% probability of explicit authorization to suppress an effort alert.
 - Scoring tries each fitting classifier candidate until one returns usable scores, including when authorization was already resolved independently. It keeps start-order tracking and warns only after the chain is exhausted without scores.
 - Failed scoring attempts log the model, reason, and roster/alert counts. If all candidates fail, the start-order warning includes the first failure's model and reason rather than discarding the provider error or timeout.
 - Catalog schema-v1 effort levels are `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; the live loader accepts the operator catalog's complete effort list.
@@ -159,7 +194,19 @@ Early binary and deployment work is recorded by `da8bb86645`, `e795702ff4`, `643
 
 ## Portable flash and RAM operation
 
-[PR #48](https://github.com/PsychedelicShayna/neopi/pull/48) landed the portable build and encrypted flash baseline, including the bounded RAM wrapper and resume-state machinery. The PR records host, QEMU Sandy Bridge, and loop-device verification as well as the limits of physical-hardware verification at merge time. RAM-only operation beyond that baseline remains tracked in [#49](https://github.com/PsychedelicShayna/neopi/issues/49).
+[PR #48](https://github.com/PsychedelicShayna/neopi/pull/48) introduced the encrypted portable system and RAM-backed agent profile. New installs extend that design to the whole operating system ([#49](https://github.com/PsychedelicShayna/neopi/issues/49)). Build the distinct x86-64-v2 bundle with `bun run build:portable`, then run its `npi flash <whole-disk>` as root. The original bundle remains necessary to resume an older interrupted flash. Existing sticks are not changed by a new build.
+
+Flashing asks you to confirm the exact device and type `TRANSFER` before copying any profile state. The copy includes provider credentials, SSH, session history, attachments, and agent discovery files; absent optional paths are reported. Stop source sessions before copying. OAuth refresh tokens are shared credentials: use only one copy until you sign in separately on the other.
+
+At boot, the encrypted medium supplies a checked SquashFS core and any previously saved optional modules. Every selected image is copied into non-swappable RAM; the backing filesystem is then unmounted and its encrypted device closed. The writable OverlayFS layer uses a separate RAM-backed Btrfs filesystem, so loading modules cannot exhaust the backing capacity of the writable layer. The capacity limits do not reserve physical memory.
+
+`sudo npi-system modules recovery network filesystems development` loads the subset you name into RAM from the matching encrypted medium. Choose the complete set in one command before starting optional tools. Once any modules are active, further activation is refused until reboot to avoid replacing `/usr` under running tools. Module selection is volatile until you save.
+
+On harness exit, its service stops the remaining descendants before prompting: `s` saves, Enter leaves changes volatile, and `d` discards unsaved changes by rebooting. `sudo npi-system save` also saves explicitly. A save is a whole-root crash-consistent snapshot, not a guarantee that unrelated applications flushed their buffers. There is no automatic shutdown save.
+
+The save streams a read-only snapshot into the encrypted store. It fails rather than pruning state if the compressed state exceeds 512 MiB. The current and previous generations are retained, and the durable pointer changes only after the new generation is written and synced. If saving fails, live state remains in RAM; reconnect the medium and retry.
+
+Boot refuses a corrupt selected generation rather than falling back to a disk-backed root. To boot the previous generation, add `npi_recover=previous` to the GRUB kernel command line. `sudo npi-system recover-previous` validates and selects that generation for future boots; reboot without saving to load it. `sudo npi-system status` shows RAM and module state. The launcher refuses CPUs below x86-64-v2 before entering the harness.
 
 ## Native Chronicler capture
 
@@ -194,7 +241,7 @@ Questions from either agent appear in the transcript; answer them in the Agent H
 
 Configured upstream dictation remains separate: `Ctrl+Alt+Space` (`app.dictation.toggle`) or the Space-hold gesture uses the **Dictation** model role and `stt.enabled`. The xAI models remain available there as `xai-oauth/grok-stt` and `xai/grok-stt`, but that pipeline does not own Ctrl+Space. Pressing Backspace while holding Space latches the recording so it survives releasing the bar; a later Space or Backspace tap stops it, and other keys type normally meanwhile.
 
-Live voice and both dictation shortcuts share one microphone capture. Recording into the composer does not mute or end the call: the live model continues hearing the same microphone frames, including speech spoken for dictation, and its ordinary live transcript may also appear in the composer.
+Live voice and both dictation shortcuts share one microphone capture. Recording into the composer does not mute or end the call: the live model continues hearing the same microphone frames, including speech spoken for dictation. A live utterance whose first transcript arrives while a local dictation is recording belongs to the dictation: the call neither types it into the composer nor hands it to the main agent, even when its final arrives after recording stops. Speech still waiting from before the dictation stays pending. The live protocol carries no capture timestamps, so an utterance whose first transcript arrives only after recording has stopped is treated as ordinary live speech and can still appear twice.
 
 Ctrl+Space is system-reserved for the xAI path (`RESERVED_KEYS` in `packages/tui/src/app-keybindings.ts`). User keybinding overrides cannot remap `app.stt.toggle` or bind Ctrl+Space elsewhere, and extension shortcuts on it are refused with an extension error.
 
@@ -204,39 +251,40 @@ Cloud dictation keeps hold-to-talk behavior and writes audio to disk-backed WAV 
 
 A chain rewrites a composer prompt through ordered model steps before it is sent. Each step's output is the next step's input, and the last output is what gets sent. Voice input needs nothing special: Ctrl+Space puts the transcript in the composer, and chaining happens when that text is sent.
 
-- **Alt+C** (`app.message.chain`) sends the composer text through the active chain once.
-- **`/chain on`** runs every prompt through it; **`/chain off`** stops that (Alt+C still works).
+- **Ctrl+Alt+C** (`app.message.chain`) sends the composer text through the active chain once.
+- **`/chain on`** runs every prompt through it; **`/chain off`** stops that (the shortcuts still work).
 - **`/chain use <name>`** sets the active chain; with no name it clears it. With no active chain, a chained send asks which chain to use (or to send unchanged), and the pick becomes active.
 - **`/chain status`** lists the mode, the active chain, and every chain's steps; **`/chain configure`** opens the editor.
 
 Only plain prompts are chained; slash commands, skills, `!bash`, eval input, and continue shortcuts are not. Up-arrow history keeps the typed text, not the rewrite. `chaining.auto` and `chaining.active` are settings, so a project can override them in its `.omp/config.yml`.
 
-While a chain runs, the composer is locked: the draft stays visible with every line painted by the `display.shimmer` sweep (static muted text when shimmer is disabled), typing is ignored, and the status line shows the chain, the step, and `preprocessing…`. Each completed step replaces the composer text, so the rewrite is visible as it happens.
+While a chain runs, the composer is locked: the draft stays visible with every line painted by the `display.shimmer` sweep (static muted text when shimmer is disabled), and typing is ignored. A persistent row above the composer shows the chain name, current step and total, elapsed time for the run, and the configured skip and cancel keys in both ANSI terminals and Tern. Each completed step replaces the composer text, so the rewrite is visible as it happens.
 
-- **Esc Esc** (within 3 s) skips the step in flight; its input passes to the next step unchanged.
-- **Esc Esc Esc** (within the same 3 s) or **Ctrl+C** aborts the chain and puts the typed draft back, nothing sent.
-- A failing step stops the chain and leaves the last completed output in the composer, editable and unsent.
+- **Ctrl+Alt+S** (`app.chain.skipStep` by default) skips the step in flight; its input passes to the next step unchanged, and the row names the skipped step alongside the next one.
+- **Ctrl+C** (`app.interrupt` by default) aborts the chain and puts the typed draft back, nothing sent.
+- A failing step stops the chain, names the failed step in the warning, and leaves the last completed output in the composer, editable and unsent. The progress row clears on send, cancel, or failure.
 
-Chains live in `CHAINS.yml` beside advisors' `WATCHDOG.yml`: `<agent dir>/CHAINS.yml` (global) and the project root's `CHAINS.yml`; a project chain shadows a global chain with the same name. `/chain configure` edits either scope. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
+Chains live in `CHAINS.toml` in the User agent directory, the owning Project directory or the session’s own artifacts. Session shadows Project, which shadows User by exact name. `/chain configure` uses Ctrl+S to switch scopes and Tab to move between panes. Startup imports `CHAINS.yml` or `CHAINS.yaml` only if there is no pre-existing TOML roster and records completion in `CHAINS.toml.imported`, so deleting a chain does not bring it back. Each step has a name, a prompt (step instructions; the incoming text is the user message), an optional model (`provider/id`, `provider/id:level`, or `@role`), optional tools (none by default), and three optional keys:
 
-- **`enabled: false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
-- **`context: true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
+- **`enabled = false`** turns a step off without deleting it: the chain skips it and runs the remaining steps in their configured order, and the step keeps its prompt, model, and position for when it is turned back on. Steps without the key are on. In `/chain configure`, Space on a step row of the chain screen turns that step on or off; the row shows `[x]` or `[ ]`, and `/chain status` and the configure preview mark it `(off)`. A chain whose steps are all off sends the text unchanged, the same as a chain with no steps.
+- **`context = true`** gives the step the live session transcript (thinking elided, tool calls collapsed) wrapped in `<transcript>`, with the text to rewrite in `<draft>`, so references like "remove mine" resolve against the conversation. Both tags carry a per-run boundary so tag-like text inside them cannot close a block. The transcript keeps only the newest messages that fit after the step prompt, granted tool schemas, framing, and the provider's maximum output are reserved; the output reserve includes provider-added reasoning tokens when enabled. Off by default; the configure screen's "Transcript context" row toggles it.
 - **`systemPrompt`** replaces the bundled chain system prompt, which tells the model it is rewriting a draft and to output only the rewrite, with no notes about what changed. The step `prompt` is always appended after it. In `/chain configure` the "System prompt" row shows `(bundled default)`, Enter opens the current text, and Backspace on the row resets an override.
 
-```yaml
-chains:
-  - name: decompose
-    description: Vague request to concrete instructions
-    steps:
-      - name: names
-        model: xai-oauth/grok-4.7:low
-        tools: [bash]
-        context: true
-        prompt: |
-          Check the system username with bash and correct any misspelling of it in the text. Output only the text.
-      - name: instructions
-        prompt: |
-          Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite.
+```toml
+[[chains]]
+name = "decompose"
+description = "Vague request to concrete instructions"
+
+[[chains.steps]]
+name = "names"
+model = "xai-oauth/grok-4.7:low"
+tools = ["bash"]
+context = true
+prompt = "Check the system username with bash and correct any misspelling of it in the text. Output only the text."
+
+[[chains.steps]]
+name = "instructions"
+prompt = "Rewrite the text as clear, numbered instructions for a coding agent. Output only the rewrite."
 ```
 
 Steps without a model use the **Prose** role (`@prose`), which falls back to the fast `smol` chain when unset; switching that one role in the model menu retargets every such step.

@@ -1,5 +1,8 @@
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import type { ApiKeyResolver, ResolvedApiKey } from "../auth-retry";
+import type { MeterObservation } from "./meter-observation";
+import type { SessionCredential } from "./affinity";
+import type { GatewayPoolOptions, GatewayPoolRanking } from "./rank";
 import type {
 	OAuthAuthInfo,
 	OAuthController,
@@ -66,6 +69,8 @@ export interface AuthAccountSelector {
 export interface AuthAccountPolicy {
 	readonly provider: string;
 	readonly account: AuthAccountSelector;
+	/** Comparable operator-declared capacity within this provider's pool; higher is larger. */
+	readonly capacityClass?: number;
 	/** Higher values win after hard, plan, reserve and hot-window safety checks, and ahead of a missing usage report. */
 	readonly priority?: number;
 	/** Protected remaining quota percentage for this account. */
@@ -141,6 +146,8 @@ export interface DisabledCredentialSummary {
 	id: number;
 	provider: string;
 	type: AuthCredential["type"];
+	/** Canonical broker pool identity; internal, never part of owner health or CLI output. */
+	identityKey?: string | null;
 	email?: string;
 	accountId?: string;
 	/** Organization/workspace the credential was scoped to (Anthropic/ChatGPT multi-subscription). */
@@ -150,6 +157,15 @@ export interface DisabledCredentialSummary {
 	cause: string;
 	/** Epoch ms the row was disabled (SQLite `updated_at`), when known. */
 	disabledAtMs?: number;
+}
+
+/** Non-selectable, policy-paused rows; identity is only for broker pool filtering. */
+export interface PausedCredentialSummary {
+	id: number;
+	provider: string;
+	type: AuthCredential["type"];
+	expiresAt: number | null;
+	identityKey: string | null;
 }
 
 /**
@@ -228,6 +244,8 @@ export type CompletionProbeCredential =
 	| {
 			type: "oauth";
 			accessToken: string;
+			/** The request key built by the provider's `getApiKey` hook, when it owns one; send it as-is. */
+			apiKey?: string;
 			refreshToken?: string;
 			expiresAt?: number;
 			accountId?: string;
@@ -295,9 +313,10 @@ export const REMOTE_REFRESH_SENTINEL = "__remote__" as const;
 /** Opaque marker for OAuth refresh tokens retained by a broker. */
 export type RemoteRefreshSentinel = typeof REMOTE_REFRESH_SENTINEL;
 
-/** OAuth credential with refresh token replaced by the broker sentinel. */
-export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh"> & {
+/** OAuth credential with refresh token replaced by the broker sentinel and refresh-capable client secrets removed. */
+export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh" | "kiroClientSecret"> & {
 	refresh: RemoteRefreshSentinel;
+	kiroClientSecret?: never;
 };
 
 /** Discriminated credential payload as published by the broker. */
@@ -362,6 +381,8 @@ export type AuthStorageOptions = {
 	usageProviderResolver?: (provider: Provider) => UsageProvider | undefined;
 	rankingStrategyResolver?: (provider: Provider) => CredentialRankingStrategy | undefined;
 	accountPolicies?: AuthAccountPolicies;
+	/** Operator-supplied proxy capacities, kept separate from the native account-policy cascade. */
+	gatewayCapacityPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
 	usageFetch?: typeof fetch;
@@ -369,7 +390,7 @@ export type AuthStorageOptions = {
 	usageLogger?: UsageLogger;
 	/**
 	 * Resolve a config value (API key, header value, etc.) to an actual value.
-	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via pi-natives)
+	 * - coding-agent injects its resolveConfigValue (supports "!command" syntax via omp-natives)
 	 * - Default: checks environment variable first, then treats as literal
 	 */
 	configValueResolver?: (config: string) => Promise<string | undefined>;
@@ -429,9 +450,11 @@ export type AuthStorageOptions = {
  * `getApiKey` will hand it out. When `false`, `retryAtMs` (epoch ms) carries
  * the earliest moment any same-type sibling's temporary block expires —
  * callers should prefer waiting until then over the provider's (often
- * multi-hour) retry-after when it is sooner. `retryAtMs` is `undefined` when
- * no sibling credentials exist at all, or when the session has no tracked
- * credential to rotate away from.
+ * multi-hour) retry-after when it is sooner. Siblings with a live model-policy
+ * block for the requested model are skipped: they were refused that model, so
+ * their expiry is no recovery. `retryAtMs` is `undefined` when no sibling
+ * credentials exist at all, when every blocked sibling was refused the model,
+ * or when the session has no tracked credential to rotate away from.
  *
  * `blockedUntilMs` (epoch ms) is the just-blocked credential's own unblock
  * deadline — the later of the caller's retry-after and any exhausted window
@@ -537,6 +560,8 @@ export type AuthApiKeyOptions = {
 	rejectedAccessToken?: string;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
+	/** Gateway pool checks ignore stale quota snapshots and elapsed windows. */
+	gatewayPool?: true;
 };
 
 /**
@@ -568,6 +593,12 @@ export function apiKeyAccountKey(credential: { key: string; requestOrigin?: stri
 
 /** Non-secret identity bound to the OAuth credential selected for one request attempt. */
 export interface OAuthRequestIdentity {
+	/**
+	 * Provider account UUID of the selected credential (Anthropic
+	 * `oauth_account.account_uuid`). Non-secret; lets wire identity such as the
+	 * Claude `device_id` follow the account actually serving the request.
+	 */
+	accountId?: string;
 	orgId?: string;
 	region?: string;
 	inferenceRegion?: "global" | "eu" | "us";
@@ -638,8 +669,13 @@ export interface OAuthAccountIdentity {
 	orgName?: string;
 }
 
-/** Successful OAuth access or account-specific failure. */
-export type OAuthAccessResolution = ({ ok: true } & OAuthAccess) | ({ ok: false } & OAuthAccessFailure);
+/**
+ * Successful OAuth access or account-specific failure. A success also carries
+ * `apiKey`: the bytes the provider's transport sends for this account, which
+ * differ from `accessToken` for providers whose API key is a structured
+ * credential (`api-key-format "structured"`) or a provider `getApiKey` hook.
+ */
+export type OAuthAccessResolution = ({ ok: true; apiKey: string } & OAuthAccess) | ({ ok: false } & OAuthAccessFailure);
 
 /**
  * Read-only identity of one stored OAuth account, in stable storage order.
@@ -690,7 +726,7 @@ export interface StoredOAuthRefreshOptions<T extends OAuthCredential = OAuthCred
 	refresh: (credential: T, signal?: AbortSignal) => Promise<OAuthCredentials>;
 	mergeRefreshedCredential?: (credential: T, refreshed: OAuthCredentials) => T;
 	isDefinitiveFailure?: (error: unknown) => boolean;
-	disabledCause?: (error: unknown) => string;
+	disabledCause?: (error: unknown) => string | undefined;
 }
 
 /** Result of a stored OAuth refresh attempt. */
@@ -817,6 +853,8 @@ export type MarkUsageLimitOptions = {
 export type RotateCredentialOptions = {
 	error?: unknown;
 	modelId?: string;
+	/** Provider base URL for usage-report probes during a usage-limit block. */
+	baseUrl?: string;
 	apiKey?: string;
 	credentialId?: number;
 	signal?: AbortSignal;
@@ -850,6 +888,8 @@ export type ListResetCreditsOptions = {
 /** Select a saved reset credit and optional provider endpoint. */
 export type RedeemResetCreditOptions = {
 	target: ResetCreditTarget;
+	/** Bind an automatic Codex spend to the exact row, live offer and expiry collision. */
+	codexPlan?: { fingerprint: string; offerFingerprint: string; expiresAt: number; naturalResetAt: number };
 	baseUrlResolver?: (provider: string) => string | undefined;
 	signal?: AbortSignal;
 };
@@ -970,6 +1010,7 @@ export interface CredentialsApi {
 	 * keeps no tombstones or the remote broker predates the endpoint.
 	 */
 	listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	listPaused?(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]>;
 	/**
 	 * Build a redacted snapshot of all loaded credentials for the auth-broker
 	 * wire. OAuth refresh tokens are replaced with {@link REMOTE_REFRESH_SENTINEL}
@@ -1017,8 +1058,16 @@ export interface KeysApi {
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
 	): Promise<ResolvedApiKey | undefined>;
+	/** Stored-account gateway ranking, with no ambient credential or blocked-account fallback. */
+	rankGatewayPool?(options: GatewayPoolOptions): Promise<GatewayPoolRanking>;
+	/** Whether the active, entitled gateway pool has an operator-declared capacity. */
+	hasGatewayCapacity?(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean>;
+	/** Operator-declared class for the exact gateway account, not native routing policy. */
+	gatewayCapacityClass?(provider: string, credential: AuthCredential): number | undefined;
 	/** Fingerprint one active stored row without consulting ambient runtime/config/env overrides. */
 	fingerprintPinned(credentialId: number, expectedProvider: string): Promise<string | undefined>;
+	/** Resolve a stored key reference for local secret checks; never refresh or select another row. */
+	resolveStoredSecret?(credential: ApiKeyCredential): string | Promise<string | undefined>;
 	/** Resolve only the specified stored row; never rotate to a sibling or ambient credential source. */
 	getPinned(
 		credentialId: number,
@@ -1031,6 +1080,7 @@ export interface KeysApi {
 			forceRefresh?: boolean;
 			refreshReason?: OAuthRefreshReason;
 			rejectedAccessToken?: string;
+			gatewayPool?: true;
 		},
 	): Promise<string | undefined>;
 	/**
@@ -1043,6 +1093,12 @@ export interface KeysApi {
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined>;
 	/** Resolve the first active auth source by precedence without refreshing credentials. */
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined;
+	/** Opaque identity of a runtime override without resolving config or stored credentials. */
+	runtimeIdentity?(provider: string): string | undefined;
+	/** Opaque identity for a literal or environment-backed provider config; never runs commands. */
+	configIdentity?(provider: string, sessionId?: string): string | undefined;
+	/** Opaque observation identity for a stored row; never runs commands. */
+	storedIdentity?(provider: string, credentialId: number): string | undefined;
 	/**
 	 * True when the provider has stored credentials but none of them carries
 	 * auth — i.e. its only credential is the KDL `empty-fallback` keyless-mode
@@ -1104,7 +1160,10 @@ export interface KeysApi {
 	 * failure backoff, and process hardening even when AuthStorage was created
 	 * independently and later attached to a registry.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		peek?: (config: string) => string | undefined,
+	): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:
@@ -1303,6 +1362,14 @@ export interface SessionsApi {
 	 * headroom, before considering a model/provider fallback.
 	 */
 	release(provider: string, sessionId: string): boolean;
+	/**
+	 * Read-only display and usage-attribution surface: the credential row that
+	 * most recently served `sessionId` for `provider`, including API-key rows
+	 * (which carry no OAuth identity). Selection, ranking, and rotation never
+	 * consult it. Optional because worker/broker seams may not expose it;
+	 * callers must treat its absence as "unknown attribution".
+	 */
+	sticky?(provider: string, sessionId: string | undefined): SessionCredential | undefined;
 }
 
 /** Usage reporting, observation, and provider configuration. */
@@ -1311,14 +1378,23 @@ export interface UsageApi {
 	report(
 		provider: Provider,
 		credential: AuthCredential,
-		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal; gatewayPool?: true },
 	): Promise<UsageReport | null>;
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
 	reports(options?: {
 		provider?: Provider;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
+		/** Optional sanitized observations from the same per-row reads, before report deduplication. */
+		onMeterObservations?: (observations: MeterObservation[]) => void;
 	}): Promise<UsageReport[] | null>;
+	/** Parse provider meter headers without side effects; capturedAt is when the gateway received the response. */
+	observeMeterHeaders?(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+		capturedAt?: number,
+	): Promise<MeterObservation | undefined>;
 	/** Ingest provider usage limits from response headers. */
 	ingestHeaders(
 		provider: Provider,

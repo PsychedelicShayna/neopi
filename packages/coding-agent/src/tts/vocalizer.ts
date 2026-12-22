@@ -37,13 +37,15 @@
  * questions); the event controller wires the per-session model source and
  * enhancer via {@link Vocalizer.setModelSource} and {@link Vocalizer.setEnhancer}.
  */
-import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import { type SpeechResult, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveSpeechCandidates } from "../tools/tts";
 import { decodePcm16Wav } from "../stt/wav";
 import { splitSpeechText } from "./segmenter";
 import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { logger } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
@@ -76,13 +78,16 @@ const MAX_REWRITES_IN_FLIGHT = 2;
 export interface VocalizerModelSource {
 	settings: Settings;
 	registry: ModelBrowserRegistry;
+	getSessionProvider?: () => string | undefined;
 }
 
 /** Resolve the first speech-role candidate that the local streaming worker can run. */
 export function resolveLocalSpeechModelId(source: VocalizerModelSource): string {
 	const pool = roleCandidatePool("speech", source.settings, source.registry);
 	const local = resolveRoleChain("speech", source.settings, pool).find(
-		candidate => candidate.model.api === "local-inference",
+		candidate =>
+			candidate.model.api === "local-inference" &&
+			(!cfgOffline.get(source.settings) || candidate.model.provider === source.getSessionProvider?.()),
 	);
 	return local?.model.id ?? TTS_LOCAL_MODELS[0].key;
 }
@@ -156,7 +161,18 @@ export class Vocalizer {
 
 	/** Wire (or drop) the live per-session model source used by local speech synthesis. */
 	setModelSource(source: VocalizerModelSource | null): void {
+		this.clear();
 		this.#modelSource = source;
+	}
+
+	/** Stop any active local synthesis when the session provider no longer permits it. */
+	enforceProviderPolicy(): boolean {
+		const source = this.#modelSource;
+		if (cfgOffline.get(source?.settings ?? settings) && source?.getSessionProvider?.() !== "local") {
+			this.clear();
+			return false;
+		}
+		return true;
 	}
 
 	/**
@@ -195,7 +211,13 @@ export class Vocalizer {
 	 */
 	pushDelta(text: string): void {
 		const speechSettings = this.#modelSource?.settings ?? settings;
-		if (this.#turnInterrupted || this.#suspensions > 0 || !cfgSpeechEnabled.get(speechSettings)) return;
+		if (
+			!this.enforceProviderPolicy() ||
+			this.#turnInterrupted ||
+			this.#suspensions > 0 ||
+			!cfgSpeechEnabled.get(speechSettings)
+		)
+			return;
 		if (!text) return;
 		if (this.#enhanced || (!this.#speakable && this.#enhancer && cfgSpeechEnhanced.get(speechSettings))) {
 			this.#pushEnhanced(text);
@@ -217,6 +239,7 @@ export class Vocalizer {
 	 * utterance may already be streaming.
 	 */
 	flush(): void {
+		if (!this.enforceProviderPolicy()) return;
 		this.#clearIdleTimer();
 		const utterance = this.#enhanced;
 		if (utterance) {
@@ -275,14 +298,25 @@ export class Vocalizer {
 				for (const segment of segments) handle.push(segment);
 				handle.end();
 			} else {
+				// speech.speed is a preference, not a requirement: send it only when it changes the rate, and
+				// once a model rejects it (no rate control, or none on this model) speak at its normal rate.
+				const preferredSpeed = cfgSpeechSpeed.get(source.settings);
+				let speed = preferredSpeed !== 1 ? preferredSpeed : undefined;
+				const options = { apiKey: source.registry.resolver(model, source.sessionId), signal: abort.signal };
 				const chunks = async function* () {
 					for (let index = 0; index < segments.length; index++) {
 						const segment = segments[index]!;
-						const result = await synthesizeSpeech(
-							model,
-							{ text: segment, format: "wav", speed: cfgSpeechSpeed.get(source.settings) },
-							{ apiKey: source.registry.resolver(model, source.sessionId), signal: abort.signal },
-						);
+						let result: SpeechResult;
+						try {
+							result = await synthesizeSpeech(model, { text: segment, format: "wav", speed }, options);
+						} catch (error) {
+							const rejected =
+								error instanceof ValidationError ||
+								(error instanceof ProviderHttpError && (error.status === 400 || error.status === 422));
+							if (speed === undefined || abort.signal.aborted || !rejected) throw error;
+							speed = undefined;
+							result = await synthesizeSpeech(model, { text: segment, format: "wav" }, options);
+						}
 						const decoded = decodePcm16Wav(result.audio);
 						yield { pcm: decoded.samples, sampleRate: decoded.sampleRate, index, text: segment };
 					}
@@ -391,7 +425,7 @@ export class Vocalizer {
 		const result = this.#boundedRewrite(block, utterance.abort.signal);
 		utterance.order = utterance.order.then(async () => {
 			const rewritten = await result;
-			if (utterance.abort.signal.aborted) return;
+			if (utterance.abort.signal.aborted || !this.enforceProviderPolicy()) return;
 			// Empty string: the model judged the block unspeakable (pure code).
 			if (rewritten === "") return;
 			// Null: rewrite failed/timed out — mechanical cleanup of the raw
@@ -444,7 +478,7 @@ export class Vocalizer {
 
 	/** Mechanical mode: feed ready segments, opening the session lazily. */
 	#pushSegments(segments: string[]): void {
-		if (segments.length === 0) return;
+		if (segments.length === 0 || !this.enforceProviderPolicy()) return;
 		if (!this.#handle) {
 			const abort = new AbortController();
 			this.#liveAborts.add(abort);

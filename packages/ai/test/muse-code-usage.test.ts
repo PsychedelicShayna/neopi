@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { museCodeUsageProvider } from "@oh-my-pi/pi-ai/usage/muse-code";
+import type { MeterObservation } from "../src/auth/meter-observation";
 
 const credential = {
 	type: "oauth" as const,
@@ -145,22 +146,22 @@ describe("Muse Code subscription usage", () => {
 		}
 	});
 
-	test("keeps quota current while Meta omits usage for an idle window", async () => {
+	test("keeps idle quota for routing without metering it after a bearer rotation", async () => {
 		const startedAt = 1_800_000_000_000;
 		const weeklyResetsAt = startedAt + 2 * 86_400_000;
 		let now = startedAt;
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		vi.spyOn(Math, "random").mockReturnValue(0.5);
-		let requests = 0;
+		const bearers: (string | null)[] = [];
 		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
 			usageFetch: Object.assign(
-				(input: string | URL | Request) => {
+				(input: string | URL | Request, init?: RequestInit) => {
 					const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 					if (!url.includes("/muse-code/key")) return Promise.resolve(new Response(null, { status: 503 }));
-					requests += 1;
+					bearers.push(new Headers(init?.headers).get("authorization"));
 					return Promise.resolve(
 						Response.json(
-							requests === 1
+							bearers.length === 1
 								? {
 										is_subs_active: true,
 										subs_usage: {
@@ -181,24 +182,39 @@ describe("Muse Code subscription usage", () => {
 		});
 		try {
 			await storage.credentials.reload();
-			await storage.credentials.set("muse-code", {
-				type: "oauth",
+			const original = {
+				type: "oauth" as const,
 				access: credential.accessToken,
 				refresh: "meta-refresh",
 				expires: startedAt + 86_400_000,
+				accountId: "same-subscription",
+			};
+			await storage.credentials.set("muse-code", original);
+
+			let observations: MeterObservation[] = [];
+			const pollOptions = {
+				provider: "muse-code",
+				onMeterObservations: (samples: MeterObservation[]) => {
+					observations = samples;
+				},
+			};
+			await storage.usage.reports(pollOptions);
+			expect(observations.map(sample => sample.report?.limits.map(limit => limit.id))).toEqual([["300m", "1w"]]);
+			await storage.credentials.upsert("muse-code", {
+				...original,
+				access: JSON.stringify({ oauthAccessToken: "rotated-account-access", apiKey: "LLM|subscription-key" }),
 			});
-
-			await storage.usage.reports();
 			now += 6 * 3_600_000;
-			const report = (await storage.usage.reports())?.find(entry => entry.provider === "muse-code");
+			const report = (await storage.usage.reports(pollOptions))?.find(entry => entry.provider === "muse-code");
 
-			expect(requests).toBe(2);
+			expect(bearers).toEqual(["Bearer meta-account-access", "Bearer rotated-account-access"]);
 			expect(report?.fetchedAt).toBe(now);
 			expect(report?.limits).toMatchObject([
 				{ id: "300m", amount: { usedFraction: 0 }, window: { durationMs: 18_000_000 } },
 				{ id: "1w", amount: { usedFraction: 0.02 }, window: { resetsAt: weeklyResetsAt } },
 			]);
 			expect(report?.limits[0]?.window?.resetsAt).toBeUndefined();
+			expect(observations).toEqual([]);
 		} finally {
 			storage.close();
 		}

@@ -247,3 +247,146 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		expect(harness.upstream).toHaveLength(0);
 	});
 });
+
+describe("auth-gateway transcription through an upload-and-poll provider", () => {
+	let harness: Harness | undefined;
+	afterEach(async () => {
+		await close(harness);
+		harness = undefined;
+	});
+
+	it("refuses timing requests up front and settles a job the client abandoned after acceptance", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-transcriptions-job-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("assemblyai", "assembly-secret");
+		const model = buildModel({
+			id: "universal-2",
+			name: "Universal-2",
+			api: "assemblyai-stt",
+			provider: "assemblyai",
+			baseUrl: "https://api.assemblyai.example/v2",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, speech: { audioInputPerHour: 0.15 } },
+			contextWindow: null,
+			maxTokens: null,
+			kind: "stt",
+		} satisfies ModelSpec<Api>);
+		const accepted = Promise.withResolvers<void>();
+		const clientGone = Promise.withResolvers<void>();
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const url = String(input);
+			requests.push(`${init?.method ?? "GET"} ${url.replace(model.baseUrl, "")}`);
+			if (url.endsWith("/upload")) return Response.json({ upload_url: "https://cdn.example/audio" });
+			if (url.endsWith("/transcript")) {
+				accepted.resolve();
+				return Response.json({ id: "job-1", status: "queued" });
+			}
+			if (init?.method === "DELETE") return Response.json({});
+			// The provider finishes (and bills) only after the client has disconnected.
+			await clientGone.promise;
+			return Response.json({ id: "job-1", status: "completed", text: "done", audio_duration: 3600 });
+		};
+		const handle = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["gw-token"],
+			storage,
+			resolveModel: id => (id === "assemblyai/universal-2" ? model : undefined),
+			version: "test",
+			fetch: fetchImpl,
+		});
+		harness = { url: handle.url, storage, upstream: [], handle, dir };
+		const observed: Array<{ costUsd?: number }> = [];
+		const recorded = Promise.withResolvers<void>();
+		vi.spyOn(storage.usage, "observe").mockImplementation(entry => {
+			observed.push(entry);
+			recorded.resolve();
+		});
+		const form = (verbose: boolean) => {
+			const body = new FormData();
+			body.append("model", "assemblyai/universal-2");
+			body.append("file", new File([AUDIO], "speech.wav", { type: "audio/wav" }));
+			if (verbose) body.append("response_format", "verbose_json");
+			return body;
+		};
+
+		const verbose = await fetch(`${handle.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body: form(true),
+		});
+		expect(verbose.status).toBe(400);
+		expect(requests).toHaveLength(0);
+
+		const client = new AbortController();
+		const abandoned = fetch(`${handle.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body: form(false),
+			signal: client.signal,
+		}).catch(() => undefined);
+		await accepted.promise;
+		client.abort();
+		await abandoned;
+		clientGone.resolve();
+		await recorded.promise;
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.costUsd).toBeCloseTo(0.15, 10);
+		expect(requests.at(-1)).toBe("DELETE /transcript/job-1");
+	});
+
+	it("charges a completed job once when its transcript cannot be retrieved", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gw-transcriptions-billed-"));
+		const storage = await AuthStorage.create(path.join(dir, "auth.db"));
+		storage.keys.setRuntime("soniox", "soniox-secret");
+		const model = buildModel({
+			id: "stt-async-v6",
+			name: "Soniox STT v6 Async",
+			api: "soniox-stt",
+			provider: "soniox",
+			baseUrl: "https://api.soniox.example/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, speech: { audioInputPerHour: 0.1 } },
+			contextWindow: null,
+			maxTokens: null,
+			kind: "stt",
+		} satisfies ModelSpec<Api>);
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const route = `${init?.method ?? "GET"} ${String(input).replace(model.baseUrl, "")}`;
+			requests.push(route);
+			if (route === "POST /files") return Response.json({ id: "file-1" });
+			if (route === "POST /transcriptions") return Response.json({ id: "job-1", status: "queued" });
+			if (route === "GET /transcriptions/job-1") {
+				return Response.json({ id: "job-1", status: "completed", audio_duration_ms: 3_600_000 });
+			}
+			if (route === "GET /transcriptions/job-1/transcript") return new Response("upstream broke", { status: 500 });
+			return new Response(null, { status: 204 });
+		};
+		const handle = startAuthGateway({
+			bind: "127.0.0.1:0",
+			bearerTokens: ["gw-token"],
+			storage,
+			resolveModel: id => (id === "soniox/stt-async-v6" ? model : undefined),
+			version: "test",
+			fetch: fetchImpl,
+		});
+		harness = { url: handle.url, storage, upstream: [], handle, dir };
+		const observed: Array<{ costUsd?: number }> = [];
+		vi.spyOn(storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		const body = new FormData();
+		body.append("model", "soniox/stt-async-v6");
+		body.append("file", new File([AUDIO], "speech.wav", { type: "audio/wav" }));
+		const response = await fetch(`${handle.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body,
+		});
+		expect(response.ok).toBe(false);
+		expect(observed).toHaveLength(1);
+		expect(observed[0]?.costUsd).toBeCloseTo(0.1, 10);
+		expect(requests.filter(route => route === "POST /transcriptions")).toHaveLength(1);
+	});
+});

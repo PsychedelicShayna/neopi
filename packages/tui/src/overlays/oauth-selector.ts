@@ -1,9 +1,12 @@
-import type { CredentialsApi, KeysApi } from "@oh-my-pi/pi-ai";
+import type { CredentialOrigin, CredentialsApi, KeysApi } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
-import { Container, ScrollView, type SgrMouseEvent, Spacer, TruncatedText } from "../index";
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
+import { Container, ScrollView, type SgrMouseEvent, TruncatedText } from "../index";
+import { provenanceColor, provenanceGlyph, provenanceSuffix, uiProvenance } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { OverlayPanel } from "../chrome/overlay-box";
+import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 import { MenuSelection } from "../components/menu-selection";
 import { MenuHelp, MenuHints } from "../components/menu-hints";
 import { editorKey, editorKeys } from "../chrome/keybinding-hints";
@@ -14,6 +17,7 @@ import {
 	MenuViewport,
 	type MenuViewportPosition,
 } from "../components/menu-navigation";
+import { compileMenuRegex } from "../menu-search";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { node, span, text } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
@@ -51,13 +55,14 @@ export interface OAuthSelectorSheet {
 const LIST_ROW_OFFSET = 1;
 
 /** Compact, human-readable tag for each credential-origin leg. */
-const ORIGIN_LABELS = {
-	runtime: "--api-key",
-	config: "config",
-	oauth: "login",
-	api_key: "api key",
-	env: "env",
-};
+function originLabel({ kind, envVar }: CredentialOrigin, showEnvVar = true): string {
+	if (kind === "runtime") return "--api-key";
+	if (kind === "env" && showEnvVar && envVar) {
+		return t("overlaysModel.oauthSelector.origin.envVar", { name: envVar });
+	}
+	return t(`overlaysModel.oauthSelector.origin.${kind}`);
+}
+
 /**
  * Component that renders an OAuth provider selector.
  */
@@ -81,8 +86,11 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	#authStorage: OAuthSelectorAuthSource;
 	#onSelectCallback: (providerId: string) => void;
 	#onCancelCallback: () => void;
-	#cancelLabel: string;
-	#statusMessage: string | undefined;
+	#cancelLabel: string | undefined;
+	#source: ListSourceState | undefined;
+	#restoreKey: string | undefined;
+	#allProvidersDisabled = false;
+	#locale = getLocale();
 	#validateAuthCallback?: (providerId: string) => Promise<boolean>;
 	#requestRenderCallback?: () => void;
 	#authState: Map<string, "checking" | "valid" | "invalid"> = new Map();
@@ -108,23 +116,24 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			requestRender?: () => void;
 			cancelLabel?: string;
 			sheet?: OAuthSelectorSheet;
+			source?: ListSourceState;
 		},
 	) {
-		super(mode === "login" ? "Select provider to login" : "Select provider to logout", "omp.overlay.oauth");
+		super(t(`overlaysModel.oauthSelector.title.terminal.${mode}`), "omp.overlay.oauth");
 		this.#mode = mode;
 		this.#authStorage = authStorage;
 		this.#onSelectCallback = onSelect;
 		this.#onCancelCallback = onCancel;
-		this.#cancelLabel = options?.cancelLabel ?? "close";
+		this.#cancelLabel = options?.cancelLabel;
 		this.#validateAuthCallback = options?.validateAuth;
 		this.#requestRenderCallback = options?.requestRender;
 		this.#sheet = options?.sheet;
+		this.#source = options?.source;
 		this.#menu = new MenuSelection<OAuthProviderInfo>([], {
 			getKey: provider => provider.id,
 			getSearchText: provider => this.#getProviderSearchText(provider),
 		});
-		// Load all OAuth providers
-		this.#loadProviders(options?.disabledProviders);
+		if (!this.#source) this.#loadProviders(options?.disabledProviders);
 		// Create list container
 		this.#listContainer = new Container();
 		this.addChild(this.#listContainer);
@@ -144,11 +153,20 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		this.#pickerRoot = undefined;
 	}
 
-	/** Re-read credential state after a sign-in stored one, keeping the query and selection. */
+	/** Re-read credential state after refresh or sign-in, keeping the query and selection. */
 	refreshAuth(): void {
+		this.#source = undefined;
 		this.#nativeItems = undefined;
 		this.#pickerItems = undefined;
-		this.#menu.setItems(this.#menu.items);
+		if (this.#mode === "logout") this.#loadProviders();
+		else this.#menu.setItems(this.#menu.items);
+		this.#restoreKey = undefined;
+		this.#updateList();
+		if (this.#mode === "logout") this.#startValidation();
+	}
+
+	setSourceError(reason: string): void {
+		this.#source = { kind: "error", reason };
 		this.#updateList();
 	}
 
@@ -169,6 +187,15 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		this.#maxVisible = rows;
 		this.#updateList();
 	}
+
+	#unavailableReason(provider: OAuthProviderInfo): string | undefined {
+		if (this.#mode === "logout") {
+			return this.#hasSelectableAuth(provider.id)
+				? undefined
+				: t("overlaysModel.oauthSelector.unavailable.credential");
+		}
+		return provider.available ? undefined : t("overlaysModel.oauthSelector.unavailable.status");
+	}
 	#hasSelectableAuth(providerId: string): boolean {
 		return this.#mode === "logout"
 			? this.#authStorage.credentials.has(providerId)
@@ -180,20 +207,23 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		if (this.#mode === "logout") {
 			// Logout stays unfiltered by `disabledProviders`: a now-disabled
 			// provider may still hold stored credentials worth removing.
-			this.#menu.setItems(providers.filter(provider => this.#hasSelectableAuth(provider.id)));
+			this.#menu.setItems(
+				providers.filter(provider => this.#hasSelectableAuth(provider.id)),
+				this.#restoreKey ?? this.#menu.selectedKey,
+			);
 		} else {
 			const disabled = new Set(disabledProviders);
 			// Hide a login entry when either its own id or the provider id it
 			// stores credentials under is disabled, so alias logins (e.g.
 			// `openai-codex-device` ⇒ `openai-codex`) disappear alongside the
 			// model provider they authenticate.
-			this.#menu.setItems(
-				providers.filter(
-					provider =>
-						!disabled.has(provider.id) &&
-						!(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
-				),
+			const enabled = providers.filter(
+				provider =>
+					!disabled.has(provider.id) &&
+					!(provider.storeCredentialsAs && disabled.has(provider.storeCredentialsAs)),
 			);
+			this.#allProvidersDisabled = providers.length > 0 && enabled.length === 0;
+			this.#menu.setItems(enabled);
 		}
 	}
 
@@ -275,8 +305,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	#getSourceLabel(providerId: string): string {
 		const origin = this.#authStorage.keys.source(providerId);
 		if (!origin) return "";
-		const detail = origin.kind === "env" && origin.envVar ? `env: ${origin.envVar}` : ORIGIN_LABELS[origin.kind];
-		return theme.fg("muted", ` (${detail})`);
+		return theme.fg("muted", ` (${originLabel(origin)})`);
 	}
 
 	#getStatusIndicator(providerId: string): string {
@@ -285,40 +314,30 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		if (state === "checking") {
 			const frameCount = theme.spinnerFrames.length;
 			const spinner = frameCount > 0 ? theme.spinnerFrames[this.#spinnerFrame % frameCount] : theme.status.pending;
-			return theme.fg("warning", ` ${spinner} checking`) + source;
+			return theme.fg("warning", ` ${spinner} ${t("overlaysModel.oauthSelector.state.checking")}`) + source;
 		}
 		if (state === "invalid") {
-			return theme.fg("error", ` ${theme.status.error} invalid`) + source;
+			return theme.fg("error", ` ${theme.status.error} ${t("overlaysModel.oauthSelector.state.invalid")}`) + source;
 		}
 		if (state === "valid") {
-			return theme.fg("success", ` ${theme.status.enabled} logged in`) + source;
+			return (
+				theme.fg("success", ` ${theme.status.enabled} ${t("overlaysModel.oauthSelector.state.valid")}`) + source
+			);
 		}
 		return this.#hasSelectableAuth(providerId)
-			? theme.fg("success", ` ${theme.status.enabled} logged in`) + source
+			? theme.fg("success", ` ${theme.status.enabled} ${t("overlaysModel.oauthSelector.state.valid")}`) + source
 			: "";
-	}
-
-	#isSearchEnabled(): boolean {
-		return true;
-	}
-
-	#shouldRenderSearchStatus(): boolean {
-		return this.#isSearchEnabled() || this.#menu.query.length > 0;
-	}
-
-	#renderStatusLine(_total: number): string {
-		return this.#search.render(72, { muted: text => theme.fg("muted", text) });
 	}
 
 	#getProviderSearchText(provider: OAuthProviderInfo): string {
 		let text = `${provider.name} ${provider.id}`;
 		const origin = this.#authStorage.keys.source(provider.id);
 		if (origin) {
-			text += ` logged in authenticated ${ORIGIN_LABELS[origin.kind]}`;
+			text += ` ${t("overlaysModel.oauthSelector.search.authenticated")} ${originLabel(origin, false)}`;
 			if (origin.envVar) text += ` ${origin.envVar}`;
 		}
 		if (!provider.available) {
-			text += " unavailable";
+			text += ` ${t("overlaysModel.oauthSelector.search.unavailable")}`;
 		}
 		return text;
 	}
@@ -327,8 +346,35 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	#syncSearchQuery(): void {
 		this.#menu.setQuery(this.#search.query, false);
 		this.#viewport.reveal();
-		this.#statusMessage = undefined;
 		this.#updateList();
+	}
+
+	#syncLocale(): void {
+		const locale = getLocale();
+		if (this.#locale === locale) return;
+		this.#locale = locale;
+		this.title = t(`overlaysModel.oauthSelector.title.terminal.${this.#mode}`);
+		this.#nativeItems = undefined;
+		this.#pickerItems = undefined;
+		this.#menu.setItems(this.#menu.items);
+		this.#updateList();
+	}
+
+	#getListState(): ListState | undefined {
+		const filterError = compileMenuRegex(this.#search.value)?.error;
+		const selected = this.#menu.selectedItem;
+		const unavailable = this.#allProvidersDisabled
+			? t("overlaysModel.oauthSelector.unavailable.allDisabled")
+			: selected && this.#unavailableReason(selected);
+		return resolveListState({
+			sourceCount: this.#menu.items.length,
+			visibleCount: this.#menu.visibleItems.length,
+			filtered: Boolean(this.#menu.query.trim()),
+			filterError,
+			source:
+				this.#source ?? (!filterError && unavailable ? { kind: "unavailable", reason: unavailable } : undefined),
+			empty: t(`overlaysModel.oauthSelector.empty.${this.#mode}`),
+		});
 	}
 
 	#updateList(): void {
@@ -337,13 +383,18 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		this.#listContainer.clear();
 		this.#listView = undefined;
 
-		const total = this.#menu.visibleItems.length;
+		const state = this.#getListState();
+		const items = state?.kind === "error" || state?.kind === "loading" ? [] : this.#menu.visibleItems;
+		const total = items.length;
 		const maxVisible = this.#maxVisible;
-		const { startIndex, endIndex } = this.#viewport.layout(
-			this.#menu.visibleItems.map(() => 1),
-			this.#menu.selectedIndex,
-			maxVisible,
-		);
+		const { startIndex, endIndex } =
+			total > 0
+				? this.#viewport.layout(
+						items.map(() => 1),
+						this.#menu.selectedIndex,
+						maxVisible,
+					)
+				: { startIndex: 0, endIndex: 0 };
 		this.#scrollStart = startIndex;
 		this.#visibleCount = endIndex - startIndex;
 
@@ -360,32 +411,28 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			this.#listContainer.addChild(sv);
 		}
 
-		// Search status line (scrollbar covers overflow indication)
-		if (this.#shouldRenderSearchStatus()) {
-			this.#listContainer.addChild(
-				!this.#search.focused && !this.#search.value
-					? new MenuHints(
-							() =>
-								`${editorKeys("tui.select.up", "tui.select.down")} select · / search · Enter choose · ${editorKey("tui.select.cancel")} ${this.#cancelLabel} · ? help`,
-							text => theme.fg("muted", text),
-							"jk gg/G C-u d e y",
-						)
-					: new TruncatedText(this.#renderStatusLine(total), 0, 0),
-			);
-		}
+		this.#listContainer.addChild(
+			!this.#search.focused && !this.#search.value
+				? new MenuHints(
+						() =>
+							t(state ? "overlaysModel.oauthSelector.footer.inactive" : "overlaysModel.oauthSelector.footer", {
+								select: editorKeys("tui.select.up", "tui.select.down"),
+								cancel: editorKey("tui.select.cancel"),
+								cancelLabel: this.#cancelLabel ?? t("overlaysModel.oauthSelector.hint.close"),
+							}),
+						text => theme.fg("muted", text),
+						"jk gg/G C-u d e y",
+					)
+				: new TruncatedText(
+						this.#search.render(72, { muted: text => theme.fg("muted", text), showRegexError: false }),
+						0,
+						0,
+					),
+		);
 
-		if (total === 0) {
-			const message =
-				this.#menu.items.length === 0
-					? this.#mode === "login"
-						? "No OAuth providers available"
-						: "No stored provider credentials to log out"
-					: "No matching providers";
-			this.#listContainer.addChild(new TruncatedText(theme.fg("muted", message), 0, 0));
-		}
-		if (this.#statusMessage) {
-			this.#listContainer.addChild(new Spacer(1));
-			this.#listContainer.addChild(new TruncatedText(theme.fg("warning", this.#statusMessage), 0, 0));
+		if (state) {
+			const tone = state.kind === "error" ? "error" : state.kind === "unavailable" ? "warning" : "muted";
+			this.#listContainer.addChild(new TruncatedText(theme.fg(tone, state.text), 0, 0));
 		}
 	}
 
@@ -397,17 +444,18 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			const provider = items[i];
 			if (!provider) continue;
 			const isSelected = i === this.#menu.selectedIndex;
-			const isAvailable = provider.available;
+			const isAvailable = this.#unavailableReason(provider) === undefined;
 			const statusIndicator = this.#getStatusIndicator(provider.id);
+			const suffix = provenanceSuffix(this.#providerProvenance(provider));
 
 			let line = "";
 			if (isSelected) {
 				const prefix = theme.fg("accent", `${theme.nav.cursor} `);
 				const text = isAvailable ? theme.fg("accent", provider.name) : theme.fg("dim", provider.name);
-				line = prefix + text + statusIndicator;
+				line = prefix + text + suffix + statusIndicator;
 			} else {
 				const text = isAvailable ? `  ${provider.name}` : theme.fg("dim", `  ${provider.name}`);
-				line = text + statusIndicator;
+				line = text + suffix + statusIndicator;
 			}
 			if (!isSelected && i === this.#hoveredIndex) {
 				line = theme.bg("selectedBg", line);
@@ -418,7 +466,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	}
 	navigationSnapshot(): unknown {
 		return {
-			selectedKey: this.#menu.selectedKey,
+			selectedKey: this.#restoreKey ?? this.#menu.selectedKey,
 			search: this.#search.navigationSnapshot(),
 			viewportTop: this.#viewport.top,
 		};
@@ -430,7 +478,8 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		this.#navigationKeys.reset();
 		this.#search.restoreNavigation(state.search);
 		this.#menu.setQuery(this.#search.query, false);
-		if (typeof state.selectedKey === "string") this.#menu.setSelectedKey(state.selectedKey);
+		if (this.#source?.kind === "loading") this.#restoreKey = state.selectedKey;
+		else if (typeof state.selectedKey === "string") this.#menu.setSelectedKey(state.selectedKey);
 		this.#viewport.setTop(state.viewportTop);
 		this.#updateList();
 	}
@@ -441,6 +490,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	}
 
 	override render(width: number): readonly string[] {
+		this.#syncLocale();
 		return this.#help.render(super.render(width), width);
 	}
 
@@ -459,7 +509,6 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		const action = this.#navigationKeys.read(data);
 		if (action === undefined || action === "pending") return;
 		if (applyMenuMotion(action, this.#menu, this.#viewport, { wrap: true }).handled) {
-			this.#statusMessage = undefined;
 			this.#updateList();
 			return;
 		}
@@ -481,35 +530,49 @@ export class OAuthSelectorComponent extends OverlayPanel {
 
 	/** Confirm the selected provider (Enter or mouse click). */
 	#confirmSelection(): void {
-		const selectedProvider = this.#menu.selectedItem;
-		if (selectedProvider?.available) {
-			this.#statusMessage = undefined;
-			this.stopValidation();
-			this.#onSelectCallback(selectedProvider.id);
-		} else if (selectedProvider) {
-			this.#statusMessage = "Provider unavailable in this environment.";
-			this.#updateList();
+		const state = this.#getListState();
+		if (state) {
+			if (this.#mode === "logout" && state.kind === "unavailable" && !this.#source) {
+				// Stored auth may have disappeared since the picker sent its action bar.
+				this.#nativeItems = undefined;
+				this.#pickerItems = undefined;
+				this.#updateList();
+			}
+			return;
 		}
+		const selectedProvider = this.#menu.selectedItem;
+		if (!selectedProvider) return;
+		this.stopValidation();
+		this.#onSelectCallback(selectedProvider.id);
 	}
 
 	/** Credential status of a provider row: `value` (state) and `detail` (origin) spans. */
 	#describeStatus(providerId: string): { value?: readonly TspSpan[]; detail?: readonly TspSpan[] } {
 		const origin = this.#authStorage.keys.source(providerId);
-		const detail = origin
-			? [
-					span(
-						origin.kind === "env" && origin.envVar ? `env: ${origin.envVar}` : ORIGIN_LABELS[origin.kind],
-						"muted",
-					),
-				]
-			: undefined;
+		const detail = origin ? [span(originLabel(origin), "muted")] : undefined;
 		const state = this.#authState.get(providerId);
-		if (state === "checking") return { value: [span("checking", "warning", { fx: "pulse" })], detail };
-		if (state === "invalid") return { value: [span("invalid", "error")], detail };
+		if (state === "checking") {
+			return { value: [span(t("overlaysModel.oauthSelector.state.checking"), "warning", { fx: "pulse" })], detail };
+		}
+		if (state === "invalid")
+			return { value: [span(t("overlaysModel.oauthSelector.state.invalid"), "error")], detail };
 		if (state === "valid" || this.#hasSelectableAuth(providerId)) {
-			return { value: [span("logged in", "success")], detail };
+			return { value: [span(t("overlaysModel.oauthSelector.state.valid"), "success")], detail };
 		}
 		return { detail };
+	}
+
+	#providerProvenance(provider: OAuthProviderInfo) {
+		return this.#mode === "login" && provider.loginFeatureId
+			? uiProvenance("features", provider.loginFeatureId)
+			: undefined;
+	}
+
+	#nativeProviderLabel(provider: OAuthProviderInfo): TspText {
+		const provenance = this.#providerProvenance(provider);
+		return provenance
+			? [span(provider.name), span(` ${provenanceGlyph(provenance)}`, provenanceColor(provenance))]
+			: provider.name;
 	}
 
 	/** One provider card: initials mark, origin detail, auth-state dot, disabled reason. */
@@ -524,29 +587,25 @@ export class OAuthSelectorComponent extends OverlayPanel {
 					: state === "valid" || this.#hasSelectableAuth(provider.id)
 						? "success"
 						: "muted";
-		const source = origin
-			? origin.kind === "env" && origin.envVar
-				? `env: ${origin.envVar}`
-				: ORIGIN_LABELS[origin.kind]
-			: undefined;
-		const detail = !source
-			? "Not configured"
-			: origin?.kind === "oauth"
-				? `Signed in · ${source}`
-				: `API key · ${source}`;
+		const detail = origin
+			? t(`overlaysModel.oauthSelector.credential.${origin.kind === "oauth" ? "signedIn" : "apiKey"}`, {
+					source: originLabel(origin),
+				})
+			: t("overlaysModel.oauthSelector.credential.unconfigured");
 		const initials = provider.name
 			.split(/[^\p{L}\p{N}]+/u)
 			.filter(word => word.length > 0)
 			.slice(0, 2)
 			.map(word => word[0]!.toUpperCase())
 			.join("");
+		const disabled = this.#unavailableReason(provider);
 		return {
 			id: provider.id,
-			label: provider.name,
+			label: this.#nativeProviderLabel(provider),
 			detail,
 			mark: { text: initials, seed: provider.id },
 			dot,
-			...(provider.available ? {} : { disabled: "Provider unavailable in this environment" }),
+			...(disabled ? { disabled } : {}),
 		};
 	}
 
@@ -556,44 +615,53 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		this.#pickerItems ??= all.map(provider => this.#pickerItem(provider));
 		const query = this.#menu.query;
 		const login = this.#mode === "login";
-		const search = this.#shouldRenderSearchStatus() ? pickerQuery(this.#search.input) : pickerQuery(null);
+		const search = pickerQuery(this.#search.input);
+		const state = this.#getListState();
+		const hideRows = state?.kind === "error" || state?.kind === "loading";
+		const hasRows = !hideRows && this.#menu.visibleItems.length > 0;
+		const unavailable = state?.kind === "unavailable" && hasRows ? state.text : undefined;
 		const sheet = this.#sheet;
 		const leave: TspPickerAction = sheet
 			? pickerAction(sheet.leave.id, sheet.leave.label, "escape", { end: true })
 			: CLOSE_ACTION;
 		this.#pickerRoot = dockedPicker({
 			...(sheet ? { role: sheet.role } : {}),
-			title: sheet?.title ?? (login ? "Sign in" : "Sign out"),
-			subtitle: sheet?.subtitle ?? (login ? "Pick a provider" : "Remove stored credentials"),
+			title: sheet?.title ?? t(`overlaysModel.oauthSelector.action.${this.#mode}`),
+			subtitle: unavailable ?? sheet?.subtitle ?? t(`overlaysModel.oauthSelector.subtitle.${this.#mode}`),
 			icon: "key-round",
-			noun: "providers",
+			noun: t("overlaysModel.oauthSelector.noun"),
 			size: sheet?.size ?? "md",
 			layout: "cards",
 			preview: "none",
 			...search,
-			placeholder: "Search providers…",
+			placeholder: t("overlaysModel.oauthSelector.search.picker"),
 			items: this.#pickerItems,
-			...(query.length > 0 ? { order: this.#menu.visibleItems.map(provider => provider.id) } : {}),
-			selected: this.#menu.selectedKey ?? null,
+			...(hideRows ? { order: [] } : query ? { order: this.#menu.visibleItems.map(provider => provider.id) } : {}),
+			selected: hasRows ? (this.#menu.selectedKey ?? null) : null,
 			total: all.length,
-			empty: login ? "No OAuth providers available" : "No stored provider credentials to log out",
-			...(this.#statusMessage ? { message: this.#statusMessage } : {}),
+			...pickerListState(unavailable ? undefined : state),
 			...(sheet?.status ? { strip: { label: sheet.status, items: [] } } : {}),
 			actions: [
-				pickerAction(
-					"confirm",
-					login ? "Sign in" : "Sign out",
-					"enter",
-					login ? { primary: true } : { primary: true, danger: true },
-				),
+				...(!state && this.#menu.selectedItem
+					? [
+							pickerAction(
+								"confirm",
+								t(`overlaysModel.oauthSelector.action.${this.#mode}`),
+								"enter",
+								login ? { primary: true } : { primary: true, danger: true },
+							),
+						]
+					: []),
 				{
 					...leave,
 					label: this.#search.focused
-						? "Back to list"
+						? t("overlaysModel.oauthSelector.action.back")
 						: sheet
 							? sheet.leave.label
-							: this.#cancelLabel === "close"
-								? "Close"
+							: this.#cancelLabel === undefined || this.#cancelLabel === "close"
+								? this.#search.value
+									? t("tui.picker.clear_search")
+									: t("overlaysModel.oauthSelector.action.close")
 								: this.#cancelLabel,
 				},
 			],
@@ -602,6 +670,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 	}
 
 	override describe(cx: DescribeContext): NativeNode {
+		this.#syncLocale();
 		if (this.#help.open) return this.#help.describe();
 		if (cx.supports("picker")) return this.#describePicker();
 		if (this.#nativeRoot) return this.#nativeRoot;
@@ -612,8 +681,8 @@ export class OAuthSelectorComponent extends OverlayPanel {
 				node(
 					"item",
 					{
-						label: provider.name,
-						tone: provider.available ? undefined : "muted",
+						label: this.#nativeProviderLabel(provider),
+						tone: this.#unavailableReason(provider) ? "muted" : undefined,
 						...this.#describeStatus(provider.id),
 					},
 					undefined,
@@ -621,38 +690,33 @@ export class OAuthSelectorComponent extends OverlayPanel {
 				),
 			);
 		}
-		const query = this.#menu.query;
-		const children: NativeNode[] = [];
-		if (this.#shouldRenderSearchStatus()) {
-			children.push(
-				node(
-					"input",
-					{ text: this.#search.value, cursor: this.#search.cursor, placeholder: "Type to search" },
-					undefined,
-					"search",
-				),
-			);
-		}
-		const empty =
-			this.#menu.items.length === 0
-				? this.#mode === "login"
-					? "No OAuth providers available"
-					: "No stored provider credentials to log out"
-				: "No matching providers";
-		children.push(
+		const state = this.#getListState();
+		const hideRows = state?.kind === "error" || state?.kind === "loading";
+		const visibleItems = hideRows ? [] : this.#nativeItems;
+		const tone = state?.kind === "error" ? "error" : state?.kind === "unavailable" ? "warning" : "muted";
+		const children: NativeNode[] = [
+			node(
+				"input",
+				{
+					text: this.#search.value,
+					cursor: this.#search.cursor,
+					placeholder: t("overlaysModel.oauthSelector.search.card"),
+				},
+				undefined,
+				"search",
+			),
 			node(
 				"list",
 				{
-					selected: this.#menu.selectedKey ?? null,
-					filter: query.trim() || undefined,
-					empty: [span(empty, "muted")],
+					selected: visibleItems.length ? (this.#menu.selectedKey ?? null) : null,
+					...(state && visibleItems.length === 0 ? { empty: [span(state.text, tone)] } : {}),
 					max: { lines: OAUTH_SELECTOR_MAX_VISIBLE },
 				},
-				this.#nativeItems,
+				visibleItems,
 				"list",
 			),
-		);
-		if (this.#statusMessage) children.push(text([span(this.#statusMessage, "warning")]));
+		];
+		if (state && visibleItems.length > 0) children.push(text([span(state.text, tone)]));
 		this.#nativeRoot = overlayCard(this.nativeRole, this.title, children);
 		return this.#nativeRoot;
 	}
@@ -675,12 +739,12 @@ export class OAuthSelectorComponent extends OverlayPanel {
 			}
 			return;
 		}
+		if (this.#source || compileMenuRegex(this.#search.value)?.error) return;
 		if (ev?.kind === "select") {
 			const index = this.#menu.visibleItems.findIndex(provider => provider.id === ev.item);
 			if (index < 0 || index === this.#menu.selectedIndex) return;
 			this.#menu.setSelectedIndex(index);
 			this.#viewport.reveal();
-			this.#statusMessage = undefined;
 			this.#updateList();
 			return;
 		}
@@ -691,7 +755,6 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		if (index !== this.#menu.selectedIndex) {
 			this.#menu.setSelectedIndex(index);
 			this.#viewport.reveal();
-			this.#statusMessage = undefined;
 			this.#updateList();
 		}
 		this.#confirmSelection();
@@ -699,10 +762,9 @@ export class OAuthSelectorComponent extends OverlayPanel {
 
 	/** Move the selection one step for a wheel notch (clamped, no wrap). */
 	handleWheel(delta: -1 | 1): void {
-		if (this.#menu.visibleItems.length === 0) return;
+		if (this.#source || compileMenuRegex(this.#search.value)?.error || this.#menu.visibleItems.length === 0) return;
 		if (!this.#menu.move(delta, false)) return;
 		this.#viewport.reveal();
-		this.#statusMessage = undefined;
 		this.#updateList();
 	}
 
@@ -731,7 +793,7 @@ export class OAuthSelectorComponent extends OverlayPanel {
 		if (target !== this.#menu.selectedIndex) {
 			this.#menu.setSelectedIndex(target);
 			this.#viewport.reveal();
-			this.#statusMessage = undefined;
+			this.#updateList();
 		}
 		this.#confirmSelection();
 	}

@@ -1,0 +1,12 @@
+auth "assemblyai" {
+	name "AssemblyAI"
+	env "ASSEMBLYAI_API_KEY"
+	login "api-key" {
+		auth-url "https://www.assemblyai.com/dashboard/home"
+		instructions "Copy an API key from the AssemblyAI dashboard."
+		prompt "Paste your AssemblyAI API key" placeholder="API key"
+		normalize "strip-bearer"
+		// The authenticated listing accepts Bearer, which the validator sends.
+		validate "models-endpoint" label="AssemblyAI" url="https://api.assemblyai.com/v2/transcript?limit=1"
+	}
+}

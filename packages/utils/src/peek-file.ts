@@ -30,14 +30,28 @@ function withSyncPoolBuffer<T>(maxBytes: number, op: (buffer: Uint8Array) => T):
 /**
  * Synchronously reads up to `maxBytes` from the start of `filePath` and returns `op(header)`.
  * If the file is shorter, `header` is only the bytes actually read.
+ * `"regular"` opens nonblocking and passes an empty window for special files.
+ * `"regular-no-follow"` also refuses a final symlink.
  */
-export function peekFileSync<T>(filePath: string, maxBytes: number, op: (header: Uint8Array) => T): T {
+export function peekFileSync<T>(
+	filePath: string,
+	maxBytes: number,
+	op: (header: Uint8Array) => T,
+	mode?: "regular" | "regular-no-follow",
+): T {
 	if (maxBytes <= 0) {
 		return op(EMPTY_BUFFER);
 	}
 
-	const fileHandle = fs.openSync(filePath, "r");
+	// Checking the path before opening would race a replacement FIFO.
+	const noFollow = mode === "regular-no-follow" ? fs.constants.O_NOFOLLOW : 0;
+	if (mode === "regular-no-follow" && !noFollow && !fs.lstatSync(filePath).isFile()) return op(EMPTY_BUFFER);
+	const fileHandle = fs.openSync(
+		filePath,
+		mode ? fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (noFollow ?? 0) : "r",
+	);
 	try {
+		if (mode && !fs.fstatSync(fileHandle).isFile()) return op(EMPTY_BUFFER);
 		return withSyncPoolBuffer(maxBytes, buffer => {
 			const bytesRead = fs.readSync(fileHandle, buffer, 0, buffer.byteLength, 0);
 			return op(buffer.subarray(0, bytesRead));

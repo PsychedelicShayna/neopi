@@ -257,15 +257,15 @@ export class MarketplaceManager {
 		return results;
 	}
 
-	async listMarketplaces(): Promise<MarketplaceRegistryEntry[]> {
-		const reg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
+	async listMarketplaces(options?: { strict?: boolean }): Promise<MarketplaceRegistryEntry[]> {
+		const reg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath, options);
 		return reg.marketplaces;
 	}
 
 	// ── Plugin discovery ──────────────────────────────────────────────────────
 
-	async listAvailablePlugins(marketplace?: string): Promise<MarketplacePluginEntry[]> {
-		const reg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
+	async listAvailablePlugins(marketplace?: string, options?: { strict?: boolean }): Promise<MarketplacePluginEntry[]> {
+		const reg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath, options);
 
 		if (marketplace !== undefined) {
 			const entry = reg.marketplaces.find(m => m.name === marketplace);
@@ -694,10 +694,10 @@ export class MarketplaceManager {
 
 	// ── Plugin state ──────────────────────────────────────────────────────────
 
-	async listInstalledPlugins(): Promise<InstalledPluginSummary[]> {
-		const userReg = await readInstalledPluginsRegistry(this.#opts.installedRegistryPath);
+	async listInstalledPlugins(options?: { strict?: boolean }): Promise<InstalledPluginSummary[]> {
+		const userReg = await readInstalledPluginsRegistry(this.#opts.installedRegistryPath, options);
 		const projectReg = this.#opts.projectInstalledRegistryPath
-			? await readInstalledPluginsRegistry(this.#opts.projectInstalledRegistryPath)
+			? await readInstalledPluginsRegistry(this.#opts.projectInstalledRegistryPath, options)
 			: null;
 
 		// Only enabled project installs shadow user installs — a disabled project copy leaves

@@ -6,14 +6,16 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
  * command plus the control-only commands. A TUI presenter is attached once
  * the interactive mode is up; until then screen commands answer `no_tui`.
  */
+import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { HtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import { logger } from "@oh-my-pi/pi-utils";
 import { BUILD_INFO } from "../build-info";
 import followUpWarning from "../prompts/control-follow-up-warning.md" with { type: "text" };
 import { lookup } from "../config/registry";
 import { resolveSessionModelSelector } from "../config/session-model-selector";
-import { readSetting, unsetSetting, writeSetting } from "./settings-adapter";
+import { readSetting, writeSetting } from "./settings-adapter";
 import { RpcPromptResults } from "../modes/rpc/rpc-prompt-results";
 import { RpcRoles } from "../modes/rpc/rpc-roles";
 import {
@@ -24,17 +26,35 @@ import {
 import type { RpcLiveControl } from "../modes/rpc/rpc-live";
 import { RPC_CAPABILITIES } from "../modes/rpc/rpc-capabilities";
 import type { RpcCommand, RpcSubagentSubscriptionLevel } from "../modes/rpc/rpc-types";
+import type {
+	ExtensionAskDialogQuestion,
+	ExtensionAskDialogResult,
+	ExtensionFormDialogResult,
+	ExtensionUIDialogOptions,
+} from "../extensibility/extensions";
 import type { AgentSession } from "../session/agent-session";
+import { inspectSessionFileLease } from "../session/session-lease";
 import { AgentRegistry } from "../registry/agent-registry";
 import { executeSend } from "../irc/messaging";
 import { IrcBus } from "../irc/bus";
-import { currentControlActor, runAsControlActor } from "./actor";
+import {
+	type ControlActor,
+	controlOperationActor,
+	currentControlActor,
+	runAsControlActor,
+	runAsControlCommand,
+} from "./actor";
 import { HostBudget, MAX_KEYS_BYTES, workClass } from "./budget";
 import { RPC_COMMAND_TYPES } from "./parity";
 import { encodeKeyId, encodeSgrMouse } from "./keys";
 import { ControlMonitorService, type MonitorGrantInfo } from "./monitor-service";
 import type { ControlPresenter, RewindOutcome } from "./presenter";
-import { newControlInstanceId, publishControlEndpoint, type ControlPublication } from "./registry";
+import {
+	type ControlMetadata,
+	type ControlPublication,
+	newControlInstanceId,
+	publishControlEndpoint,
+} from "./registry";
 import { ControlServer, type ControlConnection } from "./server";
 import { APPROVAL_GATED_SETTINGS, cfgControlApprovals, cfgControlSecretInput } from "./settings";
 import { settingsProjectPath } from "./settings-reload";
@@ -98,32 +118,35 @@ const hosts = new WeakMap<AgentSession, ControlHost>();
 const liveHosts = new Set<ControlHost>();
 
 export interface ControlCallerIdentity {
-	instanceId: string;
-	token: string;
+	metadata: ControlMetadata;
 	controlChain: string[];
 }
 
 /** Publication of the in-process host, so the ctl tool can bind its caller. */
-export function currentControlCaller(): ControlCallerIdentity | null {
-	const actor = currentControlActor();
+export function currentControlCaller(sessionId?: string): ControlCallerIdentity | null {
+	let fallback: ControlCallerIdentity | null = null;
 	for (const host of liveHosts) {
-		const token = host.publication?.token;
-		if (!token) continue;
-		if (actor) {
-			for (const connection of host.connections()) {
-				if (connection.id === actor.connectionId) {
-					return { instanceId: host.instanceId, token, controlChain: connection.propagatedChain };
-				}
-			}
+		const metadata = host.publication?.metadata();
+		if (!metadata || (sessionId !== undefined && metadata.sessionId !== sessionId)) continue;
+		const actor = host.dialogActor();
+		if (actor?.hostInstanceId === host.instanceId) {
+			return { metadata, controlChain: actor.controlChain?.slice() ?? [] };
 		}
+		if (sessionId !== undefined) return { metadata, controlChain: [] };
+		if (!fallback || host.hasTurnInput()) fallback = { metadata, controlChain: [] };
 	}
-	for (const host of liveHosts) {
-		const token = host.publication?.token;
-		if (!token) continue;
-		return { instanceId: host.instanceId, token, controlChain: [] };
-	}
-	return null;
+	return fallback;
 }
+
+type GuestAskDialog = (
+	questions: ExtensionAskDialogQuestion[],
+	options: ExtensionUIDialogOptions,
+) => Promise<ExtensionAskDialogResult | "unavailable" | undefined>;
+
+type GuestFormDialog = (
+	form: HtmlForm,
+	options: ExtensionUIDialogOptions,
+) => Promise<ExtensionFormDialogResult | "unavailable" | undefined>;
 
 interface ConnectionBridges {
 	forwarder: RpcSessionEventForwarder;
@@ -131,6 +154,8 @@ interface ConnectionBridges {
 	hostUris: RpcHostUriBridge;
 	approvals: RpcToolApprovalBridge;
 	pending: RpcPendingExtensionRequests;
+	askDialog?: GuestAskDialog;
+	formDialog?: GuestFormDialog;
 }
 
 type ConnectionRpcHandler = (command: RpcCommand) => Promise<RpcResponse>;
@@ -265,7 +290,11 @@ export class ControlHost {
 					protocolVersion: 1,
 					supportedProtocolVersions: [1, 2],
 					// Dictation records with this process's microphone: only a terminal session owns one.
-					capabilities: [...RPC_CAPABILITIES, "control_v1", ...(this.presenter ? ["dictation"] : [])],
+					capabilities: [
+						...RPC_CAPABILITIES,
+						"control_v1",
+						...(this.presenter ? ["dictation", "rich_dialog_provenance_v1"] : []),
+					],
 				});
 			},
 			onClosed: (connection: ControlConnection) => {
@@ -474,10 +503,19 @@ export class ControlHost {
 	}
 
 	async #dispatch(connection: ControlConnection, frame: Record<string, unknown>): Promise<void> {
+		const type = frame.type;
 		return runAsControlActor(
 			{
 				connectionId: connection.id,
 				label: connection.label || "ctl",
+				hostInstanceId: this.instanceId,
+				controlChain:
+					connection.callerInstanceId || connection.controlChain.length > 0
+						? connection.propagatedChain
+						: undefined,
+				...(type === "prompt" || type === "steer" || type === "follow_up" || type === "abort_and_prompt"
+					? { origin: connection.origin }
+					: {}),
 				humanAtAdmission: this.#revisions.human,
 				humanNow: () => this.#revisions.human,
 			},
@@ -496,7 +534,13 @@ export class ControlHost {
 			this.#reply(connection, frame, await this.monitor.handle(connection, connection.monitor, frame));
 			return;
 		}
-		if (connection.probe && type !== "get_status" && type !== "state" && type !== "bye") {
+		if (
+			connection.probe &&
+			type !== "get_status" &&
+			type !== "state" &&
+			type !== "get_session_file_lease" &&
+			type !== "bye"
+		) {
 			this.#reply(connection, frame, {
 				success: false,
 				error: "probe connections are read-only",
@@ -564,11 +608,38 @@ export class ControlHost {
 		return initialization;
 	}
 
+	/** Only the attachment whose delivered input produced the Ask may answer it. */
+	guestAskDialog(): GuestAskDialog | undefined {
+		return this.#guestDialogBridges()?.askDialog;
+	}
+
+	hasTurnInput(): boolean {
+		return this.#options.session.agent.turnInput !== undefined;
+	}
+
+	dialogActor(): ControlActor | undefined {
+		return controlOperationActor(this.#options.session.agent.turnInput);
+	}
+
+	guestFormDialog(): GuestFormDialog | undefined {
+		return this.#guestDialogBridges()?.formDialog;
+	}
+
+	#guestDialogBridges(): ConnectionBridges | undefined {
+		const actor = this.dialogActor();
+		if (!actor || actor.humanNow() !== actor.humanAtAdmission) return undefined;
+		for (const connection of this.#connections) {
+			if (connection.id === actor.connectionId) return this.#bridges.get(connection);
+		}
+		return undefined;
+	}
+
 	async #createHandlerFor(
 		connection: ControlConnection,
 		subscription?: Record<string, unknown>,
 	): Promise<ConnectionRpcHandler> {
-		const { RpcPendingExtensionRequests, createRpcCommandHandler } = await import("../modes/rpc/rpc-mode");
+		const { RpcPendingExtensionRequests, createRpcCommandHandler, requestRpcAskDialog, requestRpcFormDialog } =
+			await import("../modes/rpc/rpc-mode");
 		if (!this.#connections.has(connection)) throw new Error("control connection closed");
 		const session = this.#options.session;
 		const output = (frame: object) => {
@@ -644,7 +715,7 @@ export class ControlHost {
 				const space = message.indexOf(" ");
 				const name = message.slice(1, space < 0 ? undefined : space);
 				if (!session.customCommands.some(loaded => loaded.command.name === name)) return null;
-				return session.executeCustomCommand(message);
+				return runAsControlCommand(currentControlActor(), () => session.executeCustomCommand(message));
 			},
 			emitAvailableCommandsUpdate: async () => {
 				const { buildAvailableSlashCommands } = await import("../slash-commands/available-commands");
@@ -670,7 +741,29 @@ export class ControlHost {
 			createUiContext: () => {
 				throw new Error("control login uses the pane dialog");
 			},
-			origin: connection.origin,
+			setAskDialogEnabled:
+				this.#options.role === "tui"
+					? enabled => {
+							bridges.askDialog = enabled
+								? (questions, options) =>
+										requestRpcAskDialog(pending, output, questions, options).catch(
+											() => "unavailable" as const,
+										)
+								: undefined;
+						}
+					: undefined,
+			get origin() {
+				return currentControlActor()?.origin;
+			},
+			setFormDialogEnabled:
+				this.#options.role === "tui"
+					? enabled => {
+							bridges.formDialog = enabled
+								? (form, options) =>
+										requestRpcFormDialog(pending, output, form, options).catch(() => "unavailable" as const)
+								: undefined;
+						}
+					: undefined,
 		});
 		this.#handlers.set(connection, handler);
 		return handler;
@@ -731,6 +824,26 @@ export class ControlHost {
 					data: this.snapshot(frame.target === "view" ? "view" : "root"),
 				});
 				return;
+			case "get_session_file_lease": {
+				const { sessionFile } = frame;
+				if (typeof sessionFile !== "string" || !path.isAbsolute(sessionFile)) {
+					this.#reply(connection, frame, {
+						success: false,
+						code: "invalid_argument",
+						error: "sessionFile must be an absolute path",
+					});
+					return;
+				}
+				this.#reply(connection, frame, {
+					success: true,
+					data: inspectSessionFileLease(sessionFile, {
+						pid: process.pid,
+						instanceId: this.instanceId,
+						imageId: this.imageId,
+					}),
+				});
+				return;
+			}
 			case "subscribe":
 				this.#subscribed.add(connection);
 				await this.#handlerFor(connection, frame);
@@ -743,7 +856,7 @@ export class ControlHost {
 				const text = String(frame.text ?? "");
 				const images =
 					type === "input" && Array.isArray(frame.images) ? (frame.images as ImageContent[]) : undefined;
-				const result = await presenter!.submit(text, images);
+				const result = await presenter!.submit(text, images, type === "slash" ? currentControlActor() : undefined);
 				this.#notify(connection, type === "slash" ? text : "input");
 				this.#reply(connection, frame, { success: true, data: result });
 				return;
@@ -775,7 +888,7 @@ export class ControlHost {
 					});
 					return;
 				}
-				if (actionId === "app.exit") {
+				if (actionId === "app.agent.menu") {
 					this.#reply(connection, frame, {
 						success: false,
 						error: "exiting this pane closes the control connection; exit from the pane itself",
@@ -952,11 +1065,19 @@ export class ControlHost {
 				await this.#switchModel(connection, frame);
 				return;
 			case "reload_settings": {
-				if (frame.scope !== "global" && frame.scope !== "project") {
+				if (frame.scope !== "global" && frame.scope !== "project" && frame.scope !== "session") {
 					this.#reply(connection, frame, {
 						success: false,
 						code: "invalid_value",
-						error: "Reload scope must be global or project",
+						error: "Reload scope must be global, project, or session",
+					});
+					return;
+				}
+				if (frame.scope === "session" && !this.#options.session.sessionFile) {
+					this.#reply(connection, frame, {
+						success: false,
+						code: "invalid_value",
+						error: "This host has no session file",
 					});
 					return;
 				}
@@ -977,14 +1098,15 @@ export class ControlHost {
 						return;
 					}
 				}
-				await this.#options.session.settings.applySettingsReload();
+				if (frame.scope === "session") await this.#options.session.settings.recheckSettingsFiles("session");
+				else await this.#options.session.settings.applySettingsReload();
 				this.#reply(connection, frame, { success: true, data: { applied: true } });
 				return;
 			}
 			case "settings_get":
 			case "settings_set":
 			case "settings_unset":
-				this.#settings(connection, frame);
+				await this.#settings(connection, frame);
 				return;
 			case "commands": {
 				const { buildAvailableSlashCommands } = await import("../slash-commands/available-commands");
@@ -1105,10 +1227,6 @@ export class ControlHost {
 				? { success: true, data: { actionId, keys } }
 				: { success: false, error: "keybindings file is not writable", code: "invalid_value" },
 		);
-	}
-
-	connections(): Iterable<ControlConnection> {
-		return this.#connections;
 	}
 
 	/** True while the pane's approval selector is open and control may not press it. */
@@ -1419,8 +1537,9 @@ export class ControlHost {
 			return;
 		}
 		// With a pane, go through /switch so the status line and title refresh as if typed.
-		if (this.presenter) await this.presenter.submit(`/switch ${selector}`);
-		else await session.setModelTemporary(resolved.model, resolved.thinkingLevel);
+		if (this.presenter) {
+			await this.presenter.submit(`/switch ${selector}`, undefined, currentControlActor());
+		} else await session.setModelTemporary(resolved.model, resolved.thinkingLevel);
 		const model = session.model;
 		const applied =
 			model && model.provider === resolved.model.provider && model.id === resolved.model.id
@@ -1487,7 +1606,7 @@ export class ControlHost {
 		if (this.#currentIdentityKey() !== this.#identityKey) this.#refreshIdentity();
 	}
 
-	#settings(connection: ControlConnection, frame: Record<string, unknown>): void {
+	async #settings(connection: ControlConnection, frame: Record<string, unknown>): Promise<void> {
 		const session = this.#options.session;
 		const path = typeof frame.path === "string" ? frame.path : "";
 		const type = String(frame.type);
@@ -1503,8 +1622,9 @@ export class ControlHost {
 			this.#reply(connection, frame, { success: false, error: `unknown setting ${path}`, code: "unknown_setting" });
 			return;
 		}
+		const secretInputDisabled = () => setting.isCredential && cfgControlSecretInput.get(session.settings) !== true;
 		if (type === "settings_get") {
-			if (setting.isCredential && cfgControlSecretInput.get(session.settings) !== true) {
+			if (secretInputDisabled()) {
 				this.#reply(connection, frame, {
 					success: false,
 					error: "credential settings stay in the pane",
@@ -1530,19 +1650,77 @@ export class ControlHost {
 			});
 			return;
 		}
-		const member = typeof frame.member === "string" ? frame.member : undefined;
+		// A supplied member must name one entry; treating a malformed one as absent would erase the whole map.
+		if (
+			frame.member !== undefined &&
+			(typeof frame.member !== "string" || frame.member === "" || setting.type !== "record")
+		) {
+			this.#reply(connection, frame, {
+				success: false,
+				error: "member must be a non-empty string on a record setting",
+				code: "invalid_value",
+			});
+			return;
+		}
+		// A set without a value would otherwise become an unset.
+		if (frame.type === "settings_set" && !("value" in frame)) {
+			this.#reply(connection, frame, {
+				success: false,
+				error: "settings_set requires a value",
+				code: "invalid_value",
+			});
+			return;
+		}
+		const member = frame.member;
+		const scope = frame.scope === undefined || frame.scope === "persist" ? "global" : frame.scope;
+		if (scope !== "runtime" && scope !== "global" && scope !== "project" && scope !== "session") {
+			this.#reply(connection, frame, {
+				success: false,
+				error: "Unknown settings write scope",
+				code: "invalid_value",
+			});
+			return;
+		}
+		if (scope === "session" && !session.sessionFile?.endsWith(".jsonl")) {
+			this.#reply(connection, frame, {
+				success: false,
+				error: "This host has no session file",
+				code: "invalid_value",
+			});
+			return;
+		}
+		const hideValue = secretInputDisabled();
 		try {
-			if (type === "settings_unset") unsetSetting(session.settings, path, member);
-			else writeSetting(session.settings, { path, member, value: frame.value, runtime: frame.scope === "runtime" });
+			const status = await writeSetting(session.settings, setting, {
+				scope,
+				member,
+				value: type === "settings_unset" ? undefined : frame.value,
+			});
+			if (status === "conflict") {
+				this.#reply(connection, frame, {
+					success: false,
+					error: `The ${scope} settings file changed on disk; ${path} was not written`,
+					code: "conflict",
+				});
+				return;
+			}
 			this.#notify(connection, `settings ${path}`);
 			this.#reply(connection, frame, {
 				success: true,
-				data: { path, member, value: readSetting(session.settings, path, member) },
+				data:
+					hideValue || secretInputDisabled()
+						? { path, member }
+						: { path, member, value: readSetting(session.settings, path, member) },
 			});
 		} catch (error) {
 			this.#reply(connection, frame, {
 				success: false,
-				error: error instanceof Error ? error.message : String(error),
+				error:
+					hideValue || secretInputDisabled()
+						? `Cannot write credential setting ${path}`
+						: error instanceof Error
+							? error.message
+							: String(error),
 				code: "invalid_value",
 			});
 		}

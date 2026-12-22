@@ -1,5 +1,5 @@
 import * as AIError from "../error";
-import type { AssistantMessage, AssistantMessageEvent } from "../types";
+import type { AssistantMessage, AssistantMessageEvent, Usage } from "../types";
 
 /** Anything a stream watchdog can consult for in-flight consumer-side local work. */
 export interface LocalWorkSource {
@@ -215,7 +215,47 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 	}
 }
 
+type UsageSnapshot = Pick<AssistantMessage, "usage" | "timestamp">;
+
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+	#reportedUsage: Usage | undefined;
+	#usageTimestamp = 0;
+	#estimatedPremiumRequests = false;
+	#usageDelegate: AssistantMessageEventStream | undefined;
+
+	/** Record normalized usage only after decoding provider evidence, never from content events. */
+	reportProviderUsage({ usage, timestamp }: UsageSnapshot, premiumRequests?: "estimated"): void {
+		this.#reportedUsage = usage;
+		this.#usageTimestamp = timestamp;
+		this.#estimatedPremiumRequests = premiumRequests === "estimated";
+	}
+
+	/** Read the active attempt live, but keep its last report when a new attempt starts. */
+	forwardProviderUsageFrom(source: AssistantMessageEventStream): void {
+		const previous = this.#usageDelegate?.providerReportedUsage;
+		if (previous) this.reportProviderUsage(previous);
+		this.#usageDelegate = source;
+	}
+
+	/** The interrupted attempt's report has already been consumed by the retry observer. */
+	clearProviderUsage(): void {
+		this.#usageDelegate = undefined;
+		this.#reportedUsage = undefined;
+	}
+
+	/** Read the latest real report synchronously, even after the provider resets its output. */
+	get providerReportedUsage(): UsageSnapshot | undefined {
+		const delegated = this.#usageDelegate?.providerReportedUsage;
+		if (delegated) return delegated;
+		const reported = this.#reportedUsage;
+		if (!reported) return undefined;
+		if (this.#estimatedPremiumRequests && reported.premiumRequests !== undefined) {
+			const { premiumRequests: _, ...usage } = reported;
+			return { usage, timestamp: this.#usageTimestamp };
+		}
+		return { usage: reported, timestamp: this.#usageTimestamp };
+	}
+
 	constructor() {
 		super(
 			event => event.type === "done" || event.type === "error",

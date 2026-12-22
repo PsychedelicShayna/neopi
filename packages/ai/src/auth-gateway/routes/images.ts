@@ -32,7 +32,7 @@ async function handleImages(
 	kind: imagesServer.ImageRequestKind,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
 	if (controller.signal.aborted) return aborted();
@@ -94,6 +94,7 @@ async function handleImages(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await generateImage(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "images", peer),
@@ -101,7 +102,7 @@ async function handleImages(
 			signal: controller.signal,
 		});
 		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			imagesServer.encodeResponse(result, parsed.modelId),
@@ -112,6 +113,8 @@ async function handleImages(
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway image generation failed", { format: "images", error: classified.message, peer });
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }
 

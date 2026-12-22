@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 
 export interface ParsedSubcommand {
@@ -33,6 +34,14 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
 		args: body.slice(firstSeparator + 1).trim(),
 		text,
 	};
+}
+
+/** Opt-in frontmatter search spellings, not invocable aliases. */
+export function readSlashCommandTags(frontmatter: Readonly<Record<string, unknown>> | undefined): string[] | undefined {
+	const value = frontmatter?.commandTags;
+	return Array.isArray(value)
+		? value.filter((tag): tag is string => typeof tag === "string" && tag.length > 0)
+		: undefined;
 }
 
 /**
@@ -101,7 +110,7 @@ export function parseNamedScopeArgs(rest: string, invalidScopeMessage: string): 
 	}
 	while (i < tokens.length) {
 		const token = tokens[i]!;
-		if (token !== "--scope") return { scope, error: `Unknown option: ${token}` };
+		if (token !== "--scope") return { scope, error: t("commands.arguments.unknownOption", { option: token }) };
 		const value = tokens[i + 1];
 		if (!value || (value !== "project" && value !== "user")) return { scope, error: invalidScopeMessage };
 		scope = value;

@@ -141,7 +141,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 | Flag | Description |
 | --- | --- |
-| `--tools <a,b,c>` | Comma-separated list of tools to enable (default: all). |
+| `--tools <a,b,c>` | Restrict the session to the named built-in tools. Extension, MCP and host tools cannot be added. Omit the flag for the normal settings-driven tool loadout. |
 | `--no-tools` | Disable all built-in tools. |
 | `--no-lsp` | Disable LSP tools, formatting, and diagnostics. |
 | `--no-pty` | Disable PTY-based interactive bash execution. |
@@ -153,9 +153,15 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--wait-async` | Print mode: wait for background jobs and react to each result in the same session (`async.printWake`). |
 | `--motion <mode>` | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade), or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run. |
 | `--spinner-interval <ms>` | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run. |
-| `--max-fps <n>` | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run. |
+| `--max-fps <n>` | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo bypasses lower ceilings (up to 60 fps), subject to render backpressure. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run. |
 | `--warn-cost <usd>` | Warn when session and subagent spend reaches this many USD (`session.warnCost`). |
 | `--max-cost <usd>` | Stop sending requests at this spend; an in-flight request can exceed it (`session.maxCost`). |
+
+`--tools read,grep,glob` gives the model only those tools, not the other tools
+enabled by your settings. An empty list (`--tools=`) grants none. If you request
+`checkpoint` or `rewind`, list both so the model can complete the rollback.
+`--tools` cannot be combined with explicit extensions or hooks. This is a
+model-tool restriction, not a filesystem or process sandbox.
 
 `--approval-mode` also accepts `always-ask-cached`.
 
@@ -236,9 +242,10 @@ the session, which cancels background jobs the run started (`bash` or `task`
 calls the model ran asynchronously). With `--wait-async` (or
 `async.printWake: true`) it instead waits for them; each job's result is
 delivered to the same session as it is in the TUI, starting another turn, and a
-turn may start further jobs. The run exits once no owned job or undelivered
-result remains, and text mode prints the answer of the last turn. Bound
-unattended runs with `--max-time`.
+turn may start further jobs (or child agents that message back). The process
+exits once the run ends — nothing streaming and nothing left that could resume
+it — and text mode prints the answer of the last turn. Bound unattended runs
+with `--max-time`.
 
 ```sh
 # Start a long build in the background, then react to its result in the same session

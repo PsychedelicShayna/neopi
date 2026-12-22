@@ -14,7 +14,8 @@
  * estimate (`estimateInlineSavings`) so the two can never disagree.
  */
 
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { prompt } from "@oh-my-pi/pi-utils";
@@ -550,8 +551,35 @@ interface InlineContextScan {
 }
 
 /**
+ * A tool result's candidate as last built, with every input it was built from.
+ * `version` is the message's {@link messageEstimateVersion} at build time, so
+ * an owner rewrite under a stable identity (prune/shake/strip-images call
+ * `invalidateMessageCache`) rebuilds even when the content array survives.
+ */
+interface CachedInlineToolResultCandidate {
+	version: number;
+	toolCallId: string;
+	toolName: string | undefined;
+	content: unknown;
+	isError: boolean | undefined;
+	details: unknown;
+	shapeKey: string;
+	imageReadResults: boolean;
+	tokenizer: Tokenizer;
+	built: BuiltInlineToolResultCandidate;
+}
+
+/** A transformer's candidate memo plus the serialized shape of this pass. */
+interface InlineCandidateCache {
+	entries: WeakMap<InlineMessageView, CachedInlineToolResultCandidate>;
+	shapeKey: string;
+}
+
+/**
  * One pass over the outgoing history, stamping each tool result with the
  * images that precede it so the planner can decide from the prefix alone.
+ * With `cache`, a tool result whose inputs are unchanged since the last pass
+ * reuses its candidate instead of re-tokenizing, normalizing and paginating.
  */
 function scanInlineContext(
 	messages: readonly InlineMessageView[],
@@ -559,6 +587,7 @@ function scanInlineContext(
 	tokenizer: Tokenizer,
 	shape: snapcompact.Shape,
 	imageReadResults: boolean,
+	cache?: InlineCandidateCache,
 ): InlineContextScan {
 	const toolResults: InlineContextScan["toolResults"] = [];
 	let images = 0;
@@ -572,17 +601,51 @@ function scanInlineContext(
 			imagesThroughFirstUser = images;
 		}
 		if (!renderToolResults || message.role !== "toolResult" || typeof message.toolCallId !== "string") continue;
-		const built = buildInlineToolResultCandidate(
-			message.toolCallId,
-			message.toolName,
-			message.content,
-			message.isError,
-			message.details,
-			images,
-			tokenizer,
-			shape,
-			imageReadResults,
-		);
+		const cached = cache?.entries.get(message);
+		const version = cache ? messageEstimateVersion(message as AgentMessage) : 0;
+		let built: BuiltInlineToolResultCandidate;
+		if (
+			cached &&
+			cached.version === version &&
+			cached.toolCallId === message.toolCallId &&
+			cached.toolName === message.toolName &&
+			cached.content === message.content &&
+			cached.isError === message.isError &&
+			cached.details === message.details &&
+			cached.shapeKey === cache?.shapeKey &&
+			cached.imageReadResults === imageReadResults &&
+			cached.tokenizer === tokenizer
+		) {
+			// Only the image prefix ahead of the result can move under a stable message.
+			if (cached.built.candidate.imagesThrough !== images) {
+				cached.built = { ...cached.built, candidate: { ...cached.built.candidate, imagesThrough: images } };
+			}
+			built = cached.built;
+		} else {
+			built = buildInlineToolResultCandidate(
+				message.toolCallId,
+				message.toolName,
+				message.content,
+				message.isError,
+				message.details,
+				images,
+				tokenizer,
+				shape,
+				imageReadResults,
+			);
+			cache?.entries.set(message, {
+				version,
+				toolCallId: message.toolCallId,
+				toolName: message.toolName,
+				content: message.content,
+				isError: message.isError,
+				details: message.details,
+				shapeKey: cache.shapeKey,
+				imageReadResults,
+				tokenizer,
+				built,
+			});
+		}
 		toolResults.push({ ...built, index });
 	}
 	return {
@@ -747,8 +810,9 @@ interface FrameCacheEntry {
 
 /**
  * Stateless with respect to the model (passed per call, so mid-session model
- * switches re-resolve shape and budget); stateful only for the render caches,
- * which live as long as the session's Agent. `options` is re-read at the start
+ * switches re-resolve shape and budget); stateful only for the render and
+ * candidate caches, which live as long as the session's Agent and key on the
+ * model's shape and tokenizer. `options` is re-read at the start
  * of every {@link transform} call, so a live (getter-backed) view makes
  * settings changes apply on the next request.
  */
@@ -756,6 +820,10 @@ export class SnapcompactInlineTransformer {
 	/** Rendered tool-result frames keyed by toolCallId. */
 	#toolCache = new Map<string, FrameCacheEntry>();
 	#systemCache?: FrameCacheEntry;
+	/** Tokenizer for the last model counted; replaced when a model counts differently. */
+	#tokenizer?: Tokenizer;
+	/** Planning candidates per outgoing tool-result message; see {@link CachedInlineToolResultCandidate}. */
+	#candidates = new WeakMap<InlineMessageView, CachedInlineToolResultCandidate>();
 
 	constructor(
 		private readonly options: SnapcompactInlineOptions,
@@ -780,14 +848,20 @@ export class SnapcompactInlineTransformer {
 
 		const shape = snapcompact.resolveShape(model, options.shape);
 		const shapeKey = JSON.stringify(shape);
-		const tokenizer = new Tokenizer(model);
+		if (!this.#tokenizer || !this.#tokenizer.countsAlike(model)) {
+			this.#tokenizer = new Tokenizer(model);
+		}
+		const tokenizer = this.#tokenizer;
 		const imageLimit = snapcompact.providerImageBudget(model);
 		const messages = [...context.messages];
 
 		// Tool-result candidates (in order) for the planner, plus the text/index
 		// needed to apply swaps and the live ids for cache eviction.
 		const imageReadResults = snapcompact.readerImagesReadResults(model);
-		const scan = scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults);
+		const scan = scanInlineContext(messages, options.renderToolResults, tokenizer, shape, imageReadResults, {
+			entries: this.#candidates,
+			shapeKey,
+		});
 		const targets = new Map(scan.toolResults.map(built => [built.candidate.id, built]));
 
 		let systemPromptTarget: SystemPromptImageTarget | undefined;
@@ -821,6 +895,7 @@ export class SnapcompactInlineTransformer {
 
 		let changed = false;
 		const savings: Array<{ toolCallId: string; savedTokens: number }> = [];
+		let defaultToolResultNote: string | undefined;
 		for (const swap of plan.toolResults) {
 			const target = targets.get(swap.id);
 			if (!target) continue;
@@ -829,12 +904,12 @@ export class SnapcompactInlineTransformer {
 			const frames = await this.#framesFor(this.#toolCache, swap.id, target.frameText, shape, shapeKey);
 			const note =
 				target.read?.note ??
-				renderPromptAsset(
+				(defaultToolResultNote ??= renderPromptAsset(
 					"system/snapcompact-toolresult-note.md",
 					toolResultNote,
 					{},
 					{ cwd: options.cwd, kind: "notice" },
-				);
+				));
 			const content: (TextContent | ImageContent)[] = [{ type: "text", text: note }, ...frames];
 			let sourceImageIndex = 0;
 			for (const block of message.content) {

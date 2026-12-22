@@ -54,14 +54,38 @@ export function listLiveToolRecords(session: LiveToolSessionLookup): LiveToolRec
 	return tools;
 }
 
-/** One list snapshot for a dashboard/list/inspector render. Not a persistent cache. */
+/**
+ * One render's view of the live tools, shared by the dashboard, list and inspector.
+ * The source is enumerated once, on the first read, so a render that shows no tool
+ * never enumerates the session. Not a persistent cache: take a new frame per render.
+ */
+export class ToolRuntimeFrame implements ToolRuntimeSource {
+	readonly #source: ToolRuntimeSource;
+	#listed: LiveToolRecord[] | undefined;
+	#byName: Map<string, LiveToolRecord> | undefined;
+
+	constructor(source: ToolRuntimeSource) {
+		this.#source = source;
+	}
+
+	/** Whether a consumer read the live tools through this frame. */
+	get acquired(): boolean {
+		return this.#listed !== undefined;
+	}
+
+	listLiveTools(): LiveToolRecord[] {
+		this.#listed ??= this.#source.listLiveTools?.() ?? [];
+		return this.#listed;
+	}
+
+	getLiveTool(name: string): LiveToolRecord | undefined {
+		this.#byName ??= new Map(this.listLiveTools().map(entry => [entry.name, entry]));
+		return this.#byName.get(name);
+	}
+}
+
+/** One list snapshot for a dashboard/list/inspector render; an existing frame is shared as is. */
 export function snapshotToolRuntimeSource(source: ToolRuntimeSource | undefined): ToolRuntimeSource | undefined {
-	if (!source) return undefined;
-	if (!source.listLiveTools) return source;
-	const listed = source.listLiveTools();
-	const byName = new Map(listed.map(entry => [entry.name, entry]));
-	return {
-		getLiveTool: name => byName.get(name),
-		listLiveTools: () => listed,
-	};
+	if (!source?.listLiveTools || source instanceof ToolRuntimeFrame) return source;
+	return new ToolRuntimeFrame(source);
 }

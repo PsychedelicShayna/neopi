@@ -211,6 +211,23 @@ The harness system prompt already carries the general test filter (contract-leve
 - Don't duplicate coverage across abstraction levels; if an integration test proves the behavior, drop the unit test that restates it through mocks.
 - Prefer focused package-local verification for the changed area.
 
+### Proxy integration tests
+
+Use a loopback-only network namespace to verify proxy tests. The preload guards
+Bun `fetch` and `preconnect`; it is not a network sandbox for native transports.
+On Linux with unprivileged user namespaces and `iproute2`:
+
+```sh
+cd packages/coding-agent
+unshare --user --map-root-user --net sh -c '
+  ip link set lo up &&
+  exec bun test test/cli/proxy-lifecycle.test.ts test/cli/native-proxy.test.ts test/proxy-codex-reset.test.ts
+'
+```
+
+On other hosts, use an equivalent sandbox with loopback available but no
+external network interfaces or route. These tests require only local fixtures.
+
 ## Fork maintenance
 
 For fork placement, upstream integration or conflict resolution, read

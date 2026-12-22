@@ -12,7 +12,7 @@ import { Container, type TUI } from "@oh-my-pi/pi-tui";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { clearCache, readDirEntries } from "@oh-my-pi/pi-coding-agent/capability/fs";
 
-const PROJECT_OPTION = "This project (.omp/rules)";
+const PROJECT_OPTION = "project";
 
 const usage: Usage = {
 	input: 0,
@@ -171,7 +171,7 @@ describe("OmfgController", () => {
 		await controller.start("stop this");
 
 		expect(harness.container.children).toHaveLength(1);
-		expect(controller.handleEscape()).toBe(true);
+		expect(controller.handleCancel()).toBe(true);
 		expect(harness.container.children).toHaveLength(0);
 		expect(signal?.aborted).toBe(true);
 		expect(controller.hasActiveRequest()).toBe(false);

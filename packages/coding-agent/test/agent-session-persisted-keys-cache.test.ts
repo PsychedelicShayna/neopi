@@ -9,7 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -90,8 +90,8 @@ describe("AgentSession persistence-keys cache", () => {
 		expect(count2).toBe(1);
 	});
 
-	it("caches missing-key checks across a growing branch", async () => {
-		const getBranch = spyOn(sessionManager, "getBranchView");
+	it("caches missing-key checks across a growing branch with interleaved non-message entries", async () => {
+		const branchView = spyOn(SessionEntryIndex.prototype, "branchView");
 
 		try {
 			for (let i = 0; i < 25; i++) {
@@ -105,11 +105,14 @@ describe("AgentSession persistence-keys cache", () => {
 				for (let spin = 0; spin < 5; spin++) {
 					await Promise.resolve();
 				}
+				// A tool call advances the leaf through non-message entries; the
+				// key index must follow it instead of rescanning the branch.
+				sessionManager.appendCustomEntry("tool_execution_start", { index: i });
 			}
 
-			expect(getBranch).toHaveBeenCalledTimes(1);
+			expect(branchView).toHaveBeenCalledTimes(1);
 		} finally {
-			getBranch.mockRestore();
+			branchView.mockRestore();
 		}
 
 		const entries = sessionManager.getBranch().filter(e => e.type === "message");

@@ -1,0 +1,107 @@
+provider "elevenlabs" {
+	default-model "scribe_v3"
+	env "ELEVENLABS_API_KEY"
+	kind-apis {
+		stt "elevenlabs-stt"
+		tts "elevenlabs-tts"
+	}
+
+	// Batch Scribe: $0.20/hour, https://elevenlabs.io/pricing/api (verified 2026-12-11).
+	seed api="elevenlabs-stt" base-url="https://api.elevenlabs.io" bundle="always" {
+		model "scribe_v3" name="Scribe v3" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 audio-input-hour=0.20
+			limits
+			supports-tools #false
+		}
+		model "scribe_v2" name="Scribe v2" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 audio-input-hour=0.20
+			limits
+			supports-tools #false
+		}
+		model "scribe_v2_medical" name="Scribe v2 Medical" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 audio-input-hour=0.20
+			limits
+			supports-tools #false
+		}
+
+		// v4, v3 and Multilingual v2: $0.08/1K characters; Turbo, Conversational and Flash:
+		// $0.04/1K characters, https://elevenlabs.io/pricing/api (verified 2026-12-11).
+		model "eleven_v4" name="Eleven v4" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=80
+			limits
+			supports-tools #false
+		}
+		model "eleven_v4_turbo" name="Eleven v4 Turbo" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+		model "eleven_v3" name="Eleven v3" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=80
+			limits
+			supports-tools #false
+		}
+		model "eleven_v3_conversational" name="Eleven v3 Conversational" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+		model "eleven_multilingual_v2" name="Eleven Multilingual v2" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=80
+			limits
+			supports-tools #false
+		}
+		model "eleven_flash_v2_5" name="Eleven Flash v2.5" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+		model "eleven_flash_v2" name="Eleven Flash v2" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+		model "eleven_turbo_v2_5" name="Eleven Turbo v2.5" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+		model "eleven_turbo_v2" name="Eleven Turbo v2" api="elevenlabs-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=40
+			limits
+			supports-tools #false
+		}
+	}
+
+	models "scribe_v3" "scribe_v2" "scribe_v2_medical" {
+		kind "stt"
+	}
+	models "eleven_v4" "eleven_v4_turbo" "eleven_v3" "eleven_v3_conversational" "eleven_multilingual_v2" \
+		"eleven_flash_v2_5" "eleven_flash_v2" "eleven_turbo_v2_5" "eleven_turbo_v2" {
+		kind "tts"
+	}
+}

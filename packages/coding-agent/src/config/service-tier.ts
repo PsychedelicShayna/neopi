@@ -9,8 +9,8 @@ import type { SubmenuOption } from "@oh-my-pi/pi-tui/overlays/settings-defs";
  * Per-family service-tier setting values. `"none"` is the omit-the-parameter
  * sentinel; the rest mirror the wire {@link ServiceTier} values each provider
  * family actually realizes. OpenAI accepts the full set; Anthropic realizes
- * only `priority` (fast mode); Google (Gemini API + Vertex) realizes
- * `flex`/`priority`.
+ * only `priority` (fast mode); Google realizes `priority` on direct Gemini API
+ * and Vertex, and `flex` only on direct Gemini API.
  */
 export const SERVICE_TIER_OPENAI_VALUES = [
 	"none",
@@ -61,8 +61,8 @@ export function isServiceTierForFamily(family: string, tier: unknown): tier is S
 /**
  * Inherit-capable single value for the subagent/advisor tiers. The chosen tier
  * is broadcast across families and applied to whichever family the spawned
- * model belongs to (clamped to what that family realizes); `"inherit"` defers
- * to the main agent's live per-family selection.
+ * model belongs to (clamped to what that family realizes). Advisors follow live
+ * tiers with `"inherit"`; subagents copy the spawning parent's tiers at startup.
  */
 export const SERVICE_TIER_INHERIT_SETTING_VALUES = [
 	"inherit",
@@ -107,7 +107,7 @@ export function validateAgentServiceTierOverrides(value: unknown): Record<string
 }
 
 export const SERVICE_TIER_OPENAI_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierOpenAISettingValue>> = [
-	{ value: "none", label: "None", description: "Omit service_tier (standard processing)" },
+	{ value: "none", label: "None", description: "Omit the ambient tier request." },
 	{ value: "auto", label: "Auto", description: "Provider default tier selection" },
 	{ value: "default", label: "Default", description: "Standard priority processing" },
 	{
@@ -120,38 +120,53 @@ export const SERVICE_TIER_OPENAI_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTie
 	{
 		value: "ultrafast",
 		label: "Ultrafast",
-		description: "Lowest-latency serving; OpenAI API preview access, or Codex and relay models that advertise it",
+		description: "Lowest-latency serving on supported OpenAI API, Codex or relay models; can cost more.",
 	},
 ];
 
 export const SERVICE_TIER_ANTHROPIC_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierAnthropicSettingValue>> = [
-	{ value: "none", label: "None", description: "Standard processing" },
+	{
+		value: "none",
+		label: "None",
+		description: "No ambient tier request; model variants can still request fast mode.",
+	},
 	{
 		value: "priority",
 		label: "Priority",
-		description: 'Fast mode (`speed: "fast"`) on supported direct Claude models; ignored on Bedrock/Vertex',
+		description:
+			"Request paid fast mode on supported direct Claude models; does not apply on Bedrock, Vertex or OpenRouter.",
 	},
 ];
 
 export const SERVICE_TIER_GOOGLE_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierGoogleSettingValue>> = [
-	{ value: "none", label: "None", description: "Standard processing" },
-	{ value: "flex", label: "Flex", description: "Lower cost, higher latency (Gemini API + Vertex)" },
+	{ value: "none", label: "None", description: "Omit the ambient tier request." },
+	{ value: "flex", label: "Flex", description: "Direct Gemini API only; no effect on Vertex." },
 	{ value: "priority", label: "Priority", description: "Faster, higher reliability (Gemini API + Vertex)" },
 ];
 
-export const SERVICE_TIER_INHERIT_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierInheritSettingValue>> = [
-	{ value: "inherit", label: "Inherit", description: "Match the main agent's live per-family tiers" },
-	{ value: "none", label: "None", description: "Standard processing" },
+const SHARED_TIER_OVERRIDE_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierInheritSettingValue>> = [
+	{ value: "none", label: "None", description: "Omit the ambient tier request." },
 	{ value: "auto", label: "Auto", description: "Provider default tier selection (OpenAI family)" },
 	{ value: "default", label: "Default", description: "Standard priority processing (OpenAI family)" },
 	{
 		value: "flex",
 		label: "Flex",
-		description: "Flexible capacity (OpenAI API / Google; Codex only when discovery advertises it)",
+		description:
+			"Flexible capacity on OpenAI or direct Gemini API; Codex requires discovery support. No effect on Vertex.",
 	},
 	{ value: "scale", label: "Scale", description: "Scale Tier credits (OpenAI family)" },
 	{ value: "priority", label: "Priority", description: "Priority on every supported family of the spawned model" },
 	{ value: "ultrafast", label: "Ultrafast", description: "Ultrafast serving (OpenAI family, where available)" },
+];
+
+export const SERVICE_TIER_ADVISOR_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierInheritSettingValue>> = [
+	{ value: "inherit", label: "Inherit", description: "Read the main agent’s current family tier on each request." },
+	...SHARED_TIER_OVERRIDE_OPTIONS,
+];
+
+export const SERVICE_TIER_SUBAGENT_OPTIONS: ReadonlyArray<SubmenuOption<ServiceTierInheritSettingValue>> = [
+	{ value: "inherit", label: "Inherit", description: "Copy the spawning parent’s tiers when the worker starts." },
+	...SHARED_TIER_OVERRIDE_OPTIONS,
 ];
 
 /** Map a per-family setting value to a wire {@link ServiceTier}, or `undefined` to omit. */

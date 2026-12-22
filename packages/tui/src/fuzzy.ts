@@ -426,6 +426,7 @@ export function fuzzyMatch(query: string, text: string): FuzzyMatch {
 export class FuzzyQuery {
 	readonly #prepared: PreparedQuery | null;
 	readonly #regex: MenuRegex | undefined;
+	#requiredLetters: number | undefined;
 
 	constructor(query: string) {
 		this.#regex = compileMenuRegex(query);
@@ -442,6 +443,51 @@ export class FuzzyQuery {
 		if (pq === null) return { matches: true, score: 0 };
 		return fuzzyMatchCore(pq, typeof text === "string" ? buildSearchIndex(text) : fuzzyTextIndex(text));
 	}
+
+	/**
+	 * ASCII letters (see {@link fuzzyLetterMask}) every text this query matches
+	 * must contain, so `(fuzzyLetterMask(text) & required) !== required` rejects a
+	 * text without building its index. Sound for every accepted match: a token
+	 * may match a word up to two characters shorter than itself, so only its
+	 * leading `max(1, length - 2)` characters are required, intersected across
+	 * its alphanumeric-swap variants. Regex queries require nothing.
+	 */
+	get requiredLetters(): number {
+		this.#requiredLetters ??= this.#prepared === null ? 0 : requiredLetterMask(this.#prepared);
+		return this.#requiredLetters;
+	}
+}
+
+/** Bit `c - 'a'` for each ASCII letter `c` in `text.toLowerCase()`. */
+export function fuzzyLetterMask(text: string): number {
+	const lower = text.toLowerCase();
+	return asciiLetterMask(lower, lower.length);
+}
+
+function asciiLetterMask(lower: string, end: number): number {
+	let mask = 0;
+	for (let i = 0; i < end; i++) {
+		const code = lower.charCodeAt(i);
+		if (code >= 0x61 && code <= 0x7a) mask |= 1 << (code - 0x61);
+	}
+	return mask;
+}
+
+/** Letters of a token's leading characters every accepting word branch keeps (see {@link scoreTokenAgainstWord}). */
+function tokenRequiredLetters(token: string): number {
+	return asciiLetterMask(token, Math.max(1, token.length - 2));
+}
+
+function requiredLetterMask(pq: PreparedQuery): number {
+	let mask = 0;
+	// Literals must appear verbatim in the lowercased raw text.
+	for (const literal of pq.literals) mask |= asciiLetterMask(literal, literal.length);
+	for (let i = 0; i < pq.tokens.length; i++) {
+		let tokenMask = tokenRequiredLetters(pq.tokens[i]!);
+		for (const variant of pq.tokenSwaps[i]!) tokenMask &= tokenRequiredLetters(variant);
+		mask |= tokenMask;
+	}
+	return mask;
 }
 
 // Module-private read access to `FuzzyText#index` for `FuzzyQuery.match`;

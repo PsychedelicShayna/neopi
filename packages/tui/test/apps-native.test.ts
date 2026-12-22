@@ -6,11 +6,11 @@ import { GitTuiComponent, showGitOverlay } from "../src/apps/git/git-tui";
 import type { AssetFileContents, ChangedFile, GitTuiModel } from "../src/apps/git/state";
 import { initTheme } from "../src/theme/theme";
 import { TspHarness } from "./native/tsp-harness";
-import type { PsScope, PsScopeReport } from "../src/apps/ps-data";
+import type { PsBoard } from "../src/apps/ps-data";
 import { type PsTopHost, PsTopComponent } from "../src/apps/ps-top";
 import type { DescribeContext, NativeChild, NativeNode } from "../src/native/node";
 import { TSP_KINDS, type TspKind } from "@oh-my-pi/pi-wire";
-import type { DaemonSnapshot, DaemonSpec } from "../src/tools/daemon";
+import type { ProcSpec, UnitScope, UnitSnapshot } from "../src/tools/daemon";
 import { VirtualTerminal } from "./virtual-terminal";
 
 function nodes(children: readonly NativeChild[] | undefined): NativeNode[] {
@@ -21,49 +21,45 @@ function nodes(children: readonly NativeChild[] | undefined): NativeNode[] {
 	return out;
 }
 
-const scope: PsScope = { kind: "project", runtimeDir: "/tmp/omp/run", projectDir: "/work/app", brokerPid: 42 };
+const scope: UnitScope = { kind: "project", dir: "/work/app" };
 
-function snapshot(name: string): DaemonSnapshot {
+function unit(key: string): UnitSnapshot {
 	return {
-		name,
-		id: name,
+		id: `u-${key}`,
+		kind: "proc",
+		scope,
+		key,
+		label: key,
+		generation: "g1",
 		state: "running",
-		pid: 100,
+		pids: [100],
 		createdAt: 0,
 		startedAt: Date.now(),
 		restartCount: 0,
 		outputBytes: 0,
-		persist: false,
-		detached: false,
+		leases: 1,
+		policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+		command: `run ${key}`,
+		cwd: "/work/app",
+		supervised: true,
 	};
 }
 
 function fakeHost(described: string[]): PsTopHost {
-	const reports: PsScopeReport[] = [
-		{
-			scope,
-			daemons: ["api", "web"].map(name => ({ snapshot: snapshot(name), command: `run ${name}`, supervised: true })),
-		},
-	];
+	const board: PsBoard = {
+		daemon: { pid: 42, build: "test", startedAt: 0 },
+		reports: [{ scope, units: ["api", "web"].map(unit) }],
+	};
 	return {
-		collectReports: async () => reports,
-		act: async (_scope, name) => snapshot(name),
-		describe: async (_scope, name) => {
-			described.push(name);
-			const spec: DaemonSpec = {
-				name,
-				application: "run",
-				args: [name],
-				env: {},
-				cwd: "/work/app",
-				pty: false,
-				restart: "no",
-				persist: false,
-				detached: false,
-			};
-			return { daemon: snapshot(name), spec };
+		collectBoard: async () => board,
+		watch: () => () => {},
+		act: async current => current,
+		describe: async current => {
+			described.push(current.key);
+			const proc: ProcSpec = { application: "run", args: [current.key], env: {}, cwd: "/work/app", pty: false };
+			return { unit: current, proc };
 		},
-		logs: async () => ({ text: "", state: "running" }),
+		logs: async () => ({ text: "", terminalOutput: "", state: "running" }),
 		close: () => {},
 	};
 }
@@ -96,6 +92,94 @@ describe("ps-top native", () => {
 			component.dispose();
 		}
 	});
+
+	it.each(["keyboard", "native", "refresh", "new generation"] as const)(
+		"invalidates an armed Kill when the %s changes the target",
+		async change => {
+			const tui = new TUI(new VirtualTerminal(80, 24));
+			let rendered = Promise.withResolvers<void>();
+			const renderSpy = spyOn(tui, "requestRender").mockImplementation(() => rendered.resolve());
+			const api = unit("api");
+			const web = unit("web");
+			let units = [api, web];
+			let refresh!: () => void;
+			const killed: UnitSnapshot[] = [];
+			const component = new PsTopComponent(
+				tui,
+				{ all: false },
+				{
+					...fakeHost([]),
+					collectBoard: async () => ({
+						daemon: { pid: 42, build: "test", startedAt: 0 },
+						reports: [{ scope, units }],
+					}),
+					watch: onChange => {
+						refresh = onChange;
+						return () => {};
+					},
+					act: async (current, verb) => {
+						if (verb === "kill") killed.push(current);
+						return current;
+					},
+				},
+			);
+			const action = (act: string) => {
+				component.handleNativeEvent({ type: "action", key: "", act, mods: [] });
+			};
+			const confirmation = () => nodes([component.describe()]).find(n => n.p?.role === "omp.app.confirm");
+			const confirmAction = (panel: NativeNode | undefined): string => {
+				const button = nodes(panel?.c).find(n => n.key === "kill-confirm");
+				const act = button?.k === "row" || button?.k === "button" ? button.p?.actions?.click : undefined;
+				if (typeof act !== "string") throw new Error("no Kill confirmation described");
+				return act;
+			};
+			void component.run();
+			await rendered.promise;
+			try {
+				action("kill");
+				expect(JSON.stringify(confirmation())).toContain("api");
+				const stale = confirmAction(confirmation());
+				let target = web;
+				if (change === "keyboard") {
+					component.handleInput("\x1b[B");
+					expect(confirmation()).toBeUndefined();
+					component.handleInput("\x1b[A");
+					expect(confirmation()).toBeUndefined(); // Returning to A cannot re-arm its prompt.
+					component.handleInput("\x1b[B");
+				} else if (change === "native") {
+					const item = nodes([component.describe()])
+						.filter(n => n.k === "item")
+						.at(-1);
+					component.handleNativeEvent({ type: "select", key: "", item: item!.key! });
+				} else {
+					if (change === "new generation") target = { ...api, generation: "g2", pids: [200] };
+					units = change === "refresh" ? [web] : [target, web];
+					rendered = Promise.withResolvers<void>();
+					refresh();
+					await rendered.promise;
+				}
+				action(stale);
+				expect(killed).toEqual([]);
+				expect(confirmation()).toBeUndefined();
+
+				action("kill");
+				expect(JSON.stringify(confirmation())).toContain(target.label);
+				const current = confirmAction(confirmation());
+				action(stale); // A stale click cannot approve a different prompt either.
+				expect(killed).toEqual([]);
+				action(current);
+				action(current);
+				expect(killed).toEqual([target]);
+				if (change === "keyboard") {
+					component.handleInput("x");
+					expect(killed).toEqual([target, target]);
+				}
+			} finally {
+				component.dispose();
+				renderSpy.mockRestore();
+			}
+		},
+	);
 
 	it("shares row motions, view-only scroll and slash filtering without stealing literal input", async () => {
 		const described: string[] = [];
@@ -233,6 +317,13 @@ describe("git native", () => {
 			const diff = () => h.find(n => n.k === "diff");
 			const path = () => h.find(n => (n.p as { role?: string } | undefined)?.role === "omp.app.git.path");
 			expect(diff()?.p).toMatchObject({ mode: "split", path: "src/a.ts" });
+
+			// The Wrap lines tool reaches the drawn diff (off, as in the terminal, until toggled).
+			expect(diff()?.p).toMatchObject({ wrap: false });
+			const wrap = h.find(n => n.id.endsWith("/wrap"));
+			h.event({ ev: "action", sf, id: wrap?.id ?? "", act: "wrap" });
+			await settle();
+			expect(diff()?.p).toMatchObject({ wrap: true });
 
 			const views = h.find(n => n.k === "tabs" && (n.p as { active?: string }).active === "split");
 			h.event({ ev: "select", sf, id: views?.id ?? "", item: "inline" });

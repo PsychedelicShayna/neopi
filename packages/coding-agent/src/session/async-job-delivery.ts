@@ -60,6 +60,7 @@ type AsyncResultJobDetails = {
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
 	schema?: StructuredSubagentOutput;
+	transcriptPreview?: string;
 };
 
 export type AsyncResultDetails = {
@@ -114,8 +115,11 @@ export function taskAgentHandles(
 /** Longest command a completion header quotes before eliding its middle. */
 const COMMAND_IDENTITY_MAX_CHARS = 400;
 
-/** A bash command on one line, middle elided past the cap so commands differing only at the end stay distinct. */
-function commandIdentity(command: string): string {
+/**
+ * A bash command on one line, middle elided past the cap so commands differing only at the end stay distinct.
+ * Names the job in the notices that report on it: its completion and its `notify` matches.
+ */
+export function commandIdentity(command: string): string {
 	const oneLine = command.trim().replace(/\r\n|\r|\n/g, "\\n");
 	if (oneLine.length <= COMMAND_IDENTITY_MAX_CHARS) return oneLine;
 	const keep = COMMAND_IDENTITY_MAX_CHARS / 2;
@@ -139,7 +143,8 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 		// Job output (a command's output, or a task's `<task-result>` around a
 		// subagent's output), a subagent's payload and its validation error are
 		// text the job controls: it must not close the `<system-notice>` it renders
-		// into or open a forged harness block. Neither may the label naming it.
+		// into or open a forged harness block. Neither may the label naming it
+		// or a /tan job's quoted user request.
 		// A bash job is named by its whole command: its label truncates the tail, so parallel jobs
 		// that share a prefix would otherwise read the same in the notice that delivers them.
 		const command = entry.job?.type === "bash" ? entry.job.process?.command : undefined;
@@ -155,9 +160,11 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			agentId: entry.job?.agentId,
 			label: entry.job?.label,
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
+			request: entry.job?.request === undefined ? undefined : escapeHarnessTags(entry.job.request),
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			meta: entry.job?.latestDetails?.meta,
+			transcriptPreview: entry.job?.latestDetails?.transcriptPreview,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
 			hasStructuredData,
@@ -177,6 +184,7 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			label: job.label,
 			durationMs: job.durationMs,
 			...(job.meta ? { meta: job.meta } : {}),
+			...(job.transcriptPreview ? { transcriptPreview: job.transcriptPreview } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
 		})),
 	};

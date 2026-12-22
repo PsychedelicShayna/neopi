@@ -18,7 +18,7 @@ import type {
 } from "../usage";
 import { isRecord } from "../utils";
 import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
-import { listCodexResetCredits } from "./openai-codex-reset";
+import { codexResetOfferFingerprint, listCodexResetCredits } from "./openai-codex-reset";
 import { buildUsageAmount as buildCounterAmount, HOUR_MS, usageStatus } from "./shared";
 
 const CODEX_USAGE_PATH = "wham/usage";
@@ -504,7 +504,9 @@ function buildAdditionalUsageLimit(args: {
 			provider: "openai-codex",
 			accountId: args.accountId,
 			tier: args.slug,
-			modelId: args.limitName,
+			// The meter is per model even when the payload names only its feature
+			// codename; `omp usage` keeps rows with a `modelId` out of the account-wide state.
+			modelId: args.limitName ?? args.meteredFeature,
 			windowId: usageWindow.id,
 			shared: true,
 		},
@@ -768,6 +770,7 @@ export const openaiCodexUsageProvider: UsageProvider = {
 							grantedAt: c.grantedAt,
 							expiresAt: c.expiresAt,
 							status: c.status,
+							offerFingerprint: accountId ? codexResetOfferFingerprint(accountId, c.id) : undefined,
 						}));
 				}
 				// Always sync the live count from the detail endpoint — it may report

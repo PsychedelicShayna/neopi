@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
+import type { HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { type ApprovalOutcome, createRatchetPrelude } from "@oh-my-pi/pi-coding-agent/ratchet/prelude-definition";
 import type { ApprovalStatus, GateResult, RatchetState } from "@oh-my-pi/pi-coding-agent/ratchet/ratchet";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -18,7 +18,7 @@ type Status = RatchetState & { approval_status: ApprovalStatus };
 type Row = Record<string, unknown>;
 
 interface Harness {
-	prelude: EvalPreludeDefinition;
+	prelude: HostEvalPreludeDefinition;
 	call<T>(params: Record<string, unknown>, answer?: Answer): Promise<T>;
 	approve(stage: string, answer?: Answer): Promise<ApprovalOutcome>;
 	gate(variant: string, change?: string): Promise<GateResult>;
@@ -42,7 +42,9 @@ afterEach(async () => {
 
 const flowPath = (...parts: string[]) => path.join(root, ".omp/ratchet", FLOW, ...parts);
 
-async function setup(options: { hold?: string[]; models?: unknown[] } = {}): Promise<Harness> {
+async function setup(
+	options: { hold?: string[]; models?: unknown[]; reviseWithNote?: boolean } = {},
+): Promise<Harness> {
 	const session = {
 		cwd: root,
 		hasUI: true,
@@ -64,7 +66,14 @@ async function setup(options: { hold?: string[]; models?: unknown[] } = {}): Pro
 					options: ["Approve", "Revise", "Abort"],
 					multi: false,
 					selectedOptions: answer === "timeout" ? ["Approve"] : [answer],
-					customInput: answer === "Revise" ? "drop case_3" : undefined,
+					customInput: answer === "Revise" && !options.reviseWithNote ? "drop case_3" : undefined,
+					notes:
+						answer === "Revise" && options.reviseWithNote
+							? [
+									{ option: "Approve", note: "Not feedback for Revise" },
+									{ option: "Revise", note: "drop case_3" },
+								]
+							: undefined,
 					timedOut: answer === "timeout",
 				},
 			],
@@ -267,6 +276,15 @@ describe("ratchet approvals", () => {
 			feedback: "drop case_3",
 		});
 		expect((await harness.call<Status>({ action: "status" })).approval_status.inputs).toBe("missing");
+	});
+
+	it("uses the note bound to Revise, not a note on another item, for feedback", async () => {
+		const harness = await setup({ reviseWithNote: true });
+		expect(await harness.approve("inputs", "Revise")).toEqual({
+			approved: false,
+			aborted: false,
+			feedback: "drop case_3",
+		});
 	});
 
 	it("rejects approval without an interactive UI", async () => {

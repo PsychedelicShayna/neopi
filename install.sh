@@ -5,7 +5,6 @@
 #   NPI_DEST              install path; its file name must be npi (default ~/.local/bin/npi)
 #   PI_CODING_AGENT_DIR   setting it makes this a staged install: the smoke tests run under a
 #                         throwaway HOME, and the live native cache is left alone.
-#   NPI_INSTALL_FORCE=1   explicitly override an active proof-session lock.
 set -euo pipefail
 
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -17,13 +16,12 @@ die() {
 say() { printf 'install.sh: %s\n' "$*"; }
 # shellcheck source=scripts/npi-build-lib.sh
 source scripts/npi-build-lib.sh
-# shellcheck source=scripts/install-lock.sh
-source scripts/install-lock.sh
 
-dest=$(npi_install_dest)
+requested=${NPI_DEST:-$HOME/.local/bin/npi}
+# Resolve directory aliases without dereferencing the destination itself.
+dest="$(realpath -m -- "$(dirname -- "$requested")")/$(basename -- "$requested")"
 # The fork installs only as npi, and `npi update` routing keys on that basename.
 [[ $(basename -- "$dest") == npi ]] || die "install path must be named npi, got $dest"
-npi_install_lock_check "$dest" || exit 1
 
 command -v bun >/dev/null || die "bun is not on PATH"
 
@@ -49,14 +47,17 @@ staged=$(mktemp "$dest.new.XXXXXX")
 previous=""
 moved=0
 installed=0
+replace_checked() {
+	bun -e 'import { replaceLocalBinary } from "./packages/coding-agent/src/cli/neopi-updater"; await replaceLocalBinary(process.argv[1], process.argv[2])' "$1" "$dest"
+}
 cleanup() {
 	rm -f -- "$staged"
 	[[ -z $smoke_home ]] || rm -rf -- "$smoke_home"
 	if [[ -n $previous ]]; then
-		if ((installed)); then
+		if ((installed || !moved)); then
 			rm -f -- "$previous"
 		else
-			mv -f -- "$previous" "$dest" && say "restored the previous $dest"
+			replace_checked "$previous" && say "restored the previous $dest"
 		fi
 	elif ((moved && !installed)); then
 		# A first install that failed after the rename: no unverified npi.
@@ -88,11 +89,15 @@ if [[ -e $dest ]]; then
 	previous=$(mktemp -u "$dest.old.XXXXXX")
 	ln -- "$dest" "$previous"
 fi
-mv -f -- "$staged" "$dest"
+# Check the invoking profiles and rename in the same definition-layout guard.
+replace_checked "$staged" || die "definition layout check or replacement failed"
 moved=1
 say "installed $dest"
 
 smoke "$dest"
+if ((!staging)) && [[ $dest == "$HOME/.local/lib/npi-nightly/npi" ]]; then
+ install -Dm755 -- scripts/npi-nightly-rollback "$HOME/.local/bin/npi-nightly-rollback"
+fi
 installed=1
 say "smoke test passed: $("$dest" --version)"
 

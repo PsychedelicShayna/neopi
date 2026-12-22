@@ -96,6 +96,12 @@ export class AccountPolicies {
 			) {
 				throw new AIError.ConfigurationError(`${path}.reservePct must be a finite number between 0 and 100`);
 			}
+			if (
+				policy.capacityClass !== undefined &&
+				(!Number.isSafeInteger(policy.capacityClass) || policy.capacityClass < 1)
+			) {
+				throw new AIError.ConfigurationError(`${path}.capacityClass must be a positive safe integer`);
+			}
 			if (policy.reclaimAbovePct !== undefined) {
 				const reservePct = policy.reservePct ?? defaultReservePct;
 				if (

@@ -85,6 +85,7 @@ export const cfgSpotlightUrl = register({
 
 export const cfgSpotlightModel = register({
 	id: "spotlight.model",
+	modelSelectors: "value",
 	type: "string",
 	default: DEFAULT_SPOTLIGHT_MODEL,
 });
@@ -93,7 +94,7 @@ export const cfgSpotlightThinking = register({
 	id: "spotlight.thinking",
 	type: "enum",
 	values: ["low", "med", "high", "max"] as const,
-	default: "low",
+	default: "med",
 });
 
 /** Budget of one Spotlight ranking inside a tool call; past it the call falls back to unranked rules. */

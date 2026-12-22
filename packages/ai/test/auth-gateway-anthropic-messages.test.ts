@@ -308,6 +308,18 @@ describe("anthropic-messages parseRequest", () => {
 		expect(absent.options.reasoning).toBeUndefined();
 	});
 
+	it("rejects structured-output requests instead of serving them unconstrained (#18842)", () => {
+		const base = { model: "m", max_tokens: 8, messages: [{ role: "user", content: "hi" }] };
+		const format = { type: "json_schema", schema: { type: "object" } };
+		expect(() => parseRequest({ ...base, output_config: { effort: "low", format } })).toThrow(
+			/output_config\.format \(structured output\) is unsupported/,
+		);
+		expect(() => parseRequest({ ...base, output_format: format })).toThrow(/output_format \(structured output\)/);
+		expect(parseRequest({ ...base, output_config: { effort: "low", format: null } }).options.reasoning).toBe(
+			Effort.Low,
+		);
+	});
+
 	it("rejects missing required fields and unsupported request controls", () => {
 		expect(() => parseRequest({})).toThrow(/model/);
 		expect(() => parseRequest({ model: "m", messages: [] })).toThrow(/max_tokens/);
@@ -1275,9 +1287,7 @@ describe("anthropic-messages encodeStream", () => {
 		]);
 	});
 
-	it("renumbers around a redacted reasoning block this encoder cannot emit", async () => {
-		// `redactedThinking` occupies a content index but has no stream event, so
-		// a client that addresses deltas by index must not be left with a hole.
+	it("keeps redacted reasoning without leaving holes in subsequent deltas", async () => {
 		const finalMessage: AssistantMessage = {
 			role: "assistant",
 			content: [
@@ -1305,11 +1315,14 @@ describe("anthropic-messages encodeStream", () => {
 		const sse = await collectSse(encodeStream(makeStream(events), "claude-primary"));
 		expect(sse.filter(event => event.event === "content_block_start").map(event => event.data)).toEqual([
 			{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
-			{ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+			{ type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "REDACTED" } },
+			{ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
 		]);
 		expect(sse.filter(event => event.event === "content_block_delta").map(event => event.data.index)).toEqual([
-			0, 0, 1,
+			0, 0, 2,
 		]);
-		expect(sse.filter(event => event.event === "content_block_stop").map(event => event.data.index)).toEqual([0, 1]);
+		expect(sse.filter(event => event.event === "content_block_stop").map(event => event.data.index)).toEqual([
+			0, 1, 2,
+		]);
 	});
 });

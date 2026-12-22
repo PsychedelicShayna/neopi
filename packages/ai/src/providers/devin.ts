@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 import { promisify } from "node:util";
 import { gunzipSync, gzip } from "node:zlib";
 
@@ -240,8 +241,12 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 		try {
 			const fetchImpl = options?.fetch ?? fetch;
 			const baseUrl = (model.baseUrl || DEVIN_API_URL).replace(/\/+$/, "");
-			const auth = await fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal);
+			const auth = await providerSendScope.exit(() =>
+				fetchDevinAuthMetadata(options?.apiKey, baseUrl, fetchImpl, options?.signal),
+			);
 			const chatBaseUrl = auth.baseUrl ?? baseUrl;
+			const receipt = providerSendScope.getStore();
+			if (receipt) receipt.opaqueWireAuth = true;
 			const turn: DevinTurn = {
 				apiKey: options?.apiKey,
 				userJwt: auth.userJwt,
@@ -265,7 +270,9 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			// assignment JWT on the chat request that shares the cascade id.
 			let assignment: ModelAssignment | undefined;
 			if (model.compat.modelRouter) {
-				assignment = await assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal);
+				assignment = await providerSendScope.exit(() =>
+					assignDevinModel(model, turn, chatBaseUrl, fetchImpl, options?.signal),
+				);
 				output.upstreamModel = assignment.modelUid;
 			}
 			let request = buildDevinChatRequest(model, context, options, turn, assignment);
@@ -502,6 +509,8 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 						output.usage.cacheWrite = Number(msg.usage.cacheWriteTokens);
 						output.usage.totalTokens =
 							output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+						calculateCost(model, output.usage, output.timestamp);
+						stream.reportProviderUsage(output);
 					}
 					if (msg.creditCost || msg.committedCreditCost || msg.committedAcuCost) {
 						output.usage.credits ??= {};
@@ -509,6 +518,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 						if (msg.creditCost) credits.cost = msg.creditCost;
 						if (msg.committedCreditCost) credits.committedCost = msg.committedCreditCost;
 						if (msg.committedAcuCost) credits.acuCost = msg.committedAcuCost;
+						stream.reportProviderUsage(output);
 					}
 				}
 
@@ -531,7 +541,6 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 				toolBlocks.size > 0 ? "toolUse" : latestStopReason === StopReason.MAX_TOKENS ? "length" : "stop";
 			output.stopReason = doneReason;
 
-			calculateCost(model, output.usage, output.timestamp);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 
@@ -653,6 +662,18 @@ function buildRouterPrompt(messages: Message[]): ChatMessagePrompt | undefined {
 }
 
 /**
+ * Raise an explicit `temperature` to the wire's floor. Cascade answers
+ * `temperature: 0` with an opaque `invalid_argument` while any positive value
+ * works, so the catalog's `temperature-floor` axis keeps deterministic callers
+ * (session titles, memory extraction) on this provider instead of failing.
+ * An unset floor or an unset temperature (wire default 1) passes through.
+ */
+function clampDevinTemperature(temperature: number | undefined, floor: number | undefined): number {
+	const value = temperature ?? 1;
+	return floor !== undefined && value < floor ? floor : value;
+}
+
+/**
  * Build a {@link GetChatMessageRequest} for one Cascade turn. Auth rides inside
  * `Metadata.apiKey`; the system prompt is the flattened `prompt` string and the
  * conversation history maps to `chatMessagePrompts`. `assignment` is present only
@@ -702,7 +723,7 @@ function buildDevinChatRequest(
 			numCompletions: 1n,
 			maxTokens: BigInt(options?.maxTokens ?? model.maxTokens ?? 64000),
 			maxNewlines: 400n,
-			temperature: options?.temperature ?? 1,
+			temperature: clampDevinTemperature(options?.temperature, model.compat.temperatureFloor),
 			topK: 40n,
 			// Devin's CLI sends topP as a float32 widened to double; round the same way.
 			topP: Math.fround(options?.topP ?? 0.95),

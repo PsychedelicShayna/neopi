@@ -3,7 +3,18 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcSendOptions, IrcWaitFilter } from "../../irc/bus";
+import type {
+	IrcLocalMessage,
+	IrcSend,
+	IrcSendOptions,
+	IrcSessionSendOptions,
+	IrcSessionSendResult,
+	IrcWaitFilter,
+	UnansweredSend,
+} from "../../irc/bus";
+import type { IrcGroupRequest, IrcGroupResult } from "../../irc/groups";
+import type { SessionIrcPeer } from "../../irc/session-transport";
+import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
@@ -13,6 +24,10 @@ import type {
 	AgentStatus,
 	RegisterInput,
 	RegistryListener,
+	SubagentTranscriptReservation,
+	SubagentTranscriptSelection,
+	TranscriptHandoff,
+	TranscriptPlacement,
 } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
@@ -44,6 +59,27 @@ export type AgentRegistryProtocol = {
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	beginTranscriptMove: RpcMethod<[source: string], () => void>;
+	reserveSubagentTranscript: RpcMethod<
+		[parentId: string, parentFile: string, targetFile?: string, targetToken?: number],
+		SubagentTranscriptReservation
+	>;
+	watchTranscriptTarget: RpcMethod<
+		[file: string, verifyIdentity?: boolean, handoff?: TranscriptHandoff],
+		SubagentTranscriptSelection
+	>;
+	resolveSubagentParent: RpcMethod<[parentId: string, parentFile: string], string>;
+	isTranscriptMoveActive: RpcMethod<[source: string, includeAncestors?: boolean], boolean>;
+	rebaseSessionFiles: RpcMethod<
+		[
+			source: string,
+			destination: string,
+			transcripts: readonly (readonly [string, string])[],
+			artifactsRenamed?: boolean,
+			placement?: TranscriptPlacement,
+		],
+		void
+	>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
@@ -54,8 +90,10 @@ export type AgentRegistryProtocol = {
 	isRunning: RpcMethod<[ref: AgentRef], boolean>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	subscribe: RpcMethod<[listener: RegistryListener], () => void>;
-	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: { interruptible: boolean }], () => void>;
+	awaitsHold: RpcMethod<[waiter: string, awaited: readonly string[], options: AwaitHoldOptions], () => void>;
 	awaitsBlocksOn: RpcMethod<[agent: string, target: string, sentAt: number], boolean>;
+	awaitsBlockedVia: RpcMethod<[agent: string, target: string, sentAt: number], readonly string[] | undefined>;
+	awaitsWaitersOn: RpcMethod<[target: string], AwaitWaiter[]>;
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
 };
@@ -72,18 +110,19 @@ export type AgentLifecycleProtocol = {
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
 };
 
-/** Result row of `IrcBusApi.unansweredSends`. */
-export interface UnansweredSend {
-	to: string;
-	sentAt: number;
-	promised: boolean;
-}
-
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">, opts?: IrcSendOptions], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, opts?: IrcSendOptions], IrcDeliveryReceipt>;
+	listSessions: RpcMethod<[sender: string], SessionIrcPeer[]>;
+	sendToSession: RpcMethod<
+		[sender: string, sessionId: string, body: string, options?: IrcSessionSendOptions],
+		IrcSessionSendResult
+	>;
+	group: RpcMethod<[sender: string, request: IrcGroupRequest], IrcGroupResult>;
+	filterBroadcastTargets: RpcMethod<[sender: string, targets: string[]], string[]>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	lastMessageAt: RpcMethod<[from: string, to: string], number | undefined>;
 	wait: RpcMethod<
 		[
 			agentId: string,
@@ -95,6 +134,7 @@ export type IrcBusProtocol = {
 		IrcMessage | null
 	>;
 	take: RpcMethod<[agentId: string, from?: string], IrcMessage | undefined>;
+	park: RpcMethod<[msg: IrcLocalMessage], IrcMessage>;
 	peek: RpcMethod<[agentId: string, from?: string], IrcMessage[]>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;

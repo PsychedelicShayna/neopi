@@ -38,7 +38,7 @@ interface MixtureMemberBase {
 	show?: MixtureShow;
 }
 export interface MixtureModelMember extends MixtureMemberBase {
-	kind?: "model";
+	kind?: "model" | "agent";
 	model: string;
 	role?: string;
 	systemPrompt?: string;

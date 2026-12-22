@@ -28,6 +28,7 @@ import { preprocessTinyMessage } from "../tiny/message-preproc";
 import { readEffortContext, type EffortContextSession } from "./context";
 
 import { cfgProvidersAutoThinkingMaxEffort } from "../session/settings";
+import { modelVariantSetting } from "../config/model-variant-settings";
 type Level = "low" | "medium" | "high" | "xhigh" | "max";
 type Bucket = "trivial" | "moderate" | "hard";
 
@@ -131,11 +132,14 @@ export interface ClassifyDifficultyDeps {
 	onContextFallback?: (reason: string) => void;
 	onEffortDisclosure?: (message: string) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** The only provider the classifier may contact; foreign candidates are dropped before dispatch. */
+	allowedProvider?: string;
 }
 
 /** Legacy-only configured ceiling, further limited by the target model. */
 function autoEffortCeiling(deps: ClassifyDifficultyDeps): Effort {
-	if (cfgProvidersAutoThinkingMaxEffort.get(deps.settings) !== Effort.Max) return Effort.XHigh;
+	if (modelVariantSetting(deps.model, cfgProvidersAutoThinkingMaxEffort, deps.settings) !== Effort.Max)
+		return Effort.XHigh;
 	return getSupportedEfforts(deps.model).includes(Effort.Max) ? Effort.Max : Effort.XHigh;
 }
 
@@ -189,16 +193,21 @@ export async function classifyDifficulty(
 		const judge = resolveEffortJudge({
 			settings: deps.settings,
 			registry: deps.registry,
+			sessionModel: deps.model,
 			sessionId: deps.sessionId,
 			purpose: "auto-thinking",
 			metadataResolver: deps.metadataResolver,
 			onUsage: deps.onUsage,
 			onEffortDisclosure: deps.onEffortDisclosure,
+			allowedProvider: deps.allowedProvider,
 		});
-		const { answers } = await judge.judge({ state, questions: { effort: question } }, { signal: deps.signal });
-		const chosen = answers.effort.choice as ThinkingEffort;
-		if (!candidates.includes(chosen)) throw new Error(`@effort returned an unpermitted level: ${chosen}`);
-		return chosen;
+		const options = { signal: deps.signal };
+		return judge.withCandidate(async candidate => {
+			const { answers } = await candidate.judge({ state, questions: { effort: question } }, options);
+			const chosen = answers.effort.choice as ThinkingEffort;
+			if (!candidates.includes(chosen)) throw new Error(`@effort returned an unpermitted level: ${chosen}`);
+			return chosen;
+		}, options);
 	}
 	const judge = resolveJudge({
 		settings: deps.settings,
@@ -210,6 +219,7 @@ export async function classifyDifficulty(
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
+		allowedProvider: deps.allowedProvider,
 	});
 	const solutionSpace = input.solutionSpace?.trim();
 	const state: Record<string, string> = solutionSpace

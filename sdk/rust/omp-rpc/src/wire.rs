@@ -682,6 +682,8 @@ pub struct Usage {
 	pub cttl: Option<Map<String, Value>>,
 	pub server: Option<Map<String, Value>>,
 	pub credits: Option<Map<String, Value>>,
+	pub speech: Option<Map<String, Value>>,
+	pub billed_usd: Option<f64>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -728,6 +730,12 @@ impl Serialize for Usage {
 		if let Some(value) = &self.credits {
 			map.serialize_entry("credits", value)?;
 		}
+		if let Some(value) = &self.speech {
+			map.serialize_entry("speech", value)?;
+		}
+		if let Some(value) = &self.billed_usd {
+			map.serialize_entry("billedUsd", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"input" if self.input.is_some() => continue,
@@ -743,6 +751,8 @@ impl Serialize for Usage {
 				"cttl" if self.cttl.is_some() => continue,
 				"server" if self.server.is_some() => continue,
 				"credits" if self.credits.is_some() => continue,
+				"speech" if self.speech.is_some() => continue,
+				"billedUsd" if self.billed_usd.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -768,6 +778,8 @@ impl<'de> Deserialize<'de> for Usage {
 			cttl: take(&mut extra, "cttl"),
 			server: take(&mut extra, "server"),
 			credits: take(&mut extra, "credits"),
+			speech: take(&mut extra, "speech"),
+			billed_usd: take(&mut extra, "billedUsd"),
 			extra,
 		})
 	}
@@ -1456,6 +1468,7 @@ pub struct CustomMessage {
 	pub timestamp: Option<f64>,
 	pub details: Option<Value>,
 	pub attribution: Option<Attribution>,
+	pub exclude_from_context: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -1484,6 +1497,9 @@ impl Serialize for CustomMessage {
 		if let Some(value) = &self.attribution {
 			map.serialize_entry("attribution", value)?;
 		}
+		if let Some(value) = &self.exclude_from_context {
+			map.serialize_entry("excludeFromContext", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"role" if self.role.is_some() => continue,
@@ -1493,6 +1509,7 @@ impl Serialize for CustomMessage {
 				"timestamp" if self.timestamp.is_some() => continue,
 				"details" if self.details.is_some() => continue,
 				"attribution" if self.attribution.is_some() => continue,
+				"excludeFromContext" if self.exclude_from_context.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -1512,6 +1529,7 @@ impl<'de> Deserialize<'de> for CustomMessage {
 			timestamp: take(&mut extra, "timestamp"),
 			details: take(&mut extra, "details"),
 			attribution: take(&mut extra, "attribution"),
+			exclude_from_context: take(&mut extra, "excludeFromContext"),
 			extra,
 		})
 	}
@@ -3178,7 +3196,7 @@ pub struct MixtureModelMember {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub show: Option<MixtureModelMemberShow>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub kind: Option<LitModel>,
+	pub kind: Option<MixtureModelMemberKind>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role: Option<String>,
 	#[serde(rename = "systemPrompt", default, skip_serializing_if = "Option::is_none")]
@@ -3602,8 +3620,6 @@ pub enum TodoStatus {
 	Completed,
 	#[serde(rename = "abandoned")]
 	Abandoned,
-	#[serde(rename = "blocked")]
-	Blocked,
 }
 
 impl TodoStatus {
@@ -3614,7 +3630,6 @@ impl TodoStatus {
 			Self::InProgress => "in_progress",
 			Self::Completed => "completed",
 			Self::Abandoned => "abandoned",
-			Self::Blocked => "blocked",
 		}
 	}
 }
@@ -3733,6 +3748,8 @@ pub enum AgentSource {
 	User,
 	#[serde(rename = "project")]
 	Project,
+	#[serde(rename = "session")]
+	Session,
 }
 
 impl AgentSource {
@@ -3742,6 +3759,7 @@ impl AgentSource {
 			Self::Bundled => "bundled",
 			Self::User => "user",
 			Self::Project => "project",
+			Self::Session => "session",
 		}
 	}
 }
@@ -3777,9 +3795,6 @@ impl SubagentStatus {
 pub struct TodoItem {
 	pub content: String,
 	pub status: TodoStatus,
-	/// What a `blocked` task is waiting on.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub blocker: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub details: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4007,7 +4022,7 @@ pub struct SessionState {
 	/// Running background jobs outside the subagents count, as the TUI jobs pill counts them.
 	#[serde(rename = "runningJobCount", default = "default_session_state_running_job_count")]
 	pub running_job_count: i64,
-	/// Background jobs or deliveries can still inject a follow-up and wake the session.
+	/// Background jobs, their deliveries, child agents or queued peer messages can still wake the session.
 	#[serde(rename = "hasPendingAsyncWork", default = "default_session_state_has_pending_async_work")]
 	pub has_pending_async_work: bool,
 	/// Idle with nothing queued or pending; same predicate as `session_settled`.
@@ -4079,6 +4094,17 @@ pub struct BashResult {
 	/// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub trace: Option<Map<String, Value>>,
+	/// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fork: Option<ShellForkOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellForkOutcome {
+	/// What the command set carried back into the session's shell; `false`: it stayed in the fork.
+	pub carried: bool,
+	/// It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them.
+	pub jobs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4344,9 +4370,10 @@ pub struct SessionTree {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TreeAskOptionNote {
-	pub option: String,
+pub struct TreeAskItemNote {
 	pub note: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub option: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4360,11 +4387,7 @@ pub struct TreeAskQuestionResult {
 	#[serde(rename = "customInput", default, skip_serializing_if = "Option::is_none")]
 	pub custom_input: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub note: Option<String>,
-	#[serde(rename = "optionNotes", default, skip_serializing_if = "Option::is_none")]
-	pub option_notes: Option<Vec<TreeAskOptionNote>>,
-	#[serde(rename = "noteOption", default, skip_serializing_if = "Option::is_none")]
-	pub note_option: Option<String>,
+	pub notes: Option<Vec<TreeAskItemNote>>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
 }
@@ -4382,11 +4405,7 @@ pub struct TreeAskDetails {
 	#[serde(rename = "customInput", default, skip_serializing_if = "Option::is_none")]
 	pub custom_input: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub note: Option<String>,
-	#[serde(rename = "optionNotes", default, skip_serializing_if = "Option::is_none")]
-	pub option_notes: Option<Vec<TreeAskOptionNote>>,
-	#[serde(rename = "noteOption", default, skip_serializing_if = "Option::is_none")]
-	pub note_option: Option<String>,
+	pub notes: Option<Vec<TreeAskItemNote>>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4876,6 +4895,24 @@ impl CacheWarmingPhase {
 		match self {
 			Self::Streaming => "streaming",
 			Self::Idle => "idle",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CacheWarmingMethod {
+	#[serde(rename = "prewarm")]
+	Prewarm,
+	#[serde(rename = "replay")]
+	Replay,
+}
+
+impl CacheWarmingMethod {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Prewarm => "prewarm",
+			Self::Replay => "replay",
 		}
 	}
 }
@@ -5426,7 +5463,7 @@ pub struct AutoCompactionEndEvent {
 	pub skipped: Option<bool>,
 }
 
-/// A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted.
+/// A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManualCompactionStartEvent {
 	/// The `/compact <mode>` subcommand, when one was given.
@@ -5477,6 +5514,7 @@ pub struct AutoRetryEndEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheWarmingStartEvent {
 	pub phase: CacheWarmingPhase,
+	pub method: CacheWarmingMethod,
 	pub provider: String,
 	pub model: String,
 }
@@ -5485,6 +5523,7 @@ pub struct CacheWarmingStartEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CacheWarmingEndEvent {
 	pub phase: CacheWarmingPhase,
+	pub method: CacheWarmingMethod,
 	pub provider: String,
 	pub model: String,
 	pub outcome: CacheWarmingOutcome,
@@ -5621,7 +5660,7 @@ pub enum RpcAgentEvent {
 	ToolExecutionEnd(ToolExecutionEndEvent),
 	AutoCompactionStart(AutoCompactionStartEvent),
 	AutoCompactionEnd(AutoCompactionEndEvent),
-	/// A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted.
+	/// A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle.
 	ManualCompactionStart(ManualCompactionStartEvent),
 	/// Outcome of the compaction announced by the matching `manual_compaction_start`.
 	ManualCompactionEnd(ManualCompactionEndEvent),
@@ -6223,6 +6262,18 @@ pub struct SelectUiRequest {
 	pub options: Vec<String>,
 	#[serde(rename = "optionDetails", default, skip_serializing_if = "Option::is_none")]
 	pub option_details: Option<Vec<SelectOptionDetail>>,
+	/// Index into `options` to focus first.
+	#[serde(rename = "initialIndex", default, skip_serializing_if = "Option::is_none")]
+	pub initial_index: Option<i64>,
+	/// Marker style for the first `markableCount` options.
+	#[serde(rename = "selectionMarker", default, skip_serializing_if = "Option::is_none")]
+	pub selection_marker: Option<SelectUiRequestSelectionMarker>,
+	/// For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option.
+	#[serde(rename = "checkedIndices", default, skip_serializing_if = "Option::is_none")]
+	pub checked_indices: Option<Vec<i64>>,
+	/// Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.
+	#[serde(rename = "markableCount", default, skip_serializing_if = "Option::is_none")]
+	pub markable_count: Option<i64>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
 }
@@ -6262,13 +6313,231 @@ pub struct EditorUiRequest {
 	pub prompt_style: Option<bool>,
 }
 
-/// Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it.
+/// Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AskUiRequest {
 	pub id: String,
 	pub questions: Vec<AskQuestion>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSpan {
+	pub text: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub style: Option<FormSpanStyle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormChoiceOption {
+	pub value: String,
+	pub label: Vec<FormSpan>,
+	pub checked: bool,
+	pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormChoiceField {
+	pub kind: LitChoice,
+	pub name: String,
+	pub multi: bool,
+	pub select: bool,
+	pub other: bool,
+	pub label: Vec<FormSpan>,
+	pub options: Vec<FormChoiceOption>,
+	pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTextField {
+	pub kind: LitText,
+	pub name: String,
+	pub r#type: String,
+	pub multiline: bool,
+	pub label: Vec<FormSpan>,
+	pub value: String,
+	pub placeholder: String,
+	pub required: bool,
+	pub rows: f64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub min: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max: Option<f64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pattern: Option<String>,
+	#[serde(rename = "minLength", default, skip_serializing_if = "Option::is_none")]
+	pub min_length: Option<f64>,
+	#[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+	pub max_length: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormField {
+	FormChoiceField(FormChoiceField),
+	FormTextField(FormTextField),
+}
+
+impl FormField {
+	/// Decodes from JSON: the first member that decodes wins.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		if let Ok(member) = FormChoiceField::deserialize(&value) {
+			return Ok(Self::FormChoiceField(member));
+		}
+		if let Ok(member) = FormTextField::deserialize(&value) {
+			return Ok(Self::FormTextField(member));
+		}
+		Err(serde_json::Error::custom("no FormField variant matches"))
+	}
+}
+
+impl Serialize for FormField {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::FormChoiceField(member) => member.serialize(serializer),
+			Self::FormTextField(member) => member.serialize(serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for FormField {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTextBlock {
+	pub kind: LitText,
+	pub spans: Vec<FormSpan>,
+	pub heading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormListBlock {
+	pub kind: LitList,
+	pub items: Vec<Vec<FormSpan>>,
+	pub ordered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormPreBlock {
+	pub kind: LitPre,
+	pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormTableBlock {
+	pub kind: LitTable,
+	pub rows: Vec<Vec<Vec<FormSpan>>>,
+	#[serde(rename = "headerRows")]
+	pub header_rows: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormImageBlock {
+	pub kind: LitImage,
+	pub src: String,
+	pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSvgBlock {
+	pub kind: LitSvg,
+	pub markup: String,
+	pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFieldBlock {
+	pub kind: LitField,
+	pub field: FormField,
+	#[serde(rename = "optionsEnd", default, skip_serializing_if = "Option::is_none")]
+	pub options_end: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormBlock {
+	FormTextBlock(FormTextBlock),
+	FormListBlock(FormListBlock),
+	FormPreBlock(FormPreBlock),
+	FormTableBlock(FormTableBlock),
+	FormImageBlock(FormImageBlock),
+	FormSvgBlock(FormSvgBlock),
+	FormFieldBlock(FormFieldBlock),
+}
+
+impl FormBlock {
+	/// Decodes from JSON: the first member that decodes wins.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		if let Ok(member) = FormTextBlock::deserialize(&value) {
+			return Ok(Self::FormTextBlock(member));
+		}
+		if let Ok(member) = FormListBlock::deserialize(&value) {
+			return Ok(Self::FormListBlock(member));
+		}
+		if let Ok(member) = FormPreBlock::deserialize(&value) {
+			return Ok(Self::FormPreBlock(member));
+		}
+		if let Ok(member) = FormTableBlock::deserialize(&value) {
+			return Ok(Self::FormTableBlock(member));
+		}
+		if let Ok(member) = FormImageBlock::deserialize(&value) {
+			return Ok(Self::FormImageBlock(member));
+		}
+		if let Ok(member) = FormSvgBlock::deserialize(&value) {
+			return Ok(Self::FormSvgBlock(member));
+		}
+		if let Ok(member) = FormFieldBlock::deserialize(&value) {
+			return Ok(Self::FormFieldBlock(member));
+		}
+		Err(serde_json::Error::custom("no FormBlock variant matches"))
+	}
+}
+
+impl Serialize for FormBlock {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::FormTextBlock(member) => member.serialize(serializer),
+			Self::FormListBlock(member) => member.serialize(serializer),
+			Self::FormPreBlock(member) => member.serialize(serializer),
+			Self::FormTableBlock(member) => member.serialize(serializer),
+			Self::FormImageBlock(member) => member.serialize(serializer),
+			Self::FormSvgBlock(member) => member.serialize(serializer),
+			Self::FormFieldBlock(member) => member.serialize(serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for FormBlock {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormSection {
+	pub title: Vec<FormSpan>,
+	pub blocks: Vec<FormBlock>,
+	pub fieldset: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormHiddenInput {
+	pub name: String,
+	pub value: String,
+}
+
+/// One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormUiRequest {
+	pub id: String,
+	pub sections: Vec<FormSection>,
+	pub hidden: Vec<FormHiddenInput>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub timeout: Option<i64>,
+	#[serde(rename = "acceptImages", default, skip_serializing_if = "Option::is_none")]
+	pub accept_images: Option<bool>,
 }
 
 /// Close the dialog opened by request `targetId`; a later answer to it is ignored.
@@ -6346,8 +6615,10 @@ pub enum ExtensionUiRequest {
 	Confirm(ConfirmUiRequest),
 	Input(InputUiRequest),
 	Editor(EditorUiRequest),
-	/// Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it.
+	/// Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it.
 	Ask(AskUiRequest),
+	/// One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it.
+	Form(FormUiRequest),
 	/// Close the dialog opened by request `targetId`; a later answer to it is ignored.
 	Cancel(CancelUiRequest),
 	Notify(NotifyUiRequest),
@@ -6367,6 +6638,7 @@ impl ExtensionUiRequest {
 			Some("input") => |value| serde_json::from_value(value).map(Self::Input),
 			Some("editor") => |value| serde_json::from_value(value).map(Self::Editor),
 			Some("ask") => |value| serde_json::from_value(value).map(Self::Ask),
+			Some("form") => |value| serde_json::from_value(value).map(Self::Form),
 			Some("cancel") => |value| serde_json::from_value(value).map(Self::Cancel),
 			Some("notify") => |value| serde_json::from_value(value).map(Self::Notify),
 			Some("setStatus") => |value| serde_json::from_value(value).map(Self::SetStatus),
@@ -6390,6 +6662,7 @@ impl Serialize for ExtensionUiRequest {
 			Self::Input(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "input")], serializer),
 			Self::Editor(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "editor")], serializer),
 			Self::Ask(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "ask")], serializer),
+			Self::Form(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "form")], serializer),
 			Self::Cancel(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "cancel")], serializer),
 			Self::Notify(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "notify")], serializer),
 			Self::SetStatus(member) => serialize_tagged(member, &[("type", "extension_ui_request"), ("method", "setStatus")], serializer),
@@ -6407,7 +6680,7 @@ impl<'de> Deserialize<'de> for ExtensionUiRequest {
 	}
 }
 
-/// Answer to one `ask` question: exact option labels, plus optional free text.
+/// Answer to one `ui.askDialog` question: exact option labels, plus optional free text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AskAnswer {
 	pub id: String,
@@ -6431,7 +6704,7 @@ pub struct ConfirmUiResponse {
 	pub confirmed: bool,
 }
 
-/// Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` then takes its recommended answers).
+/// Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CancelUiResponse {
 	pub id: String,
@@ -6447,6 +6720,45 @@ pub struct AnswersUiResponse {
 	pub answers: Vec<AskAnswer>,
 }
 
+/// Untagged union: the first variant that decodes wins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FormValue {
+	String(String),
+	Number(f64),
+	StringList(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormNoteImage {
+	pub r#type: LitImage,
+	pub data: String,
+	#[serde(rename = "mimeType")]
+	pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormOptionNote {
+	pub name: String,
+	pub question: String,
+	pub option: String,
+	pub value: String,
+	pub text: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub images: Option<Vec<FormNoteImage>>,
+}
+
+/// Submits a form, keyed by field name. The server restores its own hidden input values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormUiResponse {
+	pub id: String,
+	pub data: BTreeMap<String, FormValue>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub notes: Option<Vec<FormOptionNote>>,
+	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
+	pub timed_out: Option<bool>,
+}
+
 /// Host reply to an extension UI request; variants share `type` and differ by their payload key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExtensionUiResponse {
@@ -6454,10 +6766,12 @@ pub enum ExtensionUiResponse {
 	ValueUiResponse(ValueUiResponse),
 	/// Answers a `confirm` request.
 	ConfirmUiResponse(ConfirmUiResponse),
-	/// Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` then takes its recommended answers).
+	/// Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers).
 	CancelUiResponse(CancelUiResponse),
 	/// Answers an `ask` request: one `AskAnswer` per question, in question order.
 	AnswersUiResponse(AnswersUiResponse),
+	/// Submits a form, keyed by field name. The server restores its own hidden input values.
+	FormUiResponse(FormUiResponse),
 }
 
 impl ExtensionUiResponse {
@@ -6475,6 +6789,9 @@ impl ExtensionUiResponse {
 		if let Ok(member) = AnswersUiResponse::deserialize(&value) {
 			return Ok(Self::AnswersUiResponse(member));
 		}
+		if let Ok(member) = FormUiResponse::deserialize(&value) {
+			return Ok(Self::FormUiResponse(member));
+		}
 		Err(serde_json::Error::custom("no ExtensionUiResponse variant matches"))
 	}
 }
@@ -6486,6 +6803,7 @@ impl Serialize for ExtensionUiResponse {
 			Self::ConfirmUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 			Self::CancelUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 			Self::AnswersUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
+			Self::FormUiResponse(member) => serialize_tagged(member, &[("type", "extension_ui_response")], serializer),
 		}
 	}
 }
@@ -7251,6 +7569,16 @@ pub struct SetAskDialogResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogParams {
+	pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogResult {
+	pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetAvailableCommandsResult {
 	pub commands: Vec<AvailableSlashCommand>,
 }
@@ -7421,6 +7749,13 @@ pub struct SetSubagentFastParams {
 	#[serde(rename = "subagentId")]
 	pub subagent_id: String,
 	pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSubagentPriorityTierParams {
+	#[serde(rename = "subagentId")]
+	pub subagent_id: String,
+	pub tier: SetSubagentPriorityTierParamsTier,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8120,23 +8455,20 @@ impl MixtureModelMemberShow {
 	}
 }
 
-/// The constant `"model"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LitModel;
-
-impl Serialize for LitModel {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		serializer.serialize_str("model")
-	}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MixtureModelMemberKind {
+	#[serde(rename = "model")]
+	Model,
+	#[serde(rename = "agent")]
+	Agent,
 }
 
-impl<'de> Deserialize<'de> for LitModel {
-	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = Value::deserialize(deserializer)?;
-		if value.as_str() == Some("model") {
-			Ok(Self)
-		} else {
-			Err(D::Error::custom(format!("expected \"model\", got {value}")))
+impl MixtureModelMemberKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Model => "model",
+			Self::Agent => "agent",
 		}
 	}
 }
@@ -8904,6 +9236,192 @@ impl DictationStateEventState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelectUiRequestSelectionMarker {
+	#[serde(rename = "radio")]
+	Radio,
+	#[serde(rename = "checkbox")]
+	Checkbox,
+}
+
+impl SelectUiRequestSelectionMarker {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Radio => "radio",
+			Self::Checkbox => "checkbox",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FormSpanStyle {
+	#[serde(rename = "code")]
+	Code,
+	#[serde(rename = "strong")]
+	Strong,
+	#[serde(rename = "em")]
+	Em,
+}
+
+impl FormSpanStyle {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Code => "code",
+			Self::Strong => "strong",
+			Self::Em => "em",
+		}
+	}
+}
+
+/// The constant `"choice"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitChoice;
+
+impl Serialize for LitChoice {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("choice")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitChoice {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("choice") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"choice\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"text"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitText;
+
+impl Serialize for LitText {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("text")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitText {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("text") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"text\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"list"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitList;
+
+impl Serialize for LitList {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("list")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitList {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("list") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"list\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"pre"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitPre;
+
+impl Serialize for LitPre {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("pre")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitPre {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("pre") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"pre\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"table"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitTable;
+
+impl Serialize for LitTable {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("table")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitTable {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("table") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"table\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"svg"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitSvg;
+
+impl Serialize for LitSvg {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("svg")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitSvg {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("svg") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"svg\", got {value}")))
+		}
+	}
+}
+
+/// The constant `"field"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitField;
+
+impl Serialize for LitField {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("field")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitField {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("field") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"field\", got {value}")))
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HostUriResultContentType {
 	#[serde(rename = "text/markdown")]
 	TextMarkdown,
@@ -9180,6 +9698,27 @@ impl GetEntriesPageParamsDirection {
 		match self {
 			Self::Forward => "forward",
 			Self::Backward => "backward",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SetSubagentPriorityTierParamsTier {
+	#[serde(rename = "fast")]
+	Fast,
+	#[serde(rename = "ultra")]
+	Ultra,
+	#[serde(rename = "off")]
+	Off,
+}
+
+impl SetSubagentPriorityTierParamsTier {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Fast => "fast",
+			Self::Ultra => "ultra",
+			Self::Off => "off",
 		}
 	}
 }
@@ -10010,6 +10549,22 @@ impl Command for SetAskDialogCommand {
 	}
 }
 
+/// Opt in to `form` UI requests; returns the applied setting.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetFormDialogCommand {
+	pub enabled: bool,
+}
+
+impl Command for SetFormDialogCommand {
+	const NAME: &'static str = "set_form_dialog";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<SetFormDialogResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.enabled)
+	}
+}
+
 /// List the slash-command catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct GetAvailableCommandsCommand {}
@@ -10336,7 +10891,7 @@ impl Command for SetSubagentThinkingLevelCommand {
 	}
 }
 
-/// Enable or disable fast mode only for a running subagent, from its next request.
+/// Enable or disable fast mode for a running subagent from its next request. For explicit fast, ultra, or off selection, use set_subagent_priority_tier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetSubagentFastCommand {
 	#[serde(rename = "subagentId")]
@@ -10351,6 +10906,25 @@ impl Command for SetSubagentFastCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<FastModeResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Set a running subagent's priority tier from its next request, using the same model support as /fast. Returns an error if the requested tier is unavailable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetSubagentPriorityTierCommand {
+	#[serde(rename = "subagentId")]
+	pub subagent_id: String,
+	pub tier: SetSubagentPriorityTierParamsTier,
+}
+
+impl Command for SetSubagentPriorityTierCommand {
+	const NAME: &'static str = "set_subagent_priority_tier";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
 	}
 }
 

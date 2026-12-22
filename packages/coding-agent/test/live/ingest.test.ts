@@ -93,7 +93,7 @@ function harness(
 	const sessionListeners = new Set<(event: any) => void>();
 	const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 	const classifierSettings =
-		classifierRuntime?.settings ?? Settings.isolated({ modelRoles: { classifier: "anthropic/claude-haiku-4-5" } });
+		classifierRuntime?.settings ?? Settings.isolated({ modelRoles: { judge: "anthropic/claude-haiku-4-5" } });
 	const models = classifierRuntime?.models ?? [haiku];
 	const session = {
 		subscribe: (fn: (event: any) => void) => {
@@ -102,7 +102,13 @@ function harness(
 		},
 		messages: [],
 		settings: classifierSettings,
-		modelRegistry: { getAvailable: () => models, standardContextWindow: () => 200000 },
+		modelRegistry: {
+			getAvailable: () => models,
+			standardContextWindow: () => 200000,
+			resolver: () => async () => {
+				throw new Error("offline test registry");
+			},
+		},
 	} as unknown as AgentSession;
 	const registry = new AgentRegistry();
 	registry.register({ id: "main", displayName: "main", kind: "main", session, status: "running" });
@@ -479,23 +485,30 @@ describe("live ingest", () => {
 		expect(calls[1].journal.at(-1)?.id).toBe("journal-b-512");
 		h.ingest.detach();
 	});
-	test.each(["empty", "error", "authorized"] as const)(
+	test.each(["empty", "error", "authorized", "unauthorized"] as const)(
 		"ranks subagents through the configured fallback when the primary returns %s without scores",
 		async failure => {
 			const luna = getBundledModel("openai-codex", "gpt-6-luna")!;
 			const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 			const settings = Settings.isolated({
-				modelRoles: { classifier: "openai-codex/gpt-6-luna:medium" },
-				"retry.fallbackChains": { classifier: ["anthropic/claude-haiku-4-5"] },
+				modelRoles: { judge: "openai-codex/gpt-6-luna:medium" },
+				"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5"] },
 			});
 			const attempted: string[] = [];
 			const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
 			const h = harness(
-				{ classifierQuietMs: 2_000, voicedSlotsByDepth: [1], effortAlerts: failure === "authorized" },
+				{
+					classifierQuietMs: 2_000,
+					voicedSlotsByDepth: [1],
+					effortAlerts: failure === "authorized" || failure === "unauthorized",
+				},
 				async (input, options) => {
 					attempted.push(options.selection.model.id);
 					if (options.selection.model.id === luna.id) {
 						if (failure === "error") throw new Error("classifier request failed");
+						if (failure === "unauthorized") {
+							return { scores: new Map(), skipCandidate: true, failure: "credentials exhausted" };
+						}
 						return {
 							scores: new Map(),
 							alerts: new Map(
@@ -506,7 +519,15 @@ describe("live ingest", () => {
 							),
 						};
 					}
-					return { scores: new Map(input.agents.map(agent => [agent.token, agent.token === "B" ? 1 : 0])) };
+					return {
+						scores: new Map(input.agents.map(agent => [agent.token, agent.token === "B" ? 1 : 0])),
+						alerts: new Map(
+							input.alertCandidates.map(candidate => [
+								candidate.token,
+								{ authorized: true, reason: "approved" },
+							]),
+						),
+					};
 				},
 				io,
 				{ settings, models: [luna, haiku] },
@@ -527,9 +548,13 @@ describe("live ingest", () => {
 				expect(warn).toHaveBeenCalledWith("live ingest: classifier attempt failed", {
 					model: "openai-codex/gpt-6-luna",
 					reason:
-						failure === "error" ? "classifier request failed" : "response contained no usable importance scores",
+						failure === "error"
+							? "classifier request failed"
+							: failure === "unauthorized"
+								? "credentials exhausted"
+								: "response contained no usable importance scores",
 					agents: 2,
-					alertCandidates: failure === "authorized" ? 2 : 0,
+					alertCandidates: failure === "authorized" || failure === "unauthorized" ? 2 : 0,
 				});
 				h.terminal(first, "completed", "low priority result");
 				h.terminal(second, "completed", "high priority result");
@@ -545,8 +570,8 @@ describe("live ingest", () => {
 	test("retains the primary failure in the warning after every classifier candidate fails", async () => {
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5" },
-			"retry.fallbackChains": { classifier: [] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5" },
+			"retry.fallbackChains": { judge: [] },
 		});
 		const h = harness(
 			{ classifierQuietMs: 0 },
@@ -578,8 +603,8 @@ describe("live ingest", () => {
 	test("retries three times per classifier model and authorizes on the fallback", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5" },
-			"retry.fallbackChains": { classifier: ["anthropic/claude-sonnet-4-5"] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5" },
+			"retry.fallbackChains": { judge: ["anthropic/claude-sonnet-4-5"] },
 		});
 		const attempted: string[] = [];
 		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
@@ -608,6 +633,169 @@ describe("live ingest", () => {
 		expect(attempted).toEqual(["claude-haiku-4-5", "claude-haiku-4-5", "claude-haiku-4-5", "claude-sonnet-4-5"]);
 		expect(h.spoken.some(item => item.text.startsWith("Red alert:"))).toBe(false);
 		h.ingest.detach();
+	});
+	const brokenChatFallback = () =>
+		Settings.isolated({
+			modelRoles: { judge: "typesafe/jev-1.14.0" },
+			"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5"] },
+			"retry.fallbackEffortSelections": {
+				judge: { "anthropic/claude-haiku-4-5": { mode: "fixed", level: "high" } },
+			},
+			"effort.rules": [{ selector: "anthropic/claude-haiku-4-5", allowed: ["max"] }],
+		} as never);
+	test("healthy JEV judges alerts despite a chat fallback the shared Judge effort policy rejects", async () => {
+		const jev = getBundledModel("typesafe", "jev-1.14.0")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const attempted: string[] = [];
+		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
+		const h = harness(
+			{ subagentClassifier: false, effortAlerts: true },
+			async (input, options) => {
+				attempted.push(options.selection.model.id);
+				return {
+					scores: new Map(),
+					alerts: new Map(input.alertCandidates.map(c => [c.token, { authorized: false, reason: "none" }])),
+				};
+			},
+			io,
+			{ settings: brokenChatFallback(), models: [jev, haiku] },
+		);
+		h.ingest.attach();
+		await flush();
+		h.child("worker");
+		h.start("T", "worker", 1, "openai-codex/gpt-6-astra", "max");
+		await h.advance(5_000);
+		expect(attempted).toEqual([jev.id]);
+		expect(h.spoken.filter(item => item.text.startsWith("Red alert:")).map(item => item.text)).toEqual([
+			expect.stringContaining("I found no authorization in the transcript."),
+		]);
+		expect(h.notices).toEqual([]);
+		h.ingest.detach();
+	});
+	test("a rejected chat fallback is skipped with one warning per session and alerts end unchecked", async () => {
+		const jev = getBundledModel("typesafe", "jev-1.14.0")!;
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const attempted: string[] = [];
+		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
+		const h = harness(
+			{ subagentClassifier: false, effortAlerts: true },
+			async (_input, options) => {
+				attempted.push(options.selection.model.id);
+				return { scores: new Map(), failure: "credentials exhausted", skipCandidate: true };
+			},
+			io,
+			{ settings: brokenChatFallback(), models: [jev, haiku] },
+		);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			h.ingest.attach();
+			await flush();
+			h.child("one");
+			h.child("two");
+			h.start("A", "one", 1, "openai-codex/gpt-6-astra", "max");
+			await h.advance(5_000);
+			h.start("B", "two", 1, "openai-codex/gpt-6-astra", "max");
+			await h.advance(5_000);
+			expect(attempted).toEqual([jev.id, jev.id]);
+			const alerts = h.spoken.filter(item => item.text.startsWith("Red alert:")).map(item => item.text);
+			expect(alerts).toHaveLength(2);
+			for (const text of alerts) expect(text).toEndWith("authorization not checked.");
+			expect(h.notices).toHaveLength(1);
+			expect(h.notices[0]).toStartWith("Live ingest: skipping Judge candidate. No permitted effort for anthropic/");
+		} finally {
+			h.ingest.detach();
+			warn.mockRestore();
+		}
+	});
+	test("an unexpected batch planning failure still settles captured alerts and later batches proceed", async () => {
+		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
+		let calls = 0;
+		const h = harness(
+			{ subagentClassifier: false, effortAlerts: true },
+			async input => {
+				calls++;
+				return {
+					scores: new Map(),
+					alerts: new Map(input.alertCandidates.map(c => [c.token, { authorized: false, reason: "none" }])),
+				};
+			},
+			io,
+		);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			Object.defineProperty(h.session, "messages", {
+				configurable: true,
+				get: () => {
+					throw new Error("transcript unavailable");
+				},
+			});
+			h.ingest.attach();
+			await flush();
+			h.child("one");
+			h.child("two");
+			h.start("A", "one", 1, "openai-codex/gpt-6-astra", "max");
+			await h.advance(5_000);
+			expect(calls).toBe(0);
+			expect(h.spoken.filter(item => item.text.startsWith("Red alert:")).map(item => item.text)).toEqual([
+				expect.stringContaining("authorization not checked."),
+			]);
+			Object.defineProperty(h.session, "messages", { configurable: true, value: [] });
+			h.start("B", "two", 1, "openai-codex/gpt-6-astra", "max");
+			await h.advance(5_000);
+			expect(calls).toBe(1);
+			const alerts = h.spoken.filter(item => item.text.startsWith("Red alert:"));
+			expect(alerts).toHaveLength(2);
+			expect(alerts.at(-1)?.text).toContain("I found no authorization in the transcript.");
+		} finally {
+			h.ingest.detach();
+			warn.mockRestore();
+		}
+	});
+	test("shared Judge effort disclosures from real chat attempts warn once per routed candidate", async () => {
+		const haiku = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const settings = Settings.isolated({
+			modelRoles: { judge: "anthropic/claude-haiku-4-5" },
+			roleEffortSelections: { judge: { mode: "fixed", level: "high" } },
+			"retry.fallbackChains": { judge: ["anthropic/claude-sonnet-4-5"] },
+			"retry.fallbackEffortSelections": {
+				judge: { "anthropic/claude-sonnet-4-5": { mode: "fixed", level: "high" } },
+			},
+			"effort.rules": [
+				{ selector: "anthropic/claude-haiku-4-5", allowed: ["low"] },
+				{ selector: "anthropic/claude-sonnet-4-5", allowed: ["low"] },
+			],
+		} as never);
+		const io = { stat: async () => ({ mtimeMs: 1, size: 5 }), readFile: async () => catalog() };
+		const h = harness({ subagentClassifier: false, effortAlerts: true }, undefined, io, {
+			settings,
+			models: [haiku, sonnet],
+		});
+		const unchecked = () => h.spoken.filter(item => item.text.endsWith("authorization not checked."));
+		const settleBatch = async (count: number) => {
+			// Follow the real Agent's asynchronous rejection and the virtual retry timers to delivery.
+			for (let step = 0; step < 100 && unchecked().length < count; step++) {
+				await h.advance(1_000);
+				await flush();
+			}
+			expect(unchecked()).toHaveLength(count);
+		};
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			h.ingest.attach();
+			await flush();
+			h.child("one");
+			h.child("two");
+			h.start("A", "one", 1, "openai-codex/gpt-6-astra", "max");
+			await settleBatch(1);
+			h.start("B", "two", 1, "openai-codex/gpt-6-astra", "max");
+			await settleBatch(2);
+			expect(h.notices.filter(text => text.includes("claude-haiku-4-5"))).toHaveLength(1);
+			expect(h.notices.filter(text => text.includes("claude-sonnet-4-5"))).toHaveLength(1);
+		} finally {
+			h.ingest.detach();
+			warn.mockRestore();
+		}
 	});
 	test("source-off stops output and source-on snapshots only active ledger runs", async () => {
 		const h = harness({ subagentClassifier: false });

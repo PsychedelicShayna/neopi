@@ -1,3 +1,5 @@
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
+import { formatCount } from "./localized-count";
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import type { ThemeColor } from "../theme/theme";
@@ -27,7 +29,6 @@ import {
 	formatDuration,
 	formatExpandHint,
 	formatFeedModelBadge,
-	formatMoreItems,
 	formatNumber,
 	formatStatusIcon,
 	isFeedModelBadgeEnabled,
@@ -43,7 +44,9 @@ import {
 	type ToolUIStatus,
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
+	formatMoreItems,
 } from "../render/render-utils";
+import { activeShortModelSlugs, shortModelSlugOf, shortModelSlugsRevision } from "../render/model-slug";
 import { renderStatusLine } from "../render/index";
 import { framedToolCard } from "../render/tool-card";
 import { formatOutputInline, renderJsonTreeLines } from "./json-tree";
@@ -58,6 +61,7 @@ import { plainText } from "../native/spans";
 import { errorText, noteText, resultText } from "./native-view";
 import { describeJsonValue } from "./json-tree";
 import { taskSummary } from "../overlays/agent-hub-renderer";
+import { agentColored } from "../overlays/agent-identity";
 import type { NativeToolView, ToolRenderResult } from "./renderer";
 
 /** Render context threaded in from `ToolExecutionComponent.#buildRenderContext`. */
@@ -82,7 +86,7 @@ type TaskRenderOptions = RenderResultOptions & { renderContext?: TaskRenderConte
 const MAX_NESTED_TASK_RENDER_DEPTH = 8;
 
 function renderNestedCycleLine(theme: Theme): string {
-	return theme.fg("dim", "… nested task progress already shown");
+	return theme.fg("dim", t("tools.task.nested_shown"));
 }
 
 function formatFindingSummary(findings: FindingDetails[], theme: Theme): string {
@@ -129,9 +133,8 @@ function extractIncrementalReviewResult(
 		data: item.data,
 		type: item.type,
 		status: item.status === "aborted" ? "aborted" : item.status === "success" ? "success" : undefined,
-		useLastTurn: item.useLastTurn,
 	}));
-	const assembled = assembleYieldResult(yieldItems, undefined, REVIEWER_SECTION_SHAPES);
+	const assembled = assembleYieldResult(yieldItems, REVIEWER_SECTION_SHAPES);
 	const data = assembled?.data;
 	if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
 	const record = data as Record<string, unknown>;
@@ -159,7 +162,6 @@ interface RenderYieldItem {
 	data?: unknown;
 	type?: string | string[];
 	status?: string;
-	useLastTurn?: boolean;
 }
 
 /**
@@ -198,7 +200,6 @@ function normalizeYieldData(value: unknown): RenderYieldItem[] {
 			data: record.data,
 			type,
 			status: typeof record.status === "string" ? record.status : undefined,
-			useLastTurn: record.useLastTurn === true ? true : undefined,
 		});
 	}
 	return normalized;
@@ -219,8 +220,7 @@ function getRenderYieldLabels(type: RenderYieldItem["type"]): string[] {
 }
 
 function formatYieldPreview(item: RenderYieldItem): string {
-	if (item.useLastTurn === true && item.data === undefined) return "last assistant turn";
-	if (item.data === undefined) return "last assistant turn";
+	if (item.data === undefined) return t("tools.task.finalize");
 	if (typeof item.data === "string") return previewLine(sanitizeText(item.data), 70);
 	try {
 		return previewLine(sanitizeText(JSON.stringify(item.data) ?? "null"), 70);
@@ -282,6 +282,18 @@ const yieldSectionsMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
 const completedReviewMemo = new WeakMap<object, SnapshotMemoEntry<string[] | null>>();
 const recentOutputMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
 const agentResultMemo = new WeakMap<object, SnapshotMemoEntry<string[]>>();
+
+/** Short model labels (`display.shortModelSlugs`) of one list of task rows, keyed by model identity. */
+type ShortSlugs = ReadonlyMap<string, string> | undefined;
+
+/** {@link ShortSlugs} for the rows one task card or nested call lists together. */
+function shortSlugsOf(...lists: (readonly (AgentProgress | SingleResult)[] | undefined)[]): ShortSlugs {
+	const identities: (string | undefined)[] = [];
+	for (const rows of lists) {
+		if (rows) for (const row of rows) identities.push(row.resolvedModelIdentity ?? row.resolvedModel);
+	}
+	return activeShortModelSlugs(identities);
+}
 
 /** Formats sanitized task identifiers as hierarchy breadcrumbs. */
 export function formatTaskId(id: string): string {
@@ -351,7 +363,7 @@ function renderOutputSection(
 	if (!trimmedOutput && !warning) return lines;
 
 	if (warning) {
-		lines.push(`${continuePrefix}${theme.fg("dim", "Output")}`);
+		lines.push(`${continuePrefix}${theme.fg("dim", t("tools.common.output"))}`);
 		lines.push(
 			`${continuePrefix}  ${formatStatusIcon("warning", theme)} ${theme.fg(
 				"dim",
@@ -422,7 +434,7 @@ function renderOutputSection(
 			}
 
 			// Expanded: tree format
-			lines.push(`${continuePrefix}${theme.fg("dim", "Output")}`);
+			lines.push(`${continuePrefix}${theme.fg("dim", t("tools.common.output"))}`);
 			const tree = renderJsonTreeLines(parsed, theme, {
 				maxDepth: expanded ? 6 : 2,
 				maxLines: expanded ? 24 : 6,
@@ -447,7 +459,7 @@ function renderOutputSection(
 		}
 	}
 
-	lines.push(`${continuePrefix}${theme.fg("dim", "Output")}`);
+	lines.push(`${continuePrefix}${theme.fg("dim", t("tools.common.output"))}`);
 
 	const outputLines = trimmedOutput.split("\n");
 	const previewCount = expanded ? maxExpanded : maxCollapsed;
@@ -485,10 +497,10 @@ function renderTaskSection(
 	return lines;
 }
 
-function taskPreviewText(task: unknown, taskFile: unknown): string {
+/** A spawn's preview text: its `task`, else its first streamed step. */
+function taskPreviewText(task: unknown, steps: unknown): string {
 	if (typeof task === "string") return task;
-	if (typeof taskFile !== "string") return "";
-	return flattenLine(replaceTabs(shortenPath(sanitizeText(taskFile))));
+	return Array.isArray(steps) && typeof steps[0] === "string" ? steps[0] : "";
 }
 
 /**
@@ -520,6 +532,12 @@ export function agentTypeBadge(agent: string | undefined, theme: Theme): string 
 	return ` ${theme.fg("dim", `${theme.format.bracketLeft}${trimmed}${theme.format.bracketRight}`)}`;
 }
 
+/** Dim `[N steps]` badge for a spawn with sequential `steps`; empty without any. */
+function stepsBadge(steps: unknown, theme: Theme): string {
+	if (!Array.isArray(steps) || steps.length === 0) return "";
+	return theme.fg("dim", ` [${formatCount("step", steps.length)}]`);
+}
+
 /**
  * Render the call preview lines for the single spawned agent. The
  * args stream in token by token, so every field access is defensive.
@@ -531,13 +549,14 @@ function renderTaskCallLines(args: Partial<TaskParams> | undefined, theme: Theme
 
 	const rawName = typeof args.name === "string" ? args.name.trim() : "";
 	const idLabel = rawName ? formatTaskId(rawName) : "";
-	const brief = taskFirstLine(taskPreviewText(args.task, args.taskFile));
+	const brief = taskFirstLine(taskPreviewText(args.task, args.steps));
 	if (idLabel || brief) {
 		let line = `${bullet} ${theme.fg("accent", theme.bold(idLabel || "agent"))}`;
 		if (brief) {
 			line += `: ${theme.fg("muted", previewLine(brief, 64))}`;
 		}
 		line += agentTypeBadge(args.agent, theme);
+		line += stepsBadge(args.steps, theme);
 		lines.push(line);
 	}
 	lines.push(...renderTaskItemLines(args.tasks, theme));
@@ -570,11 +589,12 @@ function renderTaskItemLines(tasks: TaskItem[] | undefined, theme: Theme): strin
 		const rawName = typeof item?.name === "string" ? item.name.trim() : "";
 		const idLabel = rawName ? formatTaskId(rawName) : `#${i + 1}`;
 		let line = `${bullet} ${theme.fg("accent", theme.bold(idLabel))}`;
-		const brief = taskFirstLine(taskPreviewText(item?.task, item?.taskFile));
+		const brief = taskFirstLine(taskPreviewText(item?.task, item?.steps));
 		if (brief) {
 			line += `: ${theme.fg("muted", previewLine(brief, 64))}`;
 		}
 		line += agentTypeBadge(item?.agent, theme);
+		line += stepsBadge(item?.steps, theme);
 		if (item?.isolated === true) {
 			line += theme.fg("dim", " [isolated]");
 		}
@@ -608,11 +628,20 @@ function createAssignmentSectionRenderer(
 	// `renderResult` receives the raw tool args (unlike `renderCall`, which is
 	// fed through `repairTaskParams`), so undo any per-field double-encoding
 	// here too. The repair is idempotent on already-clean text.
-	const assignment = sanitizeText(
-		repairDoubleEncodedJsonString(typeof args?.task === "string" ? args.task : ""),
-	).trim();
+	const brief = typeof args?.task === "string" ? repairDoubleEncodedJsonString(args.task) : stepsMarkdown(args?.steps);
+	const assignment = sanitizeText(brief).trim();
 	if (!assignment) return undefined;
 	return createMarkdownSectionRenderer(assignment, theme);
+}
+
+/** A flat call's `steps` as numbered Markdown sections; skips entries still streaming in as non-strings. */
+function stepsMarkdown(steps: unknown): string {
+	if (!Array.isArray(steps)) return "";
+	return steps
+		.flatMap((step, index) =>
+			typeof step === "string" ? [`**Step ${index + 1}**\n\n${repairDoubleEncodedJsonString(step)}`] : [],
+		)
+		.join("\n\n");
 }
 
 /**
@@ -731,15 +760,16 @@ function renderAgentProgress(
 	nestedDepth = 0,
 	nowMs = Date.now(),
 	maxWidth = Number.POSITIVE_INFINITY,
+	short?: ShortSlugs,
 ): string[] {
 	const lines: string[] = [];
 
 	const fullDescription = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: string | undefined;
 	if (progress.retryState && progress.status === "running") {
-		statusBadge = ` ${formatBadge("retrying", "warning", theme)}`;
+		statusBadge = ` ${formatBadge(t("tools.task.retrying"), "warning", theme)}`;
 	} else if (progress.retryFailure && (progress.status === "failed" || progress.status === "aborted")) {
-		statusBadge = ` ${formatBadge("rate-limited", "error", theme)}`;
+		statusBadge = ` ${formatBadge(t("tools.task.rate_limited"), "error", theme)}`;
 	}
 	const row = renderAgentTreeRow(
 		{
@@ -747,8 +777,9 @@ function renderAgentProgress(
 			status: progress.status,
 			prefix,
 			id: formatTaskId(progress.id),
+			agentId: progress.id,
 			width: maxWidth,
-			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
+			model: shortModelSlugOf(short, progress.resolvedModelIdentity ?? progress.resolvedModel),
 			thinkingLevel: progress.resolvedThinkingLevel,
 			advisor: progress.advisor,
 			spinnerFrame,
@@ -818,15 +849,21 @@ function renderAgentProgress(
 	// keep spinning while a child sleeps on a 3-hour provider rate-limit.
 	if (progress.retryState && progress.status === "running") {
 		const remainingMs = Math.max(0, progress.retryState.startedAtMs + progress.retryState.delayMs - nowMs);
-		const waitLabel = remainingMs > 0 ? `in ${formatDuration(remainingMs)}` : "now";
-		const summary =
-			`retrying ${progress.retryState.attempt}/${progress.retryState.maxAttempts} ${waitLabel}: ` +
-			previewLine(sanitizeText(progress.retryState.errorMessage), 60);
+		const waitLabel =
+			remainingMs > 0 ? t("tools.task.retry_in", { time: formatDuration(remainingMs) }) : t("tools.task.retry_now");
+		const summary = t("tools.task.retry_summary", {
+			attempt: progress.retryState.attempt,
+			max: progress.retryState.maxAttempts,
+			wait: waitLabel,
+			error: previewLine(sanitizeText(progress.retryState.errorMessage), 60),
+		});
 		lines.push(`${continuePrefix}${theme.tree.hook} ${theme.fg("warning", summary)}`);
 	} else if (progress.retryFailure && progress.status !== "running") {
-		const summary = `auto-retry gave up after ${progress.retryFailure.attempt} attempt${
-			progress.retryFailure.attempt === 1 ? "" : "s"
-		}: ${previewLine(sanitizeText(progress.retryFailure.errorMessage), 80)}`;
+		const count = progress.retryFailure.attempt;
+		const summary = t(count === 1 ? "tools.task.retry_exhausted.one" : "tools.task.retry_exhausted.many", {
+			count,
+			error: previewLine(sanitizeText(progress.retryFailure.errorMessage), 80),
+		});
 		lines.push(`${continuePrefix}${theme.tree.hook} ${theme.fg("error", summary)}`);
 	}
 
@@ -974,7 +1011,7 @@ function renderReviewResult(
 	// Explanation preview (first ~80 chars when collapsed, full when expanded)
 	if (summary.explanation) {
 		if (expanded) {
-			lines.push(`${continuePrefix}${theme.fg("dim", "Summary")}`);
+			lines.push(`${continuePrefix}${theme.fg("dim", t("tools.task.summary"))}`);
 			const explanationLines = sanitizeText(summary.explanation).split("\n");
 			for (const line of explanationLines) {
 				lines.push(`${continuePrefix}  ${theme.fg("dim", replaceTabs(line))}`);
@@ -1017,7 +1054,7 @@ function renderFindings(findings: FindingDetails[], continuePrefix: string, expa
 		const findingContinue = isLastFinding ? "   " : `${theme.tree.vertical}  `;
 
 		const { color } = getPriorityInfo(finding.priority);
-		const rawTitle = sanitizeText(finding.title?.replace(/^\[P\d\]\s*/, "") ?? "Untitled");
+		const rawTitle = sanitizeText(finding.title?.replace(/^\[P\d\]\s*/, "") ?? t("tools.common.untitled"));
 		const titleText = replaceTabs(rawTitle).replace(/[\r\n]+/g, " ");
 		const loc = `${path.basename(sanitizeText(finding.file_path || "<unknown>"))}:${finding.line_start}`;
 
@@ -1054,6 +1091,7 @@ function renderAgentResult(
 	seenNestedTasks?: WeakSet<object>,
 	nestedDepth = 0,
 	maxWidth = Number.POSITIVE_INFINITY,
+	short?: ShortSlugs,
 ): string[] {
 	const lines: string[] = [];
 
@@ -1073,14 +1111,14 @@ function renderAgentResult(
 	const icon = formatStatusIcon(iconStatus, theme);
 	const iconColor = needsWarning ? "warning" : success ? "success" : mergeFailed ? "warning" : "error";
 	const statusText = aborted
-		? "aborted"
+		? t("tools.task.status_aborted")
 		: needsWarning
-			? "warning"
+			? t("tools.task.status_warning")
 			: success
-				? "done"
+				? t("tools.task.status_done")
 				: mergeFailed
-					? "merge failed"
-					: "failed";
+					? t("tools.task.merge_failed")
+					: t("tools.task.status_failed");
 
 	// Reserve the name and required badges before optional model metadata and details.
 	const fullDescription = result.description ? replaceTabs(sanitizeText(result.description)).trim() : undefined;
@@ -1097,7 +1135,7 @@ function renderAgentResult(
 	const badges = `${roleBadge}${statusBadge}`;
 	const modelBadge = isFeedModelBadgeEnabled()
 		? formatFeedModelBadge(
-				result.resolvedModelIdentity ?? result.resolvedModel,
+				shortModelSlugOf(short, result.resolvedModelIdentity ?? result.resolvedModel),
 				result.resolvedThinkingLevel,
 				result.advisor,
 				theme,
@@ -1113,11 +1151,10 @@ function renderAgentResult(
 		visibleWidth(`${indent}${icon} ${modelLead}${displayId}: ${fullDescription}${badges}`) <= maxWidth
 			? fullDescription
 			: undefined;
-	const titlePart = description ? `${theme.bold(displayId)}: ${description}` : displayId;
-	let statusLine = `${indent}${icon} ${modelLead}${theme.fg(
-		success && !needsWarning ? "text" : "accent",
-		titlePart,
-	)}${badges}`;
+	const titleColor = success && !needsWarning ? "text" : "accent";
+	const name = agentColored(theme, result.id, description ? theme.bold(displayId) : displayId);
+	const title = description ? `${name}${theme.fg(titleColor, `: ${description}`)}` : name;
+	let statusLine = `${indent}${icon} ${modelLead}${title}${badges}`;
 	statusLine += formatAgentStatRun(
 		{
 			requests: result.requests,
@@ -1130,7 +1167,7 @@ function renderAgentResult(
 	statusLine += `${theme.sep.dot}${theme.fg("dim", formatDuration(result.durationMs))}`;
 
 	if (result.truncated) {
-		statusLine += ` ${theme.fg("warning", "[truncated]")}`;
+		statusLine += ` ${theme.fg("warning", t("tools.task.truncated"))}`;
 	}
 
 	lines.push(truncateTaskRow(statusLine, maxWidth, ""));
@@ -1324,11 +1361,11 @@ function formatHiddenProgressLine(hidden: readonly AgentProgress[], theme: Theme
 	};
 	for (const p of hidden) counts[p.status]++;
 	const parts: string[] = [];
-	if (counts.completed > 0) parts.push(theme.fg("dim", `${counts.completed} done`));
-	if (counts.running > 0) parts.push(theme.fg("dim", `${counts.running} running`));
-	if (counts.pending > 0) parts.push(theme.fg("dim", `${counts.pending} pending`));
-	if (counts.failed > 0) parts.push(theme.fg("error", `${counts.failed} failed`));
-	if (counts.aborted > 0) parts.push(theme.fg("error", `${counts.aborted} aborted`));
+	if (counts.completed > 0) parts.push(theme.fg("dim", t("tools.task.count_done", { count: counts.completed })));
+	if (counts.running > 0) parts.push(theme.fg("dim", t("tools.task.count_running", { count: counts.running })));
+	if (counts.pending > 0) parts.push(theme.fg("dim", t("tools.task.count_pending", { count: counts.pending })));
+	if (counts.failed > 0) parts.push(theme.fg("error", t("tools.task.count_failed", { count: counts.failed })));
+	if (counts.aborted > 0) parts.push(theme.fg("error", t("tools.task.count_aborted", { count: counts.aborted })));
 	const breakdown =
 		parts.length > 0
 			? `${theme.fg("dim", " (")}${parts.join(theme.fg("dim", theme.sep.dot))}${theme.fg("dim", ")")}`
@@ -1458,6 +1495,7 @@ export function renderResult(
 		const frozen = options.renderContext?.frozen === true;
 		const nowMs = options.renderContext?.nowMs ?? Date.now();
 		const lines: string[] = [];
+		const short = shortSlugsOf(details.progress, details.results);
 
 		// Result rows win once any exist; progress rows for spawns without a
 		// result (a mixed call's async subset) render as a supplement below.
@@ -1487,6 +1525,7 @@ export function renderResult(
 						0,
 						nowMs,
 						contentWidth,
+						short,
 					),
 				);
 			}
@@ -1495,8 +1534,19 @@ export function renderResult(
 			const visible = expanded ? ordered : selectCollapsedResults(ordered);
 			for (const res of visible) {
 				lines.push(
-					...memoBySnapshot(agentResultMemo, res, [expanded, theme, contentWidth, isFeedModelBadgeEnabled()], () =>
-						renderAgentResult(res, "", "  ", expanded, theme, undefined, 0, contentWidth),
+					...memoBySnapshot(
+						agentResultMemo,
+						res,
+						[
+							expanded,
+							theme,
+							contentWidth,
+							isFeedModelBadgeEnabled(),
+							// Nested rows follow the setting; this row also follows its own list's collisions.
+							shortModelSlugsRevision(),
+							shortModelSlugOf(short, res.resolvedModelIdentity ?? res.resolvedModel),
+						],
+						() => renderAgentResult(res, "", "  ", expanded, theme, undefined, 0, contentWidth, short),
 					),
 				);
 			}
@@ -1533,17 +1583,22 @@ export function renderResult(
 						0,
 						nowMs,
 						contentWidth,
+						short,
 					),
 				);
 			}
 
 			const summaryParts: string[] = [];
-			if (abortedCount > 0) summaryParts.push(theme.fg("error", `${abortedCount} aborted`));
-			if (successCount > 0) summaryParts.push(theme.fg("success", `${successCount} succeeded`));
-			if (mergeFailedCount > 0) summaryParts.push(theme.fg("warning", `${mergeFailedCount} merge failed`));
-			if (failCount > 0) summaryParts.push(theme.fg("error", `${failCount} failed`));
+			if (abortedCount > 0)
+				summaryParts.push(theme.fg("error", t("tools.task.count_aborted", { count: abortedCount })));
+			if (successCount > 0)
+				summaryParts.push(theme.fg("success", t("tools.task.count_succeeded", { count: successCount })));
+			if (mergeFailedCount > 0)
+				summaryParts.push(theme.fg("warning", t("tools.task.count_merge_failed", { count: mergeFailedCount })));
+			if (failCount > 0) summaryParts.push(theme.fg("error", t("tools.task.count_failed", { count: failCount })));
 			const totalRequests = requestTotal;
-			if (totalRequests > 0) summaryParts.push(theme.fg("dim", `${formatNumber(totalRequests)} req`));
+			if (totalRequests > 0)
+				summaryParts.push(theme.fg("dim", t("tools.task.request_count", { count: formatNumber(totalRequests) })));
 			summaryParts.push(theme.fg("dim", formatDuration(details.totalDurationMs)));
 			// Wrap the run summary in the theme's bracket glyphs (dim chrome, colored
 			// counts) to match the bash tool's `[Wall: … | Exit: …]` footer.
@@ -1558,7 +1613,7 @@ export function renderResult(
 		const borderColor = isError ? "error" : "borderMuted";
 
 		if (lines.length === 0) {
-			const text = fallbackText.trim() ? fallbackText : "No results";
+			const text = fallbackText.trim() ? fallbackText : t("tools.common.no_results");
 			return {
 				header,
 				sections: [
@@ -1669,7 +1724,7 @@ export function renderNestedTaskResults(
 			continue;
 		}
 		if (depth >= MAX_NESTED_TASK_RENDER_DEPTH) {
-			lines.push(theme.fg("dim", "… nested task depth limit reached"));
+			lines.push(theme.fg("dim", t("tools.task.nested_limit")));
 			continue;
 		}
 		seen.add(details);
@@ -1680,9 +1735,12 @@ export function renderNestedTaskResults(
 		const ordered = orderResultsForDisplay(details.results);
 		const visible = expanded ? ordered : selectCollapsedResults(ordered);
 		const hiddenCount = ordered.length - visible.length;
+		const short = shortSlugsOf(details.results);
 		visible.forEach((result, index) => {
 			const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
-			lines.push(...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth));
+			lines.push(
+				...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth, short),
+			);
 		});
 		if (hiddenCount > 0) {
 			const { prefix } = nestedMarkers(true, theme);
@@ -1716,7 +1774,7 @@ function renderNestedTaskTree(
 			continue;
 		}
 		if (depth >= MAX_NESTED_TASK_RENDER_DEPTH) {
-			lines.push(theme.fg("dim", "… nested task depth limit reached"));
+			lines.push(theme.fg("dim", t("tools.task.nested_limit")));
 			continue;
 		}
 		seen.add(details);
@@ -1725,10 +1783,11 @@ function renderNestedTaskTree(
 			const ordered = orderResultsForDisplay(details.results);
 			const visible = expanded ? ordered : selectCollapsedResults(ordered);
 			const hiddenCount = ordered.length - visible.length;
+			const short = shortSlugsOf(details.results);
 			visible.forEach((result, index) => {
 				const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
 				lines.push(
-					...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth),
+					...renderAgentResult(result, prefix, continuePrefix, expanded, theme, seen, depth + 1, maxWidth, short),
 				);
 			});
 			if (hiddenCount > 0) {
@@ -1743,6 +1802,7 @@ function renderNestedTaskTree(
 			const ordered = orderProgressForDisplay(inflight);
 			const visible = expanded ? ordered : ordered.slice(Math.max(0, ordered.length - COLLAPSED_AGENT_LIMIT));
 			const hiddenCount = ordered.length - visible.length;
+			const short = shortSlugsOf(inflight);
 			visible.forEach((prog, index) => {
 				const { prefix, continuePrefix } = nestedMarkers(hiddenCount === 0 && index === visible.length - 1, theme);
 				lines.push(
@@ -1758,6 +1818,7 @@ function renderNestedTaskTree(
 						depth + 1,
 						nowMs,
 						maxWidth,
+						short,
 					),
 				);
 			});
@@ -1850,11 +1911,11 @@ function describeNestedTasks(
 	const out: NativeNode[] = [];
 	for (const details of nested) {
 		if (state.seen.has(details)) {
-			out.push(noteText("↻ nested task cycle", "dim"));
+			out.push(noteText(t("tools.task.nested_cycle"), "dim"));
 			continue;
 		}
 		if (depth >= MAX_NESTED_TASK_RENDER_DEPTH) {
-			out.push(noteText("… nested task depth limit reached", "dim"));
+			out.push(noteText(t("tools.task.nested_limit"), "dim"));
 			continue;
 		}
 		state.seen.add(details);
@@ -1886,7 +1947,12 @@ function agentNode(
 	return node("agent", props, compact(children), key);
 }
 
-function describeProgressAgent(progress: AgentProgress, state: AgentDescribeState, depth: number): NativeNode {
+function describeProgressAgent(
+	progress: AgentProgress,
+	state: AgentDescribeState,
+	depth: number,
+	short: ShortSlugs,
+): NativeNode {
 	const { nowMs } = state;
 	const running = progress.status === "running";
 	const status: TspAgentProps["status"] =
@@ -1922,7 +1988,7 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 			agent: progress.agent || undefined,
 			task: stage ? (summary ? [span(summary), span(` · ${stage}`, "muted")] : stage) : summary || undefined,
 			status,
-			model: progress.resolvedModelIdentity ?? progress.resolvedModel,
+			model: shortModelSlugOf(short, progress.resolvedModelIdentity ?? progress.resolvedModel),
 			thinking: thinkingToken(progress.resolvedThinkingLevel),
 			tool,
 			stats: {
@@ -1961,7 +2027,12 @@ function describeProgressAgent(progress: AgentProgress, state: AgentDescribeStat
 	);
 }
 
-function describeResultAgent(result: SingleResult, state: AgentDescribeState, depth: number): NativeNode {
+function describeResultAgent(
+	result: SingleResult,
+	state: AgentDescribeState,
+	depth: number,
+	short: ShortSlugs,
+): NativeNode {
 	const { warning, rest } = extractMissingYieldWarning(result.output);
 	const aborted = result.aborted ?? false;
 	const mergeFailed = !aborted && result.exitCode === 0 && !!result.error;
@@ -1972,7 +2043,7 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 	const errorLine = (message: string, token = "error"): NativeNode =>
 		text([span(plainText(message), token)], { wrap: "word", role: "omp.tool.error" });
 	const badges: { text: string; tone?: TspTone }[] = [...(agentBadges(state.background, result.isolated) ?? [])];
-	if (mergeFailed) badges.push({ text: "merge failed", tone: "warning" });
+	if (mergeFailed) badges.push({ text: t("tools.task.merge_failed"), tone: "warning" });
 	else if (warning && success) badges.push({ text: "warning", tone: "warning" });
 	if (result.truncated) badges.push({ text: "truncated", tone: "warning" });
 	const cost = result.usage?.cost.total ?? 0;
@@ -1983,7 +2054,7 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 			agent: result.agent || undefined,
 			task: taskSummary(result.description || result.assignment || result.task) || undefined,
 			status,
-			model: result.resolvedModelIdentity ?? result.resolvedModel,
+			model: shortModelSlugOf(short, result.resolvedModelIdentity ?? result.resolvedModel),
 			thinking: thinkingToken(result.resolvedThinkingLevel),
 			tool: null,
 			stats: {
@@ -2016,12 +2087,12 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 			result.stderr.trim() && !success ? node("ansi", { text: result.stderr, preview: { lines: 6 } }) : undefined,
 			kv([
 				[
-					"Patch",
+					t("tools.task.patch"),
 					result.patchPath && result.hasRootChanges !== false && success
 						? shortenPath(result.patchPath)
 						: undefined,
 				],
-				["Branch", result.branchName && success ? plainText(result.branchName) : undefined],
+				[t("tools.task.branch"), result.branchName && success ? plainText(result.branchName) : undefined],
 			]),
 			...describeNestedTasks(result, state, depth),
 		],
@@ -2032,9 +2103,12 @@ function describeResultAgent(result: SingleResult, state: AgentDescribeState, de
 /** Agent nodes for one snapshot: settled results, then progress rows that have no result yet. */
 function describeAgents(details: TaskToolDetails, state: AgentDescribeState, depth: number): NativeNode[] {
 	const results = details.results ?? [];
-	const agents = orderResultsForDisplay(results).map(res => describeResultAgent(res, state, depth));
+	const short = shortSlugsOf(details.progress, results);
+	const agents = orderResultsForDisplay(results).map(res => describeResultAgent(res, state, depth, short));
 	for (const progress of orderProgressForDisplay(details.progress ?? [])) {
-		if (!results.some(res => res.id === progress.id)) agents.push(describeProgressAgent(progress, state, depth));
+		if (!results.some(res => res.id === progress.id)) {
+			agents.push(describeProgressAgent(progress, state, depth, short));
+		}
 	}
 	return agents;
 }
@@ -2060,7 +2134,7 @@ function describeTaskCall(args: TaskParams | undefined): NativeToolView {
 			key,
 		);
 	const flatName = typeof args?.name === "string" ? args.name.trim() : "";
-	const flatBrief = taskPreviewText(args?.task, args?.taskFile);
+	const flatBrief = taskPreviewText(args?.task, args?.steps);
 	if (flatName || taskFirstLine(flatBrief)) {
 		agents.push(
 			pending(
@@ -2079,7 +2153,7 @@ function describeTaskCall(args: TaskParams | undefined): NativeToolView {
 				pending(
 					name ? formatTaskId(name) : `#${index + 1}`,
 					entry?.agent,
-					taskPreviewText(entry?.task, entry?.taskFile),
+					taskPreviewText(entry?.task, entry?.steps),
 					entry?.isolated,
 					name || `#${index + 1}`,
 				),
@@ -2107,7 +2181,7 @@ function describeTaskResult(
 			return {
 				tool: { title: "Task", target: agentLabel, targetKind: "text" },
 				tone: "error",
-				body: compact([context, errorText(fallback || "Task failed")]),
+				body: compact([context, errorText(fallback || t("tools.task.failed"))]),
 			};
 		}
 		return {
@@ -2141,10 +2215,10 @@ function describeTaskResult(
 	}
 	const summary: string[] = [];
 	if ((details.results ?? []).length > 0) {
-		if (succeeded) summary.push(`${succeeded} succeeded`);
-		if (failed) summary.push(`${failed} failed`);
-		if (aborted) summary.push(`${aborted} aborted`);
-		if (requests) summary.push(`${formatNumber(requests)} req`);
+		if (succeeded) summary.push(t("tools.task.count_succeeded", { count: succeeded }));
+		if (failed) summary.push(t("tools.task.count_failed", { count: failed }));
+		if (aborted) summary.push(t("tools.task.count_aborted", { count: aborted }));
+		if (requests) summary.push(t("tools.task.request_count", { count: formatNumber(requests) }));
 		summary.push(formatDuration(details.totalDurationMs));
 	}
 	const fallback = resultText(result);
@@ -2176,7 +2250,7 @@ function describeTaskResult(
 		body: compact([
 			context,
 			...agents,
-			count === 0 ? noteText(fallback.trim() || "No results", "dim") : undefined,
+			count === 0 ? noteText(fallback.trim() || t("tools.common.no_results"), "dim") : undefined,
 			trailer ? text([span(plainText(trailer), "muted")], { wrap: "word", role: "omp.tool.stats" }) : undefined,
 		]),
 	};
@@ -2190,22 +2264,24 @@ export const taskToolRenderer = {
 	renderCall,
 	renderResult,
 	describeCall(args: TaskParams, options: RenderResultOptions): NativeToolView | undefined {
-		return taskCallMemo.get(args, [options.argsComplete], () => describeTaskCall(args));
+		return taskCallMemo.get(args, [getLocale(), options.argsComplete], () => describeTaskCall(args));
 	},
 	describeResult(
 		result: ToolRenderResult<TaskToolDetails>,
 		options: TaskRenderOptions,
 		args?: TaskParams,
 	): NativeToolView | undefined {
-		return taskResultMemo.get(result, [options.renderContext?.nowMs, options.expanded, options.json], () =>
-			describeTaskResult(result, options, args),
+		return taskResultMemo.get(
+			result,
+			[getLocale(), options.renderContext?.nowMs, options.expanded, options.json, shortModelSlugsRevision()],
+			() => describeTaskResult(result, options, args),
 		);
 	},
 	mergeCallAndResult: true,
 } satisfies ToolRenderer<TaskParams, TaskToolDetails>;
 
 /** Source of an agent definition */
-export type AgentSource = "bundled" | "user" | "project";
+export type AgentSource = "bundled" | "user" | "project" | "session";
 
 /**
  * Enforcement policy for a structured subagent output schema.
@@ -2246,13 +2322,12 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** Historical source session selected by the bundled consult agent. */
-	sourceSession?: string;
-	/** Bundled seance: override for the source session's saved model. Any other agent: one exact per-call model, gated by `task.perCallModel`. */
-	model?: string | string[];
-	/** Inline instructions; exactly one of task or taskFile is required. */
+	/** One exact per-call model, gated by `task.perCallModel`. */
+	model?: string;
+	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
-	taskFile?: string;
+	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
+	steps?: string[];
 	/** Bounded task scope used as the child's sole `auto` thinking classification input. */
 	solutionSpace?: string;
 	/** Per-spawn effort: concrete level in replacement mode, coarse hint only in legacy mode. */
@@ -2280,14 +2355,12 @@ export interface TaskParams {
 	name?: string;
 	/** Agent type to spawn (flat form); omitted values resolve from the session spawn policy. */
 	agent?: string;
-	/** Historical source session selected by the bundled consult agent. */
-	sourceSession?: string;
 	/** See {@link TaskItem.model}. */
-	model?: string | string[];
+	model?: string;
 	/** The work (flat form). */
 	task?: string;
-	/** Absolute path or local:// URL to a UTF-8 file (flat form), mutually exclusive with task. */
-	taskFile?: string;
+	/** Ordered stages (flat form); see {@link TaskItem.steps}. */
+	steps?: string[];
 	/** Bounded task scope (flat form); see {@link TaskItem.solutionSpace}. */
 	solutionSpace?: string;
 	/** Per-spawn effort: concrete level in replacement mode, coarse hint only in legacy mode. */
@@ -2355,8 +2428,6 @@ export interface YieldItem {
 	error?: string;
 	/** A string label is terminal; a non-empty array of labels is incremental. */
 	type?: string | string[];
-	/** Resolve this yield's payload from the latest durable assistant text instead of `data`. */
-	useLastTurn?: boolean;
 	/** True when an incremental workpool yield completed every item in its batch. */
 	complete?: boolean;
 	/**
@@ -2376,9 +2447,6 @@ export interface AgentProgress {
 	status: "pending" | "running" | "completed" | "failed" | "aborted";
 	task: string;
 	assignment?: string;
-	taskFile?: string;
-	/** SHA-256 of the exact task file bytes before decoding and trimming. */
-	taskFileSha256?: string;
 	description?: string;
 	lastIntent?: string;
 	currentTool?: string;
@@ -2403,10 +2471,13 @@ export interface AgentProgress {
 	/** Cumulative input + output + cacheWrite tokens across all turns. Excludes cacheRead (re-reads cached context every turn, making cumulative sum misleading). */
 	tokens: number;
 	/**
-	 * Current per-turn context size: latest assistant message's `usage.totalTokens`.
-	 * This is the number to compare against `contextWindow` — what compaction
-	 * decides on, what the user typically reads as "how full is the context".
-	 * Distinct from `tokens`, which is a lifetime billing-volume counter.
+	 * Current per-turn occupied context: the latest assistant message's
+	 * provider-reported `usage.contextTokens` when present, else its billable
+	 * `totalTokens` minus orchestration tokens (the same accounting session
+	 * compaction uses). This is the number to compare against `contextWindow` —
+	 * what compaction decides on, what the user typically reads as "how full
+	 * is the context". Distinct from `tokens`, which is a lifetime
+	 * billing-volume counter.
 	 */
 	contextTokens?: number;
 	/** Model's context window in tokens, when known. Lets the UI render `<curr>/<window>` gauges. */
@@ -2492,8 +2563,6 @@ export interface SingleResult {
 	agentSource: AgentSource;
 	task: string;
 	assignment?: string;
-	taskFile?: string;
-	taskFileSha256?: string;
 	description?: string;
 	lastIntent?: string;
 	exitCode: number;

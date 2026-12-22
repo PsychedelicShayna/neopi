@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFINITION_LAYOUT } from "../src/cli/definition-layout";
 import { checkForAutomaticUpdate, runNeoPiUpdate, type UpdateOptions } from "../src/cli/neopi-updater";
 import { persistUpdateChannel } from "../src/cli/update-config";
+import { claimDefinitionLayout } from "../src/cli/update-install";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -60,10 +62,88 @@ async function fixture(tags = Array.from({ length: 7 }, (_, i) => `v18.18.8-nigh
 		const body = bodies.get(url);
 		return body === undefined ? new Response("missing", { status: 404 }) : new Response(body);
 	}) as typeof fetch;
-	const options: UpdateOptions = { executablePath, agentDir, fetcher, print: () => {} };
+	const options: UpdateOptions = { executablePath, agentDir, baseConfigRoot: root, fetcher, print: () => {} };
 	const state = async () => JSON.parse(await readFile(`${executablePath}.update.json`, "utf8"));
 	return { root, agentDir, executablePath, initial, requests, bodies, ancestry, releases, options, state };
 }
+
+test.skipIf(process.platform !== "linux")(
+	"the installed rollback helper refuses an incompatible image and swaps a compatible one",
+	async () => {
+		const f = await fixture();
+		const dir = join(f.root, ".local/lib/npi-nightly");
+		await mkdir(dir, { recursive: true });
+		const current = join(dir, "npi");
+		const previous = join(dir, "npi.previous");
+		const cli = join(import.meta.dir, "../src/cli.ts");
+		const helper = join(import.meta.dir, "../../../scripts/npi-nightly-rollback");
+		const launch = '#!/bin/sh\nexec "$BUN_EXE" "$CLI_ENTRY" "$@"\n';
+		await writeFile(current, launch, { mode: 0o755 });
+		await writeFile(previous, f.initial, { mode: 0o755 });
+		const named = join(f.root, ".omp", "profiles", "named", "agent");
+		await mkdir(named, { recursive: true });
+		await writeFile(join(named, "definition-layout-version"), `${DEFINITION_LAYOUT}\n`);
+		const run = () =>
+			Bun.spawnSync(["bash", helper], {
+				env: {
+					PATH: process.env.PATH,
+					HOME: f.root,
+					PI_CODING_AGENT_DIR: f.agentDir,
+					BUN_EXE: process.execPath,
+					CLI_ENTRY: cli,
+				},
+				cwd: f.root,
+			});
+		const rejected = run();
+		expect(rejected.exitCode).toBe(1);
+		expect(rejected.stderr.toString()).toContain(`requires definition layout ${DEFINITION_LAYOUT}`);
+		expect(await readFile(current, "utf8")).toBe(launch);
+		const compatible = `#!/bin/sh\necho ${DEFINITION_LAYOUT}\n`;
+		await writeFile(previous, compatible);
+		{
+			await using _publication = await claimDefinitionLayout(named);
+			const busy = run();
+			expect(busy.exitCode).toBe(1);
+			expect(busy.stderr.toString()).toContain("definition layout");
+			expect(await readFile(current, "utf8")).toBe(launch);
+		}
+		expect(run().exitCode).toBe(0);
+		expect(await readFile(current, "utf8")).toBe(compatible);
+		expect(await readFile(join(dir, "npi.rolled-back"), "utf8")).toBe(launch);
+	},
+);
+
+test("a migrated profile refuses a same-version rollback before replacing either binary or advancing the cursor", async () => {
+	const f = await fixture();
+	await runNeoPiUpdate(["nightly"], f.options);
+	const original = await readFile(f.executablePath);
+	const previous = await readFile(`${f.executablePath}.previous`);
+	const state = await f.state();
+	await writeFile(join(f.agentDir, "definition-layout-version"), "1\n");
+	await expect(runNeoPiUpdate(["rollback"], f.options)).rejects.toThrow("requires definition layout 1");
+	expect(await readFile(f.executablePath)).toEqual(original);
+	expect(await readFile(`${f.executablePath}.previous`)).toEqual(previous);
+	expect(await f.state()).toEqual(state);
+});
+
+test("an unmigrated default profile cannot roll back past the highest named profile floor", async () => {
+	const f = await fixture();
+	const options = { ...f.options, agentDir: join(f.root, "agent") };
+	await mkdir(options.agentDir);
+	await runNeoPiUpdate(["nightly"], options);
+	const state = await f.state();
+	const original = await readFile(f.executablePath);
+	const previous = await readFile(`${f.executablePath}.previous`);
+	for (const version of [1, 2]) {
+		const named = join(f.root, "profiles", `p${version}`, "agent");
+		await mkdir(named, { recursive: true });
+		await writeFile(join(named, "definition-layout-version"), `${version}\n`);
+	}
+	await expect(runNeoPiUpdate(["rollback"], options)).rejects.toThrow("requires definition layout 2");
+	expect(await readFile(f.executablePath)).toEqual(original);
+	expect(await readFile(`${f.executablePath}.previous`)).toEqual(previous);
+	expect(await f.state()).toEqual(state);
+});
 
 test("rollback 2 twice advances four releases from a publication-ordered cursor and holds every profile", async () => {
 	const f = await fixture();

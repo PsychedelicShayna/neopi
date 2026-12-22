@@ -1,5 +1,5 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
-import { resolveUsedFraction } from "../usage";
+import { resolveUsedFraction, routingOnlyUsageLimit } from "../usage";
 import type {
 	CredentialRankingContext,
 	CredentialRankingStrategy,
@@ -7,6 +7,92 @@ import type {
 	UsageLogger,
 	UsageReport,
 } from "../usage";
+import type { AuthCredential } from "./types";
+
+const meterScopeId = /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,127}$/;
+
+/** Common wire projection: raw provider payloads and internal offer references are not display data. */
+export function usageReportForWire({ raw: _raw, ...report }: UsageReport, includeResetOffers = false): UsageReport {
+	const resetCredits = report.resetCredits;
+	const credits = resetCredits?.credits;
+	if (!includeResetOffers && resetCredits && credits?.some(credit => credit.offerFingerprint !== undefined)) {
+		report.resetCredits = {
+			...resetCredits,
+			credits: credits.map(({ offerFingerprint: _offer, ...credit }) => credit),
+		};
+	}
+	return report;
+}
+
+/** Project a native report onto measurement fields, never copying display or account data. */
+export function normalizeMeterReport(report: UsageReport, provider: UsageReport["provider"]): UsageReport | undefined {
+	if (report.provider !== provider || !Number.isFinite(report.fetchedAt)) return undefined;
+	const limits: UsageLimit[] = [];
+	for (const { id, amount, scope, window, status, [routingOnlyUsageLimit]: routingOnly } of report.limits) {
+		if (routingOnly || scope.provider !== provider || !meterScopeId.test(id)) continue;
+		const counters = {
+			used: finiteMeterNumber(amount.used),
+			limit: finiteMeterNumber(amount.limit),
+			remaining: finiteMeterNumber(amount.remaining),
+			usedFraction: finiteMeterNumber(amount.usedFraction),
+			remainingFraction: finiteMeterNumber(amount.remainingFraction),
+		};
+		if (
+			(counters.used ??
+				counters.limit ??
+				counters.remaining ??
+				counters.usedFraction ??
+				counters.remainingFraction) === undefined
+		) {
+			continue;
+		}
+		const windowId = safeMeterScopeId(scope.windowId);
+		const measuredWindowId = safeMeterScopeId(window?.id);
+		limits.push({
+			id,
+			label: id,
+			amount: { unit: amount.unit, ...counters },
+			scope: {
+				provider,
+				windowId,
+				modelId: safeMeterScopeId(scope.modelId),
+				tier: safeMeterScopeId(scope.tier),
+				shared: scope.shared,
+				sharedGroup: safeMeterScopeId(scope.sharedGroup),
+			},
+			window:
+				window && measuredWindowId
+					? {
+							id: measuredWindowId,
+							label: measuredWindowId,
+							durationMs: finiteMeterNumber(window.durationMs),
+							resetsAt: finiteMeterNumber(window.resetsAt),
+						}
+					: undefined,
+			status,
+		});
+	}
+	if (limits.length === 0) return undefined;
+	const inactive = report.metadata?.inactiveSharedGates;
+	const inactiveSharedGates =
+		Array.isArray(inactive) && provider === "anthropic"
+			? ["5h", "7d"].filter(window => inactive.includes(window))
+			: [];
+	return {
+		provider,
+		fetchedAt: report.fetchedAt,
+		limits,
+		...(inactiveSharedGates.length > 0 ? { metadata: { inactiveSharedGates } } : {}),
+	};
+}
+
+function finiteMeterNumber(value: number | undefined): number | undefined {
+	return value !== undefined && Number.isFinite(value) ? value : undefined;
+}
+
+function safeMeterScopeId(value: string | undefined): string | undefined {
+	return value !== undefined && meterScopeId.test(value) ? value : undefined;
+}
 
 /** Read a string identity field from report metadata. */
 export function usageReportMetadataValue(report: UsageReport, key: string): string | undefined {
@@ -91,9 +177,11 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 	const limitIds = new Set(mergedLimits.map(limit => limit.id));
 	const mergedMetadata: Record<string, unknown> = { ...base.metadata };
 	let fetchedAt = base.fetchedAt;
+	let oldestEvidence = usageReportOldestEvidence(base);
 
 	for (const report of sorted.slice(1)) {
 		fetchedAt = Math.max(fetchedAt, report.fetchedAt);
+		oldestEvidence = Math.min(oldestEvidence, usageReportOldestEvidence(report));
 		for (const limit of report.limits) {
 			if (!limitIds.has(limit.id)) {
 				limitIds.add(limit.id);
@@ -104,11 +192,26 @@ function mergeUsageReportGroup(reports: UsageReport[]): UsageReport {
 			for (const [key, value] of Object.entries(report.metadata)) {
 				if (mergedMetadata[key] === undefined) {
 					mergedMetadata[key] = value;
+				} else if (key === "credentialId" && value !== mergedMetadata.credentialId) {
+					// Two stored rows for the same account merged into one
+					// report: keep every contributing row id so
+					// credential-scoped attribution (the status-line usage
+					// segment) still matches each pinned row.
+					const ids = new Set<number>(
+						Array.isArray(mergedMetadata.credentialIds)
+							? [...(mergedMetadata.credentialIds as number[])]
+							: typeof mergedMetadata.credentialId === "number"
+								? [mergedMetadata.credentialId]
+								: [],
+					);
+					if (typeof value === "number") ids.add(value);
+					mergedMetadata.credentialIds = [...ids].sort((a, b) => a - b);
 				}
 			}
 		}
 	}
 
+	mergedMetadata.oldestEvidenceAt = oldestEvidence;
 	return {
 		...base,
 		fetchedAt,
@@ -266,4 +369,60 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
 	// not produce an unbounded urgency score.
 	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);
 	return headroom / remainingHours;
+}
+
+/** Timestamp before partial reads were merged. Newer pieces cannot freshen untouched counters. */
+export function usageReportOldestEvidence(report: UsageReport): number {
+	const oldest = report.metadata?.oldestEvidenceAt;
+	return typeof oldest === "number" ? Math.min(report.fetchedAt, oldest) : report.fetchedAt;
+}
+
+/** The gateway never treats an old observation or clockless fallback as a current reset clock. */
+export function isFreshGatewayQuota(report: UsageReport, now: number): boolean {
+	const oldest = usageReportOldestEvidence(report);
+	return (
+		Number.isFinite(oldest) &&
+		report.fetchedAt <= now &&
+		now - oldest <= 10 * 60_000 &&
+		report.metadata?.quotaFallback !== true &&
+		// The local legacy header merge has no per-window timestamps.
+		report.metadata?.headersUpdatedAt === undefined
+	);
+}
+
+/** An account-bound read may omit identity, but must not contradict its credential. */
+export function gatewayQuotaMatchesCredential(report: UsageReport, credential: AuthCredential): boolean {
+	if (credential.type !== "oauth") return true;
+	for (const field of ["accountId", "email", "orgId", "projectId"] as const) {
+		const expected = credential[field]?.trim().toLowerCase();
+		const received = usageReportMetadataValue(report, field)?.toLowerCase();
+		if (expected && received && expected !== received) return false;
+	}
+	const account = credential.accountId?.trim().toLowerCase();
+	return (
+		!account ||
+		!report.limits.some(limit => {
+			const scoped = limit.scope.accountId?.trim().toLowerCase();
+			return scoped !== undefined && scoped !== account;
+		})
+	);
+}
+
+export function hasCurrentUsageWindow(limit: UsageLimit, now: number): boolean {
+	const resetAt = windowResetAt(limit.window);
+	return resetAt === undefined || resetAt > now;
+}
+
+export function observedWindowRequiredDrain(limit: UsageLimit | undefined, now: number, duration: number): number {
+	if (!limit) return 0;
+	const resetAt = windowResetAt(limit.window);
+	const fraction = resolveUsedFraction(limit);
+	if (resetAt === undefined || resetAt <= now || fraction === undefined) return 0;
+	return windowRequiredDrain(
+		limit.amount.usedFraction === fraction
+			? limit
+			: { ...limit, amount: { ...limit.amount, usedFraction: fraction } },
+		now,
+		duration,
+	);
 }

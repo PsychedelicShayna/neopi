@@ -1,3 +1,11 @@
+{{#if batchEnabled}}{{#if steps}}`{context, tasks:[{steps, solutionSpace?, agent?}]}`{{else}}`{context, tasks:[{task, solutionSpace?, agent?}]}`{{/if}} — one object per worker, at least one. Put `agent` and all worker options inside each `tasks[]` item, NEVER at the top level.
+`context`: nonblank shared background (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
+{{else}}{{#if steps}}`{steps, solutionSpace?, agent?}`{{else}}`{task, solutionSpace?, agent?}`{{/if}} — one worker per call; put all options at the top level.
+{{/if}}{{#if steps}}`steps`: one or more nonblank stages for one agent; each is sent only after it finishes the previous one. Earlier stages' reports arrive as progress messages; the last stage's result is returned. First step carries `# Target` files/non-goals{{#if batchEnabled}} beyond `context`{{/if}}; each step one `# Change` stage; last step adds `# Acceptance` observable result. Independent work → separate tasks.
+{{else}}`task`: nonblank, self-contained instructions (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
+{{/if}}{{#if defaultAgent}}Omit `agent` for the default (`{{defaultAgent}}`); specify it for a specialist or model selector.{{else}}{{#unless spawningDisabled}}Specify `agent` explicitly; the default is unavailable.{{/unless}}{{/if}}
+`solutionSpace`: optional. Auto uses the task text if omitted or blank. Describe how open-ended the child's problem is: whether the fix or design is given, or which causes or designs remain open. Volume of work does not widen it; NEVER mention sibling agents or coordination. (`one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`; `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`)
+
 {{#if asyncEnabled}}{{#if batchEnabled}}Spawn `tasks[]` concurrently; IDs return immediately.{{else}}Spawn one agent; ID returns immediately.{{/if}}{{#if hasBlockingAgents}} BLOCKING agents return inline.{{/if}}{{else}}{{#if batchEnabled}}Run `tasks[]` synchronously.{{else}}Run one agent synchronously.{{/if}}{{/if}}
 {{#if asyncEnabled}}{{#ifAny structured hasStructuredAgents}}
 
@@ -9,9 +17,7 @@
 {{/if}}
 
 # Delegation
-Use most specific agent.{{#if scoutAvailable}} Read-only research MUST use `scout` only when files unknown.{{/if}} Prefer one agent to investigate + edit. Omit `agent` only for default (`{{defaultAgent}}`); NEVER specify it.
-{{#if batchEnabled}}Specialist `agent` selectors belong inside each `tasks[]` item; NEVER put `agent` at the top level.
-{{/if}}
+Use most specific agent.{{#if scoutAvailable}} Read-only research MUST use `scout` only when files unknown.{{/if}} Prefer one agent to investigate + edit.
 Shared edits need one integration owner; give each task its files{{#if ircEnabled}}; siblings coordinate via `write agent://<id>`{{/if}}. Set interfaces in {{#if batchEnabled}}`context`{{else}}the task{{/if}}. Every task MUST skip build/lint/tests/formatters mid-flight; run once afterward.
 
 # Inputs
@@ -20,11 +26,7 @@ Read `model://<selector>` before choosing unfamiliar reasoning levels: resolved 
 {{#if routingPolicies}}`agent: "policy:<name>/<slot>"`: apply a declared routing slot's model, effort, specialist and role boundary; explicit per-spawn effort wins. NEVER invent undeclared policies.
 {{#list routingPolicies join=""}}- `{{selector}}`: model={{model}}, effort={{effort}}; boundary: {{boundary}}
 {{/list}}{{/if}}
-{{#if file}}`taskFile`: absolute path or `local://` file; contents become the task, read once at dispatch. Exactly one of `task`/`taskFile`.
-{{/if}}
 `name`: CamelCase ≤32, auto-generated if omitted; address agent by name.{{#if structured}} `outputSchema` overrides agent/session schemas.{{/if}}
-`solutionSpace`: describe how open-ended the child's problem is: whether the fix or design is given, or which causes or designs remain open. Volume of work does not widen it; NEVER mention sibling agents or coordination. (`one fix: rename, names given`; `one fix: slice end in paginate`; `single-flight cache load; races easy to miss`; `several retry API shapes; error classes to choose`; `deadlock cause open, no repro`)
-{{#if seanceGuidance}}{{seanceGuidance}}{{/if}}
 {{#if evalToolsEnabled}}`tools`: eval-defined, run in your kernel.
 {{/if}}{{#if effortEnabled}}{{#if legacyEffort}}`effort`: `"lo"`|`"med"`|`"hi"` legacy coarse hint (model-relative; capped by task.maxEffort).
 {{else}}`effort`: `minimal|low|medium|high|xhigh|max` explicit per-spawn effort; unsupported levels fail.{{/if}}
@@ -33,10 +35,6 @@ Read `model://<selector>` before choosing unfamiliar reasoning levels: resolved 
 {{/if}}{{#if isolationEnabled}}{{#if applyIsolatedChanges}}`isolated`: worktree; successful changes apply to parent.
 {{else}}`isolated`: worktree; changes retained, not applied.
 {{/if}}{{/if}}Children start blank;{{#if ircEnabled}} parent IRC steers immediately;{{/if}} large payloads via `local://<path>`, NEVER inline.
-
-# Format
-{{#if batchEnabled}}`context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
-{{/if}}`task`{{#if file}} or the contents of `taskFile`{{/if}}: self-contained (`# Target` files/non-goals, `# Change` steps/APIs, `# Acceptance` observable result).
 
 # Available Agents
 {{#if spawningDisabled}}Agent spawning is currently disabled.

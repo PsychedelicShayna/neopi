@@ -7,6 +7,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { settingsToolEntries } from "@oh-my-pi/pi-coding-agent/config/tool-settings";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CustomTool, type ExtensionFactory, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -80,6 +81,8 @@ describe("createAgentSession MCP deferral (B1)", () => {
 			// The explicitly requested MCP tool is a known, resolvable tool even
 			// though no server has connected — deterministic, not "unknown tool".
 			expect(session.getActiveToolNames()).toContain(PENDING_MCP_TOOL);
+			const row = () => settingsToolEntries(session.getToolInventory()).find(tool => tool.name === PENDING_MCP_TOOL);
+			expect(row()).toMatchObject({ available: false, status: "Connecting" });
 			await session.refreshMCPTools([
 				{
 					name: PENDING_MCP_TOOL,
@@ -94,6 +97,54 @@ describe("createAgentSession MCP deferral (B1)", () => {
 				} satisfies CustomTool,
 			]);
 			expect(session.getToolByName(PENDING_MCP_TOOL)?.label).toBe("Connected MCP tool");
+			expect(row()).toMatchObject({ available: true, status: "Direct" });
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it.each([
+		{ name: "grep", sdk: false, origin: "Extension" },
+		{ name: "grep", sdk: true, origin: "SDK tool" },
+		{ name: "mcp__fixture_override", sdk: true, origin: "SDK tool" },
+	])("attributes the winning $name implementation to $origin", async ({ name, sdk, origin }) => {
+		const { session } = await createAgentSession({
+			...baseOptions(),
+			hasUI: false,
+			enableMCP: false,
+			toolNames: ["read", name],
+			extensions: [
+				pi =>
+					pi.registerTool({
+						name,
+						label: "Extension tool",
+						description: "Echo in the extension",
+						parameters: type({}),
+						async execute() {
+							return { content: [{ type: "text", text: "extension" }] };
+						},
+					}),
+			],
+			customTools: sdk
+				? [
+						{
+							name,
+							label: "SDK tool",
+							description: "Echo in the SDK tool",
+							parameters: type({}),
+							async execute() {
+								return { content: [{ type: "text", text: "sdk" }] };
+							},
+						} satisfies CustomTool,
+					]
+				: undefined,
+		});
+		try {
+			expect(session.getToolByName(name)?.label).toBe(sdk ? "SDK tool" : "Extension tool");
+			expect(settingsToolEntries(session.getToolInventory()).find(tool => tool.name === name)).toMatchObject({
+				description: origin,
+				setting: "tools.xdev",
+			});
 		} finally {
 			await session.dispose();
 		}

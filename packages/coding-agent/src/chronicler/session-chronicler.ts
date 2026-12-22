@@ -30,7 +30,6 @@ import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-u
 import contextTemplate from "../prompts/chronicler/context.md" with { type: "text" };
 import systemTemplate from "../prompts/chronicler/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import type { SessionMessageEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../session/turn-persistence";
 import {
@@ -41,8 +40,14 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { getChroniclerToolSchemas, ChronicleTool, FinishChronicleTool, ReadChronicleTool } from "./chronicle-tool";
 import * as captureSettings from "./capture-settings";
-import type { ChronicleEntry } from "./render";
-import { renderChronicleDelta } from "./render";
+import { type ChroniclerNoteEmitter, NoteTool } from "./note-tool";
+import {
+	CHRONICLE_ENTRY_SEPARATOR,
+	type ChronicleEntry,
+	isChroniclerSourceEntry,
+	renderChronicleEntry,
+	toChronicleEntry,
+} from "./render";
 import { type CaptureBatch, type CaptureSource, ChroniclerStore, isChroniclerCorruption } from "./store";
 import {
 	ChroniclerBlindMetadataError,
@@ -80,7 +85,7 @@ export interface SessionChroniclerHost {
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	/** Optional host seams; control notices remain the host's responsibility. */
 	onEnabledChange?(enabled: boolean): void;
-	emitNote?(content: string): Promise<void>;
+	emitNote?: ChroniclerNoteEmitter;
 	cwd(): string;
 	/** True only for a capturable top-level session (SDK taskDepth 0, no parentTaskPrefix). */
 	isCaptureEligible(): boolean;
@@ -653,15 +658,9 @@ export class SessionChronicler {
 		const entryIds = new Set<string>();
 		const orderedEntries = manager.getEntries();
 		for (const entry of orderedEntries) {
-			if (entry.type !== "message") continue;
-			const message = entry as SessionMessageEntry;
-			entries.push({
-				id: message.id,
-				parentId: message.parentId,
-				timestamp: message.timestamp,
-				message: message.message,
-			});
-			entryIds.add(message.id);
+			if (!isChroniclerSourceEntry(entry)) continue;
+			entries.push(toChronicleEntry(entry));
+			entryIds.add(entry.id);
 		}
 
 		this.#pendingScan = {
@@ -874,11 +873,14 @@ export class SessionChronicler {
 			if (gen !== this.#generation) return;
 			this.#blinded = hasOpenBlind(metadata);
 			const visible = chroniclerVisibleEntryIds(scan.orderedEntries, metadata);
-			scan = {
-				...scan,
-				entries: scan.entries.filter(entry => visible.has(entry.id)),
-				entryIds: new Set([...scan.entryIds].filter(id => visible.has(id))),
-			};
+			// Entry IDs are unique, so a full-size set hides nothing and the scan stays as built.
+			if (visible.size < scan.orderedEntries.length) {
+				scan = {
+					...scan,
+					entries: scan.entries.filter(entry => visible.has(entry.id)),
+					entryIds: new Set([...scan.entryIds].filter(id => visible.has(id))),
+				};
+			}
 			if (this.#blinded) return;
 		} catch (error) {
 			if (gen !== this.#generation) return;
@@ -937,20 +939,26 @@ export class SessionChronicler {
 
 			if (
 				!scan.forceFlush &&
-				this.#serializedChars(unseen) <
-					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings)
+				!this.#reachesSerializedChars(
+					unseen,
+					captureSettings.cfgChroniclerCaptureUnseenFlushChars.get(this.#host.settings),
+				)
 			)
 				return;
 
-			const outcome = await this.#capturePass(binding, unseen, scan.entryIds);
+			const outcome = await this.#capturePass(binding, unseen, scan.entryIds, scan.entries);
 			if (outcome !== "committed") return;
 		}
 	}
 
-	#serializedChars(entries: readonly ChronicleEntry[]): number {
+	/** Whether `entries` serialize to at least `threshold` characters; stops serializing once they do. */
+	#reachesSerializedChars(entries: readonly ChronicleEntry[], threshold: number): boolean {
 		let total = 0;
-		for (const entry of entries) total += JSON.stringify(entry.message).length;
-		return total;
+		for (const entry of entries) {
+			if (total >= threshold) return true;
+			total += JSON.stringify(entry.message).length;
+		}
+		return total >= threshold;
 	}
 
 	// ---- one capture pass -------------------------------------------------
@@ -959,6 +967,7 @@ export class SessionChronicler {
 		binding: ChroniclerBinding,
 		unseen: readonly ChronicleEntry[],
 		ownedIds: ReadonlySet<string>,
+		sourceEntries: readonly ChronicleEntry[],
 	): Promise<"committed" | "revoked" | "halted"> {
 		const selected = this.#selectPrefix(binding, unseen, ownedIds);
 		if (selected.kind === "oversized") {
@@ -973,7 +982,7 @@ export class SessionChronicler {
 		while (true) {
 			if (this.#generation !== binding.gen || !this.#ownsLease(binding)) return "revoked";
 
-			const outcome = await this.#runAttempt(binding, selected.entries, selected.requestText);
+			const outcome = await this.#runAttempt(binding, selected.entries, selected.requestText, sourceEntries);
 			if (outcome.kind === "committed") return "committed";
 			if (outcome.kind === "revoked") return "revoked";
 			if (outcome.kind === "corruption") {
@@ -1011,6 +1020,7 @@ export class SessionChronicler {
 		binding: ChroniclerBinding,
 		entries: readonly ChronicleEntry[],
 		requestText: string,
+		sourceEntries: readonly ChronicleEntry[],
 	): Promise<AttemptOutcome> {
 		const sources: CaptureSource[] = entries.map(entry => ({
 			id: entry.id,
@@ -1029,10 +1039,20 @@ export class SessionChronicler {
 
 		try {
 			const knownSources = this.#buildKnownSources(binding, batch);
+			const noteTool = new NoteTool(
+				batch,
+				this.#host.emitNote
+					? message => {
+							if (binding.gen !== this.#generation || !this.#ownsLease(binding)) return false;
+							return this.#host.emitNote!(message);
+						}
+					: undefined,
+			);
 			binding.agent.setTools([
 				new ChronicleTool(binding.store, batch, knownSources),
 				new FinishChronicleTool(binding.store, batch, knownSources, this.#host.settings),
-				new ReadChronicleTool(binding.store, batch, this.#host.obfuscator, this.#host.settings),
+				new ReadChronicleTool(binding.store, batch, this.#host.obfuscator, this.#host.settings, sourceEntries),
+				noteTool,
 			]);
 
 			const request: AgentMessage = {
@@ -1106,6 +1126,16 @@ export class SessionChronicler {
 				this.#resetRecovery();
 				this.#status = "running";
 			}
+			if (binding.gen === this.#generation && this.#ownsLease(binding)) {
+				try {
+					await noteTool.publishNotes();
+				} catch (error) {
+					logger.warn("Chronicler notes could not all be delivered", {
+						sessionId: binding.descriptor.sessionId,
+						error: errorText(error),
+					});
+				}
+			}
 			return { kind: "committed" };
 		} finally {
 			// Clear the active reference synchronously at settlement so no later
@@ -1156,6 +1186,21 @@ export class SessionChronicler {
 		const budget = this.#budgetTokens(binding.model);
 		const carry = this.#resolvableCarry(binding, ownedIds);
 		const beats = binding.store.beats;
+		// Probes differ only in prefix length and listing, so each entry renders once and each prefix joins once.
+		// The framed request is still obfuscated whole per probe: a secret can span entries and the frame.
+		const includeThinking = captureSettings.cfgChroniclerCaptureIncludeThinking.get(this.#host.settings);
+		const renderedEntries: string[] = [];
+		let deltaCount = -1;
+		let delta = "";
+		const deltaOf = (count: number): string => {
+			if (count === deltaCount) return delta;
+			while (renderedEntries.length < count) {
+				renderedEntries.push(renderChronicleEntry(unseen[renderedEntries.length]!, includeThinking));
+			}
+			delta = renderedEntries.slice(0, count).join(CHRONICLE_ENTRY_SEPARATOR);
+			deltaCount = count;
+			return delta;
+		};
 
 		let rebuilt = false;
 		while (true) {
@@ -1173,9 +1218,14 @@ export class SessionChronicler {
 			);
 
 			while (true) {
-				const entries = unseen.slice(0, prefixCount);
 				const listing = beats.slice(beats.length - listingCount);
-				const framed = this.#renderFramed(binding, entries, listing, beats.length - listing.length, carry);
+				const framed = this.#renderFramed(
+					binding,
+					deltaOf(prefixCount),
+					listing,
+					beats.length - listing.length,
+					carry,
+				);
 				// Count the exact bytes that will be sent: obfuscation happens once,
 				// here, and the same text is handed to the model.
 				const requestText = this.#host.obfuscator?.obfuscate(framed) ?? framed;
@@ -1187,7 +1237,9 @@ export class SessionChronicler {
 				const localTotal = systemTokens + toolTokens + storedLocal + incoming;
 				const providerTotal = storedProvider + incoming;
 
-				if (Math.max(localTotal, providerTotal) <= budget) return { kind: "ok", entries, requestText };
+				if (Math.max(localTotal, providerTotal) <= budget) {
+					return { kind: "ok", entries: unseen.slice(0, prefixCount), requestText };
+				}
 				if (listingCount > 0) {
 					listingCount -= 1;
 					continue;
@@ -1233,19 +1285,13 @@ export class SessionChronicler {
 
 	#renderFramed(
 		binding: ChroniclerBinding,
-		entries: readonly ChronicleEntry[],
+		delta: string,
 		listing: readonly { id: string; title: string; kind: string; eventTime: string }[],
 		omitted: number,
 		carry: { sources: string[]; text: string } | null,
 	): string {
 		// The delta is rendered without an obfuscator: the whole framed request is
 		// obfuscated once by the caller, so a secret spanning fragments is caught.
-		const rendered = renderChronicleDelta(entries, {
-			includeThinking: captureSettings.cfgChroniclerCaptureIncludeThinking.get(this.#host.settings),
-		});
-		const message = rendered[0];
-		const block = message?.role === "user" && Array.isArray(message.content) ? message.content[0] : undefined;
-		const delta = block?.type === "text" ? block.text : "";
 		return renderPromptAsset(
 			"chronicler/context.md",
 			contextTemplate,
@@ -1261,6 +1307,7 @@ export class SessionChronicler {
 				})),
 				omitted,
 				carry,
+				recordingLimits: binding.store.recordingLimits,
 				delta,
 			},
 			{ cwd: binding.descriptor.cwd },

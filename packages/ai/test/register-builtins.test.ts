@@ -3,7 +3,8 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as BedrockProvider from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { setBedrockProviderModule, streamBedrock } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
-import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 // The transport override is process-global: put the built-in back so later files stream for real.
@@ -315,5 +316,54 @@ describe("register-builtins lazy streams", () => {
 		}
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).toBe("Request was aborted");
+		expect(result.usage.totalTokens).toBe(0);
+	});
+
+	it("preserves the latest cumulative provider usage on a synthesized caller abort", async () => {
+		const controller = new AbortController();
+		const source = new AssistantMessageEventStream();
+		setBedrockProviderModule({ streamBedrock: () => source });
+		const stream = streamBedrock(createModel(), baseContext, { signal: controller.signal });
+		const frames = stream[Symbol.asyncIterator]();
+		const timestamp = 1_750_000_000_000;
+		const first = createAssistantMessage();
+		first.timestamp = timestamp - 1;
+		first.usage = { ...first.usage, input: 31, output: 2, totalTokens: 33 };
+		const latest = {
+			...first,
+			timestamp,
+			usage: {
+				...first.usage,
+				output: 5,
+				totalTokens: 36,
+				cost: { input: 0.0155, output: 0.005, cacheRead: 0, cacheWrite: 0, total: 0.0205 },
+			},
+		};
+		try {
+			source.reportProviderUsage(first);
+			source.push({ type: "text_delta", contentIndex: 0, delta: "first", partial: first });
+			source.reportProviderUsage(latest);
+			source.push({ type: "text_delta", contentIndex: 0, delta: "second", partial: latest });
+			const deadline = AbortSignal.timeout(2_000);
+			expect((await raceWithSignal(frames.next(), deadline)).value).toMatchObject({ delta: "first" });
+			expect((await raceWithSignal(frames.next(), deadline)).value).toMatchObject({ delta: "second" });
+			controller.abort();
+			// The source is still open: the synthetic terminal must not wait for the transport.
+			const result = {
+				stopReason: "aborted",
+				timestamp,
+				usage: latest.usage,
+			};
+			expect((await raceWithSignal(frames.next(), deadline)).value).toMatchObject({
+				type: "error",
+				reason: "aborted",
+				error: result,
+			});
+			expect(await raceWithSignal(stream.result(), deadline)).toMatchObject(result);
+		} finally {
+			controller.abort();
+			source.end(latest);
+			await frames.return?.();
+		}
 	});
 });

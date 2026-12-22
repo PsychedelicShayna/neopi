@@ -53,6 +53,19 @@ function fullDocument(regions: NativeRegions) {
 }
 
 describe("Reconciler", () => {
+	it("replaces a loader with its reply in a reused region array", () => {
+		const main = [new Painted()];
+		const regions = { main, dock: [], layer: [] };
+		const reconciler = new Reconciler("s:t");
+		const doc = new TspDocument("s:t");
+		apply(doc, 1, reconciler.reconcile(regions, cx));
+		const reply = new Painted();
+		reply.lines = ["reply"];
+		main[0] = reply;
+		apply(doc, 2, reconciler.reconcile(regions, cx));
+		expect(doc.snapshot()).toEqual(fullDocument(regions));
+	});
+
 	it("applying emitted ops to the previous document always yields the current description", () => {
 		const random = prng(0x7359);
 		const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)]!;

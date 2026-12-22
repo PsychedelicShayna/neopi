@@ -8,13 +8,14 @@ const scratch = join(homedir(), ".cache/npi-canary/neodeck-pool/GithubWheel/test
 await mkdir(scratch, { recursive: true });
 const root = await mkdtemp(join(scratch, "github-"));
 afterAll(() => rm(root, { recursive: true, force: true }));
-const node = { number: 1, title: "Real issue", body: "Description", state: "OPEN", url: "https://github.com/office/fork/issues/1", updatedAt: "2026-10-22T00:00:00Z", author: { login: "owner" }, labels: { nodes: [{ name: "agent: pending" }] } };
+const node = { number: 1, title: "Real issue", body: "Description", state: "OPEN", url: "https://github.com/office/fork/issues/1", updatedAt: "2026-10-22T00:00:00Z", author: { login: "owner" }, labels: { nodes: [{ name: "ready" }] } };
 const repository = { nameWithOwner: "office/fork", defaultBranchRef: { name: "main" }, integration: { name: "nightly" }, openIssues: { totalCount: 150 }, openPrs: { totalCount: 2 }, issues: { nodes: [node] }, pullRequests: { nodes: [{ ...node, number: 2, state: "MERGED", mergedAt: node.updatedAt, headRefName: "fix/issue", baseRefName: "nightly", reviewDecision: "APPROVED", comments: { nodes: [] }, commits: { nodes: [] } }] } };
 function save(app: ReturnType<typeof buildGithubRouter>, repos: unknown) { return app.request("/github/repos", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ repos }) }); }
 
 test("wheel uses explicit labels and GitHub facts, never infers nightly from a merge", () => {
- expect(wheelStage(["agent: pending"], "issue", "OPEN")).toBe("ready");
- expect(wheelStage(["ready", "agent: started"], "issue", "OPEN")).toBe("implementing");
+ expect(wheelStage(["ready"], "issue", "OPEN")).toBe("ready");
+ expect(wheelStage(["implementing"], "issue", "OPEN")).toBe("implementing");
+ expect(wheelStage(["needs grilling"], "issue", "OPEN")).toBeNull();
  expect(wheelStage([], "issue", "OPEN")).toBeNull();
  expect(wheelStage(["ready"], "issue", "CLOSED")).toBeNull();
  expect(wheelStage([], "pull", "OPEN")).toBe("pr");

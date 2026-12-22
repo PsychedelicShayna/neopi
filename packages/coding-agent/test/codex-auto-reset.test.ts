@@ -32,6 +32,7 @@ import {
 	salvageAttemptKey,
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { resetWindowModes } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 // Epoch ms divisible by 60_000 so minute-boundary reset/expiry times let the
 // debounce-jitter cases reason about bucket crossings precisely.
@@ -961,8 +962,14 @@ describe("codexResets policy plumbing", () => {
 		expect(resetWindowMode({ "5h": "yes", weekly: "no" }, "5h")).toBe("yes");
 	});
 
-	it("migrates a legacy autoRedeem into the 5h and weekly keys, leaving Fable unset", () => {
-		const settings = Settings.isolated({ "codexResets.autoRedeem": true, claudeResets: { autoRedeem: false } });
+	it("migrates a legacy autoRedeem into the 5h and weekly keys, leaving Fable unset", async () => {
+		using temp = TempDir.createSync("@pi-legacy-reset-consent-");
+		const agentDir = temp.join("profile");
+		await Bun.write(
+			`${agentDir}/config.yml`,
+			"codexResets:\n  autoRedeem: true\nclaudeResets:\n  autoRedeem: false\n",
+		);
+		const settings = await Settings.loadReadOnly({ cwd: temp.path(), agentDir });
 		expect(resetWindowModes("openai-codex", settings)).toEqual({ "5h": "yes", weekly: "yes" });
 		expect(resetWindowModes("anthropic", settings)).toEqual({ "5h": "no", weekly: "no", fable: "unset" });
 	});

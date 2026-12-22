@@ -18,7 +18,7 @@ import {
 	ModelHubComponent,
 	type ModelHubOptions,
 	type ModelHubRegistry,
-	resetProviderAutoRefreshGuard,
+	type ModelHubSource,
 } from "@oh-my-pi/pi-tui/overlays/model-hub";
 import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
@@ -27,7 +27,13 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { thinkingLevelGlyph } from "@oh-my-pi/pi-tui/render/render-utils";
 
 import { getKnownRoleIds, getRoleInfo, setRoleDescription } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-import { cfgCycleOrder, cfgModelPresets, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import {
+	cfgCatalogProviderStalenessMinutes,
+	cfgCycleOrder,
+	cfgModelPresets,
+	cfgModelFolders,
+	cfgModelRoles,
+} from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgEffortRules, cfgFallbackEffortSelections } from "@oh-my-pi/pi-coding-agent/config/effort-policy";
 import { cfgContextRules } from "../src/config/context-policy";
 import { parseCompactionPointInput } from "../src/config/compaction-threshold";
@@ -84,6 +90,8 @@ function installTestTheme(): void {
 interface RegistryOverrides {
 	refresh?: (mode: string) => Promise<void>;
 	refreshProvider?: ModelRegistry["refreshProvider"];
+	refreshCatalogProvider?: ModelHubRegistry["refreshCatalogProvider"];
+	subscribeCatalogChanges?: ModelHubRegistry["subscribeCatalogChanges"];
 	getAvailable?: (kind?: ModelKind | "all") => Model[];
 	getAll?: () => Model[];
 	getDiscoverableProviders?: () => string[];
@@ -97,6 +105,8 @@ function makeRegistry(models: () => Model[], overrides: RegistryOverrides = {}):
 	return {
 		refresh: overrides.refresh ?? (async () => {}),
 		refreshProvider: overrides.refreshProvider ?? (async () => {}),
+		refreshCatalogProvider: overrides.refreshCatalogProvider,
+		subscribeCatalogChanges: overrides.subscribeCatalogChanges,
 		getError: () => undefined,
 		modelConfig: overrides.modelConfig,
 		getAvailable: overrides.getAvailable ?? models,
@@ -144,6 +154,7 @@ function createHub(options: {
 	hub?: ModelHubOptions;
 	callbacks?: Partial<ModelHubCallbacks>;
 	terminalRows?: number;
+	modelAvailability?: () => ModelHubSource["modelAvailability"];
 }): HubHarness {
 	installTestTheme();
 	const modelsFn = typeof options.models === "function" ? options.models : () => options.models as Model[];
@@ -182,7 +193,7 @@ function createHub(options: {
 	);
 	const hub = new ModelHubComponent(
 		ui,
-		createModelBrowserSource(settings, undefined, options.scope),
+		createModelBrowserSource(settings, undefined, options.scope, undefined, options.modelAvailability),
 		registry,
 		options.scoped ? modelsFn().map(model => ({ model })) : [],
 		{
@@ -276,6 +287,216 @@ describe("ModelHub", () => {
 		}
 	});
 
+	test("model folders cross the fullscreen and Roles pickers and survive settings reload", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-model-folders-"));
+		const options = { cwd: root, agentDir: path.join(root, "agent") };
+		const models = [makeModel("alpha", "review-model"), makeModel("beta", "other-model")];
+		const create = "\x1b[110;7u"; // Ctrl+Alt+N
+		const add = "\x1b[97;7u"; // Ctrl+Alt+A
+		const rename = "\x1b[114;7u"; // Ctrl+Alt+R
+		const clear = "\x1b[120;7u"; // Ctrl+Alt+X
+		const del = "\x1b[3~";
+		try {
+			const settings = await Settings.loadIsolated(options);
+			const { hub: session } = createHub({
+				models,
+				settings,
+				hub: { sessionOnly: true, initialProviderId: "alpha" },
+			});
+			expect(normalize(session.render(220))).toContain("Folders");
+			for (const key of [create, ..."Code review", "\n", "\n", add, "\n"]) session.handleInput(key);
+			session.handleInput(LEFT);
+			session.handleInput(UP); // alpha → Code review
+			expect(session.navigationSnapshot().entry).toBe("folder:Code review");
+			expect(normalize(session.render(220))).toContain("alpha/review-model");
+			expect(normalize(session.render(220))).not.toContain("other-model");
+			await settings.flush();
+
+			const reloaded = await Settings.loadIsolated(options);
+			const { hub: roles, onAssign } = createHub({ models, settings: reloaded, scoped: true, scope: "session" });
+			for (const key of [UP, "\n", "\n", "\n", LEFT]) roles.handleInput(key);
+			for (let i = 0; i < 8 && roles.navigationSnapshot().entry !== "folder:Code review"; i++)
+				roles.handleInput(DOWN);
+			expect(roles.navigationSnapshot().entry).toBe("folder:Code review");
+			expect(normalize(roles.render(220))).toContain("alpha/review-model");
+			roles.handleInput("\n"); // Sidebar → list.
+			roles.handleInput("\n"); // Assign saved member to the role.
+			expect(onAssign).toHaveBeenCalledTimes(1);
+			expect(onAssign.mock.calls[0]?.[1]).toBe("default");
+			expect(onAssign.mock.calls[0]?.[3]).toBe("alpha/review-model");
+
+			const { hub: edit } = createHub({
+				models,
+				settings: reloaded,
+				hub: { sessionOnly: true, initialProviderId: "alpha" },
+			});
+			for (const key of [UP, rename, "\x01", "\x0b", ..."Review", "\n"]) edit.handleInput(key);
+			expect(edit.navigationSnapshot().entry).toBe("folder:Review");
+			expect(normalize(edit.render(220))).toContain("alpha/review-model");
+			for (const key of ["\n", "\x7f"]) edit.handleInput(key);
+			expect(normalize(edit.render(220))).toContain("This folder is empty");
+
+			for (const key of [LEFT, DOWN, "\n", add, "\n", LEFT, UP]) edit.handleInput(key);
+			expect(normalize(edit.render(220))).toContain("alpha/review-model");
+			for (const key of [clear, ..."Review", "\n"]) edit.handleInput(key);
+			expect(normalize(edit.render(220))).toContain("This folder is empty");
+
+			for (const key of [del, ..."Wrong", "\n"]) edit.handleInput(key);
+			expect(normalize(edit.render(220))).toContain("Type the exact folder name to confirm");
+			expect(edit.navigationSnapshot().entry).toBe("folder:Review");
+			for (const key of ["\x01", "\x0b", ..."Review", "\n"]) edit.handleInput(key);
+			expect(normalize(edit.render(220))).not.toContain("Review");
+			await reloaded.flush();
+			const last = await Settings.loadReadOnly(options);
+			expect(last.getGlobalSettings()).toHaveProperty("modelFolders", []);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("the project folder list is shared with the session picker without altering the global list", () => {
+		const settings = Settings.isolated();
+		const models = [makeModel("alpha", "review-model")];
+		const { hub: global } = createHub({ models, settings, scoped: true, scope: "global" });
+		const { hub: project } = createHub({ models, settings, scoped: true, scope: "project" });
+		for (const key of ["\x1b[110;7u", ..."Personal", "\n"]) global.handleInput(key);
+		for (const key of ["\x1b[110;7u", ..."Team", "\n"]) project.handleInput(key);
+		const { hub: session } = createHub({ models, settings, scoped: true, hub: { sessionOnly: true } });
+		expect(normalize(global.render(220))).toContain("Personal");
+		expect(normalize(global.render(220))).not.toContain("Team");
+		expect(normalize(session.render(220))).toContain("Team");
+		expect(settings.getGlobalSettings()).toHaveProperty("modelFolders", [{ name: "Personal", models: [] }]);
+		expect(settings.getProjectSettings()).toHaveProperty("modelFolders", [
+			{ name: "Personal", models: [] },
+			{ name: "Team", models: [] },
+		]);
+	});
+
+	test("folder rules run once without removing manual entries, then force apply replaces them", () => {
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgModelFolders, [{ name: "Smart", models: ["alpha/manual"] }], "global");
+		const models = [
+			makeModel("alpha", "manual"),
+			makeModel("alpha", "eligible-chat"),
+			makeModel("beta", "eligible-other"),
+		];
+		const { hub } = createHub({ models, settings, hub: { sessionOnly: true } });
+		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		const open = "\x1b[105;7u"; // Ctrl+Alt+I
+		hub.handleInput(open);
+		expect(normalize(hub.render(220))).toContain("Folder rules");
+
+		for (const key of [
+			// First condition: Slug *= alpha/eligible-*
+			"\n",
+			"\n",
+			"\x1b[F",
+			"\n",
+			..."alpha/eligible-*",
+			"\n",
+		])
+			hub.handleInput(key);
+		expect(normalize(hub.render(220))).toContain("alpha/eligible-*");
+		expect(normalize(hub.render(220))).toContain("Match every condition in any clause");
+		expect(normalize(hub.render(220))).not.toContain("Apply condition");
+		for (const key of [DOWN, DOWN, DOWN, DOWN, DOWN, "\n"]) hub.handleInput(key);
+		const rules = { ingest: false, clauses: [[{ attribute: "slug", operator: "*=", value: "alpha/eligible-*" }]] };
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{ name: "Smart", models: ["alpha/manual", "alpha/eligible-chat"], rules },
+		]);
+		hub.handleInput(DOWN);
+		hub.handleInput("\n");
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{ name: "Smart", models: ["alpha/manual", "alpha/eligible-chat"], rules },
+		]);
+		hub.handleInput("\n");
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{ name: "Smart", models: ["alpha/eligible-chat"], rules },
+		]);
+		hub.handleInput(ESC);
+		expect(normalize(hub.render(220))).toContain("alpha/eligible-chat");
+		expect(normalize(hub.render(220))).not.toContain("alpha/manual");
+		for (const key of [open, DOWN, DOWN, DOWN, " ", DOWN, "\n"]) hub.handleInput(key);
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{ name: "Smart", models: ["alpha/eligible-chat"], rules: { ...rules, ingest: true } },
+		]);
+		for (const key of [UP, " ", DOWN, "\n", "\x03"]) hub.handleInput(key);
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{ name: "Smart", models: ["alpha/eligible-chat"], rules },
+		]);
+	});
+
+	test("folder rules validate regex and Ctrl+C discards uncommitted edits", () => {
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgModelFolders, [{ name: "Smart", models: [] }], "global");
+		const { hub } = createHub({ models: [makeModel("alpha", "model")], settings, hub: { sessionOnly: true } });
+		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		for (const key of ["\x1b[105;7u", "\n", "\n", DOWN, DOWN, "\n", "[", "\n"]) hub.handleInput(key);
+		expect(normalize(hub.render(220))).toContain("Invalid regular expression");
+		hub.handleInput("\x03");
+		expect(normalize(hub.render(220))).toContain("This folder is empty");
+		expect(settings.getGlobalSettings().modelFolders).toEqual([{ name: "Smart", models: [] }]);
+	});
+
+	test("folder rules show the whole expression after Enter and add And to its clause", () => {
+		const settings = Settings.isolated();
+		settings.writeScopeValue(cfgModelFolders, [{ name: "Smart", models: [] }], "global");
+		const { hub } = createHub({ models: [makeModel("alpha", "model")], settings, hub: { sessionOnly: true } });
+		hub.restoreNavigation({ ...hub.navigationSnapshot(), entry: "folder:Smart", focus: "scope" });
+		const type = (...keys: string[]) => {
+			for (const key of keys) hub.handleInput(key);
+		};
+		const screen = () => normalize(hub.render(220));
+		const enter = "\n";
+		const home = "\x1b[H";
+		const end = "\x1b[F";
+
+		type("\x1b[105;7u", enter);
+		expect(screen()).toContain("Choose model attribute");
+		type(enter);
+		expect(screen()).toContain("Choose comparison operator");
+		type(DOWN, DOWN, enter);
+		expect(screen()).toContain("Slug · case-insensitive regex");
+		type("^OPENAI-CODEX/", enter);
+		expect(screen()).toContain("If Slug");
+		expect(screen()).toContain("^OPENAI-CODEX/");
+
+		type(DOWN, enter, DOWN, DOWN, enter, home, DOWN, enter, "500000", enter);
+		expect(screen()).toContain("And Context window");
+		expect(screen()).toContain(">= 500000");
+		type(DOWN, DOWN, enter, DOWN, enter, enter, "anthropic", enter);
+		expect(screen()).toContain("Or Provider");
+		expect(screen()).toContain("If Slug");
+		type(DOWN, enter, DOWN, DOWN, DOWN, DOWN, DOWN, enter, home, DOWN, DOWN, enter, "25", enter);
+		expect(screen()).toContain("And Output price");
+		expect(screen()).toContain("<= 25");
+
+		// Edit the last value: the first Enter after typing still returns directly to the expression.
+		type(enter, DOWN, DOWN, enter, "\x01", "\x0b", "24", enter);
+		expect(screen()).toContain("<= 24");
+		expect(screen()).toContain("Or Provider");
+		type(end, UP, UP, enter);
+		expect(settings.getGlobalSettings().modelFolders).toEqual([
+			{
+				name: "Smart",
+				models: [],
+				rules: {
+					ingest: false,
+					clauses: [
+						[
+							{ attribute: "slug", operator: "~=", value: "^OPENAI-CODEX/" },
+							{ attribute: "contextWindow", operator: ">=", value: "500000" },
+						],
+						[
+							{ attribute: "provider", operator: "==", value: "anthropic" },
+							{ attribute: "outputPrice", operator: "<=", value: "24" },
+						],
+					],
+				},
+			},
+		]);
+	});
+
 	test.each(["session", "project", "global"] as const)(
 		"Models %s edits its own assignment and shows higher-scope shadowing",
 		scope => {
@@ -308,6 +529,37 @@ describe("ModelHub", () => {
 		for (const key of ["b", "\x01", "\x0b", "\n"]) hub.handleInput(key);
 		expect(settings.getRoleSetting("default", cfgCompactionThresholdTokens)).toBeUndefined();
 		expect(createSettingsHost(settings).entries.some(entry => entry.path.startsWith("roleSettings."))).toBe(false);
+	});
+
+	test("editing a role context cap leaves another slot on the same model unchanged after reopening", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "model-hub-role-cap-"));
+		try {
+			const options = { agentDir: path.join(dir, "agent"), cwd: dir };
+			const settings = await Settings.init(options);
+			const models = [makeModel("test", "shared")];
+			settings.writeScopeValue(cfgModelRoles, { default: "test/shared", smol: "test/shared" }, "global");
+			settings.setRoleSetting("default", cfgCompactionThresholdTokens, 80_000);
+			settings.setRoleSetting("smol", cfgCompactionThresholdTokens, 32_000);
+			const onCompactionPointChange = vi.fn(() => undefined);
+			const { hub } = createHub({ models, settings, callbacks: { onCompactionPointChange } });
+			hub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+			hub.handleInput("m");
+			expect(footerLine(hub.render(220))).toContain("default token budget:");
+			for (const key of ["\x01", "\x0b", ..."64000", "\n"]) hub.handleInput(key);
+			expect(onCompactionPointChange).not.toHaveBeenCalled();
+			await settings.flush();
+
+			const reopened = await Settings.init(options);
+			expect(reopened.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(64_000);
+			expect(reopened.getRoleSetting("smol", cfgCompactionThresholdTokens)).toBe(32_000);
+			const { hub: reopenedHub } = createHub({ models, settings: reopened });
+			reopenedHub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+			const rows = reopenedHub.render(220).map(line => normalize([line]));
+			expect(rows.find(line => line.includes("test/shared") && line.includes("budget 64,000"))).toBeDefined();
+			expect(rows.find(line => line.includes("test/shared") && line.includes("budget 32,000"))).toBeDefined();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	});
 
 	test("invalid role budget edits retain the field and saved budget", () => {
@@ -356,7 +608,6 @@ describe("ModelHub", () => {
 	});
 
 	afterEach(() => {
-		resetProviderAutoRefreshGuard();
 		for (const hub of openHubs.splice(0)) {
 			hub.dispose();
 		}
@@ -386,9 +637,47 @@ describe("ModelHub", () => {
 		expect(footerLine(hub.render(220))).not.toContain("config file");
 		expect(footerLine(hub.render(220))).not.toContain("model facts");
 		hub.handleInput("\x07");
-		hub.handleInput("\x1b[17~");
+		hub.handleInput("\x1bd");
 		expect(open).not.toHaveBeenCalled();
 		expect(facts).not.toHaveBeenCalled();
+	});
+
+	test("an open provider picker updates both its groups and reasons without changing the stats", () => {
+		const model = makeModel("test", "blocked-model");
+		const ordinary = makeModel("test", "aaa-ordinary-model");
+		let availability: ModelHubSource["modelAvailability"];
+		const { hub } = createHub({
+			models: [ordinary, model],
+			settings: Settings.isolated({ modelRoles: { default: "test/aaa-ordinary-model" } }),
+			scoped: true,
+			hub: { initialProviderId: "test" },
+			modelAvailability: () => availability,
+		});
+		const cx = { cols: 220, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
+		const before = hub.describe(cx);
+		if (before.k !== "picker" || !before.p) throw new Error("Expected provider picker");
+		const id = "test/blocked-model";
+		const facts = before.p.items?.find(row => row.id === id)?.facts;
+		expect(facts).toBeDefined();
+		availability = {
+			availabilityFor: row =>
+				row.id === model.id ? { source: "catalog", reason: "Unavailable at provider" } : undefined,
+		};
+		const after = hub.describe(cx);
+		if (after.k !== "picker" || !after.p) throw new Error("Expected provider picker");
+		const row = (after.p.itemsAdd ?? after.p.items)?.find(item => item.id === id);
+		expect(row?.facts).toEqual(facts);
+		expect(row?.detail).toEqual([{ t: "Unavailable at provider", s: "error" }]);
+		expect(row?.disabled).toBeUndefined();
+		expect(after.p.order?.slice(-2)).toEqual([
+			{ group: "unavailable", label: "Unavailable or recently failed", count: 1 },
+			id,
+		]);
+		availability = undefined;
+		const restored = hub.describe(cx);
+		if (restored.k !== "picker" || !restored.p) throw new Error("Expected provider picker");
+		expect(restored.p.order).toEqual(before.p.order);
+		expect((restored.p.itemsAdd ?? restored.p.items)?.find(item => item.id === id)?.detail).toBeUndefined();
 	});
 
 	test.each(["roles", "effort", "context", "all"])(
@@ -410,7 +699,7 @@ describe("ModelHub", () => {
 			expect(help).toContain("gg / G: first / last item");
 			expect(help).toContain("Ctrl-u / Ctrl-d: half page up / down");
 			hub.handleInput(ESC);
-			hub.handleInput("\x1b[17~");
+			hub.handleInput("\x1bd");
 			expect(facts).toHaveBeenCalledTimes(1);
 			hub.handleInput("\x07");
 			await Bun.sleep(0);
@@ -547,7 +836,7 @@ describe("ModelHub", () => {
 			const { hub } = createHub({ models: [makeModel("github-copilot-enterprise", "phone-model")] });
 			const lines = hub.render(36).map(line => stripVTControlCharacters(line));
 
-			expect(lines[0]).toStartWith("╭─ Models ───────────┬");
+			expect(lines[0]).toStartWith(`╭─ Models ${theme.symbol("provenance.moon")} ─────────┬`);
 			// Body row (not the sidebar's "● github-…" entry) keeps the provider-qualified name.
 			expect(lines.some(line => /│ {2,}github-/.test(line))).toBe(true);
 		});
@@ -695,7 +984,7 @@ describe("ModelHub", () => {
 			[120_000, "120k"],
 			["60%", "60%"],
 			["f120000", "f120k"],
-		] as const)("shows configured compaction %s beside the effort summary", (entry, label) => {
+		] as const)("separates role budgets from the model-wide compaction entry %s", (entry, label) => {
 			const model = getBundledModel("openai", "gpt-5.5");
 			if (!model) throw new Error("Expected bundled reasoning model");
 			const selector = `${model.provider}/${model.id}`;
@@ -705,14 +994,22 @@ describe("ModelHub", () => {
 				"compaction.modelThresholdsEnabled": false,
 			});
 			settings.setRoleEffortSelection("default", { mode: "auto", allowed: [Effort.Low, Effort.High] });
-			const { hub } = createHub({ models: [model], scoped: true, settings });
+			settings.setRoleSetting("default", cfgCompactionThresholdTokens, 80_000);
+			const { hub } = createHub({
+				models: [model],
+				scoped: true,
+				settings,
+				callbacks: { onCompactionPointChange: () => undefined },
+			});
 			hub.handleInput(UP);
 			const lines = hub.render(220).map(line => stripVTControlCharacters(line));
 			const defaultRow = lines.find(line => line.includes("DEFAULT"));
 			const smolRow = lines.find(line => line.includes("SMOL"));
 			expect(defaultRow).toContain("Auto [low, high]");
-			expect(defaultRow).toContain(`compact ${label}`);
-			expect(smolRow).toContain(`compact ${label}`);
+			expect(defaultRow).toContain("budget 80,000");
+			expect(smolRow).not.toContain("budget");
+			expect(defaultRow).not.toContain(`compact ${label}`);
+			expect(smolRow).not.toContain(`compact ${label}`);
 			const native = hub.describe({
 				cols: 220,
 				reduceMotion: false,
@@ -721,10 +1018,17 @@ describe("ModelHub", () => {
 				feature: () => true,
 			});
 			if (native.k !== "picker" || !native.p) throw new Error("Expected model hub picker");
-			expect(native.p.items?.find(item => item.id === "role:default")?.facts?.compaction).toBe(`compact ${label}`);
+			expect(native.p.items?.find(item => item.id === "role:default")?.facts).toMatchObject({ budget: "80000" });
+			expect(native.p.items?.find(item => item.id === "role:smol")?.facts?.budget).toBeUndefined();
+			expect(native.p.items?.find(item => item.id === "role:default")?.facts?.compaction).toBeUndefined();
 			for (const width of [36, 60, 90]) {
 				expect(hub.render(width).every(line => Bun.stringWidth(line) <= width)).toBe(true);
 			}
+			hub.handleNativeEvent({ type: "select", key: "scopes", item: "all" });
+			hub.handleInput("\n");
+			hub.handleInput("m");
+			expect(footerLine(hub.render(220))).toContain(`${model.id} limit:`);
+			expect(footerLine(hub.render(220))).toContain(label);
 		});
 
 		test("real settings initialization without model limits renders no compaction summary", async () => {
@@ -927,7 +1231,7 @@ describe("ModelHub", () => {
 			try {
 				const models = [makeModel("alpha", "m"), makeModel("beta", "m"), makeModel("gamma", "m")];
 				// A keyless discoverable local endpoint: starts visible (discovery
-				// "empty"), then its on-focus refresh finds it unreachable and it
+				// "empty"), then entering its catalog finds it unreachable and it
 				// flips to hidden (optional + "unavailable"), vanishing from the list.
 				let localStatus = "empty";
 				const { hub } = createHub({
@@ -943,17 +1247,18 @@ describe("ModelHub", () => {
 				});
 				installTestTheme();
 
-				// Sidebar order: Roles, All models, Effort rules, alpha, beta, delta-local, gamma.
-				// Hop down onto the keyless provider, which schedules its refresh.
+				// Highlight the keyless provider, then enter to schedule its refresh.
 				hub.handleInput(DOWN); // All models → Effort rules
 				hub.handleInput(DOWN); // Effort rules → Context rules
 				hub.handleInput(DOWN); // Context rules → Model overrides
-				hub.handleInput(DOWN); // all → alpha
+				hub.handleInput(DOWN); // Model overrides → New models
+				hub.handleInput(DOWN); // New models → alpha
 				hub.handleInput(DOWN); // alpha → beta
 				hub.handleInput(DOWN); // beta → delta-local
+				hub.handleInput("\r");
 				expect(normalize(hub.render(220))).toContain("delta-local ·");
 
-				// Fire the debounced on-focus refresh, then flush the async rebuild
+				// Fire the queued explicit-entry refresh, then flush the async rebuild
 				// (refreshProvider resolves on a microtask before #syncFromRegistryState).
 				vi.advanceTimersByTime(200);
 				await Promise.resolve();
@@ -1027,10 +1332,12 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
-			hub.handleInput(DOWN); // All models → locked anthropic
+			hub.handleInput(DOWN); // Model overrides → New models
+			hub.handleInput(DOWN); // New models → locked anthropic
 			expect(normalize(hub.render(220))).toContain("anthropic has no credentials configured");
 
-			hub.handleInput(UP); // locked provider → Effort rules
+			hub.handleInput(UP); // locked provider → New models
+			hub.handleInput(UP); // New models → Model overrides
 			hub.handleInput(UP); // Model overrides → Context rules
 			hub.handleInput(UP); // Context rules → Effort rules
 			hub.handleInput(UP); // Effort rules → All models
@@ -2025,6 +2332,37 @@ describe("ModelHub", () => {
 			}
 		});
 
+		test("role fallback candidates honor the role's accepted model kinds", () => {
+			const chat = makeModel("test", "chat-model");
+			const image = makeModel("test", "image-model", 128_000, undefined, "image");
+			const { hub } = createHub({ models: [chat, image], scoped: true });
+
+			enterRolesView(hub);
+			hub.handleInput("f"); // add a fallback for the first role (default): model or pattern
+			hub.handleInput("\n"); // pick model
+			const rendered = normalize(hub.render(220));
+			expect(rendered).toContain("Adding fallback for");
+			expect(rendered).toContain("chat-model");
+			expect(rendered).not.toContain("image-model");
+		});
+
+		test("model-keyed fallback candidates are not filtered by a role", () => {
+			const chat = makeModel("test", "chat-model");
+			const image = makeModel("test", "image-model", 128_000, undefined, "image");
+			const { hub } = createHub({ models: [chat, image], scoped: true });
+
+			hub.handleInput("/");
+			for (const ch of "chat-model") hub.handleInput(ch);
+			hub.handleInput("\n"); // confirm the search
+			hub.handleInput("\n"); // open the strip for chat-model
+			hub.handleInput("G"); // retry-fallback
+			hub.handleInput(UP); // fallbacks:test/*
+			hub.handleInput("\n");
+			const rendered = normalize(hub.render(220));
+			expect(rendered).toContain("Adding fallback for test/*");
+			expect(rendered).toContain("image-model");
+		});
+
 		test("x removes a chain entry and Enter on an entry replaces it", () => {
 			const a = makeModel("test", "model-a");
 			const b = makeModel("test", "model-b");
@@ -2677,7 +3015,7 @@ describe("ModelHub", () => {
 				const refreshProvider = vi.fn(async () => {});
 				const { hub } = createHub({
 					models: [makeModel("prov-a", "model-a"), makeModel("prov-b", "model-b")],
-					registry: { refreshProvider },
+					registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a", "prov-b"] },
 				});
 
 				expect(normalize(hub.render(220))).toContain("All available models");
@@ -2690,7 +3028,7 @@ describe("ModelHub", () => {
 				expect(normalize(hub.render(220))).toContain("All available models");
 
 				// No scope change means no provider auto-refresh either.
-				vi.advanceTimersByTime(200); // past the 120ms provider-refresh debounce
+				vi.advanceTimersByTime(1);
 				expect(refreshProvider).not.toHaveBeenCalled();
 			} finally {
 				vi.useRealTimers();
@@ -2743,7 +3081,7 @@ describe("ModelHub", () => {
 			},
 		);
 
-		test.each(["/(", "re:("])("models reports invalid regex %s while retaining the last valid results", query => {
+		test.each(["/(", "re:("])("models reports invalid regex %s instead of showing stale selectable rows", query => {
 			const { hub, onAssign } = createHub({ models: [makeModel("test", "live")], scoped: true });
 			hub.handleInput("/");
 			for (const ch of query) hub.handleInput(ch);
@@ -2751,7 +3089,7 @@ describe("ModelHub", () => {
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toMatch(/invalid.*(?:regex|pattern)|(?:regex|pattern).*error/i);
 			expect(rendered).not.toContain("No matching models");
-			expect(rendered).toContain("test/live");
+			expect(rendered).not.toContain("test/live");
 			hub.handleInput("\n");
 			expect(onAssign).not.toHaveBeenCalled();
 			expect(hub.navigationSnapshot().strip).toBeNull();
@@ -2764,10 +3102,10 @@ describe("ModelHub", () => {
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
 			installTestTheme();
 
-			// All models → Effort rules → custom-provider → openrouter.
-			hub.handleInput(DOWN);
+			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
 			hub.handleInput(DOWN);
 			expect(normalize(hub.render(220))).toContain("openrouter ·");
@@ -2795,7 +3133,7 @@ describe("ModelHub", () => {
 			expect(rendered).toContain("custom-provider/glm-5.2");
 		});
 
-		test("a provider scope that loses every match falls back to All models", () => {
+		test("keeps the provider scope and its recovery hint visible at 80 columns", () => {
 			const openrouterGlm = makeModel("openrouter", "z-ai/glm-5.2");
 			const customGlm = makeModel("custom-provider", "glm-5.2");
 			const { hub } = createHub({ models: [openrouterGlm, customGlm] });
@@ -2804,15 +3142,18 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
 			hub.handleInput(DOWN); // openrouter scope
 			hub.handleInput("/");
 			for (const ch of "does-not-exist") hub.handleInput(ch);
 			hub.handleInput("\n");
 
-			const rendered = normalize(hub.render(220));
-			expect(rendered).toContain("All available models");
-			expect(rendered).toContain("No matching models");
+			const rows = hub.render(80);
+			expect(rows.every(line => Bun.stringWidth(line) <= 80)).toBe(true);
+			const rendered = normalize(rows.map(line => stripVTControlCharacters(line).split("│")[2] ?? ""));
+			expect(rendered).toContain("No matching models in openrouter");
+			expect(rendered).toContain("switch to All models");
 		});
 
 		test("scope hop skips providers without matches while searching", () => {
@@ -2828,6 +3169,7 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN); // skips custom-provider (0 matches), lands on openrouter
 			expect(normalize(hub.render(220))).toContain("openrouter ·");
 		});
@@ -2890,118 +3232,188 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
 			expect(normalize(hub.render(220))).toContain("prov-a ·");
 		});
 	});
 
 	describe("provider refresh lifecycle", () => {
-		test("auto-refreshes a provider once per process; F5 forces a re-fetch", async () => {
+		beforeEach(() => vi.useFakeTimers());
+		afterEach(() => vi.useRealTimers());
+
+		async function flushRefresh(): Promise<void> {
+			vi.advanceTimersByTime(1);
+			// Flush refreshProvider, the host callback, reconciliation and its finally.
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		}
+
+		test("adopts an independently landed catalog without requesting discovery", async () => {
+			let models = [makeModel("prov-a", "cached-model")];
+			let notify: (() => void) | undefined;
+			const refresh = vi.fn(async () => {});
+			const { hub } = createHub({
+				models,
+				registry: {
+					refresh,
+					getAll: () => models,
+					getAvailable: () => models,
+					subscribeCatalogChanges: listener => {
+						notify = listener;
+						return () => {
+							notify = undefined;
+						};
+					},
+				},
+			});
+			expect(normalize(hub.render(220))).toContain("cached-model");
+			models = [...models, makeModel("prov-a", "new-model")];
+			notify?.();
+			await flushRefresh();
+			expect(normalize(hub.render(220))).toContain("new-model");
+			expect(refresh).not.toHaveBeenCalled();
+			hub.dispose();
+			expect(notify).toBeUndefined();
+		});
+
+		test("entry refreshes stale discoverable data, while Alt+R forces a credential refresh", async () => {
 			const model = makeModel("prov-a", "model-a");
+			const refresh = vi.fn(async () => {});
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(async () => {});
+			let fetchedAt = Date.now() - 60_000;
+			const refreshCatalogProvider = vi.fn(async (_providerId: string) => {
+				fetchedAt = Date.now();
+			});
+			const settings = Settings.isolated({});
+			cfgCatalogProviderStalenessMinutes.override(settings, 1);
 			const { hub } = createHub({
 				models: [model],
-				registry: { refreshProvider },
+				settings,
+				registry: {
+					refresh,
+					refreshProvider,
+					refreshCatalogProvider,
+					getDiscoverableProviders: () => ["prov-a"],
+					getProviderDiscoveryState: () => ({ optional: false, status: "ok", fetchedAt }),
+				},
 			});
 			installTestTheme();
 
-			// Real waits: the hub debounces provider refreshes with a real
-			// 120ms setTimeout (no injection seam), and the fetch completion is
-			// a promise chain — fake timers cannot drive the mixed path.
+			await flushRefresh();
+			expect(refresh).not.toHaveBeenCalled();
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
-			hub.handleInput(DOWN); // All models → prov-a, schedules the refresh
-			await Bun.sleep(140);
-			expect(refreshProvider).toHaveBeenCalledTimes(1);
-			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online");
-			expect(refreshProvider.mock.calls[0]?.[2]).toBeUndefined();
+			hub.handleInput(DOWN); // Model overrides → New models
+			hub.handleInput(DOWN); // highlight prov-a without fetching
+			await flushRefresh();
+			expect(refreshCatalogProvider).not.toHaveBeenCalled();
+			hub.handleInput("\r"); // enter its catalog
+			await flushRefresh();
+			expect(refreshCatalogProvider).toHaveBeenCalledTimes(1);
+			expect(refreshCatalogProvider).toHaveBeenCalledWith("prov-a");
+			expect(refreshProvider).not.toHaveBeenCalled();
 
-			hub.handleInput(UP); // back to All models
-			hub.handleInput(DOWN); // revisit prov-a
-			await Bun.sleep(140);
-			// Lifetime guard: revisiting must not re-fetch.
-			expect(refreshProvider).toHaveBeenCalledTimes(1);
+			hub.handleInput(LEFT);
+			hub.handleInput("\x1b[C"); // re-enter while fresh
+			await flushRefresh();
+			expect(refreshCatalogProvider).toHaveBeenCalledTimes(1);
 
-			hub.handleInput("\x1b[15~"); // F5
-			await Bun.sleep(140);
-			expect(refreshProvider).toHaveBeenCalledTimes(2);
+			fetchedAt = Date.now() - 60_000;
+			hub.handleInput(LEFT);
+			hub.handleInput("\r");
+			await flushRefresh();
+			expect(refreshCatalogProvider).toHaveBeenCalledTimes(2);
+
+			hub.handleInput("\x1br");
+			await flushRefresh();
+			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online", { refreshCommandCredentials: true });
 		});
 
-		test("F5 during the hover debounce upgrades the pending catalog refresh", async () => {
+		test("Alt+R upgrades an explicit entry queued before the catalog fetch begins", async () => {
 			const model = makeModel("prov-a", "model-a");
 			const refreshProvider = vi.fn(async () => {});
 			const { hub } = createHub({
 				models: [model],
-				registry: { refreshProvider },
+				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
 			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
-			hub.handleInput(DOWN); // schedules catalog-only refresh
-			hub.handleInput("\x1b[15~"); // F5 before the 120ms debounce fires
-			await Bun.sleep(40);
+			hub.handleInput(DOWN); // Model overrides → New models
+			hub.handleInput(DOWN);
+			hub.handleInput("\r");
+			hub.handleInput("\x1br");
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider).toHaveBeenCalledWith("prov-a", "online", { refreshCommandCredentials: true });
-			await Bun.sleep(140);
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 		});
 
-		test("F5 while a catalog refresh is in flight queues a credential re-mint", async () => {
+		test("Alt+R while a catalog refresh is in flight queues a credential re-mint", async () => {
 			const model = makeModel("prov-a", "model-a");
 			const gate = Promise.withResolvers<void>();
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(() => gate.promise);
 			const { hub } = createHub({
 				models: [model],
-				registry: { refreshProvider },
+				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
 			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
-			await Bun.sleep(140);
+			hub.handleInput("\r");
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider.mock.calls[0]?.[2]).toBeUndefined();
 
-			hub.handleInput("\x1b[15~");
+			hub.handleInput("\x1br");
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 
 			gate.resolve();
-			await Bun.sleep(0);
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(2);
 			expect(refreshProvider).toHaveBeenLastCalledWith("prov-a", "online", { refreshCommandCredentials: true });
 		});
 
-		test("F5 still re-mints credentials after navigating away mid-fetch", async () => {
+		test("Alt+R still re-mints credentials after navigating away mid-fetch", async () => {
 			const modelA = makeModel("prov-a", "model-a");
 			const modelB = makeModel("prov-b", "model-b");
 			const gate = Promise.withResolvers<void>();
 			const refreshProvider = vi.fn<ModelRegistry["refreshProvider"]>(() => gate.promise);
 			const { hub } = createHub({
 				models: [modelA, modelB],
-				registry: { refreshProvider },
+				registry: { refreshProvider, getDiscoverableProviders: () => ["prov-a"] },
 			});
 			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
-			hub.handleInput(DOWN); // All models → prov-a
-			await Bun.sleep(140);
+			hub.handleInput(DOWN); // Model overrides → New models
+			hub.handleInput(DOWN); // New models → prov-a
+			hub.handleInput("\r");
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 			expect(refreshProvider.mock.calls[0]?.[2]).toBeUndefined();
 
-			hub.handleInput("\x1b[15~"); // queue credential refresh behind the in-flight catalog fetch
-			hub.handleInput(UP); // All models — must not drop the F5
+			hub.handleInput("\x1br"); // queue credential refresh behind the in-flight catalog fetch
+			hub.handleInput(LEFT);
+			hub.handleInput(UP); // leaving the provider must not drop the explicit refresh
 			expect(refreshProvider).toHaveBeenCalledTimes(1);
 
 			gate.resolve();
-			await Bun.sleep(0);
+			await flushRefresh();
 			expect(refreshProvider).toHaveBeenCalledTimes(2);
 			expect(refreshProvider).toHaveBeenLastCalledWith("prov-a", "online", { refreshCommandCredentials: true });
 		});
@@ -3011,24 +3423,114 @@ describe("ModelHub", () => {
 			const gate = Promise.withResolvers<void>();
 			const { hub } = createHub({
 				models: [model],
-				registry: { refreshProvider: () => gate.promise },
+				registry: { refreshProvider: () => gate.promise, getDiscoverableProviders: () => ["prov-b"] },
 			});
 			installTestTheme();
 
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
+			hub.handleInput(DOWN); // Model overrides → New models
 			hub.handleInput(DOWN);
-			await Bun.sleep(140);
+			hub.handleInput("\r");
+			await flushRefresh();
 			expect(normalize(hub.render(220))).toContain("refreshing model list");
 
 			gate.resolve();
-			await Bun.sleep(0);
+			await flushRefresh();
 			expect(normalize(hub.render(220))).not.toContain("refreshing model list");
+		});
+
+		test("refresh all updates the cached list in place without interrupting model navigation", async () => {
+			const gate = Promise.withResolvers<void>();
+			let models = [makeModel("prov-a", "model-a"), makeModel("prov-b", "model-b")];
+			const { hub } = createHub({
+				models: () => models,
+				registry: {
+					refresh: async () => {
+						await gate.promise;
+						models = [...models, makeModel("prov-b", "model-c")];
+					},
+				},
+			});
+			hub.handleInput("\x12");
+			await flushRefresh();
+			hub.handleInput("\r");
+			hub.handleInput(DOWN);
+			expect(hub.navigationSnapshot()).toMatchObject({ focus: "list", browser: { selected: "prov-b/model-b" } });
+			gate.resolve();
+			await flushRefresh();
+			expect(hub.navigationSnapshot()).toMatchObject({ focus: "list", browser: { selected: "prov-b/model-b" } });
+			hub.handleInput(DOWN);
+			expect(hub.navigationSnapshot().browser.selected).toBe("prov-b/model-c");
+		});
+
+		test("refresh all can populate an initially locked-only catalog", async () => {
+			const locked = makeModel("anthropic", "locked-model");
+			let available: Model[] = [];
+			const { hub } = createHub({
+				models: () => [locked, ...available],
+				registry: {
+					getAvailable: () => available,
+					refresh: async () => {
+						available = [makeModel("local", "discovered-model")];
+					},
+				},
+			});
+			expect(hub.navigationSnapshot().browser.selected).toBeUndefined();
+			hub.handleInput("\x12");
+			await flushRefresh();
+			hub.handleInput("\r");
+			expect(hub.navigationSnapshot()).toMatchObject({
+				focus: "list",
+				browser: { selected: "local/discovered-model" },
+			});
 		});
 	});
 
 	describe("locked providers", () => {
+		test("speech-only providers offer sign-in alongside configured providers without unlocking models", () => {
+			const local = makeModel("local", "parakeet", undefined, undefined, "stt");
+			const speech = ["assemblyai", "elevenlabs", "soniox"];
+			const { hub, onLoginRequest, onAssign } = createHub({
+				models: [
+					local,
+					...speech.map(id => makeModel(id, "transcribe", undefined, undefined, "stt")),
+					makeModel("openai", "whisper", undefined, undefined, "stt"),
+					makeModel("openai", "chat"),
+				],
+				registry: { getAvailable: () => [local] },
+				hub: { sessionOnly: true },
+			});
+			const native = hub.describe({
+				cols: 220,
+				reduceMotion: false,
+				dark: true,
+				supports: () => true,
+				feature: () => true,
+			});
+			if (native.k !== "picker" || !native.p) throw new Error("Expected session model picker");
+			const providers = native.p.scopes?.filter(scope => scope.id.startsWith("provider:")) ?? [];
+			const group = providers.find(scope => scope.id === "provider:local")?.group;
+			expect(providers.filter(scope => scope.group === group).map(scope => scope.id)).toEqual([
+				"provider:assemblyai",
+				"provider:elevenlabs",
+				"provider:local",
+				"provider:soniox",
+			]);
+			for (const id of speech) {
+				const value = `provider:${id}`;
+				expect(providers.find(scope => scope.id === value)?.disabled).toBeTruthy();
+				const click = { type: "action" as const, key: "", act: "scope", value, mods: [] };
+				hub.handleNativeEvent(click);
+				expect(onLoginRequest).not.toHaveBeenCalled();
+				hub.handleNativeEvent(click);
+				expect(onLoginRequest).toHaveBeenCalledWith(id);
+				onLoginRequest.mockClear();
+			}
+			expect(onAssign).not.toHaveBeenCalled();
+		});
+
 		test("catalog providers without credentials appear locked and forward to login", () => {
 			const anthropicModel = makeModel("anthropic", "claude-locked-test");
 			const { hub, onLoginRequest } = createHub({
@@ -3040,7 +3542,8 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // All models → Effort rules
 			hub.handleInput(DOWN); // Effort rules → Context rules
 			hub.handleInput(DOWN); // Context rules → Model overrides
-			hub.handleInput(DOWN); // All models → locked anthropic (separator skipped)
+			hub.handleInput(DOWN); // Model overrides → New models
+			hub.handleInput(DOWN); // New models → locked anthropic (separator skipped)
 			const rendered = normalize(hub.render(220));
 			expect(rendered).toContain("anthropic has no credentials configured");
 			expect(rendered).toContain("claude-locked-test");
@@ -3458,24 +3961,39 @@ test("an existing menu Ctrl-G binding wins over opening the model config", () =>
 	}
 });
 
-test("Ctrl-G opens global settings for a project role's per-model compaction editor", async () => {
+test("Ctrl-G opens global settings for the model row's per-model compaction editor", async () => {
 	const open = vi.fn(async () => {});
-	const settings = Settings.isolated({ modelRoleStorage: "project" });
+	const settings = Settings.isolated({
+		modelRoleStorage: "project",
+		"compaction.modelThresholds": { "test/one": 96_000 },
+	});
 	settings.setProjectModelRole("default", "test/one");
+	settings.setRoleSetting("default", cfgCompactionThresholdTokens, 80_000);
+	settings.setActiveRole("default");
+	const onCompactionPointChange = vi.fn(() => undefined);
 	const { hub } = createHub({
 		models: [makeModel("test", "one")],
 		settings,
 		callbacks: {
 			onOpenConfigFile: open,
-			onCompactionPointChange: () => undefined,
+			onCompactionPointChange,
 		},
 	});
-	hub.handleNativeEvent({ type: "select", key: "scopes", item: "roles" });
+	hub.handleNativeEvent({ type: "select", key: "scopes", item: "all" });
+	hub.handleInput("\n");
 	hub.handleInput("m");
 	expect(footerLine(hub.render(140))).toContain("one limit:");
+	expect(footerLine(hub.render(140))).toContain("96k");
 	hub.handleInput("\x07");
 	await Bun.sleep(0);
 	expect(open).toHaveBeenCalledWith("context", "global");
+	for (const key of ["\x01", "\x0b", ..."48k", "\n"]) hub.handleInput(key);
+	expect(onCompactionPointChange).toHaveBeenCalledWith(
+		expect.objectContaining({ provider: "test", id: "one" }),
+		"48k",
+		false,
+	);
+	expect(settings.getRoleSetting("default", cfgCompactionThresholdTokens)).toBe(80_000);
 });
 
 let previousVimMode: boolean;

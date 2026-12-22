@@ -38,7 +38,6 @@ other agent. STOP when any of the following happens:
   two attempts at a fix within the closed world (§2.3) have not made it pass;
 - a command this plan lists exits non-zero in a way this plan does not
   predict;
-- `polite` exits 75;
 - a change would require a file outside the closed world (§2.3);
 - `compact` from `@oh-my-pi/snapcompact` throws an error mentioning a
   native addon, a `.node` file, or `dlopen` (Step 5 item 6);
@@ -87,17 +86,15 @@ this plan.
   `customType === "mixture_trace"`.
 - **restore**: `restoreMixtureRun` (Step 8).
 - **fixture**: the `COURTROOM_TOML` document of Step 4 item 7.
-- **test command**: the exact `polite -- bun test <file>` line of §2.4 for
-  one test file.
+- **test command**: the one-file `bun test <file>` command in §2.2.
 
 ## 1. Standing implementer rules
 
 - **Worktree:** work only in the worktree and branch the plan names. Use absolute paths. MUST NOT touch `/home/shayna/source/github/PsychedelicShayna/neopi`, the main checkout, which holds the user's uncommitted work.
-- **Heavy commands:** every heavy command (any `bun test`, `bun run check:ts`, a build, or a CLI smoke) MUST run as `/home/shayna/.local/share/polite-relay/polite [--mem] [--label NAME] -- <command>`. Use `--mem` for `bun run check:ts`.
-  - If polite exits 75, STOP and tell the operator. MUST NOT run the command without polite.
+- **Heavy commands:** run commands directly per [build and install](../agents/build-install.md).
   - MUST NOT call `sudo`, `sado` or `systemd-run`.
   - MUST NOT run `bun check` (it compiles Rust).
-  - Run test files one at a time, with `GIT_CONFIG_GLOBAL=/tmp/test-gitconfig`.
+  - Run focused test files with `GIT_CONFIG_GLOBAL=/tmp/test-gitconfig`.
   - Leave nothing running.
 - **Commits:**
   - Each commit is small and logical, with a short `-m` and a long `-m` that says what changed and why.
@@ -137,13 +134,12 @@ verifies that. Line numbers in this plan for `moa/validate.ts`,
 
 ### 2.2 Commands
 
-Every command runs with the worktree as the working directory. `polite`
-is `/home/shayna/.local/share/polite-relay/polite`.
+Every command runs with the topic checkout as the working directory.
 
 | Purpose | Exact command |
 |---|---|
-| one test file | `cd /home/shayna/source/github/PsychedelicShayna/neopi-moa-m2 && GIT_CONFIG_GLOBAL=/tmp/test-gitconfig /home/shayna/.local/share/polite-relay/polite --label moa-test -- bun test <file>` |
-| typecheck and lint | `cd /home/shayna/source/github/PsychedelicShayna/neopi-moa-m2 && /home/shayna/.local/share/polite-relay/polite --mem --label check-ts -- bun run check:ts` |
+| one test file | `cd /home/shayna/source/github/PsychedelicShayna/neopi-moa-m2 && GIT_CONFIG_GLOBAL=/tmp/test-gitconfig bun test <file>` |
+| typecheck and lint | `cd /home/shayna/source/github/PsychedelicShayna/neopi-moa-m2 && bun run check:ts` |
 | commit | `cd /home/shayna/source/github/PsychedelicShayna/neopi-moa-m2 && git add <paths> && git commit -S/home/shayna/.ssh/id_ed25519_github_signing_agents.pub -m "<subject>" -m "<body>" -m "Co-authored-by: GPT-6 Sol <noreply@openai.com>" && git verify-commit HEAD` |
 
 `<file>` is one of the test files named in this plan, as a repo-relative

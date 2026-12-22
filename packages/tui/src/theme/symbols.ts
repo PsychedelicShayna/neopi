@@ -23,6 +23,10 @@ export type SymbolKey =
 	| "status.done"
 	| "provenance.moon"
 	| "provenance.star"
+	// Settings file scopes
+	| "scope.global"
+	| "scope.project"
+	| "scope.session"
 	// Navigation
 	| "nav.cursor"
 	| "nav.selected"
@@ -273,6 +277,7 @@ export type SymbolKey =
 	| "tab.shell"
 	| "tab.tools"
 	| "tab.memory"
+	| "tab.chronicler"
 	| "tab.tasks"
 	| "tab.providers"
 	// Tool identity icons
@@ -418,6 +423,10 @@ const UNICODE_SYMBOLS: SymbolMap = {
 	"status.done": "✔",
 	"provenance.moon": "☾",
 	"provenance.star": "✦",
+	// Settings file scopes
+	"scope.global": "🌐",
+	"scope.project": "📁",
+	"scope.session": "🆔",
 	// Navigation
 	"nav.cursor": "❯",
 	"nav.selected": "➤",
@@ -670,6 +679,7 @@ const UNICODE_SYMBOLS: SymbolMap = {
 	"tab.shell": "💻",
 	"tab.tools": "🔧",
 	"tab.memory": "🧠",
+	"tab.chronicler": "📖",
 	"tab.tasks": "📦",
 	"tab.providers": "🌐",
 	// Tool identity icons (per-tool signature glyph on the success header)
@@ -744,6 +754,10 @@ const NERD_SYMBOLS: SymbolMap = {
 	"status.done": "\uf00c",
 	"provenance.moon": "\uf186",
 	"provenance.star": "\uf005",
+	// Settings file scopes
+	"scope.global": "\uf0ac",
+	"scope.project": "\uf115",
+	"scope.session": "\u{f0051}",
 	// Navigation
 	// pick:  | alt:  
 	"nav.cursor": "\uf054",
@@ -1155,6 +1169,7 @@ const NERD_SYMBOLS: SymbolMap = {
 	"tab.shell": "󰆍",
 	"tab.tools": "󰠭",
 	"tab.memory": "󰧑",
+	"tab.chronicler": "󰂺",
 	"tab.tasks": "󰐱",
 	"tab.providers": "󰖟",
 	// Tool identity icons (per-tool signature glyph on the success header)
@@ -1228,6 +1243,10 @@ const ASCII_SYMBOLS: SymbolMap = {
 	"status.done": "[+]",
 	"provenance.moon": "[neopi]",
 	"provenance.star": "*",
+	// Settings file scopes
+	"scope.global": "[global]",
+	"scope.project": "[project]",
+	"scope.session": "[session]",
 	// Navigation
 	"nav.cursor": ">",
 	"nav.selected": "->",
@@ -1476,6 +1495,7 @@ const ASCII_SYMBOLS: SymbolMap = {
 	"tab.shell": "[S]",
 	"tab.tools": "[T]",
 	"tab.memory": "[Y]",
+	"tab.chronicler": "[C]",
 	"tab.tasks": "[K]",
 	"tab.providers": "[P]",
 	// Tool identity icons (per-tool signature glyph on the success header)

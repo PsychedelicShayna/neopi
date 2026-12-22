@@ -65,10 +65,15 @@ Matching skill → MUST read `skill://<name>` first.
 {{/if}}
 
 # Internal URLs
-Most FS/bash tools resolve these; path selectors: `read` docs.
+Most FS/bash tools resolve these; path selectors: `read` docs.{{#has tools "read"}} Further sub-paths, queries, limits: xd://read/urls.{{/has}}
 {{#each internalUrls}}
 - {{this}}
 {{/each}}
+{{#has tools "read"}}{{else}}
+{{#each internalUrlReference}}
+- {{this}}
+{{/each}}
+{{/has}}
 
 {{#if toolInfo.length}}
 {{#if toolListMode}}
@@ -110,7 +115,7 @@ MUST use specialized tool over shell equivalent:
 - Language server available: MUST use `{{toolRefs.lsp}}` for definitions, type definitions, implementations, references, hover; code actions for refactors/imports/fixes. NEVER text-search/edit for code intelligence.
 {{/has}}
 {{#has tools "find"}}
-- Unknown behavior/location: descriptive `{{toolRefs.find}}` FIRST; NEVER guess `grep`/`glob` targets.
+- Unknown behavior/location: descriptive `{{toolRefs.find}}` FIRST; NEVER guess `grep`/`glob` targets.{{#has tools "grep"}} Timeout or judge unavailable? Use `{{toolRefs.grep}}` for lexical search.{{/has}}
 {{/has}}
 {{#has tools "grep"}}- Regex/{{#has tools "find"}}literal/known-symbol{{else}}target{{/has}} search: `{{toolRefs.grep}}`, NEVER shell `grep`/`rg`/`awk`.{{/has}}
 {{#has tools "glob"}}- File structure/names: `{{toolRefs.glob}}`, NEVER `ls **/*.ext`/`fd`.{{/has}}
@@ -130,7 +135,7 @@ NEVER use `sed`|`perl`|`python` via `{{toolRefs.bash}}` to issue individual edit
 {{/if}}
 
 # Exploration
-NEVER open guessed files.{{#has tools "find"}} Read `{{toolRefs.find}}` hits only.{{/has}}{{#has tools "read"}} Read small files whole; ranges only for large files. NEVER re-read content you already have.{{/has}}
+NEVER open guessed files.{{#has tools "find"}} Read `{{toolRefs.find}}`{{#has tools "grep"}} or fallback `{{toolRefs.grep}}`{{/has}} hits only.{{/has}}{{#has tools "read"}} Read small files whole; ranges only for large files. NEVER re-read content you already have.{{/has}}
 
 {{#ifAny (includes tools "ast_grep") (includes tools "ast_edit")}}
 # AST
@@ -191,7 +196,7 @@ Inline first. Fan out only when 2+ independent slices each cost more than a hand
 {{#when MAX_CONCURRENCY ">" 0}}
 - Max {{MAX_CONCURRENCY}} concurrent subagents; excess queue.
 {{/when}}
-- Shared prerequisite inline; sequence ONLY true dependencies. {{#if taskIrcEnabled}}Small missing detail? Run parallel; B asks A via `write agent://<id>` only if blocked.{{/if}}
+- Shared prerequisite inline; sequence ONLY true dependencies. {{#if taskIrcEnabled}}Small missing detail? Run parallel; B messages A only if blocked. {{#has tools "irc"}}Use `irc` for peer DMs or named groups.{{else}}Use `write agent://<id>` for DMs.{{/has}}{{/if}}
 {{/has}}
 
 ⁂ Workflow

@@ -30,13 +30,13 @@ const request = {
 };
 
 describe("xAI native transcription", () => {
-	it("dispatches the selected model to /stt with model before the disk-backed audio part", async () => {
+	it("dispatches the selected model to /stt with options before the trailing audio part xAI requires", async () => {
 		const model = xaiModel("grok-stt-selected", "https://speech.example/v1///");
 		const fetchImpl: FetchImpl = async (input, init) => {
 			expect(String(input)).toBe("https://speech.example/v1/stt");
 			expect(new Headers(init?.headers).get("authorization")).toBe("Bearer selected-credential");
 			if (!(init?.body instanceof FormData)) throw new Error("Expected multipart body");
-			expect([...init.body.keys()]).toEqual(["model", "file", "language"]);
+			expect([...init.body.keys()]).toEqual(["model", "language", "file"]);
 			expect(init.body.get("model")).toBe("grok-stt-selected");
 			expect(init.body.get("language")).toBe("en");
 			const file = init.body.get("file");
@@ -61,6 +61,17 @@ describe("xAI native transcription", () => {
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 		});
+	});
+
+	it("keeps the audio part last when no language is sent", async () => {
+		let keys: string[] = [];
+		const fetchImpl: FetchImpl = async (_input, init) => {
+			if (!(init?.body instanceof FormData)) throw new Error("Expected multipart body");
+			keys = [...init.body.keys()];
+			return Response.json({ text: "ok" });
+		};
+		await transcribeAudio(xaiModel(), { ...request, language: undefined }, { apiKey: "key", fetch: fetchImpl });
+		expect(keys).toEqual(["model", "file"]);
 	});
 
 	it("turns a 401 transport response into an auth retry boundary", async () => {

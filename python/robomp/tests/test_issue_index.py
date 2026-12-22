@@ -66,15 +66,13 @@ def test_search_issue_index_filters(db: Database) -> None:
     db.upsert_issue_index(
         _entry(1, title="fix crash", is_pull_request=True, merged_at="2026-02-01T00:00:00Z", state="closed")
     )
-    db.upsert_issue_index(
-        _entry(2, title="crash report", state="closed", state_reason="not_planned", labels=("wontfix",))
-    )
+    db.upsert_issue_index(_entry(2, title="crash report", state="closed", state_reason="not_planned", labels=("bug",)))
     db.upsert_issue_index(_entry(3, title="crash report open", state="open"))
 
     merged_prs = db.search_issue_index("octo/widget", keywords=("crash",), is_pr=True, merged=True)
     assert [e.number for e in merged_prs] == [1]
-    wontfixed = db.search_issue_index("octo/widget", keywords=("crash",), label="wontfix")
-    assert [e.number for e in wontfixed] == [2]
+    bugs = db.search_issue_index("octo/widget", keywords=("crash",), label="bug")
+    assert [e.number for e in bugs] == [2]
     open_only = db.search_issue_index("octo/widget", keywords=("crash",), state="open")
     assert [e.number for e in open_only] == [3]
 

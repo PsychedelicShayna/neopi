@@ -12,7 +12,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthStorage } from "../auth-storage";
-import { isDefinitiveOAuthFailure } from "../error/auth-classify";
+import { oauthRefreshFailure } from "../auth/refresh";
 import { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_REFRESH_SKEW_MS } from "./types";
 
 export interface AuthBrokerRefresherOptions {
@@ -100,7 +100,7 @@ export class AuthBrokerRefresher {
 			}
 			await Promise.all(targets.map(id => this.#refreshOne(id)));
 		} catch (error) {
-			logger.warn("auth-broker refresh sweep failed", { error: String(error) });
+			logger.warn("auth-broker refresh sweep failed", oauthRefreshFailure(error));
 		} finally {
 			this.#running = false;
 			this.#nextSweepAt = this.#now() + this.#refreshIntervalMs;
@@ -111,14 +111,16 @@ export class AuthBrokerRefresher {
 		try {
 			await this.#storage.oauth.refresh(id);
 		} catch (error) {
-			const errorMsg = String(error);
-			if (isDefinitiveOAuthFailure(errorMsg)) {
+			const failure = oauthRefreshFailure(error);
+			if (failure.reason === "invalid_grant") {
 				// AuthStorage.oauth.refresh already CAS-disabled the row
 				// (unless a peer/login rotated it first, in which case the live
 				// credential is intentionally kept). Nothing to do here but record it.
-				logger.warn("auth-broker refresh failed definitively", { id, error: errorMsg });
+				logger.warn("auth-broker refresh failed definitively", { id, ...failure });
+			} else if (failure.reason === "configuration_error" || failure.reason === "lease_lost") {
+				logger.warn("auth-broker refresh failed", { id, ...failure });
 			} else {
-				logger.debug("auth-broker refresh failed (transient)", { id, error: errorMsg });
+				logger.debug("auth-broker refresh did not complete", { id, ...failure });
 			}
 		}
 	}

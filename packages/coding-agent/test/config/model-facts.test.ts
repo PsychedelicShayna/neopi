@@ -468,9 +468,13 @@ describe("model fact settings initialization", () => {
 		const settings = await Settings.init({ cwd: temp.join("project"), agentDir: temp.join("agent") });
 		const parsed = getModelFactConfig(settings);
 		expect(parsed.enabled).toBe(false);
-		expect(parsed.sources).toEqual([]);
+		expect(parsed.sources).toEqual(["openrouter", "stencil"]);
 		expect(parsed.overrides).toEqual({});
-		expect(parsed.issues).toHaveLength(3);
+		expect(settings.startupWarnings).toEqual([
+			expect.stringContaining("modelFacts.enabled"),
+			expect.stringContaining("modelFacts.sources"),
+			expect.stringContaining("modelFacts.overrides"),
+		]);
 	});
 
 	it("rejects invalid editor writes before changing the effective override record", () => {

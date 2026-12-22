@@ -1,5 +1,6 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { beforeAll, describe, expect, it, beforeEach, afterEach } from "bun:test";
+import { getLocale, setLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import type { TspKind, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { DescribeContext, NativeNode } from "../src/native/node";
@@ -39,6 +40,19 @@ function sheet(root: NativeNode | null): { props: TspPickerProps } {
 
 const at = (type: "select" | "activate", item: string) => ({ type, key: "^picker", item }) as const;
 const act = (id: string) => ({ type: "action", key: "^picker", act: id, mods: [] }) as const;
+
+function expectAccountState(
+	selector: OAuthSelectorComponent | ResetUsageSelectorComponent,
+	message: string,
+	picker: Partial<TspPickerProps>,
+) {
+	expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(message);
+	expect(JSON.stringify(selector.describe(genericCx))).toContain(message);
+	const props = sheet(selector.describe(pickerCx)).props;
+	expect(props).toMatchObject(picker);
+	expect(props.message ?? props.empty ?? props.subtitle).toEqual(expect.stringContaining(message));
+	expect(props.actions?.some(action => action.id === "confirm")).toBe(false);
+}
 
 describe("theme selector picker", () => {
 	function make() {
@@ -85,6 +99,24 @@ describe("short-list native picker search", () => {
 		);
 		return { selector, log };
 	}
+
+	it("updates native picker actions when the language changes", () => {
+		const previous = getLocale();
+		try {
+			setLocale("en");
+			const { selector } = make();
+			expect(sheet(selector.describe(pickerCx)).props.actions?.map(a => a.label)).toEqual(["Select", "Close"]);
+			setLocale("es");
+			expect(sheet(selector.describe(pickerCx)).props.actions?.map(a => a.label)).toEqual(["Seleccionar", "Cerrar"]);
+			selector.getSelectList().handleInput("/");
+			expect(sheet(selector.describe(pickerCx)).props.actions?.at(-1)?.label).toBe("Volver a la lista");
+			selector.getSelectList().handleInput("h");
+			selector.getSelectList().handleInput("\r");
+			expect(sheet(selector.describe(pickerCx)).props.actions?.at(-1)?.label).toBe("Borrar búsqueda");
+		} finally {
+			setLocale(previous);
+		}
+	});
 
 	it.each([false, true])("leaves a short-list filter before native Close cancels (Vim %s)", vim => {
 		setMenuSearchVimMode(vim);
@@ -231,6 +263,93 @@ describe("reset usage picker", () => {
 		selector.handleNativeEvent(act("close"));
 		expect(spent).toEqual(["a@x.so", "cancel"]);
 	});
+
+	it("opens while loading and distinguishes a failed fetch from a genuinely empty source", () => {
+		const spent: ResetUsageAccount[] = [];
+		const selector = new ResetUsageSelectorComponent(
+			[],
+			account => spent.push(account),
+			() => {},
+			{
+				kind: "loading",
+				message: "Checking saved resets",
+			},
+		);
+		expectAccountState(selector, "Checking saved resets", { state: "loading", items: [], selected: null });
+		selector.handleNativeEvent(act("confirm"));
+		selector.setAccounts([], { kind: "error", reason: "Account service timed out" });
+		expectAccountState(selector, "Account service timed out", { state: "error", items: [], selected: null });
+		selector.handleNativeEvent(act("confirm"));
+		selector.setAccounts([]);
+		expectAccountState(selector, "Use /login to connect Claude or ChatGPT", { items: [], selected: null });
+		expect(sheet(selector.describe(pickerCx)).props.state).toBeUndefined();
+		expect(spent).toEqual([]);
+	});
+
+	it("restores the keyed account and filter when accounts arrive after the picker mounts", () => {
+		const ready = new ResetUsageSelectorComponent(
+			[usable, blocked],
+			() => {},
+			() => {},
+		);
+		ready.handleInput("/");
+		ready.handleInput("re:^");
+		ready.handleInput("\r");
+		ready.handleNativeEvent(at("select", "openai-codex:7:"));
+		const restored = new ResetUsageSelectorComponent(
+			[],
+			() => {},
+			() => {},
+			{ kind: "loading" },
+		);
+		restored.restoreNavigation(ready.navigationSnapshot());
+		restored.setAccounts([usable, blocked]);
+		const props = sheet(restored.describe(pickerCx)).props;
+		expect(props.query).toBe("re:^");
+		expect(props.selected).toBe("openai-codex:7:");
+		expect(props.items?.map(item => item.id)).toEqual(["anthropic:4:c1", "openai-codex:7:"]);
+	});
+
+	it("offers no reset control for the selected unusable row, but retains that row and its reason", () => {
+		const spent: ResetUsageAccount[] = [];
+		const selector = new ResetUsageSelectorComponent(
+			[usable, blocked],
+			account => spent.push(account),
+			() => {},
+		);
+		selector.handleNativeEvent(at("select", "openai-codex:7:"));
+		expectAccountState(selector, "limit not reached", { selected: "openai-codex:7:", confirm: null });
+		selector.handleNativeEvent(act("confirm"));
+		selector.handleNativeEvent(at("activate", "openai-codex:7:"));
+		selector.handleInput("\r");
+		expect(spent).toEqual([]);
+	});
+
+	it("distinguishes a cleared filter from no matches and prevents invalid drafts from spending a stale row", () => {
+		const spent: ResetUsageAccount[] = [];
+		const selector = new ResetUsageSelectorComponent(
+			[usable],
+			account => spent.push(account),
+			() => {},
+		);
+		selector.handleInput("/");
+		selector.handleInput("re:^doesnotexist$");
+		selector.handleInput("\r");
+		const noMatches = t("tui.components.list.no_matches");
+		expectAccountState(selector, noMatches, { empty: noMatches, selected: null, items: [] });
+		selector.handleInput("\x1b");
+		expect(sheet(selector.describe(pickerCx)).props.selected).toBe("anthropic:4:c1");
+		selector.handleInput("/");
+		selector.handleInput("re:[");
+		expectAccountState(selector, "Invalid regex", { state: "error", selected: null, items: [], confirm: null });
+		selector.handleNativeEvent(act("confirm"));
+		selector.handleNativeEvent(at("activate", "anthropic:4:c1"));
+		selector.handleNativeEvent({ type: "activate", key: "list", item: "anthropic:4:c1" });
+		selector.handleInput("\r");
+		expect(spent).toEqual([]);
+		selector.handleNativeEvent(act("clear"));
+		expect(sheet(selector.describe(pickerCx)).props.state).toBeUndefined();
+	});
 });
 
 describe("hook selector picker", () => {
@@ -286,6 +405,14 @@ describe("oauth selector picker", () => {
 		expect(row?.dot).toBe("success");
 		expect(first.items?.find(item => item.id !== signedIn)?.dot).toBe("muted");
 		expect(first.query).toBe("");
+		selector.handleInput("/");
+		selector.handleInput(providers[1]!.name.slice(0, 3));
+		const live = sheet(selector.describe(pickerCx)).props;
+		expect(live.order).toContain(providers[1]!.id);
+		expect(live.order?.length).toBeLessThan(providers.length);
+		selector.handleInput("\r");
+		expect(sheet(selector.describe(pickerCx)).props.order).toEqual(live.order);
+		selector.handleInput("\x1b");
 		selector.handleInput("/");
 		selector.handleInput(providers[1]!.name);
 		const preview = sheet(selector.describe(pickerCx)).props;
@@ -347,6 +474,86 @@ describe("oauth selector picker", () => {
 		expect(restored.navigationSnapshot()).toEqual(snapshot);
 		selector.handleInput("\x1b");
 		expect(closed).toBe(true);
+	});
+
+	it("drops the logout action when an already-selected credential disappears", () => {
+		let stored = true;
+		const picked: string[] = [];
+		const selector = new OAuthSelectorComponent(
+			"logout",
+			{ ...auth, credentials: { has: id => stored && id === signedIn } },
+			id => picked.push(id),
+			() => {},
+		);
+		expect(sheet(selector.describe(pickerCx)).props.actions?.some(action => action.danger)).toBe(true);
+		stored = false;
+		selector.handleNativeEvent(act("confirm"));
+		expectAccountState(selector, "The stored credential is no longer available", { selected: signedIn });
+		expect(picked).toEqual([]);
+	});
+
+	it("opens on a genuine credential refresh and distinguishes an empty store from a load failure", () => {
+		const picked: string[] = [];
+		const selector = new OAuthSelectorComponent(
+			"logout",
+			{ credentials: { has: () => false }, keys: { source: () => undefined } },
+			id => picked.push(id),
+			() => {},
+			{ source: { kind: "loading" } },
+		);
+		expectAccountState(selector, t("tui.components.list.loading"), { state: "loading", selected: null, items: [] });
+		selector.handleNativeEvent(act("confirm"));
+		selector.setSourceError("Credential store unavailable");
+		expectAccountState(selector, "Credential store unavailable", { state: "error", selected: null, items: [] });
+		selector.handleNativeEvent(act("confirm"));
+		selector.refreshAuth();
+		expectAccountState(selector, "Remove external auth at its source", { selected: null, items: [] });
+		expect(sheet(selector.describe(pickerCx)).props.state).toBeUndefined();
+		expect(picked).toEqual([]);
+	});
+
+	it("explains a disabled login catalogue rather than claiming no providers are registered", () => {
+		const selector = new OAuthSelectorComponent(
+			"login",
+			auth,
+			() => {},
+			() => {},
+			{
+				disabledProviders: providers.map(provider => provider.id),
+			},
+		);
+		expectAccountState(selector, "Remove one from disabledProviders", { items: [], selected: null });
+	});
+
+	it("suppresses all logout activations when search has no matches or a draft pattern is invalid", () => {
+		const picked: string[] = [];
+		const selector = new OAuthSelectorComponent(
+			"logout",
+			auth,
+			id => picked.push(id),
+			() => {},
+		);
+		expect(sheet(selector.describe(pickerCx)).props.selected).toBe(signedIn);
+		selector.handleInput("/");
+		selector.handleInput("re:^doesnotexist$");
+		selector.handleInput("\r");
+		const noMatches = t("tui.components.list.no_matches");
+		expectAccountState(selector, noMatches, { empty: noMatches, selected: null, order: [] });
+		selector.handleNativeEvent(act("confirm"));
+		selector.handleInput("\x1b");
+		expect(sheet(selector.describe(pickerCx)).props.selected).toBe(signedIn);
+		selector.handleInput("/");
+		selector.handleInput("re:[");
+		expectAccountState(selector, "Invalid regex", { state: "error", selected: null, order: [] });
+		selector.handleNativeEvent(act("confirm"));
+		selector.handleNativeEvent(at("activate", signedIn));
+		selector.handleNativeEvent({ type: "activate", key: "list", item: signedIn });
+		selector.handleInput("\r");
+		expect(picked).toEqual([]);
+		selector.handleNativeEvent(act("clear"));
+		const ready = sheet(selector.describe(pickerCx)).props;
+		expect(ready.state).toBeUndefined();
+		expect(ready.actions?.some(action => action.id === "confirm" && action.danger)).toBe(true);
 	});
 });
 

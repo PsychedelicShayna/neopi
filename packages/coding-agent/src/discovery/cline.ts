@@ -67,8 +67,14 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 		}
 
 		const source = createSourceMeta(PROVIDER_ID, found.path, "project");
-		const rule = discoverRuleFromMarkdown("clinerules.md", content, found.path, source, { ruleName: "clinerules" });
-		if (rule) items.push(rule);
+		try {
+			const rule = discoverRuleFromMarkdown("clinerules.md", content, found.path, source, {
+				ruleName: "clinerules",
+			});
+			if (rule) items.push(rule);
+		} catch (error) {
+			warnings.push(`Failed to parse ${found.path}: ${error}`);
+		}
 	}
 
 	return { items, warnings };

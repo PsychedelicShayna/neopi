@@ -1,10 +1,10 @@
 /**
  * Schema-validated JSON state files for NeoPi operator features (personas,
- * live personas, loadouts, REPL profiles).
+ * loadouts, REPL profiles).
  *
  * Writes are atomic: the previous file is copied to `<path>.bak`, the new
  * state goes to a temp file that is fsynced, renamed over the target, and the
- * directory is fsynced. Reads fall back to the pre-rename `omomp-*` file when
+ * directory is fsynced. Only stores opting into an old name try that file when
  * the `neopi-*` file does not exist yet; a missing file yields the empty state,
  * while an invalid one throws so user state is never silently replaced.
  */
@@ -15,7 +15,7 @@ import { readJsonWithLegacyFile } from "@oh-my-pi/pi-utils/dirs";
 
 export class JsonStateStore<T> {
 	readonly #path: string | (() => string);
-	readonly #legacyFileName: string;
+	readonly #legacyFileName: string | undefined;
 	readonly #validate: (value: unknown) => T;
 	readonly #empty: () => T;
 
@@ -23,7 +23,12 @@ export class JsonStateStore<T> {
 	 * `path` may be a resolver so the default stores follow the active profile's
 	 * agent dir, which can change after startup.
 	 */
-	constructor(path: string | (() => string), legacyFileName: string, validate: (value: unknown) => T, empty: () => T) {
+	constructor(
+		path: string | (() => string),
+		legacyFileName: string | undefined,
+		validate: (value: unknown) => T,
+		empty: () => T,
+	) {
 		this.#path = path;
 		this.#legacyFileName = legacyFileName;
 		this.#validate = validate;
@@ -39,10 +44,28 @@ export class JsonStateStore<T> {
 	}
 
 	async read(): Promise<T> {
+		if (!this.#legacyFileName) return this.peek();
 		try {
 			const target = this.path;
 			const legacy = nodePath.join(nodePath.dirname(target), this.#legacyFileName);
 			return this.#validate(await readJsonWithLegacyFile(target, legacy));
+		} catch (error) {
+			if (isEnoent(error)) return this.#empty();
+			throw error;
+		}
+	}
+
+	/** Inspect state without adopting the legacy filename. Suitable for read-only status surfaces. */
+	async peek(): Promise<T> {
+		const target = this.path;
+		try {
+			return this.#validate(await Bun.file(target).json());
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		if (!this.#legacyFileName) return this.#empty();
+		try {
+			return this.#validate(await Bun.file(nodePath.join(nodePath.dirname(target), this.#legacyFileName)).json());
 		} catch (error) {
 			if (isEnoent(error)) return this.#empty();
 			throw error;

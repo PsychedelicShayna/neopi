@@ -2,7 +2,7 @@ import { register, type UiNumber } from "../config/registry";
 
 function numberUi(label: string, description: string, value: number): UiNumber {
 	return {
-		tab: "memory",
+		tab: "chronicler",
 		group: "Chronicler",
 		label,
 		description,
@@ -25,7 +25,11 @@ export const cfgChroniclerCapturePrefixEntries = register({
 	type: "number",
 	default: 60,
 	validate: integer(1),
-	ui: numberUi("Capture prefix entries", "Maximum unseen transcript entries offered in one capture pass.", 60),
+	ui: numberUi(
+		"Capture prefix entries",
+		"Maximum uncaptured transcript entries per pass, including backlog. The model’s input budget can reduce the batch further.",
+		60,
+	),
 });
 export const cfgChroniclerCaptureBeatListing = register({
 	id: "chronicler.capture.beatListing",
@@ -34,7 +38,7 @@ export const cfgChroniclerCaptureBeatListing = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture beat listing",
-		"Maximum recent committed beats listed in capture context before budget trimming.",
+		"List metadata for up to this many recent records in the initial capture request. The input budget can shorten the list; zero omits it.",
 		200,
 	),
 });
@@ -45,7 +49,7 @@ export const cfgChroniclerCaptureUnseenFlushChars = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture unseen character threshold",
-		"Unseen serialized characters required to capture while the primary agent will continue. Turn-end flushes bypass this threshold.",
+		"During a continuing turn sequence, capture waits for this many uncaptured serialized characters. Flushes at turn end or shutdown can bypass it.",
 		80_000,
 	),
 });
@@ -56,7 +60,7 @@ export const cfgChroniclerCaptureFallbackTokens = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture fallback token budget",
-		"Input token budget when the selected model has no usable context-window size.",
+		"Estimated token budget for the initial capture input when the model has no usable context-window size. It does not cap total tokens spent during a pass.",
 		32_000,
 	),
 });
@@ -72,7 +76,7 @@ export const cfgChroniclerCaptureContextFraction = register({
 	},
 	ui: numberUi(
 		"Capture context fraction",
-		"Fraction of the model context window available to capture input, including retained conversation and tools.",
+		"Share of the known context window used to size the initial capture request, including the system prompt, prior messages, and tool definitions.",
 		0.7,
 	),
 });
@@ -83,7 +87,7 @@ export const cfgChroniclerCaptureAttempts = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture consecutive attempts",
-		"Failed attempts allowed in one capture burst before autonomous recovery takes over.",
+		"How many failed attempts to allow in one burst before autonomous recovery takes over.",
 		3,
 	),
 });
@@ -98,11 +102,11 @@ export const cfgChroniclerCaptureRetryBackoffMs = register({
 		for (const delay of value) integer(1, 2_147_483_647)(delay);
 	},
 	ui: {
-		tab: "memory",
+		tab: "chronicler",
 		group: "Chronicler",
 		label: "Capture retry backoff (ms)",
 		description:
-			"Delays between retries of the same unseen prefix. Later retries reuse the last delay; autonomous recovery starts with the first.",
+			"Millisecond delays between retries of the same entries. The last delay repeats within a burst; background recovery uses the first delay as its base.",
 		editor: "json",
 		ordered: true,
 	},
@@ -114,7 +118,7 @@ export const cfgChroniclerCaptureRecoveryMaxMs = register({
 	validate: integer(1, 2_147_483_647),
 	ui: numberUi(
 		"Capture recovery maximum (ms)",
-		"Upper bound on the delay before autonomous recovery retries.",
+		"Cap the automatic recovery wait between capture bursts, in milliseconds. Retries within a burst use the retry delay list instead.",
 		60_000,
 	),
 });
@@ -123,7 +127,11 @@ export const cfgChroniclerCaptureRecoveryMultiplier = register({
 	type: "number",
 	default: 2,
 	validate: integer(1),
-	ui: numberUi("Capture recovery multiplier", "Multiplier applied to each successive autonomous recovery delay.", 2),
+	ui: numberUi(
+		"Capture recovery multiplier",
+		"Factor by which each background recovery step grows the retry delay, subject to the step and time caps.",
+		2,
+	),
 });
 export const cfgChroniclerCaptureRecoveryExponent = register({
 	id: "chronicler.capture.recoveryExponent",
@@ -132,7 +140,7 @@ export const cfgChroniclerCaptureRecoveryExponent = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture recovery exponent cap",
-		"Maximum number of exponential backoff steps before the delay stops growing.",
+		"Maximum number of times the recovery delay can multiply. The time cap can stop it increasing sooner.",
 		5,
 	),
 });
@@ -143,7 +151,7 @@ export const cfgChroniclerCaptureOwnershipCheckMs = register({
 	validate: integer(1, 2_147_483_647),
 	ui: numberUi(
 		"Capture ownership check (ms)",
-		"Interval between checks that the capture writer still owns its session lease.",
+		"How often, in milliseconds, to check that this process still owns the session’s capture lease. Another writer can take over.",
 		60_000,
 	),
 });
@@ -154,7 +162,7 @@ export const cfgChroniclerCaptureStreamStallMs = register({
 	validate: integer(1, 2_147_483_647),
 	ui: numberUi(
 		"Capture stream stall timeout (ms)",
-		"Abort an attempt after this long without a streamed assistant event.",
+		"Stop a capture attempt if no streamed assistant event arrives for this long, in milliseconds.",
 		3_600_000,
 	),
 });
@@ -165,7 +173,7 @@ export const cfgChroniclerCaptureDeadlineMs = register({
 	validate: integer(1, 2_147_483_647),
 	ui: numberUi(
 		"Capture attempt deadline (ms)",
-		"Hard deadline for one model attempt, independent of stream activity.",
+		"Abort a capture model attempt after this many milliseconds, even while streaming. Each retry gets a fresh deadline; it does not limit the final disk write.",
 		3_900_000,
 	),
 });
@@ -176,7 +184,7 @@ export const cfgChroniclerCaptureDrainMs = register({
 	validate: integer(0, 2_147_483_647),
 	ui: numberUi(
 		"Capture shutdown drain (ms)",
-		"Default time allowed for model work to finish during shutdown.",
+		"Default milliseconds to let capture model work finish on shutdown. At the deadline, model work is cancelled; pending disk writes may finish later.",
 		20_000,
 	),
 });
@@ -187,7 +195,7 @@ export const cfgChroniclerCaptureSettledKeys = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture settled-message history",
-		"Recent persisted-message identities retained to match turn-end persistence rendezvous.",
+		"How many recent message keys to keep when matching the end of a turn to completion of transcript persistence, even if the message was skipped.",
 		32,
 	),
 });
@@ -198,7 +206,7 @@ export const cfgChroniclerCaptureSleepPollMs = register({
 	validate: integer(1, 2_147_483_647),
 	ui: numberUi(
 		"Capture retry cancellation poll (ms)",
-		"Interval for checking whether a settings or session change revoked a retry wait.",
+		"Milliseconds between cancellation checks while waiting to retry within one capture burst, for example after a settings or session change.",
 		50,
 	),
 });
@@ -209,7 +217,7 @@ export const cfgChroniclerCaptureMaterialCriteria = register({
 	validate: integer(1, 3),
 	ui: numberUi(
 		"Capture material criteria",
-		"How many of the three material-worth-preserving criteria a beat should satisfy.",
+		"Ask the model to meet at least this many tests: add meaningful material, explain what mattered, or fill a gap that the transcript alone would leave.",
 		2,
 	),
 });
@@ -220,7 +228,7 @@ export const cfgChroniclerCaptureMinWords = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture target minimum words",
-		"Suggested lower beat word target. Meaningful shorter material is still preserved.",
+		"Suggested minimum words per record. Short but meaningful material may still be saved.",
 		150,
 	),
 });
@@ -229,17 +237,22 @@ export const cfgChroniclerCaptureMaxWords = register({
 	type: "number",
 	default: 1_200,
 	validate: integer(1),
-	ui: numberUi("Capture target maximum words", "Suggested upper beat word target, not a truncation limit.", 1_200),
+	ui: numberUi(
+		"Capture target maximum words",
+		"Suggested maximum words per record. Longer records are not cut off.",
+		1_200,
+	),
 });
 export const cfgChroniclerCaptureIncludeThinking = register({
 	id: "chronicler.capture.includeThinking",
 	type: "boolean",
 	default: true,
 	ui: {
-		tab: "memory",
+		tab: "chronicler",
 		group: "Chronicler",
 		label: "Capture thinking blocks",
-		description: "Include available assistant thinking blocks in the transcript evidence sent to the Chronicler.",
+		description:
+			"Off leaves readable assistant reasoning out of new capture excerpts. It does not erase saved data or stop other transcript content from reaching the capture model.",
 	},
 });
 export const cfgChroniclerCaptureCarryChars = register({
@@ -249,7 +262,7 @@ export const cfgChroniclerCaptureCarryChars = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture carry characters",
-		"Maximum pending-context characters accepted when finishing a pass. Zero disables nonempty carry.",
+		"Limit new pending context saved in capture checkpoints. Zero rejects new carry but does not delete old checkpoints or stop eligible carry from being reused.",
 		8_000,
 	),
 });
@@ -260,7 +273,7 @@ export const cfgChroniclerCaptureReadPageSize = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture read default page size",
-		"Default committed-beat metadata rows per read_chronicle call, bounded by the maximum page size.",
+		"Default number of saved record metadata rows per read_chronicle call, up to the page limit.",
 		50,
 	),
 });
@@ -271,7 +284,7 @@ export const cfgChroniclerCaptureReadPageMax = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture read maximum page size",
-		"Maximum committed-beat metadata rows accepted in one read_chronicle call.",
+		"Maximum saved record metadata rows accepted per read_chronicle call.",
 		100,
 	),
 });
@@ -282,7 +295,7 @@ export const cfgChroniclerCaptureReadTitleChars = register({
 	validate: integer(1),
 	ui: numberUi(
 		"Capture read title characters",
-		"Maximum title characters in read_chronicle metadata pages, including the truncation marker.",
+		"Maximum title characters in read_chronicle metadata pages, including the truncation mark.",
 		240,
 	),
 });
@@ -293,7 +306,7 @@ export const cfgChroniclerCaptureIndexSourceIds = register({
 	validate: integer(0),
 	ui: numberUi(
 		"Capture index source IDs",
-		"Maximum source entry IDs shown for each beat in the generated session index.",
+		"How many source transcript entry IDs to list beside each record in the generated session index.",
 		6,
 	),
 });
@@ -303,8 +316,8 @@ export const cfgChroniclerCaptureLeaseRetries = register({
 	default: 1,
 	validate: integer(0),
 	ui: numberUi(
-		"Capture lease acquisition retries",
-		"Retries used when acquiring the session writer lease before reporting contention.",
+		"Capture lease acquisition attempts",
+		"Total attempts to acquire the session’s capture lease, including the first try. Use at least 1: zero makes lock acquisition fail.",
 		1,
 	),
 });

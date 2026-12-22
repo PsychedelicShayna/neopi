@@ -26,9 +26,11 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import type { Api, Effort, KnownProvider, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { bundledCatalogAxisProviders } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
@@ -62,7 +64,9 @@ import { compileSelectorRegex, isGlobSelectorPattern, isRegexSelectorPattern } f
 import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
+import { isModelVariantId } from "./model-variant-settings";
 import { cfgRetryFallbackChains } from "../session/settings";
+import { boundedEditDistance } from "../utils/string-distance";
 
 function isKnownProvider(provider: string): provider is KnownProvider {
 	return provider in DEFAULT_MODEL_PER_PROVIDER;
@@ -385,7 +389,7 @@ type ModelsWithProviderIndex = readonly Model<Api>[] & {
  * `gpt-4-1`). Only digit-bounded dots are separators; anything else stays
  * verbatim so unrelated punctuation never coalesces.
  */
-function revisionSpellingKey(id: string): string {
+export function revisionSpellingKey(id: string): string {
 	return id.toLowerCase().replace(/(?<=\d)\.(?=\d)/g, "-");
 }
 
@@ -440,8 +444,11 @@ function getProviderSpellingIndex(availableModels: readonly Model<Api>[]): Map<s
 }
 
 const kProviderWireRouteIndex = Symbol("model-resolver.wireRouteIndex");
+const kProviderRevisionIndex = Symbol("model-resolver.providerRevisionIndex");
 type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
 	[kProviderWireRouteIndex]?: Map<string, Model<Api> | null>;
+	/** Lowercased provider → lowercased base id → first row declaring that revision suffix. */
+	[kProviderRevisionIndex]?: Map<string, Map<string, Model<Api>>>;
 };
 
 /**
@@ -458,6 +465,7 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 	if (cached) return cached;
 	const index = new Map<string, Model<Api> | null>();
 	for (const m of availableModels) {
+		if (m.variant) continue; // Upstream wire ids still select the ordinary base model.
 		const routing = m.thinking?.effortRouting;
 		if (routing === undefined) continue;
 		const providerKey = m.provider.toLowerCase();
@@ -474,6 +482,40 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 		}
 	}
 	tagged[kProviderWireRouteIndex] = index;
+	return index;
+}
+
+/**
+ * Reverse index for catalog-declared revision suffixes (e.g. Vertex
+ * `claude-opus-4-8@default` matched by `claude-opus-4-8`): lowercased base id →
+ * first matching row of `provider`, built on the provider's first lookup.
+ * Only rows whose policy provider a suffix rule names resolve catalog policy,
+ * so the build is one scan like the per-miss scan it replaces, and repeated
+ * misses (discovery merges) cost one map read.
+ */
+function getProviderRevisionIndex(availableModels: readonly Model<Api>[], provider: string): Map<string, Model<Api>> {
+	const tagged = availableModels as ModelsWithWireRouteIndex;
+	let byProvider = tagged[kProviderRevisionIndex];
+	if (!byProvider) {
+		byProvider = new Map();
+		tagged[kProviderRevisionIndex] = byProvider;
+	}
+	let index = byProvider.get(provider);
+	if (index) return index;
+	index = new Map();
+	const suffixProviders = bundledCatalogAxisProviders("selectorRevisionSuffix");
+	for (const model of availableModels) {
+		if (suffixProviders !== null && !suffixProviders.has(model.providerType ?? model.provider)) continue;
+		if (model.provider.toLowerCase() !== provider) continue;
+		const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
+		if (typeof suffix !== "string") continue;
+		const modelIdLower = model.id.toLowerCase();
+		const suffixLower = suffix.toLowerCase();
+		if (!modelIdLower.endsWith(suffixLower)) continue;
+		const baseId = modelIdLower.slice(0, modelIdLower.length - suffixLower.length);
+		if (!index.has(baseId)) index.set(baseId, model);
+	}
+	byProvider.set(provider, index);
 	return index;
 }
 
@@ -501,6 +543,12 @@ export function resolveProviderModelReference(
 	}
 	if (exact !== undefined) {
 		return exact;
+	}
+
+	// A user variant's generated id never changes, even if its base moves to
+	// a new provider. Older qualified assignments continue to name that variant.
+	if (isModelVariantId(normalizedModelId)) {
+		return availableModels.find(model => model.variant && model.id.toLowerCase() === normalizedModelId);
 	}
 
 	// Retired effort-tier variant ids resolve to their collapsed logical
@@ -546,11 +594,7 @@ export function resolveProviderModelReference(
 	// Revision-pinned ids (Vertex `claude-opus-4-8@default`) are also named without
 	// the revision the catalog declares for them (`selector-revision-suffix`).
 	if (!normalizedModelId.includes("@")) {
-		const revisioned = availableModels.find(model => {
-			if (model.provider.toLowerCase() !== normalizedProvider) return false;
-			const suffix = resolveCatalogPolicy(model).selectorRevisionSuffix;
-			return typeof suffix === "string" && model.id.toLowerCase() === `${normalizedModelId}${suffix.toLowerCase()}`;
-		});
+		const revisioned = getProviderRevisionIndex(availableModels, normalizedProvider).get(normalizedModelId);
 		if (revisioned) return revisioned;
 	}
 
@@ -587,7 +631,8 @@ export interface ModelMatchPreferences {
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
-type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>;
+type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
+	Partial<Pick<ModelRegistry, "hasProvider" | "hasNativeProxyDiscovery">>;
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
@@ -846,6 +891,8 @@ function matchModel(
 		}
 		return undefined;
 	}
+	const variants = availableModels.filter(model => model.variant && model.name.toLowerCase() === lowerPattern);
+	if (variants.length > 0) return pickPreferredModel(variants, context);
 
 	const bedrockInferenceProfile = resolveBedrockInferenceProfileModelId(modelPattern, availableModels);
 	if (bedrockInferenceProfile) {
@@ -929,8 +976,8 @@ function matchModel(
 
 /**
  * The not-found hint for a `provider/id` selector: ` Did you mean a, b, c?` naming up
- * to three ids of that provider that fuzzy-match the id (thinking suffix ignored),
- * or `""` when the selector names no known provider or nothing is close.
+ * to three ids of that provider (thinking suffix ignored), or `""` when the
+ * provider is unknown or nothing is close.
  * Provider-qualified selectors never resolve to these; they only feed the message.
  */
 export function providerModelHint(selector: string, models: readonly Model<Api>[]): string {
@@ -938,14 +985,25 @@ export function providerModelHint(selector: string, models: readonly Model<Api>[
 	if (slashIndex === -1) return "";
 	const lowerProvider = selector.slice(0, slashIndex).toLowerCase();
 	const modelId = splitThinkingSuffix(selector.slice(slashIndex + 1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
-	const nearMatches = models
-		.filter(model => model.provider.toLowerCase() === lowerProvider)
+	const candidates = models.filter(model => model.provider.toLowerCase() === lowerProvider);
+	const nearMatches = candidates
 		.map(model => ({ model, match: fuzzyMatch(modelId, model.id) }))
 		.filter(entry => entry.match.matches)
 		.sort((a, b) => a.match.score - b.match.score)
 		.slice(0, 3)
 		.map(entry => formatModelString(entry.model));
-	return nearMatches.length > 0 ? ` Did you mean ${nearMatches.join(", ")}?` : "";
+	if (nearMatches.length > 0) return ` Did you mean ${nearMatches.join(", ")}?`;
+
+	// Search matching treats separators as component boundaries. A typo
+	// inside a component should still get a hint, never a resolved model.
+	const typoMatches: string[] = [];
+	const lowerId = modelId.toLowerCase();
+	for (const model of candidates) {
+		if (boundedEditDistance(lowerId, model.id.toLowerCase(), 1) > 1) continue;
+		typoMatches.push(formatModelString(model));
+		if (typoMatches.length === 3) break;
+	}
+	return typoMatches.length > 0 ? ` Did you mean ${typoMatches.join(", ")}?` : "";
 }
 
 /**
@@ -1222,7 +1280,6 @@ const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, string>> = {
 	chronicler: "slow",
 	"chronicler-summary": "slow",
 	"chronicler-recall": "slow",
-	classifier: "slow",
 	prose: "smol",
 	memory: "smol",
 	tiny: "smol",
@@ -1239,7 +1296,6 @@ interface ConfiguredRoleFallback {
 const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ConfiguredRoleFallback>> = {
 	advisor: { role: "slow", configuredOnly: true },
 	"agent-author": { role: "default", configuredOnly: false },
-	classifier: { role: "slow", configuredOnly: true },
 	memory: { role: "tiny", configuredOnly: false },
 	// Summaries follow capture; recall follows summaries unless independently configured.
 	"chronicler-summary": { role: "chronicler", configuredOnly: false },
@@ -1516,7 +1572,10 @@ export function resolveAgentAdvisorSelection(
 	if (override) {
 		const lowered = override.toLowerCase();
 		if (lowered === "off" || lowered === "false") return undefined;
-		if (lowered === "on" || lowered === "true") return typeof options.agentAdvisor === "object" ? { definition: options.agentAdvisor } : { model: agentPattern };
+		if (lowered === "on" || lowered === "true")
+			return typeof options.agentAdvisor === "object"
+				? { definition: options.agentAdvisor }
+				: { model: agentPattern };
 		return { model: override };
 	}
 	if (options.agentAdvisor === true) return {};
@@ -1547,10 +1606,42 @@ export interface ResolvedModelRoleValue {
 	warning: string | undefined;
 }
 
+/** Reserve known provider namespaces and bind qualified patterns before consulting a restricted pool. */
+function matchCatalogQualifiedRolePattern(
+	pattern: string,
+	available: Model<Api>[],
+	preferences: ModelMatchPreferences | undefined,
+	providerCatalog: (provider: string) => Model<Api>[],
+): ParsedModelResult | undefined {
+	const slash = pattern.indexOf("/");
+	if (slash <= 0 || isRegexSelectorPattern(pattern) || isGlobSelectorPattern(pattern)) return undefined;
+	const provider = pattern.slice(0, slash).toLowerCase();
+	const catalog = providerCatalog(provider);
+	// An empty discovery catalog still owns its namespace. Only an unknown prefix may be a raw id.
+	if (catalog.length === 0 && !providerEntry(provider) && !preferences?.isKnownProvider?.(provider)) return undefined;
+	if (catalog.length > 0) {
+		const intended = parseModelPattern(pattern, catalog, preferences).model;
+		if (intended) {
+			// Reparse within the provider to retain its wire aliases and gateway routes.
+			const sameProvider = available.filter(model => model.provider.toLowerCase() === provider);
+			const resolved = parseModelPattern(pattern, sameProvider, preferences);
+			if (resolved.model && formatModelStringWithRouting(resolved.model) === formatModelStringWithRouting(intended))
+				return resolved;
+		}
+	}
+	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
+}
+
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: {
+		settings?: Settings;
+		roleLookup?: ModelRoleLookup;
+		matchPreferences?: ModelMatchPreferences;
+		/** Unfiltered per-provider catalog, when qualified references must bind before eligibility. */
+		providerCatalog?: (provider: string) => Model<Api>[];
+	},
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1573,7 +1664,19 @@ export function resolveModelRoleValue(
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
-		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
+		if (/^(?:@|pi\/)classifier(?::|$)/.test(effectivePattern)) {
+			warning ??= "Unknown model role: classifier. Use @judge instead.";
+			continue;
+		}
+		const qualified = options?.providerCatalog
+			? matchCatalogQualifiedRolePattern(
+					effectivePattern,
+					availableModels,
+					matchPreferences,
+					options.providerCatalog,
+				)
+			: undefined;
+		const resolved = qualified ?? matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
 			return {
 				model: resolved.model,
@@ -1906,7 +2009,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean },
+	options?: { exactOnly?: boolean; allowedProvider?: string | null },
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -1917,11 +2020,21 @@ export async function resolveModelOverrideWithAuthFallback(
 }> {
 	const disabledProviders = disabledProviderIds(settings);
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0) {
-		const enabledModels = modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider));
+	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
+		const enabledModels = modelRegistry
+			.getAvailable()
+			.filter(
+				model =>
+					!disabledProviders.has(model.provider) &&
+					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
+			);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
+		if (fallback.model) return { ...fallback, authFallbackUsed: true };
+	}
 	if (!primary.model || !parentActiveModelPattern) {
 		return { ...primary, authFallbackUsed: false };
 	}
@@ -2026,18 +2139,6 @@ export function resolveChronicleRecallRoleSelection(
 	availableModels: Model<Api>[],
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveModelRoleValue(formatModelRoleAlias("chronicler-recall"), availableModels, {
-		settings,
-		matchPreferences: getModelMatchPreferences(settings),
-	});
-	return resolved.model ? { model: resolved.model, thinkingLevel: resolved.thinkingLevel } : undefined;
-}
-
-/** Resolve the classifier role through the slow priority chain when unset. */
-export function resolveClassifierRoleSelection(
-	settings: Settings,
-	availableModels: Model<Api>[],
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
-	const resolved = resolveModelRoleValue(formatModelRoleAlias("classifier"), availableModels, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
 	});
@@ -2311,7 +2412,9 @@ function findExactCliModel(
 	// (isProviderLockedCrossMatch); it stays provider-locked and fails instead.
 	const lower = selector.toLowerCase();
 	const isFlatMatch = (model: Model<Api>) =>
-		model.id.toLowerCase() === lower || formatModelString(model).toLowerCase() === lower;
+		model.id.toLowerCase() === lower ||
+		formatModelString(model).toLowerCase() === lower ||
+		(model.variant !== undefined && model.name.toLowerCase() === lower);
 	const preferred = availableModels.filter(m => isFlatMatch(m) && !isProviderLockedCrossMatch(selector, m));
 	if (preferred.length > 0) return pickPreferredModel(preferred, buildPreferenceContext(availableModels, preferences));
 	// The unauthenticated catalog fallback is a weak match: a bare id like
@@ -2344,6 +2447,8 @@ export interface ResolveCliModelResult {
 	 * instead of deferring it to a later resolution pass.
 	 */
 	disabledProvider?: string;
+	/** An explicit native selector must be resolved only against its gateway's grant list. */
+	nativeProxy?: boolean;
 }
 
 /** Inputs accepted by {@link resolveCliModel}. */
@@ -2387,6 +2492,37 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		return { model: undefined, selector: undefined, warning: undefined, error: undefined };
 	}
 
+	const trimmed = cliModel.trim();
+	const nativePrefix = `${NATIVE_PROXY_PROVIDER_ID}/`;
+	const hasNativePrefix = trimmed.toLowerCase().startsWith(nativePrefix);
+	if (
+		modelRegistry.hasNativeProxyDiscovery?.() &&
+		(cliProvider ? cliProvider.trim().toLowerCase() === NATIVE_PROXY_PROVIDER_ID : hasNativePrefix)
+	) {
+		if (disabledProviderIds(settings).has(NATIVE_PROXY_PROVIDER_ID)) {
+			return {
+				model: undefined,
+				warning: undefined,
+				error: `Provider "${NATIVE_PROXY_PROVIDER_ID}" is disabled.`,
+				disabledProvider: NATIVE_PROXY_PROVIDER_ID,
+			};
+		}
+		const id = hasNativePrefix ? trimmed.slice(nativePrefix.length) : trimmed;
+		const rows = modelRegistry
+			.getAll()
+			.filter(row => row.provider === NATIVE_PROXY_PROVIDER_ID && row.gatewayModelId);
+		const exact = resolveProviderModelReference(NATIVE_PROXY_PROVIDER_ID, id, rows);
+		const { base, level } = splitThinkingSuffix(id, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		const model = exact ?? (level ? resolveProviderModelReference(NATIVE_PROXY_PROVIDER_ID, base, rows) : undefined);
+		return {
+			nativeProxy: true,
+			model,
+			selector: model && formatModelString(model),
+			thinkingLevel: exact ? undefined : level,
+			warning: undefined,
+			error: model ? undefined : `Model "${nativePrefix}${id}" is not granted by the configured NeoPi gateway.`,
+		};
+	}
 	const scoped = { ...options, cliModel };
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),

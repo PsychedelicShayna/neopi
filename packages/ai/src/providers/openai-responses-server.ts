@@ -17,17 +17,20 @@ import {
 	openAIErrorResponse,
 	resolvePromptCacheKey,
 } from "../auth-gateway/http";
+import { publicStopDetails, safetyStop, terminalRefusalText } from "../utils/provider-stop-details";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
 	AssistantMessage,
 	AssistantMessageEventStream,
+	AssistantMessagePhase,
 	ComputerAction,
 	ComputerSafetyCheck,
 	ComputerScreenshotRef,
 	Context,
 	ImageContent,
 	Message,
+	RefusalTextPart,
 	TextContent,
 	ThinkingContent,
 	Tool,
@@ -49,7 +52,12 @@ import {
 	type OpenAIResponsesTool,
 	openaiResponsesRequestSchema,
 } from "./openai-responses-server-schema";
-import { coerceNullMessageContentInPlace, encodeTextSignatureV1, parseTextSignature } from "./openai-shared";
+import {
+	coerceNullMessageContentInPlace,
+	encodeTextSignatureV1,
+	parseAssistantMessagePhase,
+	parseTextSignature,
+} from "./openai-shared";
 
 export type { ParsedRequest };
 
@@ -97,11 +105,11 @@ function asString(v: unknown): string | undefined {
 	return typeof v === "string" ? v : undefined;
 }
 
-type AssistantItemPhase = "commentary" | "final_answer";
+type AssistantItemPhase = AssistantMessagePhase;
 type MessageSignature = { id: string; phase?: AssistantItemPhase };
 
 function parseAssistantItemPhase(value: unknown): AssistantItemPhase | undefined {
-	return value === "commentary" || value === "final_answer" ? value : undefined;
+	return parseAssistantMessagePhase(value);
 }
 
 function messageTextSignature(id: unknown, phase: unknown): string | undefined {
@@ -187,17 +195,21 @@ function outputTextOf(
 		textSignature ? { type: "text", text, textSignature } : { type: "text", text };
 	if (typeof blocks === "string") return blocks.length > 0 ? [textContent(blocks)] : [];
 	if (!blocks) return [];
-	const parts: string[] = [];
+	const parts: RefusalTextPart[] = [];
+	let text = "";
+	let hasRefusal = false;
 	for (const raw of blocks) {
 		const block = raw as OutputBlockUnion;
 		if (block.type === "output_text" || block.type === "text") {
-			parts.push(block.text);
+			parts.push({ type: "output_text", text: block.text, annotations: [] });
+			text += block.text;
 		} else if (block.type === "refusal") {
-			// Preserve the refusal reason so history replay still carries it.
-			parts.push(`[refusal: ${block.refusal}]`);
+			parts.push({ type: "refusal", refusal: block.refusal });
+			text += block.refusal;
+			hasRefusal = true;
 		}
 	}
-	const text = parts.join("");
+	if (hasRefusal) return [{ ...textContent(text), refusalParts: parts }];
 	return text.length > 0 ? [textContent(text)] : [];
 }
 
@@ -347,8 +359,8 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 // ─── parseRequest ───────────────────────────────────────────────────────────
 
 export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
-	// Header capture is centralized in `auth-gateway/server.ts` (the
-	// allow-listed set lands on `options.headers` automatically). We also
+	// The gateway forwards allow-listed request headers itself, for the gateway
+	// token only (`applyCallerTrust` in `auth-gateway/caller-options.ts`). We
 	// consult `headers` here to populate `options.promptCacheKey` when the
 	// client signals a cache identity outside the body — see the
 	// `resolvePromptCacheKey` call further down.
@@ -358,6 +370,11 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	const data = openaiResponsesRequestSchema(body);
 	if (data instanceof type.errors) {
 		throw new AIError.ValidationError(`openai-responses: ${data.summary}`);
+	}
+	if (data.previous_response_id != null || data.store === true) {
+		throw new AIError.ValidationError(
+			"openai-responses: the gateway does not store responses; omit previous_response_id, use store=false, and send full context",
+		);
 	}
 
 	const now = Date.now();
@@ -616,11 +633,8 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (Array.isArray(data.include)) options.include = data.include.filter(isOpenAIResponseInclude);
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
-	if (data.previous_response_id !== undefined) options.previousResponseId = data.previous_response_id;
 	if (data.user !== undefined) options.user = data.user;
 	if (isRecord(data.metadata)) options.metadata = data.metadata;
-	// `store` is a stateful-storage hint that NeoPi's gateway doesn't honour;
-	// silently accepted by the schema. No typed slot — drop.
 
 	return {
 		modelId: data.model,
@@ -658,7 +672,7 @@ type MessageOutputItem = {
 	id: string;
 	role: "assistant";
 	status: "completed";
-	content: Array<{ type: "output_text"; text: string; annotations: never[] }>;
+	content: RefusalTextPart[];
 	phase?: AssistantItemPhase;
 };
 
@@ -701,13 +715,39 @@ type OutputItem =
 type ResponseStatus = "completed" | "in_progress" | "failed" | "incomplete";
 
 function responseStatusForStopReason(message: AssistantMessage): ResponseStatus {
+	const blocked = safetyStop(message);
+	if (blocked === "content_filter") return "incomplete";
+	if (blocked) return "completed";
 	if (message.stopReason === "length") return "incomplete";
 	if (message.stopReason === "error" || message.stopReason === "aborted") return "failed";
 	return "completed";
 }
 
-function incompleteDetailsForStatus(status: ResponseStatus): { reason: "max_output_tokens" } | null {
-	return status === "incomplete" ? { reason: "max_output_tokens" } : null;
+function incompleteDetailsForStatus(
+	status: ResponseStatus,
+	message?: AssistantMessage,
+): { reason: "max_output_tokens" | "content_filter" } | null {
+	return status === "incomplete"
+		? { reason: message && safetyStop(message) === "content_filter" ? "content_filter" : "max_output_tokens" }
+		: null;
+}
+
+function terminalExtensions(message: AssistantMessage): Record<string, unknown> {
+	const details = safetyStop(message) ? publicStopDetails(message) : undefined;
+	return {
+		...(details ? { stop_details: details } : {}),
+		...(message.stopSequence !== undefined ? { stop_sequence: message.stopSequence } : {}),
+	};
+}
+
+function refusalOutputItem(text: string): MessageOutputItem {
+	return {
+		type: "message",
+		id: makeMsgId(),
+		role: "assistant",
+		status: "completed",
+		content: [{ type: "refusal", refusal: text }],
+	};
 }
 
 function buildReasoningItem(part: ThinkingContent): ReasoningOutputItem {
@@ -720,7 +760,7 @@ function buildReasoningItem(part: ThinkingContent): ReasoningOutputItem {
 				// Preserve any extra fields (encrypted_content, …) the original carried,
 				// but normalize the summary into the canonical `{type, text}[]` shape.
 				const merged: Record<string, unknown> = { ...sigParsed, type: "reasoning", id };
-				merged.summary = [{ type: "summary_text", text: part.thinking }];
+				merged.summary = part.thinking ? [{ type: "summary_text", text: part.thinking }] : [];
 				// `content[]` is the encrypted/raw side-channel; leave whatever was
 				// already there. If absent, omit — real OpenAI only emits `content[]`
 				// when `include=['reasoning.encrypted_content']` is set.
@@ -768,7 +808,7 @@ function wireCallId(id: string): string {
  * Walk the assistant content array and group consecutive TextContent into a
  * single message item; each ThinkingContent / ToolCall is its own item.
  */
-function buildOutputItems(message: AssistantMessage): OutputItem[] {
+function buildOutputItems(message: AssistantMessage, terminalRefusal?: MessageOutputItem): OutputItem[] {
 	const out: OutputItem[] = [];
 	let pendingMessage: MessageOutputItem | null = null;
 	let pendingMessageSignature: { id: string; phase?: AssistantItemPhase } | undefined;
@@ -798,7 +838,11 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 				};
 				pendingMessageSignature = signature;
 			}
-			pendingMessage.content.push({ type: "output_text", text: part.text, annotations: [] });
+			if (part.refusalParts) {
+				for (const nativePart of part.refusalParts) pendingMessage.content.push(nativePart);
+			} else {
+				pendingMessage.content.push({ type: "output_text", text: part.text, annotations: [] });
+			}
 		} else if (part.type === "thinking") {
 			flushMessage();
 			out.push(buildReasoningItem(part));
@@ -842,6 +886,11 @@ function buildOutputItems(message: AssistantMessage): OutputItem[] {
 		// RedactedThinking / Image are silently dropped — no direct Responses wire representation.
 	}
 	flushMessage();
+	if (terminalRefusal) out.push(terminalRefusal);
+	else {
+		const refusal = terminalRefusalText(message);
+		if (refusal !== undefined) out.push(refusalOutputItem(refusal));
+	}
 	return out;
 }
 
@@ -873,7 +922,8 @@ function buildResponseEnvelope(
 		model: requestedModelId,
 		output: items,
 		usage,
-		incomplete_details: incompleteDetailsForStatus(status),
+		incomplete_details: incompleteDetailsForStatus(status, message),
+		...terminalExtensions(message),
 		...(status === "failed" ? { error: { message: message.errorMessage ?? "response failed" } } : {}),
 	};
 }
@@ -900,7 +950,8 @@ interface OpenMessage {
 	outputIndex: number;
 	contentIndex: number;
 	currentPartText: string;
-	content: Array<{ type: "output_text"; text: string; annotations: never[] }>;
+	currentPartKind?: RefusalTextPart["type"];
+	content: RefusalTextPart[];
 	signature?: MessageSignature;
 }
 interface OpenReasoning {
@@ -967,6 +1018,7 @@ export function encodeStream(
 			const state: { open: OpenItem | null } = { open: null };
 			const openToolCalls = new Map<number, OpenFunctionCall | OpenComputerCall>();
 			const openItemsByContentIndex = new Map<number, OpenItem>();
+			const textPartStarts = new Map<number, number>();
 			const finishedItems: OutputItem[] = [];
 			const allocateOutputIndex = (): number => outputIndex++;
 			const removeOpenItem = (item: OpenItem): void => {
@@ -996,7 +1048,7 @@ export function encodeStream(
 					id: itemId,
 					status: "in_progress" as const,
 					role: "assistant" as const,
-					content: [] as Array<{ type: "output_text"; text: string; annotations: never[] }>,
+					content: [] as RefusalTextPart[],
 					...(signature?.phase ? { phase: signature.phase } : {}),
 				};
 				emit("response.output_item.added", { output_index: itemOutputIndex, item });
@@ -1012,6 +1064,30 @@ export function encodeStream(
 				state.open = next;
 				openItemsByContentIndex.set(sourceContentIndex, next);
 				return next;
+			};
+
+			const partScope = (item: OpenMessage) => ({
+				item_id: item.itemId,
+				output_index: item.outputIndex,
+				content_index: item.contentIndex,
+			});
+			const textPart = (kind: RefusalTextPart["type"], text: string): RefusalTextPart =>
+				kind === "refusal" ? { type: "refusal", refusal: text } : { type: "output_text", text, annotations: [] };
+			const startTextPart = (item: OpenMessage, kind: RefusalTextPart["type"]): void => {
+				item.currentPartKind = kind;
+				emit("response.content_part.added", { ...partScope(item), part: textPart(kind, "") });
+			};
+			const endTextPart = (item: OpenMessage, part: RefusalTextPart): void => {
+				if (part.type === "refusal") {
+					emit("response.refusal.done", { ...partScope(item), refusal: part.refusal });
+				} else {
+					emit("response.output_text.done", { ...partScope(item), text: part.text, logprobs: [] });
+				}
+				item.content.push(part);
+				emit("response.content_part.done", { ...partScope(item), part });
+				item.contentIndex += 1;
+				item.currentPartText = "";
+				item.currentPartKind = undefined;
 			};
 
 			const openReasoning = (partial: AssistantMessage, contentIndex: number): OpenReasoning => {
@@ -1178,9 +1254,11 @@ export function encodeStream(
 				if (state.open === call) state.open = null;
 			};
 
-			const closeOpen = (target: OpenItem | null = state.open): void => {
+			const closeOpen = (target: OpenItem | null = state.open, reasoning?: ThinkingContent): void => {
 				if (!target) return;
 				if (target.kind === "message") {
+					if (target.currentPartKind)
+						endTextPart(target, textPart(target.currentPartKind, target.currentPartText));
 					const item = {
 						type: "message" as const,
 						id: target.itemId,
@@ -1194,8 +1272,11 @@ export function encodeStream(
 					removeOpenItem(target);
 					if (state.open === target) state.open = null;
 				} else if (target.kind === "reasoning") {
-					const summary = [{ type: "summary_text" as const, text: target.reasoningText ?? "" }];
-					const item = { type: "reasoning" as const, id: target.itemId, summary };
+					const item = buildReasoningItem(
+						reasoning?.type === "thinking"
+							? { ...reasoning, itemId: target.itemId }
+							: { type: "thinking", thinking: target.reasoningText, itemId: target.itemId },
+					);
 					emit("response.output_item.done", { output_index: target.outputIndex, item });
 					finishedItems.push(item);
 					removeOpenItem(target);
@@ -1236,6 +1317,7 @@ export function encodeStream(
 							emit("response.in_progress", { response: responseSnapshot("in_progress", []) });
 							break;
 						}
+						// Each canonical block owns a slice of the wire message, not index zero.
 						case "text_start": {
 							let cur: OpenMessage;
 							const textBlock = ev.partial.content[ev.contentIndex];
@@ -1258,53 +1340,55 @@ export function encodeStream(
 							} else {
 								cur = openMessage(signature, ev.contentIndex);
 							}
-							const contentPart = { type: "output_text", text: "", annotations: [] as never[] };
-							emit("response.content_part.added", {
-								item_id: cur.itemId,
-								output_index: cur.outputIndex,
-								content_index: cur.contentIndex,
-								part: contentPart,
-							});
+							textPartStarts.set(ev.contentIndex, cur.contentIndex);
+							// Refusal identity may only be known when the first delta arrives.
 							break;
 						}
 						case "text_delta": {
-							const item = openItemForContentIndex(ev.contentIndex);
-							if (item?.kind !== "message") break;
-							const cur = item;
+							const cur = openItemForContentIndex(ev.contentIndex);
+							if (cur?.kind !== "message") break;
+							const kind = ev.refusal ? "refusal" : "output_text";
+							if (cur.currentPartKind && cur.currentPartKind !== kind) {
+								endTextPart(cur, textPart(cur.currentPartKind, cur.currentPartText));
+							}
+							if (!cur.currentPartKind) startTextPart(cur, kind);
 							cur.currentPartText += ev.delta;
-							emit("response.output_text.delta", {
-								item_id: cur.itemId,
-								output_index: cur.outputIndex,
-								content_index: cur.contentIndex,
+							emit(ev.refusal ? "response.refusal.delta" : "response.output_text.delta", {
+								...partScope(cur),
 								delta: ev.delta,
-								logprobs: [],
+								...(ev.refusal ? {} : { logprobs: [] }),
 							});
-							// TODO: when pi-ai surfaces output_text annotations
-							// (web_search citations, …), emit
-							// `response.output_text.annotation.added` here.
 							break;
 						}
 						case "text_end": {
-							const item = openItemForContentIndex(ev.contentIndex);
+							const block = ev.partial.content[ev.contentIndex];
+							const nativeParts = block?.type === "text" ? block.refusalParts : undefined;
+							const item =
+								openItemForContentIndex(ev.contentIndex) ??
+								(nativeParts
+									? openMessage(
+											parseTextSignature(block?.type === "text" ? block.textSignature : undefined),
+											ev.contentIndex,
+										)
+									: null);
 							if (item?.kind !== "message") break;
-							const cur = item;
-							const text = ev.content ?? cur.currentPartText;
-							emit("response.output_text.done", {
-								item_id: cur.itemId,
-								output_index: cur.outputIndex,
-								content_index: cur.contentIndex,
-								text,
-								logprobs: [],
-							});
-							cur.content.push({ type: "output_text", text, annotations: [] });
-							emit("response.content_part.done", {
-								item_id: cur.itemId,
-								output_index: cur.outputIndex,
-								content_index: cur.contentIndex,
-								part: { type: "output_text", text, annotations: [] },
-							});
-							cur.contentIndex += 1;
-							cur.currentPartText = "";
+							if (!nativeParts) {
+								if (!item.currentPartKind) startTextPart(item, "output_text");
+								endTextPart(item, textPart("output_text", ev.content));
+								break;
+							}
+							// The snapshot can carry refusal text that never arrived as deltas.
+							const offset = textPartStarts.get(ev.contentIndex) ?? item.contentIndex;
+							const alreadyEmitted = item.contentIndex - offset;
+							for (let index = 0; index < nativeParts.length; index++) {
+								const part = nativeParts[index];
+								if (index < alreadyEmitted) {
+									item.content[offset + index] = part;
+									continue;
+								}
+								if (!item.currentPartKind) startTextPart(item, part.type);
+								endTextPart(item, part);
+							}
 							break;
 						}
 						case "thinking_start": {
@@ -1342,7 +1426,8 @@ export function encodeStream(
 								summary_index: 0,
 								part: { type: "summary_text", text },
 							});
-							closeOpen(cur);
+							const block = ev.partial.content[ev.contentIndex];
+							closeOpen(cur, block?.type === "thinking" ? block : undefined);
 							break;
 						}
 						case "toolcall_start": {
@@ -1422,7 +1507,8 @@ export function encodeStream(
 							break;
 						}
 						case "error": {
-							failureMessage = ev.error;
+							if (safetyStop(ev.error)) finalMessage = ev.error;
+							else failureMessage = ev.error;
 							break;
 						}
 					}
@@ -1452,7 +1538,17 @@ export function encodeStream(
 
 				// Build the canonical output from the final message so non-streaming
 				// readers see the exact same shape they'd get from encodeResponse().
-				const items = message ? buildOutputItems(message) : finishedItems;
+				const refusal = message && terminalRefusalText(message);
+				let terminalRefusal: MessageOutputItem | undefined;
+				if (typeof refusal === "string") {
+					const item = openMessage(undefined, -1);
+					startTextPart(item, "refusal");
+					emit("response.refusal.delta", { ...partScope(item), delta: refusal });
+					endTextPart(item, textPart("refusal", refusal));
+					closeOpen(item);
+					terminalRefusal = finishedItems.at(-1) as MessageOutputItem;
+				}
+				const items = message ? buildOutputItems(message, terminalRefusal) : finishedItems;
 				const usage = message ? buildUsage(message) : null;
 				const status = message ? responseStatusForStopReason(message) : "completed";
 				const terminalEvent =
@@ -1474,7 +1570,8 @@ export function encodeStream(
 								model: requestedModelId,
 								output: items,
 								usage,
-								incomplete_details: incompleteDetailsForStatus(status),
+								incomplete_details: incompleteDetailsForStatus(status, message ?? undefined),
+								...(message ? terminalExtensions(message) : {}),
 								...(status === "failed"
 									? { error: { message: message?.errorMessage ?? "response failed" } }
 									: {}),

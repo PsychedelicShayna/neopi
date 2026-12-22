@@ -22,7 +22,7 @@ const CHECKOUT: targetInventory.IssueCheckout = {
 };
 const TITLE = "bug: preserve the operator's request";
 const BODY = "## Report\n\nThe submitted draft, including uncertainty.\n";
-const LABELS = ["bug", "needs-triage"];
+const LABELS = ["bug", "needs triage"];
 const STARTED_AT = Date.parse("2026-10-18T12:00:00Z");
 const ACTUAL_ISSUE = {
 	number: 305,
@@ -30,7 +30,7 @@ const ACTUAL_ISSUE = {
 	url: "https://github.com/Owner/Project/issues/305",
 	createdAt: "2026-10-18T12:00:05Z",
 	body: "## Actual submitted body\n\nGitHub's recorded body, not the draft.\n",
-	labels: [{ name: "bug" }, { name: "priority: p1" }],
+	labels: [{ name: "bug" }, { name: "ready" }],
 };
 
 function spyDependencies() {
@@ -254,7 +254,7 @@ describe("issue_publish", () => {
 				"--label",
 				"bug",
 				"--label",
-				"needs-triage",
+				"needs triage",
 			],
 			undefined,
 			{ repoProvided: true },
@@ -277,7 +277,7 @@ describe("issue_publish", () => {
 		expect(result.content).toContainEqual({ type: "text", text: expect.stringContaining(ACTUAL_ISSUE.url) });
 		expect(result.content).toContainEqual({
 			type: "text",
-			text: expect.stringContaining("Labels: bug, priority: p1"),
+			text: expect.stringContaining("Labels: bug, ready"),
 		});
 	});
 

@@ -25,6 +25,7 @@ function makeCtx(
 	});
 	const ctx = {
 		session: {
+			agent: { peekSteeringQueue: () => [], peekFollowUpQueue: () => [] },
 			customCommands: [],
 			prompt,
 			promptCustomMessage: mock(async () => true),

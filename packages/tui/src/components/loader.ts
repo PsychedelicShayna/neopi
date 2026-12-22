@@ -1,4 +1,5 @@
 import type { TspProps } from "@oh-my-pi/pi-wire";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { formatTooltipKey } from "../key-hint-format";
 import type { KeyId } from "../keys";
 import { elapsed, kbd, keyed, node, row, span, text } from "../native/describe";
@@ -6,7 +7,13 @@ import { plainText } from "../native/spans";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { isNativeRendering } from "../native/state";
 import { describeShimmer, type ShimmerPalette, shimmerEnabled } from "../theme/shimmer";
-import { sharedSpinnerFrame, spinnerAnimated, spinnerInterval, spinnerTickDelay } from "../spinner-clock";
+import {
+	sharedSpinnerFrame,
+	sharedSpinnerTick,
+	spinnerAnimated,
+	spinnerInterval,
+	spinnerTickDelay,
+} from "../spinner-clock";
 import type { TUI } from "../tui";
 import { getPaddingX, padding, sliceByColumn, visibleWidth } from "../utils";
 import { Text } from "./text";
@@ -70,7 +77,7 @@ export function describeWorkingRow(spec: WorkingRowSpec, cx: DescribeContext, no
 	);
 	if (variant?.kind === "compaction") children.push(node("progress", { value: null }, undefined, "progress"));
 	if (spec.interruptKey !== undefined) {
-		const verb = variant?.kind === "retry" ? "Cancel" : "Stop";
+		const verb = t(variant?.kind === "retry" ? "tui.components.loader.cancel" : "tui.components.loader.stop");
 		children.push(
 			node(
 				"row",
@@ -103,6 +110,8 @@ export type LoaderMessageColorFn = ColorFn & {
 export class Loader extends Text {
 	#frames = DEFAULT_SPINNER_FRAMES;
 	#currentFrame = 0;
+	/** Shared-clock period at the last tick (see {@link sharedSpinnerTick}); a later one earns a repaint. */
+	#spinnerTick = 0;
 	#intervalId?: NodeJS.Timeout;
 	#ui: TUI | null = null;
 	#layoutSource?: readonly string[];
@@ -126,7 +135,7 @@ export class Loader extends Text {
 		ui: TUI,
 		private spinnerColorFn: ColorFn,
 		private messageColorFn: LoaderMessageColorFn,
-		private message: string | (() => string) = "Loading...",
+		private message: string | (() => string) = () => t("tui.components.loader.loading"),
 		spinnerFrames?: string[],
 	) {
 		super("", 1, 0);
@@ -298,7 +307,9 @@ export class Loader extends Text {
 	}
 
 	start() {
-		this.#currentFrame = sharedSpinnerFrame(this.#frames.length);
+		const now = Date.now();
+		this.#spinnerTick = sharedSpinnerTick(now);
+		this.#currentFrame = sharedSpinnerFrame(this.#frames.length, now);
 		this.#syncText();
 		this.#requestPaint();
 		// The TSP terminal animates the described spinner; nothing to repaint.
@@ -370,10 +381,15 @@ export class Loader extends Text {
 				return;
 			}
 			const startedAt = performance.now();
+			// One repaint per period of the shared clock. The period decides, not the glyph: a
+			// one-glyph spinner beside an animated message (the working row) never changes glyph,
+			// yet its message moves every period.
+			const now = Date.now();
+			const tick = sharedSpinnerTick(now);
+			const advanced = tick !== this.#spinnerTick;
+			this.#spinnerTick = tick;
 			// The glyph is the shared clock's, so every spinner on screen shows the same frame.
-			const frame = sharedSpinnerFrame(this.#frames.length);
-			const advanced = frame !== this.#currentFrame;
-			this.#currentFrame = frame;
+			this.#currentFrame = sharedSpinnerFrame(this.#frames.length, now);
 			// A static spinner still re-reads a dynamic message (countdown, elapsed) on its 1 s tick.
 			const animated = spinnerAnimated();
 			if (advanced || !animated) this.#syncText();

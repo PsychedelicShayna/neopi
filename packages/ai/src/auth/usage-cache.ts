@@ -1,5 +1,5 @@
 import type { AuthCredentialStore } from "./store";
-import type { AuthCredential, OAuthCredential } from "./types";
+import type { AuthCredential, CredentialBinding, OAuthCredential } from "./types";
 import type { CredentialPool } from "./pool";
 import type { Provider } from "../types";
 import type { UsageCredential, UsageProvider, UsageReport } from "../usage";
@@ -29,19 +29,37 @@ const USAGE_FORCE_REFRESH_TTL_MS = 5 * 60_000;
 /** Default usage fetch timeout; used by the AuthStorage facade. */
 export const DEFAULT_USAGE_REQUEST_TIMEOUT_MS = 10_000;
 
+export type LocalUsageSource = "env" | "runtime" | "config" | number;
+
 /** A single usage fetch target; used by usage probes and the cache. */
-export type UsageRequestDescriptor = { provider: Provider; credential: UsageCredential; baseUrl?: string };
+export type UsageRequestDescriptor = {
+	provider: Provider;
+	credential: UsageCredential;
+	baseUrl?: string;
+	/**
+	 * Durable storage row id of the credential this probe runs as, when the
+	 * request came from a stored row. Attribution metadata only: deliberately
+	 * excluded from {@link UsageCache.reportKey}/{@link UsageCache.reportsKey},
+	 * which key by credential material so cached reports stay shared across
+	 * row-id changes.
+	 */
+	credentialId?: number;
+	/** Exact stored row and bearer that supplied this request, when provable. */
+	meterBinding?: CredentialBinding;
+	/** Every local credential source this one probe answers for, each with its own currentness check. */
+	localSources?: { source: LocalUsageSource; current: () => boolean }[];
+};
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number };
+export type UsageCacheEntry<T> = { value: T; expiresAt: number; meterBinding?: CredentialBinding };
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown };
+		const parsed = JSON.parse(raw) as Partial<UsageCacheEntry<T>>;
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		return { value: parsed.value as T, expiresAt };
+		return { value: parsed.value as T, expiresAt, meterBinding: parsed.meterBinding };
 	} catch {
 		return undefined;
 	}
@@ -85,6 +103,7 @@ export function buildUsageCredential(credential: AuthCredential): UsageCredentia
 		orgName: credential.orgName,
 		enterpriseUrl: credential.enterpriseUrl,
 		apiEndpoint: credential.apiEndpoint,
+		kiroProfileArn: credential.kiroProfileArn,
 		region: credential.region,
 		inferenceRegion: credential.inferenceRegion,
 		activeOrganizationId: credential.activeOrganizationId,
@@ -218,7 +237,13 @@ export class UsageCache {
 	/** Last successful report under `key` while inside its retention window; the failure-path fallback. */
 	lastGood(key: string): UsageReport | null {
 		const report = this.getStale<UsageReport | null>(key)?.value;
-		return report && Date.now() < retentionDeadline(report) ? report : null;
+		if (!report || Date.now() >= retentionDeadline(report)) return null;
+		return report.metadata?.quotaFallback === true
+			? report
+			: {
+					...report,
+					metadata: { ...report.metadata, quotaFallback: true },
+				};
 	}
 
 	set<T>(key: string, entry: UsageCacheEntry<T>, strict = false): void {
@@ -226,7 +251,7 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt });
+		const payload = JSON.stringify({ value, expiresAt, meterBinding: entry.meterBinding });
 		const write = strict ? this.#store.setCacheStrict : this.#store.setCache;
 		if (!write) throw new Error("Authoritative pinned usage cache writes are unsupported");
 		write.call(this.#store, `${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));

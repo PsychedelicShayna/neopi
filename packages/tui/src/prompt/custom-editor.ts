@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import * as url from "node:url";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { KeyEventType } from "@oh-my-pi/pi-natives";
@@ -17,13 +18,27 @@ import { type Component, TUI } from "../tui";
 import type { AppKeybinding } from "../app-keybindings";
 import { formatTooltipKey } from "../key-hint-format";
 import { MAIN_AGENT_ID } from "../overlays/agent-hub-types";
+import { getNativeBlob, type NativeBlob, nativeBlob, withBlob } from "../native/blobs";
 import { compact, keyed, node, row, span } from "../native/describe";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import type { ComposerFacts, ComposerFactsSource } from "../status-line/types";
 import { allowsModelMentions, allowsSkillTokens, SKILL_TOKEN_RE } from "./skill-tokens";
-import { expandModelMentionTags, MODEL_MENTION_RE, modelMentionToken } from "./model-mention-syntax";
+import {
+	AGENT_MENTION_RE,
+	agentMentionToken,
+	allowsAgentMentions,
+	quotedFileReferenceRanges,
+	resolveAgentMentionToken,
+} from "./agent-mention-syntax";
+import {
+	expandModelMentionTags,
+	MODEL_MENTION_RE,
+	modelMentionToken,
+	resolveModelMentionToken,
+} from "./model-mention-syntax";
 import { isVideoPath } from "./video";
 import {
+	agentChipStyle,
 	attachmentSgr,
 	type ChipKind,
 	COMPOSER_TOKEN_REGEX,
@@ -53,20 +68,24 @@ import { shimmerEnabled, shimmerText } from "../theme/shimmer";
 
 /** Callbacks a locked composer forwards to while a post-processing chain rewrites it. */
 export interface ChainLock {
-	onEscape: () => void;
-	onClear: () => void;
+	onCancel: () => void;
+	onSkip: () => void;
 }
 
-/** A shell-mode draft's sigil (`!`, `!!`, `$`, `$$`) with its surrounding blanks; the mode chip stands in for it natively. */
-const SHELL_SIGIL_RE = /^\s*(?:!!?|\$\$?)[ \t]?/;
+/** A mode draft's sigil (`!`, `!!`, `$`, `$$`, `?`) with its surrounding blanks; the mode chip stands in for it natively. */
+const SHELL_SIGIL_RE = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
 
 /** The untitled session's TSP placeholder; the rotating ANSI hints (thinking effort, …) move into control tooltips. */
-const NATIVE_COMPOSER_PLACEHOLDER = "What are we cooking?";
+/** The TSP placeholder while an ask waits above the composer. */
 
 /** Live composer state the TSP layout shows; the interactive host wires {@link CustomEditor.composerState}. */
 export interface ComposerNativeState {
-	/** The draft runs as a shell command (`!`, `!!`) or Python (`$`, `$$`); `excluded` keeps it from the model. */
-	readonly shell?: { readonly kind: "bash" | "python"; readonly excluded: boolean };
+	/**
+	 * The draft runs as a shell command (`!`, `!!`), Python (`$`, `$$`) or a `/btw` side question (`?`);
+	 * `excluded` keeps it from the model. Role `omp.editor.<kind>`, except btw's `omp.editor.btw-ask`
+	 * (`omp.editor.btw` is the focused note's).
+	 */
+	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded: boolean };
 	/** Thinking effort word (`high`, `off`, `auto`); undefined when the model has no thinking. */
 	readonly thinking?: string;
 	/** The thinking level draws as the model chip's icon instead of its own chip (where the terminal has `effort`). */
@@ -79,6 +98,14 @@ export interface ComposerNativeState {
 	readonly dictation?: "idle" | "starting" | "recording" | "transcribing";
 	/** The viewed subagent's lineage, outermost first and the viewed agent last; undefined on the main session. */
 	readonly viewing?: readonly string[];
+	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip. */
+	readonly btw?: boolean;
+	/**
+	 * An ask waits inline above the composer (Tern). `pending`: the placeholder says typing here skips it, and
+	 * the composer folds to its compact row while the keys are away from it. `skip`: sending the draft skips
+	 * the ask, so a `skips ask` chip leads the input and send reads Skip & send.
+	 */
+	readonly ask?: "pending" | "skip";
 	/** The session's title, quoted in italics as the TSP placeholder; undefined until it has one. */
 	readonly title?: string;
 }
@@ -126,8 +153,9 @@ export interface SpellingFeatures extends MacOSSpellingFeatures {
 type ConfigurableEditorAction = Extract<
 	AppKeybinding,
 	| "app.interrupt"
-	| "app.clear"
-	| "app.exit"
+	| "app.navigation.dismiss"
+	| "app.agent.menu"
+	| "app.chain.skipStep"
 	| "app.suspend"
 	| "app.display.reset"
 	| "app.thinking.cycle"
@@ -143,9 +171,10 @@ type ConfigurableEditorAction = Extract<
 >;
 
 const DEFAULT_ACTION_KEYS: Record<ConfigurableEditorAction, KeyId[]> = {
-	"app.interrupt": ["escape"],
-	"app.clear": ["ctrl+c"],
-	"app.exit": ["ctrl+d"],
+	"app.interrupt": ["ctrl+c"],
+	"app.navigation.dismiss": ["escape"],
+	"app.agent.menu": ["ctrl+d"],
+	"app.chain.skipStep": ["ctrl+alt+s"],
 	"app.suspend": ["ctrl+z"],
 	"app.display.reset": ["alt+l"],
 	"app.thinking.cycle": ["shift+tab"],
@@ -154,7 +183,7 @@ const DEFAULT_ACTION_KEYS: Record<ConfigurableEditorAction, KeyId[]> = {
 	"app.model.select": ["alt+m"],
 	"app.model.selectTemporary": ["alt+p"],
 	"app.message.dequeue": ["alt+up", "shift+up"],
-	"app.retry": ["f5", "alt+r"],
+	"app.retry": ["ctrl+alt+r"],
 	"app.clipboard.pasteImage": ["ctrl+v"],
 	"app.clipboard.pasteTextRaw": ["ctrl+shift+v", "alt+shift+v"],
 	"app.clipboard.copyPrompt": ["alt+shift+c"],
@@ -375,6 +404,18 @@ export function extractImagePastePathsFromText(text: string): string[] | undefin
 	return wholePath ? [wholePath] : undefined;
 }
 
+/** What a bracketed paste into an image-accepting prompt means. */
+export type ImagePaste =
+	/** Empty: the terminal's cue that the clipboard holds an image. */
+	{ kind: "clipboard" } | { kind: "paths"; paths: string[] } | { kind: "text" };
+
+/** Classifies the content of a bracketed paste (markers already stripped). */
+export function classifyImagePaste(content: string): ImagePaste {
+	if (content.length === 0) return { kind: "clipboard" };
+	const paths = extractImagePastePathsFromText(content);
+	return paths ? { kind: "paths", paths } : { kind: "text" };
+}
+
 function bracketedPastePayload(data: string): string | undefined {
 	if (!data.startsWith(BRACKETED_PASTE_START)) return undefined;
 	const endIndex = data.indexOf(BRACKETED_PASTE_END, BRACKETED_PASTE_START.length);
@@ -466,6 +507,13 @@ export interface TextAttachment {
 export type ComposerChipDescriptor =
 	| { kind: "image" | "video"; n: number; image: ImageContent; link: string | undefined }
 	| { kind: "paste"; n: number; text: TextAttachment };
+
+/** A draft image's blob id, riding on the image itself so its bytes are hashed once. */
+const kImageBlobId = Symbol("omp.imageBlobId");
+
+interface ImageContentWithBlobId extends ImageContent {
+	[kImageBlobId]?: string;
+}
 
 /**
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
@@ -703,8 +751,10 @@ export class CustomEditor extends Editor {
 				),
 				selector => this.#mentionChipFor(selector),
 				register,
+				selector => this.resolveModelMention(selector) !== undefined,
 			),
 		);
+		this.#collapseAgentMentions(true);
 		this.#syncComposerTokenPattern();
 	}
 
@@ -724,6 +774,42 @@ export class CustomEditor extends Editor {
 
 	/** Host-owned session probe: maps a persisted model pseudonym back to its selector. */
 	modelMentionSelector: (agent: string) => string | undefined = () => undefined;
+
+	/**
+	 * Host-owned Agent Hub probe: the hub colour (hex) of an agent named `name` that a
+	 * mention can reach, else `undefined`. Only such agents collapse into `@` chips;
+	 * any other `@word` stays literal text.
+	 */
+	agentMentionColor: (name: string) => string | undefined = () => undefined;
+
+	/**
+	 * Register every completed `@Name` that names a reachable agent as an atomic chip whose
+	 * label and expansion are both `@Name`, so the draft text never changes. A token is
+	 * complete once whitespace follows it, unless `includeTrailing` (restored text) says the
+	 * buffer's last token is complete too.
+	 */
+	#collapseAgentMentions(includeTrailing = false): void {
+		const lines = this.getLines();
+		if (!lines.some(line => line.includes("@")) || !allowsAgentMentions(this.getText())) return;
+		let registered = false;
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i];
+			if (!line.includes("@")) continue;
+			const quoted = quotedFileReferenceRanges(line);
+			for (const match of line.matchAll(AGENT_MENTION_RE)) {
+				if (!includeTrailing && match.index + match[0].length === line.length && i === lines.length - 1) continue;
+				const at = match.index + match[1].length;
+				if (quoted.some(range => at >= range.start && at < range.end)) continue;
+				const mention = resolveAgentMentionToken(match[2], name => this.agentMentionColor(name) !== undefined);
+				if (!mention) continue;
+				const token = agentMentionToken(mention.name);
+				if (this.atoms.get(token) === token) continue;
+				this.registerAtom(token, token);
+				registered = true;
+			}
+		}
+		if (registered) this.#syncComposerTokenPattern();
+	}
 
 	#mentionChipFor(selector: string): { label: string; selector: string } | undefined {
 		const chip = this.resolveModelMention(selector);
@@ -783,9 +869,19 @@ export class CustomEditor extends Editor {
 					const start = match.index + match[1].length;
 					const end = match.index + match[0].length;
 					if (end === line.length && i === lines.length - 1) break;
-					const chip = this.#mentionChipFor(selector);
-					if (chip === undefined) continue;
-					this.collapseToAtom(i, start, end, chip.label, modelMentionToken(chip.selector));
+					const mention = resolveModelMentionToken(
+						selector,
+						candidate => this.#mentionChipFor(candidate),
+						candidate => this.resolveModelMention(candidate) !== undefined,
+					);
+					if (!mention) continue;
+					this.collapseToAtom(
+						i,
+						start,
+						end - mention.suffix.length,
+						mention.value.label,
+						modelMentionToken(mention.value.selector),
+					);
 					collapsed = true;
 					anyCollapsed = true;
 					break;
@@ -827,6 +923,19 @@ export class CustomEditor extends Editor {
 			cached.textCount === this.pendingTexts.length
 		) {
 			return cached.chips;
+		}
+		if (this.pendingImages.length === 0 && this.pendingTexts.length === 0) {
+			this.#composerChipsCache = {
+				textRevision: this.textRevision,
+				images: this.pendingImages,
+				imageCount: 0,
+				imageLinks: this.pendingImageLinks,
+				imageLinkCount: this.pendingImageLinks.length,
+				texts: this.pendingTexts,
+				textCount: 0,
+				chips: [],
+			};
+			return this.#composerChipsCache.chips;
 		}
 		const recorded = new Map<string, ChipKind>();
 		if (this.pendingImages.length > 0) {
@@ -903,8 +1012,12 @@ export class CustomEditor extends Editor {
 			return;
 		}
 		const labels: string[] = [];
-		for (const [label, expansion] of this.atoms) if (expansion.startsWith("^")) labels.push(label);
-		const next = composerTokenRegex(labels);
+		const agents: string[] = [];
+		for (const [label, expansion] of this.atoms) {
+			if (expansion.startsWith("^")) labels.push(label);
+			else if (expansion.startsWith("@") && label === expansion) agents.push(label);
+		}
+		const next = composerTokenRegex(labels, agents);
 		if (next.source !== this.atomicTokenPattern.source) this.atomicTokenPattern = next;
 		this.#tokenPatternAtomsRevision = this.atomsRevision;
 		this.#tokenPattern = this.atomicTokenPattern;
@@ -989,7 +1102,7 @@ export class CustomEditor extends Editor {
 					);
 					if (this.#queueShorthandActive && (value.startsWith("->") || value.startsWith("=>"))) {
 						const icon = typeof theme === "undefined" ? "➤" : theme.nav.selected;
-						return `${fgOrPlain("dim", `Queueing ${icon}`)}${highlighted.slice(2)}`;
+						return `${fgOrPlain("dim", t("overlays.custom_editor.queueing", { icon: `${icon}` }))}${highlighted.slice(2)}`;
 					}
 					if (this.#queueListActive) {
 						const markerMatch = QUEUE_LIST_MARKER_RE.exec(value);
@@ -1010,6 +1123,10 @@ export class CustomEditor extends Editor {
 				renderMention: label => {
 					locateSource(label);
 					return modelChipStyle(label);
+				},
+				renderAgent: (label, name) => {
+					locateSource(label);
+					return agentChipStyle(label, this.agentMentionColor(name) ?? "");
 				},
 				renderReference: (value, kind, index, form) => {
 					locateSource(value);
@@ -1044,8 +1161,9 @@ export class CustomEditor extends Editor {
 	 * TSP decorations: magic keywords shimmer (terminal-clocked) in the accent
 	 * color, chips and markers take their token colors, misspellings are marked,
 	 * and queue-composer markers are dimmed/accented, all as ranges over the raw
-	 * buffer instead of painted text. A shell-mode draft is code: only its sigil
-	 * is decorated, hidden behind the mode chip.
+	 * buffer instead of painted text. An image's token or marker names the image's
+	 * blob, so copying it in the terminal copies the image. A shell-mode draft is
+	 * code: only its sigil is decorated, hidden behind the mode chip.
 	 */
 	override describeDecorations = (lines: readonly string[]): readonly TspEditorDecoration[] => {
 		const text = lines.join("\n");
@@ -1056,8 +1174,9 @@ export class CustomEditor extends Editor {
 		this.#syncComposerTokenPattern();
 		const decor: TspEditorDecoration[] = [];
 		let offset = 0;
-		const mark = (length: number, s: string): string => {
-			decor.push({ from: offset, to: offset + length, s });
+		const mark = (length: number, s: string, blob?: NativeBlob): string => {
+			const range = { from: offset, to: offset + length, s };
+			decor.push(blob ? withBlob(range, blob) : range);
 			offset += length;
 			return "";
 		};
@@ -1070,7 +1189,12 @@ export class CustomEditor extends Editor {
 				},
 				renderSkill: label => mark(label.length, "customMessageLabel strong"),
 				renderMention: label => mark(label.length, "statusLineModel strong"),
-				renderReference: value => mark(value.length, "accent strong"),
+				// TSP styles take theme tokens, not hex: the native chip uses the pill label colour.
+				renderAgent: label => mark(label.length, "customMessageLabel strong"),
+				renderReference: (value, kind, index) => {
+					const image = kind === "image" ? this.pendingImages[index - 1] : undefined;
+					return mark(value.length, "accent strong", image && this.#imageBlob(image));
+				},
 			},
 			this.atomicTokenPattern,
 		);
@@ -1102,6 +1226,20 @@ export class CustomEditor extends Editor {
 		}
 		return decor.sort((a, b) => a.from - b.from);
 	};
+
+	/**
+	 * The blob of pending image `image`'s bytes: the chips band's while its card shows it, else
+	 * made anew. Its `decor` range owns it, so a deleted token's bytes are released.
+	 */
+	#imageBlob(image: ImageContent): NativeBlob {
+		const tagged = image as ImageContentWithBlobId;
+		const known = tagged[kImageBlobId];
+		const alive = known === undefined ? undefined : getNativeBlob(known);
+		if (alive) return alive;
+		const blob = nativeBlob(Buffer.from(image.data, "base64"), image.mimeType);
+		tagged[kImageBlobId] = blob.id;
+		return blob;
+	}
 
 	/** Optional test override for the magic-keyword shimmer gate. */
 	magicKeywordsEnabledOverride: boolean | undefined;
@@ -1138,8 +1276,7 @@ export class CustomEditor extends Editor {
 		}
 	}
 
-	/** Lock the composer while a chain rewrites it: every line shimmers and all input is dropped except
-	 *  Escape (→ `onEscape`) and the app.clear key, Ctrl+C by default (→ `onClear`). `undefined` unlocks. */
+	/** Lock the composer while a chain rewrites it; only chain cancel/skip stay active. */
 	// While a chain holds the composer it owns the draft and overwrites it when done, so writes
 	// that bypass handleInput (an in-flight dictation finishing, its submit trigger) are dropped.
 	override insertText(text: string): void {
@@ -1194,21 +1331,39 @@ export class CustomEditor extends Editor {
 			!dictationHoldsDraft(this.composerState().dictation)
 		);
 	}
+	/** Rows: while it returns true the composer draws faint, its keys with an ask above it. */
+	faint?: () => boolean;
+
+	override render(width: number): readonly string[] {
+		const lines = super.render(width);
+		if (!this.faint?.()) return lines;
+		// Faint every cell: re-applied after each reset the rows carry, so styled runs stay faint too.
+		return lines.map(line => `\x1b[2m${line.replace(/\x1b\[(?:0|22)?m/g, reset => `${reset}\x1b[2m`)}\x1b[22m`);
+	}
+
 	/** The quoted-title placeholder, kept while the title stands so the editor node stays reused. */
 	#titlePlaceholder: { title: string; text: TspText } | undefined;
-	/** Viewing a subagent, the draft goes to it: the placeholder names it; else the session's title, quoted in italics. */
+	/**
+	 * Talking to a `/btw` note, the placeholder asks about it; viewing a subagent, the draft goes to
+	 * it: the placeholder names it; else the session's title, quoted in italics.
+	 */
 	override describePlaceholder = (): TspText => {
-		const { viewing, title } = this.composerState();
+		const { viewing, title, btw, ask } = this.composerState();
+		if (btw) return t("overlays.custom_editor.ask_placeholder");
+		if (ask) return t("overlays.custom_editor.ask_placeholder_2");
 		const agent = viewing?.at(-1);
-		if (agent !== undefined) return `Message ${agent}`;
-		if (!title) return NATIVE_COMPOSER_PLACEHOLDER;
+		if (agent !== undefined) return t("overlays.custom_editor.message_agent", { agent: `${agent}` });
+		if (!title) return t("overlays.custom_editor.composer_placeholder");
 		if (this.#titlePlaceholder?.title !== title) {
 			this.#titlePlaceholder = { title, text: [{ t: `“${title}”`, s: "em" }] };
 		}
 		return this.#titlePlaceholder.text;
 	};
-	/** A shell-mode draft highlights as its language. */
-	override describeLanguage = (): string | undefined => this.composerState().shell?.kind;
+	/** A shell-mode draft highlights as its language; a btw draft is prose. */
+	override describeLanguage = (): string | undefined => {
+		const kind = this.composerState().shell?.kind;
+		return kind === "btw" ? undefined : kind;
+	};
 	/** Host-owned live state for the TSP composer (shell mode, effort chip, send/stop). */
 	composerState: () => ComposerNativeState = () => IDLE_COMPOSER;
 	/** The attachment band, described inside the composer on a TSP terminal (ANSI renders it above). */
@@ -1229,10 +1384,10 @@ export class CustomEditor extends Editor {
 		| undefined;
 
 	/**
-	 * The TSP composer: role `omp.editor[.bash|.python]` (tone `pending` while
+	 * The TSP composer: role `omp.editor[.bash|.python|.btw-ask|.btw]` (tone `pending` while
 	 * a turn runs) over the context hairline, the viewing header while a
 	 * subagent is focused, the attachment chips, a `line` row of the
-	 * shell-mode chip and the input, and the `bar`: model chip, effort chip
+	 * shell-mode (or `btw`) chip and the input, and the `bar`: model chip, effort chip
 	 * (or the effort glyph as the model chip's icon), the generation rate,
 	 * the other status facts, usage, dictation, then send (Stop while a turn runs).
 	 * Clicks come back as `status.model`, `thinking.cycle`, `dictation.toggle`,
@@ -1246,7 +1401,9 @@ export class CustomEditor extends Editor {
 		const facts = this.composerFacts?.describeComposerFacts();
 		const thinkingKey = this.#actionKeys.get("app.thinking.cycle")?.[0];
 		const modelKey = this.#actionKeys.get("app.model.selectTemporary")?.[0];
-		const interruptKey = this.#actionKeys.get("app.interrupt")?.[0] ?? "escape";
+		const interruptKey = this.#actionKeys.get("app.interrupt")?.[0] ?? "ctrl+c";
+		// The keys away at an ask above: the composer folds until a click or a key brings them back.
+		const folded = state.ask !== undefined && !this.focused;
 		const key = [
 			shell?.kind,
 			shell?.excluded,
@@ -1257,6 +1414,9 @@ export class CustomEditor extends Editor {
 			modelKey,
 			interruptKey,
 			state.viewing?.join("\u0001"),
+			state.btw,
+			state.ask,
+			folded,
 			effortGlyph,
 			state.thinkingInModel,
 		].join("\0");
@@ -1289,7 +1449,12 @@ export class CustomEditor extends Editor {
 								rate !== undefined &&
 									node(
 										"rate",
-										{ value: rate, unit: "tok/s", role: "omp.composer.rate", title: "Generation rate" },
+										{
+											value: rate,
+											unit: "tok/s",
+											role: "omp.composer.rate",
+											title: t("overlays.custom_editor.generation_rate"),
+										},
 										undefined,
 										"rate",
 									),
@@ -1308,8 +1473,13 @@ export class CustomEditor extends Editor {
 			"line",
 		);
 		const layout: NativeEditorLayout = {
-			role: shell ? `omp.editor.${shell.kind}` : "omp.editor",
+			role: shell
+				? `omp.editor.${shell.kind === "btw" ? "btw-ask" : shell.kind}`
+				: state.btw
+					? "omp.editor.btw"
+					: "omp.editor",
 			tone: state.running ? "pending" : undefined,
+			...(folded ? { folded: true } : {}),
 			children: compact([facts?.context, controls.focus, chips, line, bar]),
 			caret: "line/input",
 		};
@@ -1334,7 +1504,7 @@ export class CustomEditor extends Editor {
 					role: "omp.composer.crumb",
 					text: id,
 					wrap: "none",
-					title: `View ${id}`,
+					title: t("overlays.custom_editor.view_crumb", { id: `${id}` }),
 					actions: { click: `${FOCUS_ACTION}${id}` },
 				},
 				undefined,
@@ -1345,7 +1515,7 @@ export class CustomEditor extends Editor {
 			row(
 				[
 					node("icon", { name: "eye" }, undefined, "icon"),
-					node("text", { text: "Viewing", wrap: "none" }, undefined, "label"),
+					node("text", { text: t("overlays.custom_editor.viewing"), wrap: "none" }, undefined, "label"),
 					...crumbs,
 					node("text", { role: "omp.composer.agent", text: agent, wrap: "none" }, undefined, "agent"),
 					node(
@@ -1354,7 +1524,7 @@ export class CustomEditor extends Editor {
 							role: "omp.composer.exit",
 							gap: "xs",
 							align: "center",
-							title: `Back to the main session  ${back}`,
+							title: t("overlays.custom_editor.back_main_session", { back: `${back}` }),
 							actions: { click: `${FOCUS_ACTION}${MAIN_AGENT_ID}` },
 						},
 						[
@@ -1368,10 +1538,27 @@ export class CustomEditor extends Editor {
 					role: "omp.composer.focus",
 					gap: "xs",
 					align: "center",
-					title: `Viewing subagent ${agent}: what you send goes to it`,
+					title: t("overlays.custom_editor.viewing_subagent", { agent: `${agent}` }),
 				},
 			),
 			"focus",
+		);
+	}
+
+	/**
+	 * The `btw` chip before the input while drafts go to a `/btw` note; a click goes back to the
+	 * chat as the interrupt key does (the note owns it first).
+	 */
+	#describeBtwChip(interruptKey: KeyId): NativeNode {
+		return keyed(
+			row([node("text", { spans: [span("btw", "accent")], wrap: "none" }, undefined, "label")], {
+				role: "omp.composer.mode",
+				gap: "xs",
+				align: "center",
+				title: t("overlays.custom_editor.side_question", { interruptKey: `${formatTooltipKey(interruptKey)}` }),
+				actions: { click: "interrupt" },
+			}),
+			"mode",
 		);
 	}
 
@@ -1396,7 +1583,10 @@ export class CustomEditor extends Editor {
 						{
 							level: thinking,
 							role: "omp.composer.model.effort",
-							title: `Thinking effort: ${thinking}${thinkingHint}`,
+							title: t("overlays.custom_editor.thinking_effort_value", {
+								thinking: `${thinking}`,
+								thinkingHint: `${thinkingHint}`,
+							}),
 							actions: { click: "thinking.cycle" },
 						},
 						undefined,
@@ -1412,7 +1602,9 @@ export class CustomEditor extends Editor {
 					gap: "xs",
 					align: "center",
 					tone: facts.model.tone,
-					title: modelKey ? `Switch model  ${formatTooltipKey(modelKey)}` : "Switch model",
+					title: modelKey
+						? t("overlays.custom_editor.switch_model_key", { modelKey: `${formatTooltipKey(modelKey)}` })
+						: t("overlays.custom_editor.switch_model"),
 					actions: { click: "status.model" },
 				},
 				[
@@ -1431,7 +1623,7 @@ export class CustomEditor extends Editor {
 							role: "omp.composer.effort",
 							gap: "xs",
 							align: "center",
-							title: `Thinking effort${thinkingHint}`,
+							title: t("overlays.custom_editor.thinking_effort", { thinkingHint: `${thinkingHint}` }),
 							actions: { click: "thinking.cycle" },
 						},
 						[
@@ -1462,68 +1654,134 @@ export class CustomEditor extends Editor {
 							align: "center",
 							tone: recording ? "error" : starting || transcribing ? "pending" : undefined,
 							title: recording
-								? "Stop recording and transcribe"
+								? t("overlays.custom_editor.stop_recording")
 								: starting
-									? "Cancel dictation"
+									? t("overlays.custom_editor.cancel_dictation")
 									: transcribing
-										? "Transcribing dictation"
-										: "Start dictation",
+										? t("overlays.custom_editor.transcribing_dictation")
+										: t("overlays.custom_editor.start_dictation"),
 							// The model can take a while to load on first use, so a start stays cancellable.
 							actions: transcribing ? undefined : { click: "dictation.toggle" },
 						},
 						starting || transcribing
-							? [node("spinner", { label: starting ? "Starting…" : "Transcribing…" }, undefined, "pending")]
+							? [
+									node(
+										"spinner",
+										{
+											label: starting
+												? t("overlays.custom_editor.starting")
+												: t("overlays.custom_editor.transcribing"),
+										},
+										undefined,
+										"pending",
+									),
+								]
 							: compact([
 									node("icon", { name: recording ? "stop" : "mic" }, undefined, "icon"),
-									recording && node("text", { text: "Recording · Stop", wrap: "none" }, undefined, "label"),
+									recording &&
+										node(
+											"text",
+											{ text: t("overlays.custom_editor.recording_stop"), wrap: "none" },
+											undefined,
+											"label",
+										),
 								]),
 						"dictation",
 					);
 		const dictating = dictationHoldsDraft(state.dictation);
-		const submit = state.running
-			? node(
-					"text",
-					{
-						role: "omp.composer.stop",
-						text: "Stop",
-						tone: "error",
-						title: `Stop  ${formatTooltipKey(interruptKey)}`,
-						actions: { click: "interrupt" },
-					},
-					undefined,
-					"stop",
-				)
-			: node(
-					"kbd",
-					{
-						role: "omp.composer.send",
-						keys: ["enter"],
-						title: dictating ? "Finish dictation before sending" : `Send  ${formatTooltipKey("enter")}`,
-						tone: dictating ? "muted" : undefined,
-						actions: dictating ? undefined : { click: "submit" },
-					},
-					undefined,
-					"send",
-				);
-		if (!shell) return { focus, mode: undefined, model, effort, dictation, submit };
-		const runs = shell.kind === "bash" ? "Runs in your shell" : "Runs in Python";
+		const submit =
+			state.ask === "skip"
+				? node(
+						"text",
+						{
+							role: "omp.composer.skip",
+							text: t("overlays.custom_editor.skip_send"),
+							tone: "warning",
+							title: t("overlays.custom_editor.send_skip_questions", { value: `${formatTooltipKey("enter")}` }),
+							actions: { click: "submit" },
+						},
+						undefined,
+						"skip",
+					)
+				: state.running
+					? node(
+							"text",
+							{
+								role: "omp.composer.stop",
+								text: t("tui.components.loader.stop"),
+								tone: "error",
+								title: t("overlays.custom_editor.stop_key", {
+									interruptKey: `${formatTooltipKey(interruptKey)}`,
+								}),
+								actions: { click: "interrupt" },
+							},
+							undefined,
+							"stop",
+						)
+					: node(
+							"kbd",
+							{
+								role: "omp.composer.send",
+								keys: ["enter"],
+								title: dictating
+									? t("overlays.custom_editor.finish_dictation")
+									: t("overlays.custom_editor.send_key", { value: `${formatTooltipKey("enter")}` }),
+								tone: dictating ? "muted" : undefined,
+								actions: dictating ? undefined : { click: "submit" },
+							},
+							undefined,
+							"send",
+						);
+		if (!shell) {
+			const mode = state.btw
+				? this.#describeBtwChip(interruptKey)
+				: state.ask === "skip"
+					? keyed(
+							row(
+								[
+									node(
+										"text",
+										{ spans: [span(t("overlays.custom_editor.skips_ask"), "warning")], wrap: "none" },
+										undefined,
+										"label",
+									),
+								],
+								{
+									role: "omp.composer.mode",
+									tone: "warning",
+									gap: "xs",
+									align: "center",
+									title: t("overlays.custom_editor.skips_questions"),
+								},
+							),
+							"mode",
+						)
+					: undefined;
+			return { focus, mode, model, effort, dictation, submit };
+		}
+		const runs =
+			shell.kind === "bash"
+				? t("overlays.custom_editor.runs_shell")
+				: shell.kind === "python"
+					? t("overlays.custom_editor.runs_python")
+					: t("overlays.custom_editor.asks_btw");
 		const mode = keyed(
 			row(
 				compact([
 					shell.excluded &&
-						node("icon", { name: "eye-off", title: "Not sent to the model" }, undefined, "excluded"),
-					node(
-						"text",
-						{ spans: [span(shell.kind, shell.kind === "bash" ? "bashMode" : "pythonMode")], wrap: "none" },
-						undefined,
-						"label",
-					),
+						node(
+							"icon",
+							{ name: "eye-off", title: t("overlays.custom_editor.not_sent_model") },
+							undefined,
+							"excluded",
+						),
+					node("text", { spans: [span(shell.kind, `${shell.kind}Mode`)], wrap: "none" }, undefined, "label"),
 				]),
 				{
 					role: "omp.composer.mode",
 					gap: "xs",
 					align: "center",
-					title: shell.excluded ? `${runs} · not sent to the model` : runs,
+					title: shell.excluded ? t("overlays.custom_editor.runs_excluded", { runs: `${runs}` }) : runs,
 				},
 			),
 			"mode",
@@ -1572,7 +1830,7 @@ export class CustomEditor extends Editor {
 				if (this.nativeSendable) this.submit();
 				return;
 			case "interrupt":
-				this.onEscape?.();
+				this.onCancel?.();
 				return;
 			default:
 				if (event.act.startsWith(FOCUS_ACTION)) this.onFocusAgent?.(event.act.slice(FOCUS_ACTION.length));
@@ -1581,8 +1839,9 @@ export class CustomEditor extends Editor {
 	}
 
 	onEscape?: () => void;
-	onClear?: () => void;
-	onExit?: () => void;
+	onCancel?: () => void;
+	/** Return false to let a forwarded key fall through when the composer does not own focus. */
+	onAgentMenu?: (data: string) => boolean | void;
 	onDisplayReset?: () => void;
 	onCycleThinkingLevel?: () => void;
 	/** A thinking level (`off`, `auto`, `minimal`…`max`) was picked by pointer. */
@@ -1745,6 +2004,22 @@ export class CustomEditor extends Editor {
 		return false;
 	}
 
+	/**
+	 * The interrupt key, and an Escape that reaches {@link onEscape} (whose host opens its view on a
+	 * double press), may be half of a double press. Escape owned by autocomplete or Vim state is not.
+	 */
+	readsDoublePress(data: string): boolean {
+		const parsed = parseKey(data);
+		const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
+		if (this.#matchesAction(canonical, "app.interrupt")) return true;
+		return (
+			this.#matchesAction(canonical, "app.navigation.dismiss") &&
+			this.onEscape !== undefined &&
+			!this.isShowingAutocomplete() &&
+			!this.vimConsumesEscape()
+		);
+	}
+
 	/** The fork-owned xAI shortcut bypasses normal input locks and focused modal bindings.
 	 *  Called by the app's global listener too, so its target is always the main composer.
 	 *  Enhanced repeats never toggle; modifier-release repeats cannot become a configured hold. */
@@ -1784,13 +2059,12 @@ export class CustomEditor extends Editor {
 	override handleInput(data: string): void {
 		if (this.handleSpeechShortcut(data)) return;
 		if (this.#chainLock) {
-			if (matchesKey(data, "escape")) {
-				this.#chainLock.onEscape();
-				return;
-			}
 			const parsed = parseKey(data);
 			const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
-			if (canonical !== undefined && this.#matchesAction(canonical, "app.clear")) this.#chainLock.onClear();
+			if (canonical !== undefined) {
+				if (this.#matchesAction(canonical, "app.interrupt")) this.#chainLock.onCancel();
+				else if (this.#matchesAction(canonical, "app.chain.skipStep")) this.#chainLock.onSkip();
+			}
 			return;
 		}
 		// Serialize behind any in-flight async paste so a trailing Enter / follow-up key can't
@@ -1898,18 +2172,9 @@ export class CustomEditor extends Editor {
 				return;
 			}
 
-			// Intercept configured interrupt shortcut.
-			// When the autocomplete popup is visible, ESC's first job is to dismiss
-			// the popup — let super.handleInput() route it to #cancelAutocomplete().
-			// The user can press ESC again afterward to fire the global interrupt
-			// handler. This matches the standard TUI/IDE pattern and prevents a
-			// single ESC from both closing an @ completion and aborting an active
-			// agent run (#1655).
-			// Vim mode claims Escape ahead of the interrupt: it has to mean "leave Insert mode" and
-			// "cancel a half-typed operator" first. Only a quiet Normal mode gives it back here, so
-			// the familiar single-ESC-to-abort still works once the user is out of Insert mode.
+			// Autocomplete and Vim's mode/pending state own Escape before app navigation.
 			if (
-				this.#matchesAction(canonical, "app.interrupt") &&
+				this.#matchesAction(canonical, "app.navigation.dismiss") &&
 				this.onEscape &&
 				!this.isShowingAutocomplete() &&
 				!this.vimConsumesEscape()
@@ -1918,42 +2183,20 @@ export class CustomEditor extends Editor {
 				return;
 			}
 
-			// Intercept configured clear shortcut
-			if (this.#matchesAction(canonical, "app.clear") && this.onClear) {
-				this.onClear();
+			if (this.#matchesAction(canonical, "app.interrupt")) {
+				this.onCancel?.();
 				return;
 			}
 
-			// Intercept configured exit shortcut. When the key doubles as
-			// forward-delete (readline ^D: the default app.exit binding overlaps
-			// tui.editor.deleteCharForward) and the buffer is non-empty, perform
-			// the delete here instead of quitting. Invoking the operation directly
-			// — not falling through, not redispatching the raw key — keeps the
-			// exit chord's precedence slot on both sides: a later app action or
-			// extension handler bound to the same chord cannot steal it, and
-			// neither can an earlier base-editor action (e.g. a user-bound
-			// tui.input.submit, which Editor.handleInput checks before
-			// deleteCharForward). Only an empty buffer exits; firing onExit is
-			// the controller's chance to snapshot the current text as a draft
-			// before shutting down. Exit keys with no forward-delete role always
-			// exit. Draft presence is read off the buffer alone: attachments live
-			// as inline chip tokens, while `pendingImages` / `pendingTexts`
-			// intentionally retain deleted records so numbering isn't recycled
-			// (see composerChips) — trusting them would make Ctrl+D a permanent
-			// no-op after the last chip is deleted.
-			if (this.#matchesAction(canonical, "app.exit")) {
-				const doublesAsForwardDelete =
-					canonical !== undefined && getKeybindings().matchesCanonical(canonical, "tui.editor.deleteCharForward");
-				if (doublesAsForwardDelete && !this.textEquals("")) {
+			if (this.onAgentMenu && this.#matchesAction(canonical, "app.agent.menu")) {
+				// A shared chord (Ctrl+D by default) edits a non-empty draft in this
+				// precedence slot, rather than falling through to other bindings.
+				if (getKeybindings().matchesCanonical(canonical, "tui.editor.deleteCharForward") && !this.textEquals("")) {
 					this.deleteCharForward();
-					// Same post-edit normalization the parent dispatch runs below: an edit that
-					// leaves a bare "->"/"=>" turns it into a reserved queue header, or later
-					// typing lands on the Queueing label instead of the queue body.
 					this.#normalizeQueuePrefix(hadBareQueuePrefix);
 					return;
 				}
-				this.onExit?.();
-				return;
+				if (this.onAgentMenu(data) !== false) return;
 			}
 
 			// Intercept configured dequeue shortcut (restore queued message to editor)
@@ -1968,10 +2211,7 @@ export class CustomEditor extends Editor {
 				return;
 			}
 
-			// Intercept configured retry shortcut. Later user/custom handlers keep
-			// precedence so adding the default Alt+R binding does not steal existing
-			// shortcuts such as app.plan.toggle or extension commands; copy-prompt is
-			// checked above for the same reason.
+			// Intercept retry without overriding user/custom handlers or copy-prompt.
 			if (this.#matchesAction(canonical, "app.retry") && this.onRetry) {
 				const customHandler = this.#customMatchKeys.get(canonical);
 				if (customHandler) {
@@ -2021,15 +2261,15 @@ export class CustomEditor extends Editor {
 		// Enter that the user pressed right after Cmd+V) so they only fire *after* the paste
 		// completes — fixes the race where submit runs against an empty `pendingImages`.
 		if (remaining.length > 0) this.#pendingInput.push(draft ? { draft: remaining } : remaining);
-		if (content.length === 0 && this.onPasteImage) {
+		const image = classifyImagePaste(content);
+		if (image.kind === "clipboard" && this.onPasteImage) {
 			this.#trackAsyncPaste(Promise.resolve(this.onPasteImage()));
 			return true;
 		}
-		const attachmentPaths = extractImagePastePathsFromText(content);
-		if (attachmentPaths && this.onPasteImagePath) {
+		if (image.kind === "paths" && this.onPasteImagePath) {
 			this.#trackAsyncPaste(
 				(async () => {
-					for (const p of attachmentPaths) await this.onPasteImagePath?.(p);
+					for (const p of image.paths) await this.onPasteImagePath?.(p);
 				})(),
 			);
 			return true;
@@ -2041,6 +2281,7 @@ export class CustomEditor extends Editor {
 		else this.pasteText(content);
 		this.#collapseSkillTokens();
 		this.#collapseModelMentions();
+		this.#collapseAgentMentions();
 		// No async paste was started; drain the queued trailing bytes ourselves.
 		this.#drainPendingInput();
 		return true;
@@ -2048,8 +2289,11 @@ export class CustomEditor extends Editor {
 
 	/** Promote a newly formed bare `->` / `=>` prefix to a reserved header line by opening the
 	 *  queue body beneath it. `hadBareQueuePrefix` is the pre-edit state: a prompt that was
-	 *  already just the prefix is left alone so the user can keep editing it. */
+	 *  already just the prefix is left alone so the user can keep editing it. Natively drawn
+	 *  (Tern), the prefix stays as dimmed text rather than a `Queueing` label, so the body
+	 *  goes on the same line and nothing is opened. */
 	#normalizeQueuePrefix(hadBareQueuePrefix: boolean): void {
+		if (isNativeRendering()) return;
 		if (hadBareQueuePrefix || !(this.textEquals("->") || this.textEquals("=>"))) return;
 		const cursor = this.getCursor();
 		if (cursor.line === 0 && cursor.col === 2) {
@@ -2082,9 +2326,8 @@ export class CustomEditor extends Editor {
 		// standalone editor with no callback clears its own text.
 		const parsed = parseKey(data);
 		const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
-		if (canonical !== undefined && this.#matchesAction(canonical, "app.clear")) {
-			if (this.onClear) this.onClear();
-			else this.setText("");
+		if (canonical !== undefined && this.#matchesAction(canonical, "app.interrupt")) {
+			this.onCancel?.();
 			return;
 		}
 		if (canonical !== undefined && this.#matchesAction(canonical, "app.clipboard.pasteImage") && this.onPasteImage) {
@@ -2099,5 +2342,6 @@ export class CustomEditor extends Editor {
 		super.handleInput(data);
 		this.#collapseSkillTokens();
 		this.#collapseModelMentions();
+		this.#collapseAgentMentions();
 	}
 }

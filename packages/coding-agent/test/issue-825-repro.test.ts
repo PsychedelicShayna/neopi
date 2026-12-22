@@ -58,6 +58,7 @@ function makeFakeSession() {
 	});
 
 	const session = {
+		agent: { peekSteeringQueue: () => steering, peekFollowUpQueue: () => followUp },
 		isStreaming: true,
 		isCompacting: false,
 		extensionRunner: undefined,

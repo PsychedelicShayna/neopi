@@ -50,6 +50,7 @@ interface Harness {
 	saved: ChainsConfigDoc[];
 	notices: string[];
 	loaded: ChainConfigScope[];
+	settled: () => Promise<void>;
 	press: (...keys: string[]) => void;
 	/** Replace an Input's prefilled value, then type `text`. */
 	retype: (text: string) => void;
@@ -63,6 +64,7 @@ function makeOverlay(
 	const saved: ChainsConfigDoc[] = [];
 	const notices: string[] = [];
 	const loaded: ChainConfigScope[] = [];
+	let onIdle: (() => void) | undefined;
 	const overlay = new ChainConfigOverlayComponent(
 		{} as unknown as TUI,
 		{ ...deps, ...dependencyOverrides },
@@ -77,7 +79,12 @@ function makeOverlay(
 				saved.push(structuredClone(savedDoc));
 			},
 			close: () => {},
-			requestRender: () => {},
+			requestRender: () => {
+				if (onIdle && !overlay.blocksMenuHistory) {
+					onIdle();
+					onIdle = undefined;
+				}
+			},
 			notify: message => notices.push(message),
 			...overrides,
 		},
@@ -89,7 +96,13 @@ function makeOverlay(
 		press("\x15"); // Ctrl+U clears the prefilled name.
 		press(text);
 	};
-	return { overlay, saved, notices, loaded, press, retype };
+	const settled = () => {
+		if (!overlay.blocksMenuHistory) return Promise.resolve();
+		const signal = Promise.withResolvers<void>();
+		onIdle = signal.resolve;
+		return signal.promise;
+	};
+	return { overlay, saved, notices, loaded, press, retype, settled };
 }
 
 /** Walk the chain-detail list down to "+ Add step" and create a step with `name` + `prompt`. */
@@ -129,7 +142,7 @@ describe("ChainConfigOverlayComponent", () => {
 		addStep(harness, 1, "Proofread", "Fix typos only.");
 
 		press(ESC); // chain detail → list
-		press(DOWN, DOWN, DOWN); // chain row → + New chain → Scope → Save & apply
+		press(DOWN, DOWN); // chain row → + New chain → Save & apply
 		press(ENTER);
 		await Bun.sleep(0);
 
@@ -166,7 +179,7 @@ describe("ChainConfigOverlayComponent", () => {
 		press("\x1b[1;3B"); // Alt+Down: step 1 swaps with step 2
 		expect(overlay.render(120).join("\n")).toContain("1. Proofread");
 
-		press(ESC, DOWN, DOWN, DOWN, ENTER); // list → Save & apply
+		press(ESC, DOWN, DOWN, ENTER); // list → Save & apply
 		await Bun.sleep(0);
 
 		expect(saved[0]?.chains[0]?.steps.map(step => step.name)).toEqual(["Proofread", "Tighten"]);
@@ -188,7 +201,7 @@ describe("ChainConfigOverlayComponent", () => {
 
 		press(ENTER, DOWN, DOWN, DOWN); // open chain, land on step 2
 		press("["); // move step 2 up
-		press(ESC, DOWN, DOWN, DOWN, ENTER);
+		press(ESC, DOWN, DOWN, ENTER);
 		await Bun.sleep(0);
 
 		expect(saved[0]?.chains[0]?.steps.map(step => step.name)).toEqual(["Proofread", "Tighten"]);
@@ -200,7 +213,7 @@ describe("ChainConfigOverlayComponent", () => {
 		});
 		const { press, saved, notices } = harness;
 
-		press(DOWN, DOWN, DOWN, ENTER); // Save & apply
+		press(DOWN, DOWN, ENTER); // Save & apply
 		await Bun.sleep(0);
 
 		expect(saved).toHaveLength(0);
@@ -213,24 +226,77 @@ describe("ChainConfigOverlayComponent", () => {
 		const harness = makeOverlay({ chains: [{ name: "Empty", steps: [] }] });
 		const { press, saved, notices } = harness;
 
-		press(DOWN, DOWN, DOWN, ENTER);
+		press(DOWN, DOWN, ENTER);
 		await Bun.sleep(0);
 
 		expect(saved).toHaveLength(0);
 		expect(notices[0]).toContain("no steps");
 	});
 
-	it("loads the other scope from the scope toggle row", async () => {
+	it("keeps Tab on the panes and routes keys, mouse and native events through one scope strip", async () => {
 		const harness = makeOverlay({
 			chains: [{ name: "Polish", steps: [{ name: "Tighten", prompt: "x" }] }],
 		});
 		const { press, loaded, overlay } = harness;
 
-		press(DOWN, DOWN, ENTER); // chain row → + New chain → Scope
-		await Bun.sleep(0);
+		const strip = Bun.stripANSI(overlay.render(80)[1]!);
+		expect(strip).toContain("Project");
+		press("\t");
+		expect(overlay.navigationSnapshot().previewFocused).toBe(true);
+		expect(loaded).toEqual([]);
+		press("\x13");
+		await harness.settled();
 
-		expect(loaded).toEqual(["user"]);
-		expect(overlay.render(120).join("\n")).toContain("user");
+		expect(loaded).toEqual(["session"]);
+		expect(overlay.scope).toBe("session");
+		press("\x1b[115;6u");
+		await harness.settled();
+		expect(overlay.scope).toBe("project");
+		overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "global" });
+		await harness.settled();
+		expect(overlay.scope).toBe("global");
+		const col = Bun.stripANSI(overlay.render(138)[1]!).indexOf("Project") + 1;
+		press(`\x1b[<0;${col};2M`);
+		await harness.settled();
+		expect(loaded).toEqual(["session", "project", "user", "project"]);
+	});
+
+	it.each(["user", "session"] as const)("reopens clean %s history from the current roster by name", async scope => {
+		const chain = (name: string, prompt: string) => ({ name, steps: [{ name: "step", prompt }] });
+		const old = makeOverlay(
+			{ chains: [] },
+			{ loadDoc: async () => ({ chains: [chain("First", "old"), chain("Keep", "old")] }) },
+		);
+		old.overlay.requestScope(scope === "user" ? "global" : scope);
+		await old.settled();
+		old.press("\x1b[B");
+		const snapshot = old.overlay.navigationSnapshot();
+		expect(ChainConfigOverlayComponent.historyScope(snapshot, undefined)).toBe(scope);
+		const current = { chains: [chain("Other", "new"), chain("Another", "new"), chain("Keep", "fresh")] };
+		const reopened = makeOverlay(
+			{ chains: [] },
+			{
+				loadDoc: async requested => {
+					expect(requested).toBe(scope);
+					return current;
+				},
+			},
+		);
+		reopened.overlay.restoreNavigation(snapshot);
+		await reopened.settled();
+		expect(reopened.overlay.navigationSnapshot()).toMatchObject({
+			scope,
+			doc: current,
+			content: { selectedValue: "chain:2" },
+		});
+		const removed = makeOverlay({ chains: [] }, { loadDoc: async () => ({ chains: current.chains.slice(0, 2) }) });
+		removed.overlay.restoreNavigation(snapshot);
+		await removed.settled();
+		expect(removed.overlay.navigationSnapshot()).toMatchObject({
+			scope,
+			doc: { chains: current.chains.slice(0, 2) },
+			content: { selectedValue: "chain:0" },
+		});
 	});
 
 	it("refuses to switch scope with unsaved edits", async () => {
@@ -240,8 +306,11 @@ describe("ChainConfigOverlayComponent", () => {
 		press(ENTER); // + New chain
 		retype("Draft");
 		press(ENTER, ESC); // create chain (dirty), back to list
-		press(DOWN, DOWN, ENTER); // Scope row
-		await Bun.sleep(0);
+		expect(plain(harness.overlay.render(138))).toContain("Close discards changes");
+		expect(plain(harness.overlay.render(138))).not.toContain("Esc close");
+		press("\x13", "c");
+		harness.overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "session" });
+		expect(harness.overlay.menuHistoryBlockedReason(undefined)).toContain("Unsaved changes");
 
 		expect(loaded).toEqual([]);
 		expect(notices[0]).toContain("Unsaved changes");
@@ -325,7 +394,7 @@ describe("ChainConfigOverlayComponent", () => {
 		expect(list).toContain("Steps (2 of 3 on):");
 		expect(list).toContain("2. Proofread (off)");
 
-		press(DOWN, DOWN, DOWN, ENTER); // Save & apply
+		press(DOWN, DOWN, ENTER); // Save & apply
 		await Bun.sleep(0);
 		expect(saved[0]?.chains[0]?.steps).toEqual([
 			{ name: "Tighten", model: "@smol", prompt: "Cut the slop." },
@@ -419,7 +488,7 @@ describe("ChainConfigOverlayComponent", () => {
 		press(ENTER, "/", "first", ENTER, "l");
 		expect(overlay.navigationSnapshot().context.screen).toBe("step");
 		const snapshot = overlay.navigationSnapshot();
-		const restored = makeOverlay({ chains: [] });
+		const restored = makeOverlay(structuredClone(snapshot.doc));
 		restored.overlay.restoreNavigation(snapshot);
 		expect(restored.overlay.navigationSnapshot()).toEqual(snapshot);
 		const count = visits.length;
@@ -437,7 +506,7 @@ describe("ChainConfigOverlayComponent", () => {
 		press("k", "l", " draft hjkl");
 		const snapshot = overlay.navigationSnapshot();
 		expect(snapshot.context.screen).toBe("prompt");
-		const restored = makeOverlay({ chains: [] });
+		const restored = makeOverlay(structuredClone(snapshot.doc));
 		restored.overlay.restoreNavigation(snapshot);
 		expect(restored.overlay.navigationSnapshot()).toEqual(snapshot);
 		expect(saved).toEqual([]);
@@ -471,7 +540,7 @@ describe("ChainConfigOverlayComponent", () => {
 				},
 			],
 		});
-		const contentRows = overlay.render(100).length - 5;
+		const contentRows = overlay.render(100).findLastIndex(line => Bun.stripANSI(line).startsWith("├")) - 4;
 		const list = overlay.navigationSnapshot().content;
 		const visits: string[] = [];
 		overlay.onNavigationVisit = page => visits.push(page);
@@ -539,7 +608,7 @@ describe("ChainConfigOverlayComponent", () => {
 			previewScroll: snapshot.previewScroll,
 		});
 		expect(overlay.navigationSnapshot().content).toEqual(snapshot.content);
-		const restored = makeOverlay({ chains: [] });
+		const restored = makeOverlay(structuredClone(snapshot.doc));
 		restored.overlay.restoreNavigation(snapshot);
 		expect(restored.overlay.navigationSnapshot()).toEqual(snapshot);
 		restored.press("/");
@@ -688,7 +757,7 @@ describe("ChainConfigOverlayComponent", () => {
 		press(ENTER, DOWN, DOWN, ENTER, DOWN, DOWN, ENTER, DOWN);
 		const snapshot = overlay.navigationSnapshot();
 		expect(snapshot.content).toMatchObject({ selectedValue: "grep" });
-		const restored = makeOverlay({ chains: [] });
+		const restored = makeOverlay(structuredClone(snapshot.doc));
 		restored.overlay.restoreNavigation(snapshot);
 		restored.press(" ");
 		expect(restored.overlay.navigationSnapshot().content).toMatchObject({ selectedValue: "grep" });
@@ -698,7 +767,7 @@ describe("ChainConfigOverlayComponent", () => {
 	});
 
 	for (const target of ["chain", "step"] as const) {
-		it(`captures the pre-delete ${target} before changing pages and ignores destructive Space/l`, () => {
+		it(`captures the pre-delete ${target} without letting history resurrect it`, () => {
 			const { overlay, press } = makeOverlay({
 				chains: [
 					{
@@ -727,8 +796,9 @@ describe("ChainConfigOverlayComponent", () => {
 			});
 			const count = visits.length;
 			overlay.restoreNavigation(previous);
-			expect(overlay.navigationSnapshot().doc.chains.map(chain => chain.name)).toEqual(["alpha", "beta"]);
-			expect(overlay.navigationSnapshot().doc.chains[0]?.steps.map(step => step.name)).toEqual(["first", "second"]);
+			const chains = overlay.navigationSnapshot().doc.chains;
+			if (target === "chain") expect(chains.map(chain => chain.name)).toEqual(["beta"]);
+			else expect(chains[0]?.steps.map(step => step.name)).toEqual(["second"]);
 			expect(visits).toHaveLength(count);
 		});
 	}
@@ -781,7 +851,7 @@ describe("ChainConfigOverlayComponent", () => {
 	for (const scenario of [
 		{ rows: 1, descriptionLines: 40, overflows: true },
 		{ rows: 24, descriptionLines: 40, overflows: true },
-		{ rows: 14, descriptionLines: 3, overflows: false },
+		{ rows: 24, descriptionLines: 3, overflows: false },
 	]) {
 		it(`keeps the final chain preview content readable at G/End with ${scenario.rows} terminal rows`, () => {
 			const originalRows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
@@ -802,7 +872,8 @@ describe("ChainConfigOverlayComponent", () => {
 				});
 				const initial = overlay.render(100);
 				expect(initial).toHaveLength(Math.max(14, scenario.rows));
-				const contentRows = initial.length - 4 - (scenario.overflows ? 1 : 0);
+				const divider = initial.findLastIndex(line => Bun.stripANSI(line).startsWith("├"));
+				const contentRows = divider - 3 - (scenario.overflows ? 1 : 0);
 				const selected = overlay.navigationSnapshot().content;
 				const visits: string[] = [];
 				overlay.onNavigationVisit = page => visits.push(page);
@@ -814,7 +885,7 @@ describe("ChainConfigOverlayComponent", () => {
 				const end = overlay.navigationSnapshot().previewScroll;
 				const lastContent = (): string => {
 					const frame = overlay.render(100);
-					return Bun.stripANSI(frame[frame.length - (scenario.overflows ? 5 : 4)] ?? "");
+					return scenario.overflows ? Bun.stripANSI(frame[divider - 2] ?? "") : plain(frame.slice(3, divider));
 				};
 				expect(lastContent()).toContain(marker);
 				if (scenario.overflows) {
@@ -838,6 +909,130 @@ describe("ChainConfigOverlayComponent", () => {
 			}
 		});
 	}
+
+	it("copies independently to Session, reserves the active name and keeps the saved suffix on Esc", async () => {
+		const source = {
+			name: "Vault",
+			steps: [{ name: "s", enabled: false, tools: ["read"], prompt: "draft", systemPrompt: "" }],
+		};
+		const existing = { ...source, name: "Vault (copy)" };
+		const { overlay, press, saved, settled } = makeOverlay(
+			{ chains: [source] },
+			{
+				activeName: () => "Vault (copy) 2",
+				loadDoc: async scope => {
+					expect(scope).toBe("session");
+					return { chains: [existing] };
+				},
+			},
+		);
+		expect(plain(overlay.render(80))).toContain("c Copy to another scope");
+		press("c", DOWN, ENTER);
+		await settled();
+		expect(overlay.scope).toBe("session");
+		expect(saved[0]?.chains[1]).toEqual({ ...source, name: "Vault (copy) 3" });
+		expect(overlay.navigationSnapshot()).toMatchObject({
+			context: { screen: "chainName" },
+			content: { value: "Vault (copy) 3" },
+		});
+		overlay.handleNativeEvent({ type: "select", key: "scope/tabs", item: "global" });
+		expect(overlay.scope).toBe("session");
+		press(ESC, DOWN, DOWN, SPACE);
+		expect(source.steps[0]?.enabled).toBe(false);
+		expect(saved).toHaveLength(1);
+		expect(saved[0]?.chains[1]?.steps[0]?.enabled).toBe(false);
+		expect(overlay.navigationSnapshot().doc.chains[1]?.steps[0]?.enabled).toBeUndefined();
+	});
+
+	it("persists a target rename, refusing duplicate or selected names without changing the source", async () => {
+		const chain = { name: "Vault", steps: [{ name: "s", prompt: "text" }] };
+		const { overlay, press, retype, saved, settled } = makeOverlay(
+			{ chains: [chain] },
+			{
+				activeName: () => "active",
+				loadDoc: async () => ({ chains: [{ ...chain, name: "existing" }] }),
+			},
+		);
+		overlay.handleNativeEvent({ type: "action", key: "", act: "copy", mods: [] });
+		expect(overlay.navigationSnapshot().context.screen).toBe("copy");
+		overlay.handleNativeEvent({ type: "action", key: "", act: "confirm", mods: [] });
+		await settled();
+		for (const name of ["active", "existing"]) {
+			retype(name);
+			press(ENTER);
+			expect(overlay.navigationSnapshot().context.screen).toBe("chainName");
+			expect(saved).toHaveLength(1);
+		}
+		retype("My chain");
+		press(ENTER);
+		await settled();
+		expect(overlay.scope).toBe("global");
+		expect(saved[1]?.chains.map(item => item.name)).toEqual(["existing", "My chain"]);
+		expect(chain.name).toBe("Vault");
+	});
+
+	it("holds scope and history through a pending copy and reports a failed write on the source", async () => {
+		const gate = Promise.withResolvers<void>();
+		const doc = { chains: [{ name: "Vault", steps: [{ name: "s", prompt: "text" }] }] };
+		const started = Promise.withResolvers<void>();
+		const { overlay, press, settled } = makeOverlay(doc, {
+			save: () => {
+				started.resolve();
+				return gate.promise;
+			},
+		});
+		press("c", ENTER);
+		await started.promise;
+		press(ESC, "\x13");
+		expect(overlay.blocksMenuHistory).toBe(true);
+		expect(overlay.scope).toBe("project");
+		gate.reject(new Error("target changed"));
+		await settled();
+		expect(overlay.navigationSnapshot()).toMatchObject({ doc, scope: "project", context: { screen: "list" } });
+		expect(plain(overlay.render(100))).toContain("target changed");
+	});
+
+	it("shows unavailable Session failures on the roster and does not replace the source", async () => {
+		const doc = { chains: [{ name: "Vault", steps: [{ name: "s", prompt: "test" }] }] };
+		const { overlay, press, saved, settled } = makeOverlay(doc, {
+			loadDoc: async () => {
+				throw new Error("Missing session transcript");
+			},
+		});
+		press("\x13");
+		await settled();
+		expect(overlay.scope).toBe("project");
+		expect(plain(overlay.render(80))).toContain("Missing session transcript");
+		press("c", DOWN, ENTER);
+		await settled();
+		expect(saved).toEqual([]);
+		expect(overlay.navigationSnapshot()).toMatchObject({ scope: "project", doc });
+		expect(plain(overlay.render(80))).toContain("Missing session transcript");
+	});
+
+	it("rejects filter, detail and confirmation scope changes, and late loads after teardown", async () => {
+		const pending = Promise.withResolvers<ChainsConfigDoc>();
+		let loads = 0;
+		const { overlay, press } = makeOverlay(
+			{ chains: [{ name: "Vault", steps: [{ name: "s", prompt: "text" }] }] },
+			{
+				loadDoc: () => {
+					loads++;
+					return pending.promise;
+				},
+			},
+		);
+		press("/", "c");
+		overlay.requestScope("session");
+		press(ENTER, ESC, ENTER, "\x13", ESC, DELETE, "\x13");
+		expect(loads).toBe(0);
+		press(ESC, "\x13");
+		expect(loads).toBe(1);
+		overlay.leaveMenu();
+		pending.resolve({ chains: [] });
+		await pending.promise;
+		expect(overlay.scope).toBe("project");
+	});
 });
 
 let previousVimMode: boolean;

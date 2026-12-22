@@ -24,9 +24,26 @@ and chat routes) can select and run it without knowing what it is.
 
 The runner is **model-shaped**: it is invoked exactly like a provider,
 `(model, context, options) → AssistantMessageEventStream`, and inside one such
-call it walks the graph. Each hop is a fresh, stateless call to a member's
-model with `[role prompt] + [envelope(x)]`; continuity between hops is carried
-only by the declared transit context `x`, which is why `x` is mandatory.
+call it walks the graph. Each hop of a model member is a fresh, stateless call
+to its model with `[role prompt] + [envelope(x)]`; continuity between members is
+carried only by the declared transit context `x`, which is why `x` is mandatory.
+An agent member (`kind = "agent"`) additionally gets its own earlier exchanges
+in this conversation before the envelope: `[role prompt] + [its envelopes and
+answers so far] + [envelope(x)]`. That context is per member id, is never
+checkpointed, survives from one run to the next, and ends when the host drops
+its runs (`/clear`, session switch, branch, restart). After its first exchange
+an agent's envelope renders `{{conversation}}` empty, and when the retained
+context no longer fits the model its oldest exchanges are dropped.
+An exchange is recorded when that agent's hop succeeds, even if a later member
+fails. A failed hop neither adds an exchange nor evicts an earlier one. Evicting
+history does not reintroduce the operator conversation. The saved source and
+member id identify the agent: editing its prompt in place keeps its exchanges;
+switching to a different source with the same mixture name starts a new bank.
+If a model does not report a context window, fitting has no window-based
+eviction bound; retained exchanges remain until the conversation is cleared.
+If a provider rejects a request that the local estimate considered small enough,
+the failed hop leaves history untouched; a retry can therefore fail again.
+Clearing the conversation or reducing the current handoff can recover it.
 
 Five invariants, each forced by a verified property of the codebase:
 
@@ -299,7 +316,7 @@ interface MemberBase {
 }
 
 export interface ModelMember extends MemberBase {
-  kind?: "model";
+  kind?: "model" | "agent";             // agent: its own exchanges precede each later hop's envelope
   model: string;                        // `provider/id[:effort]` or `@role[:effort]`
   role?: string;                        // role preset name
   systemPrompt?: string;                // inline role prompt; wins over `role`
@@ -2518,8 +2535,9 @@ and callbacks:
 
 Slash command `/moa` (renamed from `/mixture`, Amendment 6.16) in
 `packages/coding-agent/src/slash-commands/builtin-collaboration.ts` beside
-`chain`: `/moa configure` opens the overlay, `/moa list` prints discovered
-definitions with their validation state, `/moa use <name>` is
+`chain`: `/moa configure` opens the overlay; `/moa web [project|user]`
+opens the browser editor. `/moa list` prints discovered definitions with their
+validation state, and `/moa use <name>` is
 `/model mixture/<name>`, `/moa reset` drops the current run (§6.3) and
 appends a `run_reset` lifecycle record (§4.8) so the dropped run cannot be
 restored or re-hydrated, `/moa status` prints the active run's hop, member,
@@ -2546,6 +2564,35 @@ saved mixture in the list activates it. During a run,
 Opening or navigating a persisted session restores the latest committed,
 unfinished checkpoint on the active branch; a completed or reset run does
 not resume.
+
+#### Browser editor
+
+Run `/moa web` in the interactive session whose workspace you want to edit.
+NeoPi opens the graph editor in Tern or your system browser and prints its local
+URL. Use `/moa web user` to open the user scope first; the editor can switch
+between the two scopes. Project scope edits the invoking workspace's VCS root
+(or its working directory outside a repository). User scope edits the invoking
+session's agent directory and is shared by workspaces using that directory.
+The editor displays the exact destination before you save.
+
+Use the graph inspector to select the entry model, configure members and
+verdicts, and connect them with directed handoffs. Routing conditions are
+judge rubrics when multiple outgoing edges are eligible, not Boolean filters.
+Tools, steering, fan-out, and gateway serving are shown but unavailable in M2.
+**Validate** checks the draft with the same settings and model registry as the
+invoking session. **Save** writes canonical `MIXTURES.toml` (comments and
+formatting are not kept), checks for intervening changes, and immediately
+refreshes that workspace's model roster. Running mixtures keep their pinned
+revision. A higher-priority source can still shadow a saved definition.
+If a source contains fields NeoPi cannot keep, the editor still loads the
+parts it understands and shows source warnings and the canonical preview.
+As in Deck, you must confirm before saving a rewrite that discards those
+fields. Reload if another editor changed the source after you opened it.
+
+The server binds only to `127.0.0.1` on an available port. The URL contains a
+private launch token: don't share it. A new launch from the same session
+replaces the previous URL. Moving or replacing the invoking session invalidates
+the editor rather than redirecting its writes to another workspace.
 
 ## 11. Validation rules
 

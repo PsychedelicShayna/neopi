@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { streamAnthropic as streamWithWatchdog } from "../src/providers/register-builtins";
 import { streamAnthropic } from "../src/providers/anthropic";
 import type { AnthropicMessagesClientLike } from "../src/providers/anthropic-client";
 import type { Context, Model } from "../src/types";
+import { raceWithSignal } from "../src/utils/abort";
 import { waitForDelayOrAbort } from "./helpers";
 
 const model: Model<"anthropic-messages"> = buildModel({
@@ -117,6 +119,86 @@ async function drainMicrotasksUntil(predicate: () => boolean, errorMessage: stri
 afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+});
+
+describe("Anthropic caller abort usage", () => {
+	it("preserves prompt usage reported before the first content event", async () => {
+		const controller = new AbortController();
+		const firstFrameRead = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const timestamp = 1_750_000_000_000;
+		const now = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+		const client = {
+			messages: {
+				create: () => ({
+					async withResponse() {
+						return {
+							data: {
+								async *[Symbol.asyncIterator]() {
+									yield writeToolCallOpening[0];
+									firstFrameRead.resolve();
+									await release.promise;
+								},
+							},
+							response: new Response(),
+							request_id: "req_abort",
+						};
+					},
+				}),
+			},
+		} as unknown as AnthropicMessagesClientLike;
+		const stream = streamWithWatchdog(model, context, { client, signal: controller.signal });
+		const deadline = AbortSignal.timeout(2_000);
+		try {
+			await raceWithSignal(firstFrameRead.promise, deadline);
+			now.mockReturnValue(timestamp + 500);
+			controller.abort();
+			expect((await raceWithSignal(stream[Symbol.asyncIterator]().next(), deadline)).value).toMatchObject({
+				type: "error",
+				reason: "aborted",
+				error: { timestamp, usage: { input: 10, totalTokens: 10 } },
+			});
+			expect(await stream.result()).toMatchObject({
+				stopReason: "aborted",
+				timestamp,
+				usage: { input: 10, totalTokens: 10 },
+			});
+		} finally {
+			controller.abort();
+			release.resolve();
+		}
+	});
+
+	it("does not bill a Copilot estimate when aborted before headers", async () => {
+		const controller = new AbortController();
+		const release = Promise.withResolvers<Response>();
+		const modelOnCopilot = buildModel({
+			...model,
+			provider: "github-copilot",
+			baseUrl: "https://api.githubcopilot.com",
+			premiumMultiplier: 3,
+		});
+		const stream = streamWithWatchdog(modelOnCopilot, context, {
+			apiKey: "ghu_test_token",
+			acceptEmptyResponse: true,
+			fetch: () => release.promise,
+			signal: controller.signal,
+		});
+		const deadline = AbortSignal.timeout(2_000);
+		const iterator = stream[Symbol.asyncIterator]();
+		try {
+			expect((await raceWithSignal(iterator.next(), deadline)).value?.type).toBe("start");
+			controller.abort();
+			const result = await raceWithSignal(stream.result(), deadline);
+			expect(result.stopReason).toBe("aborted");
+			expect(result.usage.totalTokens).toBe(0);
+			expect(result.usage.premiumRequests).toBeUndefined();
+		} finally {
+			controller.abort();
+			release.resolve(new Response(null, { status: 499 }));
+			await iterator.return?.();
+		}
+	});
 });
 
 describe("anthropic ping keepalive idle cap", () => {

@@ -179,6 +179,62 @@ describe("SessionManager.peekSessionInit", () => {
 		expect(await SessionManager.peekSessionInit(file, new LargeFileSessionStorage())).toBeNull();
 	});
 
+	function initEntry(id: string, systemPrompt: string) {
+		return {
+			type: "session_init",
+			id,
+			parentId: "s1",
+			timestamp: "2026-08-15T00:00:00.000Z",
+			systemPrompt: [systemPrompt],
+			task: "task",
+			tools: [],
+		};
+	}
+
+	const header = { type: "session", version: 3, id: "s1", timestamp: "2026-08-15T00:00:00.000Z", cwd: "/tmp" };
+	const ansiOutput = {
+		type: "message",
+		id: "m1",
+		parentId: "s1",
+		timestamp: "2026-08-15T00:00:00.000Z",
+		message: { role: "user", content: "\u001b[31mred\u001b[0m", timestamp: 0 },
+	};
+
+	it("finds the latest session_init whose type is spelled with a JSON escape in a line-framed journal", async () => {
+		const file = path.join(makeTempDir("@pi-peek-escaped-"), "escaped.jsonl");
+		const escapedLatest = JSON.stringify(initEntry("i2", "latest")).replace('"session_init"', '"session\\u005finit"');
+		const lines = [
+			JSON.stringify(header),
+			JSON.stringify(initEntry("i1", "first")),
+			JSON.stringify(ansiOutput),
+			escapedLatest,
+		];
+		await Bun.write(file, `${lines.join("\n")}\n`);
+
+		for (const storage of [new FileSessionStorage(), new LargeFileSessionStorage()]) {
+			const peek = await SessionManager.peekSessionInit(file, storage);
+			expect(peek?.cwd).toBe("/tmp");
+			expect(peek?.init?.systemPrompt).toEqual(["latest"]);
+		}
+	});
+
+	it("finds the latest session_init recorded across several lines", async () => {
+		const file = path.join(makeTempDir("@pi-peek-multiline-"), "multiline.jsonl");
+		const lines = [
+			JSON.stringify(header),
+			JSON.stringify(initEntry("i1", "first")),
+			JSON.stringify(ansiOutput),
+			JSON.stringify(initEntry("i2", "latest"), null, 2),
+		];
+		await Bun.write(file, `${lines.join("\n")}\n`);
+
+		for (const storage of [new FileSessionStorage(), new LargeFileSessionStorage()]) {
+			const peek = await SessionManager.peekSessionInit(file, storage);
+			expect(peek?.cwd).toBe("/tmp");
+			expect(peek?.init?.systemPrompt).toEqual(["latest"]);
+		}
+	});
+
 	it("returns null for a file that cannot be read", async () => {
 		const peek = await SessionManager.peekSessionInit(path.join(makeTempDir("@pi-peek-missing-"), "nope.jsonl"));
 		expect(peek).toBeNull();

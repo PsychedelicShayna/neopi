@@ -38,6 +38,8 @@ import {
 	type AgentRefExpectation,
 	AgentRegistry,
 	type AgentRegistryApi,
+	holdTranscript,
+	inTranscriptScope,
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "./agent-registry";
@@ -505,11 +507,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			detached: false,
 		};
 
-		park.promise = (async () => {
+		park.promise = inTranscriptScope(async () => {
 			try {
 				// Yield so a same-tick ensureLive/hub-send can cancel before we
 				// commit to dispose. Deterministic with Promise microtasks; no timers.
 				await Promise.resolve();
+				if (cancelled) return;
+				// Keep the writer visible to any move until it can detach and close.
+				using transcript = new DisposableStack();
+				if (ref.sessionFile) {
+					const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+					holdTranscript(transcript, held instanceof Promise ? await held : held);
+				}
 				if (cancelled) return;
 
 				// Re-check liveness: release/unregister/replace may have raced us.
@@ -546,7 +555,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				// have replaced us only after we resolved).
 				if (this.#parks.get(id) === park) this.#parks.delete(id);
 			}
-		})();
+		});
 
 		this.#parks.set(id, park);
 		return park.promise;
@@ -613,7 +622,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const inflight = this.#revivals.get(id);
 		if (inflight?.ref === ref) return inflight.promise;
 		if (ref.session) return ref.session;
-		const revival = this.#resolveAndRevive(id, ref);
+		const revival = inTranscriptScope(() => this.#resolveAndRevive(id, ref));
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
 		try {
@@ -632,7 +641,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	async #reopen(id: string, killed: AgentRef): Promise<AgentRef> {
 		const inflight = this.#reopens.get(id);
 		if (inflight?.ref === killed) return inflight.promise;
-		const pending: ReopeningAgent = { ref: killed, promise: this.#reopenKilled(id, killed) };
+		const pending: ReopeningAgent = { ref: killed, promise: inTranscriptScope(() => this.#reopenKilled(id, killed)) };
 		this.#reopens.set(id, pending);
 		try {
 			return await pending.promise;
@@ -657,6 +666,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (this.#disposed || (root && disposedRoots.has(root))) {
 			throw new Error(`Agent "${id}" revival aborted: its owning lifecycle was disposed.`);
 		}
+		using transcript = new DisposableStack();
+		const held = this.#registry.reserveSubagentTranscript(id, sessionFile);
+		const location = held instanceof Promise ? await held : held;
+		holdTranscript(transcript, location);
 		// Only decides whether the kill can be undone; the cold-revive path builds
 		// its own reviver for the fresh generation.
 		const reviver = await factory(killed);
@@ -672,7 +685,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const reopened = this.#registry.reopen(id, killed);
 		if (!reopened) throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
-		await removeAgentTombstone(id, sessionFile);
+		await removeAgentTombstone(id, location.parentFile);
 		return reopened;
 	}
 
@@ -691,8 +704,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		let revive = prior?.revive;
 		let coldAdopted = false;
 		const root = prior?.root ?? this.#registry.rootOf(id);
-		if (!revive && ref.status === "parked" && ref.sessionFile && this.#persistedReviverFactory) {
-			revive = await this.#persistedReviverFactory(ref);
+		const factory = this.#persistedReviverFactory;
+		if (!revive && ref.status === "parked" && ref.sessionFile && factory) {
+			// Only reserve the probe here. The reviver reserves again at its actual
+			// open, possibly on another thread; never nest those reservations.
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			const location = held instanceof Promise ? await held : held;
+			using probe = new DisposableStack();
+			holdTranscript(probe, location);
+			revive = await factory(ref);
+			probe.dispose();
 			// Teardown can complete during the factory await. A late cold revive must
 			// not cold-adopt (and later attach a live session + TTL) into a disposed
 			// manager — reject deterministically before creating any session.
@@ -751,6 +772,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * reopens the transcript.
 	 */
 	async release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
+		return inTranscriptScope(() => this.#release(id, expected, options));
+	}
+
+	async #release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
 		const adopted = this.#adopted.get(id);
 		const current = this.#registry.get(id);
 		const currentMatches =
@@ -773,6 +798,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// Prefer cancel when the session is still live so release owns dispose.
 			if (!park.detached) park.cancel();
 			await park.promise;
+		}
+		using transcript = new DisposableStack();
+		if (ref.sessionFile && (ref.session || options?.tombstone)) {
+			const held = this.#registry.reserveSubagentTranscript(id, ref.sessionFile);
+			holdTranscript(transcript, held instanceof Promise ? await held : held);
 		}
 		// A guarded cancellation release may have yielded to an in-flight park.
 		// Revalidate after that await: ensureLive can cancel the park, retain the
@@ -818,6 +848,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
+			transcript.dispose();
 			try {
 				await onRelease?.();
 			} catch (error) {
@@ -978,10 +1009,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		clearTimeout(adopted.timer);
 		const timer = setTimeout(() => {
 			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
+			// Do not drop admitted IRC or mode work in the gap between live turns.
+			// Retry idle parking once the TTL passes anew.
+			if (adopted.ref.session?.ircWakesPending || adopted.ref.session?.hasPendingWake) {
 				this.#armTimer(id, adopted);
 				return;
 			}

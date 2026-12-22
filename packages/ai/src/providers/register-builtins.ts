@@ -101,6 +101,8 @@ function forwardStream<TApi extends Api>(
 	abortTracker: AbortSourceTracker,
 	limits?: StreamLimits,
 ): void {
+	// Built-in streams expose synchronous usage reports and local tool activity.
+	const providerStream = source instanceof EventStreamImpl ? source : undefined;
 	(async () => {
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
@@ -132,7 +134,6 @@ function forwardStream<TApi extends Api>(
 			// Providers with a server-driven local tool bridge (e.g. the Cursor
 			// exec channel) mark their stream busy while a local tool runs; the
 			// watchdog must not read that silence as a provider stall (#4593).
-			const localWorkSource = source instanceof EventStreamImpl ? source : undefined;
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,
 				firstItemTimeoutMs,
@@ -148,7 +149,7 @@ function forwardStream<TApi extends Api>(
 				// `idleTimeoutMs` while we're still legitimately waiting on the model's
 				// first response (slow first-token from reasoning models, cold proxies, etc.).
 				isProgressItem: event => (event as AssistantMessageEvent).type !== "start",
-				localWork: localWorkSource,
+				localWork: providerStream,
 			});
 
 			for await (const event of watchedSource) {
@@ -162,6 +163,12 @@ function forwardStream<TApi extends Api>(
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
 			const message = createProviderStreamError(model, error, stopReason);
+			const report = providerStream?.providerReportedUsage;
+			if (report) {
+				// Copy the cumulative report without waiting for the source to close.
+				message.usage = structuredClone(report.usage);
+				message.timestamp = report.timestamp;
+			}
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
 		}
@@ -265,6 +272,17 @@ export const streamGoogleVertex = createLazyProviderStream(
 	mod => mod.streamGoogleVertex,
 );
 
+/**
+ * Stream Kiro with provider-owned timeout handling. Loaded on first use like
+ * every other built-in provider in this table (see `createLazyProviderStream`):
+ * a static import would pull the Kiro transport into every process's startup.
+ */
+export const streamKiro = createLazyProviderStream(
+	() => import("./kiro/stream"),
+	(mod): ProviderStream<"kiro-api"> => mod.streamKiro,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
+);
+
 /** Stream Codex with provider-owned timeout handling. */
 export const streamOpenAICodexResponses = createLazyProviderStream(
 	() => import("./openai-codex-responses"),
@@ -298,6 +316,12 @@ export const streamCursor = createLazyProviderStream(
 export const streamDevin = createLazyProviderStream(
 	() => import("./devin"),
 	mod => mod.streamDevin,
+);
+
+/** Stream the Antigravity CLI (`agy acp`) through the shared watchdog. */
+export const streamAntigravityCli = createLazyProviderStream(
+	() => import("./antigravity-cli"),
+	mod => mod.streamAntigravityCli,
 );
 
 /** Stream Apple's on-device Foundation Model through the shared watchdog. */

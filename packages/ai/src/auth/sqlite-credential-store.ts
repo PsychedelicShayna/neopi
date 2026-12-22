@@ -1329,7 +1329,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		return results;
 	}
-	/** Keep the row identity check and durable cache merge under the same SQLite write lease. */
+	/** Fence an exact active-row read or a bound cache merge in one SQLite snapshot. */
 	withPinnedUsageTransaction<T>(id: number, apply: (row: StoredAuthCredential | undefined) => T): T {
 		return this.#db.transaction(() => {
 			const raw = this.#getActiveByIdStmt.get(id) as AuthRow | undefined;
@@ -1350,6 +1350,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				id: row.id,
 				provider: row.provider,
 				type: row.credential_type === "api_key" ? "api_key" : "oauth",
+				identityKey: resolveRowCredentialIdentityKey(row.provider, row),
 				cause: row.disabled_cause ?? "disabled",
 			};
 			if (credential?.type === "oauth") {

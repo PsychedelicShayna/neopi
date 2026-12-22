@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { TspAgentProps, TspChecklistProps } from "@oh-my-pi/pi-wire";
 import type { NativeChild, NativeNode } from "../src/native/node";
 import { setNativeRendering } from "../src/native/state";
+import { setModelIdPrefixSource, setShortModelSlugsEnabled } from "../src/render/model-slug";
 import type { AgentProgress, TaskToolDetails } from "../src/tools/task";
 import { taskToolRenderer } from "../src/tools/task";
 import type { TodoToolDetails } from "../src/tools/todo";
@@ -33,14 +34,13 @@ describe("native todo", () => {
 						{ content: "write parser", status: "completed" },
 						{ content: "lex", status: "in_progress" },
 						{ content: "old idea", status: "abandoned" },
-						{ content: "deploy", status: "blocked", blocker: "no creds" },
 						{ content: "ship it", status: "pending" },
 					],
 				},
 			],
 		};
 		const view = todoToolRenderer.describeResult({ content: [], details }, opts);
-		expect(view?.tool).toMatchObject({ title: "Todo", target: "3/6", targetKind: "text" });
+		expect(view?.tool).toMatchObject({ title: "Todo", target: "3/5", targetKind: "text" });
 		expect(view?.body).toHaveLength(1);
 		const checklist = view?.body?.[0] as NativeNode;
 		expect(checklist.k).toBe("checklist");
@@ -54,7 +54,6 @@ describe("native todo", () => {
 			["write parser", "done", undefined],
 			["lex", "active", undefined],
 			["old idea", "dropped", undefined],
-			["deploy", "blocked", "no creds"],
 			["ship it", "pending", undefined],
 		]);
 	});
@@ -136,6 +135,35 @@ describe("native task", () => {
 		expect(parent).toBeDefined();
 		const nested = nodes(parent.c).find(n => n.k === "agent" && n.key === "Child");
 		expect(nested?.p).toMatchObject({ status: "running", depth: 1 });
+	});
+
+	it("shortens an agent's model and redraws the same result when the provider's prefix changes", () => {
+		const prefixes: Record<string, string> = { anthropic: "claude-" };
+		setModelIdPrefixSource(provider => prefixes[provider] ?? "");
+		try {
+			const result = {
+				content: [],
+				details: {
+					projectAgentsDir: null,
+					results: [],
+					totalDurationMs: 0,
+					progress: [progress("Alpha", { resolvedModelIdentity: "anthropic/claude-fable-5-2" })],
+				} satisfies TaskToolDetails,
+			};
+			const model = () => {
+				const view = taskToolRenderer.describeResult(result, { ...opts, isPartial: true });
+				return (nodes(view?.body).find(n => n.k === "agent")?.p as TspAgentProps | undefined)?.model;
+			};
+			expect(model()).toBe("anthropic/claude-fable-5-2");
+			setShortModelSlugsEnabled(true);
+			expect(model()).toBe("fable-5-2");
+			// The provider gained a chat model outside the shared prefix.
+			prefixes.anthropic = "";
+			expect(model()).toBe("claude-fable-5-2");
+		} finally {
+			setShortModelSlugsEnabled(false);
+			setModelIdPrefixSource(undefined);
+		}
 	});
 });
 

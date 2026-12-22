@@ -2,6 +2,7 @@ import * as AIError from "../error";
 import { parseMuseCodeCredential, requestMuseCodeKey, type MuseCodeKeyResponse } from "../registry/oauth/muse-code";
 import {
 	resolveUsedFraction,
+	routingOnlyUsageLimit,
 	type UsageAmount,
 	type UsageFetchParams,
 	type UsageLimit,
@@ -225,6 +226,9 @@ export const museCodeUsageProvider: UsageProvider = {
 				? buildIdleLimits(ctx.previousReport, tier, accountId, now)
 				: [];
 		if (limits.length === 0) return null;
+		if (!payload.subs_usage) {
+			for (const limit of limits) limit[routingOnlyUsageLimit] = true;
+		}
 		const raw = { ...payload };
 		delete raw.api_key;
 

@@ -14,6 +14,7 @@ import { parseDeferredInput } from "@oh-my-pi/pi-coding-agent/neopi/defer";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { runFocusedAgentCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/focused-agent-command";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
@@ -95,6 +96,26 @@ describe("/defer", () => {
 			expect(parseDeferredInput(input)).toBeUndefined();
 	});
 
+	it("completes exact-case duration units and only outstanding cancellation IDs", async () => {
+		const h = harness();
+		const provider = lookupBuiltinSlashCommand("defer")?.getTuiArgumentCompletions;
+		if (!provider) throw new Error("Missing /defer argument completion");
+		const complete = async (prefix: string) =>
+			(await provider(prefix, { ctx: h.ctx }))?.map(item => item.value.trimEnd()) ?? [];
+
+		expect(await complete("c")).toEqual(["cancel"]);
+		expect(await complete("1m")).toEqual(["1m", "1ms"]);
+		expect(await complete("1M")).toEqual(["1M"]);
+		expect(await complete("1h type anything")).toEqual([]);
+		expect(await complete("cancel ")).toEqual(["cancel all"]);
+
+		await h.submit("/defer 1h a deferred message");
+		expect(await complete("cancel ")).toEqual(["cancel all", "cancel 1"]);
+		expect(await complete("cancel 1")).toEqual(["cancel 1"]);
+		await h.submit("/defer cancel 1");
+		expect(await complete("cancel ")).toEqual(["cancel all"]);
+	});
+
 	it("delivers plain input through the normal composer path without consuming a newer draft or its images", async () => {
 		const h = harness();
 		await h.submit("/defer 5ms delayed prose");
@@ -110,6 +131,25 @@ describe("/defer", () => {
 		);
 		expect(h.editor.getText()).toBe("new draft");
 		expect(h.editor.pendingImages).toEqual([image]);
+	});
+
+	it("delivers a worker-owned schedule after focus moves to another composer", async () => {
+		const main = harness();
+		const worker = harness();
+		await main.submit("/defer 1h Main's pending prompt");
+		await runFocusedAgentCommand(worker.session, "/defer 1h cancelled child prompt");
+		await runFocusedAgentCommand(worker.session, "/defer cancel all");
+		await runFocusedAgentCommand(worker.session, "/defer 5ms child-only deferred prompt");
+		main.editor.setText("still editing Main");
+		await waitUntil(() => worker.mock.calls.length === 1);
+		expect(worker.session.messages).toContainEqual(
+			expect.objectContaining({ role: "user", content: [{ type: "text", text: "child-only deferred prompt" }] }),
+		);
+		expect(main.mock.calls).toHaveLength(0);
+		expect(main.editor.getText()).toBe("still editing Main");
+		expect((await runFocusedAgentCommand(main.session, "/defer cancel all")).output).toEqual([
+			"Cancelled 1 deferred submission.",
+		]);
 	});
 
 	for (const payload of ["plain delayed text", "/tan delayed command"]) {

@@ -1,12 +1,25 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import * as chainConfig from "../src/chains/config";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { isQueuedMessageList, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { ChainLock } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
+import * as chainRunner from "../src/chains/runner";
+import * as chainConfig from "../src/chains/config";
+import { cfgChainingActive, cfgChainingAuto } from "../src/chains/settings";
+import { ChainProgressHud } from "../src/modes/progress-hud";
 
 // Drives the real editor submit handler through the builtin slash dispatch
 // path. Before #3148 only a handful of commands recorded their text (each
@@ -32,6 +45,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 		setCollapsedText: (t: string) => {
 			text = t;
 		},
+		getExpandedText: () => text,
 		restoreSubmittedDraft: () => false,
 		clearSubmittedDraft: vi.fn(),
 		composerChips: () => [],
@@ -50,14 +64,20 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
 	// Mirrors the real contract: a pending submission is recorded as a local
 	// submission until its canonical user `message_start` lands.
 	const locallySubmittedUserSignatures = new Set<string>();
-	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const sessionManager = {
+		sessionId: "session-a",
+		getSessionId: () => sessionManager.sessionId,
+		getLeafId: () => null,
+	};
 	const ctx = {
 		editor,
+		keybindings: KeybindingsManager.inMemory(),
 		slashCommandNames: new Set(["rename", "hotkeys", "mcp", "queue", "exit", "quit", "q"]),
 		isKnownSlashCommand: (command: string) =>
 			Boolean(ctx.session.extensionRunner?.getCommand(command.slice(1).split(/\s+/, 1)[0]!)),
 		sessionManager,
 		session: {
+			getSessionDefinitionsDir: () => undefined,
 			messages,
 			isStreaming,
 			isCompacting: false,
@@ -123,6 +143,59 @@ function controllerFor(ctx: InteractiveModeContext) {
 	controller.setupEditorSubmitHandler();
 	ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
 	return controller;
+}
+
+function setupChainSubmit(ctx: InteractiveModeContext) {
+	const { editor } = ctx;
+	let chainKey: (() => void) | undefined;
+	let submission: Promise<void> | undefined;
+	let lock: ChainLock | undefined;
+	const bindings = KeybindingsManager.inMemory({
+		"app.message.chain": "alt+c",
+		"app.chain.skipStep": "alt+j",
+		"app.interrupt": "ctrl+x",
+	});
+	const hud = new ChainProgressHud(
+		() => ctx.ui.requestRender(),
+		() => bindings,
+	);
+	Object.assign(ctx, {
+		keybindings: bindings,
+		setChainProgress: hud.update.bind(hud),
+		dictationSpaceHold: () => vi.fn(),
+	});
+	Object.assign(ctx.sessionManager, { getCwd: () => process.cwd() });
+	Object.assign(ctx.ui, { addInputListener: vi.fn(), addStartListener: vi.fn() });
+	Object.assign(editor, {
+		setActionKeys: vi.fn(),
+		clearCustomKeyHandlers: vi.fn(),
+		setCustomKeyHandler: (key: string, handler: () => void) => {
+			if (key === "alt+c") chainKey = handler;
+		},
+		spaceHold: {},
+		submit: () => {
+			const text = editor.getText();
+			editor.setText("");
+			submission = Promise.resolve(editor.onSubmit!(text));
+		},
+		clearPasteState: vi.fn(),
+		setChainLock: (next: ChainLock | undefined) => {
+			lock = next;
+		},
+	});
+	controllerFor(ctx).setupKeyHandlers();
+	return {
+		hud,
+		submit(text: string) {
+			editor.setText(text);
+			chainKey!();
+			if (!submission) throw new Error("Alt+C did not submit the draft");
+			return submission;
+		},
+		get lock() {
+			return lock;
+		},
+	};
 }
 
 describe("input controller — slash command history (#3148)", () => {
@@ -252,6 +325,31 @@ describe("input controller — slash command history (#3148)", () => {
 			images: undefined,
 		});
 	});
+	it.each(["enter", "follow-up"] as const)(
+		"suggests the active spelling with arguments on %s while streaming",
+		async key => {
+			const previous = getLocale();
+			setLocale("en");
+			try {
+				const { ctx, editor, prompt } = makeCtx(true);
+				const controller = controllerFor(ctx);
+				if (key === "enter") {
+					await editor.onSubmit?.("/idioma es");
+				} else {
+					editor.setText("/idioma es");
+					await controller.handleFollowUp();
+				}
+				const confirmKey = key === "enter" ? "Enter" : ctx.keybindings.getDisplayString("app.message.followUp");
+				expect(ctx.showWarning).toHaveBeenCalledWith(
+					`Unknown command /idioma. Did you mean /language es? Press ${confirmKey} again to send it as a message.`,
+				);
+				expect(editor.getText()).toBe("/idioma es");
+				expect(prompt).not.toHaveBeenCalled();
+			} finally {
+				setLocale(previous);
+			}
+		},
+	);
 	it("expires unknown-command confirmation after a handled built-in", async () => {
 		const { ctx, editor, prompt } = makeCtx(true);
 		controllerFor(ctx);
@@ -290,34 +388,9 @@ describe("input controller — slash command history (#3148)", () => {
 		const discovery = vi.spyOn(chainConfig, "discoverChains").mockResolvedValue({ chains: [], warnings: [] });
 		try {
 			const { ctx, editor, prompt } = makeCtx();
-			let chainKey: (() => void) | undefined;
-			let submission: Promise<void> | undefined;
-			Object.assign(ctx, {
-				keybindings: { getKeys: (action: string) => (action === "app.message.chain" ? ["alt+c"] : []) },
-				dictationSpaceHold: () => vi.fn(),
-				sessionManager: { getCwd: () => process.cwd() },
-			});
-			Object.assign(ctx.ui, { addInputListener: vi.fn(), addStartListener: vi.fn() });
-			Object.assign(editor, {
-				setActionKeys: vi.fn(),
-				clearCustomKeyHandlers: vi.fn(),
-				setCustomKeyHandler: (key: string, handler: () => void) => {
-					if (key === "alt+c") chainKey = handler;
-				},
-				spaceHold: {},
-				submit: () => {
-					const text = editor.getText();
-					editor.setText("");
-					submission = editor.onSubmit?.(text);
-				},
-				setChainLock: vi.fn(),
-			});
-			const controller = controllerFor(ctx);
-			controller.setupKeyHandlers();
-			editor.setText("/typo");
+			const chain = setupChainSubmit(ctx);
 
-			chainKey?.();
-			await submission;
+			await chain.submit("/typo");
 			expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("Unknown command /typo"));
 			expect(editor.getText()).toBe("/typo");
 
@@ -327,6 +400,240 @@ describe("input controller — slash command history (#3148)", () => {
 			expect(prompt).not.toHaveBeenCalled();
 		} finally {
 			discovery.mockRestore();
+		}
+	});
+});
+
+describe("input controller — post-processing chain controls (#629)", () => {
+	it.each(["linked Project TOML", "retired Project YAML", "linked Project CHAINS.yml", "linked Project CHAINS.yaml"])(
+		"runs the correct Polish owner after migration with %s",
+		async scenario => {
+			await using temp = await TempDir.create("@chain-owner-");
+			const before = beginSettingsTest();
+			try {
+				const agentDir = temp.join("agent");
+				setAgentDir(agentDir);
+				const cwd = temp.join("project");
+				await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
+				const roster = (name: string, prompt: string) =>
+					`[[chains]]\nname="${name}"\nsteps=[{name="s",prompt="${prompt}"}]\n`;
+				await Bun.write(temp.join("agent", "CHAINS.toml"), roster("Polish", "User"));
+				const project = temp.join("project", "CHAINS.toml");
+				if (scenario === "linked Project TOML") {
+					await Bun.write(temp.join("dotfile"), roster("Polish", "Project"));
+					await fs.symlink(temp.join("dotfile"), project);
+				} else if (scenario.startsWith("linked Project CHAINS")) {
+					await Bun.write(temp.join("dotfile"), "chains: [{name: Polish, steps: [{name: s, prompt: Project}]}]\n");
+					await fs.symlink(temp.join("dotfile"), temp.join("project", scenario.split(" ")[2]!));
+				} else {
+					await Bun.write(project, roster("Other", "Project"));
+					await Bun.write(
+						temp.join("project", "CHAINS.yml"),
+						"chains: [{name: Polish, steps: [{name: s, prompt: retired}]}]\n",
+					);
+				}
+				await chainConfig.migrateChains(cwd, agentDir);
+				await initTheme();
+				await Settings.init({ inMemory: true, cwd });
+				const { ctx, onInputCallback } = makeCtx();
+				const submit = setupChainSubmit(ctx);
+				Object.assign(ctx, { settings: Settings.instance });
+				Object.assign(ctx.sessionManager, { getCwd: () => cwd });
+				Object.assign(ctx.session, {
+					getSessionDefinitionsDir: () => undefined,
+					agent: { state: { messages: [], tools: [] } },
+					modelRegistry: { getAvailable: () => [] },
+				});
+				vi.spyOn(chainRunner, "runChain").mockImplementation(async chain => chain.steps[0]!.prompt);
+				cfgChainingActive.set(Settings.instance, "Polish");
+				await submit.submit("draft");
+				expect(onInputCallback).toHaveBeenCalledWith(
+					expect.objectContaining({ text: scenario === "retired Project YAML" ? "User" : "Project" }),
+				);
+			} finally {
+				restoreSettingsTestState(before);
+			}
+		},
+	);
+
+	it("uses the current Session roster for one-shot and automatic sends without selecting a lone copy", async () => {
+		await using temp = await TempDir.create("@chain-send-");
+		const before = beginSettingsTest();
+		try {
+			setAgentDir(temp.join("agent"));
+			const cwd = temp.join("project");
+			await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
+			await initTheme();
+			await Settings.init({ inMemory: true, cwd });
+			const { ctx, editor, onInputCallback } = makeCtx();
+			const submit = setupChainSubmit(ctx);
+			let owner = temp.join("one");
+			const picker = vi.fn(async () => undefined);
+			Object.assign(ctx, { settings: Settings.instance, showHookSelector: picker });
+			Object.assign(ctx.sessionManager, { getCwd: () => cwd });
+			Object.assign(ctx.session, {
+				getSessionDefinitionsDir: () => owner,
+				agent: { state: { messages: [], tools: [] } },
+				modelRegistry: { getAvailable: () => [] },
+			});
+			for (const name of ["one", "two"]) {
+				await Bun.write(temp.join(`${name}.jsonl`), `${JSON.stringify({ type: "session", id: name })}\n`);
+				await chainConfig.saveChainsConfigFile(temp.join(name, "CHAINS.toml"), {
+					chains: [{ name: "Rewrite (copy)", steps: [{ name, prompt: name }] }],
+				});
+			}
+			const run = vi.spyOn(chainRunner, "runChain").mockImplementation(async chain => chain.steps[0]!.prompt);
+			await submit.submit("choose");
+			expect(picker).toHaveBeenCalledTimes(1);
+			expect(run).not.toHaveBeenCalled();
+			expect(cfgChainingActive.get(Settings.instance)).toBe("");
+			cfgChainingActive.set(Settings.instance, "Rewrite (copy)");
+			await submit.submit("forced");
+			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "one" }));
+			cfgChainingAuto.set(Settings.instance, true);
+			owner = temp.join("two");
+			await editor.onSubmit?.("automatic");
+			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "two" }));
+		} finally {
+			restoreSettingsTestState(before);
+		}
+	});
+
+	it.each(["skip first", "skip both", "cancel second"] as const)("%s in a three-step chain", async action => {
+		const source = "input-controller-chain-controls";
+		const makeStage = (name: string) => {
+			const started = Promise.withResolvers<{ context: Context; signal?: AbortSignal }>();
+			const response = Promise.withResolvers<MockResponse>();
+			const output = `${name} rewrite`;
+			const model = createMockModel({
+				id: `chain-${name}`,
+				handler: (context, options) => {
+					started.resolve({ context, signal: options?.signal });
+					return response.promise;
+				},
+			});
+			return {
+				model,
+				started: started.promise,
+				release: () => response.resolve({ content: [output] }),
+				step: { name, prompt: name, model: `${model.provider}/${model.id}` },
+			};
+		};
+		const stages = [makeStage("first"), makeStage("second"), makeStage("third")] as const;
+		const discovery = vi.spyOn(chainConfig, "discoverChains").mockResolvedValue({
+			chains: [{ name: "rewrite", steps: stages.map(stage => stage.step) }],
+			warnings: [],
+		});
+		let submission: Promise<void> | undefined;
+		try {
+			resetSettingsForTest();
+			await initTheme();
+			await Settings.init({ inMemory: true });
+			cfgChainingActive.set(Settings.instance, "rewrite");
+			registerMockApi(source);
+			const { ctx, editor, onInputCallback, prompt } = makeCtx();
+			Object.assign(ctx, { settings: Settings.instance });
+			Object.assign(ctx.session, {
+				modelRegistry: { getAvailable: () => stages.map(stage => stage.model), resolver: () => "test-key" },
+				agent: { state: { messages: [], tools: [] } },
+			});
+			let now = 0;
+			const clock = action === "skip first" ? vi.spyOn(performance, "now").mockImplementation(() => now) : undefined;
+			if (clock) vi.useFakeTimers();
+			const chain = setupChainSubmit(ctx);
+			const draft = "Original draft";
+			const pending = chain.submit(draft);
+			submission = pending;
+			const [first, second, third] = stages;
+			const waitForStage = async (stage: typeof first, input: string) => {
+				const { context, signal } = await Promise.race([
+					stage.started,
+					pending.then(() => {
+						throw new Error(`Submission ended before stage "${stage.step.name}" started`);
+					}),
+				]);
+				expect(context.messages.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: input }] });
+				expect(chain.lock).toBeDefined();
+				return signal;
+			};
+			const cx: DescribeContext = {
+				cols: 120,
+				dark: true,
+				reduceMotion: true,
+				supports: () => true,
+				feature: () => true,
+			};
+			const ansi = (width = 120) => Bun.stripANSI(chain.hud.render(width).join(" ")).replace(/\s+/g, " ").trim();
+			const native = () => {
+				const node = chain.hud.describe(cx);
+				return node.k === "text" ? node.p?.spans?.map(span => span.t).join("") : undefined;
+			};
+
+			const firstSignal = await waitForStage(first, draft);
+			expect(ansi()).toMatch(/^Chain rewrite · step 1\/3 "first" · \d+s \(Alt\+J skip · Ctrl\+X cancel\)$/);
+			expect(native()).toBe(ansi());
+			expect(ansi(48)).toContain("Alt+J skip");
+			expect(ansi(48)).toContain("Ctrl+X cancel");
+			if (clock) {
+				now = 3000;
+				vi.advanceTimersByTime(3000);
+				expect(ansi()).toContain(" · 3s (");
+				expect(native()).toBe(ansi());
+			}
+			if (action !== "cancel second") {
+				chain.lock!.onSkip();
+				expect(firstSignal?.aborted).toBe(true);
+				expect(ansi()).toContain('step 1/3 "first" · skipping…');
+			}
+			first.release();
+
+			const secondSignal = await waitForStage(second, action === "cancel second" ? "first rewrite" : draft);
+			expect(ansi()).toContain(
+				action === "cancel second" ? 'step 2/3 "second"' : 'skipped "first" → step 2/3 "second"',
+			);
+			expect(native()).toBe(ansi());
+			if (action === "skip both") {
+				chain.lock!.onSkip();
+				expect(secondSignal?.aborted).toBe(true);
+			} else if (action === "cancel second") {
+				chain.lock!.onCancel();
+				expect(secondSignal?.aborted).toBe(true);
+				expect(ansi()).toBe("");
+				expect(native()).toBeUndefined();
+			}
+			second.release();
+
+			if (action === "cancel second") {
+				await pending;
+				expect(editor.getText()).toBe(draft);
+				expect(third.model.calls).toHaveLength(0);
+				expect(onInputCallback).not.toHaveBeenCalled();
+				expect(prompt).not.toHaveBeenCalled();
+			} else {
+				await waitForStage(third, action === "skip both" ? draft : "second rewrite");
+				expect(ansi()).toContain(
+					action === "skip both" ? 'skipped "second" → step 3/3 "third"' : 'step 3/3 "third"',
+				);
+				third.release();
+				await pending;
+				expect(onInputCallback).toHaveBeenCalledTimes(1);
+				expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "third rewrite" }));
+				expect(editor.getText()).toBe("");
+			}
+			expect(chain.lock).toBeUndefined();
+			expect(ansi()).toBe("");
+			expect(native()).toBeUndefined();
+		} finally {
+			for (const stage of stages) stage.release();
+			try {
+				await submission;
+			} finally {
+				if (action === "skip first") vi.useRealTimers();
+				discovery.mockRestore();
+				vi.restoreAllMocks();
+				unregisterCustomApis(source);
+				resetSettingsForTest();
+			}
 		}
 	});
 });

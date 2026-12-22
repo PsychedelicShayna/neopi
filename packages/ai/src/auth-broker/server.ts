@@ -12,6 +12,9 @@
 
 import { type Type, type } from "@oh-my-pi/omptype";
 import { logger } from "@oh-my-pi/pi-utils";
+import { oauthRefreshFailure } from "../auth/refresh";
+import { ValidationError } from "../error";
+import type { MeterObservation } from "../auth/meter-observation";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
 import { resolvePeer } from "../utils/resolve-peer";
@@ -33,6 +36,7 @@ import type {
 	SnapshotStreamRemovedEvent,
 	SnapshotStreamSnapshotEvent,
 } from "./types";
+import { usageReportForWire } from "../auth/usage-report";
 import {
 	AUTH_BROKER_CAPABILITIES_HEADER,
 	AUTH_BROKER_CAPABILITY_CODEX_METER_BLOCK_SCOPES,
@@ -50,6 +54,11 @@ import {
 	credentialDisableRequestSchema,
 	credentialRefreshRequestSchema,
 	credentialUploadRequestSchema,
+	MAX_METER_HEADERS_BODY_BYTES,
+	meterHeadersRequestSchema,
+	METER_HEADERS_CAPTURE_TIME_HEADER,
+	METER_REPORT_SERVER_TIME_HEADER,
+	parseMeterTimestamp,
 } from "./wire-schemas";
 
 const DEFAULT_EXTERNAL_CHANGE_POLL_MS = 250;
@@ -155,6 +164,33 @@ async function parseBody<t>(
 	return { ok: true, data: result };
 }
 
+/** Count streamed bytes before JSON decoding; never echo invalid input on this route. */
+async function readMeterHeadersRequest(req: Request): Promise<typeof meterHeadersRequestSchema.infer | undefined> {
+	const reader = req.body?.getReader();
+	if (!reader) return undefined;
+	try {
+		const decoder = new TextDecoder("utf-8", { fatal: true });
+		let raw = "";
+		let bytes = 0;
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > MAX_METER_HEADERS_BODY_BYTES) {
+				void reader.cancel().catch(() => {});
+				return undefined;
+			}
+			raw += decoder.decode(value, { stream: true });
+		}
+		const parsed = meterHeadersRequestSchema(JSON.parse(raw + decoder.decode()));
+		return parsed instanceof type.errors ? undefined : parsed;
+	} catch {
+		return undefined;
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 const REFRESH_ROUTE = /^\/v1\/credential\/(\d+)\/refresh$/;
 const DISABLE_ROUTE = /^\/v1\/credential\/(\d+)\/disable$/;
 const BLOCK_ROUTE = /^\/v1\/credential\/(\d+)\/block$/;
@@ -163,6 +199,7 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/snapshot/stream": true,
 	"/v1/snapshot": true,
 	"/v1/usage": true,
+	"/v1/usage/meter-headers": true,
 	"/v1/usage/history": true,
 	"/v1/usage/observed": true,
 	"/v1/usage/clients": true,
@@ -853,6 +890,37 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/snapshot") {
 					return serveSnapshot(req, url, snapshotSource, generationGate, peer);
 				}
+				if (req.method === "POST" && pathname === "/v1/usage/meter-headers") {
+					if (!opts.storage.usage.observeMeterHeaders) {
+						return json(501, { error: "meter headers unavailable" });
+					}
+					const parsed = await readMeterHeadersRequest(req);
+					if (!parsed) return json(400, { error: "invalid meter headers request" });
+					const captureHeader = req.headers.get(METER_HEADERS_CAPTURE_TIME_HEADER);
+					// This is a client clock. Only validate its representation, never its age against broker time.
+					const capturedAt = parseMeterTimestamp(captureHeader);
+					if (captureHeader !== null && capturedAt === undefined) {
+						return json(400, { error: "invalid meter headers request" });
+					}
+					try {
+						const observation = await opts.storage.usage.observeMeterHeaders(
+							parsed.binding,
+							parsed.headers,
+							parsed.responseStatus,
+							capturedAt,
+						);
+						if (observation?.timeUncertaintyMs !== undefined) {
+							return json(200, {}, { "Cache-Control": "no-store" });
+						}
+						const headers: Record<string, string> = { "Cache-Control": "no-store" };
+						if (capturedAt !== undefined && observation?.at === capturedAt) {
+							headers[METER_HEADERS_CAPTURE_TIME_HEADER] = String(capturedAt);
+						}
+						return json(200, { observation }, headers);
+					} catch {
+						return json(502, { error: "meter headers unavailable" });
+					}
+				}
 				if (req.method === "GET" && pathname === "/v1/usage") {
 					try {
 						// AuthStorage caches usage reports internally with a 5-minute per-credential
@@ -863,13 +931,37 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// Credential selection only needs its own provider. Do not hold
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
-						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
-						// Drop the `raw` field — it's the provider-specific upstream body,
-						// large and unstable. Everything UI-relevant lives in `limits` and
-						// `metadata`.
-						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
+						const includeMeter = url.searchParams.get("meter") === "1";
+						const includeResetOffers = url.searchParams.get("resetOffers") === "1";
+						let meterObservations: MeterObservation[] = [];
+						const reports =
+							(await opts.storage.usage.reports?.({
+								provider,
+								signal: req.signal,
+								onMeterObservations: includeMeter
+									? observations => {
+											// A proxy's clock-aligned estimates are not authoritative broker samples.
+											meterObservations = observations.filter(
+												sample => sample.timeUncertaintyMs === undefined,
+											);
+										}
+									: undefined,
+							})) ?? [];
+						// The authorized gateway may opt into opaque offer references for its private ranking cache.
+						const trimmed = reports.map(report => usageReportForWire(report, includeResetOffers));
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
-						return json(200, { generatedAt: Date.now(), reports: trimmed });
+						const generatedAt = Date.now();
+						return includeMeter
+							? json(
+									200,
+									{ generatedAt, reports: trimmed, meterObservations },
+									{ "Cache-Control": "no-store", [METER_REPORT_SERVER_TIME_HEADER]: String(generatedAt) },
+								)
+							: json(
+									200,
+									{ generatedAt, reports: trimmed },
+									includeResetOffers ? { "Cache-Control": "no-store" } : undefined,
+								);
 					} catch (error) {
 						const message = error instanceof Error ? error.message : String(error);
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });
@@ -929,7 +1021,15 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/credentials/disabled") {
 					const provider = url.searchParams.get("provider") ?? undefined;
 					const disabled = await opts.storage.credentials.listDisabled(provider, req.signal);
-					const body: DisabledCredentialsResponse = { generatedAt: Date.now(), disabled };
+					const paused =
+						url.searchParams.get("includePaused") === "1"
+							? await opts.storage.credentials.listPaused?.(provider, req.signal)
+							: undefined;
+					const body: DisabledCredentialsResponse = {
+						generatedAt: Date.now(),
+						disabled,
+						...(paused && { paused }),
+					};
 					return json(200, body);
 				}
 				const refreshMatch = req.method === "POST" ? pathname.match(REFRESH_ROUTE) : null;
@@ -955,10 +1055,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						});
 						return json(200, body);
 					} catch (error) {
-						const message = error instanceof Error ? error.message : String(error);
-						logger.warn("auth-broker refresh failed", { id, peer, error: message });
-						const status = message.includes("No credential with id") ? 404 : 500;
-						return json(status, { error: message });
+						const missing =
+							error instanceof ValidationError && error.message.startsWith("No credential with id=");
+						const failure = oauthRefreshFailure(error);
+						const status = missing ? 404 : 500;
+						const reason = missing ? "credential_not_found" : failure.reason;
+						logger.warn("auth-broker refresh failed", {
+							id,
+							peer,
+							status,
+							reason,
+							upstreamStatus: failure.upstreamStatus,
+						});
+						return json(status, { error: reason });
 					}
 				}
 				const disableMatch = req.method === "POST" ? pathname.match(DISABLE_ROUTE) : null;

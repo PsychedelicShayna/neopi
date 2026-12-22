@@ -13,18 +13,17 @@ export const COMPACTION_METHOD_CHOICES = [
 	{
 		value: "remote",
 		label: "Server compaction",
-		description:
-			"Use provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including on Bedrock) when the active route supports it",
+		description: "Use a supported provider’s native compaction or send context to a configured compaction endpoint.",
 	},
 	{
 		value: "snapcompact",
 		label: "Snapcompact",
-		description: "Archive history onto dense bitmap images the active vision model reads back; no LLM call",
+		description: "Archive history locally in images. Later requests can be billed for those images.",
 	},
 	{
 		value: "handoff",
 		label: "Handoff",
-		description: "Generate a handoff document and continue from it as the compaction summary",
+		description: "Ask a model for the handoff summary. Skipped on overflow.",
 	},
 	{
 		value: "soft",
@@ -34,7 +33,8 @@ export const COMPACTION_METHOD_CHOICES = [
 	{
 		value: "shake",
 		label: "Shake",
-		description: "Drop recoverable heavy content in place without an LLM call",
+		description:
+			"Remove large content without a model call. Saves a recovery copy if possible; can rewrite saved history without one.",
 	},
 ] as const;
 

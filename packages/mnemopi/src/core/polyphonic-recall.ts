@@ -127,6 +127,8 @@ const NEAR_DUPLICATE_JACCARD = 0.8;
  * every result list with unrelated memories.
  */
 const VECTOR_VOICE_MIN_COSINE = 0.65;
+/** Most non-baseline candidates hydrated by one query pair; also bounds SQLite parameters. */
+const HYDRATE_MAX_BATCH = 256;
 /**
  * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
  * entity links to every other), so an unbounded walk grows with the cube of the bank.
@@ -309,8 +311,30 @@ export class PolyphonicRecallEngine {
 		);
 		const baselineById = new Map<string, RecallResult>();
 		for (const result of baseline) if (!baselineById.has(result.id)) baselineById.set(result.id, result);
-		const reranked = this.diversityRerank(combined, topK, candidate =>
-			this.#hydrate(candidate, baselineById, options),
+		// Non-baseline candidates hydrate in rank-ordered batches fetched when the rerank
+		// reaches them: `topK` ids first, then doubling up to HYDRATE_MAX_BATCH. Thousands of
+		// fact sources cost a few queries, rows loaded stay within about twice the rows the
+		// walk consumes, and each row is released once consumed.
+		const rows = new Map<string, MemoryHydrationRow | null>();
+		let batchSize = Math.max(1, Math.min(Math.trunc(topK), HYDRATE_MAX_BATCH));
+		const lookup = (rank: number, ranked: readonly PolyphonicResult[]): MemoryHydrationRow | null => {
+			const memoryId = (ranked[rank] as PolyphonicResult).memoryId;
+			if (!rows.has(memoryId)) {
+				const ids: string[] = [];
+				for (let i = rank; i < ranked.length && ids.length < batchSize; i++) {
+					const id = (ranked[i] as PolyphonicResult).memoryId;
+					if (!baselineById.has(id)) ids.push(id);
+				}
+				const found = this.#lookupMemories(ids, options.channelId);
+				for (const id of ids) rows.set(id, found.get(id) ?? null);
+				batchSize = Math.min(batchSize * 2, HYDRATE_MAX_BATCH);
+			}
+			const row = rows.get(memoryId) ?? null;
+			rows.delete(memoryId);
+			return row;
+		};
+		const reranked = this.diversityRerank(combined, topK, (candidate, rank, ranked) =>
+			this.#hydrate(candidate, baselineById, options, () => lookup(rank, ranked)),
 		);
 		return this.assembleContext(reranked, contextBudget);
 	}
@@ -566,12 +590,17 @@ export class PolyphonicRecallEngine {
 	/**
 	 * Walk fused candidates best-first, hydrating each and skipping rows that are not
 	 * visible or whose content near-duplicates an already selected row, until `topK`
-	 * rows are selected.
+	 * rows are selected. `hydrate` also receives the candidate's rank in `ranked`, the
+	 * walk order, so it can fetch upcoming candidates together.
 	 */
 	diversityRerank(
 		results: ReadonlyMap<string, PolyphonicResult>,
 		topK: number,
-		hydrate: (candidate: PolyphonicResult) => PolyphonicMemoryResult | null,
+		hydrate: (
+			candidate: PolyphonicResult,
+			rank: number,
+			ranked: readonly PolyphonicResult[],
+		) => PolyphonicMemoryResult | null,
 	): PolyphonicMemoryResult[] {
 		const sorted = [...results.values()].sort(
 			(a, b) => b.combinedScore - a.combinedScore || a.memoryId.localeCompare(b.memoryId),
@@ -579,9 +608,9 @@ export class PolyphonicRecallEngine {
 		const selected: PolyphonicMemoryResult[] = [];
 		const selectedTokens: Set<string>[] = [];
 		const limit = Math.max(0, Math.trunc(topK));
-		for (const candidate of sorted) {
+		for (let rank = 0; rank < sorted.length; rank++) {
 			if (selected.length >= limit) break;
-			const hydrated = hydrate(candidate);
+			const hydrated = hydrate(sorted[rank] as PolyphonicResult, rank, sorted);
 			if (hydrated === null) continue;
 			const tokens = contentTokens(hydrated.content);
 			if (selectedTokens.some(prior => tokenJaccard(tokens, prior) > NEAR_DUPLICATE_JACCARD)) continue;
@@ -639,6 +668,7 @@ export class PolyphonicRecallEngine {
 		candidate: PolyphonicResult,
 		baselineById: ReadonlyMap<string, RecallResult>,
 		options: PolyphonicCallOptions,
+		lookupRow: () => MemoryHydrationRow | null,
 	): PolyphonicMemoryResult | null {
 		const voiceScores = sortedVoiceScores(candidate.voiceScores);
 		const baseline = baselineById.get(candidate.memoryId);
@@ -658,7 +688,7 @@ export class PolyphonicRecallEngine {
 				tier_label: tier,
 			};
 		}
-		const row = this.#lookupMemory(candidate.memoryId, options.channelId);
+		const row = lookupRow();
 		if (row === null) return null;
 		return {
 			...row,
@@ -674,35 +704,48 @@ export class PolyphonicRecallEngine {
 		};
 	}
 
-	#lookupMemory(memoryId: string, channelId: string | null | undefined): MemoryHydrationRow | null {
+	/**
+	 * Visible, live rows for `memoryIds` (at most {@link HYDRATE_MAX_BATCH}), working
+	 * memory first: a working row shadows an episodic row with the same id.
+	 */
+	#lookupMemories(
+		memoryIds: readonly string[],
+		channelId: string | null | undefined,
+	): Map<string, MemoryHydrationRow> {
+		const byId = new Map<string, MemoryHydrationRow>();
+		if (memoryIds.length === 0) return byId;
 		const now = new Date().toISOString();
 		const visibility = this.#visibility("", channelId);
-		const working = this.db
+		const workingRows = this.db
 			.query(`
 				SELECT id, content, source, timestamp, session_id, importance, metadata_json, veracity,
 					memory_type, recall_count, last_recalled, valid_until, superseded_by, scope,
 					author_id, author_type, channel_id, trust_tier, created_at, 'working' AS tier_name
 				FROM working_memory
-				WHERE id = ?
+				WHERE id IN (${memoryIds.map(() => "?").join(",")})
 					AND superseded_by IS NULL
 					AND (valid_until IS NULL OR valid_until > ?)
 					AND ${visibility.clause}
 			`)
-			.get(memoryId, now, ...visibility.params) as MemoryHydrationRow | null;
-		if (working !== null) return working;
-		return this.db
+			.all(...memoryIds, now, ...visibility.params) as MemoryHydrationRow[];
+		for (const row of workingRows) byId.set(row.id, row);
+		const remaining = memoryIds.filter(id => !byId.has(id));
+		if (remaining.length === 0) return byId;
+		const episodicRows = this.db
 			.query(`
 				SELECT id, content, source, timestamp, session_id, importance, metadata_json, veracity,
 					memory_type, recall_count, last_recalled, valid_until, superseded_by, scope,
 					author_id, author_type, channel_id, trust_tier, created_at, rowid, summary_of,
 					tier, 'episodic' AS tier_name
 				FROM episodic_memory
-				WHERE id = ?
+				WHERE id IN (${remaining.map(() => "?").join(",")})
 					AND superseded_by IS NULL
 					AND (valid_until IS NULL OR valid_until > ?)
 					AND ${visibility.clause}
 			`)
-			.get(memoryId, now, ...visibility.params) as MemoryHydrationRow | null;
+			.all(...remaining, now, ...visibility.params) as MemoryHydrationRow[];
+		for (const row of episodicRows) if (!byId.has(row.id)) byId.set(row.id, row);
+		return byId;
 	}
 }
 

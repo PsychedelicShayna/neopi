@@ -56,9 +56,11 @@ export function buildOmfgRuleForPath(
 	fileContent: string,
 	filePath: string,
 	level: OmfgRuleSourceLevel,
+	virtual = false,
 ): Rule {
 	return buildRuleFromMarkdown(ruleName, fileContent, filePath, createSourceMeta("omfg", filePath, level), {
 		ruleName,
+		ignoreSidecar: virtual,
 	});
 }
 
@@ -132,7 +134,7 @@ export function parseGeneratedRule(text: string): GeneratedRuleParseResult {
 	const virtualPath = path.join(process.cwd(), `${ruleName}.md`);
 	let rule: Rule;
 	try {
-		rule = buildOmfgRuleForPath(ruleName, fileContent, virtualPath, "project");
+		rule = buildOmfgRuleForPath(ruleName, fileContent, virtualPath, "project", true);
 	} catch (error) {
 		return { error: error instanceof Error ? error.message : String(error) };
 	}

@@ -196,9 +196,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				const result = await wrapSessionChange(
 					async () => {
 						// Without a session file reload is a no-op and nothing is detached.
-						const sessionFile = session.sessionFile;
-						if (!sessionFile) return { cancelled: true };
-						return { cancelled: !(await session.switchSession(sessionFile)) };
+						if (!session.sessionFile) return { cancelled: true };
+						return { cancelled: !(await session.reloadCurrentSession()) };
 					},
 					{ detachesRun: true },
 				);

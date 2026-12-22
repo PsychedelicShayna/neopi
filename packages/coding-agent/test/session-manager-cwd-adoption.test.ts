@@ -182,4 +182,28 @@ describe("SessionManager cwd adoption on resume", () => {
 		expect(manager.getSessionDir()).not.toBe(path.resolve(store));
 		expect(storage.fullReads).toBe(1);
 	});
+
+	it("resolves the recorded cwd of a header past the bounded header read, keeping the given session directory", async () => {
+		const launch = makeTempDir("@pi-cwd-launch-");
+		const project = makeTempDir("@pi-cwd-project-");
+		const store = makeTempDir("@pi-cwd-store-");
+		const explicitSessions = path.join(makeTempDir("@pi-cwd-explicit-"), "sessions");
+		const timestamp = new Date().toISOString();
+		const file = path.join(store, "wide-header.jsonl");
+		const header = { type: "session", version: 3, id: "wide", timestamp, cwd: project, pad: "x".repeat(1536 * 1024) };
+		const message = {
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "hello", timestamp: 0 },
+		};
+		await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+
+		const manager = await SessionManager.open(file, explicitSessions, undefined, { initialCwd: launch });
+
+		expect(manager.getCwd()).toBe(path.resolve(project));
+		expect(manager.getSessionDir()).toBe(explicitSessions);
+		expect(manager.getEntry("m1")).toBeDefined();
+	});
 });

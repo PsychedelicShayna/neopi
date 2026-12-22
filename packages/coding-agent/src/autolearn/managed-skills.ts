@@ -10,7 +10,8 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isEnoent, readFrontmatterSidecarSync, replaceFrontmatterBody } from "@oh-my-pi/pi-utils";
+import { parseSettingsToml, patchSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 
 /** Provider id stamped on discovered managed skills (distinguishes them from authored). */
@@ -135,7 +136,8 @@ async function assertManagedRootSafe(): Promise<void> {
 	}
 }
 
-const UPDATE_FILE_OPEN_FLAGS = fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
+// Read-write so a sidecar-backed update can read the body it preserves through the checked handle.
+const UPDATE_FILE_OPEN_FLAGS = fsConstants.O_RDWR | fsConstants.O_NOFOLLOW;
 
 function assertManagedSkillFileSafeForUpdate(name: string, fileStat: Stats): void {
 	if (!fileStat.isFile()) {
@@ -156,6 +158,39 @@ async function openManagedSkillFileForUpdate(name: string, file: string) {
 			throw new Error(`Managed skill "${name}" SKILL.md is a symlink; refusing to overwrite it.`);
 		}
 		throw err;
+	}
+}
+
+/**
+ * Patch an existing SKILL.toml through one checked handle: never created,
+ * never followed through a symlink, refused when hard-linked elsewhere.
+ */
+async function updateManagedSkillSidecar(
+	name: string,
+	sidecarPath: string,
+	metadata: { name: string; description: string },
+): Promise<void> {
+	let handle: fs.FileHandle;
+	try {
+		handle = await fs.open(sidecarPath, UPDATE_FILE_OPEN_FLAGS);
+	} catch (err) {
+		if ((err as { code?: string }).code === "ELOOP") {
+			throw new Error(`Managed skill "${name}" SKILL.toml is a symlink; refusing to overwrite it.`);
+		}
+		throw err;
+	}
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile() || stat.nlink > 1) {
+			throw new Error(`Managed skill "${name}" SKILL.toml is not a plain managed file; refusing to overwrite it.`);
+		}
+		const source = await handle.readFile("utf8");
+		const patched = patchSettingsToml(source, { ...parseSettingsToml(source, sidecarPath), ...metadata });
+		if (patched === source) return;
+		await handle.truncate(0);
+		await handle.write(patched, 0, "utf8");
+	} finally {
+		await handle.close();
 	}
 }
 
@@ -198,18 +233,23 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 				`Managed skill "${name}" resolves through a symlink; refusing to write outside the managed directory.`,
 			);
 		}
+		// An operator-authored SKILL.toml owns the metadata: patch it there and
+		// write only the Markdown body. Without one, the YAML document is written.
+		// Throws on an invalid sidecar, so it never falls back to the YAML fence.
+		const sidecar = readFrontmatterSidecarSync(file);
 		if (input.action === "create") {
 			await fs.mkdir(dir, { recursive: true });
 			// O_CREAT|O_EXCL ("wx"): atomic create that fails if the file already
 			// exists (closing the check-then-write race) and refuses a symlinked SKILL.md.
 			try {
-				await fs.writeFile(file, content, { flag: "wx" });
+				await fs.writeFile(file, sidecar ? `${body}\n` : content, { flag: "wx" });
 			} catch (err) {
 				if ((err as { code?: string }).code === "EEXIST") {
 					throw new Error(`Managed skill "${name}" already exists. Use action "update" to change it.`);
 				}
 				throw err;
 			}
+			if (sidecar) await updateManagedSkillSidecar(name, sidecar.filePath, { name, description });
 			return { path: file };
 		}
 		// update: the file must already exist, be a plain managed file, and must
@@ -231,8 +271,25 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
-			await handle.truncate(0);
-			await handle.writeFile(content);
+			if (sidecar) {
+				const current = await handle.readFile("utf8");
+				const next = replaceFrontmatterBody(current, body);
+				// The preserved fence, not the generated one, counts toward the cap here.
+				const nextBytes = Buffer.byteLength(next, "utf8");
+				if (nextBytes > MAX_MANAGED_SKILL_BYTES) {
+					throw new Error(
+						`Managed skill is ${nextBytes} bytes; the limit is ${MAX_MANAGED_SKILL_BYTES}. Trim the body or description.`,
+					);
+				}
+				await updateManagedSkillSidecar(name, sidecar.filePath, { name, description });
+				if (next !== current) {
+					await handle.truncate(0);
+					await handle.write(next, 0, "utf8");
+				}
+			} else {
+				await handle.truncate(0);
+				await handle.write(content, 0, "utf8");
+			}
 		} finally {
 			await handle.close();
 		}

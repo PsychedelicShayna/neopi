@@ -1,13 +1,13 @@
-import { uiProvenanceSuffix } from "./theme/provenance";
+import { type EntryProvenance, provenanceColor, uiProvenance, uiProvenanceSuffix } from "./theme/provenance";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { type AppKeybinding, formatKeyHint, type KeybindingsManager, keyHintPlatform } from "./app-keybindings";
+import { formatKeyHint, KEYBINDINGS, type KeybindingsManager, keyHintPlatform } from "./app-keybindings";
 import { Markdown } from "./components/markdown";
 import { getMenuSearchVimMode, MenuKeyReader, menuScrollBy } from "./components/menu-navigation";
 import { MenuHelp, menuHintLines } from "./components/menu-hints";
 import { ScrollView } from "./components/scroll-view";
 import { matchesSelectCancel } from "./keybinding-matchers";
 import type { KeyName } from "./key-hint-format";
-import { canonicalKeyId } from "./keybindings";
+import type { Keybinding } from "./keybindings";
 import { col, node, span, text } from "./native/describe";
 import type { NativeNode, NativeScroll, NativeUiEvent } from "./native/node";
 import { actionBar, actionButton } from "./native/overlay";
@@ -16,7 +16,7 @@ import type { Component } from "./tui";
 
 /** Effective keybinding operations used to render the hotkey reference. */
 export interface HotkeysMarkdownBindings {
-	keybindings: Pick<KeybindingsManager, "getDisplayString" | "getKeys" | "matchesCanonical">;
+	keybindings: Pick<KeybindingsManager, "getDisplayString" | "getKeys" | "getBindingKeys" | "matchesCanonical">;
 }
 
 /**
@@ -29,7 +29,7 @@ type HotkeyPart =
 			keys: readonly string[];
 			/** Key ids (`ctrl+r`) for native keycaps, which the terminal draws with platform glyphs. */
 			ids: readonly KeyName[];
-			action?: AppKeybinding;
+			action?: Keybinding;
 	  }
 	| { token: string }
 	| { text: string };
@@ -61,37 +61,11 @@ function markdownPart(bindings: HotkeysMarkdownBindings, part: HotkeyPart): stri
 function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 	const isMac = keyHintPlatform() === "darwin";
 	// An action's effective keys, one keycap each; `Disabled` when unbound.
-	const act = (action: AppKeybinding): HotkeyPart => {
-		const keys = bindings.keybindings.getKeys(action);
+	const act = (action: Keybinding): HotkeyPart => {
+		const keys = bindings.keybindings.getBindingKeys(action);
 		if (keys.length > 0) return { keys: keys.map(formatKeyHint), ids: keys, action };
 		return { keys: [bindings.keybindings.getDisplayString(action) || "Disabled"], ids: [], action };
 	};
-	// CustomEditor tests the chord that was actually pressed, so exit keys split by role: a key
-	// that also carries tui.editor.deleteCharForward (the readline `^D` overlap) forward-deletes
-	// while the prompt holds a draft, any other exit key quits immediately. Mixed bindings such as
-	// `["ctrl+d", "ctrl+q"]` therefore get one row per behavior instead of a single row claiming
-	// both keys delete.
-	const exitKeys = bindings.keybindings.getKeys("app.exit");
-	const deletingExitKeys = exitKeys.filter(key =>
-		bindings.keybindings.matchesCanonical(canonicalKeyId(key), "tui.editor.deleteCharForward"),
-	);
-	const quittingExitKeys = exitKeys.filter(
-		key => !bindings.keybindings.matchesCanonical(canonicalKeyId(key), "tui.editor.deleteCharForward"),
-	);
-	const exitRows: HotkeyRow[] = [];
-	if (deletingExitKeys.length > 0) {
-		exitRows.push({
-			keys: [hints(deletingExitKeys)],
-			action: "Delete char forward (with draft) / exit (empty prompt)",
-		});
-	}
-	// An unbound exit action still gets its row, mirroring the `Disabled` hint every other row uses.
-	if (quittingExitKeys.length > 0 || deletingExitKeys.length === 0) {
-		exitRows.push({
-			keys: [quittingExitKeys.length > 0 ? hints(quittingExitKeys) : { keys: ["Disabled"], ids: [] }],
-			action: "Exit",
-		});
-	}
 	const groups: HotkeyGroup[] = [
 		{
 			title: "Navigation",
@@ -112,6 +86,7 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 			title: "Editing",
 			rows: [
 				{ keys: [hints(["enter"])], action: "Send message" },
+				{ keys: [act("app.message.chain")], action: "Send through the active post-processing chain" },
 				{ keys: [hints(["shift+enter", "alt+enter"])], action: "New line" },
 				{ keys: [hints(["ctrl+w", "alt+backspace"])], action: "Delete word backwards" },
 				{ keys: [hints(["ctrl+u"])], action: "Delete to start of line" },
@@ -124,9 +99,15 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 			title: "Other",
 			rows: [
 				{ keys: [hints(["tab"])], action: "Path completion / accept autocomplete" },
-				{ keys: [act("app.interrupt")], action: "Cancel autocomplete / interrupt active work" },
-				{ keys: [act("app.clear")], action: "Clear editor (first) / exit (second)" },
-				...exitRows,
+				{ keys: [act("app.navigation.dismiss")], action: "Leave the current view / dismiss autocomplete" },
+				{ keys: [act("app.interrupt")], action: "Cancel active work without clearing the draft or quitting" },
+				{
+					keys: [act("app.agent.menu")],
+					action: "Open the Agent Menu (Ctrl+D: empty composer only) / force exit during teardown",
+				},
+				{ keys: [act("tui.editor.deleteCharForward")], action: "Delete char forward" },
+				{ keys: [act("tui.editor.redo")], action: "Redo (Vim normal mode)" },
+				{ keys: [act("app.chain.skipStep")], action: "Skip the current preprocessing step" },
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
@@ -134,8 +115,9 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 				{ keys: [act("app.model.cycleBackward")], action: "Cycle role models (backward)" },
 				{ keys: [act("app.model.selectTemporary")], action: "Select model (temporary)" },
 				{ keys: [act("app.model.select")], action: "Select model (set roles)" },
+				{ keys: [act("app.settings.open")], action: "Open Settings without changing the draft" },
 				{ keys: [act("app.plan.toggle")], action: "Toggle plan mode" },
-				{ keys: [act("app.history.search")], action: "Search prompt history" },
+				{ keys: [act("app.history.search")], action: "Search prompt history (remap if Ctrl+H sends Backspace)" },
 				{ keys: [act("app.navigation.back")], action: "Back to the previous menu or the conversation" },
 				{ keys: [act("app.navigation.forward")], action: "Forward in the menu history" },
 				{ keys: [act("app.tools.expand")], action: "Toggle tool output expansion" },
@@ -144,7 +126,12 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",
 				},
+				{
+					keys: [act("app.transcript.copyMode")],
+					action: "Copy mode over the whole transcript (composer in Vim Normal mode; `q` leaves)",
+				},
 				{ keys: [act("app.ask.hide")], action: "Hide/show a pending ask question" },
+				{ keys: [act("app.ask.cancel")], action: "Cancel a pending ask question (also Cancel active work)" },
 				{ keys: [act("app.ask.note")], action: "Add or edit a note on an ask option" },
 				{ keys: [act("app.approval.approve")], action: "Approve a pending tool call" },
 				{ keys: [act("app.thinking.toggle")], action: "Toggle thinking block visibility" },
@@ -170,6 +157,9 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 					],
 					action: "Open the agent hub",
 				},
+				{ keys: [act("app.irc.viewer")], action: "Open or close the IRC client" },
+				{ keys: [act("app.irc.traffic")], action: "Jump to the newest IRC traffic" },
+				{ keys: [act("app.irc.quickReply")], action: "Quick reply to an IRC message" },
 				{ keys: [{ token: "#<number>" }], action: "GitHub issue/PR reference (e.g. `#3164` → `pr://`/`issue://`)" },
 				{
 					keys: [{ token: "#" }, { text: " / " }, { token: "#<text>" }],
@@ -183,32 +173,43 @@ function hotkeyGroups(bindings: HotkeysMarkdownBindings): HotkeyGroup[] {
 			],
 		},
 	];
-	return groups.map(group => ({
-		...group,
-		rows: group.rows.map(row => ({
-			...row,
-			action:
-				row.action +
-				[
-					...new Set(
-						row.keys.flatMap(part =>
-							"action" in part && part.action ? [uiProvenanceSuffix("keybindings", part.action)] : [],
-						),
-					),
-				].join(""),
-		})),
-	}));
+	const listed = new Set(
+		groups.flatMap(group =>
+			group.rows.flatMap(row => row.keys.flatMap(part => ("action" in part && part.action ? [part.action] : []))),
+		),
+	);
+	groups.push({
+		title: "Other registered bindings",
+		rows: (Object.keys(KEYBINDINGS) as Keybinding[])
+			.filter(action => !listed.has(action))
+			.map(action => ({ keys: [act(action)], action: KEYBINDINGS[action].description })),
+	});
+	return groups;
+}
+
+/** One marker per tier, even when a shortcut row describes more than one action. */
+function markedActions(parts: readonly HotkeyPart[]): Map<EntryProvenance, Keybinding> {
+	const marked = new Map<EntryProvenance, Keybinding>();
+	for (const part of parts) {
+		if (!("action" in part) || !part.action) continue;
+		const provenance = uiProvenance("keybindings", part.action);
+		if (provenance) marked.set(provenance, part.action);
+	}
+	return marked;
 }
 
 /** Build the platform-aware Markdown reference for effective application hotkeys. */
-export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings): string {
+export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings, colored = false): string {
 	const lines: string[] = [];
 	for (const [index, group] of hotkeyGroups(bindings).entries()) {
 		if (index > 0) lines.push("");
 		lines.push(`**${group.title}**`, "| Key | Action |", "|-----|--------|");
 		for (const row of group.rows) {
 			const keys = row.keys.map(part => markdownPart(bindings, part)).join("");
-			lines.push(`| ${keys} | ${row.action} |`);
+			const marks = [...markedActions(row.keys).values()]
+				.map(action => uiProvenanceSuffix("keybindings", action, colored))
+				.join("");
+			lines.push(`| ${keys} | ${row.action}${marks} |`);
 		}
 	}
 	return lines.join("\n");
@@ -227,7 +228,11 @@ function keySpans(parts: readonly HotkeyPart[]): TspSpan[] {
 		else {
 			for (const [index, id] of part.ids.entries()) {
 				if (index > 0) spans.push(span(" ", "dim"));
-				spans.push(span(id, "key"));
+				// A sequence (`ctrl+\ ctrl+n`) is its keys one after the other, a keycap each.
+				for (const [step, key] of id.split(" ").entries()) {
+					if (step > 0) spans.push(span(" ", "dim"));
+					spans.push(span(key, "key"));
+				}
 			}
 		}
 	}
@@ -235,11 +240,15 @@ function keySpans(parts: readonly HotkeyPart[]): TspSpan[] {
 }
 
 /** Inline markdown (backticks) of an action description as spans: code runs mono, the rest plain. */
-function actionSpans(action: string): TspSpan[] {
-	return action.split(/(`[^`]+`)/).flatMap(piece => {
+function actionSpans(row: HotkeyRow): TspSpan[] {
+	const spans = row.action.split(/(`[^`]+`)/).flatMap(piece => {
 		if (piece === "") return [];
 		return piece.startsWith("`") && piece.endsWith("`") ? [span(piece.slice(1, -1), "code")] : [span(piece)];
 	});
+	for (const [provenance, action] of markedActions(row.keys)) {
+		spans.push(span(uiProvenanceSuffix("keybindings", action), provenanceColor(provenance)));
+	}
+	return spans;
 }
 
 /**
@@ -294,7 +303,7 @@ export class HotkeysSheetComponent implements Component {
 						],
 						rows: group.rows.map((row, rowIndex) => ({
 							id: String(rowIndex),
-							cells: { keys: keySpans(row.keys), action: actionSpans(row.action) },
+							cells: { keys: keySpans(row.keys), action: actionSpans(row) },
 						})),
 					}),
 				],
@@ -329,7 +338,7 @@ export class HotkeysSheetComponent implements Component {
 	/** The markdown reference, for a terminal that falls back to rows. */
 	render(width: number): readonly string[] {
 		this.#syncVimMode();
-		this.#markdown ??= new Markdown(buildHotkeysMarkdown(this.#bindings), 1, 1, getMarkdownTheme());
+		this.#markdown ??= new Markdown(buildHotkeysMarkdown(this.#bindings, true), 1, 1, getMarkdownTheme());
 		const footer = menuHintLines("Esc close · ? help", width, this.#help.vim);
 		this.#viewport.setHeight(Math.max(1, this.getHeight() - 4 - footer.length));
 		this.#viewport.setLines(this.#markdown.render(Math.max(1, width - 1)));

@@ -1,9 +1,23 @@
-import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 
 /** Non-2xx response from a transcription endpoint. */
 export class TranscriptionApiError extends AIError.ProviderHttpError {
 	override readonly name = "TranscriptionApiError";
+}
+
+/**
+ * A transcription the provider completed (and bills) whose result could not be retrieved. Carries the known
+ * usage so a caller that meters spend can still settle it; `cause` is the retrieval failure.
+ */
+export class BilledTranscriptionError extends Error {
+	override readonly name = "BilledTranscriptionError";
+	constructor(
+		override readonly cause: unknown,
+		readonly usage: Usage,
+	) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+	}
 }
 
 export async function transcriptionResponseError(

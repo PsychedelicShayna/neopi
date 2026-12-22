@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { logger } from "@oh-my-pi/pi-utils";
 import { captureRequestHeaders, resolvePromptCacheKey } from "../auth-gateway/http";
+import { publicStopDetails, safetyStop } from "../utils/provider-stop-details";
 import * as AIError from "../error";
 import type {
 	AnthropicMessagePayload,
@@ -11,7 +12,6 @@ import type {
 	DeveloperMessage,
 	Message,
 	RedactedThinkingContent,
-	StopReason,
 	TextContent,
 	ThinkingContent,
 	Tool,
@@ -377,6 +377,20 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data instanceof type.errors) {
 		throw new AIError.ValidationError(`anthropic-messages: ${data.summary}`);
 	}
+	// Structured output has no pi-ai option to land on. Accepting it would
+	// return unconstrained text as a 200; reject so clients fall back to a
+	// prompt-side schema (#18842).
+	const formatField =
+		data.output_config?.format != null
+			? "output_config.format"
+			: data.output_format != null
+				? "output_format"
+				: undefined;
+	if (formatField) {
+		throw new AIError.ValidationError(
+			`anthropic-messages: ${formatField} (structured output) is unsupported by this auth-gateway route; put the schema in the prompt or force a tool call instead`,
+		);
+	}
 
 	const now = Date.now();
 	const messages: Message[] = [];
@@ -415,10 +429,8 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (toolChoice !== undefined) options.toolChoice = toolChoice;
 	// `disable_parallel_tool_use === true` means the client wants the model to
 	// emit at most one tool call per turn; map to pi-ai's negated boolean.
-	// Leave undefined when the field is absent or explicitly `false` so we
-	// don't override provider defaults.
-	if (data.tool_choice?.disable_parallel_tool_use === true) {
-		options.parallelToolCalls = false;
+	if (data.tool_choice?.disable_parallel_tool_use !== undefined) {
+		options.parallelToolCalls = !data.tool_choice.disable_parallel_tool_use;
 	}
 	if (data.thinking) {
 		if (data.thinking.type !== "disabled" && data.thinking.block_binding) {
@@ -455,12 +467,12 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	}
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;
-	// Allow-listed header capture. The gateway's `handleFormatEndpoint`
-	// already merges its own pre-capture under whatever the parser sets, but
-	// we populate here too so direct callers of `parseRequest` (tests, custom
-	// wrappers) see the same surface. `anthropic-version` is the most
-	// load-bearing — some downstream Anthropic-API targets reject requests
-	// missing it.
+	// Allow-listed header capture, read back by `encodeStream` (the caller's
+	// `anthropic-beta`) and by direct callers of `parseRequest` (tests, custom
+	// wrappers). The gateway decides which captured values reach the provider
+	// (`applyCallerTrust`): the gateway token's do, a scoped client's do not.
+	// `anthropic-version` is the most load-bearing — some downstream
+	// Anthropic-API targets reject requests missing it.
 	if (headers) {
 		const captured = captureRequestHeaders(headers);
 		if (Object.keys(captured).length > 0) options.headers = captured;
@@ -521,8 +533,11 @@ function isClientToolUse(content: AssistantMessage["content"][number]): content 
 	return content.type === "toolCall" && !isCursorExecResolved(content);
 }
 
-function mapStopReasonOut(reason: StopReason, hasToolUse: boolean): "end_turn" | "max_tokens" | "tool_use" {
-	switch (reason) {
+function mapStopReasonOut(message: AssistantMessage): string {
+	const blocked = safetyStop(message);
+	if (blocked) return blocked === "content_filter" ? "sensitive" : blocked;
+	if (message.stopSequence !== undefined) return "stop_sequence";
+	switch (message.stopReason) {
 		case "length":
 			return "max_tokens";
 		case "toolUse":
@@ -534,8 +549,17 @@ function mapStopReasonOut(reason: StopReason, hasToolUse: boolean): "end_turn" |
 			// `tool_use`, or the canonical Anthropic loop (run tools while
 			// `stop_reason === "tool_use"`) never runs the tool it asked for.
 			// The OpenAI chat wire maps the same case to `tool_calls`.
-			return hasToolUse ? "tool_use" : "end_turn";
+			return message.content.some(isClientToolUse) ? "tool_use" : "end_turn";
 	}
+}
+
+function terminalMetadata(message: AssistantMessage): Record<string, unknown> {
+	const details = publicStopDetails(message);
+	return {
+		stop_reason: mapStopReasonOut(message),
+		stop_sequence: message.stopSequence ?? null,
+		...(details ? { stop_details: details } : {}),
+	};
 }
 
 /**
@@ -622,7 +646,7 @@ function encodeUsage(message: AssistantMessage): Record<string, unknown> {
 }
 
 export function encodeResponse(message: AssistantMessage, requestedModelId: string): Record<string, unknown> {
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
+	if (message.stopReason === "aborted" || (message.stopReason === "error" && !safetyStop(message))) {
 		throw new AIError.ProviderResponseError(
 			message.errorMessage ?? `anthropic-messages: upstream ${message.stopReason}`,
 			{
@@ -637,11 +661,7 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 		role: "assistant",
 		model: requestedModelId,
 		content: encodeContentBlocks(message),
-		stop_reason: mapStopReasonOut(message.stopReason, message.content.some(isClientToolUse)),
-		// TODO: surface the matched stop sequence once pi-ai's
-		// `AssistantMessage.stopReason` carries the matched string. Intentionally
-		// `null` for now (Anthropic schema allows it).
-		stop_sequence: null,
+		...terminalMetadata(message),
 		...(message.inputTransformations ? { input_transformations: message.inputTransformations } : {}),
 		usage: encodeUsage(message),
 	};
@@ -722,8 +742,7 @@ export function encodeStream(
 			// the first chain is already on the wire and cannot be retracted,
 			// so it is the one that survives (see
 			// `collapseFallbackSegmentsKeepFirst`). `reasoningSeen` tracks what
-			// the client actually received, which is why redacted reasoning —
-			// which this encoder has no event for — does not set it.
+			// the client actually received, including redacted blocks.
 			let reasoningSeen = false;
 			let suppressLaterReasoning = false;
 			const wireIndex = (contentIndex: number): number => {
@@ -760,7 +779,7 @@ export function encodeStream(
 			};
 
 			let nextContentIndexToInspect = 0;
-			const emitServerToolBlocksBefore = (message: AssistantMessage, beforeIndex: number) => {
+			const emitOpaqueBlocksBefore = (message: AssistantMessage, beforeIndex: number) => {
 				const limit = Math.min(beforeIndex, message.content.length);
 				while (nextContentIndexToInspect < limit) {
 					const contentIndex = nextContentIndexToInspect++;
@@ -774,19 +793,24 @@ export function encodeStream(
 						continue;
 					}
 					if (content?.type === "redactedThinking") {
-						// Redacted reasoning has no stream event, so it never reaches
-						// the client; account for its index like any other hole.
-						suppressed.add(contentIndex);
+						if (suppressLaterReasoning) {
+							suppressed.add(contentIndex);
+							continue;
+						}
+						reasoningSeen = true;
+					} else if (content?.type !== "anthropicServerTool") {
 						continue;
 					}
-					if (content?.type !== "anthropicServerTool") continue;
 					ensureStart(message);
 					const index = wireIndex(contentIndex);
 					controller.enqueue(
 						sseFrame("content_block_start", {
 							type: "content_block_start",
 							index,
-							content_block: content.block,
+							content_block:
+								content.type === "redactedThinking"
+									? { type: "redacted_thinking", data: content.data }
+									: content.block,
 						}),
 					);
 					controller.enqueue(sseFrame("content_block_stop", { type: "content_block_stop", index }));
@@ -825,7 +849,7 @@ export function encodeStream(
 							ensureStart(ev.partial);
 							break;
 						case "text_start": {
-							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
+							emitOpaqueBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							const index = wireIndex(ev.contentIndex);
 							open.set(ev.contentIndex, { index, kind: "text" });
@@ -851,7 +875,7 @@ export function encodeStream(
 							closeBlock(ev.contentIndex);
 							break;
 						case "thinking_start": {
-							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
+							emitOpaqueBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							if (suppressLaterReasoning) {
 								// A later segment's reasoning is a second signed
@@ -899,7 +923,7 @@ export function encodeStream(
 							break;
 						}
 						case "toolcall_start": {
-							emitServerToolBlocksBefore(ev.partial, ev.contentIndex);
+							emitOpaqueBlocksBefore(ev.partial, ev.contentIndex);
 							ensureStart(ev.partial);
 							const tc = ev.partial.content[ev.contentIndex] as ToolCall | undefined;
 							if (tc && !isClientToolUse(tc)) {
@@ -940,38 +964,31 @@ export function encodeStream(
 						case "toolcall_end":
 							closeBlock(ev.contentIndex);
 							break;
+						case "error":
 						case "done": {
-							for (const idx of Array.from(open.keys())) closeBlock(idx);
-							emitServerToolBlocksBefore(ev.message, ev.message.content.length);
+							const message = ev.type === "done" ? ev.message : ev.error;
+							if (ev.type === "error" && !safetyStop(message)) {
+								const msg = message.errorMessage ?? "stream error";
+								controller.enqueue(
+									sseFrame("error", { type: "error", error: { type: "api_error", message: msg } }),
+								);
+								controller.close();
+								return;
+							}
+							ensureStart(message);
+							for (const idx of open.keys()) closeBlock(idx);
+							emitOpaqueBlocksBefore(message, message.content.length);
 							controller.enqueue(
 								sseFrame("message_delta", {
 									type: "message_delta",
-									// TODO: surface matched stop sequence once pi-ai
-									// propagates it on the `done` event.
-									delta: {
-										// A call Cursor resolved after it opened (an MCP
-										// frame answered by a local handler) already
-										// streamed; the client still must not be told to
-										// run it, so it does not terminate the turn with
-										// `tool_use` either.
-										stop_reason: mapStopReasonOut(ev.reason, ev.message.content.some(isClientToolUse)),
-										stop_sequence: null,
-									},
+									delta: terminalMetadata(message),
 									...(bindingControlsRequested
-										? { input_transformations: ev.message.inputTransformations ?? [] }
+										? { input_transformations: message.inputTransformations ?? [] }
 										: {}),
-									usage: encodeUsage(ev.message),
+									usage: encodeUsage(message),
 								}),
 							);
 							controller.enqueue(sseFrame("message_stop", { type: "message_stop" }));
-							controller.close();
-							return;
-						}
-						case "error": {
-							const msg = ev.error.errorMessage ?? "stream error";
-							controller.enqueue(
-								sseFrame("error", { type: "error", error: { type: "api_error", message: msg } }),
-							);
 							controller.close();
 							return;
 						}

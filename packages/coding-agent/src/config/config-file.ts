@@ -2,10 +2,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { OmpErrors, type Type } from "@oh-my-pi/omptype";
 import { getAgentDir, isEnoent, isRecord, logger, stringifyYamlConfig } from "@oh-my-pi/pi-utils";
-import { JSONC, YAML } from "bun";
-import { writeFileAtomically } from "../utils/atomic-file";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { writeFileAtomicallySync } from "../utils/atomic-file";
+import { parseSettingsToml, patchSettingsToml, tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
+import { JSONC, YAML } from "bun";
+import { writeFileAtomically, writeFileAtomicallySync } from "../utils/atomic-file";
 
 /** Minimal subset of the AJV ConfigSchemaError shape this module actually relies on. */
 interface ConfigSchemaError {
@@ -61,6 +61,14 @@ function migrateJsonToYml(jsonPath: string, ymlPath: string) {
 export type ConfigSchemaSource =
 	| { readonly kind: "eager"; readonly schema: Type }
 	| { readonly kind: "deferred"; readonly resolve: () => Type };
+
+/**
+ * Rewrites the parsed file content before schema validation. A file may spell
+ * something the schema cannot express (an enum value the schema does not know
+ * yet), and a normalizer may drop it and report what it dropped so the file
+ * still loads instead of failing the whole config.
+ */
+export type ConfigNormalizer = (value: unknown, report: (message: string) => void) => unknown;
 
 export interface IConfigFile<T> {
 	readonly id: string;
@@ -127,7 +135,7 @@ export type LoadStatus = "ok" | "error" | "not-found";
 
 export type LoadResult<T> =
 	| { value?: null; error: ConfigError; status: "error" }
-	| { value: T; error?: undefined; status: "ok" }
+	| { value: T; warnings: readonly string[]; error?: undefined; status: "ok" }
 	| { value?: null; error?: unknown; status: "not-found" };
 
 /** Three-way merge: preserve disjoint disk edits, reject conflicting replacements. */
@@ -149,11 +157,13 @@ function mergeConfigEdit(current: unknown, expected: unknown, next: unknown, key
 export class ConfigFile<T> implements IConfigFile<T> {
 	readonly #basePath: string;
 	readonly #yamlFallbackPath: string | null;
+	readonly #tomlPath: string | null;
 	readonly #jsonMigrationPath: string | null;
 	readonly #schemaSource: ConfigSchemaSource;
 	#resolvedSchema?: Type;
 	#cache?: LoadResult<T>;
 	#auxValidate?: (value: T) => void;
+	#normalize?: ConfigNormalizer;
 
 	constructor(
 		readonly id: string,
@@ -176,6 +186,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 			this.#yamlFallbackPath = null;
 			throw new Error(`Invalid config file path: ${configPath}`);
 		}
+		this.#tomlPath = this.#jsonMigrationPath ? tomlSiblingPath(configPath) : null;
 	}
 
 	get schema(): Type {
@@ -189,7 +200,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	 * Sync callers (tests, settings init) hit this implicitly via {@link tryLoad}.
 	 */
 	#ensureMigrated(): void {
-		if (!this.#jsonMigrationPath) return;
+		if (!this.#jsonMigrationPath || this.#existingTomlPath()) return;
 		if (this.#yamlFallbackPath && !fs.existsSync(this.#basePath) && fs.existsSync(this.#yamlFallbackPath)) {
 			return;
 		}
@@ -200,12 +211,25 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		if (!configPath || configPath === this.#basePath) return this;
 		const result = new ConfigFile<T>(this.id, this.#schemaSource, configPath);
 		result.#auxValidate = this.#auxValidate;
+		result.#normalize = this.#normalize;
 		result.#resolvedSchema = this.#resolvedSchema;
 		result.#ensureMigrated();
 		return result;
 	}
 
+	#existingTomlPath(): string | null {
+		if (!this.#tomlPath) return null;
+		try {
+			return fs.lstatSync(this.#tomlPath, { throwIfNoEntry: false }) ? this.#tomlPath : null;
+		} catch {
+			// An inaccessible candidate is not known to be absent. Let the read report the error.
+			return this.#tomlPath;
+		}
+	}
+
 	#resolveReadPath(): string {
+		const tomlPath = this.#existingTomlPath();
+		if (tomlPath) return tomlPath;
 		if (fs.existsSync(this.#basePath)) {
 			return this.#basePath;
 		}
@@ -237,6 +261,27 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		return this;
 	}
 
+	/**
+	 * Normalize the parsed file before schema validation. The normalizer may
+	 * rewrite the value — a file may spell something the schema cannot express
+	 * — and report what it dropped, so the file still loads instead of failing
+	 * the whole config. A successful {@link LoadResult} carries those findings.
+	 * A failed parse carries none: the findings never leave the parse that
+	 * produced them.
+	 */
+	withNormalization(name: string, normalize: ConfigNormalizer): this {
+		const prev = this.#normalize;
+		this.#normalize = (value: unknown, report: (message: string) => void) => {
+			const normalized = prev ? prev(value, report) : value;
+			try {
+				return normalize(normalized, report);
+			} catch (error) {
+				throw new ConfigError(this.id, undefined, { err: error, stage: `Normalize(${name})` });
+			}
+		};
+		return this;
+	}
+
 	createDefault(): T {
 		const parsed = this.schema({});
 		if (!(parsed instanceof Error)) return parsed as T;
@@ -253,16 +298,34 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		return result;
 	}
 
-	#parseContent(content: string, preserveInput = false): LoadResult<T> {
+	#parseContent(content: string, readPath: string, preserveInput = false): LoadResult<T> {
+		// Findings belong to this parse. They are attached only when it
+		// succeeds and stored on the cached result, so a later reader of the
+		// same load sees them. A file that reports `video` and then fails the
+		// schema never publishes that `video` warning.
+		const warnings: string[] = [];
 		try {
 			let parsed: unknown;
-			const readPath = this.#resolveReadPath();
-			if (readPath.endsWith(".json") || readPath.endsWith(".jsonc")) {
-				parsed = JSONC.parse(content);
+			if (readPath === this.#tomlPath) {
+				parsed = parseSettingsToml(content, readPath);
+			} else if (readPath.endsWith(".json") || readPath.endsWith(".jsonc")) {
+				parsed = JSONC.parse(content.trim());
 			} else if (readPath.endsWith(".yml") || readPath.endsWith(".yaml")) {
-				parsed = YAML.parse(content);
+				parsed = YAML.parse(content.trim());
 			} else {
 				throw new Error(`Invalid config file path: ${readPath}`);
+			}
+
+			if (this.#normalize) {
+				try {
+					parsed = this.#normalize(parsed, message => warnings.push(message));
+				} catch (error) {
+					const wrapped =
+						error instanceof ConfigError
+							? error
+							: new ConfigError(this.id, undefined, { err: error, stage: "Normalize" });
+					return this.#storeCache({ error: wrapped, status: "error" });
+				}
 			}
 
 			const checked = this.schema(parsed);
@@ -272,7 +335,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 					message: error.problem,
 				}));
 				const error = new ConfigError(this.id, schemaErrors);
-				logger.warn("Failed to parse config file", { path: this.path(), error });
+				logger.warn("Failed to parse config file", { path: readPath, error });
 				return { error, status: "error" };
 			}
 			const value = checked as T;
@@ -285,11 +348,28 @@ export class ConfigFile<T> implements IConfigFile<T> {
 						: new ConfigError(this.id, undefined, { err: error, stage: "AuxValidate" });
 				return { error: wrapped, status: "error" };
 			}
-			return { value: preserveInput ? (parsed as T) : value, status: "ok" };
+			return preserveInput
+				? { value: parsed as T, warnings, status: "ok" }
+				: this.#storeCache({ value, warnings, status: "ok" });
 		} catch (error) {
-			logger.warn("Failed to parse config file", { path: this.path(), error });
+			logger.warn("Failed to parse config file", { path: readPath, error });
 			return {
 				error: new ConfigError(this.id, undefined, { err: error, stage: "Unexpected" }),
+				status: "error",
+			};
+		}
+	}
+
+	#readContent(readPath: string): { content: string } | Exclude<LoadResult<T>, { status: "ok" }> {
+		try {
+			return { content: fs.readFileSync(readPath, "utf-8") };
+		} catch (error) {
+			if (readPath !== this.#tomlPath && isEnoent(error)) {
+				return { status: "not-found" };
+			}
+			logger.warn("Failed to read config file", { path: readPath, error });
+			return {
+				error: new ConfigError(this.id, undefined, { err: error, stage: "Read" }),
 				status: "error",
 			};
 		}
@@ -300,20 +380,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		if (!preserveInput && this.#cache) return this.#cache;
 		this.#ensureMigrated();
 
-		let content: string;
-		try {
-			content = fs.readFileSync(this.#resolveReadPath(), "utf-8").trim();
-		} catch (error) {
-			if (isEnoent(error)) {
-				return this.#storeCache({ status: "not-found" });
-			}
-			logger.warn("Failed to read config file", { path: this.path(), error });
-			return this.#storeCache({
-				error: new ConfigError(this.id, undefined, { err: error, stage: "Read" }),
-				status: "error",
-			});
-		}
-		const result = this.#parseContent(content, preserveInput);
+		const readPath = this.#resolveReadPath();
+		const source = this.#readContent(readPath);
+		if (!("content" in source)) return this.#storeCache(source);
+		const result = this.#parseContent(source.content, readPath, preserveInput);
 		return preserveInput ? result : this.#storeCache(result);
 	}
 
@@ -331,9 +401,15 @@ export class ConfigFile<T> implements IConfigFile<T> {
 
 	/** Validate and save under the same lock as Settings, preserving disjoint external edits. */
 	async save(value: T, expected: T | null): Promise<void> {
-		await withFileLock(this.path(), async () => {
+		const filePath = this.path();
+		await withFileLock(filePath, async () => {
 			this.invalidate();
-			const result = this.tryLoad(true);
+			if (this.path() !== filePath) {
+				throw new Error("Configuration file changed on disk. Reopen the entry before saving.");
+			}
+			this.#ensureMigrated();
+			const source = this.#readContent(filePath);
+			const result = "content" in source ? this.#parseContent(source.content, filePath, true) : source;
 			if (result.status === "error") throw result.error;
 			const merged = mergeConfigEdit(result.value ?? null, expected, value) as T;
 			const checked = this.schema(merged);
@@ -346,11 +422,23 @@ export class ConfigFile<T> implements IConfigFile<T> {
 					})),
 				);
 			this.#auxValidate?.(checked as T);
-			const filePath = this.path();
-			const content =
-				filePath.endsWith(".json") || filePath.endsWith(".jsonc")
-					? `${JSON.stringify(merged, null, 2)}\n`
-					: stringifyYamlConfig(merged);
+			let content: string;
+			if (filePath === this.#tomlPath) {
+				if (!("content" in source) || !isRecord(merged)) {
+					throw new ConfigError(this.id, undefined, {
+						err: new Error("Expected a TOML table"),
+						stage: "Save",
+					});
+				}
+				content = patchSettingsToml(source.content, merged);
+			} else if (filePath.endsWith(".json") || filePath.endsWith(".jsonc")) {
+				content = `${JSON.stringify(merged, null, 2)}\n`;
+			} else {
+				content = stringifyYamlConfig(merged);
+			}
+			if (this.path() !== filePath) {
+				throw new Error("Configuration file changed on disk. Reopen the entry before saving.");
+			}
 			await writeFileAtomically(filePath, content);
 			this.invalidate();
 		});

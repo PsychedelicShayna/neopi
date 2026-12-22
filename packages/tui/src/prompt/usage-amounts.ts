@@ -13,6 +13,24 @@ function isAbsoluteUnit(limit: UsageLimit): boolean {
 	return limit.amount.unit !== "percent" && limit.amount.unit !== "unknown";
 }
 
+/** Per-account quota counts. Never infer an absolute count from a percentage. */
+export function formatQuotaCounts(limit: UsageLimit): string | undefined {
+	const { used, limit: ceiling, remaining, unit } = limit.amount;
+	if (!isAbsoluteUnit(limit)) return undefined;
+	if (ceiling !== undefined) {
+		const denominator = unit === "usd" ? `$${ceiling.toFixed(2)}` : `${ceiling} ${unit}`;
+		const numerator = used === undefined ? "unknown" : unit === "usd" ? `$${used.toFixed(2)}` : `${used}`;
+		const counts = `${numerator} / ${denominator}`;
+		return used === undefined && remaining !== undefined
+			? `${counts}, ${formatQuantity(remaining, unit, "left")}`
+			: counts;
+	}
+	if (used !== undefined && remaining !== undefined) {
+		return `${formatQuantity(used, unit, "used")}, ${formatQuantity(remaining, unit, "left")}`;
+	}
+	return undefined;
+}
+
 export function isUsedOnlyAbsoluteAmount(limit: UsageLimit): boolean {
 	const amount = limit.amount;
 	return (

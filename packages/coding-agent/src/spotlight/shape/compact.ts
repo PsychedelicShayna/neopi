@@ -4,10 +4,26 @@
  * where it makes the text shorter.
  */
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+/** A number whose source spelling `JSON.stringify` would not preserve (`9007199254740993`, `1.0`), kept as-is. */
+interface RawJson {
+	readonly rawJSON: string;
+}
 
-const isObj = (v: Json): v is { [key: string]: Json } => v !== null && typeof v === "object" && !Array.isArray(v);
-const isScalar = (v: Json) => v === null || typeof v !== "object";
+declare global {
+	interface JSON {
+		rawJSON(text: string): RawJson;
+		isRawJSON(value: unknown): value is RawJson;
+	}
+}
+
+type Scalar = null | boolean | number | string | RawJson;
+type Json = Scalar | Json[] | { [key: string]: Json };
+
+const rawJson = JSON.rawJSON;
+const isRaw = JSON.isRawJSON;
+const isObj = (v: Json): v is { [key: string]: Json } =>
+	v !== null && typeof v === "object" && !Array.isArray(v) && !isRaw(v);
+const isScalar = (v: Json): v is Scalar => v === null || typeof v !== "object" || isRaw(v);
 
 /** Appends `items` one by one: a dump's rendered tables can be too long to spread into one call. */
 function pushAll(out: string[], items: readonly string[]): void {
@@ -102,6 +118,9 @@ function matchBracket(text: string, start: number): number {
 	return -1;
 }
 
+/** An identifier-like word at `lastIndex`. */
+const PY_WORD = /[A-Za-z_][A-Za-z_0-9.]*/y;
+
 /** Python repr (single quotes, None/True/False, tuples) → JSON text, or undefined when it isn't a plain literal. */
 function pyToJson(src: string): string | undefined {
 	let out = "";
@@ -122,7 +141,8 @@ function pyToJson(src: string): string | undefined {
 		} else if (c === "(") out += "[";
 		else if (c === ")") out += "]";
 		else if (/[A-Za-z_]/.test(c)) {
-			const word = /^[A-Za-z_][A-Za-z_0-9.]*/.exec(src.slice(i))?.[0] ?? c;
+			PY_WORD.lastIndex = i;
+			const word = PY_WORD.exec(src)?.[0] ?? c;
 			if (word === "None") out += "null";
 			else if (word === "True") out += "true";
 			else if (word === "False") out += "false";
@@ -134,15 +154,21 @@ function pyToJson(src: string): string | undefined {
 	return out.replace(/,\s*([\]}])/g, "$1");
 }
 
+function parseJson(text: string): Json {
+	return JSON.parse(text, (_key: string, value: Json, ctx?: { source?: string }) =>
+		typeof value === "number" && ctx?.source && String(value) !== ctx.source ? rawJson(ctx.source) : value,
+	);
+}
+
 function tryParse(text: string, py: boolean): Json | undefined {
 	try {
-		return JSON.parse(text) as Json;
+		return parseJson(text);
 	} catch {
 		if (!py) return undefined;
 		const converted = pyToJson(text);
 		if (converted === undefined) return undefined;
 		try {
-			return JSON.parse(converted) as Json;
+			return parseJson(converted);
 		} catch {
 			return undefined;
 		}
@@ -237,6 +263,9 @@ export function densify(text: string, strict: boolean): { text: string; blocks: 
 function salvageTruncated(text: string): string {
 	const lines = text.split("\n");
 	const out: string[] = [];
+	// Offset of `lines[offsetLine]` in `text`: a candidate cut is one slice of `text`, not a join of its lines.
+	let offsetLine = 0;
+	let offset = 0;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
 		out.push(line);
@@ -244,23 +273,40 @@ function salvageTruncated(text: string): string {
 		let j = i + 1;
 		while (j < lines.length && /^\s/.test(lines[j])) j++;
 		if ((j < lines.length && /^[}\]]/.test(lines[j])) || j - i < 20) continue;
-		for (let k = j - 1; k > i; k--) {
-			if (!/^\s+[}\]],?$/.test(lines[k])) continue;
-			const head = [line, ...lines.slice(i + 1, k), lines[k].replace(/,$/, "")].join("\n");
-			const stack: string[] = [];
-			let quote = false;
-			for (let c = 0; c < head.length; c++) {
-				const ch = head[c];
+		while (offsetLine < i) offset += lines[offsetLine++].length + 1;
+		// One string-aware bracket scan of the block. Open brackets form a parent-pointer stack (node: parent + 1
+		// doubled, low bit set for `]`), so the closers a cut after any line needs are read back without rescanning.
+		const nodes: number[] = [];
+		const tops = new Int32Array(j - i);
+		let top = -1;
+		let quote = false;
+		let end = -1;
+		for (let m = i; m < j; m++) {
+			const scanned = lines[m];
+			end += scanned.length + 1;
+			for (let c = 0; c < scanned.length; c++) {
+				const ch = scanned.charCodeAt(c);
 				if (quote) {
-					if (ch === "\\") c++;
-					else if (ch === '"') quote = false;
-				} else if (ch === '"') quote = true;
-				else if (ch === "{") stack.push("}");
-				else if (ch === "[") stack.push("]");
-				else if (ch === "}" || ch === "]") stack.pop();
+					if (ch === 0x5c) c++;
+					else if (ch === 0x22) quote = false;
+				} else if (ch === 0x22) quote = true;
+				else if (ch === 0x7b || ch === 0x5b) {
+					nodes.push((top + 1) * 2 + (ch === 0x5b ? 1 : 0));
+					top = nodes.length - 1;
+				} else if ((ch === 0x7d || ch === 0x5d) && top >= 0) top = (nodes[top]! >>> 1) - 1;
 			}
-			const open = line.search(/[{[]\s*$/);
-			const repaired = `${head}\n${stack.reverse().join("\n")}`;
+			tops[m - i] = top;
+		}
+		const open = line.search(/[{[]\s*$/);
+		const closers: string[] = [];
+		for (let k = j - 1; k > i; end -= lines[k].length + 1, k--) {
+			if (!/^\s+[}\]],?$/.test(lines[k])) continue;
+			const head = text.slice(offset, offset + end - (lines[k].endsWith(",") ? 1 : 0));
+			closers.length = 0;
+			for (let node = tops[k - i]!; node >= 0; node = (nodes[node]! >>> 1) - 1) {
+				closers.push(nodes[node]! & 1 ? "]" : "}");
+			}
+			const repaired = `${head}\n${closers.join("\n")}`;
 			try {
 				JSON.parse(repaired.slice(open));
 			} catch {

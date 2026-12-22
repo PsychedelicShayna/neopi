@@ -93,7 +93,7 @@ describe("runIssueFiling", () => {
 						},
 					];
 				}
-				if (command === "label list") return [{ name: "enhancement" }, { name: "needs-triage" }];
+				if (command === "label list") return [{ name: "enhancement" }, { name: "needs grilling" }];
 				if (command === "issue list") {
 					if (confirmation === "uncertain") throw new Error("reconciliation unavailable");
 					return [];
@@ -109,7 +109,7 @@ describe("runIssueFiling", () => {
 						url: ISSUE_URL,
 						state: "OPEN",
 						body: SUBMITTED_BODY,
-						labels: [{ name: "enhancement" }, { name: "needs-triage" }],
+						labels: [{ name: "enhancement" }, { name: "needs grilling" }],
 					};
 				}
 				throw new Error(`unexpected gh json call: ${args.join(" ")}`);
@@ -150,7 +150,7 @@ describe("runIssueFiling", () => {
 							arguments: {
 								title: "Widgets should wobble",
 								body: SUBMITTED_BODY,
-								labels: ["enhancement", "needs-triage"],
+								labels: ["enhancement", "needs grilling"],
 							},
 						},
 					],
@@ -237,7 +237,7 @@ describe("runIssueFiling", () => {
 					url: ISSUE_URL,
 					title: "Widgets should wobble",
 					body: SUBMITTED_BODY,
-					labels: ["enhancement", "needs-triage"],
+					labels: ["enhancement", "needs grilling"],
 				});
 				expect(result).toContain(ISSUE_URL);
 				expect(result).toContain(SUBMITTED_BODY);
@@ -245,7 +245,7 @@ describe("runIssueFiling", () => {
 				expect(createArgs).toHaveLength(1);
 				const args = createArgs[0];
 				expect(args[args.indexOf("--repo") + 1]).toBe("acme/widget");
-				expect(args.filter((_, index) => args[index - 1] === "--label")).toEqual(["enhancement", "needs-triage"]);
+				expect(args.filter((_, index) => args[index - 1] === "--label")).toEqual(["enhancement", "needs grilling"]);
 
 				// The target agent sees no project policy; the author runs under the checkout's own AGENTS.md.
 				expect(systemText(targetMock.calls[0].context)).not.toContain(POLICY_MARKER);

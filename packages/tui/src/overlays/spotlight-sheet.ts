@@ -2,7 +2,8 @@
  * The Spotlight sheet: how shaping reduced one tool result. A large glass sheet (role
  * `omp.overlay.spotlight`; it fills a narrow pane) in one column: what Spotlight was asked (the intent, the other
  * request parameters a click away), a legend of why lines were shown or hidden beside the ranking step's budget and
- * cutoff, then the original as one `code` element. Every run of lines the model did not see folds into one row
+ * cutoff, then the original as one `code` element per window (a `;`/`,` path `read` joins several, each under its path
+ * and its own ranking's budget and cutoff). Every run of lines the model did not see folds into one row
  * labelled with the marker the model read in its place; each line's gutter takes the tone of why shaping showed or hid
  * it, and its row is washed by its score's parts, a gradient across it from left to right like a heat map (by
  * Spotlight's heat without a rank), and an overview strip above the lines maps the whole result. A fold hiding a hot
@@ -11,6 +12,7 @@
  * title says the model saw the original): folds, labels and notes come from the would-be text. Esc, Close or a
  * backdrop click closes it; nothing enters the transcript.
  */
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCodeFold, TspCodeMark, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import {
@@ -20,7 +22,9 @@ import {
 	type SpotlightRank,
 	type SpotlightReason,
 	type SpotlightRequestParams,
+	type SpotlightWindow,
 	heatAt,
+	originalWindows,
 	rankPartAt,
 	reasonAt,
 	reasonShows,
@@ -30,6 +34,7 @@ import {
 } from "../chat/spotlight";
 import { matchesSelectCancel } from "../keybinding-matchers";
 import { code, col, compact, node, propNode, row, span, text } from "../native/describe";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import type { NativeNode, NativeUiEvent } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
 import type { Component } from "../tui";
@@ -49,8 +54,12 @@ export interface SpotlightSheetOptions {
 
 /** Why a hidden line went, as a fold says it. */
 const CUT_WHY: Partial<Record<SpotlightReason, string>> = {
-	b: "cut by the budget",
-	r: "seen in an earlier call",
+	get b() {
+		return t("overlays.spotlight_sheet.cut_budget");
+	},
+	get r() {
+		return t("overlays.spotlight_sheet.seen_earlier");
+	},
 	f: "folded",
 };
 
@@ -59,11 +68,35 @@ type LineClass = "a" | "s" | "n" | "c" | "hot" | "cut";
 
 /** The summary's legend, in order: each class, its swatch tone and its label. */
 const LEGEND: readonly { cls: LineClass; tone: TspTone; label: string }[] = [
-	{ cls: "a", tone: "accent", label: "kept by score" },
-	{ cls: "s", tone: "neutral", label: "kept as structure" },
+	{
+		cls: "a",
+		tone: "accent",
+		get label() {
+			return t("overlays.spotlight_sheet.kept_score");
+		},
+	},
+	{
+		cls: "s",
+		tone: "neutral",
+		get label() {
+			return t("overlays.spotlight_sheet.kept_structure");
+		},
+	},
 	{ cls: "n", tone: "user", label: "named" },
-	{ cls: "c", tone: "info", label: "kept as context" },
-	{ cls: "hot", tone: "error", label: "cut though hot" },
+	{
+		cls: "c",
+		tone: "info",
+		get label() {
+			return t("overlays.spotlight_sheet.kept_context");
+		},
+	},
+	{
+		cls: "hot",
+		tone: "error",
+		get label() {
+			return t("overlays.spotlight_sheet.cut_hot");
+		},
+	},
 	{ cls: "cut", tone: "muted", label: "cut" },
 ];
 
@@ -98,7 +131,10 @@ function nonBlankParams(params: SpotlightRequestParams): Param[] {
 		{ name: "commands", values: params.commands, style: "mono" },
 		{ name: "source", values: [params.source], style: "mono" },
 		{ name: "probe", values: [params.probe], style: "mono" },
-		{ name: "model", values: [params.model, `${params.thinking} thinking`] },
+		{
+			name: "model",
+			values: [params.model, t("overlays.spotlight_sheet.thinking", { thinking: `${params.thinking}` })],
+		},
 	];
 	return all.filter(param => param.values.some(value => sanitizeText(value).trim() !== ""));
 }
@@ -128,7 +164,7 @@ function requestParams(params: SpotlightRequestParams, expanded: boolean): Nativ
 	const rest = named.slice(1);
 	const toggle =
 		rest.length > 0
-			? text(expanded ? "fewer ▾" : `${rest.map(param => param.name).join(", ")} ▸`, {
+			? text(expanded ? t("overlays.spotlight_sheet.fewer") : `${rest.map(param => param.name).join(", ")} ▸`, {
 					role: "omp.spotlight.more",
 					actions: { click: "params" },
 				})
@@ -147,11 +183,28 @@ function lineClass(original: SpotlightOriginal, i: number): LineClass | undefine
 	return spotlightHot(original.heat, i) ? "hot" : "cut";
 }
 
+/** A ranking step's budget and cutoff, as the summary or a window's head says them. */
+function rankFacts(rank: SpotlightRank): string {
+	return rank.budget !== undefined
+		? t("overlays.spotlight_sheet.budget_cutoff", {
+				count: `${count(rank.used ?? 0)}`,
+				count2: `${count(rank.budget)}`,
+				fixed: `${fixed(rank.cutoff)}`,
+			})
+		: t("overlays.spotlight_sheet.cutoff", { fixed: `${fixed(rank.cutoff)}` });
+}
+
 /**
  * The summary row (role `omp.spotlight.summary`): a legend swatch and count per class of the shown lines (with
- * reasons), then the ranking step's budget and cutoff and whether the view is cut; undefined when it has nothing.
+ * reasons), then the ranking step's budget and cutoff (`rank`, of a one-window original) and whether the view is cut;
+ * undefined when it has nothing.
  */
-function summary(original: SpotlightOriginal, shown: number, total: number): NativeNode | undefined {
+function summary(
+	original: SpotlightOriginal,
+	rank: SpotlightRank | undefined,
+	shown: number,
+	total: number,
+): NativeNode | undefined {
 	const items: NativeNode[] = [];
 	if (original.why !== undefined) {
 		const counts = new Map<LineClass, number>();
@@ -165,15 +218,9 @@ function summary(original: SpotlightOriginal, shown: number, total: number): Nat
 		}
 	}
 	const facts: string[] = [];
-	const rank = original.rank;
-	if (rank) {
-		facts.push(
-			rank.budget !== undefined
-				? `budget ${count(rank.used ?? 0)} of ${count(rank.budget)} chars · cutoff ${fixed(rank.cutoff)}`
-				: `cutoff ${fixed(rank.cutoff)}`,
-		);
-	}
-	if (shown < total) facts.push(`first ${count(shown)} of ${count(total)} lines`);
+	if (rank) facts.push(rankFacts(rank));
+	if (shown < total)
+		facts.push(t("overlays.spotlight_sheet.first_lines", { count: `${count(shown)}`, count2: `${count(total)}` }));
 	if (items.length === 0 && facts.length === 0) return undefined;
 	const budget = facts.length > 0 && text([span(facts.join(" · "), "muted")], { role: "omp.spotlight.budget" });
 	return row(compact([...items, node("spacer", { grow: 1 }), budget]), {
@@ -184,24 +231,29 @@ function summary(original: SpotlightOriginal, shown: number, total: number): Nat
 	});
 }
 
-/** The parts of original line `i`'s (0-based) score, in the rank's order. */
+/** The parts of a window's line `i`'s (0-based, relative to the window) score, in the rank's order. */
 function rankParts(rank: SpotlightRank, i: number): number[] {
 	return rank.values.map(values => rankPartAt(values, i, rank.max));
 }
 
+/** The line number original line `i` (0-based) of `window` is drawn with. */
+function lineNumber(window: SpotlightWindow, i: number): number {
+	return window.start + i - window.at;
+}
+
 /**
- * The mark of original line `i` (0-based), numbered from its `start`: its heat, its reason's tone and its score's
- * parts as the row's wash (each a rank in [0, 1]); undefined for a line with neither heat nor tone (a bare mark would
- * draw the default accent bar).
+ * The mark of original line `i` (0-based) of `window`, numbered from the window's `start`: its heat, its reason's tone
+ * and its score's parts in the window's rank as the row's wash (each a rank in [0, 1]); undefined for a line with
+ * neither heat nor tone (a bare mark would draw the default accent bar).
  */
-function lineMark(original: SpotlightOriginal, i: number): TspCodeMark | undefined {
+function lineMark(original: SpotlightOriginal, window: SpotlightWindow, i: number): TspCodeMark | undefined {
 	const heat = heatAt(original.heat, i);
 	const tone = spotlightTone(original, i);
 	if (heat === undefined && tone === undefined) return undefined;
-	const mark: { line: number; heat?: number; tone?: TspTone; wash?: number[] } = { line: original.start + i };
+	const mark: { line: number; heat?: number; tone?: TspTone; wash?: number[] } = { line: lineNumber(window, i) };
 	if (heat !== undefined) mark.heat = heat;
 	if (tone !== undefined) mark.tone = tone;
-	if (original.rank) mark.wash = rankParts(original.rank, i);
+	if (window.rank) mark.wash = rankParts(window.rank, i - window.at);
 	return mark;
 }
 
@@ -221,11 +273,36 @@ function shownMask(original: SpotlightOriginal, shown: number): boolean[] {
 /** The original's lines as the sheet shows them, and the model-facing lines its trace maps them to. */
 interface SheetText {
 	original: SpotlightOriginal;
-	path: string | undefined;
 	/** The original's lines, up to the view cap. */
 	lines: readonly string[];
+	/** Whether each of {@link lines} reached the model ({@link shownMask}). */
+	shown: readonly boolean[];
 	/** The text the model saw, line by line. */
 	reduced: readonly string[];
+}
+
+/**
+ * One window as the sheet shows it: its 0-based original lines `from` to `end` (exclusive), within the view cap, of
+ * the `lines` it has.
+ */
+interface Section {
+	window: SpotlightWindow;
+	from: number;
+	end: number;
+	lines: number;
+}
+
+/**
+ * The original's windows, `shown` of its `total` lines in view; the last runs to the original's end, as the windows
+ * cover it. A window past the view keeps its section, empty.
+ */
+function sections(original: SpotlightOriginal, shown: number, total: number): Section[] {
+	const windows = originalWindows(original);
+	return windows.map((window, w) => {
+		const from = Math.max(0, window.at);
+		const full = w === windows.length - 1 ? Math.max(total, from) : window.at + window.lines;
+		return { window, from, end: Math.max(from, Math.min(full, shown)), lines: full - from };
+	});
 }
 
 /** The model-facing marker standing for 0-based original lines `from..to`: the one `map` pair covering them all. */
@@ -243,38 +320,53 @@ function foldLabel(sheet: SheetText, from: number, to: number): string | undefin
 	return label || undefined;
 }
 
-/** Why hot original line `i` (0-based) was cut, naming the line that took the budget's end when the budget cut it. */
-function cutWhy(original: SpotlightOriginal, i: number): string | undefined {
+/**
+ * Why hot original line `i` (0-based) of `window` was cut, naming the line that took the window's budget's end when
+ * the budget cut it.
+ */
+function cutWhy(original: SpotlightOriginal, window: SpotlightWindow, i: number): string | undefined {
 	const reason = reasonAt(original.why, i);
-	const last = original.rank?.last;
-	if (reason === "b" && original.rank && last) {
-		const total = rankParts(original.rank, last.line - 1).reduce((sum, part) => sum + part, 0);
-		return `cut by the budget: line ${original.start + last.line - 1} (${fixed(total)}) took the last ${count(last.chars)} chars`;
+	const rank = window.rank;
+	const last = rank?.last;
+	if (reason === "b" && rank && last) {
+		const total = rankParts(rank, last.line - 1).reduce((sum, part) => sum + part, 0);
+		return t("overlays.spotlight_sheet.budget_explanation", {
+			value: `${window.start + last.line - 1}`,
+			fixed: `${fixed(total)}`,
+			count: `${count(last.chars)}`,
+		});
 	}
 	return reason === undefined ? undefined : CUT_WHY[reason];
 }
 
-/** The hover card of a fold hiding hot original line `i` (0-based): the line as the sheet draws it, its score, why it went. */
-function hotCard(sheet: SheetText, i: number): TspPropNode {
+/**
+ * The hover card of a fold hiding hot original line `i` (0-based) of `window`: the line as the sheet draws it, its
+ * score, why it went.
+ */
+function hotCard(sheet: SheetText, window: SpotlightWindow, i: number): TspPropNode {
 	const { original } = sheet;
-	const rank = original.rank;
-	const line = original.start + i;
-	const why = cutWhy(original, i);
-	const parts = rank ? rankParts(rank, i) : [];
+	const rank = window.rank;
+	const line = lineNumber(window, i);
+	const why = cutWhy(original, window, i);
+	const parts = rank ? rankParts(rank, i - window.at) : [];
 	return propNode(
 		col(
 			compact([
-				text([span(`line ${line} · the hottest line this fold hides`, "muted")]),
+				text([span(t("overlays.spotlight_sheet.hottest_line", { line: `${line}` }), "muted")]),
 				code(sheet.lines[i] ?? "", {
-					path: sheet.path,
+					path: window.path,
 					start: line,
 					numbers: true,
-					marks: compact([lineMark(original, i)]),
+					marks: compact([lineMark(original, window, i)]),
 				}),
 				rank &&
 					text([
 						span(
-							`${parts.map(fixed).join(" + ")} = ${fixed(parts.reduce((sum, part) => sum + part, 0))} · cutoff ${fixed(rank.cutoff)}`,
+							t("overlays.spotlight_sheet.score_cutoff", {
+								join: `${parts.map(fixed).join(" + ")}`,
+								fixed: `${fixed(parts.reduce((sum, part) => sum + part, 0))}`,
+								fixed2: `${fixed(rank.cutoff)}`,
+							}),
 							"muted",
 						),
 					]),
@@ -286,10 +378,10 @@ function hotCard(sheet: SheetText, i: number): TspPropNode {
 }
 
 /**
- * The fold of 0-based original lines `from..to`, all hidden from the model: the marker it read for them, how many
+ * The fold of 0-based original lines `from..to` of `window`, all hidden from the model: the marker it read for them, how many
  * there are and their peak heat, and, when one scored hot, which and why it was cut (tinted, with a hover card).
  */
-function fold(sheet: SheetText, from: number, to: number): TspCodeFold {
+function fold(sheet: SheetText, window: SpotlightWindow, from: number, to: number): TspCodeFold {
 	const { original } = sheet;
 	let peak: number | undefined;
 	let hot = -1;
@@ -305,26 +397,37 @@ function fold(sheet: SheetText, from: number, to: number): TspCodeFold {
 	}
 	const n = to - from + 1;
 	const note: TspSpan[] = [
-		span(`${count(n)} ${n === 1 ? "line" : "lines"}${peak === undefined ? "" : ` · peak ${fixed(peak)}`}`, "muted"),
+		span(
+			`${count(n)} ${n === 1 ? "line" : "lines"}${peak === undefined ? "" : t("overlays.spotlight_sheet.peak", { fixed: `${fixed(peak)}` })}`,
+			"muted",
+		),
 	];
-	const out: TspCodeFold = { from: original.start + from, to: original.start + to };
+	const out: TspCodeFold = { from: lineNumber(window, from), to: lineNumber(window, to) };
 	const label = foldLabel(sheet, from, to);
 	if (hot < 0) return { ...out, ...(label ? { label } : {}), note };
 	const why = CUT_WHY[reasonAt(original.why, hot) ?? "-"];
-	note.push(span(` · line ${original.start + hot}${why ? ` ${why}` : ""}`, "error"));
-	return { ...out, ...(label ? { label } : {}), note, tone: "error", hovercard: hotCard(sheet, hot) };
+	note.push(
+		span(
+			t("overlays.spotlight_sheet.line_note", {
+				lineNumber: `${lineNumber(window, hot)}`,
+				value: `${why ? ` ${why}` : ""}`,
+			}),
+			"error",
+		),
+	);
+	return { ...out, ...(label ? { label } : {}), note, tone: "error", hovercard: hotCard(sheet, window, hot) };
 }
 
-/** One fold per maximal run of the shown lines the model did not see. */
-function folds(sheet: SheetText): TspCodeFold[] {
-	const mask = shownMask(sheet.original, sheet.lines.length);
+/** One fold per maximal run of a section's lines the model did not see; none spans two windows. */
+function folds(sheet: SheetText, { window, from, end }: Section): TspCodeFold[] {
+	const mask = sheet.shown;
 	const out: TspCodeFold[] = [];
-	for (let i = 0; i < mask.length; i++) {
+	for (let i = from; i < end; i++) {
 		if (mask[i]) continue;
-		let end = i;
-		while (end + 1 < mask.length && !mask[end + 1]) end++;
-		out.push(fold(sheet, i, end));
-		i = end;
+		let last = i;
+		while (last + 1 < end && !mask[last + 1]) last++;
+		out.push(fold(sheet, window, i, last));
+		i = last;
 	}
 	return out;
 }
@@ -333,23 +436,54 @@ function folds(sheet: SheetText): TspCodeFold[] {
 const OVERVIEW_MIN_LINES = 60;
 
 /**
- * The original as one `code` element (role `omp.spotlight.code`): marks, folds, and the overview past
- * {@link OVERVIEW_MIN_LINES}. Command output (no file) wraps, a file keeps its lines.
+ * One window of the original as a `code` element (role `omp.spotlight.code`), numbered from the window's start:
+ * marks, folds, and the overview past {@link OVERVIEW_MIN_LINES}. Command output (no file) wraps, a file keeps its
+ * lines.
  */
-function originalCode(sheet: SheetText): NativeNode {
+function windowCode(sheet: SheetText, section: Section): NativeNode {
 	const { original } = sheet;
-	const marks = compact(sheet.lines.map((_, i) => lineMark(original, i)));
-	const shut = folds(sheet);
-	return code(sheet.lines.join("\n"), {
+	const { window, from, end } = section;
+	const lines = sheet.lines.slice(from, end);
+	const marks = compact(lines.map((_, j) => lineMark(original, window, from + j)));
+	const shut = folds(sheet, section);
+	return code(lines.join("\n"), {
 		role: "omp.spotlight.code",
-		path: sheet.path,
-		start: original.start,
+		path: window.path,
+		start: window.start,
 		numbers: true,
-		...(sheet.path ? {} : { wrap: true }),
-		...(sheet.lines.length >= OVERVIEW_MIN_LINES ? { overview: true } : {}),
+		...(window.path ? {} : { wrap: true }),
+		...(lines.length >= OVERVIEW_MIN_LINES ? { overview: true } : {}),
 		...(marks.length > 0 ? { marks } : {}),
 		...(shut.length > 0 ? { folds: shut } : {}),
 	});
+}
+
+/**
+ * A window of several (role `omp.spotlight.window`): its head (role `omp.spotlight.head`: the file it shows, how much
+ * of it the view cap left (role `omp.spotlight.clip`), and its ranking's budget and cutoff, when it has any) over its
+ * code, absent when the cap left none of it.
+ */
+function windowSection(sheet: SheetText, section: Section): NativeNode {
+	const { path, rank } = section.window;
+	const shown = section.end - section.from;
+	const clip =
+		shown === 0
+			? t("overlays.spotlight_sheet.past_line_limit", { count: `${count(SPOTLIGHT_VIEW_LINES)}` })
+			: shown < section.lines
+				? t("overlays.spotlight_sheet.shown_lines", { count: `${count(shown)}`, count2: `${count(section.lines)}` })
+				: undefined;
+	const head =
+		(path !== undefined || clip !== undefined || rank) &&
+		row(
+			compact([
+				path !== undefined && text([span(path, "mono")]),
+				clip !== undefined && text([span(clip, "muted")], { role: "omp.spotlight.clip" }),
+				node("spacer", { grow: 1 }),
+				rank && text([span(rankFacts(rank), "muted")], { role: "omp.spotlight.budget" }),
+			]),
+			{ gap: "md", align: "baseline", role: "omp.spotlight.head" },
+		);
+	return col(compact([head, shown > 0 && windowCode(sheet, section)]), { gap: "xs", role: "omp.spotlight.window" });
 }
 
 /**
@@ -365,20 +499,25 @@ function shapingNotes(sheet: SheetText, heldOut: boolean): NativeNode | undefine
 		if (line) notes.push(line);
 	}
 	if (notes.length === 0) return undefined;
-	const heading = heldOut ? "notes the model would have seen" : "notes the model saw";
+	const heading = heldOut ? t("overlays.spotlight_sheet.notes_would_see") : t("overlays.spotlight_sheet.notes_seen");
 	return col([text([span(heading, "muted")]), ...notes.map(note => text([span(note, "muted mono")]))], {
 		gap: "xs",
 		role: "omp.spotlight.notes",
 	});
 }
 
+/** A rank's parts in their order across a row, as its legend names them. */
+function rankLabel(rank: SpotlightRank): string {
+	return rank.parts.length > 1
+		? t("overlays.spotlight_sheet.row_tint_order", { join: `${rank.parts.join(" → ")}` })
+		: t("overlays.spotlight_sheet.row_tint", { value: `${rank.parts[0]}` });
+}
+
 /**
  * The footer's key to the rows' wash (role `omp.spotlight.legend`): the heat ramp (role `omp.spotlight.ramp`, drawn
- * by the terminal) before the rank's parts in their order across a row.
+ * by the terminal) before a rank's parts in their order across a row ({@link rankLabel}).
  */
-function rankLegend(rank: SpotlightRank): NativeNode {
-	const label =
-		rank.parts.length > 1 ? `row tint, left to right: ${rank.parts.join(" → ")}` : `row tint: ${rank.parts[0]}`;
+function rankLegend(label: string): NativeNode {
 	return row([legendKey(text("", { role: "omp.spotlight.ramp" }), label)], {
 		align: "center",
 		role: "omp.spotlight.legend",
@@ -386,7 +525,8 @@ function rankLegend(rank: SpotlightRank): NativeNode {
 }
 
 export class SpotlightSheet implements Component {
-	readonly nativeOverlay: { role: string; head: string; size: "lg"; anchor: "center" };
+	readonly nativeOverlay: NonNullable<Component["nativeOverlay"]>;
+	readonly #heading: string;
 	readonly #options: SpotlightSheetOptions;
 	/** Every request parameter shown, not only the intent. */
 	#expanded = false;
@@ -400,18 +540,31 @@ export class SpotlightSheet implements Component {
 		const saving = spotlightSaving(s);
 		const saved =
 			s.holdout || s.gated
-				? `would save ${formatNumber(Math.max(0, saving))} toks`
+				? t("overlays.spotlight_sheet.would_save", { max: `${formatNumber(Math.max(0, saving))}` })
 				: saving >= 0
-					? `saved ${formatNumber(saving)} toks`
-					: `+${formatNumber(-saving)} toks`;
+					? t("overlays.spotlight_sheet.saved", { saving: `${formatNumber(saving)}` })
+					: t("overlays.spotlight_sheet.extra_tokens", { value: `${formatNumber(-saving)}` });
 		const heldOut = s.holdout
-			? "held out (the model saw the original) · "
+			? t("overlays.spotlight_sheet.held_out")
 			: s.gated
-				? "kept whole for editing (the model saw the original) · "
+				? t("overlays.spotlight_sheet.kept_for_editing")
 				: "";
+		this.#heading = t("overlays.spotlight_sheet.heading", {
+			heldOut: `${heldOut}`,
+			tool: `${s.tool}`,
+			inChars: `${formatNumber(s.inChars)}`,
+			outChars: `${formatNumber(s.outChars)}`,
+			saved: `${saved}`,
+		});
 		this.nativeOverlay = {
 			role: "omp.overlay.spotlight",
-			head: `⭐ Spotlight · ${heldOut}${s.tool} · ${formatNumber(s.inChars)} → ${formatNumber(s.outChars)} chars · ${saved}`,
+			head: [
+				span(this.#heading),
+				span(
+					uiProvenanceSuffix("features", "spotlight-sheet"),
+					provenanceColor(uiProvenance("features", "spotlight-sheet")),
+				),
+			],
 			size: "lg",
 			anchor: "center",
 		};
@@ -431,24 +584,37 @@ export class SpotlightSheet implements Component {
 		const { spotlight } = this.#options;
 		const original = spotlight.original;
 		const all = sanitizeText(this.#options.original).split("\n");
+		const lines = all.slice(0, SPOTLIGHT_VIEW_LINES);
 		const sheet: SheetText = {
 			original,
-			path: original.path,
-			lines: all.slice(0, SPOTLIGHT_VIEW_LINES),
+			lines,
+			shown: shownMask(original, lines.length),
 			reduced: sanitizeText(this.#options.reduced).split("\n"),
 		};
-		const rank = original.rank;
+		const windows = originalWindows(original);
+		const single = windows.length === 1;
+		// One legend per distinct order of rank parts across the windows.
+		const legends = [...new Set(compact(windows.map(window => window.rank && rankLabel(window.rank))))];
 		this.#body = compact([
-			summary(original, sheet.lines.length, all.length),
-			originalCode(sheet),
+			summary(original, single ? windows[0].rank : undefined, lines.length, all.length),
+			...sections(original, lines.length, all.length).map(section =>
+				single ? section.end > section.from && windowCode(sheet, section) : windowSection(sheet, section),
+			),
 			shapingNotes(sheet, spotlight.holdout === true || spotlight.gated === true),
-			actionBar([...(rank ? [rankLegend(rank)] : []), null, actionButton("Close", "close", { keys: "escape" })]),
+			actionBar([
+				...legends.map(rankLegend),
+				null,
+				actionButton(t("tui.picker.close"), "close", { keys: "escape" }),
+			]),
 		]);
 		return this.#body;
 	}
 
 	render(width: number): string[] {
-		return [truncateToWidth(this.nativeOverlay.head, width), truncateToWidth("Esc closes", width)];
+		return [
+			truncateToWidth(this.#heading + uiProvenanceSuffix("features", "spotlight-sheet", true), width),
+			truncateToWidth(t("overlays.spotlight_sheet.esc_closes"), width),
+		];
 	}
 
 	invalidate(): void {

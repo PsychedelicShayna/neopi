@@ -29,8 +29,20 @@ export type LiveSessionPayload = {
 	delegation: { type: "client" };
 };
 
+/**
+ * Session configuration a custom live endpoint receives in `session.update` once its sideband
+ * opens (signaling sent it only the SDP); the endpoint picks the model.
+ */
+export type LiveSessionUpdate = {
+	type: "realtime";
+	instructions: string;
+	audio: { output: { voice: string } };
+	delegation: { type: "client" };
+};
+
 /** Messages sent by the client over the Frameless Bidi data channel. */
 export type LiveClientMessage =
+	| { type: "session.update"; session: LiveSessionUpdate }
 	| {
 			type: "delegation.context.append";
 			delegation_item_id: string;
@@ -179,6 +191,14 @@ export function buildLiveSessionPayload(instructions: string, voice: string, mod
 	};
 }
 
+/** Build the `session.update` that configures a custom endpoint's call. */
+export function buildLiveSessionUpdate(instructions: string, voice: string): LiveClientMessage {
+	return {
+		type: "session.update",
+		session: { type: "realtime", instructions, audio: { output: { voice } }, delegation: { type: "client" } },
+	};
+}
+
 /** Build a context append associated with a server-created delegation. */
 export function buildDelegationContextAppend(
 	delegationItemId: string,
@@ -207,11 +227,47 @@ export function buildSessionClose(): LiveClientMessage {
 	return { type: "session.close" };
 }
 
-function utf8ByteLength(codePoint: number): number {
+export function utf8ByteLength(codePoint: number): number {
 	if (codePoint <= 0x7f) return 1;
 	if (codePoint <= 0x7ff) return 2;
 	if (codePoint <= 0xffff) return 3;
 	return 4;
+}
+
+/** Start of the code point ending at `index`; a lone surrogate is its own code point. */
+export function codePointStartBefore(text: string, index: number): number {
+	const low = text.charCodeAt(index - 1);
+	if (index > 1 && low >= 0xdc00 && low <= 0xdfff) {
+		const high = text.charCodeAt(index - 2);
+		if (high >= 0xd800 && high <= 0xdbff) return index - 2;
+	}
+	return index - 1;
+}
+
+/** End of the longest prefix of whole code points within `maxBytes` UTF-8 bytes. */
+export function utf8PrefixEnd(text: string, maxBytes: number): number {
+	let bytes = 0;
+	let index = 0;
+	while (index < text.length) {
+		const codePoint = text.codePointAt(index)!;
+		bytes += utf8ByteLength(codePoint);
+		if (bytes > maxBytes) break;
+		index += codePoint > 0xffff ? 2 : 1;
+	}
+	return index;
+}
+
+/** Start of the longest suffix of whole code points within `maxBytes` UTF-8 bytes. */
+export function utf8SuffixStart(text: string, maxBytes: number): number {
+	let bytes = 0;
+	let index = text.length;
+	while (index > 0) {
+		const start = codePointStartBefore(text, index);
+		bytes += utf8ByteLength(text.codePointAt(start)!);
+		if (bytes > maxBytes) break;
+		index = start;
+	}
+	return index;
 }
 
 /** Split context into character-safe chunks of at most `maxBytes` (default 500) UTF-8 bytes. */

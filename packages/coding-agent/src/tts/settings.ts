@@ -42,7 +42,7 @@ export const cfgTtsLocalVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Local TTS Voice",
-		description: "Kokoro voice used by the local TTS backend (American/British, female/male)",
+		description: "Phonon voice used by the local TTS backend (American/British, female/male)",
 		options: TTS_LOCAL_VOICE_OPTIONS,
 	},
 });
@@ -55,7 +55,7 @@ export const cfgTtsLocalSpeed = register({
 		tab: "providers",
 		group: "Services",
 		label: "Local TTS Speed",
-		description: "Speaking rate of the local TTS backend (tts tool, omp say). 1 = normal; clamped to 0.5–2.5",
+		description: "Speaking rate of the local TTS backend (tts tool, omp say). 1 = normal; clamped to 0.8–1.3",
 		options: TTS_SPEED_OPTIONS,
 	},
 });
@@ -100,7 +100,7 @@ export const cfgSpeechEnhanced = register({
 		group: "Services",
 		label: "Enhanced Speech Rewriting",
 		description:
-			"Rewrite assistant output into natural spoken prose with the tiny/smol model before synthesis (describes code, drops links and markdown). Falls back to mechanical cleanup on failure",
+			"Have @tiny rewrite automatic speech. A remote helper may receive text and charge even with local synthesis. Failed rewrites use basic cleanup. Explicit replies are unchanged.",
 	},
 });
 
@@ -113,7 +113,7 @@ export const cfgSpeechVoice = register({
 		tab: "providers",
 		group: "Services",
 		label: "Speech Vocalization Voice",
-		description: "Kokoro voice used when speaking the assistant's output aloud",
+		description: "Phonon voice used when speaking the assistant's output aloud",
 		options: TTS_LOCAL_VOICE_OPTIONS,
 	},
 });
@@ -126,7 +126,7 @@ export const cfgSpeechSpeed = register({
 		tab: "providers",
 		group: "Services",
 		label: "Speech Vocalization Speed",
-		description: "Speaking rate when reading the assistant's output aloud. 1 = normal; clamped to 0.5–2.5",
+		description: "Speaking rate when reading the assistant's output aloud. 1 = normal; clamped to 0.8–1.3",
 		options: TTS_SPEED_OPTIONS,
 	},
 });
@@ -140,7 +140,7 @@ export const cfgTtsPacingThreads = register({
 		group: "Services",
 		label: "Paced Kokoro: CPU threads",
 		description:
-			"ONNX intra-op threads for the paced engine. 0 keeps the runtime default; try 2 to reduce contention. Changes reload its model",
+			"This setting has no effect in the current speech engine. Local Phonon speech does not use the paced Kokoro thread setting.",
 	},
 });
 
@@ -164,7 +164,7 @@ export const cfgTtsPacingMargin = register({
 		group: "Services",
 		label: "Paced Kokoro: safety margin",
 		description:
-			"Start synthesis this many milliseconds before its predicted deadline. Increase if playback has gaps",
+			"This setting has no effect in the current speech engine. Local Phonon speech does not use Kokoro pacing.",
 	},
 });
 export const cfgTtsSegmentMin = register({
@@ -174,8 +174,9 @@ export const cfgTtsSegmentMin = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: minimum segment",
-		description: "Minimum characters before a preferred boundary, except the first segment or the final remainder",
+		label: "Speech segment minimum characters",
+		description:
+			"Set the minimum characters for preferred breaks in local TTS files and explicit spoken replies. The first and final segments can be shorter.",
 	},
 });
 export const cfgTtsSegmentMax = register({
@@ -185,8 +186,9 @@ export const cfgTtsSegmentMax = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: maximum segment",
-		description: "Character target, clamped to 40–280. Quotes, parentheses and indivisible words can extend past it",
+		label: "Speech segment target maximum characters",
+		description:
+			"Set the target maximum (40–280 characters) for local TTS files and explicit spoken replies. A quoted phrase, bracketed phrase or long word can exceed it.",
 	},
 });
 export const cfgTtsSegmentFirst = register({
@@ -196,8 +198,9 @@ export const cfgTtsSegmentFirst = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: first segment",
-		description: "Short first-segment character target for fast initial speech, capped at the maximum segment length",
+		label: "First speech segment target characters",
+		description:
+			"Set the character target for the first segment of local TTS files and explicit spoken replies. The target cannot exceed the regular maximum.",
 	},
 });
 export const cfgTtsSegmentWords = register({
@@ -207,8 +210,9 @@ export const cfgTtsSegmentWords = register({
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Paced Kokoro: hard word target",
-		description: "Fallback word-count target when no preferred anchor fits. Enclosed clauses stay together",
+		label: "Speech segment target words",
+		description:
+			"Cap how many words to scan for preferred breaks in local TTS files and explicit replies. A segment may go past that target to keep a quoted or bracketed phrase intact.",
 	},
 });
 export const cfgTtsSegmentSentences = register({

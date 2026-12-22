@@ -54,22 +54,21 @@ interface TreeSummaryHarness {
 	controller: SelectorController;
 	navigateTree: Mock<NavigateTree>;
 	navigation: Promise<void>;
-	selector(): { handleInput(key: string): void };
+	selector(): { handleInput(key: string): void; render(width: number): readonly string[] };
 	showHookSelector: Mock<ShowHookSelector>;
 }
 
-function createHarness(summaryChoice = "No summary"): TreeSummaryHarness {
+function createHarness(summaryChoice = "none", tree = [userNode("root", null, "Root prompt")]): TreeSummaryHarness {
 	const navigation = Promise.withResolvers<void>();
-	const root = userNode("root", null, "Root prompt");
 	const showHookSelector = vi.fn<ShowHookSelector>(async () => summaryChoice);
 	const navigateTree = vi.fn<NavigateTree>(async () => {
 		navigation.resolve();
 		return { cancelled: false };
 	});
-	let selector: { handleInput(key: string): void } | undefined;
+	let selector: { handleInput(key: string): void; render(width: number): readonly string[] } | undefined;
 	const ctx = {
 		sessionManager: {
-			getTree: () => [root],
+			getTree: () => tree,
 			getLeafId: () => null,
 			appendLabelChange: vi.fn(),
 			getSessionName: () => undefined,
@@ -109,7 +108,7 @@ function createHarness(summaryChoice = "No summary"): TreeSummaryHarness {
 	const controller = new SelectorController(ctx);
 	controller.showSelector = create => {
 		const result = create(() => {});
-		selector = result.component as { handleInput(key: string): void };
+		selector = result.component as typeof selector;
 	};
 	return {
 		controller,
@@ -124,6 +123,15 @@ function createHarness(summaryChoice = "No summary"): TreeSummaryHarness {
 }
 
 describe("SelectorController tree branch summaries", () => {
+	it("opens an empty session tree with first-entry guidance instead of dismissing it", () => {
+		const harness = createHarness("none", []);
+		harness.controller.showTreeSelector();
+		const selector = harness.selector();
+		expect(Bun.stripANSI(selector.render(100).join("\n"))).toContain("No entries yet. Send a message to add one.");
+		selector.handleInput("\r");
+		expect(harness.navigateTree).not.toHaveBeenCalled();
+	});
+
 	it("switches without a summary or prompt on plain enter by default", async () => {
 		const harness = createHarness();
 
@@ -172,16 +180,16 @@ describe("SelectorController tree branch summaries", () => {
 
 	it("still offers the summary prompt on plain enter when branchSummary.enabled is on", async () => {
 		cfgBranchSummaryEnabled.set(Settings.instance, true);
-		const harness = createHarness("Summarize");
+		const harness = createHarness("summary");
 
 		harness.controller.showTreeSelector();
 		harness.selector().handleInput("\r");
 		await harness.navigation;
 
 		expect(harness.showHookSelector).toHaveBeenCalledWith("Summarize branch?", [
-			"No summary",
-			"Summarize",
-			"Summarize with custom prompt",
+			{ value: "none", label: "No summary" },
+			{ value: "summary", label: "Summarize" },
+			{ value: "custom", label: "Summarize with custom prompt" },
 		]);
 		expect(harness.navigateTree).toHaveBeenCalledWith("root", {
 			summarize: true,

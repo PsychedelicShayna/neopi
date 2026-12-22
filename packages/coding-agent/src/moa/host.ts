@@ -20,7 +20,7 @@ import { isMixtureModel } from "./provider";
 import { restoreMixtureRun } from "./restore";
 import type { MixtureWorkspace } from "./registration";
 import { resolveMixture } from "./resolve";
-import { MixtureRunStore } from "./run-store";
+import { type AgentContext, MixtureRunStore } from "./run-store";
 import {
 	MIXTURE_RUN_ENTRY_TYPE,
 	MIXTURE_USAGE_PURPOSE,
@@ -79,6 +79,8 @@ export interface SessionMixtureHost extends MixtureHost {
 	observeCatalog(listener: () => void): void;
 	/** Config root from this session's workspace, including SDK-supplied agent directories. */
 	configAgentDir(): string | undefined;
+	/** What each agent member of `mixture` retains in the current conversation; undefined before its first run. */
+	agentContexts(mixture: string, path?: string): ReadonlyMap<string, AgentContext> | undefined;
 }
 
 function traceSummary(details: MixtureTraceDetails): string {
@@ -189,6 +191,11 @@ export function createSessionMixtureHost(deps: SessionMixtureHostDeps): SessionM
 			deps.workspace.observeCatalog(listener);
 		},
 		configAgentDir: () => deps.workspace.agentDir,
+		agentContexts(mixture, path) {
+			const sessionId = sessionManager.getSessionId();
+			const entry = runs.peek({ host: sessionId, mixture, lineage: [], conversation: sessionId });
+			return path === undefined || entry?.run?.resolved.sourcePath === path ? entry?.agentContexts : undefined;
+		},
 		stream: deps.stream,
 		resolveRun(name: string): ResolvedMixture | string {
 			// Only this workspace's definitions: a same-named mixture another workspace
@@ -207,7 +214,7 @@ export function createSessionMixtureHost(deps: SessionMixtureHostDeps): SessionM
 			if (errors.length > 0) {
 				return `mixture/${name} no longer validates: ${errors.map(issue => `${issue.code} (${issue.message})`).join("; ")}`;
 			}
-			return fresh;
+			return { ...fresh, sourcePath: registered.sourcePath };
 		},
 		resolver(model, sessionId, onAccount) {
 			return watchAccount(modelRegistry.resolver(model, sessionId), credentials, sessionId, onAccount);
@@ -297,7 +304,7 @@ export function createSessionMixtureHost(deps: SessionMixtureHostDeps): SessionM
 			const sessionId = sessionManager.getSessionId();
 			const run: MixtureRun = {
 				...structuredClone(serialized),
-				resolved: fresh,
+				resolved: { ...fresh, sourcePath: serialized.resolved.sourcePath },
 				summaries: serialized.summaries ?? {},
 				key: { ...serialized.key, host: sessionId, conversation: sessionId },
 			};

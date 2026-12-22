@@ -2,6 +2,7 @@
  * Display text for context entries. Each header has an ANSI-string form (`render`)
  * and a span form (`describe`); keep the twins visually identical.
  */
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { CONTEXT_PRESENTATION } from "../chrome/context-presentation";
@@ -35,11 +36,40 @@ export function safeLine(value: string): string {
 	return safeText(value).replace(/\n/g, " ");
 }
 
+/**
+ * Sanitized entry body up to `limit` characters, end-trimmed; source markers keep their
+ * category color and shorten embedded paths. Segments are sanitized separately so marker
+ * offsets stay on the raw text.
+ */
+export function entryBodyText(entry: ContextViewEntry, limit = Number.POSITIVE_INFINITY): string {
+	// Providers often end thinking and tool output with newlines; they render as empty rows.
+	const body = entry.text.trimEnd();
+	const end = Math.min(body.length, limit);
+	if (!entry.sourceMarkers?.length) return safeContent(body.slice(0, end));
+	const parts: string[] = [];
+	let cursor = 0;
+	for (const marker of entry.sourceMarkers) {
+		if (marker.start >= end) break;
+		parts.push(safeContent(body.slice(cursor, marker.start)));
+		cursor = Math.min(marker.end, end);
+		const color = CONTEXT_PRESENTATION[marker.category].color;
+		// Color each line: wrapping re-opens styles per row, not across newlines.
+		parts.push(
+			safeText(body.slice(marker.start, cursor))
+				.split("\n")
+				.map(line => (line ? theme.fg(color, line) : line))
+				.join("\n"),
+		);
+	}
+	parts.push(safeContent(body.slice(cursor, end)));
+	return parts.join("");
+}
+
 /** Token label of an entry or group: `—` for a grouped entry, `N/A · Interrupted`, else `N token(s)` (unscaled estimate). */
 export function tokenEstimate(item: ContextViewEntry | ContextThinkingGroup): string {
 	// A grouped entry shares its group's estimate, which the group heading shows.
 	if ("thinkingGroup" in item && item.thinkingGroup) return "—";
-	if (item.interrupted) return "N/A · Interrupted";
+	if (item.interrupted) return t("overlays.context_viewer_format.interrupted");
 	return `${item.tokens.toLocaleString("en-US")} ${item.tokens === 1 ? "token" : "tokens"}`;
 }
 
@@ -69,8 +99,11 @@ export function groupHeaderLine(group: ContextThinkingGroup, category: ContextCa
 export function previewHint(selected: boolean): string {
 	const confirm = selected ? editorKey("tui.select.confirm") : "";
 	return (
-		theme.fg("dim", "  … more") +
-		(confirm ? theme.fg("dim", " · ") + theme.fg("accent", `${confirm} View Content`) : "")
+		theme.fg("dim", t("overlays.context_viewer_format.more")) +
+		(confirm
+			? theme.fg("dim", " · ") +
+				theme.fg("accent", t("overlays.context_viewer_format.view_content", { confirm: `${confirm}` }))
+			: "")
 	);
 }
 
@@ -119,7 +152,6 @@ export function entryPreview(
 	const maxChars = Math.max(1, options.sourceWidth) * rows * 2;
 	const metadata = entryMetadata(entry, { hour12: options.hour12, withGroup: false }).join("\n");
 	const metadataLength = Math.min(metadata.length, maxChars);
-	// Providers often end thinking and tool output with newlines; they render as empty rows.
 	const body = entry.text.trimEnd();
 	const bodyLength = Math.min(body.length, Math.max(0, maxChars - metadataLength - (metadataLength ? 1 : 0)));
 	const parts = [
@@ -128,7 +160,7 @@ export function entryPreview(
 			prefix: "",
 			style: (line: string) => theme.fg("dim", line),
 		},
-		{ value: safeContent(body.slice(0, bodyLength)), prefix: "  ", style: (line: string) => line },
+		{ value: entryBodyText(entry, bodyLength), prefix: "  ", style: (line: string) => line },
 	];
 	const lines: string[] = [];
 	for (const { value, prefix, style } of parts) {

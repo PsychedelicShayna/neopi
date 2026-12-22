@@ -17,6 +17,10 @@ and branches:
 - `enhancement` / `proposal` → one comment, no PR.
 - `invalid` / `duplicate` → one brief comment.
 
+For `PsychedelicShayna/neopi`, classification stays in the bot's local state.
+The bot does not write GitHub labels there; see the repository's
+[issue and PR label policy](../../docs/agents/issue-labels.md).
+
 Follow-up issue comments and PR review comments resume the same omp session
 (`--continue` against the persisted JSONL transcript). On orchestrator
 restart, in-flight events are re-queued and resume the same way.
@@ -162,6 +166,11 @@ docker compose exec robomp robomp cleanup owner/repo#123   # force workspace rem
 lifecycle commands (`robomp:dev`, `robomp:build`, `robomp:up`, `robomp:down`,
 `robomp:logs`, `robomp:restart`, `robomp:reset`).
 
+The SolidJS dashboard has its own dependencies. From the NeoPi repository root,
+run `bun --cwd=python/robomp/web install --frozen-lockfile` before using
+`bun run robomp:web:dev` or `bun run robomp:web:build`. Run the dashboard's tests
+with `bun --cwd=python/robomp/web test`.
+
 ## Tests
 
 ```bash
@@ -217,7 +226,8 @@ The integration test spawns a real `omp --mode rpc` against an
   `farm/<hex>/<slug>` branch.
 - **No PR without a recorded repro.** Persona prompt requires
   `repro_record`; `mark_unable_to_reproduce` asks for missing details,
-  marks the row `needs_info`, and resumes the same session on the next reply.
+  records the wait in SQLite rather than changing GitHub labels, and resumes
+  the same session on the next reply.
 - **Crash recovery.** On startup, `db.reset_stuck_running()` flips
   `running` rows back to `queued`. Existing `<session_dir>/*.jsonl`
   triggers `--continue`. Drain bounded by

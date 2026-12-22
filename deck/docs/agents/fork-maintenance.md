@@ -28,8 +28,8 @@ repository renaming alone does not authorize runtime rebranding.
 ## Integrating an upstream release
 
 Follow [upstream-sync.md](upstream-sync.md). Pin the `origin/nightly` commit, upstream
-release commit, and relevant open PR heads before resolving conflicts. Use a
-fresh worktree from `origin/nightly` and preserve recovery refs.
+release commit, and relevant open PR heads before resolving conflicts. Preserve
+recovery refs.
 
 Review every fork integration point, including automatically merged files.
 Determine whether upstream preserves, replaces fully, overlaps partly, or

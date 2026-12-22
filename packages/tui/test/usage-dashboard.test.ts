@@ -87,6 +87,23 @@ describe("buildHeatmapLayout", () => {
 describe("buildProviderCards", () => {
 	const now = Date.now();
 
+	it("does not treat empty NanoGPT subscription reports as unlimited or untouched", () => {
+		const inactive = {
+			...report("nanogpt", "inactive@example.test", []),
+			metadata: { email: "inactive@example.test", subscriptionActive: false },
+		};
+		const active = {
+			...report("nanogpt", "active@example.test", []),
+			metadata: { email: "active@example.test", subscriptionActive: true },
+		};
+		for (const reports of [[inactive], [active], [inactive, active]]) {
+			const [card] = buildProviderCards(reports, now);
+			expect(card.unlimited).toBe(false);
+			expect(card.idle).toBe(false);
+			expect(card.inactiveSubscriptions).toEqual(reports.includes(inactive) ? ["inactive@example.test"] : undefined);
+		}
+	});
+
 	it("averages a window across accounts instead of showing the worst account", () => {
 		// One exhausted + one barely-used account: the classic report shows the
 		// aggregate (~50% free), so the card must not read 0% free.
@@ -572,6 +589,36 @@ describe("UsageDashboardComponent", () => {
 			// One bucket head per limit: the label|window-only key produced a
 			// single merged bucket holding both account rows.
 			expect(bucketHeads).toBe(2);
+		} finally {
+			component.dispose();
+		}
+	});
+	it("shows reported per-account image ceilings and preserves an unknown counter in native detail", () => {
+		const now = Date.now();
+		const base = {
+			...limit("nanogpt", "example", "1d", "Daily Images", 0.2, "ok", now + 3_600_000),
+			id: "daily-images",
+		};
+		const component = dashboard([
+			report("nanogpt", "first@example.test", [{ ...base, amount: { unit: "images", used: 2, limit: 10 } }]),
+			report("nanogpt", "second@example.test", [
+				{ ...base, amount: { unit: "images", limit: 20, remaining: 8 }, status: "unknown" },
+			]),
+		]);
+		try {
+			component.handleInput("\r");
+			const described = JSON.stringify(
+				component.describe({
+					cols: 120,
+					reduceMotion: false,
+					dark: true,
+					supports: () => true,
+					feature: () => true,
+				}),
+			);
+			expect(described).toContain("2 / 10 images");
+			expect(described).toContain("unknown / 20 images, 8 images left");
+			expect(described).toContain("80%");
 		} finally {
 			component.dispose();
 		}

@@ -14,7 +14,7 @@ export const cfgTelemetryOtlpExportEnabled = register({
 		group: "Privacy",
 		label: "OTLP Telemetry Export",
 		description:
-			"Allow OMP to export traces, logs, and metrics using OTEL_* endpoints. Changes take effect on the next launch.",
+			"Export traces, logs and metrics to configured OTLP endpoints. If GenAI content capture is enabled, this can include messages. Restart NeoPi to apply changes.",
 	},
 });
 
@@ -28,7 +28,8 @@ export const cfgTelemetryAgentContext = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Agent Context Telemetry",
-		description: "Local context usage and headroom: off, minimal totals, or full breakdown. Disabled by default.",
+		description:
+			"Send model telemetry without saving it in the transcript. “minimal” includes context and last-request cost; “full” adds totals and per-agent details. Default: “off”.",
 	},
 });
 
@@ -42,7 +43,8 @@ export const cfgTelemetryToolResults = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Tool Result Telemetry",
-		description: "Include no tool-result telemetry, a summary, or full details independently of context telemetry.",
+		description:
+			"Add tool name, error status and timing (if known) to new results sent to the model. “full” also sends context, costs and agent details. “off” leaves results visible.",
 	},
 });
 
@@ -67,7 +69,8 @@ export const cfgUsageNoticesEnabled = register({
 		tab: "providers",
 		group: "Privacy",
 		label: "Usage and Context Notices",
-		description: "Show quota and context-pressure crossings. Uses cached usage without forcing refreshes.",
+		description:
+			"Warn about quota, context, or missing usage data. Stale data may trigger a provider check. With threshold telemetry on, notices also go to the model.",
 	},
 });
 

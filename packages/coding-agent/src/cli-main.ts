@@ -16,7 +16,7 @@ try {
  */
 import type * as WorkerThreads from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
-import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
+import type { CliConfig, CommandCtor, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 // First evaluated import: records the launching parent's pid before startup
 // work, so a host that dies mid-startup is still recognized (print/json modes
@@ -33,25 +33,26 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 
-import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from "@oh-my-pi/pi-utils/worker-host";
+import { raiseInteractiveQos } from "@oh-my-pi/pi-utils/process-qos";
+import {
+	declareWorkerHostEntry,
+	installWorkerInbox,
+	isWorkerHostSelector,
+	SHELL_PROCESS_SELECTOR,
+} from "@oh-my-pi/pi-utils/worker-host";
 import { resolveNpiIdeaArgv } from "./cli/npi-idea";
 import { resolveNpiUpdateArgv } from "./cli/npi-update";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import {
-	BLOB_BROKER_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
-	DAEMON_BROKER_WORKER_ARG,
-	IDA_HOST_WORKER_ARG,
-	LSP_MUX_WORKER_ARG,
-	MNEMOPI_EMBED_SERVER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
-	TERMINAL_OUTPUT_WORKER_ARG,
-	TEXT_PREDICT_WORKER_ARG,
 } from "./cli/worker-selectors";
+import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -94,6 +95,9 @@ const PREPAINT_SAFE_FLAGS: Record<string, true> = {
 	"--no-rules": true,
 	"--no-context-files": true,
 	"--no-tools": true,
+	"--no-judge": true,
+	"--no-spotlight": true,
+	"--offline": true,
 	"--no-lsp": true,
 	"--no-title": true,
 	"--no-prewalk": true,
@@ -121,13 +125,27 @@ async function installNetworkBootstrap(): Promise<void> {
 // import time, so it must not be imported before `setProfile` runs.
 
 async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
-	// Root help historically loads the selected profile's environment. The
-	// lazily loaded help module imports it statically after profile bootstrap.
-	const [{ renderRootHelp }, { getExtraHelpText }] = await Promise.all([
+	await renderLocalizedHelp({ kind: "root", config });
+}
+
+async function showCommandHelp(bin: string, id: string, command: CommandCtor): Promise<void> {
+	await renderLocalizedHelp({ kind: "command", bin, id, command });
+}
+
+async function renderLocalizedHelp(
+	target:
+		| { kind: "root"; config: CliConfig<CommandMetadata> }
+		| { kind: "command"; bin: string; id: string; command: CommandCtor },
+): Promise<void> {
+	const [{ renderRootHelp, renderCommandHelp }, { getExtraHelpText, translateHelpHeading }] = await Promise.all([
 		import("@oh-my-pi/pi-utils/cli"),
 		import("./cli/help-extra"),
 	]);
-	renderRootHelp(config);
+	if (target.kind === "command") {
+		renderCommandHelp(target.bin, target.id, target.command, translateHelpHeading);
+		return;
+	}
+	renderRootHelp(target.config, translateHelpHeading);
 	const extra = getExtraHelpText();
 	if (extra.trim().length > 0) {
 		process.stdout.write(`\n${extra}\n`);
@@ -145,7 +163,7 @@ async function showHelp(config: CliConfig<CommandMetadata>): Promise<void> {
  * tarball installs all exercise it on every CI run.
  */
 async function runSmokeTest(): Promise<void> {
-	const { smokeTestSyncWorker, startServer } = await import("@oh-my-pi/omp-stats");
+	const { smokeTestSpotlightWorker, smokeTestSyncWorker, startServer } = await import("@oh-my-pi/omp-stats");
 	const { smokeTestTinyTitleWorker } = await import("./tiny/title-client");
 	const { smokeTestSttWorker } = await import("./stt/asr-client");
 	const { smokeTestTtsWorker } = await import("./tts/tts-client");
@@ -153,65 +171,62 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestStatsActivityWorker } = await import("./stats/activity-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
-	const { smokeTestDaemonBroker } = await import("./launch/client");
-	const { smokeTestLspMux } = await import("./lsp/mux/daemon");
-	const { smokeTestIdaHost } = await import("./ida/client");
-	const { smokeTestBlobBroker } = await import("./blob-broker/daemon");
-	const { smokeTestTerminalOutputWorker } = await import("./launch/terminal-output-worker-client");
-	const { smokeTestTextPredictDaemon } = await import("./predict/client");
+	const { isolateDaemonForSmokeTest, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSubagentWorker } = await import("./thread/subagent-worker");
-	await smokeTestSyncWorker();
-	await smokeTestStatsActivityWorker();
-
-	const statsServer = await startServer(0);
+	// Every smoke that reaches the daemon must start this build's own, never the user's live one.
+	const cleanupDaemon = await isolateDaemonForSmokeTest();
 	try {
-		const response = await fetch(`http://127.0.0.1:${statsServer.port}/`);
-		if (!response.ok) throw new Error(`stats dashboard smoke failed: HTTP ${response.status}`);
-		const html = await response.text();
-		if (!html.includes('<div id="root"></div>') || !html.includes("index.js")) {
-			throw new Error("stats dashboard smoke failed: dashboard HTML was not served");
-		}
-	} finally {
-		statsServer.stop();
-	}
+		await smokeTestSyncWorker();
+		await smokeTestSpotlightWorker();
+		await smokeTestStatsActivityWorker();
 
-	await smokeTestTinyTitleWorker();
-	await smokeTestSttWorker();
-	await smokeTestJsEvalWorker();
-	const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
-	await smokeTestComputerWorker();
-	await smokeTestTtsWorker();
-	await smokeTestMnemopiEmbedWorker();
-	await smokeTestDaemonBroker();
-	await smokeTestLspMux();
-	await smokeTestIdaHost();
-	await smokeTestBlobBroker();
-	await smokeTestTerminalOutputWorker();
-	await smokeTestTextPredictDaemon();
-	await smokeTestSubagentWorker();
+		const statsServer = await startServer(0);
+		try {
+			const response = await fetch(`http://127.0.0.1:${statsServer.port}/`);
+			if (!response.ok) throw new Error(`stats dashboard smoke failed: HTTP ${response.status}`);
+			const html = await response.text();
+			if (!html.includes('<div id="root"></div>') || !html.includes("index.js")) {
+				throw new Error("stats dashboard smoke failed: dashboard HTML was not served");
+			}
+		} finally {
+			statsServer.stop();
+		}
+
+		await smokeTestTinyTitleWorker();
+		await smokeTestSttWorker();
+		await smokeTestJsEvalWorker();
+		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
+		await smokeTestComputerWorker();
+		await smokeTestTtsWorker();
+		await smokeTestMnemopiEmbedWorker();
+		await smokeTestDaemon();
+		await smokeTestSubagentWorker();
+	} finally {
+		await cleanupDaemon();
+	}
 	process.stdout.write("smoke-test: ok\n");
 }
 
 const TINY_WORKER_ARG = "__omp_worker_tiny_inference";
 const STATS_SYNC_WORKER_ARG = "__omp_worker_stats_sync";
+const STATS_SPOTLIGHT_WORKER_ARG = "__omp_worker_stats_spotlight";
 const TAB_WORKER_ARG = "__omp_worker_tab";
 const JS_EVAL_WORKER_ARG = "__omp_worker_js_eval";
 const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
-const MNEMOPI_EMBED_WORKER_ARG = "__omp_worker_mnemopi_embed";
 
 async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 	if (arg === TINY_WORKER_ARG) {
 		await runTinyWorker();
 		return true;
 	}
-	if (arg === STATS_SYNC_WORKER_ARG) {
-		// The sync worker handles messages via `self.onmessage`, assigned during
+	if (arg === STATS_SYNC_WORKER_ARG || arg === STATS_SPOTLIGHT_WORKER_ARG) {
+		// The stats workers handle messages via `self.onmessage`, assigned during
 		// this *async* dynamic import. Bun flushes the worker's initial message
 		// buffer when the entry module's top-level evaluation finishes — before
 		// this dispatch completes — so anything the parent posted right after
-		// spawning (the smoke ping, the first parse request) would be dropped.
+		// spawning (the smoke ping, the first parse or build request) would be dropped.
 		// Park early events and replay them once the module's handler is live.
 		// Worker-thread entries using `parentPort` need the same sync-prefix
 		// buffering; the computer/tab/eval cases install that inbox below.
@@ -221,7 +236,8 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 			pending.push(event);
 		};
 		scope.onmessage = buffer;
-		await import("@oh-my-pi/omp-stats/sync-worker");
+		if (arg === STATS_SYNC_WORKER_ARG) await import("@oh-my-pi/omp-stats/sync-worker");
+		else await import("@oh-my-pi/omp-stats/spotlight-worker");
 		const handler = scope.onmessage;
 		if (handler && handler !== buffer) {
 			for (const event of pending) handler.call(scope, event);
@@ -275,35 +291,24 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		return true;
 	}
 	if (arg === STT_WORKER_ARG) {
-		const { startSttWorker } = await import("./stt/asr-worker");
-		await runIpcSubprocessWorker(startSttWorker);
+		const { runSttWorker } = await import("./stt/asr-worker");
+		await runSttWorker();
 		return true;
 	}
 	if (arg === TTS_WORKER_ARG) {
-		const { startTtsWorker } = await import("./tts/tts-worker");
-		await runIpcSubprocessWorker(startTtsWorker);
+		const { runTtsWorker } = await import("./tts/tts-worker");
+		await runTtsWorker();
 		return true;
 	}
 	if (arg === MNEMOPI_EMBED_WORKER_ARG) {
 		const { startMnemopiEmbedWorker } = await import("./mnemopi/embed-worker");
-		await runIpcSubprocessWorker(startMnemopiEmbedWorker);
-		return true;
-	}
-	if (arg === MNEMOPI_EMBED_SERVER_WORKER_ARG) {
-		const { startMnemopiEmbedServerFromEnvironment } = await import("./mnemopi/embed-server");
-		await startMnemopiEmbedServerFromEnvironment();
+		await startMnemopiEmbedWorker();
 		return true;
 	}
 	if (arg === STATS_ACTIVITY_WORKER_ARG) {
-		const { startStatsActivityWorker } = await import("./stats/activity-worker");
-		await runIpcSubprocessWorker(startStatsActivityWorker);
-		return true;
-	}
-	if (arg === TERMINAL_OUTPUT_WORKER_ARG) {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
-		// This selector is the isolation boundary; a static import would evaluate xterm in normal CLI startup.
-		await import("./launch/terminal-output-worker");
+		await import("./stats/activity-worker");
 		return true;
 	}
 	if (arg === PARENT_WATCHDOG_WORKER_ARG) {
@@ -312,30 +317,10 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await import("./subprocess/parent-watchdog-worker");
 		return true;
 	}
-	if (arg === DAEMON_BROKER_WORKER_ARG) {
+	if (arg === DAEMON_WORKER_ARG) {
 		// Worker selectors must dispatch before the normal command graph loads.
-		const { startDaemonBrokerFromEnvironment } = await import("./launch/broker");
-		await startDaemonBrokerFromEnvironment();
-		return true;
-	}
-	if (arg === LSP_MUX_WORKER_ARG) {
-		const { startLspMuxFromEnvironment } = await import("./lsp/mux/server");
-		await startLspMuxFromEnvironment();
-		return true;
-	}
-	if (arg === IDA_HOST_WORKER_ARG) {
-		const { startIdaHostFromEnvironment } = await import("./ida/host");
-		await startIdaHostFromEnvironment();
-		return true;
-	}
-	if (arg === BLOB_BROKER_WORKER_ARG) {
-		const { startBlobBrokerFromEnvironment } = await import("./blob-broker/server");
-		await startBlobBrokerFromEnvironment();
-		return true;
-	}
-	if (arg === TEXT_PREDICT_WORKER_ARG) {
-		const { startTextPredictDaemonFromEnvironment } = await import("./predict/daemon");
-		await startTextPredictDaemonFromEnvironment();
+		const { startDaemonFromEnvironment } = await import("./daemon/server");
+		await startDaemonFromEnvironment();
 		return true;
 	}
 	return false;
@@ -464,6 +449,14 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 	if (isNativeShell(argv[0])) {
 		await runNativeShell(argv);
 	}
+	// A shell process (a named service, a pty command): the argv after the
+	// selector is its own, its command's flags included, so it dispatches
+	// before anything reads flags out of it.
+	if (argv[0] === SHELL_PROCESS_SELECTOR) {
+		// Command boundary: only shell processes load the engine entry here.
+		const { runShellProcess } = await import("./exec/shell-process-worker");
+		await runShellProcess(argv.slice(1));
+	}
 	let resolvedArgv = argv;
 	try {
 		const extracted = extractProfileFlags(resolvedArgv);
@@ -482,11 +475,20 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 			setProfile(resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE), "environment");
 		}
 		if (extracted.aliasName !== undefined) {
-			// Command boundary: shell/path setup is used only by --alias.
-			const { installProfileAlias, resolveProfileAliasCommandFromProcess } = await import("./cli/profile-alias");
+			// Import settings and alias installation only after selecting the profile.
+			const [{ installProfileAlias, resolveProfileAliasCommandFromProcess }, localization] = await Promise.all([
+				import("./cli/profile-alias"),
+				import("./cli/help-extra"),
+			]);
+			await localization.initializeCliLanguage();
 			const profile = extracted.profile ?? getActiveProfile();
 			if (!profile) {
-				throw new Error("--alias requires --profile <name> or OMP_PROFILE");
+				throw new Error(
+					localization.translateHelpHeading(
+						"cli.alias.requiresProfile",
+						"--alias requires --profile <name> or OMP_PROFILE",
+					),
+				);
 			}
 			const result = await installProfileAlias({
 				profile,
@@ -494,9 +496,18 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 				command: resolveProfileAliasCommandFromProcess(),
 			});
 			process.stdout.write(
-				`Created ${result.aliasName} for profile ${result.profile} in ${result.configPath}\n` +
-					`Restart your shell or run: ${result.reloadedWith}\n` +
-					`Then use: ${result.aliasName} update, ${result.aliasName} --version, or ${result.aliasName}\n`,
+				localization.translateHelpHeading(
+					"cli.alias.created",
+					`Created ${result.aliasName} for profile ${result.profile} in ${result.configPath}\n` +
+						`Restart your shell or run: ${result.reloadedWith}\n` +
+						`Then use: ${result.aliasName} update, ${result.aliasName} --version, or ${result.aliasName}\n`,
+					{
+						alias: result.aliasName,
+						profile: result.profile,
+						path: result.configPath,
+						reload: result.reloadedWith,
+					},
+				),
 			);
 			return;
 		}
@@ -543,6 +554,11 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 		const { recoverPendingUpdate } = await import("./cli/update-install");
 		for (const message of await recoverPendingUpdate()) process.stderr.write(`${message}\n`);
 	}
+
+	// The user waits on this process (startup, typing, redraws), not on its
+	// workers: on macOS its main thread runs above the default class a busy
+	// machine's builds compete in.
+	if (isProcessEntry) raiseInteractiveQos();
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.
@@ -593,13 +609,32 @@ export async function runCli(argv: string[], isProcessEntry = false): Promise<vo
 		const resolved = resolveCliArgv(
 			resolveNpiIdeaArgv(resolveNpiUpdateArgv(resolvedArgv, process.execPath), process.execPath),
 		);
+		// Import lazily: this module reads the selected profile's environment at
+		// import time, and version and shell completion probes skip settings.
+		const localization =
+			isVersionProbe || ("argv" in resolved && resolved.argv[0] === "__complete")
+				? undefined
+				: await import("./cli/help-extra");
+		if (localization) await localization.initializeCliLanguage();
 		if ("error" in resolved) {
-			process.stderr.write(`error: ${resolved.error}\n`);
+			const message =
+				localization?.translateHelpHeading(`cli.error.reserved.${resolved.reservedWord}`, resolved.error, {
+					bin: APP_NAME,
+				}) ?? resolved.error;
+			process.stderr.write(`error: ${message}\n`);
 			process.exitCode = 1;
 			return;
 		}
 		runningCommand = resolved.argv[0];
-		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
+		await run({
+			bin: APP_NAME,
+			version: VERSION,
+			argv: resolved.argv,
+			commands,
+			metadataHelp: showHelp,
+			commandHelp: showCommandHelp,
+			translate: localization?.translateHelpHeading,
+		});
 	} finally {
 		stopStartupComposer?.();
 	}

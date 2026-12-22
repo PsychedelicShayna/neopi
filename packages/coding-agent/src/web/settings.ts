@@ -25,7 +25,8 @@ export const cfgExaSearchDelayMs = register({
 		tab: "providers",
 		group: "Services",
 		label: "Exa Search Delay",
-		description: "Minimum delay between Exa web search requests in milliseconds; set 0 to disable pacing",
+		description:
+			"Space Exa search requests apart by this many milliseconds in this process. Use a longer delay to slow bursts; searches may take longer. 0 removes this spacing.",
 	},
 });
 

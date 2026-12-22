@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { span } from "../native/describe";
@@ -9,6 +10,7 @@ import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { ThemeColor } from "../theme/theme";
 import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { parseThinkingLevel } from "../thinking";
+import { activeShortModelSlugs } from "../render/model-slug";
 import { TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { sanitizeDisplaySingleLine } from "./extensions/display-text";
 import type { ObservableSession } from "./session-observer-registry";
@@ -159,6 +161,8 @@ export function roleBadgeSpan(role: string, info: AgentRoleDisplay): TspSpan {
 /** Model label and reasoning level a hub row reports; `fallback` marks a fallback model serving. */
 interface ResolvedModelBadge {
 	model: string;
+	/** `provider/id` behind {@link model}, the key `display.shortModelSlugs` shortens; a fallback keeps its full label. */
+	selector?: string;
 	level: ThinkingLevel | undefined;
 	fallback: boolean;
 }
@@ -176,8 +180,13 @@ function resolveSelectorBadge(
 	const colon = cleanResolved.lastIndexOf(":");
 	const explicitLevel = colon >= 0 ? parseThinkingLevel(cleanResolved.slice(colon + 1)) : undefined;
 	const selector = explicitLevel !== undefined ? cleanResolved.slice(0, colon) : cleanResolved;
-	const label = preserveProvider ? selector : selector.slice(selector.indexOf("/") + 1);
-	return { model: label, level: explicitLevel ?? fallbackLevel, fallback };
+	if (preserveProvider) return { model: selector, level: explicitLevel ?? fallbackLevel, fallback };
+	return {
+		model: selector.slice(selector.indexOf("/") + 1),
+		selector,
+		level: explicitLevel ?? fallbackLevel,
+		fallback,
+	};
 }
 
 /**
@@ -206,14 +215,39 @@ function resolveModelBadge(
 	if (resolvedModel) return resolveSelectorBadge(resolvedModel, false, false, liveThinkingLevel);
 	const model = ref.session?.model;
 	if (!model) return undefined;
-	return { model: model.id, level: model.thinking ? liveThinkingLevel : undefined, fallback: false };
+	return {
+		model: model.id,
+		selector: `${model.provider}/${model.id}`,
+		level: model.thinking ? liveThinkingLevel : undefined,
+		fallback: false,
+	};
 }
 
-export function modelBadge(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
+/** Short model labels of one list of rows, keyed by selector; `undefined` while `display.shortModelSlugs` is off. */
+export type ShortModelSlugs = ReadonlyMap<string, string> | undefined;
+
+/** {@link ShortModelSlugs} for the rows of one list, so equal labels of different providers keep their provider. */
+export function shortModelSlugsFor(
+	rows: Iterable<{ ref: AgentRecordLike; observed: ObservableSession | undefined }>,
+): ShortModelSlugs {
+	const selectors: (string | undefined)[] = [];
+	for (const { ref, observed } of rows) selectors.push(resolveModelBadge(ref, observed)?.selector);
+	return activeShortModelSlugs(selectors);
+}
+
+function modelLabel(badge: ResolvedModelBadge, short: ShortModelSlugs): string {
+	return (badge.selector !== undefined && short?.get(badge.selector)) || badge.model;
+}
+
+export function modelBadge(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): string | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
-	const text = formatModelBadge(badge.model, badge.level);
-	return badge.fallback ? `${theme.fg("warning", "fallback →")} ${text}` : text;
+	const text = formatModelBadge(modelLabel(badge, short), badge.level);
+	return badge.fallback ? `${theme.fg("warning", t("overlays.agent_hub_renderer.fallback_badge"))} ${text}` : text;
 }
 
 /** A picker chip for the model that produced a row's work: label plus thinking-level colour token. */
@@ -227,24 +261,56 @@ export interface ModelChip {
 }
 
 /** Structured {@link modelBadge} for picker chips. */
-export function modelChip(ref: AgentRecordLike, observed: ObservableSession | undefined): ModelChip | undefined {
+export function modelChip(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): ModelChip | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
 	return {
-		text: sanitizeDisplaySingleLine(badge.model),
+		text: sanitizeDisplaySingleLine(modelLabel(badge, short)),
 		level: showsThinkingLevel(badge.level) ? badge.level : undefined,
 		dot: showsThinkingLevel(badge.level) ? thinkingToken(badge.level) : undefined,
 		fallback: badge.fallback,
 	};
 }
 
+/** A running agent's progress while its observer reports it active, else undefined. */
+export function liveAgentProgress(
+	ref: Pick<AgentRecordLike, "status">,
+	observed: ObservableSession | undefined,
+): ObservableSession["progress"] {
+	return ref.status === "running" && observed?.status === "active" && observed.progressAt !== undefined
+		? observed.progress
+		: undefined;
+}
+
+/**
+ * What an agent is doing now, as its roster line shows it: the running tool's
+ * intent, else its last intent or recorded activity while running, else its state.
+ */
+export function agentOperation(
+	ref: Pick<AgentRecordLike, "status" | "activity">,
+	live: ObservableSession["progress"],
+): string {
+	const current = live?.currentTool;
+	if (current) return live?.currentToolIntent ?? [current, live?.currentToolArgs].filter(Boolean).join(" ");
+	if (ref.status === "running") return live?.lastIntent ?? ref.activity ?? t(`overlays.agent_hub.${ref.status}`);
+	return t(`overlays.agent_hub.${ref.status}`);
+}
+
 /** Native spans of {@link modelBadge}. */
-export function modelBadgeSpans(ref: AgentRecordLike, observed: ObservableSession | undefined): TspSpan[] | undefined {
+export function modelBadgeSpans(
+	ref: AgentRecordLike,
+	observed: ObservableSession | undefined,
+	short?: ShortModelSlugs,
+): TspSpan[] | undefined {
 	const badge = resolveModelBadge(ref, observed);
 	if (!badge) return undefined;
 	const spans: TspSpan[] = [];
-	if (badge.fallback) spans.push(span("fallback → ", "warning"));
-	spans.push(span(sanitizeDisplaySingleLine(badge.model), "muted"));
+	if (badge.fallback) spans.push(span(t("overlays.agent_hub_renderer.fallback_span"), "warning"));
+	spans.push(span(sanitizeDisplaySingleLine(modelLabel(badge, short)), "muted"));
 	if (showsThinkingLevel(badge.level)) {
 		spans.push(span(` ${theme.thinking[badge.level] ?? badge.level}`, thinkingToken(badge.level)));
 	}
@@ -254,7 +320,12 @@ export function modelBadgeSpans(ref: AgentRecordLike, observed: ObservableSessio
 export function formatMetricDuration(metrics: AgentMetrics): string | undefined {
 	const durationMs = metricNumber(metrics.durationMs);
 	if (durationMs <= 0) return undefined;
-	const label = metrics.durationKind === "active" ? "active" : metrics.durationKind === "span" ? "span" : "duration";
+	const label =
+		metrics.durationKind === "active"
+			? t("overlays.agent_hub_renderer.active_duration")
+			: metrics.durationKind === "span"
+				? "span"
+				: "duration";
 	return `${formatDuration(durationMs)} ${label}`;
 }
 
@@ -269,10 +340,10 @@ export function formatMetrics(metrics: AgentMetrics): string {
 	return formatMetricRow(
 		[
 			{ value: formatCost(metrics.cost) },
-			{ value: formatMetricDuration(metrics) ?? "time —" },
-			{ value: `${formatNumber(metrics.requests)} req` },
-			{ value: `${formatNumber(metrics.tools)} tools` },
-			{ value: `${formatNumber(metrics.tokens)} tok` },
+			{ value: formatMetricDuration(metrics) ?? t("overlays.agent_hub_renderer.time_missing") },
+			{ value: t("overlays.agent_hub_renderer.requests_metric", { requests: `${formatNumber(metrics.requests)}` }) },
+			{ value: t("overlays.agent_hub_renderer.tools_metric", { tools: `${formatNumber(metrics.tools)}` }) },
+			{ value: t("overlays.agent_hub_renderer.tokens_metric", { tokens: `${formatNumber(metrics.tokens)}` }) },
 		],
 		{ separator: theme.sep.dot },
 	);
@@ -282,10 +353,10 @@ export function formatMetrics(metrics: AgentMetrics): string {
 export function metricsText(metrics: AgentMetrics): string {
 	return [
 		formatCost(metrics.cost),
-		formatMetricDuration(metrics) ?? "time —",
-		`${formatNumber(metrics.requests)} req`,
-		`${formatNumber(metrics.tools)} tools`,
-		`${formatNumber(metrics.tokens)} tok`,
+		formatMetricDuration(metrics) ?? t("overlays.agent_hub_renderer.time_missing_compact"),
+		t("overlays.agent_hub_renderer.requests_metric_compact", { requests: `${formatNumber(metrics.requests)}` }),
+		t("overlays.agent_hub_renderer.tools_metric_compact", { tools: `${formatNumber(metrics.tools)}` }),
+		t("overlays.agent_hub_renderer.tokens_metric_compact", { tokens: `${formatNumber(metrics.tokens)}` }),
 	].join(theme.sep.dot);
 }
 
@@ -297,9 +368,13 @@ export function formatMetricColumns(metrics: AgentMetrics, age: string): string 
 		[
 			{ text: formatCost(metrics.cost) },
 			{ text: formatMetricDuration(metrics) ?? "—" },
-			{ text: `${formatNumber(metrics.requests)} req` },
-			{ text: `${formatNumber(metrics.tools)} tools` },
-			{ text: `${formatNumber(metrics.tokens)} tok` },
+			{
+				text: t("overlays.agent_hub_renderer.requests_metric_row", {
+					requests: `${formatNumber(metrics.requests)}`,
+				}),
+			},
+			{ text: t("overlays.agent_hub_renderer.tools_metric_row", { tools: `${formatNumber(metrics.tools)}` }) },
+			{ text: t("overlays.agent_hub_renderer.tokens_metric_row", { tokens: `${formatNumber(metrics.tokens)}` }) },
 			{ text: age },
 		],
 		[

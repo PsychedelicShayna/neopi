@@ -168,6 +168,27 @@ describe("UsageDashboardComponent.describe", () => {
 		expect(findAll(root, n => n.p?.role === "omp.usage.stats" || n.k === "chart")).toEqual([]);
 	});
 
+	it("does not describe an inactive or unmeasured NanoGPT quota as untouched", () => {
+		const inactive = report("nanogpt", "inactive@test", []);
+		inactive.metadata = { ...inactive.metadata, subscriptionActive: false };
+		const unknown = limit("nanogpt", "1d", "Daily Images", 0, "ok");
+		const active = report("nanogpt", "active@test", [
+			{ ...unknown, amount: { unit: "images", limit: 10 }, status: "unknown" },
+		]);
+		const component = dashboard([inactive, active]);
+		try {
+			const root = component.describe(cx);
+			const copy = findAll(root, node => node.k === "text")
+				.map(plain)
+				.join("\n");
+			expect(copy).toContain("Subscription inactive");
+			expect(copy).not.toContain("Every quota untouched");
+			expect(copy).not.toContain("Nothing used on any quota yet");
+		} finally {
+			component.dispose();
+		}
+	});
+
 	it("re-fetches reports from the Refresh button like the r key", async () => {
 		const fresh = [report("openai", "c@test", [limit("openai", "5h", "Codex 5h", 0.5, "ok")])];
 		let calls = 0;

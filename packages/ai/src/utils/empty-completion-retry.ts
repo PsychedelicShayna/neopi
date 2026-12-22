@@ -14,7 +14,7 @@
  * classifier and are separately bounded by the caller's policy.
  */
 import * as AIError from "../error";
-import type { AssistantMessage, AssistantMessageEvent, Context } from "../types";
+import type { AssistantMessage, AssistantMessageEvent, Context, Usage } from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 import { waitForRetry } from "./retry-wait";
 
@@ -61,6 +61,7 @@ interface StreamRetryOptions {
 	signal?: AbortSignal;
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
+	onRetriedUsage?: (usage: Usage, timestamp: number, credentialId?: number) => void;
 }
 
 /** Controls which replay-safe provider results may issue a fresh request. */
@@ -114,6 +115,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				// raised before it creates its stream); surface it on the outer stream
 				// rather than leaking an unhandled rejection that never settles.
 				inner = attempt(model, context, options);
+				outer.forwardProviderUsageFrom(inner);
 				for await (const event of inner) {
 					if (event.type === "done" || event.type === "error") {
 						terminal = event;
@@ -181,6 +183,12 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 						outer.fail(waitError);
 					}
 					return;
+				}
+				if (options?.onRetriedUsage) {
+					const discarded = completedMessage ?? failedMessage ?? inner.providerReportedUsage;
+					// Abort recovery must not replay a report already settled by this hook.
+					outer.clearProviderUsage();
+					if (discarded) options.onRetriedUsage(discarded.usage, discarded.timestamp);
 				}
 				continue;
 			}

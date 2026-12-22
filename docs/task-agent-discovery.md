@@ -6,27 +6,40 @@ It covers runtime behavior as implemented today, including precedence, invalid-d
 
 ## Launch an agent yourself
 
-Run `/agent launch` in the TUI to choose a worker preset or discovered project
-agent, an exact `provider/model` or `@role`, a supported effort, built-in tools,
-orchestration, workspace isolation and a persistent name. The effort picker
-offers only the chosen model's supported values. Both worker presets start a
-managed background task, so a parallel worker does not block the composer.
-Independent workers cannot delegate; `may-delegate` requires the task tool.
-Isolated workers retain their changes without automatically applying them.
+`/spawn` replaces `/agent launch` ([#840](https://github.com/PsychedelicShayna/neopi/issues/840)).
+Choose the invocation that matches how much you need to change:
 
-The final dialog shows the resolved model and effort, tools, name and API cost
-warning. Cancelling any dialog starts nothing. Initialization and later wake-ups
-can cost money even without useful work; the launcher does not pretend that
-an unknown idle-init price is zero. After launch, `/hub` shows the stable
-identity. Names are fixed; replacing a seat creates a separate identity rather
-than renaming its old transcript. Duplicate worker names receive a numeric suffix
-and require confirmation of that final identity.
+- `/spawn scout Inspect the source tree.` starts a background scout using its
+  definition. The text following the first token is the assignment.
+- `/spawn scout` uses the same defaults and opens only the multiline assignment
+  editor. Enter launches, Shift+Enter adds a line, and Ctrl+G opens `$VISUAL` or
+  `$EDITOR`. Esc backs out and Ctrl+C cancels.
+- `/spawn` opens one editable screen. Pick an agent type, then change only what
+  you need: model and effort, context cap, prewalk, advisor, tool checkboxes,
+  delegation, generated name, or assignment. Delegation requires the `task` tool.
+  `Esc` returns from a field editor without discarding the launch draft;
+  `Ctrl+C` cancels the launch.
 
-The advisor preset creates a session-local advisor with turn or agent-end review
-cadence. It does not replace `/advisor configure`, which still edits saved
-presets. Advisors share their owner's workspace and use advisor-supported tools.
-Routing policies and the persistent-agent lifecycle remain owned by their
-existing subsystems; the launcher does not implement another routing engine.
+The first argument can override the definition inline; keep it in one token:
+
+```text
+/spawn scout@slow:low Inspect the source tree.
+/spawn scout@anthropic/claude-opus-5-5:high Inspect the source tree.
+/spawn task:low Summarize the change.
+/spawn @scout[100k] Trace the startup path.
+/spawn task@task:high;pre=@smol[200k]:low;advisor=openai-codex/gpt-6.2-astra-fast-900k:xhigh Review the migration.
+```
+
+The `@` after the type introduces a model role or an exact `provider/model`;
+`:effort` sets the effort on that model or on the definition's model. An initial
+`@` still names the agent type (as in `@scout[100k]`). `[100k]` caps the
+context at 100,000 tokens; `;pre=` and `;advisor=` set separate selectors.
+An explicit unsupported effort is rejected rather than silently replaced.
+
+Workers retain the actual allocated name after they finish. Run the `/hub <name>`
+command printed by `/spawn` to open the worker's transcript directly. If a name
+is taken, `/spawn` reports the suffixed name it allocated. The `advisor` type
+starts a session-local advisor; `/advisor configure` still manages saved advisors.
 
 
 ## Implementation files
@@ -52,7 +65,7 @@ existing subsystems; the launcher does not implement another routing engine.
 Task agents normalize into `AgentDefinition` (`src/task/types.ts`):
 
 - required `name`, `description`, and `systemPrompt`
-- optional `harness`, `tools`, `spawns`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `readSummarize`, `prewalk`, `advisor`
+- optional `harness`, `inherit`, `tools`, `spawns`, prioritized `model` list, `thinkingLevel`, `output`, `blocking`, `structured`, `autoloadSkills`, `readSummarize`, `prewalk`, `advisor`
 - `source`: `"bundled" | "user" | "project"` (extension agents are tagged with their extension root's project/user level)
 - optional `filePath`
 
@@ -71,11 +84,25 @@ Parsing comes from frontmatter via `parseAgentFields()` (`src/discovery/helpers.
 - `structured: true` keeps structured results for that agent while `task.structured` (default `false`) is off: its task spawns get the `yield` tool and resolve their output schema exactly as with `task.structured: true` (see [structured-output precedence](#model-and-structured-output-precedence)). With `task.structured` on, the field changes nothing; `false` or absent follows the setting. The caller-side `outputSchema`/`schemaMode` task parameters stay hidden while the setting is off. The decision is made from the resolved agent in `resolveEffectiveSubagentPolicy()`, so plan-mode spawns keep it, and cold revival restores `yield` from the child's persisted tool list.
 - `autoloadSkills` names skills from the parent session to inject before the first child prompt; unknown names are ignored
 - `prewalk: true` enables the configured [planning and execution crews](./prewalk.md#configure-the-crews) at the first edit/write. An empty planner preserves normal task model routing; execution defaults to `@smol`. A string such as `prewalk: "@smol"` or `prewalk: "openai/gpt-5-mini"` overrides the execution primary selector. `task.agentPrewalk` entries take precedence over frontmatter. Ordered crew fallbacks skip unavailable or unauthenticated candidates. If a configured crew is unavailable, the spawn keeps normal task routing without prewalk. A target is skipped only when both model identity and effective thinking match; effort-only handoffs still arm.
+- `task.agentPrewalkAuto` is a settings-only record (agent name → `"on"` / `"off"` / pattern; no frontmatter field) that judges per assignment instead of arming unconditionally. For an agent whose frontmatter, `task.prewalk` and `task.agentPrewalk` resolve to nothing, an entry of `"on"` or a pattern sends the assignment text once to the same native judge used by auto-prewalk, at spawn; `"on"` hands off to `prewalk.autoTarget` and any other value is the target model pattern or role. An unconditional prewalk wins and is never judged. See [Subagent prewalk](./prewalk.md#subagent-prewalk).
 - `advisor: true` pairs spawned sessions of the agent with an advisor running the model resolved for the `advisor` role; a string value (e.g. `advisor: "deepseek/deepseek-v4-flash"` or `advisor: "@smol:high"`) sets an explicit advisor model pattern (optional `:level` suffix), applied as the spawned session's `modelRoles.advisor`. The `task.agentAdvisor` settings record (agent name → `"on"` / `"off"` / pattern, configured per agent from the `/agents` hub via its advisor strip) overrides the frontmatter. Resolution happens in `runSubprocess` (`src/task/executor.ts`); subagents default to no advisor, and the effective opt-in is persisted in `session_init` so cold revival restores it.
+
+### Prompt inheritance
+
+Native NeoPi agents have four inheritance modes. Choose **Inherits** in `/agents` or set `inherit` in the definition's YAML frontmatter:
+
+| Value | Context files | Harness system prompt |
+| --- | --- | --- |
+| `all` (default) | Yes | Yes |
+| `context` | Yes | No |
+| `system` | No | Yes |
+| `none` | No | No |
+
+Context files include applicable user, ancestor and repository instructions such as `AGENTS.md` and `CLAUDE.md`, loaded at the child's working directory unless explicitly pinned by the host. The harness prompt is the generated NeoPi base, including any custom system template or append text. Disabling either does not remove the definition's Markdown body, the assignment, or the subagent's coordination and completion instructions. Each definition selects its own mode; reviving a persisted session retains its saved prompt and mode. This setting controls prompt composition, not filesystem or tool permissions. The Claude external adapter rejects values other than `all`.
 
 ### Rich definition editing
 
-Use **Edit definition** (Ctrl-G) in `/agents` for an existing definition, or **New agent** to start an empty draft. Both open the same editor. Every supported field appears even when absent. Existing files are edited in place; new definitions and copies of bundled agents can be saved in Project or User scope.
+Select an agent in `/agents` to edit its fields, or choose **New agent** to start an empty draft. Every supported field appears even when absent. On the definition page, Ctrl+G opens the backing file in `$VISUAL` or `$EDITOR` and reloads it when the editor closes. Save or discard any unsaved draft first. For a bundled agent, Ctrl+G shows “Save a copy to edit the file”. New definitions and copies can be saved in Project or User scope.
 
 The Tools page lists built-ins, hidden structured-output tools and registered extension tools as checkboxes. Default selection remains distinct from an explicit empty allowlist. Structured output has an enable toggle, a JSON Schema / JSON Type Definition selector, nested field rows, required switches and descriptions. Its typed keyword forms support constraints, enums, lists, tagged unions, references and other schema metadata without editing YAML.
 
@@ -259,7 +286,7 @@ Bundled agents are embedded at build time (`src/task/agents.ts`) using text impo
 `EMBEDDED_AGENT_DEFS` defines:
 
 - `scout`, `reviewer`, and `security-reviewer` from prompt files
-- `task` and `sonic` from the shared `task.md` body plus injected frontmatter; no bundled agent sets `prewalk` — the generic `task` agent's hand-off is armed by the `task.prewalk` setting (default off), or per agent via `/agents` / `task.agentPrewalk` / user agent frontmatter
+- `task` and `sonic` from the shared `task.md` body plus injected frontmatter; no bundled agent sets `prewalk` — the generic `task` agent's hand-off is armed by the `task.prewalk` setting (default off), or per agent via `/agents` / `task.agentPrewalk` / user agent frontmatter, or judged per assignment via `task.agentPrewalkAuto`
 
 Loading path:
 
@@ -345,6 +372,10 @@ A missing name fails preflight with `Unknown agent "...". Available: ...`; no su
 
 `TaskTool.create()` memoizes discovery by resolved working directory plus the complete effective extension-root configuration when building the model-facing tool description. Each description read also includes the user-tagged model agents frozen into the current base prompt surface (see [user-tagged model agents](#user-tagged-model-agents)) rather than the live set, so tagging a model mid-session cannot mutate the provider tool prefix. Execution rediscovers agents and merges the live session agents, so the runtime set can differ from the earlier description if agent or extension files changed mid-session. Blocking behavior is determined after policy resolution rather than from a stale description-time agent object.
 
+The memo key also includes the Session definitions directory: the top-level conversation's own transcript artifacts, never an adopted artifact manager's. Subagents are pinned at dispatch to the conversation that spawned them. They follow it through `/move` and automatic transcript relocation, and they keep that owner after `/new`. Cold revival on either thread consults the same live record when it is still available; a revival restored only from disk uses the recorded transcript instead.
+
+Every Session scan also publishes the same cwd's session-independent snapshot (project, user, plugin and bundled definitions), which a roster shows while its current Session key has no snapshot yet, for example right after a relocation. Keys are kept only for live sessions and active subagents: a refresh drops keys no live session resolves before rescanning, and a disposed session releases its keys immediately.
+
 ## Model and structured-output precedence
 
 For task dispatch, model precedence is:
@@ -353,7 +384,7 @@ For task dispatch, model precedence is:
 2. the agent frontmatter's prioritized `model` list
 3. the parent's active model, then its configured/default model fallback
 
-A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override; the bundled seance agent's `model` overrides its source session's saved model as before.
+A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
 
 ### Per-call `model`
 
@@ -361,7 +392,7 @@ A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`;
 
 | Value           | Behavior                                                                                                                                                                                                    |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `off` (default) | A task item, flat call, `agent()` or `workpool()` that passes `model` fails preflight (the bundled seance agent's own `model` is separate; see below). The task schema does not advertise the field, but a sent one still reaches preflight; an empty task `model` (`""` or `[]`) counts as omitted. |
+| `off` (default) | A task item, flat call, `agent()` or `workpool()` that passes `model` fails preflight. The task schema does not advertise the field, but a sent one still reaches preflight; an empty task `model` (`""`) counts as omitted. |
 | `eval`          | Accepted by eval `agent()` and `workpool()` only; task items behave as `off`. Use it to route a specialist (e.g. a pinned `reviewer`) from a script while ordinary delegation keeps its configured routing. |
 | `on`            | Accepted everywhere.                                                                                                                                                                                        |
 
@@ -393,7 +424,7 @@ The operator's own files stay trusted: the global config, `--config` files and u
 
 When per-call selection is enabled for a surface, the task/eval tool descriptions list approved role models and the narrowing allowlist. Provider-qualified role values are listed as configured, without checking availability; bare values are resolved through the current registry to exact `provider/model-id` selectors and omitted without one. Glob role values grant nothing and are not listed. The advertisement uses the same literal allowlist comparison as dispatch.
 
-A `model` for an agent with a `task.agentModelOverrides` entry fails preflight with a conflict error, so the operator's override is never silently replaced. A `model` for a mention agent whose tag names a level fails the same way, even when it repeats the tagged selector, because per-call selection would cap the user's chosen effort at `task.maxEffort` ([effort level suffix](#effort-level-suffix)). Per-call `model` is not supported for the bundled seance agent, whose own `model` overrides its source session's saved model as before. A project or user agent that shadows the `seance` name is an ordinary agent: its `model` is a per-call `model`, held to every rule here.
+A `model` for an agent with a `task.agentModelOverrides` entry fails preflight with a conflict error, so the operator's override is never silently replaced. A `model` for a mention agent whose tag names a level fails the same way, even when it repeats the tagged selector, because per-call selection would cap the user's chosen effort at `task.maxEffort` ([effort level suffix](#effort-level-suffix)).
 
 A per-call worker never moves to an unapproved main-loop model. Retry fallback, context promotion and agent prewalk are off, and an unavailable requested model or missing working credentials fails the call rather than using the parent's model. Its requests never carry a server-side fallback chain, including one a caller supplies. Factory models whose provider attaches a server-side fallback chain are not refused: the per-call request omits the chain, and a response served by another model (or carrying a fallback handoff block) fails the worker before any of its content is forwarded. Every main-loop request is checked against the current operator grants, so an extension replacement or settings change cannot move the worker to an unapproved model; a decision is reused until the settings or the model catalog change. A cold registry at preflight, or a model not yet found during background discovery, is checked again before child-session creation once discovery settles.
 

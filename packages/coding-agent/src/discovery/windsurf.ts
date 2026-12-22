@@ -109,10 +109,14 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 		const content = await readFile(userPath);
 		if (content) {
 			const source = createSourceMeta(PROVIDER_ID, userPath, "user");
-			const rule = discoverRuleFromMarkdown("global_rules.md", content, userPath, source, {
-				ruleName: "global_rules",
-			});
-			if (rule) items.push(rule);
+			try {
+				const rule = discoverRuleFromMarkdown("global_rules.md", content, userPath, source, {
+					ruleName: "global_rules",
+				});
+				if (rule) items.push(rule);
+			} catch (error) {
+				warnings.push(`Failed to parse ${userPath}: ${error}`);
+			}
 		}
 	}
 

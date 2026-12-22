@@ -167,4 +167,34 @@ describe("lazy snapcompact frame resolution", () => {
 		expect(imageDataIn(resumed.buildSessionContext().messages)).toEqual([]);
 		await resumed.close();
 	});
+
+	it("resolves a provider image URL a tool result keeps under its own frames list", async () => {
+		const cwd = await makeTempDir();
+		const sessionDir = path.join(cwd, "sessions");
+		const session = SessionManager.create(cwd, sessionDir);
+		const imageUrl = `data:image/png;base64,${frameData(0)}`;
+		session.appendMessage({ role: "user", content: "render it", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage("rendering"));
+		const resultId = session.appendMessage({
+			role: "toolResult",
+			toolCallId: "render",
+			toolName: "render",
+			content: [{ type: "text", text: "rendered" }],
+			details: { frames: [{ image_url: imageUrl }] },
+			isError: false,
+			timestamp: 3,
+		});
+		await session.flush();
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await session.close();
+		expect(await Bun.file(sessionFile).text()).not.toContain(imageUrl);
+
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+		const entry = resumed.getEntry(resultId);
+		const details =
+			entry?.type === "message" && entry.message.role === "toolResult" ? entry.message.details : undefined;
+		expect(details).toEqual({ frames: [{ image_url: imageUrl }] });
+		await resumed.close();
+	});
 });

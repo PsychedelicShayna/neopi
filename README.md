@@ -13,7 +13,7 @@ NeoPi is a fork of [Oh My Pi](https://github.com/can1357/oh-my-pi) by Can Bölü
 NeoPi develops around an operator-driven backlog. The links below are plans and open problems, not claims that every item has shipped.
 
 - **Advisor and watchdog crews.** Make independent reviewers configurable, reloadable, and visible without flattening their roles into the main agent ([#3](https://github.com/PsychedelicShayna/neopi/issues/3), [#5](https://github.com/PsychedelicShayna/neopi/issues/5), [#42](https://github.com/PsychedelicShayna/neopi/issues/42), [#59](https://github.com/PsychedelicShayna/neopi/issues/59)).
-- **Parallel-agent lifecycle and IRC.** Treat workers, advisors, operator messages, steering, and completion as first-class lifecycle concepts rather than detached jobs ([#1](https://github.com/PsychedelicShayna/neopi/issues/1), [#11](https://github.com/PsychedelicShayna/neopi/issues/11), [#12](https://github.com/PsychedelicShayna/neopi/issues/12), [#13](https://github.com/PsychedelicShayna/neopi/issues/13), [#31](https://github.com/PsychedelicShayna/neopi/issues/31), [#42–#45](https://github.com/PsychedelicShayna/neopi/issues/42)).
+- **Parallel-agent lifecycle and IRC.** Treat workers, advisors, operator messages, steering, and completion as first-class lifecycle concepts rather than detached jobs ([#1](https://github.com/PsychedelicShayna/neopi/issues/1), [#11](https://github.com/PsychedelicShayna/neopi/issues/11), [#12](https://github.com/PsychedelicShayna/neopi/issues/12), [#13](https://github.com/PsychedelicShayna/neopi/issues/13), [#31](https://github.com/PsychedelicShayna/neopi/issues/31), [#42–#45](https://github.com/PsychedelicShayna/neopi/issues/42)). Use [`irc`](docs/tools/irc.md) for peer DMs and named groups ([#443](https://github.com/PsychedelicShayna/neopi/issues/443)).
 - **Live voice.** Keep spoken interaction honest about ownership, delegation, transcript placement, and turn boundaries ([#22](https://github.com/PsychedelicShayna/neopi/issues/22), [#38](https://github.com/PsychedelicShayna/neopi/issues/38), [#39](https://github.com/PsychedelicShayna/neopi/issues/39), [#40](https://github.com/PsychedelicShayna/neopi/issues/40), [#41](https://github.com/PsychedelicShayna/neopi/issues/41)).
 - **Model routing, roles, and fallbacks.** Make model behavior, per-role settings, loadouts, and fallback chains explicit and editable ([#8](https://github.com/PsychedelicShayna/neopi/issues/8), [#23](https://github.com/PsychedelicShayna/neopi/issues/23), [#30](https://github.com/PsychedelicShayna/neopi/issues/30), [#52–#58](https://github.com/PsychedelicShayna/neopi/issues/52), [#70](https://github.com/PsychedelicShayna/neopi/issues/70)).
 - **Context control plane.** Give the operator inspectable control over assignment boundaries, compaction, telemetry, capabilities, prompts, and work contracts ([#6–#10](https://github.com/PsychedelicShayna/neopi/issues/6), [#14–#21](https://github.com/PsychedelicShayna/neopi/issues/14), [#24–#29](https://github.com/PsychedelicShayna/neopi/issues/24)).
@@ -23,27 +23,63 @@ NeoPi develops around an operator-driven backlog. The links below are plans and 
 - **TUI glyphs and navigation.** Restore intentional terminal glyphs, support keyboard-driven lists and external editing, and bound browser screenshot size ([#32](https://github.com/PsychedelicShayna/neopi/issues/32), [#33](https://github.com/PsychedelicShayna/neopi/issues/33), [#34](https://github.com/PsychedelicShayna/neopi/issues/34), [#35](https://github.com/PsychedelicShayna/neopi/issues/35), [#36](https://github.com/PsychedelicShayna/neopi/issues/36), [#37](https://github.com/PsychedelicShayna/neopi/issues/37), [#51](https://github.com/PsychedelicShayna/neopi/issues/51)).
 - **NeoPi identity and ecosystem.** Give the fork an independent release path while exploring compatible frontends and neighboring harness projects ([#66](https://github.com/PsychedelicShayna/neopi/issues/66), [#69](https://github.com/PsychedelicShayna/neopi/issues/69)).
 
-## What has landed
+## What the fork adds
 
-The following work is merged in the repository:
+Everything below is in `nightly` today and absent from upstream Oh My Pi. Upstream's own features are in its [README](https://github.com/can1357/oh-my-pi/blob/main/README.md).
 
-- [PR #48](https://github.com/PsychedelicShayna/neopi/pull/48): portable build and encrypted flash baseline, including the bounded RAM wrapper.
-- [PR #50](https://github.com/PsychedelicShayna/neopi/pull/50): corrected the speech-to-text hold gesture when capture began from a chord.
-- [PR #60](https://github.com/PsychedelicShayna/neopi/pull/60): per-advisor system-prompt overrides.
-- [PR #61](https://github.com/PsychedelicShayna/neopi/pull/61): native session Chronicler capture. Hierarchical recall remains tracked in [#46](https://github.com/PsychedelicShayna/neopi/issues/46).
-- [PR #63](https://github.com/PsychedelicShayna/neopi/pull/63): severity-aware advisor delivery boundaries.
-- [PR #62](https://github.com/PsychedelicShayna/neopi/pull/62) and [PR #67](https://github.com/PsychedelicShayna/neopi/pull/67): upstream release synchronization.
+### Agents that talk to each other
 
-Built-in operator commands added by the fork:
+- **IRC.** Agents message each other directly, broadcast, and form named groups with the [`irc`](docs/tools/irc.md) tool. You can join in too: **Alt+I** opens the IRC client, **Alt+Shift+I** jumps to the newest traffic, **Alt+R** quick-replies, and `/irc` messages peers or manages groups as you.
+- **Agent Hub.** **Alt+A** (or `/hub`) shows every running agent live and opens any agent's transcript. `/monitor` opens a tmux session with one pane per subagent and advisor.
+- **Advisors.** Independent reviewer agents ride alongside the main agent, with per-advisor system prompts, severity-aware delivery, and role-based assignment that carries into spawned subagents.
+- **Mixture of Agents.** `/moa` configures, selects and inspects mixture models: several models answering together as one.
+- **Spawning.** `/spawn` launches an agent from its definition or edits its launch settings.
 
-| Command | Purpose |
-| --- | --- |
-| `/persona`, `/persona live` | Edit and switch system-prompt personas and live-voice personas |
-| `/loadout` | Switch runtime model loadouts |
-| `/repl`, `/kernel` | Point the composer at a JavaScript, Python, or Bash kernel |
-| `/notice <text>` | Send a literal operator-authored developer notice to the current session |
+### Models, roles and prompts
 
-See [docs/neopi-fork.md](docs/neopi-fork.md) for the committed fork history and boundaries.
+- `/roles` sets which model plays each role. `/loadout` swaps whole bundles of roles, fallback chains and task-agent models at once.
+- `/persona` and `/personality` edit and switch system-prompt personas.
+- `/chat`, `/raw` and `/erp` switch the system prompt to conversation-first, none, or roleplay.
+- `/chain` runs a prompt through ordered model steps before it is sent.
+- `/notice` sends an operator-authored system notice into the session. `/defer` submits composer input after a delay.
+
+### Voice
+
+- Live voice mode: **Ctrl+L** or `/live`. Mute with **Alt+Shift+M**; **Ctrl+Alt+L** cycles where Enter sends text (primary agent, voice agent, or both). `/live configure` edits live voice personas.
+- **Ctrl+Alt+Space** toggles your configured dictation. `/voice` toggles local voice for the session only. `/sounds` controls event sounds.
+
+### Memory
+
+- **Chronicler** captures durable facts from your sessions as you work. `/chron` pauses, blinds or indexes capture and recalls past sessions; `npi chronicle` does the same from the shell.
+
+### REPL
+
+- `/repl` points the composer at a JavaScript, Python or Bash kernel instead of the agent; **Alt+Shift+R** toggles back. `/kernel` shows, resets or interrupts kernels.
+
+### NeoProxy and auth
+
+- **NeoProxy** is a self-hosted proxy that holds provider accounts and routes inference. `npi login neoproxy --url …` connects with an administrator-assigned key; `/neoproxy` shows or changes the server and keys. See [Connect to NeoProxy](#connect-to-neoproxy).
+- **NeoPi proxy** runs the built-in auth gateway with scoped keys, dollar budgets and an owner admin page. Use `npi proxy` or `/proxy`; see [Run the NeoPi proxy](#run-the-neopi-proxy).
+
+### Interface
+
+- **Side panel:** **Alt+T** opens it or moves focus between it and the transcript; **Alt+Shift+↑/↓** scrolls it.
+- **Navigation:** **Ctrl+O** goes back to the previous menu; **Escape** leaves the current view; **Ctrl+D** in the main composer opens the agent menu.
+- **Transcript copy mode:** **Ctrl+\\** then **Ctrl+N** from the composer's Vim Normal mode.
+- **Alt+S** opens Settings without touching your draft; **Alt+X** cancels a pending ask dialog.
+- `/statusline` arranges status-line widgets. Use `/language` in English or `/idioma` in Spanish to switch the interface language; either spelling finds the current one in autocomplete.
+
+### Configuration
+
+- Settings accept a **TOML** file beside the YAML: put `config.toml` in `~/.omp/agent/` or a project's `.omp/`, and its keys overlay `config.yml`. Keep only one TOML file per directory (`settings.toml` is the older name). Wider TOML support is in progress.
+
+### Elsewhere in the repository
+
+- **[NeoDeck](deck/README.md)**, the web interface for cards, routines, inbox and messaging, lives in `deck/` with its own workspace. It hasn't been adapted to recent NeoPi changes yet.
+- **Portable build:** a bootable, encrypted flash build that runs from RAM.
+- **Release channels:** `npi update stable`, `npi update nightly` and `npi update rollback` (see [Updating](#updating)).
+
+For the history of committed fork work and its boundaries, see [docs/neopi-fork.md](docs/neopi-fork.md).
 
 ## Install from source
 
@@ -90,6 +126,112 @@ cp packages/coding-agent/dist/npi ~/.local/bin/npi        # a dedicated npi path
 ```
 
 This repository does not prescribe a remote installer or a global package-manager install. The existing package scope and protocol identifiers remain `@oh-my-pi/*`; configuration remains under `~/.omp` unless `PI_CONFIG_DIR` or the documented profile settings select another location.
+
+## Run the NeoPi proxy
+
+NeoPi's built-in proxy serves inference using the profile's configured
+[auth broker](docs/auth-broker-gateway.md#auth-broker). Keep the broker private to the proxy host.
+Use different profiles and brokers for personal and shared deployments; each
+profile has its own owner token, scoped keys, spend/drain state, and runtime
+record. Configure each broker's credentials on its own host. The proxy and
+NeoProxy can run side by side. See the [operator cutover guide](docs/auth-broker-gateway.md#operate-two-proxies-and-cut-over)
+for separate credential stores, tailnet verification, a live pilot, and rollback.
+On a host with any public ingress, run the [listener preflight](docs/auth-broker-gateway.md#live-acceptance-checklist)
+before starting either the broker or the gateway.
+
+```sh
+npi --profile office proxy start                 # 127.0.0.1:4000 by default
+npi --profile office proxy status --json         # profile, listener, broker readiness, catalog size
+npi --profile office proxy admin                 # local /admin URL, no secret embedded
+npi --profile office proxy key create ci --models='anthropic/*' --cap-usd=10
+npi --profile office proxy stop
+```
+
+`start` waits for readiness and leaves the service running after the shell or
+TUI exits. Output goes to `auth-gateway.log` in the profile root. For a service
+supervisor, use `start --foreground`; `SIGINT`, `SIGTERM`, and `proxy stop`
+close active streams and flush state. Detached start does not restart on crash
+or reboot. `status` exits nonzero if the listener is down or its broker cannot
+authenticate. Use `--bind=127.0.0.1:4001` for a different local port. A profile
+allows one listener; `npi auth-gateway serve` runs the same service in the
+foreground, and its existing token, pairing and offline key commands still
+work. If a legacy foreground service cannot publish its runtime record, it
+keeps serving but must be stopped through that process, not `npi proxy stop`.
+Pair with `npi auth-gateway link --bind=HOST:PORT` in that case. Without
+`--bind`, pairing uses the runtime record if readable or probes the default
+listener address. Pairing only emits a link if the live gateway's health
+response identifies it as a NeoPi gateway accepting an owner bearer token.
+Listeners running with `--no-auth`, and older listeners that don't advertise
+their identity and auth mode, won't produce a link.
+`auth-gateway.runtime.json` is a sensitive, owner-only file: it contains
+the local lifecycle credential. Do not share it or make it group-readable.
+
+In the TUI, use `/proxy start`, `/proxy status` (or `/proxy`), `/proxy admin`,
+`/proxy key …`, and `/proxy stop` in the active profile. Key actions use the
+running proxy's owner API, so changes take effect immediately. A new key has
+no model grants unless you give it `--models` or explicitly use `--all-models`.
+`key set` with any spend limit replaces the whole cap; specify any other limits
+and the period you want to retain. `key revoke` removes the key. Create and
+rotate (`key set NAME --rotate`) return the new token once: shell stdout or a
+TUI clipboard transfer. Give callers only scoped keys. The owner token file,
+`auth-gateway.token` in the profile root, is for the administrator and goes into
+the admin page's token field, never the URL.
+
+### Publish to your tailnet only
+
+On an enrolled host, enable MagicDNS and HTTPS for
+[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve).
+In the tailnet's ACLs or grants, allow the intended identities to reach this
+host on TCP 443. Keep the proxy bound to `127.0.0.1` and bearer auth enabled.
+Publish **only** its inference HTTP port (not the broker, nor the local control
+listener):
+
+```sh
+tailscale serve --bg http://127.0.0.1:4000
+tailscale serve status
+```
+
+Recheck both backend ports after publishing: the gateway is reachable only
+via your private Serve mapping, and the broker is not mapped at all.
+
+Share the reported `https://…ts.net` origin and the recipient's scoped NeoPi
+key separately. Tailscale restricts who can reach the listener; NeoPi's bearer
+still controls access to `/v1/*` and `/admin/api/*`. Use **Serve, not Funnel**;
+do not bind to `0.0.0.0`, forward the gateway port on your router, or use the
+legacy gateway's `--no-auth` when publishing. Before inviting users, check
+that an approved tailnet client with a scoped key can GET `/v1/models`, the
+same client without a key gets 401, and an unauthorized tailnet or non-tailnet
+client cannot connect. To unpublish, run `tailscale serve --https=443 off`.
+
+## Connect to the NeoPi gateway
+
+Use an inference key assigned by your administrator:
+
+```sh
+npi login proxy --url https://gateway.example.com
+```
+
+The same certificate confirmation and hidden key prompt described below for
+NeoProxy apply. The key is bound to the exact origin, including its port.
+You can keep both connections in one profile; `proxy` and `neoproxy` store
+their endpoints, keys, and trust separately.
+There is one active native `proxy` origin per profile. To use both a personal
+and an office gateway, log in to each from a different profile.
+
+Select a granted chat model with `/model proxy/<provider>/<model>`, for
+example `proxy/anthropic/claude-opus-5-5`. The qualified name disambiguates
+models with the same slug on different providers. NeoPi uses the gateway's
+reasoning controls, modalities, limits, and price card, and sends requests
+over its native protocol without using local upstream credentials. Refresh
+the grant list with `npi models refresh proxy`. An explicit CLI selector
+`--model proxy/<provider>/<model>` reports a missing grant rather than
+falling back to another provider with the same model ID.
+
+For direct gateway API callers, the `id` in `GET /v1/models` is the exact
+request selector. Bare model IDs choose the highest-priority eligible
+provider; a denied qualified ID never falls back to another provider.
+The gateway can accept an unlisted qualified ID when a grant permits it,
+but inferred metadata for that ID is not published in the catalog.
 
 ## Connect to NeoProxy
 
@@ -172,19 +314,16 @@ replace an assigned key when needed.
 
 ## GitHub releases
 
-The existing **CI** workflow builds and publishes downloadable binaries on every
-push to `nightly` and `neopi`, including documentation-only pushes. A merge into
-`neopi` publishes a stable release; a `nightly` push publishes a prerelease that
-does not replace the latest stable release. Publishing waits for the binary
-builds and their platform smoke checks, not the unrelated CI validation jobs.
+The **CI** workflow publishes a stable release on pushes to `neopi`. Pushes to
+`nightly` run checks without publishing. Publishing waits for the binary builds
+and their platform smoke checks, not the unrelated CI validation jobs.
 
-To compile and publish a stable version manually, open **Actions → CI → Run
-workflow**, choose a branch or tag in **Use workflow from**, and run it. That
-selection determines the exact source commit; manual runs are always stable,
-even when selecting `nightly`. The CLI equivalent is:
+To publish manually, open **Actions → CI → Run workflow**. Under **Use workflow
+from**, choose `nightly` for a prerelease or `neopi` for a stable release. The
+selected branch determines the source commit. For example:
 
 ```sh
-gh workflow run ci.yml --repo PsychedelicShayna/neopi --ref neopi
+gh workflow run ci.yml --repo PsychedelicShayna/neopi --ref nightly
 ```
 
 Tags derive from `packages/coding-agent/package.json`: stable builds use
@@ -195,19 +334,22 @@ include all platform binaries, the browser relay extension, legal notices and
 `SHA256SUMS.txt`. The fork publishes only to GitHub; the inherited npm,
 build.stencil.so and upstream Homebrew publishing jobs have been removed.
 
-The workflow must reach the default branch before GitHub exposes its manual
-dispatch controls. After the first merge into `nightly`, watch that push's
-**Publish GitHub release** job and check the prerelease's commit and assets.
-After promotion to `neopi`, check that its push publishes a stable release
-marked **Latest**. Builds run in GitHub Actions; a local `./build.sh` does not
-publish a release or change your installed binary automatically.
+After promotion to `neopi`, check that its push publishes a stable release marked
+**Latest**. A manual run on `nightly` publishes a prerelease without replacing
+that stable release. A local `./build.sh` does not publish a release or change
+your installed binary automatically.
 
 ### CI checks and platform coverage
 
-GitHub's checks summary counts the jobs created by `.github/workflows/ci.yml`,
-including separate matrix jobs. PRs run Linux validation and reuse cached Linux
-native addons. Pushes to `nightly` and `neopi` also validate Rust, build the
-remaining native targets, and cross-compile eight release binaries on Linux:
+PRs run Linux checks and reuse cached Linux native addons. Docs-only changes
+(`*.md` or `docs/**`) skip NeoPi checks on PRs and `nightly` pushes. Rust
+validation, license checks, and the Bazel lockfile check run when Rust, Bazel,
+or the CI workflow changes, and always on `neopi` pushes and manual runs.
+Deck has a separate Linux workflow for changes under `deck/` or to its
+workflow, and can also run manually.
+
+Every release run builds the remaining native targets and cross-compiles eight
+release binaries on Linux:
 Linux glibc and musl on x64 and ARM64, macOS on Intel and Apple Silicon, and
 Windows on x64 and ARM64.
 
@@ -243,14 +385,19 @@ installers.
   silently replace a machine-wide executable.
 - Every install selects the exact platform asset, verifies its release's
   `SHA256SUMS.txt`, smoke-checks the staged executable and retains `npi.previous`.
+- Before migrating definitions, finish any running updates and run `npi update`
+  in each installation with an interrupted update. Keep the recovery files.
+  **Do not update from old builds or run old recovery helpers after migration.**
+  NeoPi cannot detect every installation or stop an old updater started after
+  its [pre-migration check](docs/neopi-fork.md).
 - POSIX replacement is atomic. Windows uses **recoverable replacement**:
   checksum-verified `npi.exe.new`, running image renamed to `npi.exe.old`, then
   the new image published, with immediate restoration if publication fails.
   A separate `npi.exe.recover.ps1` reads the journal and can recover even when
   `npi.exe` is missing. Run it with
   `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\npi.exe.recover.ps1`.
-  If necessary, with `npi.exe` absent, manually rename `npi.exe.old` back to
-  `npi.exe`. The next launch/update reports and reconciles interrupted swaps.
+  Never manually rename `npi.exe.old` into place: it may not read the current
+  definition layout. Keep the recovery files if the helper refuses the swap.
   Real Windows loader/filesystem verification remains **unverified** pending
   the prerelease Windows check; injected-failure checks are not that proof.
 - The recovery updater starts at **18.18.8**, first source commit
@@ -265,8 +412,8 @@ installers.
   the channel could not be persisted.
 
 The preserved fork-aware source workflow is now **`npi update source`**.
-Maintainers integrating upstream source must use the origin-based worktree and
-PR procedure in [docs/agents/upstream-sync.md](docs/agents/upstream-sync.md);
+Maintainers integrating upstream source must use the origin-based topic checkout
+and PR procedure in [docs/agents/upstream-sync.md](docs/agents/upstream-sync.md);
 the remote default branch is the source of truth. `npi update --plugins`
 continues to update plugins independently. Manual platform downloads remain at
 [our GitHub releases](https://github.com/PsychedelicShayna/neopi/releases).
@@ -280,7 +427,7 @@ continues to update plugins independently. Manual platform downloads remain at
 - Read [AGENTS.md](AGENTS.md) before changing code or installing a build.
 - Read [docs/neopi-fork.md](docs/neopi-fork.md) before changing fork-specific behavior.
 - Track work in [GitHub Issues](https://github.com/PsychedelicShayna/neopi/issues).
-- Follow [issue-tracker mechanics](docs/agents/issue-tracker.md) and [triage-label definitions](docs/agents/triage-labels.md) when publishing or triaging issues.
+- Follow [issue-tracker mechanics](docs/agents/issue-tracker.md) and [label meanings](docs/agents/issue-labels.md) when publishing or triaging issues.
 
 ## License
 

@@ -130,6 +130,9 @@ async function expectThoughtSignatureRoundTrip(signature: SignatureShape): Promi
 		});
 	} else {
 		expect(Reflect.get(replayedAssistant, signature.field)).toBe("opaque-signature");
+		// Replay keeps the message's wire key order: the signature follows `tool_calls`.
+		const keys = Object.keys(replayedAssistant);
+		expect(keys.indexOf(signature.field)).toBeGreaterThan(keys.indexOf("tool_calls"));
 		if (signature.field === "reasoning_signature") {
 			expect(replayedAssistant).not.toHaveProperty("thinking_signature");
 			expect(replayedAssistant).not.toHaveProperty("thought_signature");

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { advisorRosterForRuntime, discoverAdvisorConfigs } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import {
 	cfgAdvisorActivation,
 	cfgAdvisorActivationSet,
@@ -19,6 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { fixedAdvisorTools } from "../helpers/agent-session-setup";
 
 const roster: AdvisorConfig[] = [
 	{ id: "shared-id", name: "Shared", sourceScope: "user" },
@@ -67,7 +69,7 @@ describe("role-bound advisor activation", () => {
 			sessionManager: manager,
 			modelRegistry: new ModelRegistry(auth, path.join(directory, "models.yml")),
 			advisorConfigs: configs,
-			advisorTools: [],
+			advisorTools: fixedAdvisorTools(),
 		});
 		return session;
 	}
@@ -107,6 +109,67 @@ describe("role-bound advisor activation", () => {
 		await Promise.resolve();
 		expect(active.liveAdvisors().map(advisor => advisor.name)).toEqual(["Shared", "Old", "Project"]);
 		expect(active.formatAdvisorStatus()).toContain("no activation set, using per-advisor enabled flags");
+	});
+
+	it("does not reopen an all-files-off gate when a parked copy gains a new scope", async () => {
+		const agentDir = path.join(directory, "agent");
+		await Bun.write(path.join(directory, "WATCHDOG.yml"), "enabled: false\nadvisors: [{name: Vault}]\n");
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		const active = start(settings, advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir)));
+		expect(active.liveAdvisors()).toEqual([]);
+		await Bun.write(
+			path.join(agentDir, "WATCHDOG.toml"),
+			'[[advisors]]\nid="copy"\nname="Vault (copy)"\nenabled=false\nparkedCopy=true\n',
+		);
+		active.applyAdvisorConfigs(advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir)), undefined);
+		expect(active.liveAdvisors()).toEqual([]);
+		settings.setRoleSetting("selected", cfgAdvisorActivationSet, ["copy"]);
+		settings.setActiveRole("selected");
+		await Promise.resolve();
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["Vault (copy)"]);
+		settings.setActiveRole("unset");
+		await Promise.resolve();
+		expect(active.liveAdvisors()).toEqual([]);
+	});
+
+	it("keeps a running namesake’s slug and runtime when a parked copy loads first", () => {
+		const running: AdvisorConfig = { id: "running", name: "Review (copy)", sourceScope: "project" };
+		const active = start(Settings.isolated({ "advisor.enabled": true }), [running]);
+		const original = active.liveAdvisors()[0]!;
+		const abort = vi.spyOn(original.agent, "abort");
+		active.applyAdvisorConfigs(
+			[{ id: "parked", name: "Review (copy)", sourceScope: "user", enabled: false, parkedCopy: true }, running],
+			undefined,
+		);
+		expect(active.liveAdvisors()).toHaveLength(1);
+		expect(active.liveAdvisors()[0]?.agent).toBe(original.agent);
+		expect(abort).not.toHaveBeenCalled();
+	});
+
+	it("keeps the default until an activation set selects a parked copy by ID, including after reload", async () => {
+		const agentDir = path.join(directory, "agent");
+		await Bun.write(
+			path.join(agentDir, "WATCHDOG.toml"),
+			'[[advisors]]\nid="parked-id"\nname="Copied"\nenabled=false\nparkedCopy=true\n',
+		);
+		const configs = advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir));
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.setRoleSetting("selected", cfgAdvisorActivationSet, ["parked-id"]);
+		settings.setRoleSetting("quiet", cfgAdvisorActivationSet, []);
+		const active = start(settings, configs);
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["default"]);
+		settings.setActiveRole("selected");
+		await Promise.resolve();
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["Copied"]);
+		active.applyAdvisorConfigs(advisorRosterForRuntime(await discoverAdvisorConfigs(directory, agentDir)), undefined);
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["Copied"]);
+		expect(active.formatAdvisorStatus()).toContain("Selected advisors: Copied");
+		settings.setActiveRole("quiet");
+		await Promise.resolve();
+		expect(active.liveAdvisors()).toEqual([]);
+		settings.setActiveRole("unset");
+		await Promise.resolve();
+		expect(active.liveAdvisors().map(a => a.name)).toEqual(["default"]);
 	});
 
 	it("does not create a default advisor for an explicitly empty set without a roster", async () => {

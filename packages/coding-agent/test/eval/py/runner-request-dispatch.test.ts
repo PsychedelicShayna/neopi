@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $which } from "@oh-my-pi/pi-utils";
 
@@ -13,6 +15,7 @@ interface RunnerFrame {
 	cancelled?: boolean;
 	ename?: string;
 	evalue?: string;
+	values?: Record<string, unknown>;
 }
 
 const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
@@ -622,7 +625,8 @@ describe("Python runner request dispatch", () => {
 			// thread processes their `interrupt` requests and then `release`.
 			runner.send({ id: "aborted", code: "seed = 0" });
 			runner.send({ id: "aborted", type: "interrupt" });
-			runner.send({ id: "setup-err", code: "seed = 0", cwd: "/nonexistent/omp-setup-err" });
+			// A NUL byte makes `os.chdir` raise ValueError: a setup error (a missing cwd only warns).
+			runner.send({ id: "setup-err", code: "seed = 0", cwd: "/tmp/omp\u0000setup-err" });
 			runner.send({ id: "setup-err", type: "interrupt" });
 			runner.send({ id: "release", type: "tool", op: "call", name: "release", args: {} });
 
@@ -678,6 +682,134 @@ describe("Python runner request dispatch", () => {
 			expect(verify.status).toBe("ok");
 		} finally {
 			await runner.dispose();
+		}
+	});
+
+	it("runs a cell whose session cwd no longer exists, with a warning", async () => {
+		const runner = spawnRunner();
+		try {
+			runner.send({ id: "gone", code: "print('ran')", cwd: "/nonexistent/omp-missing-cwd" });
+			const frames: RunnerFrame[] = [];
+			while (true) {
+				const frame = await runner.nextFrame();
+				if (frame.id !== "gone") continue;
+				frames.push(frame);
+				if (frame.type === "done") break;
+			}
+			expect(frames.find(frame => frame.type === "stderr")?.data).toContain(
+				"session cwd /nonexistent/omp-missing-cwd is unavailable",
+			);
+			expect(frames.find(frame => frame.type === "stdout")?.data).toContain("ran");
+			expect(frames.at(-1)).toMatchObject({ type: "done", status: "ok" });
+		} finally {
+			await runner.dispose();
+		}
+	});
+
+	it("preserves source code in linecache for inspect.getsource across consecutive cells", async () => {
+		const runner = spawnRunner();
+		try {
+			runner.send({
+				id: "def-cell",
+				code: "def sample_worker(val):\n    # Return scaled\n    return val * 42\n",
+			});
+			const defFrames: RunnerFrame[] = [];
+			while (true) {
+				const frame = await runner.nextFrame();
+				if (frame.id === "def-cell") {
+					defFrames.push(frame);
+					if (frame.type === "done") break;
+				}
+			}
+			const defDone = defFrames.find(f => f.type === "done");
+			expect(defDone?.status).toBe("ok");
+
+			runner.send({
+				id: "inspect-cell",
+				code: "import inspect\nsource = inspect.getsource(sample_worker)\nprint('INSPECT_OUTPUT:', repr(source))",
+			});
+			const inspectFrames: RunnerFrame[] = [];
+			while (true) {
+				const frame = await runner.nextFrame();
+				if (frame.id === "inspect-cell") {
+					inspectFrames.push(frame);
+					if (frame.type === "done") break;
+				}
+			}
+			const inspectDone = inspectFrames.find(f => f.type === "done");
+			const stdout = inspectFrames
+				.filter(f => f.type === "stdout")
+				.map(f => f.data ?? "")
+				.join("");
+
+			expect(inspectDone?.status).toBe("ok");
+			expect(stdout).toContain("INSPECT_OUTPUT:");
+			expect(stdout).toContain("def sample_worker(val):");
+			expect(stdout).toContain("return val * 42");
+		} finally {
+			await runner.dispose();
+		}
+	});
+
+	it("reuses a shadow snapshot only for later prefixes of the same stream", async () => {
+		// Background work can rebind retained names without bumping the revision,
+		// so a new stream must never inherit an earlier stream's snapshot.
+		const runner = spawnRunner();
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-shadow-stream-"));
+		const flag = path.join(dir, "flip");
+		const plan = async (id: string, extra: Record<string, unknown>): Promise<RunnerFrame> => {
+			runner.send({ id, type: "shadow_plan", code: "pass", ...extra });
+			return await runner.nextFrame();
+		};
+		try {
+			runner.send({
+				id: "setup",
+				code: [
+					"import os, threading, time",
+					'shadow_target = "a.txt"',
+					"def _flip():",
+					`    while not os.path.exists(${JSON.stringify(flag)}):`,
+					"        time.sleep(0.005)",
+					'    globals()["shadow_target"] = "b.txt"',
+					"threading.Thread(target=_flip, daemon=True).start()",
+				].join("\n"),
+			});
+			const [setup] = await collectDoneOrder(runner, new Set(["setup"]));
+			expect(setup.status).toBe("ok");
+
+			const first = await plan("s1-first", { stream_key: "s1" });
+			expect(first).toMatchObject({ type: "shadow_plan", eligible: true, values: { shadow_target: "a.txt" } });
+
+			// Await the background rebinding through uncached snapshots; no cell runs.
+			await Bun.write(flag, "");
+			const deadline = performance.now() + 10_000;
+			let observed: unknown;
+			while (observed !== "b.txt" && performance.now() < deadline) {
+				runner.send({ id: "poll", type: "shadow_snapshot" });
+				observed = (await runner.nextFrame()).values?.shadow_target;
+			}
+			expect(observed).toBe("b.txt");
+
+			// A later prefix of the same stream keeps the first snapshot and omits values the caller holds.
+			const later = await plan("s1-later", { stream_key: "s1", include_values: false });
+			expect(later).toMatchObject({ eligible: true, revision: first.revision, digest: first.digest });
+			expect(later.values).toEqual({});
+
+			// A new stream takes a fresh snapshot.
+			const fresh = await plan("s2-first", { stream_key: "s2" });
+			expect(fresh.values?.shadow_target).toBe("b.txt");
+			expect(fresh.digest).not.toBe(first.digest);
+
+			// A cell run between prefixes invalidates the stream's snapshot.
+			runner.send({ id: "rebind", code: 'shadow_target = "c.txt"' });
+			await collectDoneOrder(runner, new Set(["rebind"]));
+			const afterRun = await plan("s2-later", { stream_key: "s2" });
+			expect(afterRun.values?.shadow_target).toBe("c.txt");
+			expect(afterRun.revision).toBeGreaterThan(fresh.revision ?? Number.POSITIVE_INFINITY);
+			expect(afterRun.digest).not.toBe(fresh.digest);
+		} finally {
+			await runner.dispose();
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
 });

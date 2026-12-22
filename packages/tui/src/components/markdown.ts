@@ -128,8 +128,17 @@ function fenceIndentValid(text: string, lineStart: number, indent: number): bool
 
 /** Whether a code fence is still open at `end` of `text`. */
 function fenceOpenAt(text: string, end: number): boolean {
-	let open: string | undefined;
-	FENCE_LINE.lastIndex = 0;
+	return scanFenceLines(text, 0, end, undefined) !== undefined;
+}
+
+/**
+ * The marker of the fence left open by the fence lines of `text` that start in
+ * `[from, end)`, given the fence `open` in front of `from`. `from` must be a
+ * line start; fence lines are whole lines, so resuming there finds exactly the
+ * lines a scan from the start would.
+ */
+function scanFenceLines(text: string, from: number, end: number, open: string | undefined): string | undefined {
+	FENCE_LINE.lastIndex = from;
 	for (let match = FENCE_LINE.exec(text); match !== null && match.index < end; match = FENCE_LINE.exec(text)) {
 		const [, indent, marker, rest] = match;
 		if (!fenceIndentValid(text, match.index, indentWidth(indent))) continue;
@@ -140,7 +149,7 @@ function fenceOpenAt(text: string, end: number): boolean {
 			open = undefined;
 		}
 	}
-	return open !== undefined;
+	return open;
 }
 
 /** Locked column widths: per table (see tableLockKey), per available width. */
@@ -183,12 +192,25 @@ export function endsInsideOpenFence(text: string): boolean {
  * prefix it publishes, so cutting at the final "\n" would publish nothing on
  * exactly those frames. Once the closing fence has arrived, the retained line
  * is the one in front of it.
+ *
+ * `scan` is the fence state of an earlier, shorter form of `text`; it is used
+ * when `text` still starts with it, so a growing stream scans only new lines.
+ * Returns the cut and the scan to pass next time.
  */
-function settledFenceBodyEnd(text: string): number {
+function settledFenceBodyEnd(text: string, scan: FenceScan | undefined): { end: number; scan: FenceScan | undefined } {
 	const lastBreak = text.lastIndexOf("\n");
-	if (lastBreak <= 0) return 0;
+	if (lastBreak <= 0) return { end: 0, scan };
 	const cut = text.lastIndexOf("\n", lastBreak - 1) + 1;
-	return cut > 0 && fenceOpenAt(text, cut) ? cut : 0;
+	if (cut <= 0) return { end: 0, scan };
+	const resume = scan !== undefined && scan.text.length <= cut && text.startsWith(scan.text) ? scan : undefined;
+	const open = scanFenceLines(text, resume?.text.length ?? 0, cut, resume?.open);
+	return { end: open === undefined ? 0 : cut, scan: { text: text.slice(0, cut), open } };
+}
+
+/** Fence state at the end of `text`, which ends at a line start: the marker of the fence still open there. */
+interface FenceScan {
+	text: string;
+	open: string | undefined;
 }
 
 /**
@@ -1858,6 +1880,8 @@ export interface MarkdownTheme {
 	/** Color a heading; `depth` is its level, 1–6. Bold/underline/`#` prefix are already applied. */
 	heading: (text: string, depth: number) => string;
 	link: (text: string) => string;
+	/** Color the label of a link an extension handles (a registered extension scheme); defaults to `link`. */
+	extensionLink?: (text: string) => string;
 	linkUrl: (text: string) => string;
 	/** Resolve the OSC 8 destination without changing visible text; undefined preserves the authored URL. */
 	resolveLink?: (href: string) => string | undefined;
@@ -2560,6 +2584,8 @@ export class Markdown implements Component {
 	#extensionLinkOrdinal = 0;
 	#ignoreTight = false;
 	#native?: { text: string; stream: boolean; node: NativeNode };
+	/** Fence state of the streaming source up to its last checked line, so {@link getLastRenderStableText} scans only new lines. */
+	#fenceScan?: FenceScan;
 	setIgnoreTight(ignore: boolean): this {
 		this.#ignoreTight = ignore;
 		this.invalidate();
@@ -2718,7 +2744,9 @@ export class Markdown implements Component {
 			fence = undefined;
 			this.#streamFenceSettledText = undefined;
 		}
-		const body = settledFenceBodyEnd(source);
+		const settled = settledFenceBodyEnd(source, this.#fenceScan);
+		this.#fenceScan = settled.scan;
+		const body = settled.end;
 		if (body > (fence?.length ?? 0)) {
 			fence = source.slice(0, body);
 			this.#streamFenceSettledText = fence;
@@ -3029,6 +3057,12 @@ export class Markdown implements Component {
 		for (let i = 0; i < index; i++) start += tokens[i]!.raw.length;
 		const key = tableLockKey(start, token.raw);
 		if (key === undefined) return;
+		// Widths locked before a body row ends would come from the header
+		// alone, and every later row would wrap inside them. Such a lock
+		// settles no rows either (see below), so offer one only once the first
+		// body row has ended.
+		const body = token.raw.indexOf("\n", token.raw.indexOf("\n") + 1) + 1;
+		if (!token.raw.includes("\n", body)) return;
 		this.#openTableKey = key;
 		if (!this.tableLocks?.has(key)) return;
 		// Like a list, the table must start at the settled boundary: a
@@ -3049,7 +3083,7 @@ export class Markdown implements Component {
 		// the settled rows also stop in front of the first row holding one.
 		const table = token as TableToken;
 		if (table.header.some(cell => REFERENCE_LABEL_RE.test(labelSource(cell.tokens ?? [])))) return;
-		let finished = token.raw.indexOf("\n", token.raw.indexOf("\n") + 1) + 1;
+		let finished = body;
 		for (const row of table.rows) {
 			const next = token.raw.indexOf("\n", finished) + 1;
 			if (next === 0) break;
@@ -3460,9 +3494,13 @@ export class Markdown implements Component {
 		let contentLines: string[];
 		this.#activeRenderSignature = signature;
 		try {
-			contentLines = this.transientRenderCache
-				? this.#renderStreamingContentLines(tokens, normalizedText, signature, contentWidth)
-				: this.#renderContentLines(tokens, 0, tokens.length, contentWidth, signature);
+			// A final-mode render keeps a frozen prefix only while its text grows by
+			// appends (a settled prefix republished as it extends): reuse that
+			// prefix's rows like a stream does instead of re-rendering the whole text.
+			contentLines =
+				this.transientRenderCache || this.#streamPrefixText !== undefined
+					? this.#renderStreamingContentLines(tokens, normalizedText, signature, contentWidth)
+					: this.#renderContentLines(tokens, 0, tokens.length, contentWidth, signature);
 		} finally {
 			this.#activeRenderSignature = undefined;
 		}
@@ -3560,8 +3598,14 @@ export class Markdown implements Component {
 		if (tokens[tokens.length - 1]?.type !== "list") this.#listItemRowsCache = undefined;
 		const stableText = this.#streamPrefixText;
 		const stableTokenCount = this.#streamPrefixTokens?.length ?? 0;
+		// The tail row cache splices rows rendered at streaming fidelity; a final
+		// render draws its tail fresh at full fidelity.
+		const renderTail = (start: number): string[] =>
+			this.transientRenderCache
+				? this.#renderStreamingTail(tokens, start, contentWidth, signature)
+				: this.#renderContentLines(tokens, start, tokens.length, contentWidth, signature);
 		if (stableText === undefined || stableTokenCount === 0 || !normalizedText.startsWith(stableText)) {
-			return this.#renderStreamingTail(tokens, 0, contentWidth, signature);
+			return renderTail(0);
 		}
 
 		// Prefix rows live in #streamPrefixLineCache.lines, which is private to
@@ -3605,7 +3649,7 @@ export class Markdown implements Component {
 		};
 
 		if (renderedUntil >= tokens.length) return prefixLines.slice();
-		return prefixLines.concat(this.#renderStreamingTail(tokens, renderedUntil, contentWidth, signature));
+		return prefixLines.concat(renderTail(renderedUntil));
 	}
 
 	#matchingStreamPrefixLineCache(
@@ -4532,7 +4576,10 @@ export class Markdown implements Component {
 					// Its label gets its own (dotted) underline instead of the web-link one.
 					if (href && extensionLinkScheme(href)) {
 						const key = `${this.#extensionLinkBlock}\0${this.#extensionLinkOrdinal++}`;
-						result += formatExtensionLink(this.#theme.link(linkText), href, key) + stylePrefix;
+						const styledLabel = this.#theme.extensionLink
+							? this.#theme.extensionLink(linkText)
+							: this.#theme.link(linkText);
+						result += formatExtensionLink(styledLabel, href, key) + stylePrefix;
 						break;
 					}
 					const styledLinkText = this.#theme.link(this.#theme.underline(linkText));
@@ -4689,8 +4736,19 @@ export class Markdown implements Component {
 				continue;
 			}
 			const rowStart = lines.length;
-			const bullet = token.ordered ? `${startNumber + i}. ` : "- ";
-			const firstPrefix = indent + this.#theme.listBullet(bullet);
+			const marker = token.ordered ? `${startNumber + i}. ` : "- ";
+			// A task item's leading checkbox token draws nothing in #renderListItem;
+			// draw it after the marker so wrapped rows hang under the task text.
+			// `listBullet` only ever sees the bare marker (`- `, `10. `), so themes
+			// that match or replace it never touch the checkbox, which takes the
+			// item's text style instead.
+			const checkbox = item.tokens?.[0];
+			const taskBox = checkbox?.type === "checkbox" ? `[${checkbox.checked ? "x" : " "}] ` : "";
+			const bullet = marker + taskBox;
+			let firstPrefix = indent + this.#theme.listBullet(marker);
+			if (taskBox !== "") {
+				firstPrefix += styleContext ? styleContext.applyText(taskBox) : this.#applyDefaultStyle(taskBox);
+			}
 			// Continuation rows align under the item text, so the hang matches the
 			// actual bullet width (`10. ` is 4 cells, not 2).
 			const continuationIndent = indent + padding(visibleWidth(bullet));
@@ -4934,119 +4992,140 @@ export class Markdown implements Component {
 		}
 
 		const maxUnbrokenWordWidth = 30;
-
-		// Calculate natural column widths (what each column needs without constraints)
-		const naturalWidths: number[] = [];
-		const minWordWidths: number[] = [];
-		for (let i = 0; i < numCols; i++) {
-			const headerText = this.#renderInlineTokens(token.header[i].tokens || [], styleContext);
-			const headerLineWidths = this.#terminalLineWidths(headerText);
-			naturalWidths[i] = Math.max(...headerLineWidths, 0);
-			minWordWidths[i] = Math.max(1, this.#getLongestWordWidth(headerText, maxUnbrokenWordWidth));
-		}
-		// While streaming, the last row's open cell is still growing (an unclosed
-		// link even shows its whole URL): sizing columns by it would rewrap every
-		// row above it on each frame. Lay that cell out in the measured widths
-		// instead; it counts once a `|` or newline closes it. The row's closed
-		// cells are final and count already. The first data row has no finished
-		// rows to borrow from, so it counts whole.
 		const openCell =
 			this.#transientRenderCache && !this.#renderingStablePrefix && token.rows.length > 1
 				? growingTableCell(token.raw)
 				: -1;
 		const lastRow = token.rows.length - 1;
-		for (let rowIndex = 0; rowIndex <= lastRow; rowIndex++) {
-			const row = token.rows[rowIndex];
-			for (let i = 0; i < row.length; i++) {
-				if (rowIndex === lastRow && i === openCell) continue;
-				const cellText = this.#renderInlineTokens(row[i].tokens || [], styleContext);
-				const cellLineWidths = this.#terminalLineWidths(cellText);
-				naturalWidths[i] = Math.max(naturalWidths[i] || 0, ...cellLineWidths);
-				minWordWidths[i] = Math.max(
-					minWordWidths[i] || 1,
-					this.#getLongestWordWidth(cellText, maxUnbrokenWordWidth),
-				);
-			}
-		}
 
-		let minColumnWidths = minWordWidths;
-		let minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
-
-		if (minCellsWidth > availableForCells) {
-			// oxlint-disable-next-line unicorn/no-new-array -- column-width allocation
-			minColumnWidths = new Array(numCols).fill(1);
-			const remaining = availableForCells - numCols;
-
-			if (remaining > 0) {
-				const totalWeight = minWordWidths.reduce((total, width) => total + Math.max(0, width - 1), 0);
-				const growth = minWordWidths.map(width => {
-					const weight = Math.max(0, width - 1);
-					return totalWeight > 0 ? Math.floor((weight / totalWeight) * remaining) : 0;
-				});
-
-				for (let i = 0; i < numCols; i++) {
-					minColumnWidths[i] += growth[i] ?? 0;
-				}
-
-				const allocated = growth.reduce((total, width) => total + width, 0);
-				let leftover = remaining - allocated;
-				for (let i = 0; leftover > 0 && i < numCols; i++) {
-					minColumnWidths[i]++;
-					leftover--;
-				}
-			}
-
-			minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
-		}
-
-		// Calculate column widths that fit within available width
-		const totalNaturalWidth = naturalWidths.reduce((a, b) => a + b, 0) + borderOverhead;
-		let columnWidths: number[];
-
-		if (totalNaturalWidth <= availableWidth) {
-			// Everything fits naturally
-			columnWidths = naturalWidths.map((width, index) => Math.max(width, minColumnWidths[index]));
-		} else {
-			// Need to shrink columns to fit
-			const totalGrowPotential = naturalWidths.reduce((total, width, index) => {
-				return total + Math.max(0, width - minColumnWidths[index]);
-			}, 0);
-			const extraWidth = Math.max(0, availableForCells - minCellsWidth);
-			columnWidths = minColumnWidths.map((minWidth, index) => {
-				const naturalWidth = naturalWidths[index];
-				const minWidthDelta = Math.max(0, naturalWidth - minWidth);
-				let grow = 0;
-				if (totalGrowPotential > 0) {
-					grow = Math.floor((minWidthDelta / totalGrowPotential) * extraWidth);
-				}
-				return minWidth + grow;
-			});
-
-			// Adjust for rounding errors - distribute remaining space
-			const allocated = columnWidths.reduce((a, b) => a + b, 0);
-			let remaining = availableForCells - allocated;
-			while (remaining > 0) {
-				let grew = false;
-				for (let i = 0; i < numCols && remaining > 0; i++) {
-					if (columnWidths[i] < naturalWidths[i]) {
-						columnWidths[i]++;
-						remaining--;
-						grew = true;
-					}
-				}
-				if (!grew) {
-					break;
-				}
-			}
-		}
-
+		// Check tableLocks BEFORE running the O(R*C) column-width measurement pass:
+		// when widths are already pinned for this table and width, skip measurement completely.
 		const offset = this.#tableOffsets.get(token);
 		const key = offset === undefined ? undefined : tableLockKey(offset, token.raw);
 		const lock = key === undefined ? undefined : this.tableLocks?.get(key);
-		if (lock !== undefined) {
-			const pinned = lock.get(availableWidth);
-			if (pinned !== undefined && pinned.length === numCols) columnWidths = [...pinned];
-			else lock.set(availableWidth, columnWidths);
+		const pinned = lock?.get(availableWidth);
+		let columnWidths: number[];
+		let measuredHeaderTexts: string[] | undefined;
+		let measuredRowTexts: Array<Array<string | undefined>> | undefined;
+
+		if (pinned !== undefined && pinned.length === numCols) {
+			columnWidths = [...pinned];
+		} else {
+			// Measurement renders every closed cell once; the render pass below
+			// reuses those strings. Extension-link keys must not depend on whether
+			// this pass ran (a locked table skips it), so the link ordinal is
+			// rewound afterwards and cells that drew an extension link are rendered
+			// again in final order instead of reused.
+			const ordinalBase = this.#extensionLinkOrdinal;
+			// Calculate natural column widths (what each column needs without constraints)
+			const naturalWidths: number[] = [];
+			const minWordWidths: number[] = [];
+			measuredHeaderTexts = [];
+			for (let i = 0; i < numCols; i++) {
+				const ordinalBefore = this.#extensionLinkOrdinal;
+				const headerText = this.#renderInlineTokens(token.header[i].tokens || [], styleContext);
+				if (this.#extensionLinkOrdinal === ordinalBefore) measuredHeaderTexts[i] = headerText;
+				const headerLineWidths = this.#terminalLineWidths(headerText);
+				naturalWidths[i] = Math.max(...headerLineWidths, 0);
+				minWordWidths[i] = Math.max(1, this.#getLongestWordWidth(headerText, maxUnbrokenWordWidth));
+			}
+			// While streaming, the last row's open cell is still growing (an unclosed
+			// link even shows its whole URL): sizing columns by it would rewrap every
+			// row above it on each frame. Lay that cell out in the measured widths
+			// instead; it counts once a `|` or newline closes it. The row's closed
+			// cells are final and count already. The first data row has no finished
+			// rows to borrow from, so it counts whole.
+			measuredRowTexts = [];
+			for (let rowIndex = 0; rowIndex <= lastRow; rowIndex++) {
+				const row = token.rows[rowIndex];
+				const cachedRow: Array<string | undefined> = [];
+				measuredRowTexts[rowIndex] = cachedRow;
+				for (let i = 0; i < row.length; i++) {
+					if (rowIndex === lastRow && i === openCell) continue;
+					const ordinalBefore = this.#extensionLinkOrdinal;
+					const cellText = this.#renderInlineTokens(row[i].tokens || [], styleContext);
+					if (this.#extensionLinkOrdinal === ordinalBefore) cachedRow[i] = cellText;
+					const cellLineWidths = this.#terminalLineWidths(cellText);
+					naturalWidths[i] = Math.max(naturalWidths[i] || 0, ...cellLineWidths);
+					minWordWidths[i] = Math.max(
+						minWordWidths[i] || 1,
+						this.#getLongestWordWidth(cellText, maxUnbrokenWordWidth),
+					);
+				}
+			}
+			this.#extensionLinkOrdinal = ordinalBase;
+
+			let minColumnWidths = minWordWidths;
+			let minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
+
+			if (minCellsWidth > availableForCells) {
+				// oxlint-disable-next-line unicorn/no-new-array -- column-width allocation
+				minColumnWidths = new Array(numCols).fill(1);
+				const remaining = availableForCells - numCols;
+
+				if (remaining > 0) {
+					const totalWeight = minWordWidths.reduce((total, width) => total + Math.max(0, width - 1), 0);
+					const growth = minWordWidths.map(width => {
+						const weight = Math.max(0, width - 1);
+						return totalWeight > 0 ? Math.floor((weight / totalWeight) * remaining) : 0;
+					});
+
+					for (let i = 0; i < numCols; i++) {
+						minColumnWidths[i] += growth[i] ?? 0;
+					}
+
+					const allocated = growth.reduce((total, width) => total + width, 0);
+					let leftover = remaining - allocated;
+					for (let i = 0; leftover > 0 && i < numCols; i++) {
+						minColumnWidths[i]++;
+						leftover--;
+					}
+				}
+
+				minCellsWidth = minColumnWidths.reduce((a, b) => a + b, 0);
+			}
+
+			// Calculate column widths that fit within available width
+			const totalNaturalWidth = naturalWidths.reduce((a, b) => a + b, 0) + borderOverhead;
+
+			if (totalNaturalWidth <= availableWidth) {
+				// Everything fits naturally
+				columnWidths = naturalWidths.map((width, index) => Math.max(width, minColumnWidths[index]));
+			} else {
+				// Need to shrink columns to fit
+				const totalGrowPotential = naturalWidths.reduce((total, width, index) => {
+					return total + Math.max(0, width - minColumnWidths[index]);
+				}, 0);
+				const extraWidth = Math.max(0, availableForCells - minCellsWidth);
+				columnWidths = minColumnWidths.map((minWidth, index) => {
+					const naturalWidth = naturalWidths[index];
+					const minWidthDelta = Math.max(0, naturalWidth - minWidth);
+					let grow = 0;
+					if (totalGrowPotential > 0) {
+						grow = Math.floor((minWidthDelta / totalGrowPotential) * extraWidth);
+					}
+					return minWidth + grow;
+				});
+
+				// Adjust for rounding errors - distribute remaining space
+				const allocated = columnWidths.reduce((a, b) => a + b, 0);
+				let remaining = availableForCells - allocated;
+				while (remaining > 0) {
+					let grew = false;
+					for (let i = 0; i < numCols && remaining > 0; i++) {
+						if (columnWidths[i] < naturalWidths[i]) {
+							columnWidths[i]++;
+							remaining--;
+							grew = true;
+						}
+					}
+					if (!grew) {
+						break;
+					}
+				}
+			}
+
+			lock?.set(availableWidth, columnWidths);
 		}
 
 		const t = this.#symbols.table;
@@ -5063,10 +5142,11 @@ export class Markdown implements Component {
 		const topBorderCells = columnWidths.map(w => h.repeat(w));
 		lines.push(`${t.topLeft}${h}${topBorderCells.join(`${h}${t.teeDown}${h}`)}${h}${t.topRight}`);
 
-		// Render header with wrapping
+		// Render header with wrapping (reuse measured header text when styleContext matches)
 		const headerStyleContext = this.#theme.tableHeader ? this.#proseFgExemptContext(styleContext) : styleContext;
+		const reuseHeaderTexts = headerStyleContext === styleContext ? measuredHeaderTexts : undefined;
 		const headerCellLines: string[][] = token.header.map((cell, i) => {
-			const text = this.#renderInlineTokens(cell.tokens || [], headerStyleContext);
+			const text = reuseHeaderTexts?.[i] ?? this.#renderInlineTokens(cell.tokens || [], headerStyleContext);
 			return this.#wrapCellText(text, columnWidths[i]);
 		});
 		const headerLineCount = Math.max(...headerCellLines.map(c => c.length));
@@ -5085,11 +5165,12 @@ export class Markdown implements Component {
 		const separatorLine = `${t.teeRight}${h}${separatorCells.join(`${h}${t.cross}${h}`)}${h}${t.teeLeft}`;
 		lines.push(separatorLine);
 
-		// Render rows with wrapping
+		// Render rows with wrapping (reuse measured inline cell text from width pass)
 		for (let rowIndex = 0; rowIndex < token.rows.length; rowIndex++) {
 			const row = token.rows[rowIndex];
+			const cachedRow = measuredRowTexts?.[rowIndex];
 			const rowCellLines: string[][] = row.map((cell, i) => {
-				const text = this.#renderInlineTokens(cell.tokens || [], styleContext);
+				const text = cachedRow?.[i] ?? this.#renderInlineTokens(cell.tokens || [], styleContext);
 				return this.#wrapCellText(text, columnWidths[i]);
 			});
 			let rowLineCount = Math.max(...rowCellLines.map(c => c.length));

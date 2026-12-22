@@ -1,6 +1,6 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { IrcBus, ircRelayRoot } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -20,40 +20,15 @@ export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
 	return canSpawnAtDepth(maxDepth, taskDepth);
 }
 
-export function formatIncoming(msg: IrcMessage): string {
-	const replyTag = msg.replyTo ? ` (reply to ${msg.replyTo})` : "";
-	const progressTag = msg.progress ? " (progress; reply follows)" : "";
-	return `[${msg.id}] ${msg.from}${replyTag}${progressTag}: ${msg.body}`;
-}
-
-/** Takes every message buffered in `senderId`'s session inbox before automatic injection; with `ifAny`, none unless one satisfies it. */
-export function drainPendingInbox(
-	registry: AgentRegistryApi,
-	senderId: string,
-	ifAny?: (msg: IrcMessage) => boolean,
-): IrcMessage[] {
-	const session = registry.get(senderId)?.session;
-	return typeof session?.drainPendingIrcInboxMessages === "function"
-		? session.drainPendingIrcInboxMessages(senderId, ifAny ? { ifAny } : undefined)
-		: [];
-}
-
-/** `wait` result carrying the consumed messages, oldest first. */
-export function messageResult(senderId: string, waited: IrcMessage[]): AgentToolResult<CoordinationDetails> {
-	return {
-		content: [{ type: "text", text: waited.map(formatIncoming).join("\n\n") }],
-		details: { op: "wait", from: senderId, waited },
-	};
-}
-
-/** Send a direct message or broadcast, optionally as a reply to message `replyTo`; delivery never waits for a reply. */
+/** Send a direct message or, from a top-level agent only, a broadcast, optionally as a reply to message `replyTo`; delivery never waits for a reply. */
 export async function executeSend(
 	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
-	params: { to: string; message: string; replyTo?: string; progress?: boolean },
+	params: { to: string; message: string; replyTo?: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
 	const to = params.to.trim();
 	const message = params.message;
+	const replyTo = params.replyTo?.trim() ? params.replyTo : undefined;
 	if (!to) return coordinationErrorResult("A recipient is required.", { op: "send", from: senderId });
 	if (!message.trim())
 		return coordinationErrorResult("A non-empty message is required.", { op: "send", from: senderId });
@@ -61,17 +36,23 @@ export async function executeSend(
 		return coordinationErrorResult("Cannot send a message to yourself.", { op: "send", from: senderId, to });
 	const isBroadcast = to === "all";
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
-	if (!isBroadcast && sessionFileHint) {
+	if (!isBroadcast && sessionFileHint && !params.remote) {
 		const recipient = registry.get(to);
 		if (!recipient || recipient.status === "parked") await ensurePersistedRoster(registry, sessionFileHint);
 	}
 
-	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
+	const bus = IrcBus.global();
+	const targets = isBroadcast
+		? bus.filterBroadcastTargets(
+				senderId,
+				registry.listVisibleTo(senderId).map(ref => ref.id),
+			)
+		: [to];
 	// A broadcast that reaches the sender's root is shown there directly; the
 	// display-only relay to that root would duplicate it.
 	const relayRootId = ircRelayRoot(registry, senderId)?.id;
 	const suppressRelay = isBroadcast && relayRootId !== undefined && targets.includes(relayRootId);
-	const bus = IrcBus.global();
+	const fanoutId = isBroadcast ? Snowflake.next() : undefined;
 	const receipts = await Promise.all(
 		targets.map(target =>
 			bus.send(
@@ -79,9 +60,10 @@ export async function executeSend(
 					from: senderId,
 					to: target,
 					body: message,
-					replyTo: params.replyTo,
-					...(isBroadcast ? { broadcast: true } : {}),
-					...(params.progress ? { progress: true } : {}),
+					replyTo,
+					localOnly: !params.remote,
+					...(fanoutId ? { broadcast: true, fanoutId } : {}),
+					...(params.progress === true ? { progress: true } : {}),
 				},
 				{ suppressRelay, broadcast: isBroadcast },
 			),

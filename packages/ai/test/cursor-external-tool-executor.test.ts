@@ -4,6 +4,9 @@ import { AuthGatewaySessionStateStore } from "@oh-my-pi/pi-ai/auth-gateway";
 import { encodeStream as encodeAnthropicMessagesStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import { buildGrpcRequest, type CursorOptions, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { encodeStream as encodeChatCompletionsStream } from "@oh-my-pi/pi-ai/providers/openai-chat-server";
+import { streamCursor as streamWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
+import { providerTransportAttemptScope } from "@oh-my-pi/pi-ai/utils/request-receipt";
 import type {
 	AssistantMessage,
 	Message,
@@ -307,7 +310,11 @@ describe("Cursor runs whose tools an external executor owns", () => {
 	});
 
 	it("hands an MCP call to the client and stops the turn for it", async () => {
-		const { assistant, observed } = await runReadTurn({ externalToolExecutor: true });
+		let attempts = 0;
+		const { assistant, observed } = await providerTransportAttemptScope.run(
+			() => attempts++,
+			() => runReadTurn({ externalToolExecutor: true, transport: "http2" }),
+		);
 		// What the client receives over pi-native: plain JSON, no symbol markers.
 		const received = JSON.parse(JSON.stringify(assistant)) as AssistantMessage;
 		const calls = received.content.filter((block): block is ToolCall => block.type === "toolCall");
@@ -317,6 +324,8 @@ describe("Cursor runs whose tools an external executor owns", () => {
 		expect(calls).toEqual([{ type: "toolCall", id: "call-read-1", name: "read", arguments: { path: "calc.py" } }]);
 		// The model wound up after the handoff, but the client still owes the result.
 		expect(received.stopReason).toBe("toolUse");
+		// The initial Run counts, but request-context and tool replies do not.
+		expect(attempts).toBe(1);
 	});
 
 	it("sends the client's result for a handed-off call on the next request", async () => {
@@ -816,6 +825,50 @@ describe("Cursor runs relayed across an external executor's requests", () => {
 			// The turn-end count spans both responses; each reports only its share.
 			expect(handedOff.usage.output + resumed.usage.output).toBe(12);
 			expect(states.size).toBe(0);
+		});
+	});
+
+	it("settles only the remaining turn usage on caller abort after turnEnded", async () => {
+		const cursor = drivenCursor();
+		const states = new Map<string, ProviderSessionState>();
+		const controller = new AbortController();
+		const deadline = AbortSignal.timeout(2_000);
+		await withCursorServer(cursor.serve, async baseUrl => {
+			try {
+				const first = respond(baseUrl, [user], relayOptions(states));
+				const run = await raceWithSignal(cursor.run(0), deadline);
+				await raceWithSignal(
+					run.send(
+						Buffer.concat([
+							interactionFrame({ case: "tokenDelta", value: create(TokenDeltaUpdateSchema, { tokens: 5 }) }),
+							readCall(1),
+							listed(1),
+						]),
+					),
+					deadline,
+				);
+				const handedOff = await raceWithSignal(first, deadline);
+				expect(handedOff.stopReason).toBe("toolUse");
+				expect(handedOff.usage.output).toBe(5);
+				const resumed = streamWithWatchdog(
+					model(baseUrl),
+					{ messages: [user, handedOff, fileResult(1)], tools },
+					relayOptions(states, { signal: controller.signal }),
+				);
+				await raceWithSignal(run.answered(1), deadline);
+				await raceWithSignal(run.send(finished("Fixed.")), deadline);
+				expect(run.cancelled).toBe(false);
+				controller.abort();
+				const result = await raceWithSignal(resumed.result(), deadline);
+				expect(result.stopReason).toBe("aborted");
+				expect(handedOff.usage.output + result.usage.output).toBe(12);
+				expect(result.usage.totalTokens).toBe(7);
+				await raceWithSignal(run.closed, deadline);
+				expect(run.cancelled).toBe(true);
+				expect(cursor.runs).toHaveLength(1);
+			} finally {
+				controller.abort();
+			}
 		});
 	});
 

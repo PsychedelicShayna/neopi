@@ -7,14 +7,31 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { AgentViewSession } from "../session/agent-session-handle";
 import type { SessionManager } from "../session/session-manager";
+
+/** Complete the current argument; earlier arguments belong to `previous`, not to the inserted value. */
+export type ArgumentValueProvider = (
+	prefix: string,
+	runtime: TuiSlashCommandRuntime | undefined,
+	previous: readonly string[],
+) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 
 /** Declarative subcommand definition for commands like /mcp. */
 export interface SubcommandDef {
 	name: string;
 	description: string;
+	provenance?: EntryProvenance;
 	/** Usage hint shown as dim ghost text, e.g. "<name> [--scope project|user]". */
 	usage?: string;
+	/** Positional completion sources in usage order; use `null` for an open-text slot. */
+	arguments?: readonly (ArgumentValueProvider | null)[];
+	/** For non-positional grammar (e.g. repeatable flags), complete the entire tail after this verb. */
+	getArgumentCompletions?: (
+		tail: string,
+		runtime?: TuiSlashCommandRuntime,
+		session?: AgentSession,
+	) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 }
 
 /** Declarative builtin slash command metadata used by autocomplete and help UI. */
@@ -23,18 +40,20 @@ export interface BuiltinSlashCommand {
 	aliases?: string[];
 	/** Accepted aliases revealed by a literal prefix once no visible command name or alias shares it. */
 	hiddenAliases?: string[];
+	/** Optional search spellings, never accepted as aliases. */
+	tags?: readonly string[];
 	description: string;
 	/** Autocomplete type-indicator icon. Defaults to "action" (generic terminal glyph). */
 	icon?: SlashCommandIconName;
 	provenance?: EntryProvenance;
+	getAliasProvenance?: (alias: string) => EntryProvenance | undefined;
 	/** Whether the command consumes text after the command name. */
 	allowArgs?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
 	subcommands?: SubcommandDef[];
 	/**
-	 * The bare command is a complete invocation (`/fork`). Subcommand completion
-	 * then waits for a typed prefix, so Enter on `/name ` submits the bare command
-	 * instead of accepting the first subcommand from the dropdown.
+	 * The bare command is complete (`/fork`). At an empty argument prefix,
+	 * show the verbs but leave Enter on the untouched list to submit the bare command.
 	 */
 	subcommandOptional?: boolean;
 	/** Static inline hint when command takes a simple argument (no subcommands). */
@@ -53,13 +72,13 @@ export interface BuiltinSlashCommand {
 	/** TUI inline hint replacing the declarative `subcommands` hint. */
 	getTuiInlineHint?: (argumentText: string) => string | null;
 	/**
-	 * Argument completion for hosts without a terminal (RPC `get_command_completions`), for commands whose
-	 * names come from settings. It takes precedence over the TUI completer; without it, headless hosts get
+	 * Argument completion for hosts without a terminal (RPC `get_command_completions`).
+	 * It takes precedence over the TUI completer; without it, headless hosts get
 	 * the static completer and, failing that, the declarative `subcommands`.
 	 */
 	getHeadlessCompletions?: (
 		argumentPrefix: string,
-		runtime: { settings: Settings },
+		runtime: { settings: Settings; session?: AgentSession },
 	) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 }
 
@@ -101,15 +120,17 @@ export interface SlashCommandRuntime {
 	cwd: string;
 	/** Cancellation of the host prompt/request, when supported. */
 	signal?: AbortSignal;
+	/** Present only when a builtin was dispatched from a focused subagent composer. */
+	focusedInput?: Pick<SubmittedUserInput, "images">;
 	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
 	output: (text: string) => Promise<void> | void;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/**
 	 * Reload plugin state (caches, skills, slash command registry, project
-	 * registries) and re-emit available commands. Used by `/reload-plugins`,
-	 * `/move`, and `/marketplace`/`/plugins` mutations so the session sees a
-	 * consistent view after plugin or project-scope changes.
+	 * registries) and re-emit available commands. Used by `/reload-plugins`
+	 * and `/marketplace`/`/plugins` mutations so the session sees a consistent
+	 * view after plugin changes. `/move` re-scopes through `rescopeSessionToCwd`.
 	 */
 	reloadPlugins: () => Promise<void>;
 	/**
@@ -178,10 +199,14 @@ export interface SlashCommandRuntime {
  */
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
+	/** Captured target for a TUI handler that explicitly supports a focused agent. */
+	focusedSession?: AgentViewSession;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
 	input?: Pick<SubmittedUserInput, "images" | "imageLinks">;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */
 	draftDetached?: boolean;
+	/** The submitted draft as typed, before input hooks rewrote it; only it can authorize agent mentions. */
+	typedText?: string;
 	/** Submitted with the follow-up key from this conversation position: queue behind the active run
 	 *  rather than interrupt it. */
 	followUp?: ConversationPosition;
@@ -223,6 +248,8 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 				runtime: SlashCommandRuntime,
 		  ) => SlashCommandResult | Promise<SlashCommandResult>)
 		| ((command: ParsedSlashCommand, runtime: SlashCommandRuntime) => void | Promise<void>);
+	/** Override for commands dispatched to the focused subagent's home session. */
+	handleFocused?: SlashCommandSpec["handle"];
 	/**
 	 * TUI-only handler that supersedes `handle` when both are present. Use for
 	 * selectors, wizards, dashboards, and anything else that requires

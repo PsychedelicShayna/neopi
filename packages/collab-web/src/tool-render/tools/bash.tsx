@@ -1,5 +1,7 @@
 /** `bash` — shell command execution: prompt line with env prefix, badges, output tail. */
+import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 import type { ReactNode } from "react";
+import { useTranslation } from "../../lib/i18n";
 import { Badge, Badges, InvalidArg, ResultImages, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
 import { detailsRecord, display, isRecord, normalizeWs, num, resultTextOf, shortenPath, str, truncate } from "../util";
@@ -7,8 +9,8 @@ import { detailsRecord, display, isRecord, normalizeWs, num, resultTextOf, short
 /** Values safe to show unquoted in a `NAME=value` shell prefix. */
 const SHELL_SAFE = /^[\w@%+=:,./-]+$/;
 
-/** Footer appended by the bash tool when long output was spilled to an artifact. */
-const ARTIFACT_NOTICE = /\[raw output: artifact:\/\/([\w-]+)\]/;
+/** Footer appended by the bash tool when long output was spilled; the URL inside is a `local://N.log` spill. */
+const RAW_OUTPUT_NOTICE = /\[raw output: ([^\]\s]+)\]/;
 
 function envPrefix(env: Record<string, unknown>): string {
 	const parts: string[] = [];
@@ -38,6 +40,7 @@ function Summary({ args, result }: ToolRenderProps): ReactNode {
 }
 
 function Body({ args, result }: ToolRenderProps): ReactNode {
+	const t = useTranslation();
 	const command = args.command === undefined ? "…" : str(args.command);
 	const prefix = isRecord(args.env) ? envPrefix(args.env) : "";
 	const cwd = str(args.cwd);
@@ -50,17 +53,23 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	const timeoutSeconds = num(args.timeout) ?? num(details?.timeoutSeconds);
 	const requestedTimeoutSeconds = num(details?.requestedTimeoutSeconds);
 	const job = asyncDetailsOf(details);
-	const artifactId = ARTIFACT_NOTICE.exec(resultTextOf(result))?.[1] ?? null;
+	const noticeUrl = RAW_OUTPUT_NOTICE.exec(resultTextOf(result))?.[1];
+	const spillId = noticeUrl === undefined ? undefined : parseSpillUrl(noticeUrl);
 
 	const stats: string[] = [];
 	if (wallTimeMs !== null) {
-		stats.push(wallTimeMs < 1000 ? `wall ${Math.round(wallTimeMs)}ms` : `wall ${(wallTimeMs / 1000).toFixed(1)}s`);
+		const elapsed = wallTimeMs < 1000 ? `${Math.round(wallTimeMs)}ms` : `${(wallTimeMs / 1000).toFixed(1)}s`;
+		stats.push(t("guesttools.bash.wall", "wall {elapsed}", { elapsed }));
 	}
 	if (requestedTimeoutSeconds !== null && requestedTimeoutSeconds !== timeoutSeconds) {
-		stats.push(`requested timeout ${requestedTimeoutSeconds}s clamped`);
+		stats.push(
+			t("guesttools.bash.timeout_clamped", "requested timeout {timeout}s clamped", {
+				timeout: requestedTimeoutSeconds,
+			}),
+		);
 	}
-	if (job?.jobId) stats.push(`job ${job.jobId}`);
-	if (artifactId) stats.push(`artifact ${artifactId}`);
+	if (job?.jobId) stats.push(t("guesttools.job.named", "job {id}", { id: job.jobId }));
+	if (spillId !== undefined) stats.push(spillUrl(spillId));
 
 	return (
 		<>
@@ -79,7 +88,9 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					!job && args.async === true && <Badge tone="accent">async</Badge>,
 					head !== null && <Badge>head={head}</Badge>,
 					tail !== null && <Badge>tail={tail}</Badge>,
-					exitCode !== null && <Badge tone="err">exit {exitCode}</Badge>,
+					exitCode !== null && (
+						<Badge tone="err">{t("guesttools.exit_code", "exit {code}", { code: exitCode })}</Badge>
+					),
 					job && (
 						<Badge tone={job.state === "failed" ? "err" : job.state === "running" ? "accent" : "ok"}>
 							async {job.state}

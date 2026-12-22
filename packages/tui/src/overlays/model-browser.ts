@@ -1,3 +1,4 @@
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 /**
  * Frameless, reusable model browser: a fuzzy search row, a windowed model
@@ -10,20 +11,21 @@ import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/prov
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
 	getModelPricingStatus,
+	hasSpeechUnitCost,
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
 import { modelKind, type ModelKind, type ModelPricingStatus } from "@oh-my-pi/pi-catalog/types";
 import type { Component } from "../tui";
-import { FuzzyCorpus, fuzzyRank } from "../fuzzy";
+import { FuzzyCorpus, FuzzyQuery, FuzzyText, fuzzyRank } from "../fuzzy";
 import { compileMenuRegex } from "../menu-search";
 import { ScrollView } from "../components/scroll-view";
+import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 import type { SgrMouseEvent } from "../mouse";
-import { replaceTabs, truncateToWidth, visibleWidth } from "../utils";
+import { replaceTabs, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	AUTO_THINKING,
@@ -56,6 +58,7 @@ import { pickerFuzzyHits } from "../native/picker";
 import type { NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { sameItems } from "../native/memo";
 import { plainText } from "../native/spans";
+import { type MeasuredPerf, ModelPerformanceLookup } from "./model-performance";
 
 /** Canonical display ordering of built-in model roles. */
 export type ModelRole =
@@ -75,7 +78,6 @@ export type ModelRole =
 	| "chronicler"
 	| "chronicler-summary"
 	| "chronicler-recall"
-	| "classifier"
 	| "effort"
 	| "prose"
 	| "issues"
@@ -103,7 +105,6 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"chronicler",
 	"chronicler-summary",
 	"chronicler-recall",
-	"classifier",
 	"effort",
 	"prose",
 	"issues",
@@ -132,7 +133,6 @@ export const CHAT_MODEL_ROLE_IDS: ModelRole[] = [
 	"chronicler",
 	"chronicler-summary",
 	"chronicler-recall",
-	"classifier",
 	"effort",
 	"prose",
 	"issues",
@@ -172,7 +172,7 @@ export interface ResolvedModelRoleValue {
 	warning?: string;
 }
 
-/** Where auto-compaction triggers for one model, as the model hub's preview shows it (edited from the Roles view). */
+/** Where auto-compaction triggers, as shown in the model row's preview. */
 export interface ModelCompactionPoint {
 	/** Context tokens that trigger auto-compaction; undefined when auto-compaction is off or the window is unknown. */
 	tokens: number | undefined;
@@ -184,6 +184,17 @@ export interface ModelCompactionPoint {
 	draft?: string;
 	/** Configured per-model limit, independent of temporary overrides or whether it is enabled. */
 	limit?: string;
+}
+
+/** Informational picker annotation. It never disables selection. */
+export interface ModelAvailability {
+	readonly source: "catalog" | "credential" | "observed";
+	readonly reason: string;
+}
+
+/** Replace the snapshot when its evidence changes. */
+export interface ModelAvailabilitySnapshot {
+	availabilityFor(model: Model): ModelAvailability | undefined;
 }
 
 /** Host-provided preferences and model-role resolution for the browser. */
@@ -211,6 +222,7 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
 	/** Resolved maintenance budget; the catalog capability stays available in the preview. */
 	effectiveContextWindowFor?(model: Model): number;
+	readonly modelAvailability?: ModelAvailabilitySnapshot;
 }
 
 /** Read-only catalog surface consumed by model browsers. */
@@ -228,6 +240,7 @@ export interface ModelBrowserItem {
 	selector: string;
 	/** Optional foreground color for the row label. */
 	labelColor?: ThemeColor;
+	discovery?: { timestamp: number; date: string; color: ThemeColor; unavailable: boolean };
 }
 
 /** Resolved role assignment as displayed by the browser and the hub. */
@@ -382,69 +395,68 @@ export interface SortModelItemsOptions {
 	skipRoleRank?: boolean;
 }
 
+interface DecoratedModelItem {
+	item: ModelBrowserItem;
+	rank: number;
+	mru: number;
+	priority: number;
+	version: number;
+	isLatest: boolean;
+	date: string;
+	hasRecency: boolean;
+}
+
+const MODEL_DATE_RE = /-(\d{8})$/;
+const MODEL_LATEST_RE = /-latest$/;
+
+function decorateModelItems(
+	items: ReadonlyArray<ModelBrowserItem>,
+	options: SortModelItemsOptions,
+): DecoratedModelItem[] {
+	const { roles = {}, mruOrder = [], skipRoleRank = false } = options;
+	const mruIndex = new Map<string, number>();
+	for (let i = 0; i < mruOrder.length; i++) mruIndex.set(mruOrder[i]!, i);
+	return items.map(item => {
+		const isLatest = MODEL_LATEST_RE.test(item.id);
+		const date = item.id.match(MODEL_DATE_RE)?.[1] ?? "";
+		return {
+			item,
+			rank: skipRoleRank ? 0 : computeModelRank(item.model, roles),
+			mru: mruIndex.get(item.selector) ?? Number.MAX_SAFE_INTEGER,
+			priority: item.model.priority ?? Number.MAX_SAFE_INTEGER,
+			version: extractVersionNumber(item.id),
+			isLatest,
+			date,
+			hasRecency: isLatest || date !== "",
+		};
+	});
+}
+
+function compareDecoratedModelItems(a: DecoratedModelItem, b: DecoratedModelItem): number {
+	if (a.rank !== b.rank) return a.rank - b.rank;
+	if (a.mru !== b.mru) return a.mru - b.mru;
+	const providerCmp = a.item.provider.localeCompare(b.item.provider);
+	if (providerCmp !== 0) return providerCmp;
+	if (a.priority !== b.priority) return a.priority - b.priority;
+	if (a.version !== b.version) return b.version - a.version;
+	if (a.hasRecency !== b.hasRecency) return a.hasRecency ? -1 : 1;
+	if (!a.hasRecency) return a.item.id.localeCompare(b.item.id);
+	if (a.isLatest !== b.isLatest) return a.isLatest ? -1 : 1;
+	if (a.date && b.date) return b.date.localeCompare(a.date);
+	return a.item.id.localeCompare(b.item.id);
+}
+
 /**
  * Order models for display: role-assigned first, then most-recently-used,
  * then per provider by priority, version, and recency.
  */
 export function sortModelItems(items: ModelBrowserItem[], options: SortModelItemsOptions = {}): void {
-	items.sort(modelItemComparator(options));
-}
-
-function modelItemComparator(options: SortModelItemsOptions): (a: ModelBrowserItem, b: ModelBrowserItem) => number {
-	const { roles = {}, mruOrder = [], skipRoleRank = false } = options;
-	const mruIndex = new Map(mruOrder.map((key, i) => [key, i]));
-
-	const dateRe = /-(\d{8})$/;
-	const latestRe = /-latest$/;
-
-	return (a, b) => {
-		if (!skipRoleRank) {
-			const aRank = computeModelRank(a.model, roles);
-			const bRank = computeModelRank(b.model, roles);
-			if (aRank !== bRank) return aRank - bRank;
-		}
-
-		// Then MRU order (models in mruIndex come before those not in it)
-		const aMru = mruIndex.get(a.selector) ?? Number.MAX_SAFE_INTEGER;
-		const bMru = mruIndex.get(b.selector) ?? Number.MAX_SAFE_INTEGER;
-		if (aMru !== bMru) return aMru - bMru;
-
-		// By provider, then recency within provider
-		const providerCmp = a.provider.localeCompare(b.provider);
-		if (providerCmp !== 0) return providerCmp;
-
-		// Priority field (lower = better, e.g. Codex priority values)
-		const aPri = a.model.priority ?? Number.MAX_SAFE_INTEGER;
-		const bPri = b.model.priority ?? Number.MAX_SAFE_INTEGER;
-		if (aPri !== bPri) return aPri - bPri;
-
-		// Version number descending (higher version = better model)
-		const aVer = extractVersionNumber(a.id);
-		const bVer = extractVersionNumber(b.id);
-		if (aVer !== bVer) return bVer - aVer;
-
-		const aIsLatest = latestRe.test(a.id);
-		const bIsLatest = latestRe.test(b.id);
-		const aDate = a.id.match(dateRe)?.[1] ?? "";
-		const bDate = b.id.match(dateRe)?.[1] ?? "";
-
-		// Models with recency info come before those without
-		const aHasRecency = aIsLatest || aDate !== "";
-		const bHasRecency = bIsLatest || bDate !== "";
-		if (aHasRecency !== bHasRecency) return aHasRecency ? -1 : 1;
-
-		// If neither has recency info, fall back to alphabetical
-		if (!aHasRecency) return a.id.localeCompare(b.id);
-
-		// -latest always sorts first within recency group
-		if (aIsLatest !== bIsLatest) return aIsLatest ? -1 : 1;
-
-		// Both have dates — descending (newest first)
-		if (aDate && bDate) return bDate.localeCompare(aDate);
-
-		// Both -latest — alphabetical (a fixed -1 here made the order depend on input order)
-		return a.id.localeCompare(b.id);
-	};
+	if (items.length <= 1) return;
+	const decorated = decorateModelItems(items, options);
+	decorated.sort(compareDecoratedModelItems);
+	for (let i = 0; i < decorated.length; i++) {
+		items[i] = decorated[i]!.item;
+	}
 }
 
 /** Picker candidates and ordering inputs shared with composer model mentions. */
@@ -453,6 +465,8 @@ export interface SessionModelScope {
 	roles: RoleAssignments;
 	mruOrder: ReadonlyArray<string>;
 	error: string | undefined;
+	/** Whether the registry knows of chat models, even when none are selectable. */
+	hasChatCatalog: boolean;
 }
 
 /** Catalog inputs a {@link SessionModelScope} is derived from. */
@@ -495,7 +509,14 @@ function readSessionModelScopeInputs(
 		roleModels = [];
 	}
 	const models = roleModels.filter(model => modelKind(model) === "chat");
-	return { models, allModels: registry.getAll("all"), roleModels, error };
+	let allModels: ReadonlyArray<Model>;
+	try {
+		allModels = registry.getAll("all");
+	} catch (cause) {
+		error ??= cause instanceof Error ? cause.message : String(cause);
+		allModels = roleModels;
+	}
+	return { models, allModels, roleModels, error };
 }
 
 function scopeFromInputs(settings: ModelBrowserSource, inputs: SessionModelScopeInputs): SessionModelScope {
@@ -503,7 +524,13 @@ function scopeFromInputs(settings: ModelBrowserSource, inputs: SessionModelScope
 	const mruOrder = settings.mruOrder;
 	const items = buildBrowserItems(inputs.models);
 	sortModelItems(items, { roles, mruOrder });
-	return { items, roles, mruOrder, error: inputs.error };
+	return {
+		items,
+		roles,
+		mruOrder,
+		error: inputs.error,
+		hasChatCatalog: items.length > 0 || inputs.allModels.some(model => modelKind(model) === "chat"),
+	};
 }
 
 /** Build the session picker's current scope without creating an interactive browser. */
@@ -644,6 +671,43 @@ function compactModelSearchText(value: string): string {
 	return value.toLowerCase().replace(/[^\p{Letter}\p{Mark}\p{Number}]+/gu, "");
 }
 
+/**
+ * A `provider/model` search: the text before the first `/` prefixes a
+ * provider id, the rest searches that provider's model ids.
+ */
+interface ProviderScopedQuery {
+	/** Typed provider prefix (trimmed, as typed). */
+	provider: string;
+	/** {@link provider} lowercased without punctuation, compared against compact provider ids. */
+	providerKey: string;
+	/** Model query after the slash; blank lists every model of the matched providers. */
+	model: string;
+}
+
+/** Split a `provider/model` query; undefined when the text before the first `/` is blank or spans words. */
+function parseProviderScopedQuery(query: string): ProviderScopedQuery | undefined {
+	const trimmed = query.trim();
+	const slash = trimmed.indexOf("/");
+	if (slash <= 0) return undefined;
+	const provider = trimmed.slice(0, slash);
+	const providerKey = compactModelSearchText(provider);
+	if (/\s/.test(provider) || !providerKey) return undefined;
+	return { provider, providerKey, model: trimmed.slice(slash + 1) };
+}
+
+/** Provider rank under a scoped query: an exact provider, then a provider prefix, then rows outside the scope. */
+const enum ProviderScope {
+	Exact = 0,
+	Prefix = 1,
+	None = 2,
+}
+
+/** How `compactProvider` relates to the compact typed provider prefix. */
+function providerScope(compactPrefix: string, compactProvider: string): ProviderScope {
+	if (compactProvider === compactPrefix) return ProviderScope.Exact;
+	return compactProvider.startsWith(compactPrefix) ? ProviderScope.Prefix : ProviderScope.None;
+}
+
 /** Exact id/selector → contiguous literal → fuzzy-only, against precomputed compact forms. */
 function modelSearchTier(query: string, id: string, selector: string): number {
 	if (!query) return 2;
@@ -663,6 +727,7 @@ export interface ModelRankOptions {
 interface ModelRankKeys {
 	compactId: string;
 	compactSelector: string;
+	compactProvider: string;
 	modelAffinity: number;
 	providerAffinity: number;
 	/** Position class in the MRU/version order; comparator-equal items share it. */
@@ -680,20 +745,28 @@ export class ModelItemRanker {
 	readonly options: ModelRankOptions;
 	readonly #corpus: FuzzyCorpus<ModelBrowserItem>;
 	readonly #keys = new Map<ModelBrowserItem, ModelRankKeys>();
+	/** Id-only haystacks for provider-scoped queries, built on first use per item. */
+	readonly #idTexts = new Map<ModelBrowserItem, FuzzyText>();
 
 	constructor(items: ReadonlyArray<ModelBrowserItem>, options: ModelRankOptions) {
 		this.items = items;
 		this.options = options;
 		this.#corpus = new FuzzyCorpus(items, modelSearchText);
-		const compare = modelItemComparator({ roles: options.roles, mruOrder: options.mruOrder, skipRoleRank: true });
-		const ordered = [...items].sort(compare);
+		const ordered = decorateModelItems(items, {
+			roles: options.roles,
+			mruOrder: options.mruOrder,
+			skipRoleRank: true,
+		});
+		ordered.sort(compareDecoratedModelItems);
 		let group = 0;
 		for (let i = 0; i < ordered.length; i++) {
-			const item = ordered[i]!;
-			if (i > 0 && compare(ordered[i - 1]!, item) !== 0) group++;
+			const entry = ordered[i]!;
+			const item = entry.item;
+			if (i > 0 && compareDecoratedModelItems(ordered[i - 1]!, entry) !== 0) group++;
 			this.#keys.set(item, {
 				compactId: compactModelSearchText(item.id),
 				compactSelector: compactModelSearchText(item.selector),
+				compactProvider: compactModelSearchText(item.provider),
 				modelAffinity: options.affinity.models.get(item.selector.toLowerCase()) ?? Number.MAX_SAFE_INTEGER,
 				providerAffinity: options.affinity.providers.get(item.provider.toLowerCase()) ?? Number.MAX_SAFE_INTEGER,
 				orderGroup: group,
@@ -701,36 +774,76 @@ export class ModelItemRanker {
 		}
 	}
 
-	/** Rank by text relevance, user affinity, and MRU/version order. */
+	/**
+	 * Rank by text relevance, user affinity, and MRU/version order. A
+	 * `provider/model` query ({@link parseProviderScopedQuery}) lists the
+	 * prefixed providers' models first, matched on the model part alone; the
+	 * whole-text matches follow, so a model id that itself contains `/` stays
+	 * reachable.
+	 */
 	rank(query: string): ModelBrowserItem[] {
 		if (!query.trim()) return [...this.items];
+		const rows = new Map<ModelBrowserItem, RankRow>();
+		const scoped = parseProviderScopedQuery(query);
+		if (scoped) this.#rankScoped(scoped, rows);
 		const pattern = compileMenuRegex(query);
 		if (pattern) return this.items.filter(item => !!pattern.regex && modelMatchesRegex(item, pattern.regex));
 		const queryKey = compactModelSearchText(query);
-		// Exact and contiguous matches stay ahead of fuzzy-only candidates; affinity
-		// breaks ties before fuzzy quality and the normal MRU/version ordering, and
-		// fuzzy order settles items that ordering cannot tell apart.
-		const rows = this.#corpus.rank(query).map((result, fuzzyIndex) => {
-			const keys = this.#keys.get(result.item)!;
-			return {
-				item: result.item,
-				keys,
-				tier: modelSearchTier(queryKey, keys.compactId, keys.compactSelector),
-				bucket: Math.round(result.score / 10),
-				fuzzyIndex,
-			};
-		});
-		rows.sort(
-			(a, b) =>
-				a.tier - b.tier ||
-				a.keys.modelAffinity - b.keys.modelAffinity ||
-				a.keys.providerAffinity - b.keys.providerAffinity ||
-				a.bucket - b.bucket ||
-				a.keys.orderGroup - b.keys.orderGroup ||
-				a.fuzzyIndex - b.fuzzyIndex,
-		);
-		return rows.map(row => row.item);
+		for (const { item, score } of this.#corpus.rank(query)) {
+			if (rows.has(item)) continue;
+			const keys = this.#keys.get(item)!;
+			const tier = modelSearchTier(queryKey, keys.compactId, keys.compactSelector);
+			rows.set(item, { item, keys, scope: ProviderScope.None, tier, score });
+		}
+		// Scope, then exact and contiguous matches stay ahead of fuzzy-only candidates;
+		// affinity breaks ties before fuzzy quality and the normal MRU/version ordering,
+		// and fuzzy score settles items that ordering cannot tell apart.
+		return [...rows.values()]
+			.sort(
+				(a, b) =>
+					a.scope - b.scope ||
+					a.tier - b.tier ||
+					a.keys.modelAffinity - b.keys.modelAffinity ||
+					a.keys.providerAffinity - b.keys.providerAffinity ||
+					Math.round(a.score / 10) - Math.round(b.score / 10) ||
+					a.keys.orderGroup - b.keys.orderGroup ||
+					a.score - b.score,
+			)
+			.map(row => row.item);
 	}
+
+	/** Add a row for every model of a prefixed provider whose id matches the model part. */
+	#rankScoped(scoped: ProviderScopedQuery, rows: Map<ModelBrowserItem, RankRow>): void {
+		const modelKey = compactModelSearchText(scoped.model);
+		const modelQuery = modelKey ? new FuzzyQuery(scoped.model) : undefined;
+		for (const item of this.items) {
+			const keys = this.#keys.get(item)!;
+			const scope = providerScope(scoped.providerKey, keys.compactProvider);
+			if (scope === ProviderScope.None) continue;
+			let score = 0;
+			if (modelQuery) {
+				let text = this.#idTexts.get(item);
+				if (!text) {
+					text = new FuzzyText(modelIdSearchText(item));
+					this.#idTexts.set(item, text);
+				}
+				const match = text.match(modelQuery);
+				if (!match.matches) continue;
+				score = match.score;
+			}
+			rows.set(item, { item, keys, scope, tier: modelSearchTier(modelKey, keys.compactId, keys.compactId), score });
+		}
+	}
+}
+
+/** One candidate's sort keys for a single {@link ModelItemRanker.rank} call. */
+interface RankRow {
+	item: ModelBrowserItem;
+	keys: ModelRankKeys;
+	scope: ProviderScope;
+	tier: number;
+	/** Fuzzy score; lower is better. */
+	score: number;
 }
 
 /** Rank picker and mention candidates by text relevance, user affinity, and MRU/version order. */
@@ -794,9 +907,21 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return declared === "free";
+	if (hasSpeechUnitCost(model.cost)) return false;
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	const credits = getFactoryDroidCreditRate(model)?.rate;
 	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
+}
+
+/** Speech rates in their billed units (`$0.21/h`, `$15/Mchar`, `$0.70/h out`), or `undefined` when token-priced. */
+function formatSpeechCost(model: Model): string | undefined {
+	if (!hasSpeechUnitCost(model.cost)) return undefined;
+	const speech = model.cost.speech!;
+	const legs: string[] = [];
+	if (speech.audioInputPerHour) legs.push(`$${formatCostLeg(speech.audioInputPerHour)}/h`);
+	if (speech.inputCharactersPerMillion) legs.push(`$${formatCostLeg(speech.inputCharactersPerMillion)}/Mchar`);
+	if (speech.audioOutputPerHour) legs.push(`$${formatCostLeg(speech.audioOutputPerHour)}/h out`);
+	return legs.join(" ");
 }
 
 /** One per-million price leg: `3`, `0.25`, `12.5`; `?` when unknown. */
@@ -812,7 +937,12 @@ function formatCostLeg(n: number): string {
 /** `2× from 2026-11-22` when a dated Factory Droid credit card changes the rate in force now; undefined otherwise. */
 function nextCreditRateNote(model: Model): string | undefined {
 	const next = getFactoryDroidCreditRate(model)?.next;
-	return next ? `${formatCostLeg(next.rate)}× from ${new Date(next.at).toISOString().slice(0, 10)}` : undefined;
+	return next
+		? t("overlaysModel.browser.price.creditChange", {
+				rate: formatCostLeg(next.rate),
+				date: new Date(next.at).toISOString().slice(0, 10),
+			})
+		: undefined;
 }
 
 /**
@@ -830,17 +960,47 @@ function withCreditBadge(model: Model, price: string): string {
 }
 
 const PRICING_STATUS_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: string; detail: string }> = {
-	free: { short: "free", detail: "free" },
-	included: { short: "included", detail: "included" },
-	variable: { short: "varies", detail: "price varies" },
-	unknown: { short: "unknown", detail: "pricing unknown" },
+	free: {
+		get short() {
+			return t("overlaysModel.browser.price.free");
+		},
+		get detail() {
+			return t("overlaysModel.browser.price.free");
+		},
+	},
+	included: {
+		get short() {
+			return t("overlaysModel.browser.price.included");
+		},
+		get detail() {
+			return t("overlaysModel.browser.price.included");
+		},
+	},
+	variable: {
+		get short() {
+			return t("overlaysModel.browser.price.varies");
+		},
+		get detail() {
+			return t("overlaysModel.browser.price.variesDetail");
+		},
+	},
+	unknown: {
+		get short() {
+			return t("overlaysModel.browser.price.unknown");
+		},
+		get detail() {
+			return t("overlaysModel.browser.price.unknownDetail");
+		},
+	},
 };
 
 /** `$in/out` per-million cost pair with any credit badge; `free` when nothing is charged; a declared pricing state otherwise. */
 function formatCostPair(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].short;
-	if (isFreeModel(model)) return "free";
+	const speech = formatSpeechCost(model);
+	if (speech !== undefined) return speech;
+	if (isFreeModel(model)) return t("overlaysModel.browser.price.free");
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}/${formatCostLeg(cost.output)}`);
 }
@@ -848,22 +1008,44 @@ function formatCostPair(model: Model): string {
 /** Detail-pane price fact: `$3/15 per M`, or the declared pricing state in words. */
 function formatCostDetail(model: Model): string {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined ? PRICING_STATUS_LABELS[declared].detail : `${formatCostPair(model)} per M`;
+	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].detail;
+	return formatSpeechCost(model) ?? t("overlaysModel.browser.price.perMillion", { price: formatCostPair(model) });
 }
 
 /** Fact columns of a model picker (Stencil `NATIVE_REDESIGN.md` §4.7); the lowest priority hides first. */
 export const MODEL_PICKER_COLUMNS: readonly TspPickerColumn[] = [
-	{ id: "int", head: "Int", format: "num", priority: 1 },
-	{ id: "speed", head: "t/s", format: "num", priority: 2 },
-	{ id: "ctx", head: "Ctx", format: "num", priority: 4 },
-	{ id: "price", head: "$/M", format: "price", priority: 3 },
+	{ id: "int", head: "Int", format: "num", priority: 4 },
+	{ id: "speed", head: "t/s", format: "num", priority: 3 },
+	{
+		id: "ctx",
+		get head() {
+			return t("overlaysModel.browser.column.context");
+		},
+		format: "num",
+		priority: 1,
+	},
+	{ id: "price", head: "$/M", format: "price", priority: 2 },
+];
+
+export const NEW_MODEL_PICKER_COLUMNS: readonly TspPickerColumn[] = [
+	...MODEL_PICKER_COLUMNS,
+	{
+		id: "discovered",
+		get head() {
+			return t("overlaysModel.browser.column.discovered");
+		},
+		format: "dim",
+		priority: 5,
+	},
 ];
 
 /** `$3·15` price fact of a picker row; `free` at zero cost; a declared pricing state otherwise. */
 function pickerPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].short;
-	if (isFreeModel(model)) return "free";
+	const speech = formatSpeechCost(model);
+	if (speech !== undefined) return speech;
+	if (isFreeModel(model)) return t("overlaysModel.browser.price.free");
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}·${formatCostLeg(cost.output)}`);
 }
@@ -873,8 +1055,11 @@ function previewPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_STATUS_LABELS[declared].detail;
 	const cost = getEffectiveTokenCost(model.cost);
-	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
-	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
+	const parts = [
+		t("overlaysModel.browser.price.in", { price: formatCostLeg(cost.input) }),
+		t("overlaysModel.browser.price.out", { price: formatCostLeg(cost.output) }),
+	];
+	if (cost.cacheRead > 0) parts.push(t("overlaysModel.browser.price.cache", { price: formatCostLeg(cost.cacheRead) }));
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
 	return note ? `${priced} (${note})` : priced;
@@ -909,9 +1094,13 @@ export function thinkingDotToken(level: ConfiguredThinkingLevel): string | undef
  * caches match indices keyed on this string and stops admitting new entries
  * past its cap, so a query-dependent haystack would thrash that cache.
  */
-export function modelSearchText({ provider, id, model }: ModelBrowserItem): string {
-	const base = `${provider}/${id}`;
-	return isFreeModel(model) ? `${base} free` : base;
+export function modelSearchText(item: ModelBrowserItem): string {
+	return `${item.provider}/${modelIdSearchText(item)}`;
+}
+
+/** {@link modelSearchText} without the provider: what the model part of a `provider/model` query searches. */
+function modelIdSearchText({ id, model }: ModelBrowserItem): string {
+	return isFreeModel(model) ? `${id} free` : id;
 }
 
 /** Regex anchors apply to either the model id or the full searchable selector. */
@@ -982,7 +1171,7 @@ export interface ModelPickerCatalogue {
 	readonly itemsDel?: readonly string[];
 }
 
-/** The search, fact-column and row props every model `picker` sheet sends ({@link ModelBrowser.pickerRows}). */
+/** Search, status, fact-column and row props for a model `picker` sheet ({@link ModelBrowser.pickerRows}). */
 export type ModelPickerRows = Pick<
 	TspPickerProps,
 	| "query"
@@ -996,6 +1185,9 @@ export type ModelPickerRows = Pick<
 	| "selected"
 	| "current"
 	| "total"
+	| "state"
+	| "message"
+	| "empty"
 >;
 
 /** How {@link ModelBrowser.pickerOrder} heads its rows. */
@@ -1014,8 +1206,10 @@ export interface ModelBrowserOptions {
 	currentContextTokens?: number;
 	/** When true, over-context rows render grayed; picking one compacts first (session-switch mode). */
 	markOverContext?: boolean;
-	/** Host-provided empty-state text (e.g. provider discovery status). */
+	/** Host copy for a genuinely empty scope, never for filtered-out models. */
 	emptyText?: () => string | undefined;
+	listSource?: () => ListSourceState | undefined;
+	noMatchesText?: () => string | undefined;
 }
 
 export interface ModelBrowserNavigation {
@@ -1031,6 +1225,7 @@ export interface ModelBrowserNavigation {
 const LIST_ROW_START = 2;
 /** Rendered rows after the list window: blank + two detail rows. */
 const DETAIL_ROWS = 3;
+const NO_MODEL_ROWS: readonly ModelBrowserItem[] = [];
 /** Row width from which the measured-perf column appears (TPS only). */
 const PERF_TPS_MIN_WIDTH = 76;
 /** Row width from which the perf column also includes TTFT. */
@@ -1053,12 +1248,6 @@ function metaColumnsWidth(widths: readonly number[]): number {
 /** What the per-row perf column shows at the current width. */
 type PerfMode = "off" | "tps" | "full";
 
-/** A measured perf aggregate and, when it came from one, its service tier. */
-interface MeasuredPerf {
-	perf: ModelBrowserPerf;
-	tier?: string;
-}
-
 /** Plain catalog metric cells of one row and their terminal widths, valid for one model and theme. */
 interface MetricCells {
 	model: Model;
@@ -1077,6 +1266,37 @@ interface MetricCells {
  * stays stable across renders.
  */
 export class ModelBrowser implements Component {
+	#availability: ModelAvailabilitySnapshot | undefined;
+	#availabilityReasons = new WeakMap<ModelBrowserItem, string | undefined>();
+	#baseItems: ModelBrowserItem[] = [];
+	/** `#baseItems` with recent/role and availability separators; cleared whenever any of those inputs change. */
+	#separatedBase: ModelBrowserItem[] | undefined;
+
+	#separatedBaseItems(): ModelBrowserItem[] {
+		this.#separatedBase ??= this.#insertSeparator(this.#baseItems);
+		return this.#separatedBase;
+	}
+
+	#syncAvailability(): void {
+		const snapshot = this.#settings.modelAvailability;
+		if (snapshot === this.#availability) return;
+		this.#availability = snapshot;
+		this.#availabilityReasons = new WeakMap();
+		this.#separatedBase = undefined;
+		this.#bumpPickerEpoch();
+		const key = this.#menu.selectedItem?.selector;
+		this.#menu.setItems(this.#separatedBaseItems(), key);
+	}
+
+	#availabilityReason(item: ModelBrowserItem): string | undefined {
+		if (!this.#availability) return undefined;
+		if (!item.provider || item.discovery || this.#isDisabled(item)) return undefined;
+		if (this.#availabilityReasons.has(item)) return this.#availabilityReasons.get(item);
+		const reason = this.#availability?.availabilityFor(item.model)?.reason;
+		const text = reason && formatDescription(reason);
+		this.#availabilityReasons.set(item, text || undefined);
+		return text || undefined;
+	}
 	#settings: ModelBrowserSource;
 	#search = new MenuSearchField();
 	#keys = new MenuKeyReader();
@@ -1090,14 +1310,14 @@ export class ModelBrowser implements Component {
 	});
 	#roles: RoleAssignments = {};
 	#mruOrder: ReadonlyArray<string> = [];
+	/** `#mruOrder` as a set, for {@link #isRecentOrRole}. */
+	#recentSelectors: ReadonlySet<string> = new Set();
+	/** Ids of role-assigned models by provider, for {@link #isRecentOrRole}. */
+	#roleModelIds: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 	#affinity: SearchAffinity = { models: new Map(), providers: new Map() };
 	/** Ranker for the menu's current item array; rebuilt when items or affinity change. */
 	#ranker?: { source: readonly ModelBrowserItem[]; ranker: ModelItemRanker };
-	#perf: ReadonlyMap<string, ModelBrowserPerf> = new Map();
-	/** Fastest tier aggregate per selector in {@link #perf}, built on the first lookup miss. */
-	#perfTiers:
-		| { perf: ReadonlyMap<string, ModelBrowserPerf>; size: number; best: Map<string, MeasuredPerf> }
-		| undefined;
+	#performance = new ModelPerformanceLookup();
 	/** Theme-formatted catalog metric cells per item; rebuilt when the item's model or the theme changes. */
 	#metricCells = new WeakMap<ModelBrowserItem, MetricCells>();
 	/** Earliest dated credit-rate change among models whose rows are memoized; passing it rebuilds them. */
@@ -1107,9 +1327,15 @@ export class ModelBrowser implements Component {
 	#hoveredIndex: number | null = null;
 	#maxVisible = 10;
 	#showProvider: boolean;
+	/** Native rows name the provider before the model id (off where a logo already says it). */
+	#pickerProvider = true;
 	#currentContextTokens: number;
 	#markOverContext: boolean;
 	#emptyText?: () => string | undefined;
+	#listSource?: () => ListSourceState | undefined;
+	#noMatchesText?: () => string | undefined;
+	#filterValue = "";
+	#filterError: string | undefined;
 	/** Keep role-like virtual rows in their host-defined order during search. */
 	#preserveQueryOrder = false;
 	/** First visible list row; panned by the wheel, snapped to the selection on keyboard navigation. */
@@ -1129,7 +1355,7 @@ export class ModelBrowser implements Component {
 	#nativeSearch: NativeNode | undefined;
 	#nativeList: { items: readonly ModelBrowserItem[]; epoch: number; children: NativeChild[] } | undefined;
 	#nativeListNode:
-		| { children: NativeChild[]; selected: string | null; filter: string; empty: string; node: NativeNode }
+		| { children: NativeChild[]; selected: string | null; filter: string; stateKey: string; node: NativeNode }
 		| undefined;
 	#nativeDetail:
 		| { item: ModelBrowserItem | undefined; epoch: number; roles: RoleAssignments; node: NativeNode }
@@ -1140,7 +1366,14 @@ export class ModelBrowser implements Component {
 	/** Picker rows by selector, reused while the model and the roles it holds are unchanged. */
 	#pickerItemCache = new Map<
 		string,
-		{ model: Model; label: string; held: string; epoch: number; value: TspPickerItem }
+		{
+			model: Model;
+			label: string;
+			discovery: ModelBrowserItem["discovery"];
+			held: string;
+			epoch: number;
+			value: TspPickerItem;
+		}
 	>();
 	#pickerItems:
 		| {
@@ -1182,6 +1415,8 @@ export class ModelBrowser implements Component {
 		this.#currentContextTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
 		this.#markOverContext = options.markOverContext ?? false;
 		this.#emptyText = options.emptyText;
+		this.#listSource = options.listSource;
+		this.#noMatchesText = options.noMatchesText;
 		this.#syncAffinity();
 	}
 
@@ -1193,9 +1428,12 @@ export class ModelBrowser implements Component {
 
 	/** Replace the scope's base items; the live query re-applies and selection is pinned by selector. */
 	setItems(items: ModelBrowserItem[]): void {
+		this.#syncAvailability();
+		this.#baseItems = items;
+		this.#separatedBase = undefined;
 		for (const item of items) this.#noteCreditChange(item.model);
-		const selectedKey = this.getSelected()?.selector;
-		this.#menu.setItems(this.#insertSeparator(items), selectedKey);
+		const selectedKey = this.#menu.selectedItem?.selector;
+		this.#menu.setItems(this.#separatedBaseItems(), selectedKey);
 		this.onSelectionChange?.(this.getSelected());
 		if (selectedKey) {
 			this.selectSelector(selectedKey);
@@ -1204,11 +1442,26 @@ export class ModelBrowser implements Component {
 
 	setRoles(roles: RoleAssignments): void {
 		this.#roles = roles;
+		const roleModelIds = new Map<string, Set<string>>();
+		for (const role in roles) {
+			const model = roles[role]?.model;
+			if (!model) continue;
+			let ids = roleModelIds.get(model.provider);
+			if (!ids) {
+				ids = new Set();
+				roleModelIds.set(model.provider, ids);
+			}
+			ids.add(model.id);
+		}
+		this.#roleModelIds = roleModelIds;
+		this.#separatedBase = undefined;
 		this.#syncAffinity();
 	}
 
 	setMruOrder(order: ReadonlyArray<string>): void {
 		this.#mruOrder = order;
+		this.#recentSelectors = new Set(order);
+		this.#separatedBase = undefined;
 		this.#syncAffinity();
 	}
 
@@ -1218,8 +1471,9 @@ export class ModelBrowser implements Component {
 
 	/** Measured TPS/TTFT averages keyed by `provider/id` selector (see AgentStorage.getModelPerf). */
 	setPerfStats(perf: ReadonlyMap<string, ModelBrowserPerf>): void {
-		if (perf !== this.#perf) this.#bumpPickerEpoch();
-		this.#perf = perf;
+		if (perf === this.#performance.samples) return;
+		this.#bumpPickerEpoch();
+		this.#performance = new ModelPerformanceLookup(perf);
 	}
 
 	/** Raw row performance using the same session-tier fallback as the native preview. */
@@ -1236,6 +1490,28 @@ export class ModelBrowser implements Component {
 	setShowProvider(show: boolean): void {
 		if (show !== this.#showProvider) this.#bumpNativeEpoch();
 		this.#showProvider = show;
+	}
+
+	/** Whether native rows' labels lead with `provider/` (search hits follow the label). */
+	setPickerProvider(show: boolean): void {
+		if (show !== this.#pickerProvider) this.#bumpNativeEpoch();
+		this.#pickerProvider = show;
+	}
+
+	/** A native row's tooltip: its provider when the label leaves it out, and its intelligence. */
+	#pickerTitle(item: ModelBrowserItem, int: number | undefined): { title?: string } {
+		const parts = [
+			...(this.#pickerProvider || item.provider === "" ? [] : [item.provider]),
+			...(int !== undefined
+				? [t("overlaysModel.browser.preview.intelligenceTooltip", { score: Math.round(int) })]
+				: []),
+		];
+		return parts.length > 0 ? { title: parts.join(" · ") } : {};
+	}
+
+	/** A native row's label: the model id, after `provider/` unless {@link setPickerProvider} moved it to the tooltip. */
+	#pickerLabel(item: ModelBrowserItem): string {
+		return item.provider === "" || !this.#pickerProvider ? item.id : item.selector;
 	}
 	/** Keep the source order after fuzzy filtering instead of applying model-specific ranking. */
 	setPreserveQueryOrder(preserve: boolean): void {
@@ -1291,7 +1567,7 @@ export class ModelBrowser implements Component {
 			value: this.value,
 			cursor: this.cursor,
 			filterFocused: this.#search.focused,
-			selected: this.getSelected()?.selector,
+			selected: this.#menu.selectedItem?.selector,
 			top: this.#viewport.top ? { ...this.#viewport.top } : undefined,
 		};
 	}
@@ -1316,7 +1592,41 @@ export class ModelBrowser implements Component {
 	}
 
 	getSelected(): ModelBrowserItem | undefined {
-		return this.#menu.selectedItem;
+		return this.#searchError() ? undefined : this.#menu.selectedItem;
+	}
+
+	#searchError(): string | undefined {
+		const value = this.value;
+		if (value !== this.#filterValue) {
+			this.#filterValue = value;
+			this.#filterError = compileMenuRegex(value)?.error;
+		}
+		return this.#filterError;
+	}
+
+	/** One status for the browser's ANSI, native list, and picker presentations. */
+	get listState(): ListState | undefined {
+		const sourceCount = this.#baseItems.length;
+		const filterError = this.#searchError();
+		const visibleCount = this.#menu.visibleItems.length;
+		if (visibleCount > 0 && !filterError) return undefined;
+		const filtered = !!this.query.trim();
+		const source = sourceCount === 0 && !filterError ? this.#listSource?.() : undefined;
+		return resolveListState({
+			sourceCount,
+			visibleCount,
+			filtered,
+			filterError,
+			source,
+			empty:
+				sourceCount === 0 && !source && !filterError
+					? plainText(this.#emptyText?.() ?? "").trim() || t("overlaysModel.browser.empty.noModels")
+					: undefined,
+			noMatches:
+				sourceCount > 0 && filtered
+					? (this.#noMatchesText?.() ?? t("overlaysModel.browser.empty.noMatch"))
+					: undefined,
+		});
 	}
 
 	get visibleCount(): number {
@@ -1371,8 +1681,10 @@ export class ModelBrowser implements Component {
 				query.trim() ? fuzzyRank(base, query, modelSearchText).map(result => result.item) : base,
 			);
 		}
-		// The menu hands back the same array until `setItems`, and roles/MRU replace the
-		// affinity object, so one ranker serves every keystroke of a search.
+		// The menu hands back the same array until `setItems`, a blank query re-seats the
+		// cached separated base, and roles/MRU replace the affinity object, so one ranker
+		// serves every keystroke of a search and survives clearing it. Rank the menu's
+		// own order so regex matches keep the availability sections' order.
 		let cached = this.#ranker;
 		if (cached?.source !== items || cached.ranker.options.affinity !== this.#affinity) {
 			cached = {
@@ -1384,7 +1696,11 @@ export class ModelBrowser implements Component {
 			};
 			this.#ranker = cached;
 		}
-		return this.#insertSeparator(cached.ranker.rank(query));
+		const matches = cached.ranker.rank(query);
+		if (items[0]?.discovery) {
+			return matches.slice().sort((a, b) => b.discovery!.timestamp - a.discovery!.timestamp);
+		}
+		return this.#availability ? matches : this.#insertSeparator(matches);
 	}
 
 	/** True when `item`'s context window is smaller than the live session token count (grayed row; hosts compact before switching). */
@@ -1421,37 +1737,45 @@ export class ModelBrowser implements Component {
 	}
 
 	#isRecentOrRole(item: ModelBrowserItem): boolean {
-		if (this.#mruOrder.includes(item.selector)) return true;
-		for (const role in this.#roles) {
-			const r = this.#roles[role];
-			if (r && modelsAreEqual(r.model, item.model)) return true;
-		}
-		return false;
+		return (
+			this.#recentSelectors.has(item.selector) ||
+			this.#roleModelIds.get(item.model.provider)?.has(item.model.id) === true
+		);
 	}
+
 	#insertSeparator(items: ModelBrowserItem[]): ModelBrowserItem[] {
+		if (items[0]?.discovery) return items;
 		const filtered = items.filter(item => item.id !== "separator");
+		if (this.#availability && filtered[0]?.provider) {
+			const recent: ModelBrowserItem[] = [];
+			const ordinary: ModelBrowserItem[] = [];
+			const restricted: ModelBrowserItem[] = [];
+			for (const item of filtered) {
+				if (this.#isRecentOrRole(item)) recent.push(item);
+				else if (this.#availabilityReason(item)) restricted.push(item);
+				else ordinary.push(item);
+			}
+			const result = recent;
+			if (ordinary.length) {
+				if (result.length) result.push(this.#separator("models", ordinary[0]!));
+				result.push(...ordinary);
+			}
+			if (restricted.length) {
+				if (result.length) result.push(this.#separator("unavailable", restricted[0]!));
+				result.push(...restricted);
+			}
+			return result;
+		}
 		const firstNonRecentIndex = filtered.findIndex(item => !this.#isRecentOrRole(item));
 		if (firstNonRecentIndex > 0 && firstNonRecentIndex < filtered.length) {
-			const separatorItem: ModelBrowserItem = {
-				id: "separator",
-				provider: "",
-				selector: "separator",
-				model: buildModel({
-					id: "separator",
-					name: "separator",
-					api: "ollama-chat",
-					provider: "",
-					baseUrl: "",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 0,
-					maxTokens: 0,
-				}),
-			};
-			return [...filtered.slice(0, firstNonRecentIndex), separatorItem, ...filtered.slice(firstNonRecentIndex)];
+			const separator = this.#separator("models", filtered[firstNonRecentIndex]!);
+			return [...filtered.slice(0, firstNonRecentIndex), separator, ...filtered.slice(firstNonRecentIndex)];
 		}
 		return filtered;
+	}
+
+	#separator(section: string, next: ModelBrowserItem): ModelBrowserItem {
+		return { id: "separator", provider: "", selector: `separator:${section}`, model: next.model };
 	}
 
 	/** Whether the new result list keeps every selectable choice through the previous selection unchanged. */
@@ -1482,11 +1806,10 @@ export class ModelBrowser implements Component {
 		const previousSelected = previousItems[previousSelectedIndex];
 		if (!query.trim()) {
 			// The menu passes items through unfiltered on a blank query, so
-			// re-seat the separator on the fresh base order here.
-			const base = this.#menu.items.filter(item => !this.#isDisabled(item));
+			// re-seat the cached separated base order here without rebuilding the ranker.
 			this.#menu.setQuery("", false);
 			this.#menu.setItems(
-				this.#insertSeparator(base),
+				this.#separatedBaseItems(),
 				selection === "clamp" ? previousSelected?.selector : undefined,
 			);
 		} else if (selection === "reset-changed-prefix") {
@@ -1539,6 +1862,7 @@ export class ModelBrowser implements Component {
 				break;
 			case "confirm":
 			case "toggle": {
+				if (this.#searchError()) return;
 				this.focusFilter(false);
 				const selected = this.getSelected();
 				if (selected && !this.#isDisabled(selected)) this.onActivate?.(selected);
@@ -1560,6 +1884,7 @@ export class ModelBrowser implements Component {
 	 * row (the search row).
 	 */
 	routeMouse(event: SgrMouseEvent, line: number): void {
+		if (this.#searchError()) return;
 		if (event.wheel !== null) {
 			// Wheel pans the window; it never moves the selection and never wraps.
 			this.#layoutWindow();
@@ -1599,42 +1924,9 @@ export class ModelBrowser implements Component {
 		return index;
 	}
 
-	/**
-	 * Measured perf for a row: the tier the host would send, else the standard
-	 * aggregate, else any measured tier (fastest first) so a model only ever run
-	 * on a non-default tier still shows its real speed. `tier` is set whenever
-	 * the numbers come from a tier aggregate, for the caller to label.
-	 */
 	#perfFor(item: ModelBrowserItem): MeasuredPerf | undefined {
-		if (this.#perf.size === 0) return undefined;
-		const tier = this.#settings.serviceTierFor?.(item.model);
-		if (tier) {
-			const tiered = this.#perf.get(`${item.selector}@${tier}`);
-			if (tiered) return { perf: tiered, tier };
-		}
-		const standard = this.#perf.get(item.selector);
-		if (standard) return { perf: standard };
-		return this.#fastestTierPerf(item.selector);
-	}
-
-	/** Fastest `selector@tier` aggregate (first wins ties), from an index built once per perf map. */
-	#fastestTierPerf(selector: string): MeasuredPerf | undefined {
-		const perfMap = this.#perf;
-		let index = this.#perfTiers;
-		if (index?.perf !== perfMap || index.size !== perfMap.size) {
-			const best = new Map<string, MeasuredPerf>();
-			for (const [key, perf] of perfMap) {
-				// Every `@` may end the selector: `a@b@t` is tier `b@t` of `a` and tier `t` of `a@b`.
-				for (let at = key.indexOf("@"); at >= 0; at = key.indexOf("@", at + 1)) {
-					const owner = key.slice(0, at);
-					const current = best.get(owner);
-					if (!current || perf.tps > current.perf.tps) best.set(owner, { perf, tier: key.slice(at + 1) });
-				}
-			}
-			index = { perf: perfMap, size: perfMap.size, best };
-			this.#perfTiers = index;
-		}
-		return index.best.get(selector);
+		if (this.#performance.samples.size === 0) return undefined;
+		return this.#performance.get(item.selector, this.#settings.serviceTierFor?.(item.model));
 	}
 
 	/** Catalog metric cells of a row, formatted once per model and theme. */
@@ -1684,14 +1976,21 @@ export class ModelBrowser implements Component {
 		costWidth: number,
 		intelligenceWidth: number,
 		perfWidth: number,
-		metrics: MetricCells,
+		discoveryWidth: number,
+		metrics: MetricCells | undefined,
 		perfCell: string,
 	): string {
 		if (item.id === "separator") {
+			const label = this.#availabilitySectionLabel(item);
+			if (label) {
+				const title = truncateToWidth(`  ─ ${label} `, width);
+				return theme.fg("muted", title + "─".repeat(Math.max(0, width - visibleWidth(title))));
+			}
 			const dashCount = Math.max(0, width - 4);
 			const line = theme.fg("muted", "─".repeat(dashCount));
 			return `  ${line}  `;
 		}
+		if (!metrics) return "";
 		const overContext = this.isOverContext(item);
 		const prefix = selected && this.#focused ? `${theme.fg("accent", theme.nav.cursor)} ` : "  ";
 		const providerPrefix = this.#showProvider ? theme.fg("dim", `${item.provider}/`) : "";
@@ -1703,9 +2002,13 @@ export class ModelBrowser implements Component {
 		const currentMark =
 			item.selector === this.#currentSelector ? ` ${theme.fg("success", theme.status.enabled)}` : "";
 		const overLimit = overContext
-			? ` ${theme.status.disabled} context>${formatNumber(item.model.contextWindow ?? 0).toLowerCase()}`
+			? ` ${t("overlaysModel.browser.warning.row", { icon: theme.status.disabled, limit: formatNumber(item.model.contextWindow ?? 0).toLowerCase() })}`
 			: "";
-		let left = `${prefix}${providerPrefix}${name}${currentMark}${overLimit}`;
+		const star = item.discovery ? theme.fg(item.discovery.color, `${theme.symbol("provenance.star")} `) : "";
+		const unavailable = item.discovery?.unavailable
+			? ` ${theme.fg("muted", t("overlaysModel.browser.unavailable"))}`
+			: "";
+		let left = `${prefix}${star}${providerPrefix}${name}${currentMark}${overLimit}${unavailable}`;
 
 		// Metric columns collapse when empty or when the row needs room for its name.
 		const cols: string[] = [];
@@ -1713,18 +2016,23 @@ export class ModelBrowser implements Component {
 		if (perfWidth > 0) cols.push(theme.fg("dim", padLeftVisible(perfCell, perfWidth)));
 		if (ctxWidth > 0) cols.push(theme.fg("dim", padLeftVisible(metrics.ctx, ctxWidth)));
 		if (costWidth > 0) cols.push(theme.fg("dim", padLeftVisible(metrics.cost, costWidth)));
-		const metaWidth = metaColumnsWidth([intelligenceWidth, perfWidth, ctxWidth, costWidth]);
+		if (discoveryWidth > 0) cols.push(theme.fg("dim", padLeftVisible(item.discovery?.date ?? "", discoveryWidth)));
+		const metaWidth = metaColumnsWidth([intelligenceWidth, perfWidth, ctxWidth, costWidth, discoveryWidth]);
 		const available = Math.max(1, width - metaWidth - (cols.length > 0 ? 1 : 0));
 		left = truncateToWidth(left, available);
 		const gap = Math.max(0, available - visibleWidth(left));
 
-		let line = cols.length > 0 ? `${left}${" ".repeat(gap)} ${cols.join("  ")}` : `${left}${" ".repeat(gap)}`;
+		const reason = this.#availabilityReason(item);
+		const room = gap - 4;
+		const clipped = reason && room >= 3 ? truncateToWidth(reason, room) : "";
 		if (overContext) {
-			// Gray the whole row but keep the selection cursor visible: over-context
-			// models stay selectable (the host compacts before switching).
-			const plainPrefix = Bun.stripANSI(prefix);
-			line = `${prefix}${theme.fg("dim", Bun.stripANSI(line).slice(plainPrefix.length))}`;
+			// Keep the cursor and availability reason visible while dimming model facts.
+			left = `${prefix}${star}${theme.fg("dim", Bun.stripANSI(left).slice(Bun.stripANSI(prefix + star).length))}`;
 		}
+		const middle = clipped
+			? `  ${theme.fg("error", clipped)}${" ".repeat(gap - 2 - visibleWidth(clipped))}`
+			: " ".repeat(gap);
+		let line = cols.length > 0 ? `${left}${middle} ${cols.join("  ")}` : `${left}${middle}`;
 		// The bg band is reserved for the mouse: it marks hover, nothing else.
 		// Keyboard selection is the cursor glyph + accent name.
 		if (hovered) {
@@ -1741,14 +2049,18 @@ export class ModelBrowser implements Component {
 		const facts: string[] = [model.name];
 		// Upstream badges sit next to the name; the provider blurb goes last so
 		// width truncation eats prose before context, cost, or perf facts.
-		if (model.isNew) facts.push("new");
+		if (model.isNew) facts.push(t("overlaysModel.browser.badge.new"));
 		if (model.isBeta) facts.push("beta");
-		if (model.isRecommended) facts.push("recommended");
-		if (model.contextWindow) facts.push(`${formatNumber(model.contextWindow).toLowerCase()} ctx`);
-		if (model.maxTokens) facts.push(`${formatNumber(model.maxTokens).toLowerCase()} out`);
+		if (model.isRecommended) facts.push(t("overlaysModel.browser.badge.recommended"));
+		if (model.contextWindow)
+			facts.push(
+				t("overlaysModel.browser.fact.context", { tokens: formatNumber(model.contextWindow).toLowerCase() }),
+			);
+		if (model.maxTokens)
+			facts.push(t("overlaysModel.browser.fact.output", { tokens: formatNumber(model.maxTokens).toLowerCase() }));
 		facts.push(formatCostDetail(model));
-		if (model.reasoning) facts.push("reasoning");
-		if (model.input.includes("image")) facts.push("vision");
+		if (model.reasoning) facts.push(t("overlaysModel.browser.badge.reasoning"));
+		if (model.input.includes("image")) facts.push(t("overlaysModel.browser.badge.vision"));
 		const intelligence = formatIntelligence(model);
 		if (intelligence) facts.push(intelligence);
 		const measured = this.#perfFor(selected);
@@ -1768,13 +2080,13 @@ export class ModelBrowser implements Component {
 		const line1 = truncateToWidth(theme.fg("muted", `  ${facts.join(" · ")}`), width);
 
 		if (this.isOverContext(selected)) {
-			const warning = `  ${theme.status.disabled} context ${formatNumber(this.#currentContextTokens).toLowerCase()} exceeds ${formatNumber(model.contextWindow ?? 0).toLowerCase()} limit · compacts with current model, then switches`;
+			const warning = `  ${t("overlaysModel.browser.warning.detail", { icon: theme.status.disabled, context: formatNumber(this.#currentContextTokens).toLowerCase(), limit: formatNumber(model.contextWindow ?? 0).toLowerCase() })}`;
 			return [line1, truncateToWidth(theme.fg("warning", warning), width)];
 		}
 
 		const chips: string[] = [];
 		if (selected.selector === this.#currentSelector) {
-			chips.push(theme.fg("success", `${theme.status.enabled} current`));
+			chips.push(theme.fg("success", t("overlaysModel.browser.currentMark", { icon: theme.status.enabled })));
 		}
 		const seen = new Set<string>();
 		const pushRole = (role: string) => {
@@ -1792,23 +2104,32 @@ export class ModelBrowser implements Component {
 	}
 
 	render(width: number): string[] {
+		this.#syncAvailability();
+		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
 		const lines: string[] = [];
 
-		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value) }));
-		lines.push("");
-
-		const total = this.#menu.visibleItems.length;
+		lines.push(this.#search.render(width, { muted: value => theme.fg("muted", value), showRegexError: false }));
+		const state = this.listState;
 		const window = this.#layoutWindow();
+		const first = state ? undefined : this.#menu.visibleItems[window.startIndex];
+		const firstSection = first?.provider ? this.#availabilitySectionLabel(first) : undefined;
+		lines.push(firstSection ? truncateToWidth(theme.fg("muted", `  ${firstSection}`), width) : "");
+
 		const startIndex = this.#windowStart;
 		const endIndex = startIndex + this.#windowCount;
 
-		if (total === 0) {
-			const message =
-				this.#emptyText?.() ?? (this.query.trim() ? "  No matching models" : "  No models available in this scope");
-			lines.push(truncateToWidth(theme.fg("muted", message), width));
-			for (let i = 1; i < this.#maxVisible; i++) lines.push("");
+		if (state) {
+			const indent = width > 2 ? "  " : "";
+			const rows = width > 0 ? wrapTextWithAnsi(state.text, width - indent.length) : [];
+			const count = Math.min(rows.length, this.#maxVisible);
+			const color = state.kind === "error" ? "error" : "muted";
+			for (let i = 0; i < count; i++) {
+				const suffix = i === count - 1 && count < rows.length ? "…" : "";
+				lines.push(theme.fg(color, truncateToWidth(`${indent}${rows[i]}${suffix}`, width)));
+			}
+			for (let i = count; i < this.#maxVisible; i++) lines.push("");
 		} else {
 			// Per-window column widths keep the metadata block aligned without
 			// scanning the entire catalog on every render.
@@ -1817,12 +2138,14 @@ export class ModelBrowser implements Component {
 			const perfMode: PerfMode = width >= PERF_FULL_MIN_WIDTH ? "full" : width >= PERF_TPS_MIN_WIDTH ? "tps" : "off";
 			let intelligenceWidth = 0;
 			let perfWidth = 0;
+			let discoveryWidth = 0;
 			const visible = this.#menu.visibleItems;
 			const windowMetrics: MetricCells[] = [];
 			const windowPerf: string[] = [];
 			for (let i = startIndex; i < endIndex; i++) {
 				const item = visible[i];
 				if (!item) continue;
+				if (this.#isDisabled(item)) continue;
 				const metrics = this.#metricCellsFor(item);
 				const perfCell = this.#perfCell(item, perfMode);
 				windowMetrics[i - startIndex] = metrics;
@@ -1833,12 +2156,18 @@ export class ModelBrowser implements Component {
 					intelligenceWidth = Math.max(intelligenceWidth, metrics.intelligenceWidth);
 				}
 				perfWidth = Math.max(perfWidth, visibleWidth(perfCell));
+				if (item.discovery) discoveryWidth = Math.max(discoveryWidth, visibleWidth(item.discovery.date));
 			}
-			// Preserve at least a readable name by dropping cost, then context.
-			let nameRoom = width - 2 - metaColumnsWidth([intelligenceWidth, perfWidth, ctxWidth, costWidth]);
-			if (nameRoom < MIN_NAME_WIDTH) costWidth = 0;
-			nameRoom = width - 2 - metaColumnsWidth([intelligenceWidth, perfWidth, ctxWidth, costWidth]);
-			if (nameRoom < MIN_NAME_WIDTH) ctxWidth = 0;
+			// Preserve a readable name and prioritize the discovery date in its dedicated scope.
+			const nameRoom = () =>
+				width - 2 - metaColumnsWidth([intelligenceWidth, perfWidth, ctxWidth, costWidth, discoveryWidth]);
+			if (nameRoom() < MIN_NAME_WIDTH) costWidth = 0;
+			if (nameRoom() < MIN_NAME_WIDTH) ctxWidth = 0;
+			if (discoveryWidth > 0) {
+				if (nameRoom() < MIN_NAME_WIDTH) perfWidth = 0;
+				if (nameRoom() < MIN_NAME_WIDTH) intelligenceWidth = 0;
+				if (nameRoom() < MIN_NAME_WIDTH) discoveryWidth = 0;
+			}
 
 			const rows: string[] = [];
 			for (let i = startIndex; i < endIndex; i++) {
@@ -1854,8 +2183,9 @@ export class ModelBrowser implements Component {
 						costWidth,
 						intelligenceWidth,
 						perfWidth,
-						windowMetrics[i - startIndex]!,
-						windowPerf[i - startIndex]!,
+						discoveryWidth,
+						windowMetrics[i - startIndex],
+						windowPerf[i - startIndex] ?? "",
 					),
 				);
 			}
@@ -1920,6 +2250,18 @@ export class ModelBrowser implements Component {
 	}
 
 	#contextRevision = -1;
+	#labelsLocale = getLocale();
+	#localizedPickerColumns = MODEL_PICKER_COLUMNS.map(column => ({ ...column }));
+	#syncLabelsLocale(): void {
+		const locale = getLocale();
+		if (locale === this.#labelsLocale) return;
+		this.#labelsLocale = locale;
+		this.#localizedPickerColumns = MODEL_PICKER_COLUMNS.map(column => ({ ...column }));
+		this.#metricCells = new WeakMap();
+		this.#pickerOrder = undefined;
+		this.#bumpPickerEpoch();
+	}
+
 	#syncContextRevision(): void {
 		if (this.#contextRevision === this.#settings.revision) return;
 		this.#contextRevision = this.#settings.revision;
@@ -1933,6 +2275,8 @@ export class ModelBrowser implements Component {
 	 * scrolls), and the selection's facts and role chips.
 	 */
 	describe(): NativeNode {
+		this.#syncAvailability();
+		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
 		this.#nativeSearch ??= row([text([span(theme.symbol("icon.search"), "muted")]), this.#search.input], {
@@ -1951,6 +2295,7 @@ export class ModelBrowser implements Component {
 	/** List `select`/`activate` on a model = highlight it, then Enter. */
 	handleNativeEvent(event: NativeUiEvent): void {
 		if ((event.type !== "select" && event.type !== "activate") || event.key !== "list") return;
+		if (this.#searchError()) return;
 		const index = this.#menu.visibleItems.findIndex(item => item.selector === event.item);
 		const item = this.#menu.visibleItems[index];
 		if (!item || this.#isDisabled(item)) return;
@@ -1962,27 +2307,25 @@ export class ModelBrowser implements Component {
 	}
 
 	#describeList(): NativeNode {
-		const items = this.#menu.visibleItems;
+		const items = this.#searchError() ? NO_MODEL_ROWS : this.#menu.visibleItems;
 		let cached = this.#nativeList;
 		if (cached?.items !== items || cached.epoch !== this.#nativeEpoch) {
-			cached = { items, epoch: this.#nativeEpoch, children: items.map(item => this.#describeItem(item)) };
+			const children = items.map(item => this.#describeItem(item));
+			const heading = this.#availabilitySectionLabel(items[0]);
+			if (heading) children.unshift(node("text", { spans: [span(heading, "muted")] }, undefined, "section:heading"));
+			cached = { items, epoch: this.#nativeEpoch, children };
 			this.#nativeList = cached;
 		}
 		const selected = this.getSelected()?.selector ?? null;
 		const filter = this.query.trim();
-		const error = compileMenuRegex(this.query)?.error;
-		const empty = error
-			? `Invalid regex: ${error}`
-			: items.length > 0
-				? ""
-				: plainText(this.#emptyText?.() ?? "").trim() ||
-					(filter ? "No matching models" : "No models available in this scope");
+		const state = this.listState;
+		const stateKey = state ? `${state.kind}\0${state.text}` : "";
 		const prev = this.#nativeListNode;
 		if (
 			prev?.children === cached.children &&
 			prev.selected === selected &&
 			prev.filter === filter &&
-			prev.empty === empty
+			prev.stateKey === stateKey
 		) {
 			return prev.node;
 		}
@@ -1992,47 +2335,77 @@ export class ModelBrowser implements Component {
 				role: "omp.model-browser.list",
 				selected,
 				filter: filter || undefined,
-				empty: empty ? [span(empty, "muted")] : undefined,
+				empty: state ? [span(state.text, state.kind === "error" ? "error" : "muted")] : undefined,
 				virtual: true,
 				grow: 1,
 			},
 			cached.children,
 			"list",
 		);
-		this.#nativeListNode = { children: cached.children, selected, filter, empty, node: listNode };
+		this.#nativeListNode = { children: cached.children, selected, filter, stateKey, node: listNode };
 		return listNode;
 	}
 
+	#availabilitySectionLabel(item: ModelBrowserItem | undefined): string | undefined {
+		if (!this.#availability || this.query.trim() || !item || item.discovery) return undefined;
+		if (this.#isDisabled(item)) {
+			return item.selector === "separator:unavailable"
+				? t("overlaysModel.browser.unavailableOrRecentlyFailed")
+				: t("overlaysModel.browser.models");
+		}
+		if (!item.provider) return undefined;
+		if (this.#isRecentOrRole(item)) return t("overlaysModel.browser.recent");
+		return this.#availabilityReason(item)
+			? t("overlaysModel.browser.unavailableOrRecentlyFailed")
+			: t("overlaysModel.browser.models");
+	}
+
 	#describeItem(item: ModelBrowserItem): NativeNode {
-		if (item.id === "separator") return node("rule", undefined, undefined, "separator");
+		if (item.id === "separator") {
+			const label = this.#availabilitySectionLabel(item);
+			return node("rule", label ? { label } : undefined, undefined, item.selector);
+		}
 		const cached = this.#itemNodes.get(item.selector);
 		if (cached?.item === item) return cached.node;
 		this.#noteCreditChange(item.model);
 
 		const label: TspSpan[] = [];
+		if (item.discovery) label.push(span(`${theme.symbol("provenance.star")} `, item.discovery.color));
 		if (this.#showProvider) label.push(span(`${item.provider}/`, "dim"));
 		label.push(span(item.id, item.labelColor));
+		if (item.discovery?.unavailable) label.push(span(t("overlaysModel.browser.unavailableSpaced"), "muted"));
 		if (item.selector === this.#currentSelector) label.push(span(` ${theme.status.enabled}`, "success"));
 		const metrics = [
 			formatIntelligence(item.model),
 			this.#perfCell(item, "full"),
 			formatContext(item.model, this.#settings.effectiveContextWindowFor?.(item.model)),
 			formatCostPair(item.model),
+			item.discovery?.date,
 		].filter(Boolean);
 		const overContext = this.isOverContext(item);
+		const reason = this.#availabilityReason(item);
 		const itemNode = node(
 			"item",
 			{
 				label,
 				value: [span(metrics.join("  "), "dim")],
-				detail: overContext
-					? [
-							span(
-								`${theme.status.disabled} context>${formatNumber(item.model.contextWindow ?? 0).toLowerCase()}`,
-								"warning",
-							),
-						]
-					: undefined,
+				detail:
+					reason || overContext
+						? [
+								...(overContext
+									? [
+											span(
+												t("overlaysModel.browser.warning.row", {
+													icon: theme.status.disabled,
+													limit: formatNumber(item.model.contextWindow ?? 0).toLowerCase(),
+												}),
+												"warning",
+											),
+										]
+									: []),
+								...(reason ? [span(reason, "error")] : []),
+							]
+						: undefined,
 				tone: overContext ? "muted" : undefined,
 			},
 			undefined,
@@ -2055,17 +2428,22 @@ export class ModelBrowser implements Component {
 		if (selected) {
 			const model = selected.model;
 			const head: NativeChild[] = [text([span(model.name, "strong")])];
-			if (model.isNew) head.push(node("badge", { text: "new", tone: "accent" }));
+			if (model.isNew) head.push(node("badge", { text: t("overlaysModel.browser.badge.new"), tone: "accent" }));
 			if (model.isBeta) head.push(node("badge", { text: "beta", tone: "warning" }));
-			if (model.isRecommended) head.push(node("badge", { text: "recommended", tone: "success" }));
+			if (model.isRecommended)
+				head.push(node("badge", { text: t("overlaysModel.browser.badge.recommended"), tone: "success" }));
 			children.push(row(head, { gap: "sm", align: "center", wrap: true }));
 
 			const facts: string[] = [];
-			if (model.contextWindow) facts.push(`${formatNumber(model.contextWindow).toLowerCase()} ctx`);
-			if (model.maxTokens) facts.push(`${formatNumber(model.maxTokens).toLowerCase()} out`);
+			if (model.contextWindow)
+				facts.push(
+					t("overlaysModel.browser.fact.context", { tokens: formatNumber(model.contextWindow).toLowerCase() }),
+				);
+			if (model.maxTokens)
+				facts.push(t("overlaysModel.browser.fact.output", { tokens: formatNumber(model.maxTokens).toLowerCase() }));
 			facts.push(formatCostDetail(model));
-			if (model.reasoning) facts.push("reasoning");
-			if (model.input.includes("image")) facts.push("vision");
+			if (model.reasoning) facts.push(t("overlaysModel.browser.badge.reasoning"));
+			if (model.input.includes("image")) facts.push(t("overlaysModel.browser.badge.vision"));
 			const intelligence = formatIntelligence(model);
 			if (intelligence) facts.push(intelligence);
 			const measured = this.#perfFor(selected);
@@ -2082,12 +2460,16 @@ export class ModelBrowser implements Component {
 			if (description) children.push(text([span(description, "dim")], { wrap: "word", lines: 2 }));
 
 			if (this.isOverContext(selected)) {
-				const warning = `${theme.status.disabled} context ${formatNumber(this.#currentContextTokens).toLowerCase()} exceeds ${formatNumber(model.contextWindow ?? 0).toLowerCase()} limit · compacts with current model, then switches`;
+				const warning = t("overlaysModel.browser.warning.detail", {
+					icon: theme.status.disabled,
+					context: formatNumber(this.#currentContextTokens).toLowerCase(),
+					limit: formatNumber(model.contextWindow ?? 0).toLowerCase(),
+				});
 				children.push(text([span(warning, "warning")], { wrap: "word" }));
 			} else {
 				const chips: TspSpan[] = [];
 				if (selected.selector === this.#currentSelector) {
-					chips.push(span(`${theme.status.enabled} current`, "success"));
+					chips.push(span(t("overlaysModel.browser.currentMark", { icon: theme.status.enabled }), "success"));
 				}
 				const seen = new Set<string>();
 				const pushRole = (role: string) => {
@@ -2127,20 +2509,21 @@ export class ModelBrowser implements Component {
 	/**
 	 * A model picker's search field, fact columns and rows: `catalogue` (from
 	 * {@link pickerItems}) in `view` order (from {@link pickerOrder}), the
-	 * selection, and `current` checked. Memoize hosts on its inputs plus
-	 * {@link value}, {@link cursor} and {@link pickerSelected}.
+	 * selection, list state, and `current` checked. Memoize hosts on its inputs
+	 * plus {@link value}, {@link cursor}, {@link pickerSelected} and the list state's text.
 	 */
 	pickerRows(catalogue: ModelPickerCatalogue, view: ModelPickerOrder, current: string | undefined): ModelPickerRows {
 		return {
 			query: this.value,
 			cursor: this.cursor,
-			columns: MODEL_PICKER_COLUMNS,
+			columns: this.#localizedPickerColumns,
 			...catalogue,
 			order: view.order,
 			...(view.hits ? { hits: view.hits } : {}),
 			selected: this.pickerSelected,
 			...(current ? { current: [current] } : {}),
 			total: this.baseCount,
+			...pickerListState(this.listState),
 		};
 	}
 
@@ -2151,6 +2534,8 @@ export class ModelBrowser implements Component {
 	 * role moving) keeps the last whole `items` and patches it.
 	 */
 	pickerItems(catalogue: readonly ModelBrowserItem[]): ModelPickerCatalogue {
+		this.#syncAvailability();
+		this.#syncLabelsLocale();
 		this.#syncContextRevision();
 		this.#syncCreditClock();
 		const memo = this.#pickerItems;
@@ -2199,6 +2584,7 @@ export class ModelBrowser implements Component {
 		if (
 			cached?.model === model &&
 			cached.label === item.id &&
+			cached.discovery === item.discovery &&
 			cached.held === held &&
 			cached.epoch === this.#pickerEpoch
 		) {
@@ -2220,17 +2606,23 @@ export class ModelBrowser implements Component {
 					: effectiveContext;
 		}
 		facts.price = pickerPrice(model);
+		if (item.discovery) facts.discovered = item.discovery.date;
 		const badges: { text: string; tone?: "accent" | "warning" | "success"; title?: string }[] = [];
+		if (item.discovery?.unavailable) badges.push({ text: t("overlaysModel.browser.unavailable"), tone: "warning" });
 		if (this.isOverContext(item)) {
 			badges.push({
-				text: `ctx>${formatNumber(model.contextWindow ?? 0).toLowerCase()}`,
+				text: t("overlaysModel.browser.warning.short", {
+					limit: formatNumber(model.contextWindow ?? 0).toLowerCase(),
+				}),
 				tone: "warning",
-				title: `Context ${formatNumber(this.#currentContextTokens).toLowerCase()} exceeds this model's limit; picking it compacts first`,
+				title: t("overlaysModel.browser.warning.tooltip", {
+					context: formatNumber(this.#currentContextTokens).toLowerCase(),
+				}),
 			});
 		}
-		if (model.isNew) badges.push({ text: "new", tone: "accent" });
+		if (model.isNew) badges.push({ text: t("overlaysModel.browser.badge.new"), tone: "accent" });
 		if (model.isBeta) badges.push({ text: "beta", tone: "warning" });
-		if (isFreeModel(model)) badges.push({ text: "free", tone: "success" });
+		if (isFreeModel(model)) badges.push({ text: t("overlaysModel.browser.price.free"), tone: "success" });
 		const chips = heldRoles.map(({ role, assignment }) => {
 			const info = this.#settings.getRoleInfo(role);
 			const dot = thinkingDotToken(assignment.thinkingLevel);
@@ -2243,20 +2635,40 @@ export class ModelBrowser implements Component {
 		});
 		// Quick-role rows (`@role`) name the role and trail the model they apply.
 		const quickRole = item.provider === "" && item.id.startsWith("@");
+		const role = quickRole ? item.id.slice(1) : undefined;
+		const provenance = role && uiProvenance("roles", role);
+		const label = this.#pickerLabel(item);
+		const reason = this.#availabilityReason(item);
 		const value: TspPickerItem = {
 			id: item.selector,
-			label: quickRole ? item.id : item.selector,
+			label:
+				role && provenance
+					? [span(label), span(uiProvenanceSuffix("roles", role), provenanceColor(provenance))]
+					: item.discovery
+						? [span(`${theme.symbol("provenance.star")} `, item.discovery.color), span(label)]
+						: label,
 			mark: providerMark(item.model.provider),
 			mono: true,
-			...(quickRole ? { detail: `${item.model.provider}/${item.model.id}` } : {}),
+			...(quickRole
+				? { detail: `${item.model.provider}/${item.model.id}` }
+				: reason
+					? { detail: [span(reason, "error")] }
+					: {}),
 			facts,
 			...(badges.length > 0 ? { badges: badges.slice(0, 3) } : {}),
 			...(chips.length > 0 ? { chips } : {}),
-			...(int !== undefined ? { title: `Intelligence ${Math.round(int)}` } : {}),
+			...this.#pickerTitle(item, int),
 		};
 		// Discovery re-mints Model objects for unchanged models; an equal row keeps its identity.
 		const kept = cached && Bun.deepEquals(cached.value, value) ? cached.value : value;
-		this.#pickerItemCache.set(item.selector, { model, label: item.id, held, epoch: this.#pickerEpoch, value: kept });
+		this.#pickerItemCache.set(item.selector, {
+			model,
+			label: item.id,
+			discovery: item.discovery,
+			held,
+			epoch: this.#pickerEpoch,
+			value: kept,
+		});
 		return kept;
 	}
 
@@ -2284,7 +2696,9 @@ export class ModelBrowser implements Component {
 	 * result list and query, so selection moves reuse it.
 	 */
 	pickerOrder(grouping: ModelPickerGrouping): ModelPickerOrder {
-		const visible = this.#menu.visibleItems;
+		this.#syncAvailability();
+		this.#syncLabelsLocale();
+		const visible = this.#searchError() ? NO_MODEL_ROWS : this.#menu.visibleItems;
 		const query = this.query.trim();
 		const key = `${grouping.providers}\0${grouping.rest}\0${query}`;
 		const memo = this.#pickerOrder;
@@ -2300,37 +2714,84 @@ export class ModelBrowser implements Component {
 				count++;
 			}
 		};
-		const recent = split > 0 ? visible.slice(0, split) : [];
-		const rest = split > 0 ? visible.slice(split + 1) : visible;
+		const recent =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(item => !this.#isDisabled(item) && this.#isRecentOrRole(item))
+				: split > 0
+					? visible.slice(0, split)
+					: [];
+		const rest =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(
+						item => !this.#isDisabled(item) && !this.#isRecentOrRole(item) && !this.#availabilityReason(item),
+					)
+				: split > 0
+					? visible.slice(split + 1)
+					: visible;
+		const restricted =
+			this.#availability && !query && grouping.rest !== null
+				? visible.filter(
+						item => !this.#isDisabled(item) && !this.#isRecentOrRole(item) && this.#availabilityReason(item),
+					)
+				: [];
 		if (grouping.rest === null) {
 			pushRows(visible);
 		} else {
 			if (recent.length > 0) {
-				order.push({ group: "recent", label: "Recent", count: recent.length });
+				order.push({ group: "recent", label: t("overlaysModel.browser.recent"), count: recent.length });
 				pushRows(recent);
 			}
 			if (grouping.providers) this.#pushProviderGroups(order, rest, pushRows);
 			else {
-				if (recent.length > 0 && rest.length > 0) {
+				if (
+					rest.length > 0 &&
+					(recent.length > 0 || restricted.length > 0 || grouping.rest === t("overlaysModel.browser.models"))
+				) {
 					order.push({ group: "rest", label: grouping.rest, count: rest.length });
 				}
 				pushRows(rest);
+			}
+			if (restricted.length) {
+				order.push({
+					group: "unavailable",
+					label: t("overlaysModel.browser.unavailableOrRecentlyFailed"),
+					count: restricted.length,
+				});
+				pushRows(restricted);
 			}
 		}
 
 		let hits: Record<string, [number, number][]> | undefined;
 		if (query) {
 			hits = {};
+			const scoped = parseProviderScopedQuery(query);
 			for (const item of visible) {
 				if (this.#isDisabled(item)) continue;
-				const label = item.provider === "" ? item.id : item.selector;
-				const ranges = pickerFuzzyHits(label, query);
-				if (ranges) hits[item.selector] = ranges;
+				const ranges =
+					scoped && providerScope(scoped.providerKey, compactModelSearchText(item.provider)) !== ProviderScope.None
+						? this.#scopedPickerHits(item, scoped)
+						: pickerFuzzyHits(this.#pickerLabel(item), query);
+				if (ranges) {
+					const offset = item.discovery ? theme.symbol("provenance.star").length + 1 : 0;
+					hits[item.selector] = offset ? ranges.map(([start, end]) => [start + offset, end + offset]) : ranges;
+				}
 			}
 		}
 		const value: ModelPickerOrder = { order, hits, count };
 		this.#pickerOrder = { visible, key, value };
 		return value;
+	}
+
+	/** Hit ranges of a provider-scoped row: the provider part on the provider, the model part on the id. */
+	#scopedPickerHits(item: ModelBrowserItem, scoped: ProviderScopedQuery): [number, number][] | undefined {
+		const idHits = pickerFuzzyHits(item.id, scoped.model) ?? [];
+		if (this.#pickerLabel(item) === item.id) return idHits.length > 0 ? idHits : undefined;
+		const offset = item.provider.length + 1;
+		const ranges = [
+			...(pickerFuzzyHits(item.provider, scoped.provider) ?? []),
+			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
+		];
+		return ranges.length > 0 ? ranges : undefined;
 	}
 
 	/** One group head per run of same-provider rows (the unfiltered list is provider-sorted past the Recent block). */
@@ -2357,6 +2818,7 @@ export class ModelBrowser implements Component {
 	 * below the list): one inline fact line and the held-role chips.
 	 */
 	pickerPreview(mode: "full" | "compact", current?: string): readonly NativeChild[] {
+		this.#syncLabelsLocale();
 		this.#syncCreditClock();
 		const selected = this.getSelected();
 		const item = selected && !this.#isDisabled(selected) ? selected : undefined;
@@ -2378,7 +2840,12 @@ export class ModelBrowser implements Component {
 	}
 
 	/** Preview children for any model row (the hub's Roles view previews assigned models with it); unmemoized. */
-	modelPreview(item: ModelBrowserItem, mode: "full" | "compact", current: string | undefined): NativeChild[] {
+	modelPreview(
+		item: ModelBrowserItem,
+		mode: "full" | "compact",
+		current: string | undefined,
+		showContextPolicy = true,
+	): NativeChild[] {
 		const model = item.model;
 		const selector = `${model.provider}/${model.id}`;
 		const measured = this.#perfFor(item);
@@ -2389,7 +2856,10 @@ export class ModelBrowser implements Component {
 			? text(
 					[
 						span(
-							`Context ${formatNumber(this.#currentContextTokens).toLowerCase()} exceeds the ${formatNumber(ctx).toLowerCase()} limit · compacts with the current model, then switches`,
+							t("overlaysModel.browser.warning.preview", {
+								context: formatNumber(this.#currentContextTokens).toLowerCase(),
+								limit: formatNumber(ctx).toLowerCase(),
+							}),
 							"warning",
 						),
 					],
@@ -2407,22 +2877,31 @@ export class ModelBrowser implements Component {
 				text: (info.tag ?? info.name ?? role).toLowerCase() + uiProvenanceSuffix("roles", role),
 				...(assignment ? { tone: assignment.autoSelected ? "muted" : "accent" } : {}),
 				title: assignment
-					? `${info.name}${assignment.autoSelected ? " (auto-selected)" : ""}${level ? ` · thinking ${level}` : ""}`
-					: `${info.name}: not assigned`,
+					? `${info.name}${assignment.autoSelected ? t("overlaysModel.browser.role.autoSelected") : ""}${level ? t("overlaysModel.browser.role.thinking", { level }) : ""}`
+					: t("overlaysModel.browser.role.notAssigned", { role: info.name }),
 			});
 		};
 
 		if (mode === "compact") {
 			const facts: { k: TspText; v: TspText }[] = [];
-			if (ctx > 0) facts.push({ k: "ctx", v: formatNumber(ctx).toLowerCase() });
-			if (out > 0) facts.push({ k: "out", v: formatNumber(out).toLowerCase() });
-			facts.push({ k: "price", v: isFreeModel(model) ? "free" : formatCostDetail(model) });
+			if (ctx > 0)
+				facts.push({ k: t("overlaysModel.browser.preview.ctxShort"), v: formatNumber(ctx).toLowerCase() });
+			if (out > 0)
+				facts.push({ k: t("overlaysModel.browser.preview.outShort"), v: formatNumber(out).toLowerCase() });
+			facts.push({
+				k: t("overlaysModel.browser.preview.priceShort"),
+				v: isFreeModel(model) ? t("overlaysModel.browser.price.free") : formatCostDetail(model),
+			});
 			const nextCredits = nextCreditRateNote(model);
-			if (nextCredits) facts.push({ k: "then", v: nextCredits });
-			facts.push({ k: "reasoning", v: model.reasoning ? "yes" : "no" });
+			if (nextCredits) facts.push({ k: t("overlaysModel.browser.preview.then"), v: nextCredits });
+			facts.push({
+				k: t("overlaysModel.browser.badge.reasoning"),
+				v: model.reasoning ? t("overlaysModel.browser.yes") : t("overlaysModel.browser.no"),
+			});
 			const children: NativeChild[] = [node("kv", { items: facts, layout: "inline" })];
 			const chips: NativeChild[] = [];
-			if (item.selector === current) chips.push(node("badge", { text: "current", tone: "success" }));
+			if (item.selector === current)
+				chips.push(node("badge", { text: t("overlaysModel.browser.badge.current"), tone: "success" }));
 			for (const { role, assignment } of held) chips.push(roleBadge(role, assignment));
 			if (chips.length > 0) children.push(row(chips, { gap: "xs", wrap: true }));
 			if (warning) children.push(warning);
@@ -2431,15 +2910,21 @@ export class ModelBrowser implements Component {
 
 		const children: NativeChild[] = [
 			text(model.name, { role: "omp.picker.title" }),
-			text([span(selector, "mono")], { actions: { click: "copy" }, title: "Copy model id", truncate: "middle" }),
+			text([span(selector, "mono")], {
+				actions: { click: "copy" },
+				title: t("overlaysModel.browser.preview.copyModelId"),
+				truncate: "middle",
+			}),
 		];
 		const badges: NativeChild[] = [];
-		if (item.selector === current) badges.push(node("badge", { text: "current", tone: "success" }));
-		if (model.isNew) badges.push(node("badge", { text: "new", tone: "accent" }));
+		if (item.selector === current)
+			badges.push(node("badge", { text: t("overlaysModel.browser.badge.current"), tone: "success" }));
+		if (model.isNew) badges.push(node("badge", { text: t("overlaysModel.browser.badge.new"), tone: "accent" }));
 		if (model.isBeta) badges.push(node("badge", { text: "beta", tone: "warning" }));
-		if (model.isRecommended) badges.push(node("badge", { text: "recommended", tone: "success" }));
-		if (model.reasoning) badges.push(node("badge", { text: "reasoning" }));
-		if (model.input.includes("image")) badges.push(node("badge", { text: "vision" }));
+		if (model.isRecommended)
+			badges.push(node("badge", { text: t("overlaysModel.browser.badge.recommended"), tone: "success" }));
+		if (model.reasoning) badges.push(node("badge", { text: t("overlaysModel.browser.badge.reasoning") }));
+		if (model.input.includes("image")) badges.push(node("badge", { text: t("overlaysModel.browser.badge.vision") }));
 		if (badges.length > 0) children.push(row(badges, { gap: "xs", wrap: true }));
 
 		const speed: string[] = [];
@@ -2448,38 +2933,66 @@ export class ModelBrowser implements Component {
 				`${formatTps(measured.perf.tps).replace("t/s", " t/s")}${measured.tier ? ` ${measured.tier}` : ""}`,
 			);
 			if (measured.perf.ttftMs !== null) speed.push(`${formatTtft(measured.perf.ttftMs).replace("s", " s")} TTFT`);
-			speed.push(`${measured.perf.samples} ${measured.perf.samples === 1 ? "sample" : "samples"}`);
+			speed.push(
+				measured.perf.samples === 1
+					? t("overlaysModel.browser.preview.sample", { count: measured.perf.samples })
+					: t("overlaysModel.browser.preview.samples", { count: measured.perf.samples }),
+			);
 		} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
-			speed.push(`~${formatTps(model.tps).replace("t/s", " t/s")} (catalog)`);
+			speed.push(
+				t("overlaysModel.browser.preview.catalogSpeed", { speed: formatTps(model.tps).replace("t/s", " t/s") }),
+			);
 		}
 		const facts: { k: TspText; v: TspText }[] = [];
 		const fact = (k: string, v: string | undefined) => {
 			if (v) facts.push({ k: [span(k, "muted")], v: [span(v, "mono")] });
 		};
-		fact("Context", ctx > 0 ? ctx.toLocaleString("en-US") : undefined);
-		const effectiveContext = this.#settings.effectiveContextWindowFor?.(model);
+		fact(t("overlaysModel.browser.preview.context"), ctx > 0 ? ctx.toLocaleString("en-US") : undefined);
+		const effectiveContext = showContextPolicy ? this.#settings.effectiveContextWindowFor?.(model) : undefined;
 		if (effectiveContext !== undefined && effectiveContext !== ctx)
 			fact(
-				"Effective context *",
-				`${effectiveContext.toLocaleString("en-US")} · maintenance budget; Context is catalog`,
+				t("overlaysModel.browser.preview.effectiveContext"),
+				t("overlaysModel.browser.preview.budget", { context: effectiveContext.toLocaleString("en-US") }),
 			);
-		const compaction = this.#settings.compactionPointFor?.(model);
+		const compaction = showContextPolicy ? this.#settings.compactionPointFor?.(model) : undefined;
 		if (compaction) {
 			const value =
 				compaction.tokens === undefined
-					? "off"
+					? t("overlaysModel.browser.preview.off")
 					: `${compaction.tokens.toLocaleString("en-US")}${compaction.basis !== undefined ? ` · ${compaction.basis}` : ""}`;
 			facts.push({
-				k: [span("Compacts at", "muted")],
+				k: [span(t("overlaysModel.browser.preview.compactsAt"), "muted")],
 				v: [span(value, "mono"), span(` · ${compaction.source}`, "dim")],
 			});
 		}
-		fact("Max output", out > 0 ? out.toLocaleString("en-US") : undefined);
-		fact("Price", isFreeModel(model) ? "free" : `${previewPrice(model)} per M`);
-		fact("Speed", speed.length > 0 ? speed.join(" · ") : undefined);
-		fact("Intelligence", model.int != null && Number.isFinite(model.int) ? String(Math.round(model.int)) : undefined);
-		fact("Input", model.input.join(" · "));
-		fact("Reasoning", model.reasoning ? "yes" : "no");
+		fact(t("overlaysModel.browser.preview.maxOutput"), out > 0 ? out.toLocaleString("en-US") : undefined);
+		fact(
+			t("overlaysModel.browser.preview.price"),
+			isFreeModel(model)
+				? t("overlaysModel.browser.price.free")
+				: (formatSpeechCost(model) ?? t("overlaysModel.browser.price.perMillion", { price: previewPrice(model) })),
+		);
+		fact(t("overlaysModel.browser.preview.speed"), speed.length > 0 ? speed.join(" · ") : undefined);
+		fact(
+			t("overlaysModel.browser.preview.intelligence"),
+			model.int != null && Number.isFinite(model.int) ? String(Math.round(model.int)) : undefined,
+		);
+		fact(
+			t("overlaysModel.browser.preview.input"),
+			model.input
+				.map(input =>
+					input === "text"
+						? t("overlaysModel.browser.modality.text")
+						: input === "image"
+							? t("overlaysModel.browser.modality.image")
+							: input,
+				)
+				.join(" · "),
+		);
+		fact(
+			t("overlaysModel.browser.preview.reasoning"),
+			model.reasoning ? t("overlaysModel.browser.yes") : t("overlaysModel.browser.no"),
+		);
 		children.push(node("kv", { items: facts }));
 		if (warning) children.push(warning);
 
@@ -2491,7 +3004,11 @@ export class ModelBrowser implements Component {
 			roleBadges.push(roleBadge(role, heldBy.get(role)));
 		}
 		if (roleBadges.length > 0) {
-			children.push(node("section", { head: "Roles" }, [row(roleBadges, { gap: "xs", wrap: true })]));
+			children.push(
+				node("section", { head: t("overlaysModel.browser.preview.roles") }, [
+					row(roleBadges, { gap: "xs", wrap: true }),
+				]),
+			);
 		}
 		const description = model.description ? sanitizeText(model.description).trim() : "";
 		if (description) children.push(md(description));
@@ -2500,6 +3017,7 @@ export class ModelBrowser implements Component {
 
 	/** A picker row click: `select` highlights it, `activate` also runs Enter's path. False when not a visible row. */
 	routePickerItem(selector: string, activate: boolean): boolean {
+		if (this.#searchError()) return false;
 		const index = this.#menu.visibleItems.findIndex(item => item.selector === selector);
 		const item = this.#menu.visibleItems[index];
 		if (!item || this.#isDisabled(item)) return false;

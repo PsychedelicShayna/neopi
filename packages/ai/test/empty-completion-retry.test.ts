@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, Context, Usage } from "@oh-my-pi/pi-ai/types";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { MAX_EMPTY_COMPLETION_RETRIES, withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
@@ -102,6 +103,39 @@ describe("withReplaySafeStreamRetry", () => {
 		expect(events.some(e => e.type === "text_delta")).toBe(true);
 		expect(events.at(-1)?.type).toBe("done");
 		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+	});
+
+	it("keeps an empty attempt's report until its replacement reports usage", async () => {
+		const original = assistant();
+		original.usage.input = original.usage.totalTokens = 8;
+		const first = streamFromEvents([{ type: "done", reason: "stop", message: original }]);
+		first.reportProviderUsage(original);
+		const second = new AssistantMessageEventStream();
+		const retried = Promise.withResolvers<void>();
+		let attempts = 0;
+		const stream = withReplaySafeStreamRetry(
+			{},
+			CTX,
+			{ providerRetryWait: async () => {} },
+			() => {
+				if (++attempts === 1) return first;
+				retried.resolve();
+				return second;
+			},
+			{ retryEmptyCompletion: true },
+		);
+		const replacement = assistant(["answer"]);
+		replacement.timestamp = 2;
+		replacement.usage.input = replacement.usage.totalTokens = 5;
+		try {
+			await raceWithSignal(retried.promise, AbortSignal.timeout(2_000));
+			expect(stream.providerReportedUsage).toMatchObject({ timestamp: 1, usage: { input: 8, totalTokens: 8 } });
+			second.reportProviderUsage(replacement);
+			expect(stream.providerReportedUsage).toMatchObject({ timestamp: 2, usage: { input: 5, totalTokens: 5 } });
+		} finally {
+			second.push({ type: "done", reason: "stop", message: replacement });
+			await stream.result();
+		}
 	});
 
 	it("retries an EOS-only empty stop that reports one output token", async () => {

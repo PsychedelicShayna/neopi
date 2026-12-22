@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { type Component, Container } from "../tui";
@@ -21,7 +22,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { AssistantTextRenderer, AssistantTextRendering, AssistantThinkingRenderer } from "./extension-types";
 import { ensureThemeSync, getMarkdownTheme, getMarkdownThemeWithLinkTargets, getThemeEpoch, theme } from "../theme";
-import { card, col, elapsed, node, span, text } from "../native/describe";
+import { card, col, elapsed, keyNames, node, span, text } from "../native/describe";
 import { hasTranscriptActions, runTranscriptAction, runTurnAction, turnHoldEntries } from "./transcript-actions";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { isNativeRendering } from "../native/state";
@@ -36,14 +37,21 @@ import { canonicalizeMessage, formatThinkingForDisplay, hasDisplayableThinking }
 import { resolveAssistantErrorPresentation } from "./transcript-render-helpers";
 import { type CacheInvalidation, CacheInvalidationMarkerComponent } from "./cache-invalidation-marker";
 import { formatErrorBlock } from "../chrome/error-block";
+import { sanitizeStatusText } from "../chrome/shared";
+import { fileLinkSpan, urlLinkSpan } from "../render/hyperlink";
 import { type ServedModelMismatch, ServedModelMarkerComponent } from "./served-model-marker";
 import { isReactionTarget, type ReactionSplit, type ReactionTarget, splitReaction } from "./reaction";
-import { isRowPrefix, type TranscriptStableRow, trimBlankEdges } from "../chrome/transcript-container";
+import { isRowPrefix, RowPrefixCheck, type TranscriptStableRow, trimBlankEdges } from "../chrome/transcript-container";
 import { formatTurnUsage, type TurnUsageSummary } from "../overlays/usage-row";
+import { embedHost, loadEmbed } from "./embed-host";
+import { type Embed, type EmbedSegment, hasEmbed, imgTag, splitEmbeds } from "./embed-source";
+import { embedTargetUrl, resolveEmbedSource } from "./embed-target";
+import { formatFigureLength } from "./figure-size";
 import { FigureMarkdown } from "./figure-markdown";
 import { svgFigureRendering } from "./svg-figure";
 import { hasSvgFence } from "./svg-source";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "./table-chart";
+import { getKeybindings } from "../keybindings";
 
 /**
  * Max wrapped rows of a turn-ending provider error rendered inline in the
@@ -57,15 +65,86 @@ const EMPTY_STABLE_RENDER: readonly string[] = [];
 /** Text renderers that threw once; each failure is logged once per renderer, not per frame. */
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
 
+/**
+ * Shared DefaultTextStyle objects so Markdown's cross-instance render cache
+ * (which keys defaultTextStyle by objectId) hits across assistant turns and
+ * stable-row replays instead of allocating fresh closures per block. Keyed on
+ * the theme epoch and the theme object itself: theme initialization assigns a
+ * new theme without bumping the epoch, and a stale style id would replay rows
+ * painted with the previous theme.
+ */
+let cachedStyleEpoch = -1;
+let cachedStyleTheme: typeof theme | undefined;
+let cachedProseTextStyle: DefaultTextStyle | undefined;
+let cachedThinkingTextStyle: DefaultTextStyle | undefined;
+const customTextStyleCache = new WeakMap<(text: string) => string, DefaultTextStyle>();
+
+function getSharedThemeStyles(): { prose: DefaultTextStyle; thinking: DefaultTextStyle } {
+	const epoch = getThemeEpoch();
+	if (
+		epoch !== cachedStyleEpoch ||
+		theme !== cachedStyleTheme ||
+		cachedProseTextStyle === undefined ||
+		cachedThinkingTextStyle === undefined
+	) {
+		cachedStyleEpoch = epoch;
+		cachedStyleTheme = theme;
+		cachedProseTextStyle = { color: (value: string) => theme.fg("assistantMessageText", value), proseFg: true };
+		cachedThinkingTextStyle = { color: (value: string) => theme.fg("thinkingText", value), italic: true };
+	}
+	return { prose: cachedProseTextStyle, thinking: cachedThinkingTextStyle };
+}
+
+function getCachedCustomTextStyle(transform: (text: string) => string): DefaultTextStyle {
+	let style = customTextStyleCache.get(transform);
+	if (!style) {
+		style = { color: transform };
+		customTextStyleCache.set(transform, style);
+	}
+	return style;
+}
+
+/**
+ * `source` as the runs a native terminal gets: prose, in which every `<img>`
+ * line names a source the terminal can load (an absolute path or URL, see
+ * {@link resolveEmbedSource}; it draws the tag itself), split around the
+ * `<iframe>` lines, which it does not draw.
+ */
+function nativeEmbedRuns(source: string, streaming: boolean): EmbedSegment[] {
+	const cwd = embedHost()?.cwd() ?? process.cwd();
+	const runs: EmbedSegment[] = [];
+	let prose = "";
+	const flush = (): void => {
+		if (prose.trim()) runs.push({ kind: "markdown", text: prose });
+		prose = "";
+	};
+	for (const segment of splitEmbeds(source, { streaming })) {
+		if (segment.kind === "markdown") {
+			prose += segment.text;
+		} else if (segment.embed.kind === "iframe") {
+			flush();
+			runs.push(segment);
+		} else {
+			const target = resolveEmbedSource(segment.embed.src, cwd);
+			const src = target?.kind === "url" ? target.url : target?.kind === "file" ? target.path : segment.embed.src;
+			prose += `${prose && !prose.endsWith("\n") ? "\n" : ""}${imgTag(segment.embed, src)}\n`;
+		}
+	}
+	flush();
+	return runs;
+}
+
 /** The native head of a finished thinking block: "Thought for 12s", or "Thought" when it was never seen streaming. */
 function thoughtLabel(clock: { start: number; end?: number } | undefined): string {
-	if (clock?.end === undefined) return "Thought";
+	if (clock?.end === undefined) return t("overlays.assistant_message.thought");
 	const ms = clock.end - clock.start;
-	return `Thought for ${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`;
+	return t("overlays.assistant_message.thought_duration", {
+		value: `${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`,
+	});
 }
 
 type ThinkingContentBlock = Extract<AssistantMessage["content"][number], { type: "thinking" }>;
-/** Renders one text or thinking block: Markdown, or {@link FigureMarkdown} for text holding a ```svg fence. */
+/** Renders one text or thinking block: Markdown, or {@link FigureMarkdown} for text holding a ```svg fence, an embed or a chartable table. */
 type ProseBlock = Markdown | FigureMarkdown;
 /** A streamed block the fast path updates in place. */
 interface FastPathItem {
@@ -394,6 +473,8 @@ export class AssistantMessageComponent extends Container {
 	/** Reused for final parts of published snapshots rendered off-ledger (reflow, replay). */
 	#stableReplayRenderer: StablePartRenderer | undefined;
 	#stableRenderInputs: StableRenderInputs | undefined;
+	/** Proves a publication candidate's rows prefix the block render; re-proves carried-over rows by pointer. */
+	#candidatePrefix = new RowPrefixCheck();
 	/** Provider-reported tokens in the live thinking block — reasoning tokens when
 	 *  the provider streams them, else total output — shown dimmed beside the
 	 *  speed badge. 0 when no thinking is streaming. */
@@ -430,6 +511,9 @@ export class AssistantMessageComponent extends Container {
 	readonly #nativeImages = new NativeImageCache();
 	/** Smart table chart picks a TSP describe is waiting on. */
 	readonly #chartPicks = new Set<Promise<void>>();
+	/** Page screenshots of `<iframe>`s for a TSP describe, by `src`: base64 PNG, null when it cannot be captured, absent while on its way. */
+	readonly #pageShots = new Map<string, string | null>();
+	readonly #pageShotsAwaited = new Set<string>();
 
 	setTextColorTransform(transform?: (text: string) => string): void {
 		this.#textColorTransform = transform;
@@ -450,9 +534,9 @@ export class AssistantMessageComponent extends Container {
 	 * the active theme), so prose follows theme switches both ways.
 	 */
 	#getProseTextStyle(): DefaultTextStyle | undefined {
-		if (this.#textColorTransform) return { color: this.#textColorTransform };
+		if (this.#textColorTransform) return getCachedCustomTextStyle(this.#textColorTransform);
 		if (typeof theme === "undefined" || !theme.hasColor("assistantMessageText")) return undefined;
-		return { color: (text: string) => theme.fg("assistantMessageText", text), proseFg: true };
+		return getSharedThemeStyles().prose;
 	}
 
 	#getProseTheme(): MarkdownTheme {
@@ -779,7 +863,7 @@ export class AssistantMessageComponent extends Container {
 	#thinkingDotsLabel(): string {
 		const glyph = THINKING_DOTS_FRAMES[this.#thinkingDotsFrame % THINKING_DOTS_FRAMES.length] ?? "…";
 		const coloredGlyph = theme.fg("thinkingText", glyph);
-		const thinkingLabel = theme.fg("muted", " Thinking");
+		const thinkingLabel = theme.fg("muted", t("overlays.assistant_message.thinking"));
 		const rate = Math.min(SPEED_MAX, sharedSpeedTracker.getSpeed());
 		// The numeric badge ("<total> · <rate> toks/s") only renders while this block
 		// is genuinely streaming provider tokens. A block that has observed no token
@@ -797,7 +881,7 @@ export class AssistantMessageComponent extends Container {
 		// gray until the rarely-hit SPEED_MAX ceiling.
 		const ratio = Math.sqrt(rate / SPEED_MAX);
 		const hex = lerpHex(theme.getColorHex("dim"), theme.getAccentColorHex(), ratio);
-		const rateText = ` · ${rate.toFixed(1)} toks/s`;
+		const rateText = t("overlays.assistant_message.token_rate", { toFixed: `${rate.toFixed(1)}` });
 		const rateSpan = theme.getColorMode() === "truecolor" ? chalk.hex(hex)(rateText) : theme.fg("muted", rateText);
 		return coloredGlyph + thinkingLabel + totalSpan + rateSpan;
 	}
@@ -904,6 +988,7 @@ export class AssistantMessageComponent extends Container {
 	 */
 	override describe(cx?: DescribeContext): NativeNode {
 		const media = cx?.supports("media") === true;
+		const web = cx?.supports("web") === true;
 		const tail = this.#answerMessage ? this.#thinkingTailIndex(this.#answerMessage) : undefined;
 		const rate =
 			tail !== undefined && this.#lastUpdateTransient && this.#thinkingRateLive
@@ -919,9 +1004,10 @@ export class AssistantMessageComponent extends Container {
 			this.#nativeViewVersion,
 			rate,
 			media,
+			web,
 			getThemeEpoch(),
 		];
-		return this.#native.get(key, () => this.#describeMessage(tail, rate, media));
+		return this.#native.get(key, () => this.#describeMessage(tail, rate, { media, web }));
 	}
 
 	/**
@@ -947,7 +1033,11 @@ export class AssistantMessageComponent extends Container {
 		this.#nativeViewVersion++;
 	}
 
-	#describeMessage(thinkingTail: number | undefined, rate: number, media: boolean): NativeNode {
+	#describeMessage(
+		thinkingTail: number | undefined,
+		rate: number,
+		{ media, web }: { media: boolean; web: boolean },
+	): NativeNode {
 		const message = this.#displayedMessage;
 		const previousParts = this.#nativeParts;
 		const parts = new Map<string, { text: string; stream: boolean; node: NativeNode }>();
@@ -1006,22 +1096,37 @@ export class AssistantMessageComponent extends Container {
 						this.#nativeLinkSources.set(text, resolved);
 						return resolved;
 					};
-					if (!this.#showImages || !this.#showTableCharts || !hasChartTable(source)) {
-						children.push(markdown(`t${index}`, `t${index}`, linked(source, streaming), streaming));
-						continue;
-					}
-					// A chart follows its table as an ```svg figure the terminal colors; the prose splits around it.
-					const segments = splitTableCharts(source, streaming);
-					segments.forEach((segment, part) => {
-						const slot = part === 0 ? `t${index}` : `t${index}.${part}`;
-						if (segment.kind === "markdown") {
-							const live = streaming && part === segments.length - 1;
-							children.push(markdown(slot, slot, linked(segment.text.trim(), live), live));
+					const runs: EmbedSegment[] =
+						embedHost() && hasEmbed(source)
+							? nativeEmbedRuns(source, streaming)
+							: [{ kind: "markdown", text: source }];
+					let parts = 0;
+					const nextSlot = (): string => (parts++ === 0 ? `t${index}` : `t${index}.${parts - 1}`);
+					runs.forEach((run, at) => {
+						if (run.kind === "embed") {
+							children.push(...this.#describePage(run.embed, nextSlot(), web));
 							return;
 						}
-						const chart = lookupTableChart(segment.table);
-						if (chart instanceof Promise) this.#awaitChart(chart);
-						else if (chart) children.push(markdown(slot, slot, chartFence(chart), false));
+						const text = run.text.trim();
+						const tail = streaming && at === runs.length - 1;
+						if (!this.#showImages || !this.#showTableCharts || !hasChartTable(text)) {
+							const slot = nextSlot();
+							children.push(markdown(slot, slot, linked(text, tail), tail));
+							return;
+						}
+						// A chart follows its table as an ```svg figure the terminal colors; the prose splits around it.
+						const segments = splitTableCharts(text, tail);
+						segments.forEach((segment, part) => {
+							const slot = nextSlot();
+							if (segment.kind === "markdown") {
+								const live = tail && part === segments.length - 1;
+								children.push(markdown(slot, slot, linked(segment.text.trim(), live), live));
+								return;
+							}
+							const chart = lookupTableChart(segment.table);
+							if (chart instanceof Promise) this.#awaitChart(chart);
+							else if (chart) children.push(markdown(slot, slot, chartFence(chart), false));
+						});
 					});
 				} else if (content.type === "thinking") {
 					const display = resolveThinkingDisplay(content, this.#proseOnlyThinking);
@@ -1037,7 +1142,10 @@ export class AssistantMessageComponent extends Container {
 					// Hidden (Ctrl+T): only the live "Thinking…" head shows; a finished thought leaves nothing.
 					if (this.#hideThinkingBlock && !thinkingLive) continue;
 					const tokens = thinkingLive ? this.#thinkingTokens : (clock?.tokens ?? 0);
-					const title = tokens > 0 ? `${formatNumber(tokens)} tokens` : undefined;
+					const title =
+						tokens > 0
+							? t("overlays.assistant_message.token_count", { tokens: `${formatNumber(tokens)}` })
+							: undefined;
 					// Live: starburst · "Thinking…" · ticking timer · tok/s. Done: "Thought for 12s".
 					const head = thinkingLive
 						? node(
@@ -1045,7 +1153,7 @@ export class AssistantMessageComponent extends Container {
 								{ gap: "sm", title },
 								[
 									node("spinner", { style: "starburst", role: "omp.thinking.spin" }),
-									text([span("Thinking…", "muted")]),
+									text([span(t("overlays.assistant_message.thinking_progress"), "muted")]),
 									elapsed(performance.now() - (this.#thinkingClock.get(index)?.start ?? performance.now())),
 									...(rate >= 0.05 ? [node("rate", { value: rate, unit: "tok/s" })] : []),
 								],
@@ -1109,7 +1217,7 @@ export class AssistantMessageComponent extends Container {
 			children.push(
 				node(
 					"badge",
-					{ text: "↺ rewound", tone: "muted", role: "omp.assistant.rewound-tag" },
+					{ text: t("overlays.assistant_message.rewound"), tone: "muted", role: "omp.assistant.rewound-tag" },
 					undefined,
 					"rewound",
 				),
@@ -1127,8 +1235,8 @@ export class AssistantMessageComponent extends Container {
 						{
 							name: "copy",
 							role: "omp.turn.copy",
-							title: "Copy answer",
-							aria: "Copy answer",
+							title: t("overlays.btw_controller.copy_answer"),
+							aria: t("overlays.btw_controller.copy_answer"),
 							actions: { click: "copy-answer" },
 						},
 						undefined,
@@ -1148,7 +1256,11 @@ export class AssistantMessageComponent extends Container {
 			this.#turnUsage && answered && at !== undefined && !this.#rewound && hasTranscriptActions()
 				? {
 						actions: {
-							hold: turnHoldEntries("assistant", { id: "copy-answer", label: "Copy reply", icon: "copy" }),
+							hold: turnHoldEntries("assistant", {
+								id: "copy-answer",
+								label: t("overlays.assistant_message.copy_reply"),
+								icon: "copy",
+							}),
 						},
 					}
 				: {};
@@ -1173,7 +1285,15 @@ export class AssistantMessageComponent extends Container {
 				"section",
 				{
 					role: "omp.assistant.recovered",
-					head: [span(`↻ Recovered after ${attempt} ${attempt === 1 ? "retry" : "retries"}`, "muted")],
+					head: [
+						span(
+							t("overlays.assistant_message.recovered_after_retries", {
+								attempt: `${attempt}`,
+								value: `${attempt === 1 ? t("overlays.assistant_message.retry_noun") : "retries"}`,
+							}),
+							"muted",
+						),
+					],
 					collapsible: true,
 					collapsed: true,
 				},
@@ -1195,13 +1315,13 @@ export class AssistantMessageComponent extends Container {
 		const code = /^(\d{3})\s+/.exec(lines[0] ?? "");
 		if (code) lines[0] = lines[0]!.slice(code[0].length);
 		const detail = lines.filter((line, index) => !lines.slice(index + 1).some(next => next.startsWith(line)));
-		const errorText = detail.join("\n") || "Unknown error";
+		const errorText = detail.join("\n") || t("tools.common.unknown_error");
 		const children: NativeChild[] = [
 			node(
 				"row",
 				{ gap: "sm" },
 				[
-					text([span("Request failed", "error strong")]),
+					text([span(t("overlays.assistant_message.request_failed"), "error strong")]),
 					...(code ? [node("badge", { text: code[1]!, tone: "error", role: "omp.error.code" })] : []),
 				],
 				"head",
@@ -1214,6 +1334,7 @@ export class AssistantMessageComponent extends Container {
 			}),
 		];
 		if (message.stopReason === "error" && hasTranscriptActions()) {
+			const retryKey = getKeybindings().getKeys("app.retry")[0];
 			const button = (act: string, label: string, keys: readonly string[], title: string): NativeNode =>
 				node(
 					"row",
@@ -1226,9 +1347,24 @@ export class AssistantMessageComponent extends Container {
 					"row",
 					{ gap: "sm", role: "omp.error.actions" },
 					[
-						button("retry", "Retry", ["F5"], "Retry the failed turn"),
-						button("copy-error", "Copy error", [], "Copy the error message"),
-						button("switch-model", "Switch model", ["⌥P"], "Pick another model for this session"),
+						button(
+							"retry",
+							t("overlays.assistant_message.retry"),
+							retryKey ? keyNames(retryKey) : [],
+							t("overlays.assistant_message.retry_description"),
+						),
+						button(
+							"copy-error",
+							t("overlays.assistant_message.copy_error"),
+							[],
+							t("overlays.assistant_message.copy_error_description"),
+						),
+						button(
+							"switch-model",
+							t("overlays.assistant_message.switch_model"),
+							["⌥P"],
+							t("overlays.assistant_message.switch_model_description"),
+						),
 					],
 					"actions",
 				),
@@ -1337,7 +1473,7 @@ export class AssistantMessageComponent extends Container {
 		this.#syncStableRenderInputs();
 		const currentRows = this.#renderStableParts(parts, parts.length, last.text.length, width, "head", openTable);
 		// The container verifies stable rows against the blank-trimmed render.
-		if (!isRowPrefix(currentRows, trimBlankEdges(rendered))) return;
+		if (!this.#candidatePrefix.holds(currentRows, trimBlankEdges(rendered))) return;
 		const previousRows = previous
 			? this.renderTranscriptStableRows(this.#stableSnapshots.length, width)
 			: EMPTY_STABLE_RENDER;
@@ -1508,10 +1644,7 @@ export class AssistantMessageComponent extends Container {
 		const md =
 			kind === "text"
 				? new Markdown(text, 1, 0, this.#getProseTheme(), this.#getProseTextStyle(), 0)
-				: new Markdown(text, 1, 0, getMarkdownTheme(), {
-						color: (value: string) => theme.fg("thinkingText", value),
-						italic: true,
-					});
+				: new Markdown(text, 1, 0, getMarkdownTheme(), getSharedThemeStyles().thinking);
 		md.tableLocks = tableLocks;
 		return md;
 	}
@@ -1544,19 +1677,74 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	/**
-	 * Whether `text` holds a ```svg fence this terminal draws as a figure, or a
-	 * table it draws a chart under. Native (TSP) terminals receive the fence
-	 * verbatim in the `md` node and draw it themselves, and get charts as image
-	 * nodes from {@link describe}; image-less terminals keep fences as code and
-	 * tables as tables.
+	 * Whether `text` holds a ```svg fence this terminal draws as a figure, a
+	 * table it draws a chart under, or an `<img>`/`<iframe>` line. Native (TSP)
+	 * terminals receive fences and `<img>` tags verbatim in the `md` node and
+	 * draw them themselves, and get charts and page screenshots as image nodes
+	 * from {@link describe}; image-less terminals keep fences as code and
+	 * tables as tables, and show an embed as a one-row note.
 	 */
 	#liftsFigures(text: string): boolean {
+		if (isNativeRendering()) return false;
+		if (embedHost() && hasEmbed(text)) return true;
 		return (
 			this.#showImages &&
 			TERMINAL.imageProtocol !== null &&
-			!isNativeRendering() &&
 			((svgFigureRendering() && hasSvgFence(text)) || (this.#showTableCharts && hasChartTable(text)))
 		);
+	}
+
+	/**
+	 * An `<iframe>` for a native terminal: a live `web` page where the terminal
+	 * has one, else its page's screenshot, once captured, over a row naming the
+	 * page and linking to it.
+	 */
+	#describePage(embed: Embed, slot: string, web: boolean): NativeNode[] {
+		const target = resolveEmbedSource(embed.src, embedHost()?.cwd() ?? process.cwd());
+		const url = target && embedTargetUrl(target);
+		if (web && url && this.#showImages) {
+			const { width, height } = embed.size;
+			const props = {
+				url,
+				title: sanitizeStatusText(embed.label) || undefined,
+				w: width && formatFigureLength(width),
+				h: height && formatFigureLength(height),
+			};
+			return [node("web", props, undefined, slot)];
+		}
+		const nodes: NativeNode[] = [];
+		let label = `▣ ${sanitizeStatusText(embed.label || embed.src)}`;
+		if (this.#showImages && url) {
+			const shot = this.#pageShots.get(embed.src);
+			if (shot) nodes.push(this.#nativeImages.get(slot, shot, "image/png"));
+			else if (shot === undefined) {
+				label += t("overlays.assistant_message.capturing");
+				this.#awaitPageShot(embed);
+			}
+		}
+		const spans = [span(label, "muted")];
+		if (url?.startsWith("file:"))
+			spans.push(span(" "), fileLinkSpan(Bun.fileURLToPath(url), t("overlays.assistant_message.visit"), "link"));
+		else if (url) spans.push(span(" "), urlLinkSpan(url, t("overlays.assistant_message.visit")));
+		nodes.push(node("text", { spans, truncate: "end" }, undefined, `${slot}.visit`));
+		return nodes;
+	}
+
+	/** Re-describe once the screenshot of `embed`'s page lands, or cannot. */
+	#awaitPageShot(embed: Embed): void {
+		if (this.#pageShotsAwaited.has(embed.src)) return;
+		this.#pageShotsAwaited.add(embed.src);
+		void loadEmbed(embed)
+			.then(
+				media => media.bytes.toBase64(),
+				() => null,
+			)
+			.then(shot => {
+				this.#pageShotsAwaited.delete(embed.src);
+				this.#pageShots.set(embed.src, shot);
+				this.#blockVersion++;
+				this.#onImageUpdate?.();
+			});
 	}
 
 	/** Re-describe once a smart table chart pick lands. */
@@ -1585,6 +1773,7 @@ export class AssistantMessageComponent extends Container {
 				markdown: value => this.#createMarkdown("text", value),
 				tableLocks: this.#lockScope(index),
 				charts: this.#showTableCharts,
+				showImages: this.#showImages,
 				budget: this.#imageBudget,
 				onChange: () => {
 					this.#blockVersion++;
@@ -1638,6 +1827,7 @@ export class AssistantMessageComponent extends Container {
 	#dropStableRenders(): void {
 		this.#stableLedgers.clear();
 		this.#stableRenderCache.clear();
+		this.#candidatePrefix = new RowPrefixCheck();
 		this.#stableHeadRenderer = undefined;
 		this.#stableReplayRenderer = undefined;
 	}
@@ -1729,7 +1919,10 @@ export class AssistantMessageComponent extends Container {
 			new WidthAwareText(
 				contentWidth =>
 					formatErrorBlock(message, contentWidth, maxRows, (line, index) =>
-						theme.fg("error", index === 0 ? `Error: ${line}` : line),
+						theme.fg(
+							"error",
+							index === 0 ? t("overlays.assistant_message.error_line", { line: `${line}` }) : line,
+						),
 					),
 				1,
 				0,
@@ -1741,6 +1934,7 @@ export class AssistantMessageComponent extends Container {
 	setImagesVisible(visible: boolean): void {
 		if (this.#showImages === visible) return;
 		this.#showImages = visible;
+		this.#rebuildFigureBlocks();
 		if (this.#lastMessage) {
 			this.updateContent(this.#lastMessage, { transient: this.#lastUpdateTransient });
 		}
@@ -1750,12 +1944,16 @@ export class AssistantMessageComponent extends Container {
 	setTableChartsVisible(visible: boolean): void {
 		if (this.#showTableCharts === visible) return;
 		this.#showTableCharts = visible;
-		// Figure blocks bake the switch in; rebuild them rather than reuse.
-		for (const block of this.#figureBlocks.values()) block.dispose();
-		this.#figureBlocks.clear();
+		this.#rebuildFigureBlocks();
 		if (this.#lastMessage) {
 			this.updateContent(this.#lastMessage, { transient: this.#lastUpdateTransient });
 		}
+	}
+
+	/** Figure blocks bake the image and chart switches in: drop them, so the next update builds them anew. */
+	#rebuildFigureBlocks(): void {
+		for (const block of this.#figureBlocks.values()) block.dispose();
+		this.#figureBlocks.clear();
 	}
 
 	/** Toggle only images produced by tool results; assistant-native images remain governed by setImagesVisible. */
@@ -1850,7 +2048,18 @@ export class AssistantMessageComponent extends Container {
 				continue;
 			}
 			this.#contentContainer.addChild(
-				new Text(theme.fg("toolOutput", linkedImageText(`[Image: ${image.mimeType}]`, image, sourcePath)), 1, 0),
+				new Text(
+					theme.fg(
+						"toolOutput",
+						linkedImageText(
+							t("overlays.assistant_message.image", { mimeType: `${image.mimeType}` }),
+							image,
+							sourcePath,
+						),
+					),
+					1,
+					0,
+				),
 			);
 		}
 	}

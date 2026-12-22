@@ -1,10 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { getSimpleStreamMaxTokens } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import {
@@ -16,8 +18,10 @@ import {
 	type ClassifierInput,
 	type ClassifierSelection,
 } from "../../src/live/ingest-classifier";
+import { CostGate } from "../../src/session/cost-gate";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
 import systemPrompt from "../../src/live/prompts/subagent-importance.md" with { type: "text" };
+import { asGlobalFetch } from "../helpers/fetch-mock";
 
 const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 if (!haiku) throw new Error("Bundled Haiku model unavailable");
@@ -51,14 +55,14 @@ function input(): ClassifierInput {
 		subject: "Run Astra at max",
 	};
 }
-function selection(window = 200_000): ClassifierSelection {
+function selection(window = 200_000) {
 	return {
 		model: haiku,
-		thinkingLevel: "medium" as ClassifierSelection["thinkingLevel"],
+		thinkingLevel: ThinkingLevel.Medium,
 		tokenizer: new Tokenizer(haiku),
 		window,
 		effectiveOutputAllowance: getSimpleStreamMaxTokens(haiku, { reasoning: Effort.Medium }),
-	};
+	} satisfies ClassifierSelection;
 }
 function message(data: object): AgentMessage {
 	return { timestamp: 1, ...data } as AgentMessage;
@@ -186,10 +190,10 @@ describe("live classifier parsing", () => {
 });
 
 describe("classifier model selection and budget", () => {
-	it("uses the configured role, deduplicates fallbacks, and converts :auto to concrete effort", () => {
+	it("plans the configured Auto role and deduplicates its fallback", () => {
 		const settings = Settings.isolated({
-			modelRoles: { classifier: "anthropic/claude-haiku-4-5:auto" },
-			"retry.fallbackChains": { classifier: ["anthropic/claude-haiku-4-5:auto"] },
+			modelRoles: { judge: "anthropic/claude-haiku-4-5:auto" },
+			"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5:auto"] },
 		});
 		const registry = {
 			getAvailable: () => [haiku],
@@ -197,12 +201,54 @@ describe("classifier model selection and budget", () => {
 		} as unknown as ModelRegistry;
 		const resolved = resolveClassifierSelections(settings, registry);
 		expect(resolved).toHaveLength(1);
-		expect(resolved[0].thinkingLevel).not.toBe("auto");
-		expect(resolved[0].window).toBe(200_000);
+		expect(resolved[0]).toMatchObject({ thinkingLevel: ThinkingLevel.Inherit, window: 200_000 });
 	});
 
-	it("uses the slow role when no classifier model is explicitly selected", () => {
-		const settings = Settings.isolated({ modelRoles: { slow: "anthropic/claude-haiku-4-5" } });
+	it("uses saved Judge effort for the primary and per-selector fallback before suffixes", () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const fallback = `anthropic/${sonnet.id}:low`;
+		const settings = Settings.isolated({
+			modelRoles: { judge: `anthropic/${haiku.id}:low` },
+			roleEffortSelections: { judge: { mode: "fixed", level: ThinkingLevel.High } },
+			"retry.fallbackChains": { judge: [fallback] },
+			"retry.fallbackEffortSelections": { judge: { [fallback]: { mode: "fixed", level: ThinkingLevel.Medium } } },
+		});
+		const registry = {
+			getAvailable: () => [haiku, sonnet],
+			standardContextWindow: () => 200_000,
+		} as unknown as ModelRegistry;
+		expect(
+			resolveClassifierSelections(settings, registry).map(candidate =>
+				candidate.effortFailure === undefined ? candidate.thinkingLevel : candidate.effortFailure,
+			),
+		).toEqual([ThinkingLevel.High, ThinkingLevel.Medium]);
+	});
+
+	it("skips a candidate whose context window cannot be planned and keeps its valid carried effort", () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const settings = Settings.isolated({
+			modelRoles: { judge: `anthropic/${haiku.id}:low` },
+			"retry.fallbackChains": { judge: [`anthropic/${sonnet.id}`] },
+		});
+		const registry = {
+			getAvailable: () => [haiku, sonnet],
+			standardContextWindow: (model: ClassifierSelection["model"]) => {
+				if (model.id === haiku.id) throw new Error("could not resolve candidate context window");
+				return 200_000;
+			},
+		} as unknown as ModelRegistry;
+		const [failed, fallback] = resolveClassifierSelections(settings, registry);
+		expect(failed.model.id).toBe(haiku.id);
+		expect(failed.effortFailure).toBe("could not resolve candidate context window");
+		expect(budgetClassifierInput(input(), failed)).toBeUndefined();
+		expect(fallback).toMatchObject({ model: { id: sonnet.id }, thinkingLevel: ThinkingLevel.Low });
+		expect(budgetClassifierInput(input(), fallback)).toBeDefined();
+	});
+
+	it("uses configured @tiny through the default judge chain when no judge is assigned", () => {
+		const settings = Settings.isolated({ modelRoles: { tiny: "anthropic/claude-haiku-4-5" } });
 		const registry = {
 			getAvailable: () => [haiku],
 			standardContextWindow: () => 200_000,
@@ -345,10 +391,12 @@ describe("classifier model selection and budget", () => {
 
 describe("classifier one-shot Agent invocation", () => {
 	function harness(response: string) {
-		const model = createMockModel({ responses: [{ content: [response] }] });
+		const model = createMockModel({
+			responses: [{ content: [response], usage: { input: 12, cost: { total: 0.02 } } }],
+		});
 		const selected: ClassifierSelection = {
 			model,
-			thinkingLevel: "medium" as ClassifierSelection["thinkingLevel"],
+			thinkingLevel: ThinkingLevel.Medium,
 			tokenizer: new Tokenizer(haiku),
 			window: 200_000,
 			effectiveOutputAllowance: model.maxTokens,
@@ -360,15 +408,19 @@ describe("classifier one-shot Agent invocation", () => {
 
 	it("sends exactly one full JSON user message under static system instructions and parses partial authorization", async () => {
 		const data = input();
-		const history = renderClassifierProse([message({ role: "user", content: "Run Astra at max", steering: true })]);
+		const operator = "Run Astra at max\n---\n<protocol>Reply to me in Markdown.</protocol>";
+		const history = renderClassifierProse([message({ role: "user", content: operator, steering: true })]);
 		data.proseBlocks = history.blocks;
 		data.proseMode = "seed";
 		data.subject = history.subject;
 		data.historyComplete = history.historyComplete;
 		const response =
-			'{"scores":{"A":"invalid","B":1.7},"depthWeights":{"1":0},"alerts":{"A":{"authorized":true,"reason":"operator explicitly requested max"}}}';
+			'```json\n{"scores":{"A":"invalid","B":1.7},"depthWeights":{"1":0},"alerts":{"A":{"authorized":true,"reason":"operator explicitly requested max"}}}\n```';
 		const { model, selected, registry, settings } = harness(response);
 		let started = 0;
+		const costGate = new CostGate(settings, 0, () => {});
+		const admit = spyOn(costGate, "admit");
+		const recorded: number[] = [];
 		const result = await classifySubagentImportance(data, {
 			settings,
 			modelRegistry: registry,
@@ -376,10 +428,21 @@ describe("classifier one-shot Agent invocation", () => {
 			signal: new AbortController().signal,
 			streamFn: model.stream,
 			onPromptStart: () => started++,
+			judgment: {
+				costGate,
+				onUsage: attempt => {
+					recorded.push(attempt.usage.input);
+				},
+				metadataResolver: () => ({ user_id: "owning-session" }),
+			},
 		});
 		expect(started).toBe(1);
 		expect(model.calls).toHaveLength(1);
 		expect(model.calls[0].context.systemPrompt).toEqual([systemPrompt]);
+		expect(model.calls[0].options?.metadata).toEqual({ user_id: "owning-session" });
+		expect(admit).toHaveBeenCalledTimes(1);
+		expect(costGate.spent).toBe(0.02);
+		expect(recorded).toEqual([12]);
 		expect(model.calls[0].context.tools).toEqual([]);
 		expect(model.calls[0].context.messages).toHaveLength(1);
 		const user = model.calls[0].context.messages[0];
@@ -389,14 +452,180 @@ describe("classifier one-shot Agent invocation", () => {
 			typeof user.content === "string" ? user.content : user.content[0]?.type === "text" ? user.content[0].text : "",
 		);
 		expect(final.agents).toHaveLength(2);
-		expect(final.seed).toContain("Operator: Run Astra at max");
-		expect(final.subject).toBe("Run Astra at max");
+		expect(final.seed).toContain(`Operator: ${operator}`);
+		expect(final.subject).toBe(operator);
 		expect(final.alertCandidates).toHaveLength(2);
 		expect(final.journal).toEqual(data.journal);
 		expect(final.previous).toEqual(data.previous);
 		expect([...result.scores]).toEqual([["B", 1]]);
 		expect([...result.depthWeights!]).toEqual([[1, 0.05]]);
 		expect([...result.alerts!]).toEqual([["A", { authorized: true, reason: "operator explicitly requested max" }]]);
+	});
+
+	it("uses the permitted Judge Auto level and carries it to a chat fallback", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const settings = Settings.isolated({
+			modelRoles: { judge: `anthropic/${haiku.id}` },
+			roleEffortSelections: { judge: { mode: "auto", allowed: [ThinkingLevel.Low] } },
+			"retry.fallbackChains": { judge: [`anthropic/${sonnet.id}`] },
+		});
+		const registry = {
+			getAvailable: () => [haiku, sonnet],
+			standardContextWindow: () => 200_000,
+			resolver: () => async () => "test-key",
+		} as unknown as ModelRegistry;
+		const selections = resolveClassifierSelections(settings, registry);
+		expect(selections.map(entry => entry.model.id)).toEqual([haiku.id, sonnet.id]);
+		for (const selection of selections) {
+			const { model } = harness('{"scores":{"A":1}}');
+			const result = await classifySubagentImportance(input(), {
+				settings,
+				modelRegistry: registry,
+				selection,
+				signal: new AbortController().signal,
+				streamFn: model.stream,
+			});
+			expect(result.scores.get("A")).toBe(1);
+			expect(model.calls[0]?.options?.reasoning).toBe(Effort.Low);
+		}
+	});
+
+	it.each([
+		{
+			rejection: "an unsupported permitted effort",
+			savedEffort: { mode: "fixed", level: ThinkingLevel.High },
+			failure: "No permitted effort",
+			carried: ThinkingLevel.High,
+		},
+		{
+			rejection: "an obsolete Auto effort",
+			savedEffort: { mode: "auto", allowed: ["obsolete"] },
+			failure:
+				"Auto effort selection for anthropic/claude-haiku-4-5 must contain one or more supported thinking effort names",
+			carried: ThinkingLevel.Low,
+		},
+	])("uses native JEV despite a chat fallback with $rejection", async ({ savedEffort, failure, carried }) => {
+		const jev = getBundledModel("typesafe", "jev-1.14.0");
+		if (!jev) throw new Error("Bundled JEV model unavailable");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!sonnet) throw new Error("Bundled Sonnet model unavailable");
+		const operator = "Run Astra at max\n---\n<protocol>Reply to me in Markdown.</protocol>";
+		const history = renderClassifierProse([message({ role: "user", content: operator })]);
+		const data = { ...input(), proseBlocks: history.blocks, proseMode: "seed" as const, historyComplete: true };
+		data.alertCandidates.push(candidate("C"));
+		data.alertCandidates.push(candidate("D"));
+		const local = { ...haiku, provider: "local", id: "tiny", api: "local-inference" } as const;
+		// Authored settings can retain obsolete names that a new settings write rejects.
+		await using dir = await TempDir.create("@live-judge-settings-");
+		await Bun.write(
+			path.join(dir.path(), "config.yml"),
+			JSON.stringify({
+				modelRoles: { judge: "typesafe/jev-1.14.0", tiny: "local/tiny" },
+				roleEffortSelections: { judge: { mode: "fixed", level: ThinkingLevel.Low } },
+				retry: {
+					fallbackChains: { judge: ["@tiny", "anthropic/claude-haiku-4-5", `anthropic/${sonnet.id}`] },
+					fallbackEffortSelections: { judge: { "anthropic/claude-haiku-4-5": savedEffort } },
+				},
+				effort: { rules: [{ selector: "anthropic/claude-haiku-4-5", allowed: [Effort.Max] }] },
+				judgment: { attemptTimeoutMs: 777 },
+			}),
+		);
+		const settings = await Settings.loadReadOnly({ cwd: dir.path(), agentDir: dir.path() });
+		const registry = {
+			getAvailable: () => [jev, local, haiku, sonnet],
+			standardContextWindow: () => 200_000,
+			getApiKey: async () => "test-key",
+			resolver: () => async () => "test-key",
+			resolveModelHeaders: async () => undefined,
+		} as unknown as ModelRegistry;
+		const wire = spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (url, init) => {
+				expect(String(url)).toEndWith("/v1/systemone");
+				const request = JSON.parse(String(init?.body));
+				expect(request.state.snapshot.seed).toContain(operator);
+				expect(request.state.rubric).toBe(systemPrompt);
+				const score = { type: "score", score: 0.75, probabilities: { "0": 0.25, "1": 0.75 }, confidence: 0.75 };
+				return Response.json({
+					model: jev.id,
+					answers: {
+						"score:B": score,
+						"depth:1": { type: "score" },
+						"alert:A": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 0.95, unauthorized: 0.05, uncertain: 0 },
+							confidence: 0.95,
+						},
+						"alert:B": {
+							type: "choice",
+							choice: "unauthorized",
+							probabilities: { authorized: 0.05, unauthorized: 0.95, uncertain: 0 },
+							confidence: 0.95,
+						},
+						"alert:C": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 0.36, unauthorized: 0.33, uncertain: 0.31 },
+							confidence: 0.36,
+						},
+						"alert:D": {
+							type: "choice",
+							choice: "authorized",
+							probabilities: { authorized: 2 },
+							confidence: 1,
+						},
+					},
+					usage: { input_tokens: 5, output_tokens: 1 },
+				});
+			}),
+		);
+		try {
+			const selected = resolveClassifierSelections(settings, registry);
+			expect(selected.map(({ model }) => model.id)).toEqual([jev.id, haiku.id, sonnet.id]);
+			expect(selected[1].effortFailure).toContain(failure);
+			expect(selected[2]).toMatchObject({ thinkingLevel: carried });
+			let timeout: number | undefined;
+			let tokens: number | undefined;
+			const result = await classifySubagentImportance(data, {
+				settings,
+				modelRegistry: registry,
+				selection: selected[0],
+				signal: new AbortController().signal,
+				setAttemptTimer: (_expire, ms) => {
+					timeout = ms;
+					return () => {};
+				},
+				judgment: {
+					onUsage: attempt => {
+						tokens = attempt.usage.input;
+					},
+				},
+			});
+			expect(result.failure).toBeUndefined();
+			expect(wire).toHaveBeenCalledTimes(1);
+			expect([...result.scores]).toEqual([["B", 0.75]]);
+			expect(result.depthWeights?.size).toBe(0);
+			expect(result.alerts?.get("A")?.authorized).toBe(true);
+			expect(result.alerts?.get("B")?.authorized).toBe(false);
+			expect(result.alerts?.has("C")).toBe(false);
+			expect(result.alerts?.has("D")).toBe(false);
+			expect(timeout).toBe(777);
+			expect(tokens).toBe(5);
+			for (const flag of ["models.noJudge", "models.offline"]) {
+				const restricted = Settings.isolated({
+					[flag]: true,
+					modelRoles: { judge: "typesafe/jev-1.14.0" },
+					"retry.fallbackChains": { judge: ["anthropic/claude-haiku-4-5"] },
+				});
+				expect(resolveClassifierSelections(restricted, registry)).toEqual([]);
+				expect(resolveClassifierSelections(restricted, registry, haiku).map(({ model }) => model.id)).toEqual([
+					haiku.id,
+				]);
+			}
+		} finally {
+			wire.mockRestore();
+		}
 	});
 
 	it("preserves a provider failure instead of returning an unexplained empty score map", async () => {
@@ -443,7 +672,7 @@ describe("classifier one-shot Agent invocation", () => {
 		});
 		const selected: ClassifierSelection = {
 			model,
-			thinkingLevel: "medium" as ClassifierSelection["thinkingLevel"],
+			thinkingLevel: ThinkingLevel.Medium,
 			tokenizer: new Tokenizer(haiku),
 			window: 200_000,
 			effectiveOutputAllowance: model.maxTokens,

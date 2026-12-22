@@ -40,6 +40,7 @@ import {
 	getProjectDir,
 	isCompiledBinary,
 	parseFrontmatter as parseOmpFrontmatter,
+	parseFrontmatterFile,
 	prompt,
 } from "@oh-my-pi/pi-utils";
 import legacyAvailableSkillsTemplate from "./legacy-pi-available-skills.md" with { type: "text" };
@@ -1319,7 +1320,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			for (const filePath of files) {
 				try {
 					const raw = await Bun.file(filePath).text();
-					const { frontmatter, body } = parseFrontmatter(raw);
+					const { frontmatter, body } = parseFrontmatterFile(filePath, raw, { level: "fatal" });
 					const rawDescription = frontmatter.description;
 					let description = typeof rawDescription === "string" ? rawDescription : "";
 					if (!description) {
@@ -1624,6 +1625,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 				entry.details,
 				entry.timestamp,
 				entry.attribution,
+				entry.excludeFromContext,
 			),
 		];
 	}

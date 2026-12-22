@@ -122,14 +122,21 @@ function fitTranscript(messages: readonly AgentMessage[], budget: number, tokeni
 	const render = (start: number) =>
 		formatSessionHistoryMarkdown(messages.slice(start) as unknown[], TRANSCRIPT_FORMAT).trim();
 	// Smallest start index whose rendering fits; rendering size only shrinks as start grows.
+	// The fitting render is kept, so the winner is not rendered a second time.
 	let low = 0;
 	let high = messages.length;
+	let fitted = "";
 	while (low < high) {
 		const mid = (low + high) >>> 1;
-		if (tokenizer.countTokens(render(mid)) <= budget) high = mid;
-		else low = mid + 1;
+		const rendered = render(mid);
+		if (tokenizer.countTokens(rendered) <= budget) {
+			fitted = rendered;
+			high = mid;
+		} else {
+			low = mid + 1;
+		}
 	}
-	return low < messages.length ? render(low) : "";
+	return fitted;
 }
 
 /** A boundary token that occurs in none of `texts`, so embedded tag-like text cannot close a block. */

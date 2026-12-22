@@ -131,7 +131,6 @@ describe("computeFileLists", () => {
 	it("drops scheme:// URLs from legacy fileOps before rendering <files>", () => {
 		const fileOps = snapcompact.createFileOps();
 		fileOps.read.add("src/read-only.ts");
-		fileOps.read.add("artifact://7");
 		fileOps.edited.add("src/edited.ts");
 		fileOps.edited.add("conflict://1");
 		fileOps.written.add("local://ctx.md");
@@ -165,7 +164,6 @@ describe("isUrlSchemePath", () => {
 	it("flags internal URIs and web URLs", () => {
 		expect(snapcompact.isUrlSchemePath("conflict://1")).toBe(true);
 		expect(snapcompact.isUrlSchemePath("conflict://*")).toBe(true);
-		expect(snapcompact.isUrlSchemePath("artifact://7")).toBe(true);
 		expect(snapcompact.isUrlSchemePath("local://ctx.md")).toBe(true);
 		expect(snapcompact.isUrlSchemePath("history://AuthLoader")).toBe(true);
 		expect(snapcompact.isUrlSchemePath("https://example.com/page")).toBe(true);
@@ -323,6 +321,19 @@ describe("normalize", () => {
 		expect(snapcompact.normalize("™ ‹q› ′ ″ ⇐ ↑")).toBe(`TM <q> ' " <= ^`);
 		// Emoji drops, while characters missing from both selected font and Silver fall back to ?.
 		expect(snapcompact.normalize("emoji 🎞 \u{e000}")).toBe("emoji ?");
+	});
+
+	it("keeps Latin-1-only text on the same rules as mixed Unicode text", () => {
+		const latin = `${"a".repeat(64)}  café\u00a0${snapcompact.DIM_ON}größe${snapcompact.DIM_OFF}\n\nend  `;
+		expect(snapcompact.normalize(latin)).toBe(
+			`${"a".repeat(64)} café ${snapcompact.DIM_ON}größe${snapcompact.DIM_OFF}${snapcompact.NEWLINE_GLYPH}end`,
+		);
+		// DEL and C1 controls sit between ASCII and Latin-1 glyphs and still drop.
+		expect(snapcompact.normalize("a\u007fb\u0085c\u0090d")).toBe("abcd");
+		// One non-Latin-1 code point after a long Latin-1 prefix still folds.
+		expect(snapcompact.normalize(`${"é".repeat(64)} → ✅`)).toBe(`${"é".repeat(64)} -> [OK]`);
+		// Lone surrogates drop; paired astral code points normalize as single characters.
+		expect(snapcompact.normalize("a\ud800b\udc00c 𝐇 𐀀🂡 𠀀")).toBe("abc H 𐀀🂡 ?");
 	});
 });
 
@@ -846,6 +857,31 @@ describe("renderMany", () => {
 		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
 		const silverCap = snapcompact.geometry(silver, 64).capacity;
 		expect(snapcompact.frames("你".repeat(silverCap), { shape: silver, frameSize: 64 })).toBe(1);
+	});
+
+	it("counts the pages renderMany emits for wide, astral, dim and straddling text", async () => {
+		const bitmap = snapcompact.resolveShape(undefined, "8on16-bw"); // cols 8 at 64px
+		const silver = snapcompact.resolveShape(undefined, "silver16-bw");
+		const { capacity, cols } = snapcompact.geometry(bitmap, 64);
+		const samples = [
+			// A wide glyph landing in the last column pads to the next row.
+			`${"a".repeat(cols - 1)}你`.repeat(capacity / cols + 1),
+			// Wide glyphs straddle the page boundary.
+			`${"a".repeat(capacity - 1)}你你`,
+			// Zero-width dim toggles take no cells.
+			`${snapcompact.DIM_ON}${"b".repeat(capacity)}${snapcompact.DIM_OFF}c`,
+			// Astral (surrogate-pair) input: Linear B and a playing card survive normalization as one
+			// cell each, styled letters fold to ASCII, and an unsupported ideograph falls back to `?`.
+			"𐀀🂡x".repeat(capacity / 3),
+			"𝐇𝐞𝐥𝐥𝐨 𠀀".repeat(capacity / 7),
+			`${"한".repeat(capacity / 2 - 1)}x안녕`,
+		];
+		for (const shape of [bitmap, silver]) {
+			for (const text of samples) {
+				const rendered = await snapcompact.renderMany(text, { shape, frameSize: 64 });
+				expect(snapcompact.frames(text, { shape, frameSize: 64 })).toBe(rendered.length);
+			}
+		}
 	});
 
 	it("honors maxFrames and propagates the shape's detail hint", async () => {

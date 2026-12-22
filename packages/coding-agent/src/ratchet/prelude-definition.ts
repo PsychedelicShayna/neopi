@@ -5,7 +5,7 @@ import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
 import type { ExtensionAskDialogResult } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
+import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import { cfgRatchetEnabled } from "../tools/settings";
 import bundledRatchetDocumentation from "../prompts/tools/ratchet.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -173,7 +173,10 @@ async function askApproval(
 		const choice = answer.selectedOptions[0];
 		if (choice === "Approve") return { approved: true };
 		if (choice === "Abort") return { approved: false, aborted: true };
-		const feedback = answer.customInput ?? answer.note ?? (await ui.input("What should change?"));
+		const feedback =
+			answer.customInput ??
+			answer.notes?.find(note => note.option === choice)?.note ??
+			(await ui.input("What should change?"));
 		return { approved: false, aborted: false, feedback: feedback ?? "" };
 	}
 	const choice = await untilAborted(context.signal, () =>
@@ -277,7 +280,7 @@ async function invokeRatchet(
 }
 
 /** Create the ratchet eval prelude; `/ratchet` enables it for the session via `ratchet.enabled`. */
-export function createRatchetPrelude(session: ToolSession): EvalPreludeDefinition {
+export function createRatchetPrelude(session: ToolSession): HostEvalPreludeDefinition {
 	const lookup = catalogPriceLookup(session);
 	return {
 		name: "ratchet",

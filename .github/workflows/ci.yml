@@ -5,43 +5,20 @@ on:
       branches: [neopi, nightly]
    pull_request:
       branches: [neopi, nightly, "nightly/**"]
-      paths:
-         - "packages/**"
+      paths-ignore:
+         - "**/*.md"
+         - "docs/**"
          - "deck/**"
-         - "crates/**"
-         - "scripts/**"
-         - "bazel/**"
-         - "MODULE.bazel"
-         - "MODULE.bazel.lock"
-         - "BUILD.bazel"
-         - ".bazelrc"
-         - ".bazelignore"
-         - ".bazelversion"
-         - "Cargo.toml"
-         - "Cargo.lock"
-         - "deny.toml"
-         - "about.toml"
-         - "LICENSE"
-         - "packages/coding-agent/THIRD-PARTY-NOTICES.txt"
-         - "packages/natives/THIRD-PARTY-NOTICES.txt"
-         - "rust-toolchain.toml"
-         - "rustfmt.toml"
-         - "bun.lock"
-         - "bunfig.toml"
-         - "package.json"
-         - "patches/**"
-         - ".github/**"
-   # "Use workflow from" selects the exact branch/tag to compile; manual runs
-   # always publish a stable release, including when selecting nightly.
+         - ".github/workflows/deck.yml"
+         - ".github/scripts/deck-*"
+   # Manual releases use the channel of the selected branch: nightly or stable.
    workflow_dispatch:
 
-# Supersede stale PR heads and stale nightly builds: a newer nightly push cancels
-# the running nightly build, so only the newest nightly head builds and publishes
-# its prerelease.
-# Unique groups preserve every running and queued neopi push/manual release.
+# A docs-only nightly push must not cancel validation of the preceding code
+# push. Only PRs supersede earlier runs, since they diff the entire PR.
 concurrency:
-   group: "${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly')) && github.ref || github.run_id }}"
-   cancel-in-progress: "${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}"
+   group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+   cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
 
 env:
    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -50,10 +27,10 @@ env:
    # so a filegroup addition cannot silently skip both.
    NATIVES_X64_TARGETS: natives-linux-x64-baseline natives-linux-x64-modern
    NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64-baseline natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64-baseline natives-win32-arm64 natives-win32-x64-baseline
-   # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. omp-kata
-   # runners with reclaim_guest_freed_memory (infra/tune-kata-runtime.sh) run
-   # the SQLite/subprocess-heavy coding-agent suites 1.5-2x slower, which put
-   # several cases (model-registry refresh, session fork, credential bridge)
+   # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. The
+   # SQLite/subprocess-heavy coding-agent suites run slower on CI runners,
+   # which put several cases (model-registry refresh, session fork, credential
+   # bridge)
    # over the 30 s default; 120 s still catches a real hang.
    OMP_TEST_TIMEOUT: "120"
 
@@ -61,9 +38,54 @@ permissions:
    contents: read
 
 jobs:
+   changes:
+      name: Classify changed paths
+      runs-on: ubuntu-22.04
+      env:
+         FULL_CI: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/neopi') }}
+      outputs:
+         core: ${{ steps.paths.outputs.core }}
+         native: ${{ steps.paths.outputs.native }}
+      steps:
+         - uses: actions/checkout@v4
+           if: env.FULL_CI != 'true'
+           with:
+              fetch-depth: 2
+         - id: paths
+           shell: bash
+           env:
+              BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+           run: |
+              set -euo pipefail
+              core=false
+              native=false
+              changed="$RUNNER_TEMP/neopi-changed-paths"
+              # Compare the push's full range (not just its last commit), or
+              # the PR base against GitHub's checked-out merge commit. If the
+              # range is unavailable, run checks instead of silently skipping.
+              if [[ "$FULL_CI" == true || -z "$BASE" || "$BASE" =~ ^0+$ ]] ||
+                 ! { git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BASE"; } ||
+                 ! git diff --no-renames --name-only -z "$BASE" HEAD > "$changed"; then
+                core=true
+                native=true
+              else
+                while IFS= read -r -d '' path; do
+                  case "$path" in
+                    *.md|docs/*|deck/*|.github/workflows/deck.yml|.github/scripts/deck-*) continue ;;
+                    crates/*|Cargo.*|deny.toml|rust-toolchain.toml|rustfmt.toml|BUILD.bazel|MODULE.bazel*|.bazel*|bazel/*|.github/workflows/ci.yml) native=true ;;
+                  esac
+                  core=true
+                done < "$changed"
+              fi
+              {
+                echo "core=$core"
+                echo "native=$native"
+              } >> "$GITHUB_OUTPUT"
+
    release_metadata:
       name: Resolve release metadata
-      # Hosted, not omp-kata: this short version probe gates binary builds.
+      # This short version probe gates binary builds.
+      if: (github.event_name == 'push' && github.ref == 'refs/heads/neopi') || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/neopi' || github.ref == 'refs/heads/nightly'))
       runs-on: ubuntu-22.04
       outputs:
          github-release: ${{ steps.fork.outputs.is-release }}
@@ -73,14 +95,13 @@ jobs:
          - uses: actions/checkout@v4
          - name: Resolve append-only GitHub release tag
            id: fork
-           if: github.event_name != 'pull_request'
            shell: bash
            run: |
               set -euo pipefail
               version=$(node -p "require('./packages/coding-agent/package.json').version")
               channel=stable
               release_tag="v${version}+build.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
-              if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/nightly ]]; then
+              if [[ "$GITHUB_REF" == refs/heads/nightly ]]; then
                 channel=nightly
                 release_tag="v${version}-nightly.${GITHUB_SHA:0:12}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
               fi
@@ -92,11 +113,14 @@ jobs:
 
    check:
       name: Lint, type check & web build
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      needs: [changes]
+      if: needs.changes.outputs.core == 'true'
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
          - name: Verify Rust license compliance (cargo-deny 0.20.2)
+           if: needs.changes.outputs.native == 'true'
            run: |
               # Prebuilt release binary checked against digests pinned here:
               # `cargo install` compiled cargo-deny from source on every run
@@ -126,10 +150,9 @@ jobs:
                 cargo install --locked --force cargo-deny --version "$ver"
               fi
               # `--offline` needs every workspace crate already in the registry
-              # cache. PR runs use a fresh GitHub-hosted runner (see runs-on
-              # above) with no prior cargo work, so nothing populates the index
-              # for our own graph and resolution fails. Non-PR events land on
-              # omp-kata, whose Cargo cache is warm. Fetch first.
+              # cache. Every run uses a fresh GitHub-hosted runner with no prior
+              # cargo work, so nothing populates the index for our own graph
+              # and resolution fails without this. Fetch first.
               cargo fetch --locked
               cargo deny --locked --offline check licenses sources
          - name: Check generated clippy config
@@ -138,193 +161,6 @@ jobs:
            run: bun run ci:check:full
          - name: Build collab web
            run: bun run collab:web:build
-
-   deck:
-      name: Deck typecheck, web build & tests
-      runs-on: ubuntu-24.04
-      needs: [native_addons]
-      if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
-      timeout-minutes: 25
-      env:
-         NPI_DECK_BACKEND: ${{ github.workspace }}
-         NODE_OPTIONS: --max-old-space-size=4096
-      steps:
-         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-           with:
-              fetch-depth: 0
-              persist-credentials: false
-         - name: Set deck state paths
-           run: |
-              # The runner context is not available in job-level env, so the
-              # path that lives under runner.temp is exported here instead.
-              echo "NPI_DECK_HOME=$RUNNER_TEMP/deck-home" >> "$GITHUB_ENV"
-         - name: Select deck and backend changes
-           id: changes
-           shell: bash
-           env:
-              EVENT: ${{ github.event_name }}
-              BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-              HEAD: ${{ github.sha }}
-           run: |
-              set -euo pipefail
-              selected=false
-              if [[ "$EVENT" == workflow_dispatch || -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
-                selected=true
-              else
-                git diff --name-only -z "$BASE" "$HEAD" > "$RUNNER_TEMP/deck-changes"
-                while IFS= read -r -d '' file; do
-                  case "$file" in
-                    deck/*|packages/coding-agent/*|packages/ai/*|packages/utils/*|packages/catalog/*|packages/agent/*|packages/tui/*|package.json|bun.lock|.github/workflows/ci.yml|.github/actions/*|.github/scripts/deck-*)
-                      selected=true
-                      ;;
-                  esac
-                done < "$RUNNER_TEMP/deck-changes"
-              fi
-              echo "selected=$selected" >> "$GITHUB_OUTPUT"
-              if [[ "$selected" != true ]]; then
-                echo "Deck checks skipped: no deck, imported backend, dependency or deck-CI changes." >> "$GITHUB_STEP_SUMMARY"
-              fi
-         - uses: ./.github/actions/bun-install
-           if: steps.changes.outputs.selected == 'true'
-         - uses: ./.github/actions/native-artifacts
-           if: steps.changes.outputs.selected == 'true'
-           with:
-              targets: linux-x64-baseline linux-x64-modern
-              stash: ${{ needs.native_addons.outputs.stash }}
-         - name: Record and load the staged workspace native addon
-           id: native
-           if: steps.changes.outputs.selected == 'true'
-           shell: bash
-           run: |
-              set -euo pipefail
-              bun deck/scripts/native-addon.ts --built
-              bun -e 'import "./packages/natives/native/index.js";'
-         - name: Prepare and prove the Linux read-only sandbox
-           id: sandbox
-           if: steps.changes.outputs.selected == 'true'
-           shell: bash
-           run: |
-              set -euo pipefail
-              sudo apt-get update
-              sudo apt-get install --yes bubblewrap
-              bwrap --version
-              id
-              sysctl kernel.apparmor_restrict_unprivileged_userns || true
-              sysctl kernel.unprivileged_userns_clone || true
-              sysctl user.max_user_namespaces || true
-              if [[ -r /sys/module/apparmor/parameters/enabled ]]; then cat /sys/module/apparmor/parameters/enabled; fi
-              if [[ -r /proc/self/attr/current ]]; then cat /proc/self/attr/current; fi
-              grep -E '^(Uid|Gid|CapEff|NoNewPrivs|Seccomp):' /proc/self/status || true
-              # Ubuntu 24.04 restricts unprivileged user namespaces by default.
-              # Relax runner policy, never the production sandbox command.
-              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
-                echo "::warning::Could not relax AppArmor userns policy; the sandbox startup probe will report whether namespaces work."
-              since="$(date --iso-8601=seconds)"
-              status=0
-              bun .github/scripts/deck-sandbox.ts || status=$?
-              # A denial is not by itself proof of AppArmor. Keep kernel/audit
-              # evidence on successful and failed startups, without filtering stderr.
-              sudo journalctl --kernel --since "$since" --no-pager -n 100 || true
-              if [[ "$status" != 0 ]]; then
-                echo "Deck sandbox setup failed before tests. Inspect raw bwrap stderr and the namespace/security evidence above." >> "$GITHUB_STEP_SUMMARY"
-              fi
-              exit "$status"
-         - name: Typecheck deck server, Telegram, protocol and web
-           if: steps.changes.outputs.selected == 'true'
-           run: bun deck/.github/scripts/typecheck.ts
-         - name: Build deck web
-           if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.sandbox.outcome == 'success' }}
-           working-directory: deck/apps/web
-           run: bun run build
-         - name: Test deck workspaces
-           id: tests
-           # Independent evidence after compiler/build failures, but not after
-           # an install, native artifact or sandbox setup failure.
-           if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.sandbox.outcome == 'success' }}
-           continue-on-error: true
-           working-directory: deck
-           env:
-              FORCE_COLOR: "0"
-              NO_COLOR: "1"
-           shell: bash
-           run: |
-              set -euo pipefail
-              bun test . ./.github/scripts 2>&1 | tee "$RUNNER_TEMP/deck-tests.log"
-         - name: Report informational deck test counts and failing names
-           if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
-           run: bun .github/scripts/deck-test-summary.ts "${{ runner.temp }}/deck-tests.log" "${{ steps.tests.outcome }}"
-
-   # native-artifacts rejects macOS/Windows targets on PRs; their producer only
-   # publishes on non-PR runs. Keep these consumers nightly-only rather than
-   # expanding native build cost and runner exposure for deck PRs.
-   deck_platforms:
-      name: "Deck checks: ${{ matrix.os }}"
-      if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.native_addons_cross.result == 'success' }}
-      needs: [native_addons_cross]
-      strategy:
-         fail-fast: false
-         matrix:
-            include:
-               - { os: macos-15, native_targets: darwin-arm64 }
-               - { os: windows-2025, native_targets: win32-x64-baseline }
-      runs-on: ${{ matrix.os }}
-      timeout-minutes: 40
-      defaults:
-         run:
-            shell: bash
-      env:
-         NPI_DECK_BACKEND: ${{ github.workspace }}
-         NODE_OPTIONS: --max-old-space-size=4096
-      steps:
-         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-           with:
-              persist-credentials: false
-         - name: Set deck state paths
-           run: |
-              # The runner context is not available in job-level env, so the
-              # paths that live under runner.temp are exported here instead.
-              echo "NPI_DECK_HOME=$RUNNER_TEMP/deck-home" >> "$GITHUB_ENV"
-              echo "PI_CODING_AGENT_DIR=$RUNNER_TEMP/deck-agent" >> "$GITHUB_ENV"
-         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-         - name: Restore bun store
-           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-           with:
-              path: ~/.bun/install/cache
-              key: bun-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
-              restore-keys: |
-                 bun-${{ runner.os }}-
-         - name: Install frozen workspace dependencies
-           run: bun install --frozen-lockfile
-         - name: Install the existing cross-platform native artifact
-           uses: ./.github/actions/native-artifacts
-           with:
-              targets: ${{ matrix.native_targets }}
-         - name: Record and load the staged workspace native addon
-           id: native
-           run: |
-              set -euo pipefail
-              bun deck/scripts/native-addon.ts --built
-              bun -e 'import "./packages/natives/native/index.js";'
-         - name: Typecheck deck server, Telegram, protocol and web
-           run: bun deck/.github/scripts/typecheck.ts
-         - name: Build deck web
-           if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-           working-directory: deck/apps/web
-           run: bun run build
-         - name: Test deck workspaces
-           id: tests
-           if: ${{ !cancelled() && steps.native.outcome == 'success' }}
-           continue-on-error: true
-           working-directory: deck
-           env:
-              FORCE_COLOR: "0"
-              NO_COLOR: "1"
-           run: |
-              set -euo pipefail
-              bun test . ./.github/scripts 2>&1 | tee "$RUNNER_TEMP/deck-tests.log"
-         - name: Report informational deck test counts and failing names
-           if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
-           run: bun .github/scripts/deck-test-summary.ts "${{ runner.temp }}/deck-tests.log" "${{ steps.tests.outcome }}"
 
    # MODULE.bazel.lock caches the crate_universe (@crates) extension result,
    # keyed by Cargo.toml/Cargo.lock/member-manifest hashes. While current, a
@@ -337,6 +173,8 @@ jobs:
    # without bazelisk can commit it as-is.
    bazel_lock:
       name: Check MODULE.bazel.lock freshness
+      needs: [changes]
+      if: needs.changes.outputs.native == 'true'
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
@@ -353,15 +191,11 @@ jobs:
               name: MODULE.bazel.lock
               path: MODULE.bazel.lock
 
-   # Rust validation (tests, clippy, rustfmt) runs on non-PR events only.
-   # Native-changing PRs are rare enough that they do not warrant PR-side
-   # Rust validation or a PR-side addon build (see native_addons): Rust is
-   # validated post-merge on main (kata remote cache, warm) and again at
-   # release. A skipped required check still satisfies branch protection.
    rust_validate:
       name: Validate Rust workspace (bazel)
-      if: github.event_name != 'pull_request'
-      runs-on: omp-kata
+      needs: [changes]
+      if: needs.changes.outputs.native == 'true'
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
@@ -376,82 +210,151 @@ jobs:
          # Clippy scope mirrors `cargo clippy --workspace` (libraries only, no
          # test targets) plus the strict/default split: crates with
          # `[lints] workspace = true` get the workspace policy.
-         # pi-builtins allows every clippy group in its own manifest (ported
+         # omp-builtins allows every clippy group in its own manifest (ported
          # uutils/jaq code) but is still held to zero rustc warnings;
          # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
          - name: Clippy (workspace lint policy on opted-in crates)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/pi-ast/... + //crates/pi-diff/... + //crates/pi-edit/... + //crates/pi-iso/... + //crates/pi-natives/... + //crates/pi-shell/... + //crates/pi-vcs/... + //crates/pi-voice/... + //crates/pi-walker/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-strict --
          - name: Clippy (default lints elsewhere)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/pi-ast/... + //crates/pi-diff/... + //crates/pi-edit/... + //crates/pi-iso/... + //crates/pi-natives/... + //crates/pi-shell/... + //crates/pi-vcs/... + //crates/pi-voice/... + //crates/pi-walker/...) - //crates/pi-builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...) - //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy --
-         - name: Clippy (manifest allows on ported pi-builtins)
+         - name: Clippy (manifest allows on ported omp-builtins)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/pi-builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library', //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-ported --
          - name: Rustfmt
            run: bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=rustfmt //crates/...
 
-   # Provides the linux-x64 addon pair every downstream TS job installs.
-   #
-   # PRs never build. They restore the pair main built for the same native
-   # sources from actions/cache (key = hash of every native build input:
-   # toolchain and build settings plus crates/** and BUILD.bazel). With no
-   # exact entry (the PR changes native inputs, or main has not built this
-   # state yet) they take main's newest entry, and with no entry at all the
-   # latest npm release. The workspace loader skips its version sentinel for
-   # workspace loads, so any of these load under a newer checkout. Testing
-   # against main's build instead of the last release keeps merged-but-
-   # unreleased native fixes from failing every PR that did not touch Rust
-   # (a merged grep fix plus its TS test failed 75 PR runs against the
-   # 18.3.1 addon). Only main saves; see the save step for why.
-   #
-   # Main (kata, cluster remote cache) builds only the pair here so the TS
-   # fan-out starts as soon as it links; native_addons_cross builds every
-   # other target in parallel. Job name says "bazel" for continuity
-   # with required checks.
-   native_addons:
-      name: Build native addons (bazel)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
-      # actions: write lets main prune superseded addon cache entries.
+   # Turns the two target lists into the leg matrices, so the lists in `env`
+   # stay the only place a target is named. native_addons_cross checks that
+   # together they equal //:natives-all.
+   native_targets:
+      name: Resolve native addon targets
+      needs: [changes]
+      if: github.event_name != 'pull_request' && needs.changes.outputs.core == 'true'
+      runs-on: ubuntu-22.04
+      outputs:
+         x64: ${{ steps.lists.outputs.x64 }}
+         cross: ${{ steps.lists.outputs.cross }}
+      steps:
+         - name: Emit target matrices
+           id: lists
+           shell: bash
+           run: |
+              set -euo pipefail
+              read -r -a x64 <<< "$NATIVES_X64_TARGETS"
+              read -r -a cross <<< "$NATIVES_CROSS_TARGETS"
+              {
+                echo "x64=$(printf '%s\n' "${x64[@]}" | jq -R . | jq -sc .)"
+                echo "cross=$(printf '%s\n' "${cross[@]}" | jq -R . | jq -sc .)"
+              } >> "$GITHUB_OUTPUT"
+
+   # Restore each Linux x64 addon by exact native source key or build it with
+   # Bazel and save it. Pushes and dispatches use these for the TS test fan-out.
+   native_legs_x64:
+      name: "Native addon: ${{ matrix.target }}"
+      if: github.event_name != 'pull_request'
+      needs: [native_targets]
+      runs-on: ubuntu-22.04
+      # actions: write lets the leg prune superseded addon cache entries.
       permissions:
          contents: read
          actions: write
+      strategy:
+         fail-fast: false
+         matrix:
+            target: ${{ fromJSON(needs.native_targets.outputs.x64) }}
+      steps:
+         - uses: actions/checkout@v4
+         - uses: ./.github/actions/native-addon
+           with:
+              target: ${{ matrix.target }}
+              group: x64
+
+   # The darwin, arm64, musl and win32 addons feed only release jobs.
+   native_legs_cross:
+      name: "Native addon: ${{ matrix.target }}"
+      if: needs.release_metadata.outputs.github-release == 'true'
+      needs: [native_targets, release_metadata]
+      runs-on: ubuntu-22.04
+      # One uncached hosted target took up to 34 min (darwin-arm64, run
+      # 47085791517); all seven serially took 1h51m-2h12m.
+      timeout-minutes: 180
+      permissions:
+         contents: read
+         actions: write
+      strategy:
+         fail-fast: false
+         matrix:
+            target: ${{ fromJSON(needs.native_targets.outputs.cross) }}
+      steps:
+         - uses: actions/checkout@v4
+         - uses: ./.github/actions/native-addon
+           with:
+              target: ${{ matrix.target }}
+              group: cross
+
+   # Provides the linux-x64 addon pair every downstream TS job installs.
+   #
+   # PRs never build. They restore the pair a nightly or neopi push built for
+   # the same native sources from actions/cache: the per-target entries the
+   # native_legs_x64 legs save, keyed on the native-addon-key hash of every
+   # native build input. With no exact entry (the PR changes native inputs,
+   # or its base has not built this state yet) they take the newest entry,
+   # and with none at all the latest npm release. The workspace loader skips
+   # its version sentinel for workspace loads, so any of these load under a
+   # newer checkout. Testing against the base branch's build instead of the
+   # last release keeps merged-but-unreleased native fixes from failing every
+   # PR that did not touch Rust (a merged grep fix plus its TS test failed 75
+   # PR runs against the 18.3.1 addon).
+   #
+   # Non-PR runs collect the pair from native_legs_x64, whose legs only ever
+   # use an exact cache key, so the TS fan-out starts as soon as both legs
+   # finish. Job name says "bazel" for continuity with required checks.
+   native_addons:
+      name: Build native addons (bazel)
+      needs: [changes, native_legs_x64]
+      if: ${{ !cancelled() && needs.changes.outputs.core == 'true' &&
+         (github.event_name == 'pull_request' || needs.native_legs_x64.result == 'success') }}
+      runs-on: ubuntu-22.04
       outputs:
          # "<artifact-relative path>=<sha256>" pairs; kata consumers restore
          # these from the in-cluster stash (see native-artifacts).
          stash: ${{ steps.stage.outputs.stash }}
       steps:
          - uses: actions/checkout@v4
-         - name: Compute native addon cache key
-           id: natives-key
-           shell: bash
-           env:
-              # Must stay identical on every event: PRs look up the entry main
-              # saved for the same inputs.
-              NATIVE_INPUTS_HASH: ${{ hashFiles('Cargo.toml', 'Cargo.lock', 'MODULE.bazel', 'MODULE.bazel.lock', 'rust-toolchain.toml', 'rustfmt.toml', '.bazelrc', '.bazelignore', '.bazelversion', 'bazel/**', 'crates/**', 'BUILD.bazel') }}
-           run: |
-              echo "prefix=natives-linux-x64-v1-" >> "$GITHUB_OUTPUT"
-              echo "key=natives-linux-x64-v1-$NATIVE_INPUTS_HASH" >> "$GITHUB_OUTPUT"
 
-         # ---- PR path: main-built addons from actions/cache, else npm ----
+         # ---- PR path: base-built addons from actions/cache, else npm ----
          # `ci-natives` is a plain workspace-relative path on purpose: the
-         # cache version hashes the literal path list, so kata (save) and
-         # hosted (restore) must spell it identically, and upload-artifact
-         # skips dot-directories by default.
-         - name: Restore main-built native addons
-           id: natives-cache
+         # cache version hashes the literal path list, so the saving leg and
+         # this restore must spell it identically, and upload-artifact skips
+         # dot-directories by default.
+         - id: natives-key
+           if: github.event_name == 'pull_request'
+           uses: ./.github/actions/native-addon-key
+         - name: Restore base-built linux-x64-baseline addon
+           id: natives-cache-baseline
            if: github.event_name == 'pull_request'
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
            with:
               path: ci-natives
-              key: ${{ steps.natives-key.outputs.key }}
+              key: native-addon-v1-natives-linux-x64-baseline-${{ steps.natives-key.outputs.hash }}
               restore-keys: |
-                 ${{ steps.natives-key.outputs.prefix }}
+                 native-addon-v1-natives-linux-x64-baseline-
+         - name: Restore base-built linux-x64-modern addon
+           id: natives-cache-modern
+           if: github.event_name == 'pull_request'
+           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: ci-natives
+              key: native-addon-v1-natives-linux-x64-modern-${{ steps.natives-key.outputs.hash }}
+              restore-keys: |
+                 native-addon-v1-natives-linux-x64-modern-
          - name: Fetch release native addons (npm)
-           if: github.event_name == 'pull_request' && steps.natives-cache.outputs.cache-matched-key == ''
+           if: github.event_name == 'pull_request' && (steps.natives-cache-baseline.outputs.cache-matched-key == '' || steps.natives-cache-modern.outputs.cache-matched-key == '')
            shell: bash
            run: |
               set -euo pipefail
@@ -463,6 +366,7 @@ jobs:
               fi
               echo "Fetching $tarball"
               curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
+              rm -rf ci-natives
               mkdir -p ci-natives/natives-linux-x64-baseline ci-natives/natives-linux-x64-modern
               cp "$RUNNER_TEMP/package/pi_natives.linux-x64-baseline.node" ci-natives/natives-linux-x64-baseline/
               cp "$RUNNER_TEMP/package/pi_natives.linux-x64-modern.node" ci-natives/natives-linux-x64-modern/
@@ -472,53 +376,27 @@ jobs:
            if: github.event_name == 'pull_request'
            shell: bash
            env:
-              EXACT: ${{ steps.natives-cache.outputs.cache-hit }}
-              MATCHED: ${{ steps.natives-cache.outputs.cache-matched-key }}
+              EXACT_BASELINE: ${{ steps.natives-cache-baseline.outputs.cache-hit }}
+              EXACT_MODERN: ${{ steps.natives-cache-modern.outputs.cache-hit }}
+              MATCHED_BASELINE: ${{ steps.natives-cache-baseline.outputs.cache-matched-key }}
+              MATCHED_MODERN: ${{ steps.natives-cache-modern.outputs.cache-matched-key }}
            run: |
-              if [ "$EXACT" = true ]; then
-                echo "Using main's addons for this exact native source state ($MATCHED)."
-              elif [ -n "$MATCHED" ]; then
-                echo "::notice title=Native addons not source-matched::No main build matches this PR's native sources; testing against main's newest addon build ($MATCHED). Native changes are validated post-merge on main and at release."
+              if [ "$EXACT_BASELINE" = true ] && [ "$EXACT_MODERN" = true ]; then
+                echo "Using the base branch's addons for this exact native source state ($MATCHED_BASELINE, $MATCHED_MODERN)."
+              elif [ -n "$MATCHED_BASELINE" ] && [ -n "$MATCHED_MODERN" ]; then
+                echo "::notice title=Native addons not source-matched::No base build matches this PR's native sources; testing against the newest base addon builds ($MATCHED_BASELINE, $MATCHED_MODERN). Native changes are validated post-merge and at release."
               else
-                echo "::notice title=Native addons from npm::No main-built addon cache entry is available; testing against the latest npm release addons."
+                echo "::notice title=Native addons from npm::No base-built addon cache entry is available for both targets; testing against the latest npm release addons."
               fi
 
-         # ---- main path: bazel build of the linux-x64 pair ----
-         - id: cache
+         # ---- push path: the pair the native_legs_x64 legs provided ----
+         - name: Download linux-x64 native addon legs
            if: github.event_name != 'pull_request'
-           uses: ./.github/actions/bazel-cache
-         - name: Build linux-x64 native addons
-           if: github.event_name != 'pull_request'
-           run: |
-              set -eo pipefail
-              if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
-              # The addon cdylib links each peak at several GiB of rustc RSS;
-              # building several addons in one invocation runs them
-              # concurrently, which OOMs the kata pod and takes the bazel
-              # server with it (exit 37 "Server terminated abruptly", runs
-              # 30556752623 / 30557524371). Build one addon per invocation —
-              # analysis and cached actions are shared through the persistent
-              # server, so only the heavy links serialize.
-              : > "$RUNNER_TEMP/bazel-build.log"
-              for target in $NATIVES_X64_TARGETS; do
-                bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build "//:$target" 2>&1 | tee -a "$RUNNER_TEMP/bazel-build.log"
-              done
-              for target in $NATIVES_X64_TARGETS; do
-                mkdir -p "ci-natives/$target"
-                cp -L bazel-bin/"$target"/*.node "ci-natives/$target/"
-              done
-         # Cache-hit visibility: a supposedly warm build that executes
-         # thousands of actions is the failure mode that made CI slow — make
-         # it visible in the run summary instead of discovering it weeks in.
-         - name: Report bazel cache stats
-           if: github.event_name != 'pull_request'
-           shell: bash
-           run: |
-              # Bazel runs with --color=yes (config=ci); strip ANSI before
-              # matching — escapes split "INFO:" from the process count in
-              # the raw log.
-              summary=$(sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/bazel-build.log" | grep -E '[0-9]+ processes:' | tail -1 || true)
-              echo "::notice title=Bazel build summary::${summary:-no process summary found}"
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              pattern: native-leg-x64-*
+              path: ci-natives
+              merge-multiple: true
 
          # ---- both paths ----
          # A corrupt download or cache entry must fail here, not as a
@@ -590,44 +468,6 @@ jobs:
                   echo "::warning title=Native addon stash::could not stash $rel; consumers will download the artifact"
                 fi
               done
-         # Only main saves: an entry saved on any other ref is readable by
-         # that ref alone yet counts against the shared 10 GB repo quota,
-         # whose LRU eviction has already cost the darwin release archives.
-         # Probe first so an existing entry is not re-uploaded, then keep
-         # only the newest two entries so the footprint stays ~100 MB.
-         # The three steps below run only on main (never exercised by PR or
-         # branch runs) and are pure optimization for later PRs: a failure
-         # must never fail native_addons and with it every test job.
-         - name: Probe native addon cache entry
-           id: natives-cache-probe
-           if: github.event_name != 'pull_request' && github.ref == 'refs/heads/neopi'
-           continue-on-error: true
-           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-           with:
-              path: ci-natives
-              key: ${{ steps.natives-key.outputs.key }}
-              lookup-only: true
-         - name: Save native addon cache entry
-           if: github.event_name != 'pull_request' && github.ref == 'refs/heads/neopi' && steps.natives-cache-probe.outputs.cache-hit != 'true'
-           continue-on-error: true
-           uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-           with:
-              path: ci-natives
-              key: ${{ steps.natives-key.outputs.key }}
-         - name: Prune superseded native addon cache entries
-           if: github.event_name != 'pull_request' && github.ref == 'refs/heads/neopi' && steps.natives-cache-probe.outputs.cache-hit != 'true'
-           continue-on-error: true
-           shell: bash
-           env:
-              GH_TOKEN: ${{ github.token }}
-              PREFIX: ${{ steps.natives-key.outputs.prefix }}
-           run: |
-              # Best-effort: a failed prune leaves eviction to GitHub's LRU.
-              gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/neopi --key "$PREFIX" \
-                  --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' \
-                | while read -r id; do
-                    gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
-                  done || true
 
          - name: Upload linux-x64 native addon artifact
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -635,41 +475,31 @@ jobs:
               name: natives-linux-x64
               path: ci-natives/natives-linux-x64-*/*.node
               if-no-files-found: error
-              retention-days: 1
+              retention-days: 7
 
-   # The remaining targets (darwin, arm64, musl and win32 cross builds). Only
-   # release jobs consume them, so they build beside the TS fan-out instead of
-   # ahead of it: serially after the pair they held every test job back ~10
-   # min on native-changing main pushes. Non-PR only, like rust_validate;
-   # the build also keeps the remote cache warm for release runs.
+   # Collects the cross legs into the single `native-addons` artifact the
+   # release jobs download, after checking that it holds exactly one addon
+   # per cross target and that the two target lists cover
+   # //:natives-all. Each leg already checked its own addon (the darwin-arm64
+   # leg runs the Apple Foundation Models bridge check on the uploaded bytes).
    native_addons_cross:
       name: Build native addons (bazel, cross targets)
       if: github.event_name != 'pull_request'
-      runs-on: omp-kata
+      needs: [native_legs_cross]
+      runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4
-         - id: cache
-           uses: ./.github/actions/bazel-cache
-         - name: Build cross-target native addons
-           run: |
-              set -eo pipefail
-              if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
-              # One addon per invocation, for the OOM reason in native_addons.
-              : > "$RUNNER_TEMP/bazel-build.log"
-              for target in $NATIVES_CROSS_TARGETS; do
-                bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build "//:$target" 2>&1 | tee -a "$RUNNER_TEMP/bazel-build.log"
-              done
-         # The two jobs' target lists must together cover //:natives-all
-         # exactly; a target added to the filegroup but to neither list would
-         # otherwise silently never build or ship. cquery, not query: the rc's
-         # --config=ci is defined for build only, which cquery inherits and
-         # query rejects; this also reuses the warm server.
+         # The two lists must together cover //:natives-all exactly; a target
+         # added to the filegroup but to neither list would otherwise silently
+         # never build or ship. Plain query without the cache rc: its
+         # --config=ci is defined for build only, which query rejects, and
+         # listing labels needs no toolchain.
          - name: Check addon target lists cover natives-all
            run: |
               set -euo pipefail
               read -r -a listed <<< "$NATIVES_X64_TARGETS $NATIVES_CROSS_TARGETS"
               expected="$(printf '%s\n' "${listed[@]}" | sort)"
-              actual="$(bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" cquery 'labels(srcs, //:natives-all)' 2>"$RUNNER_TEMP/query.err" | sed -E 's/ \(.*\)$//; s/.*://' | sort)" || {
+              actual="$(bazelisk query 'labels(srcs, //:natives-all)' 2>"$RUNNER_TEMP/query.err" | sed -E 's/.*://' | sort)" || {
                 cat "$RUNNER_TEMP/query.err"
                 exit 1
               }
@@ -678,54 +508,55 @@ jobs:
                 diff <(echo "$expected") <(echo "$actual") || true
                 exit 1
               fi
-         - name: Verify Apple Foundation Models bridge
-           run: |
-              set -euo pipefail
-              addon=bazel-bin/natives-darwin-arm64/pi_natives.darwin-arm64.node
-              # The bridge is embedded as a separate dylib (module OmpAppleFm),
-              # never linked: a linked Swift runtime crashes the addon on load
-              # on older macOS.
-              grep -aqF OmpAppleFm "$addon" ||
-                 { echo "::error::Darwin arm64 addon was built without the Apple Foundation Models bridge"; exit 1; }
-              dylibs="$(llvm-objdump --macho --dylibs-used "$addon")"
-              if grep -E 'libswift|FoundationModels' <<< "$dylibs"; then
-                 echo "::error::Darwin arm64 addon links the Swift runtime or FoundationModels directly"; exit 1
-              fi
-         - name: Report bazel cache stats
+         - name: Download cross-target native addon legs
+           uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+           with:
+              pattern: native-leg-cross-*
+              path: ci-natives
+              merge-multiple: true
+         - name: Check the assembled cross addons
            shell: bash
            run: |
-              summary=$(sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/bazel-build.log" | grep -E '[0-9]+ processes:' | tail -1 || true)
-              echo "::notice title=Bazel build summary::${summary:-no process summary found}"
+              set -euo pipefail
+              read -r -a cross <<< "$NATIVES_CROSS_TARGETS"
+              for t in "${cross[@]}"; do
+                n="$(find "ci-natives/$t" -maxdepth 1 -type f -name '*.node' 2>/dev/null | wc -l)"
+                if [ "$n" -ne 1 ]; then
+                  echo "::error::Expected one addon in ci-natives/$t, found $n"
+                  exit 1
+                fi
+              done
+              total="$(find ci-natives -type f | wc -l)"
+              if [ "$total" -ne "${#cross[@]}" ]; then
+                echo "::error::Expected ${#cross[@]} cross addons, found $total files"
+                find ci-natives -type f
+                exit 1
+              fi
+              find ci-natives -type f -exec sha256sum {} +
          # Everything except the linux-x64 pair, which native_addons ships as
          # its own small `natives-linux-x64` artifact.
          - name: Upload remaining native addon artifacts
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: native-addons
-              path: |
-                 bazel-bin/natives-*/*.node
-                 !bazel-bin/natives-linux-x64-*/*.node
+              path: ci-natives/natives-*/*.node
               if-no-files-found: error
-              retention-days: 1
+              retention-days: 7
 
    test_coding_agent_native:
       name: "Test coding-agent native/unit (TS) ${{ matrix.shard }}"
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
-      # The longest PR job, so it runs as three shards on hosted PR runners
-      # (two left the slower shard ~25 s behind every other job). Main keeps
-      # one: omp-kata caps at 8 runners and the fan-out already fills it.
-      # Declared first among the test jobs: when the 8-runner pool is full
-      # the longest bucket should not be the one left queued (probe run
-      # 36238796966 queued it 1.9 min behind the shorter buckets).
+      # The longest test job, so it runs as three shards on hosted runners
+      # (two left the slower shard ~25 s behind every other job).
       # No required check keys on this job name (branch protection and
       # rulesets are off for main/omp2), so the per-shard names are safe.
       strategy:
          fail-fast: false
          matrix:
-            shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
+            shard: ["1/3", "2/3", "3/3"]
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install
@@ -741,7 +572,7 @@ jobs:
 
    test_workspace:
       name: Test TS workspace fast
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -759,7 +590,7 @@ jobs:
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
@@ -777,7 +608,7 @@ jobs:
 
    test_ts_native:
       name: Test TS native/integration packages
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -795,7 +626,7 @@ jobs:
 
    test_coding_agent_ui:
       name: Test coding-agent UI/TUI (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -813,7 +644,7 @@ jobs:
 
    test_coding_agent_runtime:
       name: Test coding-agent runtime/session (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
@@ -833,7 +664,7 @@ jobs:
 
    test_smoke:
       name: Test CLI smoke (TS)
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 15
@@ -849,7 +680,7 @@ jobs:
 
    install_methods:
       name: Install method smoke tests
-      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'omp-kata' }}
+      runs-on: ubuntu-22.04
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       steps:
@@ -1084,14 +915,65 @@ jobs:
 
    release_github:
       name: Publish GitHub release
+      # Hosted macOS arm64 capacity runs out often enough that its smoke job is
+      # sometimes never assigned a runner and ends cancelled with no steps. On
+      # nightly only, that one case is waived and the binary ships marked
+      # untested. A smoke that ran and failed, any other target, and every
+      # stable release still block. The first step below decides from the job list.
       if: ${{ needs.release_metadata.outputs.github-release == 'true' && !cancelled() &&
          needs.release_binary.result == 'success' &&
-         needs.release_smoke.result == 'success' }}
+         (needs.release_smoke.result == 'success' ||
+          (needs.release_metadata.outputs.github-channel == 'nightly' && needs.release_smoke.result != 'skipped')) }}
       needs: [release_metadata, release_binary, release_smoke]
       runs-on: ubuntu-22.04
       permissions:
          contents: write
+         actions: read
       steps:
+         - name: Require every smoke to pass (nightly waives an unassigned darwin-arm64)
+           id: smoke
+           shell: bash
+           env:
+              GH_TOKEN: ${{ github.token }}
+              RELEASE_CHANNEL: ${{ needs.release_metadata.outputs.github-channel }}
+              SMOKE_RESULT: ${{ needs.release_smoke.result }}
+              # Must list exactly the release_smoke matrix's target_id values.
+              EXPECTED_TARGETS: linux-x64 linux-arm64 linux-musl-x64 linux-musl-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
+           run: |
+              set -euo pipefail
+              echo 'notes<<EOF' >> "$GITHUB_OUTPUT"
+              if [ "$SMOKE_RESULT" = success ]; then echo 'EOF' >> "$GITHUB_OUTPUT"; exit 0; fi
+              # Only nightly reaches here with a non-green aggregate (see the job's if).
+              [ "$RELEASE_CHANNEL" = nightly ] || { echo "::error::smoke result $SMOKE_RESULT on $RELEASE_CHANNEL"; exit 1; }
+              # filter=latest: each job's newest attempt, so a single-job rerun
+              # still sees the earlier attempt's successful siblings.
+              jobs=$(gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.name | startswith("Smoke release binary: ")) |
+                      [(.name | sub("^Smoke release binary: "; "")), .conclusion // "none", ((.steps // []) | length), (.runner_id // 0)] | @tsv')
+              declare -A seen=()
+              while IFS=$'\t' read -r target conclusion steps runner; do
+                [ -n "$target" ] || continue
+                [ -z "${seen[$target]:-}" ] || { echo "::error::duplicate smoke result for $target"; exit 1; }
+                seen[$target]="$conclusion $steps $runner"
+              done <<< "$jobs"
+              waived=""
+              for target in $EXPECTED_TARGETS; do
+                [ -n "${seen[$target]:-}" ] || { echo "::error::no smoke result for $target"; exit 1; }
+                read -r conclusion steps runner <<< "${seen[$target]}"
+                [ "$conclusion" = success ] && continue
+                if [[ $target == darwin-arm64 && $conclusion == cancelled && $steps == 0 && $runner == 0 ]]; then
+                  echo "::warning::smoke $target never got a runner; shipping it marked untested"
+                  waived=$target
+                  continue
+                fi
+                echo "::error::smoke $target ended $conclusion (steps=$steps, runner=$runner)"
+                exit 1
+              done
+              [ "${#seen[@]}" -eq "$(wc -w <<< "$EXPECTED_TARGETS")" ] || { echo "::error::unexpected smoke jobs: ${!seen[*]}"; exit 1; }
+              [ -n "$waived" ] || { echo "::error::smoke result $SMOKE_RESULT but every target passed"; exit 1; }
+              printf '> [!WARNING]\n> Not smoke-tested (GitHub assigned no runner): %s\n\n' "$waived" >> "$GITHUB_OUTPUT"
+              echo 'EOF' >> "$GITHUB_OUTPUT"
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
          - name: Download release binaries
@@ -1125,6 +1007,7 @@ jobs:
               GH_TOKEN: ${{ github.token }}
               RELEASE_TAG: ${{ needs.release_metadata.outputs.github-tag }}
               RELEASE_CHANNEL: ${{ needs.release_metadata.outputs.github-channel }}
+              UNTESTED_NOTES: ${{ steps.smoke.outputs.notes }}
            run: |
               set -euo pipefail
               existing=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
@@ -1133,6 +1016,8 @@ jobs:
                 exit 1
               fi
               args=(--target "$GITHUB_SHA" --title "NeoPi $RELEASE_TAG" --generate-notes)
+              # --notes is prepended to the generated notes.
+              if [[ -n "$UNTESTED_NOTES" ]]; then args+=(--notes "$UNTESTED_NOTES"); fi
               if [[ "$RELEASE_CHANNEL" == nightly ]]; then
                 args+=(--prerelease --latest=false)
               else

@@ -1,0 +1,9 @@
+# Authored command names are searchable even before that UI locale is selectable.
+[en.commandNames]
+language = "language"
+
+[es.commandNames]
+language = "idioma"
+
+[de.commandNames]
+language = "Sprache"

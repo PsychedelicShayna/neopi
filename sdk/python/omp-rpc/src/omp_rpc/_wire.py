@@ -162,8 +162,8 @@ _MESSAGE_UPDATES_VALUES: Final[frozenset[str]] = frozenset({"full", "delta"})
 _decode_message_updates = cast("Decoder[MessageUpdates]", literal(_MESSAGE_UPDATES_VALUES))
 
 
-TodoStatus: TypeAlias = Literal["pending", "in_progress", "completed", "abandoned", "blocked"]
-_TODO_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "in_progress", "completed", "abandoned", "blocked"})
+TodoStatus: TypeAlias = Literal["pending", "in_progress", "completed", "abandoned"]
+_TODO_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "in_progress", "completed", "abandoned"})
 _decode_todo_status = cast("Decoder[TodoStatus]", literal(_TODO_STATUS_VALUES))
 
 
@@ -188,8 +188,8 @@ _SUBAGENT_SUBSCRIPTION_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"off", "
 _decode_subagent_subscription_level = cast("Decoder[SubagentSubscriptionLevel]", literal(_SUBAGENT_SUBSCRIPTION_LEVEL_VALUES))
 
 
-AgentSource: TypeAlias = Literal["bundled", "user", "project"]
-_AGENT_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"bundled", "user", "project"})
+AgentSource: TypeAlias = Literal["bundled", "user", "project", "session"]
+_AGENT_SOURCE_VALUES: Final[frozenset[str]] = frozenset({"bundled", "user", "project", "session"})
 _decode_agent_source = cast("Decoder[AgentSource]", literal(_AGENT_SOURCE_VALUES))
 
 
@@ -235,6 +235,11 @@ _CACHE_WARMING_PHASE_VALUES: Final[frozenset[str]] = frozenset({"streaming", "id
 _decode_cache_warming_phase = cast("Decoder[CacheWarmingPhase]", literal(_CACHE_WARMING_PHASE_VALUES))
 
 
+CacheWarmingMethod: TypeAlias = Literal["prewarm", "replay"]
+_CACHE_WARMING_METHOD_VALUES: Final[frozenset[str]] = frozenset({"prewarm", "replay"})
+_decode_cache_warming_method = cast("Decoder[CacheWarmingMethod]", literal(_CACHE_WARMING_METHOD_VALUES))
+
+
 CacheWarmingOutcome: TypeAlias = Literal["hit", "miss", "error", "aborted"]
 _CACHE_WARMING_OUTCOME_VALUES: Final[frozenset[str]] = frozenset({"hit", "miss", "error", "aborted"})
 _decode_cache_warming_outcome = cast("Decoder[CacheWarmingOutcome]", literal(_CACHE_WARMING_OUTCOME_VALUES))
@@ -275,8 +280,8 @@ _WIDGET_PLACEMENT_VALUES: Final[frozenset[str]] = frozenset({"aboveEditor", "bel
 _decode_widget_placement = cast("Decoder[WidgetPlacement]", literal(_WIDGET_PLACEMENT_VALUES))
 
 
-ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
-_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
+ExtensionUiMethod: TypeAlias = Literal["select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"]
+_EXTENSION_UI_METHOD_VALUES: Final[frozenset[str]] = frozenset({"select", "confirm", "input", "editor", "ask", "form", "cancel", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text", "open_url"})
 _decode_extension_ui_method = cast("Decoder[ExtensionUiMethod]", literal(_EXTENSION_UI_METHOD_VALUES))
 
 
@@ -359,6 +364,8 @@ class Usage(TypedDict):
     cttl: NotRequired[JsonObject]
     server: NotRequired[JsonObject]
     credits: NotRequired[JsonObject]
+    speech: NotRequired[JsonObject]
+    billedUsd: NotRequired[float]
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -467,6 +474,7 @@ class CustomMessage(TypedDict):
     timestamp: float
     details: NotRequired[JsonValue]
     attribution: NotRequired[Attribution]
+    excludeFromContext: NotRequired[bool]
 
 
 class HookMessage(TypedDict):
@@ -859,7 +867,7 @@ class MixtureModelMember:
     model: str
     description: str | None = None
     show: Literal["always", "never", "final"] | None = None
-    kind: Literal["model"] | None = None
+    kind: Literal["model", "agent"] | None = None
     role: str | None = None
     system_prompt: str | None = None
     inherit: bool | None = None
@@ -982,8 +990,6 @@ class MixtureLimits:
 class TodoItem:
     content: str
     status: TodoStatus
-    blocker: str | None = None
-    """What a `blocked` task is waiting on."""
     details: str | None = None
     notes: tuple[str, ...] | None = None
 
@@ -1109,7 +1115,7 @@ class SessionState:
     running_job_count: int = 0
     """Running background jobs outside the subagents count, as the TUI jobs pill counts them."""
     has_pending_async_work: bool = False
-    """Background jobs or deliveries can still inject a follow-up and wake the session."""
+    """Background jobs, their deliveries, child agents or queued peer messages can still wake the session."""
     is_settled: bool = False
     """Idle with nothing queued or pending; same predicate as `session_settled`."""
     queued_messages: QueuedMessagesState = field(default_factory=lambda: parse_queued_messages_state({"steering": [], "followUp": [], "liveSteered": 0}, "queuedMessages"))
@@ -1153,6 +1159,16 @@ class BashResult:
     images: tuple[ImageContent, ...] | None = None
     trace: JsonObject | None = None
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
+    fork: ShellForkOutcome | None = None
+    """Set when the command overlapped another one on the session's persistent shell and ran in a fork of it."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ShellForkOutcome:
+    carried: bool
+    """What the command set carried back into the session's shell; `false`: it stayed in the fork."""
+    jobs: bool
+    """It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1361,9 +1377,9 @@ class SessionTree:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class TreeAskOptionNote:
-    option: str
+class TreeAskItemNote:
     note: str
+    option: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1374,9 +1390,7 @@ class TreeAskQuestionResult:
     multi: bool
     selected_options: tuple[str, ...]
     custom_input: str | None = None
-    note: str | None = None
-    option_notes: tuple[TreeAskOptionNote, ...] | None = None
-    note_option: str | None = None
+    notes: tuple[TreeAskItemNote, ...] | None = None
     timed_out: bool | None = None
 
 
@@ -1387,9 +1401,7 @@ class TreeAskDetails:
     multi: bool | None = None
     selected_options: tuple[str, ...] | None = None
     custom_input: str | None = None
-    note: str | None = None
-    option_notes: tuple[TreeAskOptionNote, ...] | None = None
-    note_option: str | None = None
+    notes: tuple[TreeAskItemNote, ...] | None = None
     timed_out: bool | None = None
     results: tuple[TreeAskQuestionResult, ...] | None = None
     chat_redirect: bool | None = None
@@ -2012,7 +2024,7 @@ class AutoCompactionEndEvent:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class ManualCompactionStartEvent:
-    """A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted."""
+    """A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle."""
     type: Literal["manual_compaction_start"] = "manual_compaction_start"
     mode: str | None = None
     """The `/compact <mode>` subcommand, when one was given."""
@@ -2056,6 +2068,7 @@ class CacheWarmingStartEvent:
     """A prompt-cache refresh was handed to the provider."""
     type: Literal["cache_warming_start"] = "cache_warming_start"
     phase: CacheWarmingPhase
+    method: CacheWarmingMethod
     provider: str
     model: str
 
@@ -2065,6 +2078,7 @@ class CacheWarmingEndEvent:
     """Outcome of the refresh announced by the matching `cache_warming_start`."""
     type: Literal["cache_warming_end"] = "cache_warming_end"
     phase: CacheWarmingPhase
+    method: CacheWarmingMethod
     provider: str
     model: str
     outcome: CacheWarmingOutcome
@@ -2452,6 +2466,14 @@ class SelectUiRequest:
     title: str
     options: tuple[str, ...]
     option_details: tuple[SelectOptionDetail, ...] | None = None
+    initial_index: int | None = None
+    """Index into `options` to focus first."""
+    selection_marker: Literal["radio", "checkbox"] | None = None
+    """Marker style for the first `markableCount` options."""
+    checked_indices: tuple[int, ...] | None = None
+    """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
+    markable_count: int | None = None
+    """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     timeout: int | None = None
 
 
@@ -2490,12 +2512,129 @@ class EditorUiRequest:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AskUiRequest:
-    """Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it."""
+    """Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it."""
     type: Literal["extension_ui_request"] = "extension_ui_request"
     id: str
     method: Literal["ask"] = "ask"
     questions: tuple[AskQuestion, ...]
     timeout: int | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormSpan:
+    text: str
+    style: Literal["code", "strong", "em"] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormChoiceOption:
+    value: str
+    label: tuple[FormSpan, ...]
+    checked: bool
+    disabled: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormChoiceField:
+    kind: Literal["choice"] = "choice"
+    name: str
+    multi: bool
+    select: bool
+    other: bool
+    label: tuple[FormSpan, ...]
+    options: tuple[FormChoiceOption, ...]
+    required: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTextField:
+    kind: Literal["text"] = "text"
+    name: str
+    type: str
+    multiline: bool
+    label: tuple[FormSpan, ...]
+    value: str
+    placeholder: str
+    required: bool
+    rows: float
+    min: float | None = None
+    max: float | None = None
+    pattern: str | None = None
+    min_length: float | None = None
+    max_length: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTextBlock:
+    kind: Literal["text"] = "text"
+    spans: tuple[FormSpan, ...]
+    heading: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormListBlock:
+    kind: Literal["list"] = "list"
+    items: tuple[tuple[FormSpan, ...], ...]
+    ordered: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormPreBlock:
+    kind: Literal["pre"] = "pre"
+    text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormTableBlock:
+    kind: Literal["table"] = "table"
+    rows: tuple[tuple[tuple[FormSpan, ...], ...], ...]
+    header_rows: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormImageBlock:
+    kind: Literal["image"] = "image"
+    src: str
+    alt: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormSvgBlock:
+    kind: Literal["svg"] = "svg"
+    markup: str
+    alt: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormFieldBlock:
+    kind: Literal["field"] = "field"
+    field: FormField
+    options_end: int | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormSection:
+    title: tuple[FormSpan, ...]
+    blocks: tuple[FormBlock, ...]
+    fieldset: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormHiddenInput:
+    name: str
+    value: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FormUiRequest:
+    """One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it."""
+    type: Literal["extension_ui_request"] = "extension_ui_request"
+    id: str
+    method: Literal["form"] = "form"
+    sections: tuple[FormSection, ...]
+    hidden: tuple[FormHiddenInput, ...]
+    timeout: int | None = None
+    accept_images: bool | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2576,6 +2715,14 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     title: str | None = None
     options: tuple[str, ...] | None = None
     option_details: tuple[SelectOptionDetail, ...] | None = None
+    initial_index: int | None = None
+    """Index into `options` to focus first."""
+    selection_marker: Literal["radio", "checkbox"] | None = None
+    """Marker style for the first `markableCount` options."""
+    checked_indices: tuple[int, ...] | None = None
+    """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
+    markable_count: int | None = None
+    """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     timeout: int | None = None
     message: str | None = None
     login_id: str | None = None
@@ -2584,6 +2731,9 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     prefill: str | None = None
     prompt_style: bool | None = None
     questions: tuple[AskQuestion, ...] | None = None
+    sections: tuple[FormSection, ...] | None = None
+    hidden: tuple[FormHiddenInput, ...] | None = None
+    accept_images: bool | None = None
     target_id: str | None = None
     notify_type: NotifyType | None = None
     status_key: str | None = None
@@ -2602,7 +2752,7 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AskAnswer:
-    """Answer to one `ask` question: exact option labels, plus optional free text."""
+    """Answer to one `ui.askDialog` question: exact option labels, plus optional free text."""
     id: str
     selected_options: tuple[str, ...]
     custom_input: str | None = None
@@ -2765,6 +2915,12 @@ MixtureAnswer: TypeAlias = MixtureChoiceAnswer | MixtureNoulAnswer | MixtureScor
 
 RpcAgentEvent: TypeAlias = JournalStateEvent | JournalEntryEvent | MessagePersistedEvent | AdvisorMessageEvent | RunOwnersJoinedEvent | RunOwnersSkippedEvent | ChatModeChangedEvent | ApprovalModeChangedEvent | MixtureHopEndEvent | MixtureDecisionEvent | MixtureLimitEvent | MixtureCheckpointEvent | MixtureRunEndEvent | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelsConfigurationChangedEvent | ThemesConfigurationChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
+
+
+FormField: TypeAlias = FormChoiceField | FormTextField
+
+
+FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormFieldBlock
 
 
 RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | JobLifecycleEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
@@ -3246,7 +3402,7 @@ def parse_mixture_model_member(value: object, path: str = "MixtureModelMember") 
         model=required(payload, "model", decode_str, path),
         description=optional(payload, "description", decode_str, path),
         show=optional(payload, "show", cast('Decoder[Literal["always", "never", "final"]]', literal(frozenset({"always", "never", "final"}))), path),
-        kind=optional(payload, "kind", cast('Decoder[Literal["model"]]', literal(frozenset({"model"}))), path),
+        kind=optional(payload, "kind", cast('Decoder[Literal["model", "agent"]]', literal(frozenset({"model", "agent"}))), path),
         role=optional(payload, "role", decode_str, path),
         system_prompt=optional(payload, "systemPrompt", decode_str, path),
         inherit=optional(payload, "inherit", decode_bool, path),
@@ -3395,7 +3551,6 @@ def parse_todo_item(value: object, path: str = "TodoItem") -> TodoItem:
     return TodoItem(
         content=required(payload, "content", decode_str, path),
         status=required(payload, "status", _decode_todo_status, path),
-        blocker=optional(payload, "blocker", decode_str, path),
         details=optional(payload, "details", decode_str, path),
         notes=optional(payload, "notes", array(decode_str), path),
     )
@@ -3557,6 +3712,15 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         working_dir=optional(payload, "workingDir", decode_str, path),
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
+        fork=optional(payload, "fork", parse_shell_fork_outcome, path),
+    )
+
+
+def parse_shell_fork_outcome(value: object, path: str = "ShellForkOutcome") -> ShellForkOutcome:
+    payload = expect_object(value, path)
+    return ShellForkOutcome(
+        carried=required(payload, "carried", decode_bool, path),
+        jobs=required(payload, "jobs", decode_bool, path),
     )
 
 
@@ -3799,11 +3963,11 @@ def parse_session_tree(value: object, path: str = "SessionTree") -> SessionTree:
     )
 
 
-def parse_tree_ask_option_note(value: object, path: str = "TreeAskOptionNote") -> TreeAskOptionNote:
+def parse_tree_ask_item_note(value: object, path: str = "TreeAskItemNote") -> TreeAskItemNote:
     payload = expect_object(value, path)
-    return TreeAskOptionNote(
-        option=required(payload, "option", decode_str, path),
+    return TreeAskItemNote(
         note=required(payload, "note", decode_str, path),
+        option=optional(payload, "option", decode_str, path),
     )
 
 
@@ -3816,9 +3980,7 @@ def parse_tree_ask_question_result(value: object, path: str = "TreeAskQuestionRe
         multi=required(payload, "multi", decode_bool, path),
         selected_options=required(payload, "selectedOptions", array(decode_str), path),
         custom_input=optional(payload, "customInput", decode_str, path),
-        note=optional(payload, "note", decode_str, path),
-        option_notes=optional(payload, "optionNotes", array(parse_tree_ask_option_note), path),
-        note_option=optional(payload, "noteOption", decode_str, path),
+        notes=optional(payload, "notes", array(parse_tree_ask_item_note), path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
     )
 
@@ -3831,9 +3993,7 @@ def parse_tree_ask_details(value: object, path: str = "TreeAskDetails") -> TreeA
         multi=optional(payload, "multi", decode_bool, path),
         selected_options=optional(payload, "selectedOptions", array(decode_str), path),
         custom_input=optional(payload, "customInput", decode_str, path),
-        note=optional(payload, "note", decode_str, path),
-        option_notes=optional(payload, "optionNotes", array(parse_tree_ask_option_note), path),
-        note_option=optional(payload, "noteOption", decode_str, path),
+        notes=optional(payload, "notes", array(parse_tree_ask_item_note), path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
         results=optional(payload, "results", array(parse_tree_ask_question_result), path),
         chat_redirect=optional(payload, "chatRedirect", decode_bool, path),
@@ -4563,6 +4723,7 @@ def parse_cache_warming_start_event(value: object, path: str = "CacheWarmingStar
     required(payload, "type", cast('Decoder[Literal["cache_warming_start"]]', literal(frozenset({"cache_warming_start"}))), path)
     return CacheWarmingStartEvent(
         phase=required(payload, "phase", _decode_cache_warming_phase, path),
+        method=required(payload, "method", _decode_cache_warming_method, path),
         provider=required(payload, "provider", decode_str, path),
         model=required(payload, "model", decode_str, path),
     )
@@ -4573,6 +4734,7 @@ def parse_cache_warming_end_event(value: object, path: str = "CacheWarmingEndEve
     required(payload, "type", cast('Decoder[Literal["cache_warming_end"]]', literal(frozenset({"cache_warming_end"}))), path)
     return CacheWarmingEndEvent(
         phase=required(payload, "phase", _decode_cache_warming_phase, path),
+        method=required(payload, "method", _decode_cache_warming_method, path),
         provider=required(payload, "provider", decode_str, path),
         model=required(payload, "model", decode_str, path),
         outcome=required(payload, "outcome", _decode_cache_warming_outcome, path),
@@ -5011,6 +5173,10 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         title=required(payload, "title", decode_str, path),
         options=required(payload, "options", array(decode_str), path),
         option_details=optional(payload, "optionDetails", array(parse_select_option_detail), path),
+        initial_index=optional(payload, "initialIndex", decode_int, path),
+        selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
+        checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
+        markable_count=optional(payload, "markableCount", decode_int, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -5062,6 +5228,150 @@ def parse_ask_ui_request(value: object, path: str = "AskUiRequest") -> AskUiRequ
         id=required(payload, "id", decode_str, path),
         questions=required(payload, "questions", array(parse_ask_question), path),
         timeout=optional(payload, "timeout", decode_int, path),
+    )
+
+
+def parse_form_span(value: object, path: str = "FormSpan") -> FormSpan:
+    payload = expect_object(value, path)
+    return FormSpan(
+        text=required(payload, "text", decode_str, path),
+        style=optional(payload, "style", cast('Decoder[Literal["code", "strong", "em"]]', literal(frozenset({"code", "strong", "em"}))), path),
+    )
+
+
+def parse_form_choice_option(value: object, path: str = "FormChoiceOption") -> FormChoiceOption:
+    payload = expect_object(value, path)
+    return FormChoiceOption(
+        value=required(payload, "value", decode_str, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        checked=required(payload, "checked", decode_bool, path),
+        disabled=required(payload, "disabled", decode_bool, path),
+    )
+
+
+def parse_form_choice_field(value: object, path: str = "FormChoiceField") -> FormChoiceField:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["choice"]]', literal(frozenset({"choice"}))), path)
+    return FormChoiceField(
+        name=required(payload, "name", decode_str, path),
+        multi=required(payload, "multi", decode_bool, path),
+        select=required(payload, "select", decode_bool, path),
+        other=required(payload, "other", decode_bool, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        options=required(payload, "options", array(parse_form_choice_option), path),
+        required=required(payload, "required", decode_bool, path),
+    )
+
+
+def parse_form_text_field(value: object, path: str = "FormTextField") -> FormTextField:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return FormTextField(
+        name=required(payload, "name", decode_str, path),
+        type=required(payload, "type", decode_str, path),
+        multiline=required(payload, "multiline", decode_bool, path),
+        label=required(payload, "label", array(parse_form_span), path),
+        value=required(payload, "value", decode_str, path),
+        placeholder=required(payload, "placeholder", decode_str, path),
+        required=required(payload, "required", decode_bool, path),
+        rows=required(payload, "rows", decode_float, path),
+        min=optional(payload, "min", decode_float, path),
+        max=optional(payload, "max", decode_float, path),
+        pattern=optional(payload, "pattern", decode_str, path),
+        min_length=optional(payload, "minLength", decode_float, path),
+        max_length=optional(payload, "maxLength", decode_float, path),
+    )
+
+
+def parse_form_text_block(value: object, path: str = "FormTextBlock") -> FormTextBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
+    return FormTextBlock(
+        spans=required(payload, "spans", array(parse_form_span), path),
+        heading=required(payload, "heading", decode_bool, path),
+    )
+
+
+def parse_form_list_block(value: object, path: str = "FormListBlock") -> FormListBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["list"]]', literal(frozenset({"list"}))), path)
+    return FormListBlock(
+        items=required(payload, "items", array(array(parse_form_span)), path),
+        ordered=required(payload, "ordered", decode_bool, path),
+    )
+
+
+def parse_form_pre_block(value: object, path: str = "FormPreBlock") -> FormPreBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["pre"]]', literal(frozenset({"pre"}))), path)
+    return FormPreBlock(
+        text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_form_table_block(value: object, path: str = "FormTableBlock") -> FormTableBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["table"]]', literal(frozenset({"table"}))), path)
+    return FormTableBlock(
+        rows=required(payload, "rows", array(array(array(parse_form_span))), path),
+        header_rows=required(payload, "headerRows", decode_int, path),
+    )
+
+
+def parse_form_image_block(value: object, path: str = "FormImageBlock") -> FormImageBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["image"]]', literal(frozenset({"image"}))), path)
+    return FormImageBlock(
+        src=required(payload, "src", decode_str, path),
+        alt=required(payload, "alt", decode_str, path),
+    )
+
+
+def parse_form_svg_block(value: object, path: str = "FormSvgBlock") -> FormSvgBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["svg"]]', literal(frozenset({"svg"}))), path)
+    return FormSvgBlock(
+        markup=required(payload, "markup", decode_str, path),
+        alt=required(payload, "alt", decode_str, path),
+    )
+
+
+def parse_form_field_block(value: object, path: str = "FormFieldBlock") -> FormFieldBlock:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["field"]]', literal(frozenset({"field"}))), path)
+    return FormFieldBlock(
+        field=required(payload, "field", parse_form_field, path),
+        options_end=optional(payload, "optionsEnd", decode_int, path),
+    )
+
+
+def parse_form_section(value: object, path: str = "FormSection") -> FormSection:
+    payload = expect_object(value, path)
+    return FormSection(
+        title=required(payload, "title", array(parse_form_span), path),
+        blocks=required(payload, "blocks", array(parse_form_block), path),
+        fieldset=required(payload, "fieldset", decode_bool, path),
+    )
+
+
+def parse_form_hidden_input(value: object, path: str = "FormHiddenInput") -> FormHiddenInput:
+    payload = expect_object(value, path)
+    return FormHiddenInput(
+        name=required(payload, "name", decode_str, path),
+        value=required(payload, "value", decode_str, path),
+    )
+
+
+def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiRequest:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
+    required(payload, "method", cast('Decoder[Literal["form"]]', literal(frozenset({"form"}))), path)
+    return FormUiRequest(
+        id=required(payload, "id", decode_str, path),
+        sections=required(payload, "sections", array(parse_form_section), path),
+        hidden=required(payload, "hidden", array(parse_form_hidden_input), path),
+        timeout=optional(payload, "timeout", decode_int, path),
+        accept_images=optional(payload, "acceptImages", decode_bool, path),
     )
 
 
@@ -5154,6 +5464,10 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         title=optional(payload, "title", decode_str, path),
         options=optional(payload, "options", array(decode_str), path),
         option_details=optional(payload, "optionDetails", array(parse_select_option_detail), path),
+        initial_index=optional(payload, "initialIndex", decode_int, path),
+        selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
+        checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
+        markable_count=optional(payload, "markableCount", decode_int, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         login_id=optional(payload, "loginId", decode_str, path),
@@ -5162,6 +5476,9 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         prefill=optional(payload, "prefill", decode_str, path),
         prompt_style=optional(payload, "promptStyle", decode_bool, path),
         questions=optional(payload, "questions", array(parse_ask_question), path),
+        sections=optional(payload, "sections", array(parse_form_section), path),
+        hidden=optional(payload, "hidden", array(parse_form_hidden_input), path),
+        accept_images=optional(payload, "acceptImages", decode_bool, path),
         target_id=optional(payload, "targetId", decode_str, path),
         notify_type=optional(payload, "notifyType", _decode_notify_type, path),
         status_key=optional(payload, "statusKey", decode_str, path),
@@ -5371,6 +5688,14 @@ def parse_mixture_answer(value: object, path: str = "MixtureAnswer") -> MixtureA
 
 def parse_rpc_agent_event(value: object, path: str = "RpcAgentEvent") -> RpcAgentEvent:
     return dispatch("type", _RPC_AGENT_EVENT_CASES)(value, path)
+
+
+def parse_form_field(value: object, path: str = "FormField") -> FormField:
+    return cast('Decoder[FormField]', _wire_union((parse_form_choice_field, parse_form_text_field,)))(value, path)
+
+
+def parse_form_block(value: object, path: str = "FormBlock") -> FormBlock:
+    return cast('Decoder[FormBlock]', _wire_union((parse_form_text_block, parse_form_list_block, parse_form_pre_block, parse_form_table_block, parse_form_image_block, parse_form_svg_block, parse_form_field_block,)))(value, path)
 
 
 def parse_notification(value: object, path: str = "notification") -> RpcNotification:
@@ -5800,6 +6125,12 @@ class WireClient:
         params["enabled"] = enabled
         return required(expect_object(self._command("set_ask_dialog", params), "set_ask_dialog"), "enabled", decode_bool, "set_ask_dialog")
 
+    def set_form_dialog(self, enabled: bool) -> bool:
+        """Opt in to `form` UI requests; returns the applied setting."""
+        params: dict[str, object] = {}
+        params["enabled"] = enabled
+        return required(expect_object(self._command("set_form_dialog", params), "set_form_dialog"), "enabled", decode_bool, "set_form_dialog")
+
     def get_available_commands(self) -> tuple[AvailableSlashCommand, ...]:
         """List the slash-command catalog."""
         params: dict[str, object] = {}
@@ -5917,11 +6248,18 @@ class WireClient:
         self._command("set_subagent_thinking_level", params)
 
     def set_subagent_fast(self, subagent_id: str, *, enabled: bool) -> FastModeResult:
-        """Enable or disable fast mode only for a running subagent, from its next request."""
+        """Enable or disable fast mode for a running subagent from its next request. For explicit fast, ultra, or off selection, use set_subagent_priority_tier."""
         params: dict[str, object] = {}
         params["subagentId"] = subagent_id
         params["enabled"] = enabled
         return parse_fast_mode_result(self._command("set_subagent_fast", params), "set_subagent_fast")
+
+    def set_subagent_priority_tier(self, subagent_id: str, tier: Literal["fast", "ultra", "off"]) -> None:
+        """Set a running subagent's priority tier from its next request, using the same model support as /fast. Returns an error if the requested tier is unavailable."""
+        params: dict[str, object] = {}
+        params["subagentId"] = subagent_id
+        params["tier"] = tier
+        self._command("set_subagent_priority_tier", params)
 
     def get_command_completions(self, command: str, prefix: str) -> tuple[CommandCompletion, ...]:
         """Argument completions of a slash command for hosts without a terminal: subcommands and names such as personalities. `prefix` is the argument text typed after the command name; empty when there are none."""
@@ -6458,7 +6796,7 @@ class WireClient:
         return self._listen("auto_compaction_end", listener)
 
     def on_manual_compaction_start(self, listener: Callable[[ManualCompactionStartEvent], None]) -> Callable[[], None]:
-        """Subscribe to `manual_compaction_start`: A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted."""
+        """Subscribe to `manual_compaction_start`: A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle."""
         return self._listen("manual_compaction_start", listener)
 
     def on_manual_compaction_end(self, listener: Callable[[ManualCompactionEndEvent], None]) -> Callable[[], None]:
@@ -6600,6 +6938,7 @@ __all__ = [
     "BtwRecordEvent",
     "BtwStatus",
     "CacheWarmingEndEvent",
+    "CacheWarmingMethod",
     "CacheWarmingMode",
     "CacheWarmingOutcome",
     "CacheWarmingPhase",
@@ -6637,6 +6976,22 @@ __all__ = [
     "FileMentionItem",
     "FileMentionMessage",
     "FollowUpResult",
+    "FormBlock",
+    "FormChoiceField",
+    "FormChoiceOption",
+    "FormField",
+    "FormFieldBlock",
+    "FormHiddenInput",
+    "FormImageBlock",
+    "FormListBlock",
+    "FormPreBlock",
+    "FormSection",
+    "FormSpan",
+    "FormSvgBlock",
+    "FormTableBlock",
+    "FormTextBlock",
+    "FormTextField",
+    "FormUiRequest",
     "GetModelsConfigurationResult",
     "GetSessionLeaseResult",
     "GetUsageResult",
@@ -6797,6 +7152,7 @@ __all__ = [
     "SetSubagentModelResult",
     "SetTitleUiRequest",
     "SetWidgetUiRequest",
+    "ShellForkOutcome",
     "SlashCommandInput",
     "SlashCommandSource",
     "SlashSubcommand",
@@ -6845,7 +7201,7 @@ __all__ = [
     "ToolResultMessage",
     "ToolStreamUpdateEvent",
     "TreeAskDetails",
-    "TreeAskOptionNote",
+    "TreeAskItemNote",
     "TreeAskQuestionResult",
     "TreeAskReanswer",
     "TreeAskReopen",
@@ -6936,6 +7292,22 @@ __all__ = [
     "parse_file_mention_item",
     "parse_file_mention_message",
     "parse_follow_up_result",
+    "parse_form_block",
+    "parse_form_choice_field",
+    "parse_form_choice_option",
+    "parse_form_field",
+    "parse_form_field_block",
+    "parse_form_hidden_input",
+    "parse_form_image_block",
+    "parse_form_list_block",
+    "parse_form_pre_block",
+    "parse_form_section",
+    "parse_form_span",
+    "parse_form_svg_block",
+    "parse_form_table_block",
+    "parse_form_text_block",
+    "parse_form_text_field",
+    "parse_form_ui_request",
     "parse_get_models_configuration_result",
     "parse_get_session_lease_result",
     "parse_get_usage_result",
@@ -7076,6 +7448,7 @@ __all__ = [
     "parse_set_subagent_model_result",
     "parse_set_title_ui_request",
     "parse_set_widget_ui_request",
+    "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",
     "parse_steer_result",
@@ -7113,7 +7486,7 @@ __all__ = [
     "parse_tool_result_message",
     "parse_tool_stream_update_event",
     "parse_tree_ask_details",
-    "parse_tree_ask_option_note",
+    "parse_tree_ask_item_note",
     "parse_tree_ask_question_result",
     "parse_tree_ask_reanswer",
     "parse_tree_ask_reopen",

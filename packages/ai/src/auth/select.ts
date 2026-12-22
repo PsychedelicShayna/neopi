@@ -1,10 +1,11 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
-import type { OAuthCredentials, OAuthProvider } from "../registry/oauth/types";
+import { getOAuthApiKey, getOAuthProvider, providerPauseReason } from "../registry/oauth";
+import type { OAuthProvider } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageReport } from "../usage";
-import { isWithinUsageReserve } from "../usage";
+import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
+import { claudeCoupledWeeklyMeter, claudeUsageCapacityClass } from "../usage/claude";
 import type { RankingStrategyResolver } from "../usage/registry";
 import type { SessionAffinity } from "./affinity";
 import { raceSignal } from "./abort";
@@ -15,9 +16,16 @@ import {
 	providerTypeKey,
 	type CredentialBlocks,
 } from "./blocks";
+import { fingerprintCredential } from "./credential-binding";
 import type { AccountPolicies } from "./policy";
 import { authCredentialEquals, type CredentialPool } from "./pool";
 import {
+	gatewayPrimaryHot,
+	orderGatewayPool,
+	type GatewayPoolCandidate,
+	type GatewayPoolOptions,
+	type GatewayPoolRanking,
+	type GatewayPoolWindow,
 	orderUsageRankedCandidates,
 	planPriority,
 	type ApiKeyCandidate,
@@ -28,7 +36,7 @@ import {
 	type RankedOAuthCandidate,
 	type UsageRankingResult,
 } from "./rank";
-import { mergeRefreshedCredential, OAUTH_REFRESH_SKEW_MS, type OAuthRefresher } from "./refresh";
+import { mergeRefreshedCredential, oauthRefreshFailure, OAUTH_REFRESH_SKEW_MS, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
 import {
 	type ApiKeyCredential,
@@ -41,16 +49,29 @@ import {
 } from "./types";
 import type { UsageService } from "./usage";
 import {
+	hasCurrentUsageWindow,
+	isFreshGatewayQuota,
 	isUsageLimitReached,
 	normalizeUsageFraction,
 	remainingUsageFraction,
+	observedWindowRequiredDrain,
+	reserveUsageLimits,
 	scopedUsageLimits,
 	usageResetAtMs,
+	windowResetAt,
 	windowRequiredDrain,
 } from "./usage-report";
 
 /** Temporary block after a transient OAuth refresh failure. */
 export const OAUTH_REFRESH_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+
+/**
+ * A refresh abandoned by this process (caller cancel or shutdown) says nothing
+ * about the credential, so it must not record a failure or a shared block.
+ */
+function isAbandonedRefresh(error: unknown): boolean {
+	return error instanceof Error && error.name === "AbortError";
+}
 
 /** OAuth bearer and credential chosen for a request, with its durable row id when available. */
 export type OAuthResolutionResult = { apiKey: string; credential: OAuthCredential; credentialId?: number };
@@ -78,6 +99,7 @@ export interface CredentialSelectorDeps {
 	store: AuthCredentialStore;
 	pool: CredentialPool;
 	policies: AccountPolicies;
+	gatewayCapacityPolicies?: AccountPolicies;
 	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	usage: UsageService;
@@ -95,6 +117,176 @@ export class CredentialSelector {
 		this.#deps = deps;
 	}
 
+	async hasGatewayCapacity(provider: string, accepts: (row: StoredAuthCredential) => boolean): Promise<boolean> {
+		await this.#deps.pool.adoptExternalChanges();
+		return this.#deps.pool
+			.list(provider)
+			.some(row => this.gatewayCapacityClass(provider, row.credential) !== undefined && accepts(row));
+	}
+
+	gatewayCapacityClass(provider: string, credential: AuthCredential): number | undefined {
+		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
+		return capacities.forCredential(provider, credential)?.capacityClass;
+	}
+
+	/** Rank canonical stored rows without borrowing the native session's fallback policy. */
+	async rankGatewayPool(options: GatewayPoolOptions): Promise<GatewayPoolRanking> {
+		const { provider, modelId, signal } = options;
+		signal.throwIfAborted();
+		await this.#deps.pool.adoptExternalChanges();
+		const rows = this.#deps.pool.list(provider);
+		this.#deps.policies.validateFor(
+			provider,
+			rows.map(row => row.credential),
+		);
+		const capacities = this.#deps.gatewayCapacityPolicies ?? this.#deps.policies;
+		if (capacities !== this.#deps.policies)
+			capacities.validateFor(
+				provider,
+				rows.map(row => row.credential),
+			);
+		const strategy = this.#deps.strategies(provider);
+		const context: CredentialRankingContext = { modelId };
+		const blockScopes = credentialBlockScopesForRequest(strategy, context, strategy?.blockScope?.(context));
+		const planGate = strategy?.planGate?.(context);
+		const paused = providerPauseReason(provider) !== undefined;
+		const reads = await Promise.all(
+			rows.map(async (row, index) => {
+				const { credential } = row;
+				const providerKey = providerTypeKey(provider, credential.type);
+				const block =
+					options.accepts(row) ??
+					(paused || row.id === options.excludeCredentialId ? "credential_unavailable" : undefined);
+				const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, index, blockScopes);
+				let report: UsageReport | null = null;
+				if (
+					!block &&
+					(blockedUntil === undefined || this.#deps.blocks.canHeal(provider, providerKey, index, blockScopes))
+				) {
+					try {
+						report = await this.#deps.usage.report(provider, credential, {
+							timeoutMs: this.#deps.usage.requestTimeoutMs,
+							signal,
+							gatewayPool: true,
+						});
+					} catch {
+						signal.throwIfAborted();
+						// Usage is advisory; a failed inspection is missing evidence, never fresh headroom.
+					}
+				}
+				return { row, providerKey, block, report };
+			}),
+		);
+		signal.throwIfAborted();
+		await this.#deps.pool.adoptExternalChanges();
+		const at = Date.now();
+		const ranking: GatewayPoolRanking = { at, eligible: [], blocked: [] };
+		const latest = new Map(this.#deps.pool.list(provider).map((row, index) => [row.id, { row, index }]));
+		const sticky = this.#deps.affinity.get(provider, options.affinitySessionId);
+		for (const { row: before, providerKey, report, block } of reads) {
+			const current = latest.get(before.id);
+			const row = current?.row;
+			const sameBinding =
+				row?.credential.type === "oauth" && before.credential.type === "oauth"
+					? fingerprintCredential(row) === fingerprintCredential(before)
+					: row !== undefined && authCredentialEquals(row.credential, before.credential);
+			const liveReport = sameBinding && report?.provider === provider ? report : null;
+			const fresh = liveReport !== null && isFreshGatewayQuota(liveReport, at);
+			const policy = this.#deps.policies.forCredential(provider, before.credential);
+			const configuredCapacity = this.gatewayCapacityClass(provider, before.credential);
+			const observedCapacity = fresh ? claudeUsageCapacityClass(liveReport) : undefined;
+			const limits = liveReport ? reserveUsageLimits(strategy, liveReport, context) : [];
+			const windows: GatewayPoolWindow[] = limits.map(limit => {
+				const used = resolveUsedFraction(limit);
+				const resetAt = windowResetAt(limit.window);
+				return {
+					id: limit.id,
+					headroom: used === undefined ? null : 1 - Math.min(1, Math.max(0, used)),
+					resetAt: resetAt ?? null,
+					clock: !fresh ? "stale" : resetAt === undefined ? "missing" : resetAt <= at ? "elapsed" : "observed",
+					coupledTo: claudeCoupledWeeklyMeter(limit),
+				};
+			});
+			const view: GatewayPoolCandidate = {
+				credentialId: before.id,
+				capacityClass: configuredCapacity ?? observedCapacity ?? null,
+				capacitySource:
+					configuredCapacity !== undefined ? "operator" : observedCapacity !== undefined ? "provider" : "unknown",
+				quota:
+					liveReport === null
+						? "missing"
+						: !fresh
+							? "stale"
+							: windows.some(window => window.headroom !== null && window.clock !== "elapsed")
+								? "fresh"
+								: "missing",
+				observedAt: liveReport !== null && Number.isFinite(liveReport.fetchedAt) ? liveReport.fetchedAt : null,
+				windows,
+			};
+			const reject = block ?? (!row || !sameBinding ? "credential_unavailable" : options.accepts(row));
+			if (reject || !row || !current) {
+				ranking.blocked.push({ ...view, block: reject ?? "credential_unavailable" });
+				continue;
+			}
+			if (row.credential.type === "oauth" && planGate) {
+				const entitled = planGate(fresh ? liveReport : null);
+				if (entitled !== true) {
+					ranking.blocked.push({ ...view, block: entitled === false ? "not_entitled" : "entitlement_unknown" });
+					continue;
+				}
+			}
+			const blockedUntil = this.#deps.blocks.blockedUntil(provider, providerKey, current.index, blockScopes);
+			const scoped = fresh
+				? (strategy ? scopedUsageLimits(strategy, liveReport, context) : limits).filter(limit =>
+						hasCurrentUsageWindow(limit, at),
+					)
+				: [];
+			if (blockedUntil !== undefined || isUsageLimitReached(scoped)) {
+				ranking.blocked.push({
+					...view,
+					block: blockedUntil !== undefined ? "provider_block" : "quota_exhausted",
+					blockedUntil: blockedUntil ?? usageResetAtMs(scoped, at),
+				});
+				continue;
+			}
+			if (row.credential.type === "oauth" && row.credential.expires <= at && !row.credential.refresh.trim()) {
+				ranking.blocked.push({ ...view, block: "credential_unavailable" });
+				continue;
+			}
+			const reset = fresh ? options.planReset?.(row, liveReport, at) : undefined;
+			if (reset) {
+				view.reset = {
+					expiresAt: reset.expiresAt,
+					naturalResetAt: reset.naturalResetAt,
+					window: reset.window,
+					disposition: "would_redeem_before_natural_reset",
+				};
+			}
+			const pair = fresh ? strategy?.findWindowLimits(liveReport, context) : undefined;
+			const primary = pair?.primary;
+			const primaryUsed = primary && hasCurrentUsageWindow(primary, at) ? resolveUsedFraction(primary) : undefined;
+			const remaining = fresh ? remainingUsageFraction(strategy, liveReport, context, at) : undefined;
+			ranking.eligible.push({
+				row,
+				view,
+				allowanceSpent: remaining === 0,
+				inReserve:
+					remaining !== undefined &&
+					policy !== undefined &&
+					isWithinUsageReserve(remaining, (policy.reservePct ?? this.#deps.policies.defaultReservePct) / 100),
+				primaryHot: gatewayPrimaryHot(primaryUsed ?? null),
+				secondaryUrgency: strategy
+					? observedWindowRequiredDrain(pair?.secondary, at, strategy.windowDefaults.secondaryMs)
+					: 0,
+				primaryUrgency: strategy ? observedWindowRequiredDrain(primary, at, strategy.windowDefaults.primaryMs) : 0,
+				// Claude OAuth may switch across turns; do not treat an old Claude pin as routing authority.
+				affinity: sticky?.credentialId === row.id && !(provider === "anthropic" && row.credential.type === "oauth"),
+				priority: policy?.priority ?? 0,
+				reset: options.prioritizeReset && reset?.offerFingerprint ? reset : undefined,
+			});
+		}
+		return orderGatewayPool(ranking);
+	}
 	/** Restart round-robin assignments after a provider's credential set changes. */
 	resetRoundRobin(provider: string): void {
 		for (const key of this.#providerRoundRobinIndex.keys()) {
@@ -341,7 +533,7 @@ export class CredentialSelector {
 			modelId: options?.modelId,
 		};
 		const blockScope = strategy.blockScope?.(rankingContext);
-		const blockScopes = credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope);
+		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const candidates = await this.#rankApiKeySelections({
 			providerKey,
 			provider,
@@ -425,7 +617,7 @@ export class CredentialSelector {
 		const planGate = strategy?.planGate?.(rankingContext);
 		if (!this.#oauthUsagePolicy(provider, credentials, strategy, planGate !== undefined).checkUsage) return;
 		const blockScope = strategy?.blockScope?.(rankingContext);
-		const blockScopes = credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope);
+		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const providerKey = providerTypeKey(provider, "oauth");
 		await raceSignal(
 			Promise.all(
@@ -544,6 +736,7 @@ export class CredentialSelector {
 					isWithinUsageReserve(remainingFraction, reserveFraction),
 				reserveMeasured: reserveFraction !== undefined && remainingFraction !== undefined,
 				accountPriority: policy?.priority === undefined || !Number.isFinite(policy.priority) ? 0 : policy.priority,
+				capacityClass: policy?.capacityClass,
 				allowanceSpent: remainingFraction === 0,
 				reclaimReady:
 					!blocked &&
@@ -615,7 +808,7 @@ export class CredentialSelector {
 		};
 		const blockScope = strategy?.blockScope?.(rankingContext);
 		// Reads honour every scope that applies; the scalar above is for args that persist.
-		const blockScopes = credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope);
+		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const planGate = strategy?.planGate?.(rankingContext);
 		const hasPlanRequirement = planGate !== undefined;
 		const accountIds = options?.accountIds?.length ? new Set(options.accountIds) : undefined;
@@ -627,6 +820,9 @@ export class CredentialSelector {
 			});
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
+		);
+		const hasConfiguredCapacity = credentials.some(
+			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.capacityClass !== undefined,
 		);
 		const { policyReserveEnabled, checkUsage } = this.#oauthUsagePolicy(
 			provider,
@@ -677,10 +873,11 @@ export class CredentialSelector {
 					})
 				: undefined;
 		const shouldRank =
-			checkUsage &&
-			(rankDespitePin ||
-				(sessionPreferredUsage !== undefined &&
-					remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0));
+			hasConfiguredCapacity ||
+			(checkUsage &&
+				(rankDespitePin ||
+					(sessionPreferredUsage !== undefined &&
+						remainingUsageFraction(strategy, sessionPreferredUsage, rankingContext, Date.now()) === 0)));
 		// When ranking, seed the pinned credential first in the evaluation order so it wins genuine
 		// ties (the ranked comparator falls back to `orderPos`) without overriding a strictly-better
 		// sibling — this respects the residual value of a same-account shared static prefix that other
@@ -762,6 +959,7 @@ export class CredentialSelector {
 					!(excludePreflightFailures && preflightFailures.has(candidate)) &&
 					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes),
 			);
+			if ((rankedWinner?.capacityClass ?? 0) > (preferredCandidate.capacityClass ?? 0)) return true;
 			if (
 				rankedWinner?.reclaimReady === true &&
 				(rankedWinner.accountPriority ?? 0) > (preferredCandidate.accountPriority ?? 0)
@@ -874,13 +1072,12 @@ export class CredentialSelector {
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
 					// Do not replay the same refresh token in the final candidate pass.
-					const errorMsg = String(error);
-					const isDefinitiveFailure = AIError.isDefinitiveOAuthFailure(errorMsg);
+					const failure = oauthRefreshFailure(error);
+					const isDefinitiveFailure = failure.reason === "invalid_grant";
 					logger.debug("OAuth preflight refresh failed", {
 						provider,
 						index: candidate.selection.index,
-						error: errorMsg,
-						isDefinitiveFailure,
+						...failure,
 					});
 					if (isDefinitiveFailure) {
 						// A dead grant discovered during preflight must be disabled here too —
@@ -893,7 +1090,6 @@ export class CredentialSelector {
 							credentialId,
 							candidate.selection.credential,
 							candidate.selection.index,
-							errorMsg,
 						);
 						if (
 							outcome !== "disabled" &&
@@ -911,7 +1107,7 @@ export class CredentialSelector {
 							// to a sibling account with the wrong prefetched usage/plan.
 							return;
 						}
-					} else {
+					} else if (!isAbandonedRefresh(error)) {
 						recordTransientRefreshFailure(error);
 						if (credentialId !== undefined) {
 							const latestIndex = this.#deps.pool
@@ -1118,11 +1314,14 @@ export class CredentialSelector {
 				});
 				usageChecked = true;
 			}
+			if (options?.gatewayPool && usage && !isFreshGatewayQuota(usage, Date.now())) usage = null;
 			if (applyPlanFilter && planGate?.(usage) !== true) {
 				return undefined;
 			}
 			if (checkUsage && !allowBlocked && usage && strategy && rankingContext) {
-				const scopedLimits = scopedUsageLimits(strategy, usage, rankingContext);
+				let scopedLimits = scopedUsageLimits(strategy, usage, rankingContext);
+				if (options?.gatewayPool)
+					scopedLimits = scopedLimits.filter(limit => hasCurrentUsageWindow(limit, Date.now()));
 				if (isUsageLimitReached(scopedLimits)) {
 					const resetAtMs = usageResetAtMs(scopedLimits, Date.now());
 					this.#deps.blocks.mark(
@@ -1139,38 +1338,24 @@ export class CredentialSelector {
 		}
 
 		try {
-			let result: { newCredentials: OAuthCredentials; apiKey: string } | null;
+			// Refresh first through the broker-aware single-flighted machinery
+			// so transient failures surface as network errors (5-min temp block)
+			// instead of `getOAuthApiKey`'s "expired" precondition error, which
+			// the definitive-failure regex below would otherwise classify as
+			// auth failure and soft-disable a still-valid credential. A broker
+			// refresh returns only token/identity fields, so the key is built
+			// from the merged row, which keeps provider routing metadata.
+			const refreshed = mergeRefreshedCredential(
+				selection.credential,
+				await this.#deps.refresher.refresh(provider, selection.credential, credentialId, options?.signal, "expiry"),
+			);
 			const customProvider = getOAuthProvider(provider);
-			if (customProvider) {
-				const refreshedCredentials = await this.#deps.refresher.refresh(
-					provider,
-					selection.credential,
-					credentialId,
-					options?.signal,
-					"expiry",
-				);
-				const apiKey = customProvider.getApiKey
-					? customProvider.getApiKey(refreshedCredentials)
-					: refreshedCredentials.access;
-				result = { newCredentials: refreshedCredentials, apiKey };
-			} else {
-				// Refresh first through the broker-aware single-flighted machinery
-				// so transient failures surface as network errors (5-min temp block)
-				// instead of `getOAuthApiKey`'s "expired" precondition error, which
-				// the definitive-failure regex below would otherwise classify as
-				// auth failure and soft-disable a still-valid credential.
-				const refreshedCredentials = await this.#deps.refresher.refresh(
-					provider,
-					selection.credential,
-					credentialId,
-					options?.signal,
-					"expiry",
-				);
-				const oauthCreds: Record<string, OAuthCredentials> = {
-					[provider]: refreshedCredentials,
-				};
-				result = await getOAuthApiKey(provider as OAuthProvider, oauthCreds);
-			}
+			const result = customProvider
+				? {
+						newCredentials: refreshed,
+						apiKey: customProvider.getApiKey ? customProvider.getApiKey(refreshed) : refreshed.access,
+					}
+				: await getOAuthApiKey(provider as OAuthProvider, { [provider]: refreshed });
 			if (!result) return undefined;
 			const updated = mergeRefreshedCredential(selection.credential, result.newCredentials);
 			if (credentialId !== undefined) {
@@ -1189,11 +1374,14 @@ export class CredentialSelector {
 					});
 					usageChecked = true;
 				}
+				if (options?.gatewayPool && usage && !isFreshGatewayQuota(usage, Date.now())) usage = null;
 				if (applyPlanFilter && planGate?.(usage) !== true) {
 					return undefined;
 				}
 				if (checkUsage && !allowBlocked && usage && strategy && rankingContext) {
-					const scopedLimits = scopedUsageLimits(strategy, usage, rankingContext);
+					let scopedLimits = scopedUsageLimits(strategy, usage, rankingContext);
+					if (options?.gatewayPool)
+						scopedLimits = scopedLimits.filter(limit => hasCurrentUsageWindow(limit, Date.now()));
 					if (isUsageLimitReached(scopedLimits)) {
 						const resetAtMs = usageResetAtMs(scopedLimits, Date.now());
 						this.#deps.blocks.mark(
@@ -1214,16 +1402,13 @@ export class CredentialSelector {
 			}
 			return { apiKey: result.apiKey, credential: updated, credentialId };
 		} catch (error) {
-			const errorMsg = String(error);
-			// Only remove credentials for definitive auth failures
-			// Keep credentials for transient errors (network, 5xx) and block temporarily
-			const isDefinitiveFailure = AIError.isDefinitiveOAuthFailure(errorMsg);
+			const failure = oauthRefreshFailure(error);
+			const isDefinitiveFailure = failure.reason === "invalid_grant";
 
 			logger.warn("OAuth token refresh failed", {
 				provider,
 				index: selection.index,
-				error: errorMsg,
-				isDefinitiveFailure,
+				...failure,
 			});
 
 			if (isDefinitiveFailure) {
@@ -1232,7 +1417,6 @@ export class CredentialSelector {
 					credentialId,
 					selection.credential,
 					selection.index,
-					errorMsg,
 				);
 				if (outcome === "peer-rotated") {
 					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
@@ -1242,7 +1426,7 @@ export class CredentialSelector {
 				if (this.#deps.pool.credentials(provider).some(credential => credential.type === "oauth")) {
 					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
 				}
-			} else {
+			} else if (!isAbandonedRefresh(error)) {
 				usageOptions.onTransientRefreshFailure?.(error);
 				// Block temporarily for transient failures (5 minutes)
 				this.#deps.blocks.mark(
@@ -1297,7 +1481,7 @@ export class CredentialSelector {
 		const strategy = this.#deps.strategies(provider);
 		const rankingContext: CredentialRankingContext = { modelId: options.modelId };
 		const blockScope = strategy?.blockScope?.(rankingContext);
-		const blockScopes = credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope);
+		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const planGate = strategy?.planGate?.(rankingContext);
 		return this.tryOAuth(provider, { credential, index }, providerTypeKey(provider, "oauth"), sessionId, options, {
 			checkUsage: strategy !== undefined || this.#deps.usage.canFetchOAuthUsage(provider),
@@ -1325,7 +1509,7 @@ export class CredentialSelector {
 			provider,
 			providerTypeKey(provider, "api_key"),
 			index,
-			credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope),
+			credentialBlockScopesForRequest(strategy, rankingContext, blockScope),
 		);
 	}
 }

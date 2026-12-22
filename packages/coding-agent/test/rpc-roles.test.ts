@@ -20,6 +20,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ControlClient } from "@oh-my-pi/pi-coding-agent/control/client";
 import { readControlEntries } from "@oh-my-pi/pi-coding-agent/control/registry";
 import type { ControlSnapshot } from "@oh-my-pi/pi-coding-agent/control/types";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { RpcChild, type RpcFrame } from "./helpers/rpc-child";
 
@@ -73,7 +74,9 @@ describe("RpcRoles", () => {
 			expect(role.section).toBe(KIND_ROLE_IDS.some(id => id === role.id) ? "kind" : "chat");
 			expect(role.patterns).toEqual(resolveConfiguredModelPatterns([`@${role.id}`], settings));
 		}
-		expect(roles.find(role => role.id === "agent-author")?.description).toContain("agent definitions");
+		expect(roles.find(role => role.id === "agent-author")?.description).toBe(
+			t("overlaysModel.author.roleDescription"),
+		);
 		expect(roles.find(role => role.id === "compaction")?.description).toContain("compaction");
 		expect(roles.find(role => role.id === "reviewer")?.description).toBeUndefined();
 	});

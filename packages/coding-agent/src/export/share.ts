@@ -94,7 +94,22 @@ export interface ShareSessionResult {
 /** Build the snapshot that gets sealed and uploaded, redacted when an obfuscator is provided. */
 export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOptions): SessionData {
 	const data = buildSessionData(sm, options?.state);
-	return options?.obfuscator?.hasSecrets() ? redactSessionDataForShare(options.obfuscator, data) : data;
+	if (options?.obfuscator?.hasSecrets()) return redactSessionDataForShare(options.obfuscator, data);
+	data.entries = data.entries.map(entry => {
+		if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+		const message = entry.message;
+		if (!message.content.some(block => block.type === "text" && block.refusalParts)) return entry;
+		return {
+			...entry,
+			message: {
+				...message,
+				content: message.content.map(block =>
+					block.type === "text" && block.refusalParts ? { ...block, refusalParts: undefined } : block,
+				),
+			},
+		};
+	});
+	return data;
 }
 
 /**
@@ -432,7 +447,11 @@ function redactShareMessage(
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
 				content: message.content.flatMap((block): AssistantMessage["content"] => {
 					if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
-					if (block.type === "text") return [{ ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) }];
+					if (block.type === "text") {
+						return [
+							{ ...block, refusalParts: undefined, text: o.obfuscate(block.text, sharedRegexSecretValues) },
+						];
+					}
 					if (block.type === "thinking") {
 						return [{ ...block, thinking: o.obfuscate(block.thinking, sharedRegexSecretValues) }];
 					}

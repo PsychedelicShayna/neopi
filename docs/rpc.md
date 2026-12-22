@@ -31,10 +31,19 @@ Behavior notes:
 - A flagless RPC launch (`--mode rpc` or `--mode rpc-ui` with no session flags) always starts a new session in the default per-cwd session directory. Protocol modes (`rpc`, `rpc-ui`, `acp`) ignore the user's `autoResume` setting. `--new-session` makes that explicit (and applies it in every mode); it combines with `--session-dir <dir>` to create the session in `<dir>`, and is rejected at argument parsing together with `--continue`, `--resume`/`--session`, or `--fork`.
 - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
-- At startup it writes a `ready` frame, then starts reading stdin while extensions initialize. Control frames (`extension_ui_response`, `set_ask_dialog`, `tool_approval_response`, `plan_proposal_response`, `host_tool_result`, `host_tool_update`, `host_uri_result`) are dispatched on arrival, so an extension that asks a dialog question during `session_start` receives the host's answer. `negotiate_protocol` is also answered on arrival during startup, since it needs no session, so a bounded host handshake completes while a startup dialog is open. Commands, `bash` included, are queued and processed in arrival order once initialization completes. Hosts that send no startup dialog answers observe no change in frame order.
+- At startup it writes a `ready` frame, then starts reading stdin while extensions initialize. Control frames (`extension_ui_response`, `set_ask_dialog`, `set_form_dialog`, `tool_approval_response`, `plan_proposal_response`, `host_tool_result`, `host_tool_update`, `host_uri_result`) are dispatched on arrival, so an extension that asks a dialog question during `session_start` receives the host's answer. `negotiate_protocol` is also answered on arrival during startup, since it needs no session, so a bounded host handshake completes while a startup dialog is open. Commands, `bash` included, are queued and processed in arrival order once initialization completes. Hosts that send no startup dialog answers observe no change in frame order.
 - When stdin closes, pending extension UI, tool approval, host-tool, and host-URI requests are rejected and a pending plan proposal resolves as `refine` (announced with `plan_proposal_cancel`, `reason: "shutdown"`); accepted commands are drained, the session is disposed, and pending stdout is delivered. Normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - With `--exit-with-parent` (capability `exit_with_parent`), a host-owned process dies with its host instead of draining. The parent-death watchdog is installed (host death aborts the session, tears down MCP servers, jobs, subagents, LSP servers and eval kernels, and exits with code `129` within about two seconds). On stdin EOF the process skips the drain: it stops reading, aborts the active turn and running tool, cancels owned jobs and subagents, disposes the session and exits within ten seconds even if teardown hangs (code `129` if the ceiling is hit). Without the flag nothing changes: accepted work is drained, which `echo prompt | npi --mode rpc` scripts rely on. A control-socket connection closing never stops the process.
 - Responses/events are written as one JSON object per line.
+
+To restrict the model's tools, launch `npi --mode rpc --tools read,grep,glob`
+(also supported in `rpc-ui`). Wait for `ready` and require the
+`restricted_tool_loadout` capability. Before sending a prompt, request
+`{"type":"get_state","includeDump":true}` and check `data.dumpTools[].name`
+against the allowlist. If the capability is missing or the tool names do not
+match, close the process instead of proceeding. Non-empty `set_host_tools`
+requests are refused in restricted sessions. This does not restrict commands
+issued directly by the RPC host, such as `bash`.
 
 ### Capabilities
 
@@ -59,6 +68,7 @@ Behavior notes:
 | `session_journal` | `get_entries_page` reads complete native journal or active-branch entries over RPC/control; `npi sessions entries --json` reads the same persisted records without a writer lease. |
 | `abort_and_restore_queue` | `abort_and_restore_queue` withdraws queued user input and aborts atomically (the TUI Esc); served over stdio and control. See [`abort_and_restore_queue` payload](#abort_and_restore_queue-payload). Hosts without it fall back to `abort`. |
 | `exit_with_parent` | The `--exit-with-parent` launch flag: host death or stdin EOF aborts and exits within seconds (see the stdin-closed note under Protocol above). |
+| `restricted_tool_loadout` | The `--tools` launch flag enforces a built-in model tool allowlist in stdio RPC modes. Verify the active tool names with `get_state` (see [Startup](#startup)). |
 | `subagent_history` | `get_subagent_history` (the full persisted child roster) and persisted-child reads in `get_subagent_messages`. See [Subagent subscriptions](#subagent-subscriptions). |
 | `dictation` | Draft-only `dictation_start` / `dictation_stop`, their frames, and `get_state.dictationEnabled`. Stdio, and control sockets of terminal-owned sessions. See [Dictation Sub-Protocol](#dictation-sub-protocol). |
 | `status_facts` | `get_state.hostname`, `activeTimeMs` and `runningJobCount`, the TUI status line's facts. See [`get_roles` and `set_role` payloads](#get_roles-and-set_role-payloads). |
@@ -260,6 +270,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "set_slow_mode", enabled: boolean }`
 - `{ id?, type: "goal", op: "get" | "create" | "resume" | "pause" | "drop", objective?: string, token_budget?: number }`
 - `{ id?, type: "set_ask_dialog", enabled: boolean }`
+- `{ id?, type: "set_form_dialog", enabled: boolean }`
 - `{ id?, type: "get_available_commands" }`
 - `{ id?, type: "get_entries", since?: string }`
 - `{ id?, type: "snapshot_session_journal" }`
@@ -383,7 +394,7 @@ its usage cache and in-flight coalescing with the status line and `/usage`:
 back-to-back requests make one upstream fetch.
 `handoff` fails while a response is streaming. On success, its payload is `{ savedPath? }` or `null` when no handoff was produced. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
 
-`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts, so kept `artifact://` references still resolve, and its header's `parentSession` is the old session file. When `entryId` sits inside an assistant tool-call batch (the assistant message itself, or one of its tool results), the cut extends through the batch's recorded tool results so the fork never ends on tool calls whose results were dropped. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
+`fork` moves the process onto a new session file and returns `{ cancelled }`; read the new `sessionFile`/`sessionId` with `get_state`. With `entryId` (any `message` entry from `get_entries`, such as a user or assistant message), the new file holds the root-to-entry path including that entry plus the session's artifacts (spills included), so kept `local://N.log` references still resolve, and its header's `parentSession` is the old session file. When `entryId` sits inside an assistant tool-call batch (the assistant message itself, or one of its tool results), the cut extends through the batch's recorded tool results so the fork never ends on tool calls whose results were dropped. This runs `session_before_branch`/`session_branch` hooks with reason `"fork"`, and the hook's `entryId` is the last kept entry. Without `entryId` it copies the whole session and its artifacts (`/fork`), records the old session id as `parentSession`, runs `session_before_switch`/`session_switch` with reason `"fork"`, and reports `cancelled: true` when the session is not persisted. A non-message `entryId` fails. Both variants fail with `code: "session_busy"` while a response is streaming or bash, eval, compaction, handoff, or retry work is running, including work that starts while the fork's hooks or flushes are awaited; a refused fork keeps the current session, its transcript, and its queued next-turn messages and background jobs. The Python client exposes `fork(entry_id=None) -> CancellationResult`.
 
 - `provider` keeps only reports for that provider id (case-insensitive). An
   unknown id yields `reports: []` with `success: true`.
@@ -697,7 +708,7 @@ Consumers must ignore unknown event kinds.
 
 ### Yield vs settled
 
-For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), or the prompt was aborted before dispatch or by a session transition. Local-only results and pre-dispatch errors do not require an `agent_end`. The **session is done** only when nothing can wake it again — no run is live or admitted, no steer/follow-up is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`) or pending delivery will inject its result and start a follow-up turn.
+For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), or the prompt was aborted before dispatch or by a session transition. Local-only results and pre-dispatch errors do not require an `agent_end`. The **session is done** only when nothing can wake it again — no run is open, live or admitted, no steer/follow-up is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`, including one started while the session was idle) or pending delivery will inject its result and start a follow-up turn.
 
 - `session_settled` is written once per stretch of agent activity, when the session becomes done. If background work was pending at the yield, OMP waits it out; any follow-up runs it triggers stream normally (`agent_start` … `agent_end`) before `session_settled`. It always follows the `prompt_result` frames of the final yield, and is not emitted for prompts that never reached the agent.
 - `prompt_result.sessionSettled` answers the same question at the yield, so a host can tear down immediately when it is `true`.
@@ -1194,8 +1205,8 @@ contains `"rpc"`; this covers both `--mode rpc` and `--mode rpc-ui`. When enable
 `create`/`resume` and each terminal `agent_end` decide whether to start another goal
 turn, sent as a hidden `goal-continuation` message.
 - The turn starts once the yielding run has fully unwound. At that moment the goal
-  must still be active, the session idle with nothing queued, plan mode off, open
-  todos not all blocked, and the session not being disposed.
+  must still be active, the session idle with nothing queued, plan mode off, and
+  the session not being disposed.
 - While the turn is decided but not yet started, `get_state.isSettled`,
   `prompt_result.sessionSettled` and `session_settled` treat the session as busy.
   `session_settled` follows if the continuation is abandoned.
@@ -1311,12 +1322,28 @@ The corresponding `get_state` result reports the same computed state:
 
 ### `set_ask_dialog` payload
 
-`set_ask_dialog` opts the host in to the `ask` extension UI request (see
-[Extension UI Sub-Protocol](#extension-ui-sub-protocol)). It is off by default
-for every process; until a host enables it, the `ask` tool keeps prompting with
-one `select` (plus `editor` for free text) per choice. Builds without the
-command answer with a failed `response`, so hosts should keep the `select`
-fallback when enabling fails.
+`set_ask_dialog` opts a peer in to the `ask` extension UI request (see
+[Extension UI Sub-Protocol](#extension-ui-sub-protocol)). On stdio it is off by
+default; until enabled, the `ask` tool uses one `select` (plus `editor` for free
+text) per choice. Builds or transports without support return a failed
+`response`; leave the existing dialog flow in place in that case.
+
+On a terminal-owned control socket it is off by default for each connection.
+Only the opted-in attachment whose delivered input or directly dispatched
+command produced the Ask receives the typed request. That includes extension
+requests preparing the attachment's input, including a claimed `steer` or
+`follow_up`. A batch with mixed or missing origins, a disconnected author, or
+work without input or command provenance stays in the pane. Examples include
+historical error recovery, detached callbacks after prompt preparation returns,
+input hooks that consume a slash submission before dispatch, and retries without
+new input. Before opting a terminal attachment in, check for
+`rich_dialog_provenance_v1` in the control socket's `ready.capabilities`.
+Opting in does not mirror questions opened by the terminal owner or another
+attachment. The pane keeps its own Ask open and the first answer or
+dismissal wins. If the pane settles first, or the request is aborted or times
+out on the server, the guest gets a `cancel` with the original `targetId`.
+`enabled: false` returns the attachment to the existing pane dialog flow for
+future questions.
 
 ```json
 { "id": "req_ask", "type": "set_ask_dialog", "enabled": true }
@@ -1332,12 +1359,34 @@ fallback when enabling fails.
 }
 ```
 
+### `set_form_dialog` payload
+
+`set_form_dialog` independently opts in to the [typed form](#form-dialog).
+Like `set_ask_dialog`, it is off by default and uses the same attribution rules
+and terminal capability. A host can disable it again for future dialogs. On stdio
+without opt-in, `ctx.ui.formDialog`
+remains absent so extensions can keep their field-by-field fallback via `select`,
+`input`, or `editor`. On a terminal control socket, the form remains actionable in
+the pane; the first answer or dismissal wins. If the pane settles first, the
+attachment gets a `cancel` with the original `targetId`.
+If the attachment settles first, closing the pane does not report its discarded
+draft to the extension. Only an abort from the caller can abandon a pending
+pane form and report its partial answers to the extension.
+
+```json
+{ "id": "form-opt-in", "type": "set_form_dialog", "enabled": true }
+```
+
+```json
+{ "id": "form-opt-in", "type": "response", "command": "set_form_dialog", "success": true, "data": { "enabled": true } }
+```
+
 ### `set_todos` payload
 
 Replaces the todo state for the current session and returns `{ todoPhases }`. The list is recorded on the current session branch and restored when that branch is reloaded, compacted, or resumed, like an interactive `/todo` edit.
-Phases use `{ name, tasks }`; tasks retain `{ content, status, blocker? }`. There
+Phases use `{ name, tasks }`; tasks retain `{ content, status }`. There
 are no phase or task IDs. Status is `"pending"`, `"in_progress"`, `"completed"`,
-`"abandoned"`, or `"blocked"`. Snapshot cloning drops extra fields, including
+or `"abandoned"`. Snapshot cloning drops extra fields, including
 task `details` and `notes`.
 
 ```json
@@ -1459,7 +1508,7 @@ Scheme names are trimmed and lowercased and must match `[a-z][a-z0-9+.-]*`.
 replaces the entire previous set — schemes missing from the new list are
 unregistered; an empty list clears all host schemes.
 
-Every built-in scheme (`local://`, `skill://`, `artifact://`, `security://`,
+Every built-in scheme (`local://`, `skill://`, `security://`,
 `mcp://`, …) is reserved: RPC hosts cannot register or shadow one, and the
 request fails with `Host URI scheme is reserved by OMP: <scheme>://`.
 
@@ -1539,13 +1588,14 @@ Each command replaces the whole filter state: omitting `messageUpdates` resets i
 
 `yielded` is `true` when the agent finished its turn: the end is terminal, or the session resumes only for queued input or background-job results. It is `false` while the agent continues its own work (retry, compaction continuation, stop-time reminders). Frames from older runtimes omit it; treat those as yielded only when terminal.
 
-`isTerminal: false` means a continuation or possible async delivery remains.
-`awaitingAsyncWork: true` identifies a non-terminal end whose only possible
-resume is a background-job result; cancelled or suppressed delivery may mean
-no follow-up run occurs. The optional fields keep older frames terminal-compatible
-when `isTerminal` is absent. Use `yielded` for a prompt's yield and
-`session_settled` for quiescence, rather than assuming every non-terminal end
-guarantees another turn.
+`isTerminal: false` means the run goes on: a continuation, queued input or
+outside work resumes it. `awaitingAsyncWork: true` identifies a non-terminal end
+whose only possible resume is outside work: a background-job result, a message
+from a child agent still running, or a queued peer message. Every run ends with
+exactly one terminal `agent_end`, also when that outside work goes away without
+resuming it (a cancelled job, a child that finishes without writing back). The
+optional fields keep older frames terminal-compatible when `isTerminal` is
+absent. Use `yielded` for a prompt's yield and `session_settled` for quiescence.
 
 ### Progress events
 
@@ -1581,7 +1631,8 @@ A `compact` call refused before it starts (another compaction is running, or
 
 Each refresh handed to the provider stream emits one start and one matching end
 (a session disposed mid-refresh emits no end).
-Warm-or-stop decisions that do not send a request emit neither. These are
+Decisions that send no refresh (stop, or bridging the wait with compaction) emit
+neither. These are
 session events, so **both types must be listed in `set_event_filter` when a filter
 is active** to observe complete refresh lifecycles:
 
@@ -1589,12 +1640,14 @@ is active** to observe complete refresh lifecycles:
 {
   type: "cache_warming_start";
   phase: "streaming" | "idle";
+  method: "prewarm" | "replay"; // max_tokens 0 pre-warm, or a one-token replay
   provider: string;
   model: string; // model id
 }
 {
   type: "cache_warming_end";
   phase: "streaming" | "idle"; // same phase as the matching start
+  method: "prewarm" | "replay"; // same method as the matching start
   provider: string;
   model: string;
   outcome: "hit" | "miss" | "error" | "aborted";
@@ -1605,7 +1658,9 @@ is active** to observe complete refresh lifecycles:
 
 - `hit`: the refresh read cached tokens without writing a new cache entry.
 - `miss`: it read no cached tokens or wrote cache tokens; warming stops.
-- `error`: no response was available or the response reported an error; warming stops.
+- `error`: no response was available or the response reported an error; warming stops, except that
+  a `prewarm` the endpoint rejects (HTTP 400) is followed by a `replay` start/end pair in the same
+  slot, and the model is replayed for the rest of the session.
 - `aborted`: the run was cancelled or replaced while the refresh was in flight.
 
 `usage` is present only when the refresh was recorded as a `model_usage` entry
@@ -1705,6 +1760,9 @@ the leaf. The ordinary `abort` command can cancel pending remote navigation,
 including its summary. Navigation starts in input order but settles in the
 background so cancellation remains reachable. No internal `sessionContext` is
 sent on the wire.
+Summary model-usage records are journaled without advancing the active leaf, so
+accounting neither invalidates navigation's expected-leaf guard nor moves the
+session when summarization is aborted.
 
 For native ask re-answering, send `allowAskReopen: true`. A probe returns
 `outcome: "ask_reopen"` with `reopenAsk`, without moving the leaf or claiming
@@ -1810,6 +1868,13 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"off"`: no forwarded subagent frames
 - `"progress"`: lifecycle and progress frames
 - `"events"`: lifecycle, progress, and full subagent event frames
+
+The `get_subagents` records and `subagent_lifecycle` and `subagent_progress`
+frames can carry `agentSource: "session"` alongside `"bundled"`, `"user"`, and
+`"project"`. Session definitions are owned by the top-level conversation.
+Older SDK clients with a closed source enum may reject payloads containing
+`"session"`; update the SDK or accept that value before reading those records.
+Records using the older values are unchanged.
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered
@@ -2155,7 +2220,7 @@ Extensions in RPC mode use request/response UI frames. `--no-ui` disables the ex
 
 `--mode rpc-ui` independently enables the tool UI context, including with `--no-ui`:
 
-- `ask` sends `select` requests by default; hosts can negotiate the all-questions `ask` frame with `set_ask_dialog` below. Free-text answers use `editor` with `promptStyle: true`; `ask` does not send `input` requests. Dialog cancellation can send `cancel`.
+- `ask` sends `select` requests by default; hosts can negotiate the all-questions `ask` frame with `set_ask_dialog` below. Free-text answers use `editor` with `promptStyle: true`; `ask` does not send `input` requests. Dialog cancellation can send `cancel`. Each `ask` prompt's `title` can span several lines: the form's context text for that field (paragraphs, lists, `<pre>` blocks, tables) separated by blank lines, then the field's question on the last line.
 - Other callers using the tool UI context retain its supported dialog methods (`select`, `confirm`, `input`, `editor`, and cancellation) and presentation methods (`notify`, `setStatus`, string-array `setWidget`, `set_editor_text`, and opt-in `setTitle`). `--no-ui` is not a transport-level filter on these methods.
 - Tool approval prompts use the extension runner, not the tool UI context. Under `--no-ui`, tools requiring approval fail closed with a no-interactive-UI error rather than sending an approval dialog, just as with `--mode rpc --no-ui`.
 - MCP authentication challenges do not gain an RPC UI handler in either mode; the interactive-mode MCP auth handler is not installed.
@@ -2167,11 +2232,22 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
 
 `RpcExtensionUIRequest` (`type: "extension_ui_request"`) methods:
 
-- `select`, `confirm`, `input`, `editor`, `ask`, `cancel`
+- `select`, `confirm`, `input`, `editor`, `ask`, `form`, `cancel`
    - `select` keeps labels in `options: string[]` and, when any option has a
      description, emits a positionally aligned
      `optionDetails: Array<{ description?: string }>` array. Hosts that do not
      render descriptions can continue using `options` alone.
+     When the caller supplies them, it also carries `initialIndex?: number`
+     (option to focus first), `selectionMarker?: "radio" | "checkbox"`,
+     `checkedIndices?: number[]` (options currently checked in a checkbox
+     list) and `markableCount?: number` (leading options that get a marker;
+     trailing ones are actions, such as the `ask` tool's "Done selecting";
+     absent means every option when `selectionMarker` is set). The `ask`
+     tool's "Other" row is marked and appears in `checkedIndices` once a custom
+     answer is entered.
+     The `ask` tool's checkbox fallback re-sends `select` after
+     every toggle, so `checkedIndices` is the authoritative checked state; a
+     host that ignores it cannot show which options are already checked.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support
@@ -2182,6 +2258,7 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      `questions: Array<{ id: string, question: string, header?: string, options: Array<{ label: string, description?: string, preview?: string }>, multi?: boolean, recommended?: number }>`
      plus `timeout?: number`. `options` never include an "Other" entry; hosts
      always offer free text.
+   - `form` carries one parsed form after `set_form_dialog` enables it.
 - `notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`
 - `open_url` (emitted by RPC login flows): includes `url`, optional `launchUrl`, and optional `instructions`. When present, `launchUrl` is a short loopback redirect and is the recommended copy target so terminal truncation cannot corrupt OAuth query parameters.
 
@@ -2213,6 +2290,7 @@ Example:
 - `{ type: "extension_ui_response", id: string, confirmed: boolean }`
 - `{ type: "extension_ui_response", id: string, cancelled: true, timedOut?: boolean }`
 - `{ type: "extension_ui_response", id: string, answers: Array<{ id: string, selectedOptions: string[], customInput?: string }> }` (answers an `ask` request)
+- `{ type: "extension_ui_response", id: string, data: Record<string, string | number | string[]>, notes?: FormOptionNote[], timedOut?: boolean }` (submits a `form` request)
 
 `select` and `input` resolve to `undefined`, and `confirm` to `false`, on
 cancellation, timeout, or signal abort. Signal abort emits a `cancel` request
@@ -2227,7 +2305,8 @@ option, else its first.
 `answers` must list one entry per question in request order, with each `id` equal to that question's `id`.
 `selectedOptions` holds exact option labels without duplicates; a multi-select may be empty. A single-select
 (`multi` absent or false) takes at most one option and not both an option and `customInput`. `customInput`
-is trimmed and ignored when empty. Any other shape fails the `ask` tool call instead of guessing.
+is trimmed and ignored when empty. An invalid reply fails the `ask` tool call on
+stdio; on a terminal control socket it leaves the pane's Ask open for the owner.
 
 ```json
 {
@@ -2266,6 +2345,91 @@ Terminal-only UI features are unsupported: component factories, custom
 headers/footers/editors, raw terminal input, autocomplete composition, theme
 switching, and tool expansion. `getEditorText()` returns `""`;
 `pasteToEditor()` falls back to `set_editor_text`.
+
+### Form dialog
+
+`sections` and each section's `blocks` are in document order. `fieldset`
+distinguishes titled or untitled fieldsets from loose content. Text spans carry
+`text` and an optional `style` (`code`, `strong`, `em`). Block kinds are `text`,
+`list`, `pre`, `table`, `image`, `svg`, and `field`. `optionsEnd` on a field block,
+when present, is the block index just after the last interleaved option. Render
+only from these typed blocks; there is no HTML document to parse or execute.
+Treat SVG and image assets as untrusted images, not as active markup.
+
+Choice fields include `required`, defaults via `checked`, and `disabled` on
+each option. A choice with `other: true` also allows a free-text value. Text
+fields include `required`, the `value` and `placeholder`, and applicable
+length, pattern, and numeric bounds. An unchecked single choice is omitted;
+multi-selects and checkbox groups with multiple options return arrays.
+`timeout`, when provided, is in milliseconds. `acceptImages: true` lets the host
+attach pasted images to option notes.
+
+```json
+{
+	"type": "extension_ui_request",
+	"id": "form-1",
+	"method": "form",
+	"sections": [
+		{
+			"title": [{ "text": "Database" }],
+			"fieldset": true,
+			"blocks": [
+				{ "kind": "text", "spans": [{ "text": "Choose storage" }], "heading": false },
+				{
+					"kind": "field",
+					"field": {
+						"kind": "choice",
+						"name": "engine",
+						"multi": false,
+						"select": true,
+						"other": false,
+						"label": [],
+						"options": [{ "value": "pg", "label": [{ "text": "Postgres" }], "checked": true, "disabled": false }],
+						"required": true
+					}
+				},
+				{
+					"kind": "field",
+					"field": {
+						"kind": "text",
+						"name": "replicas",
+						"type": "number",
+						"multiline": false,
+						"label": [{ "text": "Replicas" }],
+						"value": "2",
+						"placeholder": "",
+						"required": true,
+						"min": 1,
+						"rows": 1
+					}
+				}
+			]
+		}
+	],
+	"hidden": [{ "name": "context", "value": "provision" }],
+	"timeout": 30000
+}
+```
+
+```json
+{
+	"type": "extension_ui_response",
+	"id": "form-1",
+	"data": { "engine": "pg", "replicas": 3 },
+	"notes": [{ "name": "engine", "question": "Choose storage", "option": "Postgres", "value": "pg", "text": "Use the existing cluster." }]
+}
+```
+
+Submit with the request's `id`. The server restores the original `hidden`
+values even if the host omits or changes them. On dismissal, send
+`{ "type": "extension_ui_response", "id": "form-1", "cancelled": true }`; the
+extension gets `undefined`. A host that submits current answers at its own
+deadline can set `timedOut: true` on its submission. On a server-side timeout,
+the form returns its parsed defaults with `timedOut: true`; on server abort it
+returns `undefined`. Both send `method: "cancel"` with `targetId: "form-1"`
+and ignore any late reply. Partial draft values are not sent back on abort.
+An invalid reply is rejected on stdio; on a terminal control socket it leaves
+the pane's form actionable.
 
 ## Tool Approval Sub-Protocol
 
@@ -2437,6 +2601,44 @@ Live frames are not session events: `set_event_filter` never drops them.
 
 Closing stdin, or `pi.shutdown()`, stops an active live session before the
 process exits.
+
+### Custom live endpoint
+
+By default, live sessions use a usable ChatGPT (Codex) sign-in. If none is
+available or the pre-call OAuth refresh fails temporarily, NeoPi can use a
+stored, scoped `/login neoproxy` key that has been granted Codex Live access.
+NeoPi checks `GET {NeoProxy base}/live` before signaling and uses the same key
+and credential-local TLS trust for both call legs. If no eligible NeoProxy key
+is available after a refresh failure, NeoPi reports that failure. NeoProxy
+relays the Codex live session; no direct Codex sign-in is sent to the relay.
+In offline mode (`models.offline`), automatic routing is limited
+to the active session provider: `openai-codex` or `neoproxy`.
+
+Set `live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
+to override automatic routing for every live session (`/live`,
+`live_start`, `live_connect`, extension `startLive`). This explicit endpoint is
+allowed in offline mode. The server speaks the public OpenAI Realtime WebRTC
+API relative to the base:
+
+1. `POST {base}/realtime/calls` with the SDP offer as the body
+   (`Content-Type: application/sdp`); the response body is the SDP answer and
+   its `Location` header names the call, whose last path segment is the call ID
+   (`/v1/realtime/calls/rtc_123` → `rtc_123`). Only 307/308 redirects to the same
+   origin are followed.
+2. A WebSocket at `{base}/realtime?call_id=<id>` (`http` → `ws`, `https` → `wss`;
+   a trailing slash and any query on the base are kept). omp's first message there is
+   `{ "type": "session.update", "session": { "type": "realtime", "instructions", "audio": { "output": { "voice" } }, "delegation": { "type": "client" } } }`;
+   the server picks the model. The session then runs the same events as on Codex:
+   `session.started`/`session.updated`, `input_transcript.added`,
+   `output_transcript.added`, `turn.done`, `delegation.created` and `error` from the
+   server, `delegation.context.append`, `session.context.append` and `session.close`
+   from omp.
+
+`live.apiKey`, when set, is sent as `Authorization: Bearer <key>` on both
+requests and only to this endpoint; Codex credentials and attestation are never
+sent there. Like provider API keys in `models.yml`, it is a literal, the name of
+an environment variable, or `!command` whose output is the key. `live.voice` is
+passed through unchanged, so set it to a voice the server accepts.
 
 ## Dictation Sub-Protocol
 

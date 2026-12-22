@@ -731,6 +731,13 @@ const streamOllamaOnce = (
 					output.usage.output = chunk.eval_count ?? 0;
 					output.usage.totalTokens = output.usage.input + output.usage.output + output.usage.cacheRead;
 					calculateCost(model, output.usage, output.timestamp);
+					if (
+						chunk.prompt_eval_count != null ||
+						chunk.eval_count != null ||
+						chunk.prompt_eval_cached_count != null
+					) {
+						stream.reportProviderUsage(output);
+					}
 				}
 			}
 			if (streamMarkupHealing) {

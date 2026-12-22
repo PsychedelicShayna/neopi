@@ -20,8 +20,15 @@ let tempDir: TempDir;
 let rootSessionFile: string;
 let artifactsDir: string;
 
-function liveSession(messages: unknown[]): AgentSession {
-	return { messages, sessionManager: { getArtifactsDir: () => artifactsDir } } as unknown as AgentSession;
+function liveSession(sessionFile: string, messages: unknown[]): AgentSession {
+	return {
+		messages,
+		sessionManager: {
+			getArtifactsDir: () => artifactsDir,
+			getSessionId: () => path.basename(sessionFile, ".jsonl"),
+			getSessionFile: () => sessionFile,
+		},
+	} as unknown as AgentSession;
 }
 
 function assistantText(text: string): unknown {
@@ -40,14 +47,15 @@ function yieldResult(type: string | string[] | undefined, data: unknown): unknow
 	};
 }
 
-function registerSub(id: string, parentId: string, session: AgentSession, status: "running" | "idle" = "running") {
+function registerSub(id: string, parentId: string, messages: unknown[], status: "running" | "idle" = "running") {
+	const sessionFile = path.join(artifactsDir, `${id}.jsonl`);
 	AgentRegistry.global().register({
 		id,
 		displayName: id,
 		kind: "sub",
 		parentId,
-		session,
-		sessionFile: path.join(artifactsDir, `${id}.jsonl`),
+		session: liveSession(sessionFile, messages),
+		sessionFile,
 		status,
 	});
 }
@@ -59,9 +67,9 @@ async function readText(url: string): Promise<string> {
 		getSessionFile: () => rootSessionFile,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifactsDir,
-		allocateOutputArtifact: async toolType => ({
+		allocateOutputArtifact: async () => ({
 			id: "agent-read",
-			path: path.join(artifactsDir, `agent-read.${toolType}.log`),
+			path: path.join(artifactsDir, `agent-read.log`),
 		}),
 		settings: Settings.isolated(),
 	};
@@ -84,7 +92,7 @@ describe("agent:// for agents without a published output", () => {
 			id: "Main",
 			displayName: "main",
 			kind: "main",
-			session: liveSession([]),
+			session: liveSession(rootSessionFile, []),
 			sessionFile: rootSessionFile,
 		});
 	});
@@ -97,7 +105,7 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("reads a running agent with no output artifact as its status and latest text", async () => {
-		registerSub("Builder", "Main", liveSession([assistantText("compiling the folder sources")]));
+		registerSub("Builder", "Main", [assistantText("compiling the folder sources")]);
 
 		const text = await readText("agent://Builder");
 
@@ -106,8 +114,8 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("reads a live dotted child id with no output artifact", async () => {
-		registerSub("Builder", "Main", liveSession([]));
-		registerSub("Builder.Child", "Builder", liveSession([assistantText("child is scanning")]));
+		registerSub("Builder", "Main", []);
+		registerSub("Builder.Child", "Builder", [assistantText("child is scanning")]);
 
 		const resource = await InternalUrlRouter.instance().resolve("agent://Builder.Child", {
 			sessionFile: rootSessionFile,
@@ -118,14 +126,10 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("shows every accepted non-terminal yield section of a running agent", async () => {
-		registerSub(
-			"CodeBuildFolderSources",
-			"Main",
-			liveSession([
-				yieldResult(["code-ready"], { files: ["src/a.ts", "src/b.ts"] }),
-				yieldResult(["findings"], { title: "missing export" }),
-			]),
-		);
+		registerSub("CodeBuildFolderSources", "Main", [
+			yieldResult(["code-ready"], { files: ["src/a.ts", "src/b.ts"] }),
+			yieldResult(["findings"], { title: "missing export" }),
+		]);
 
 		const text = await readText("agent://CodeBuildFolderSources");
 
@@ -167,7 +171,7 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("serves the published output over progress once <id>.md exists", async () => {
-		registerSub("Builder", "Main", liveSession([assistantText("still talking")]), "idle");
+		registerSub("Builder", "Main", [assistantText("still talking")], "idle");
 		await Bun.write(path.join(artifactsDir, "Builder.md"), "final report");
 
 		const resource = await InternalUrlRouter.instance().resolve("agent://Builder", { sessionFile: rootSessionFile });
@@ -176,7 +180,7 @@ describe("agent:// for agents without a published output", () => {
 	});
 
 	it("rejects JSON-path extraction until the agent publishes its output", async () => {
-		registerSub("Builder", "Main", liveSession([yieldResult(["code-ready"], { files: [] })]));
+		registerSub("Builder", "Main", [yieldResult(["code-ready"], { files: [] })]);
 
 		await expect(
 			InternalUrlRouter.instance().resolve("agent://Builder/files", { sessionFile: rootSessionFile }),
@@ -185,7 +189,7 @@ describe("agent:// for agents without a published output", () => {
 
 	it("suggests only near ids for an unknown id instead of every output", async () => {
 		for (let i = 0; i < 200; i++) await Bun.write(path.join(artifactsDir, `Unrelated${i}.md`), "x");
-		registerSub("CodeBuildFolderSources", "Main", liveSession([]));
+		registerSub("CodeBuildFolderSources", "Main", []);
 
 		const error = await InternalUrlRouter.instance()
 			.resolve("agent://CodeBuildFolderSrcs", { sessionFile: rootSessionFile })

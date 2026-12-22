@@ -3,7 +3,7 @@ import { buildXAICliBillingUrl } from "@oh-my-pi/pi-ai/oauth/xai-oauth";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchParams } from "@oh-my-pi/pi-ai/usage";
 import { xaiOauthRankingStrategy, xaiOauthUsageProvider } from "@oh-my-pi/pi-ai/usage/xai-oauth";
-import { isUsageLimitReached, reserveUsageLimits } from "../src/auth/usage-report";
+import { isUsageLimitReached, normalizeMeterReport, reserveUsageLimits } from "../src/auth/usage-report";
 
 const USER_ID = "cf12ecb5-cca4-4ba0-9f02-298071a2d052";
 
@@ -263,6 +263,7 @@ describe("xai-oauth usage provider", () => {
 							type: "USAGE_PERIOD_TYPE_WEEKLY",
 						},
 						isUnifiedBillingUser: true,
+						productUsage: [{ product: "Api", usagePercent: 2 }, { product: "GrokBuild" }],
 						onDemandCap: { val: 0 },
 						onDemandUsed: { val: 0 },
 					},
@@ -271,7 +272,11 @@ describe("xai-oauth usage provider", () => {
 		);
 
 		expect(report?.metadata?.billingKind).toBe("weekly");
-		expect(report?.limits.map(limit => limit.id)).toEqual(["xai-oauth:credits:1w"]);
+		expect(report?.limits.map(limit => limit.id)).toEqual([
+			"xai-oauth:credits:1w",
+			"xai-oauth:product:api:1w",
+			"xai-oauth:product:grokbuild:1w",
+		]);
 		const credits = report?.limits[0];
 		expect(credits?.amount.used).toBe(0);
 		expect(credits?.amount.limit).toBe(100);
@@ -280,6 +285,10 @@ describe("xai-oauth usage provider", () => {
 		expect(credits?.amount.remainingFraction).toBe(1);
 		expect(credits?.status).toBe("ok");
 		expect(credits?.window?.resetsAt).toBe(Date.parse(periodEnd));
+		if (!report) throw new Error("expected a weekly routing report");
+		expect(normalizeMeterReport(report, "xai-oauth")?.limits.map(limit => limit.id)).toEqual([
+			"xai-oauth:product:api:1w",
+		]);
 	});
 
 	it("rejects inferred unified weekly usage when the monthly probe encounters a network error", async () => {

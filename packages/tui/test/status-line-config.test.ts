@@ -9,12 +9,30 @@ import {
 	type StatusLineEditorDraft,
 	type StatusLineLayout,
 } from "../src/overlays/status-line-config";
-import { initTheme } from "../src/theme";
+import { initTheme, theme } from "../src/theme";
 import { getComposerStyle, getKeybindings, setKeybindings, visibleWidth } from "../src/index";
 import { getComposerShapeOptions, installExtensionComposerShape } from "../src/overlays/composer-shape-registry";
 
 beforeAll(async () => {
 	await initTheme();
+});
+
+it("marks generated quota widgets as stable without marking aggregate Usage", () => {
+	const generated = "usage:acme:w0";
+	const { overlay } = setup(
+		{ usageReports: MANY_WINDOWS },
+		{
+			...ACTIVE,
+			leftSegments: ["usage", generated],
+		},
+	);
+	const lines = overlay.render(160);
+	const quotaRow = lines.find(line => Bun.stripANSI(line).includes(`· ${generated}`));
+	const aggregateRow = lines.find(line => /· usage\s/.test(Bun.stripANSI(line)));
+	const stableMoon = theme.fg("success", theme.symbol("provenance.moon"));
+	expect(quotaRow).toContain(stableMoon);
+	expect(aggregateRow).toBeDefined();
+	expect(aggregateRow).not.toContain(stableMoon);
 });
 
 const ESC = "\x1b";
@@ -216,10 +234,11 @@ describe("status-line editor list", () => {
 		);
 		const rows = h.overlay.render(200);
 		expect(rows.every(row => visibleWidth(row) <= 200)).toBe(true);
+		// The last widget row is the newest discovered window; the Reset row sits below it.
+		h.press("G", "k");
 		expect(h.text()).toContain("AN 5h");
 		expect(h.text()).toContain("Fable");
-		// The last widget row is the newest discovered window; the Reset row sits below it.
-		h.press("G", "k", " ");
+		h.press(" ");
 		expect(h.previews.at(-1)?.rightSegments).toEqual(["usage:anthropic:7d:fable"]);
 	});
 
@@ -377,7 +396,7 @@ describe("status-line editor templates", () => {
 	it("explains instead of opening a template for widgets that have none", () => {
 		const h = setup();
 		h.press("j", "\t");
-		expect(h.notices.at(-1)).toContain("usage widget");
+		expect(h.notices.at(-1)).toContain("usage bar, live audio meter or IRC unread counter");
 	});
 
 	it("keeps printable bindings literal in search and template fields without applying", () => {

@@ -7,7 +7,7 @@
  * User directory: ~/.codex
  */
 import * as path from "node:path";
-import { logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { logger, parseFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { isUserSourceEnabled, registerProvider } from "../capability";
 import type { ContextFile } from "../capability/context-file";
 import { contextFileCapability } from "../capability/context-file";
@@ -322,7 +322,7 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 
 	const transformCommand =
 		(level: "user" | "project") => (name: string, content: string, path: string, source: SourceMeta) => {
-			const { frontmatter, body } = parseFrontmatter(content, { source: path });
+			const { frontmatter, body } = parseFrontmatterFile(path, content, { source: path });
 			const commandName = frontmatter.name || name.replace(/\.md$/, "");
 			return {
 				name: String(commandName),
@@ -365,7 +365,7 @@ async function loadPrompts(ctx: LoadContext): Promise<LoadResult<Prompt>> {
 	const projectPromptsDir = path.join(codexDir, "prompts");
 
 	const transformPrompt = (name: string, content: string, path: string, source: SourceMeta) => {
-		const { frontmatter, body } = parseFrontmatter(content, { source: path });
+		const { frontmatter, body } = parseFrontmatterFile(path, content, { source: path });
 		const promptName = frontmatter.name || name.replace(/\.md$/, "");
 		return {
 			name: String(promptName),

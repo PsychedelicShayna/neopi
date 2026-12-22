@@ -33,27 +33,29 @@ import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type { RpcSessionControlState } from "../modes/rpc/rpc-types";
 import type { SubagentModelSelection, SubagentModelSelectionResult } from "../registry/subagent-controls";
-import type { ApprovalGrantStore } from "../tools/approval-cache";
+import type { ControlActor } from "../control/actor";
+import type { FocusedAgentCommandResult } from "../slash-commands/focused-agent-command";
 import type { TokenRateMeter } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
-import type { AgentSession } from "./agent-session";
+import type { AgentSession, NavigateTreeResult } from "./agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
-	PromptOptions,
 	ResolvedRoleModel,
-	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
+	SessionOAuthAccountList,
 	SessionStats,
+	PromptOptions,
 	SteerOptions,
 } from "./agent-session-types";
 import type { BlobPutOptions, BlobPutResult } from "./blob-store";
@@ -62,7 +64,8 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageEntry, SessionEntry, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionTreeNode, UsageStatistics } from "./session-entries";
+import type { TreeNavigationExpected } from "./tree-navigation";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -118,10 +121,18 @@ export interface AgentSessionHandle {
 	readonly runStartedAt: number | undefined;
 	/** Whether the session still owes turns to IRC messages (held, queued, or awaiting compaction). */
 	readonly ircWakesPending: boolean;
+	/**
+	 * Whether the agent acts again without anyone messaging it: its turn is streaming or
+	 * continues, or something wakes it once the turn ends (queued input, or a background
+	 * job, live service or running subagent of its own that is not waiting on it).
+	 */
+	readonly hasPendingWake: boolean;
 	/** Full message list, including custom message types. */
 	readonly messages: AgentMessage[];
 	/** Current transcript path, or undefined when sessions are disabled. */
 	readonly sessionFile: string | undefined;
+	/** Rebind this live writer after its transcript has moved on disk. */
+	relocateTranscript(source: string, destination: string, oldRoot?: string): boolean | Promise<boolean>;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
 	/** Effective thinking level applied to the agent. */
@@ -159,9 +170,8 @@ export interface AgentSessionHandle {
 	getSessionAgents(): AgentDefinition[];
 	/** Whether a message from `from` still waits for a turn of its own. */
 	hasQueuedIrcFrom(from: string): boolean;
-	/** Surface and consume every pending IRC record before automatic injection; with `ifAny`,
-	 *  none unless at least one of them satisfies it. */
-	drainPendingIrcInboxMessages(agentId: string, opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[];
+	/** Whether a queued IRC message, injected as a user turn at the next step boundary, ends a `wait`. */
+	hasIrcInterrupts(): boolean;
 	/** Emit a display-only IRC relay observation on this session's UI. */
 	emitIrcRelayObservation(record: CustomMessage): void;
 	/** Deliver an IRC message into this recipient session. */
@@ -189,16 +199,22 @@ export interface AgentSessionHandle {
 export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	/** Display name of the session. */
 	getSessionName(): string | undefined;
+	getAdditionalDirectories(): readonly string[];
 	/** Every entry of the session file. */
 	getEntries(): SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	getEntry(id: string): SessionEntry | undefined;
+	getTree(): SessionTreeNode[];
+	appendLabelChange(
+		targetId: string,
+		label: string | undefined,
+		expected: TreeNavigationExpected,
+	): string | Promise<string>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
-	/** Artifacts directory of the consulted seance source, when this is a seance session. */
-	getSeanceSourceArtifactsDir(): string | null;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
 	appendCustomEntry(customType: string, data?: unknown): void;
 	/** Flush pending writes to disk. */
@@ -206,21 +222,13 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	/** Materialize the session file on disk. */
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
-	appendModelUsage(
-		usage: Pick<
-			ModelUsageEntry,
-			"purpose" | "role" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage"
-		>,
-		owner: { sessionId: string; parentId: string | null },
-	): void;
+	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
 	/** Store a blob in the session's blob store. */
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */
 	putBlobSync(data: Buffer, options?: BlobPutOptions): BlobPutResult;
 	/** Path of a session artifact, or null when it is gone. */
 	getArtifactPath(id: string): Promise<string | null>;
-	/** In-memory content of a session artifact (non-persistent sessions), or null; a worker-homed session answers asynchronously. */
-	getArtifactContent(id: string): string | null | Promise<string | null>;
 }
 
 /** TTSR rule source the TUI's link resolver reads. */
@@ -280,6 +288,15 @@ export function isAgentViewSession(session: AgentSessionHandle): session is Agen
 	return typeof Reflect.get(session, "activeToolExecutionUpdates") === "function";
 }
 
+/** Tree options shared by the focused TUI and home thread; callbacks never cross the bridge. */
+export type AgentViewTreeOptions = Pick<
+	NonNullable<Parameters<AgentSession["navigateTree"]>[1]>,
+	"summarize" | "customInstructions" | "allowAskReopen" | "reanswerAskResult" | "expected"
+>;
+
+/** The view already has the display transcript in its watch mirror. */
+export type AgentViewTreeResult = Omit<NavigateTreeResult, "sessionContext">;
+
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
 	/** Bounded home-owned control facts of a remote view; absent until its first watched snapshot. */
@@ -292,6 +309,12 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly state: AgentViewState;
 	/** Session-manager surface for transcript rendering and HUD persistence. */
 	readonly sessionManager: AgentViewSessionManager;
+	navigateTree(entryId: string, options?: AgentViewTreeOptions): Promise<AgentViewTreeResult>;
+	abortBranchSummary(): void;
+	resumeAfterAskReanswer(remote?: { expected: TreeNavigationExpected; resumeToken: string }): void | Promise<void>;
+	listCurrentProviderOAuthAccounts(): Promise<SessionOAuthAccountList | undefined>;
+	pinProviderOAuthAccount(provider: string, credentialId: number): boolean | Promise<boolean>;
+	commitUserTodoEdit(phases: TodoPhase[], reminder: string): void | Promise<void>;
 	/** Settings scope of the session (link resolution, todo HUD timing). */
 	readonly settings: Settings;
 	/** Model registry the session resolves models and auth through. */
@@ -316,8 +339,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	readonly compactionSpeculation: "idle" | "running" | "armed";
 	/** Bumped whenever context usage changes. */
 	readonly contextUsageRevision: number;
-	/** Whether a handoff is being generated. */
-	readonly isGeneratingHandoff: boolean;
 	/** Whether a retry is pending. */
 	readonly isRetrying: boolean;
 	/** Current retry attempt (0 when not retrying). */
@@ -338,8 +359,6 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void;
 	/** Advance to the next thinking level. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	/** Thinking level a temporary switch to `model` would use. */
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined;
 	/** Switch model without persisting it as the default. */
 	setModelTemporary(
 		model: Model,
@@ -387,28 +406,28 @@ export interface AgentViewSession extends AgentSessionHandle {
 	setTodoPhases(phases: TodoPhase[]): void;
 	/** Replace the list from outside the `todo` tool: update the cache and record a `user_todo_edit` entry so reloads keep it. */
 	commitTodoPhases(phases: TodoPhase[]): void;
-	/** Whether the user approved approval scope `key` for the rest of this session, so its prompt is skipped. */
-	hasSessionApproval(key: string): boolean;
-	/** Remembered `always-ask-cached` grants this session's tool calls are checked against. */
-	getApprovalGrants(): ApprovalGrantStore;
 	/** Registered tool by name. */
 	getToolByName(name: string): AgentTool | undefined;
 	/** Whether a built-in tool with this name is registered. */
 	hasBuiltInTool(name: string): boolean;
 	/** Queued steering and follow-up messages. */
 	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number };
-	/** Remove and return the newest queued message. */
-	popLastQueuedMessage(): RestoredQueuedMessage | undefined;
+	/** Remove and return the newest queued message with the queue it came from. */
+	popLastQueuedMessage(): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
 	/** Retry the last failed turn. */
 	retry(): Promise<boolean>;
+	/** Dispatch a session-scoped builtin on this session's home thread. */
+	runFocusedAgentCommand?(
+		text: string,
+		actor?: ControlActor,
+		images?: ImageContent[],
+	): Promise<FocusedAgentCommandResult>;
 	/** Cancel a pending retry. */
 	abortRetry(): void;
 	/** Cancel an in-progress compaction. */
 	abortCompaction(reason?: unknown): void;
-	/** Cancel an in-progress handoff. */
-	abortHandoff(): void;
 	/** Run a side turn (e.g. /btw) against the session's model without touching its transcript. */
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	/** Whether an ephemeral turn's `maxTokens` reaches the provider unchanged. */

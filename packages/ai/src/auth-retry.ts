@@ -1,10 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
-import type { LimitsApi, OAuthAccess, OAuthApi, OAuthRequestIdentity } from "./auth/types";
+import type { CredentialRotation, LimitsApi, OAuthAccess, OAuthApi, OAuthRequestIdentity } from "./auth/types";
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import type { PrepareReplayContext } from "./types";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -35,6 +37,10 @@ export interface ApiKeyResolveContext {
 	signal?: AbortSignal;
 }
 
+/** Internal provenance carried by a resolved key through replay and sibling rotation. */
+export const providerCredentialBinding = Symbol("providerCredentialBinding");
+export const providerCredentialBindingScope = new AsyncLocalStorage<object | undefined>();
+
 /**
  * Resolves the API key to send for a request, retried through the a/b/c policy
  * described on {@link ApiKeyResolveContext}.
@@ -62,9 +68,20 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/** @internal Prepare replay against this exact credential and resolved upstream. */
+	prepareReplayContext?: PrepareReplayContext;
+	[providerCredentialBinding]?: object;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
+
+/** Keep the exact accepted resolution in scope through a send or its recovery. */
+export function withProviderCredentialBinding<T>(resolution: ApiKeyResolution, run: () => T): T {
+	const binding = typeof resolution === "object" ? resolution[providerCredentialBinding] : undefined;
+	return binding || providerCredentialBindingScope.getStore()
+		? providerCredentialBindingScope.run(binding, run)
+		: run();
+}
 
 export type ApiKeyResolver = (ctx: ApiKeyResolveContext) => Promise<ApiKeyResolution> | ApiKeyResolution;
 
@@ -74,13 +91,37 @@ export function resolvedApiKeyBearer(resolved: ApiKeyResolution): string | undef
 }
 
 /**
- * Mark a post-rotation resolution as following a sibling-unblock wait so the
- * retry driver may resend a bearer it already tried. Used by the rotating
- * resolvers (`KeyCascade.resolver`, coding-agent `createApiKeyResolver`).
+ * Step (c) after {@link LimitsApi.rotate}: re-resolve the session credential,
+ * or return `undefined` when quota exhaustion found no sibling, so the outer
+ * retry layer honours the recorded backoff instead of resending a blocked
+ * fallback. Other declines re-resolve: a peer may have refreshed the failed
+ * bearer. A resolution after a sibling-unblock wait is marked so the retry
+ * driver may resend a bearer it already tried. Shared by every rotating
+ * resolver (`KeyCascade.resolver`, the auth gateway, coding-agent
+ * `createApiKeyResolver`).
  */
-export function markAfterSiblingWait(resolved: ApiKeyResolution): ApiKeyResolution {
+export function resolveAfterRotation(
+	rotation: CredentialRotation,
+	error: unknown,
+	resolve: () => Promise<ResolvedApiKey | undefined>,
+): Promise<ResolvedApiKey | undefined>;
+export function resolveAfterRotation(
+	rotation: CredentialRotation,
+	error: unknown,
+	resolve: () => Promise<ApiKeyResolution>,
+): Promise<ApiKeyResolution>;
+export async function resolveAfterRotation(
+	rotation: CredentialRotation,
+	error: unknown,
+	resolve: () => Promise<ApiKeyResolution>,
+): Promise<ApiKeyResolution> {
+	if (!rotation.switched) {
+		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+		if (isUsageLimit(error) || isUsageLimitOutcome(AIError.status(error), message)) return undefined;
+	}
+	const resolved = await resolve();
 	const apiKey = resolvedApiKeyBearer(resolved);
-	if (apiKey === undefined) return resolved;
+	if (!rotation.afterSiblingWait || apiKey === undefined) return resolved;
 	return typeof resolved === "string"
 		? { apiKey, afterSiblingWait: true }
 		: { ...resolved, apiKey, afterSiblingWait: true };
@@ -377,7 +418,9 @@ export async function withAuth<T>(
 	let lastError: unknown;
 	let reportedError: unknown;
 	try {
-		return await attempt(initialKey, typeof resolution === "object" ? resolution : undefined);
+		return await withProviderCredentialBinding(resolution, () =>
+			attempt(initialKey, typeof resolution === "object" ? resolution : undefined),
+		);
 	} catch (error) {
 		if (!isAuthError(error)) throw error;
 		lastError = error;
@@ -385,12 +428,16 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal, resolved => {
-			resolution = resolved;
-		});
+		const nextKey = await withProviderCredentialBinding(resolution, () =>
+			resolveNextAuthRetryKey(state, resolver, lastError, signal, resolved => {
+				resolution = resolved;
+			}),
+		);
 		if (nextKey === undefined) break;
 		try {
-			return await attempt(nextKey, typeof resolution === "object" ? resolution : undefined);
+			return await withProviderCredentialBinding(resolution, () =>
+				attempt(nextKey, typeof resolution === "object" ? resolution : undefined),
+			);
 		} catch (error) {
 			if (!isAuthError(error)) throw error;
 			lastError = error;

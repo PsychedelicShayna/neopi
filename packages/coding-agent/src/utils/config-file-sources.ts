@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
 import { getConfigDirPaths } from "../config";
 import { type ClaudePluginRoot, getPreloadedPluginRoots } from "../discovery/helpers";
 
@@ -13,12 +15,45 @@ export interface ConfigFileSource<T> {
 }
 
 /**
- * Read one JSON/YAML config file through `adapt`. Reading, parsing and rejecting
- * all happen inside one guard so an unreadable, malformed, or irrelevant file is
- * skipped instead of thrown. `adapt` receives the raw content because the YAML/JSON
- * split lives with the config files that consume this walk, not here.
+ * Only a missing TOML file leaves the YAML candidates eligible. Read the
+ * content once when selecting the source, but adapt it in stack order.
+ */
+function tomlConfigSource<T>(filePath: string, adapt: ConfigFileAdapter<T>): ConfigFileSource<T> | undefined {
+	let content: string;
+	try {
+		content = fs.readFileSync(filePath, "utf-8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		logger.warn("Failed to read TOML config", { path: filePath, error: String(error) });
+		return { read: () => null };
+	}
+	return {
+		read: () => {
+			try {
+				return adapt(content, filePath);
+			} catch (error) {
+				logger.warn("Invalid TOML config", { path: filePath, error: String(error) });
+				return null;
+			}
+		},
+	};
+}
+
+/**
+ * Read an individual config file through `adapt`, preferring its TOML sibling
+ * when the requested path is YAML. Unreadable or malformed files are skipped.
  */
 export function readConfigFile<T>(filePath: string, adapt: ConfigFileAdapter<T>): T | null {
+	const siblingPath = tomlSiblingPath(filePath);
+	if (siblingPath !== filePath || path.extname(filePath).toLowerCase() === ".toml") {
+		const source = tomlConfigSource(siblingPath, adapt);
+		if (source) return source.read();
+		if (siblingPath === filePath) return null;
+	}
+	return readLegacyConfigFile(filePath, adapt);
+}
+
+function readLegacyConfigFile<T>(filePath: string, adapt: ConfigFileAdapter<T>): T | null {
 	try {
 		const content = fs.readFileSync(filePath, "utf-8");
 		return adapt(content, filePath);
@@ -33,10 +68,11 @@ export interface ConfigFileSourcesOptions<T> {
 }
 
 /**
- * Config sources for base name `base` — `"lsp"` covers `lsp.json`/`.lsp.json`/`lsp.yaml`/`.lsp.yaml`/
- * `lsp.yml`/`.lsp.yml` — in priority order: cwd files, project config dirs, user config dirs,
- * plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource} per root), then home-directory
- * files. Lowest priority comes last, so callers merge over a reversed list.
+ * Config sources in priority order: cwd, project config dirs, user config
+ * dirs, plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource}
+ * per root), then home. Within each directory, JSON comes first, then YAML
+ * (`.yaml` before `.yml`, plain before dotted for each extension). A TOML
+ * sibling occupies the `.yaml` slot and replaces both matching YAML sources.
  */
 export function configFileSources<T>(
 	base: string,
@@ -44,12 +80,24 @@ export function configFileSources<T>(
 	adapt: ConfigFileAdapter<T>,
 	options: ConfigFileSourcesOptions<T> = {},
 ): ConfigFileSource<T>[] {
-	const filenames = [`${base}.json`, `.${base}.json`, `${base}.yaml`, `.${base}.yaml`, `${base}.yml`, `.${base}.yml`];
+	const dottedBase = `.${base}`;
 	const sources: ConfigFileSource<T>[] = [];
 	const addDir = (dir: string): void => {
-		for (const filename of filenames) {
-			sources.push({ read: () => readConfigFile(path.join(dir, filename), adapt) });
-		}
+		const addLegacy = (filename: string): void => {
+			const filePath = path.join(dir, filename);
+			sources.push({ read: () => readLegacyConfigFile(filePath, adapt) });
+		};
+		addLegacy(`${base}.json`);
+		addLegacy(`${dottedBase}.json`);
+
+		const plainToml = tomlConfigSource(tomlSiblingPath(path.join(dir, `${base}.yaml`)), adapt);
+		const dottedToml = tomlConfigSource(tomlSiblingPath(path.join(dir, `${dottedBase}.yaml`)), adapt);
+		if (plainToml) sources.push(plainToml);
+		else addLegacy(`${base}.yaml`);
+		if (dottedToml) sources.push(dottedToml);
+		else addLegacy(`${dottedBase}.yaml`);
+		if (!plainToml) addLegacy(`${base}.yml`);
+		if (!dottedToml) addLegacy(`${dottedBase}.yml`);
 	};
 
 	addDir(cwd);

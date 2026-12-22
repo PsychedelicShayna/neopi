@@ -30,7 +30,6 @@ with synonyms.
 - **hop row**, **decision row**, **steering row**, **checkpoint row**, **limit row**, **totals row**, **banner**: the rows the trace section renders, defined in step 7.
 - **heavy command**: any `bun test`, `bun run check:types`, a build, or a CLI smoke run.
 - **Types**: the two per-package type checks, run one after the other, exactly as the `Types` template in §4 spells them. `bun run check:ts` at the repo root is NOT used: its `check:tools` prefix runs `oxlint` and `oxfmt --check` (root `package.json`, scripts `check:ts` and `check:tools`), which §1 forbids.
-- **polite**: `/home/shayna/.local/share/polite-relay/polite`.
 
 ## 1. Closed world
 
@@ -144,9 +143,8 @@ following holds (exhaustive list):
 3. A test this plan says MUST FAIL before a change passes before the change.
 4. A test this plan says MUST PASS after a change fails after the change, and the implementer has not found the cause within one attempt at reading the failure output.
 5. A command this plan lists exits non-zero in a way the plan does not predict.
-6. polite exits 75.
-7. A step needs a file not in §1.
-8. `git verify-commit HEAD` fails.
+6. A step needs a file not in §1.
+7. `git verify-commit HEAD` fails.
 
 How to ask: append to `docs/plans/QUESTIONS-side-panel-phase-2-3.md` a
 section headed `## Step <N>: <one line>` that quotes the step text, quotes
@@ -157,11 +155,10 @@ cannot reach Fable, Main, or any other agent.
 ## 4. Standing implementer rules
 
 - **Worktree:** work only in the worktree and branch the plan names. Use absolute paths. MUST NOT touch `/home/shayna/source/github/PsychedelicShayna/neopi`, the main checkout, which holds the user's uncommitted work.
-- **Heavy commands:** every heavy command (any `bun test`, `bun run check:ts`, a build, or a CLI smoke) MUST run as `/home/shayna/.local/share/polite-relay/polite [--mem] [--label NAME] -- <command>`. Use `--mem` for `bun run check:ts`.
-  - If polite exits 75, STOP and tell the operator. MUST NOT run the command without polite.
+- **Heavy commands:** run commands directly per [build and install](../agents/build-install.md).
   - MUST NOT call `sudo`, `sado` or `systemd-run`.
   - MUST NOT run `bun check` (it compiles Rust).
-  - Run test files one at a time, with `GIT_CONFIG_GLOBAL=/tmp/test-gitconfig`.
+  - Run focused test files with `GIT_CONFIG_GLOBAL=/tmp/test-gitconfig`.
   - Leave nothing running.
 - **Commits:**
   - Each commit is small and logical, with a short `-m` and a long `-m` that says what changed and why.
@@ -187,8 +184,8 @@ Branch: `feat/side-panel-p23`.
 
 Command templates used below (exact; substitute only `<file>`):
 
-- Test: `cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23 && GIT_CONFIG_GLOBAL=/tmp/test-gitconfig /home/shayna/.local/share/polite-relay/polite --label sp23 -- bun test <file>`
-- Types: `cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23/packages/tui && /home/shayna/.local/share/polite-relay/polite --mem --label sp23-ts -- bun run check:types && cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23/packages/coding-agent && /home/shayna/.local/share/polite-relay/polite --mem --label sp23-ts -- bun run check:types` (each package's `check:types` is `tsgo -p tsconfig.json --noEmit`, `packages/tui/package.json` and `packages/coding-agent/package.json` scripts `check:types`; both MUST exit 0 for `Types` to count as exit 0)
+- Test: `cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23 && GIT_CONFIG_GLOBAL=/tmp/test-gitconfig bun test <file>`
+- Types: `cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23/packages/tui && bun run check:types && cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23/packages/coding-agent && bun run check:types` (both MUST exit 0 for `Types` to count as exit 0)
 - Verify: `cd /home/shayna/source/github/PsychedelicShayna/neopi-sidepanel-p23 && git verify-commit HEAD`
 
 ## 5. Spec amendment 11 (landed in step 1)

@@ -153,7 +153,7 @@ function graphemeBoundaries(text: string): number[] {
 	return bounds;
 }
 
-function firstNonBlank(text: string): number {
+export function firstNonBlank(text: string): number {
 	for (const seg of segmenter.segment(text)) {
 		if (seg.segment.trim() !== "") return seg.index;
 	}
@@ -168,7 +168,13 @@ function findPendingKey(pending: { forward: boolean; till: boolean } | null): st
  * Column of the `count`th grapheme equal to `target`, searching strictly after `fromCol` when
  * `forward` and strictly before it otherwise. Line-local, like Vim's `f`/`F`.
  */
-function findGrapheme(text: string, fromCol: number, target: string, forward: boolean, count: number): number | null {
+export function findGrapheme(
+	text: string,
+	fromCol: number,
+	target: string,
+	forward: boolean,
+	count: number,
+): number | null {
 	if (count < 1 || target.length === 0) return null;
 	const segs = [...segmenter.segment(text)];
 	let here = -1;
@@ -205,14 +211,14 @@ function wordEnd(text: string, col: number): number {
 }
 
 /** End-exclusive span an `iw`/`a(`-style text object resolves to. */
-interface TextObjectRange {
+export interface TextObjectRange {
 	from: VimPosition;
 	to: VimPosition;
 	linewise: boolean;
 }
 
 /** `0` whitespace, `1` keyword, `2` punctuation — the classes `w` groups by (`W` folds 2 into 1). */
-function charClass(ch: string, big: boolean): 0 | 1 | 2 {
+export function charClass(ch: string, big: boolean): 0 | 1 | 2 {
 	if (/\s/.test(ch)) return 0;
 	if (big || /[\p{L}\p{N}_]/u.test(ch)) return 1;
 	return 2;
@@ -243,7 +249,13 @@ function chunkLine(text: string, big: boolean): Chunk[] {
  * leading one when the word ends the line; starting on whitespace instead takes it plus the
  * following word.
  */
-function wordObject(text: string, col: number, around: boolean, big: boolean, count: number): [number, number] | null {
+export function wordObject(
+	text: string,
+	col: number,
+	around: boolean,
+	big: boolean,
+	count: number,
+): [number, number] | null {
 	const chunks = chunkLine(text, big);
 	if (chunks.length === 0) return null;
 	const last = chunks.length - 1;
@@ -269,7 +281,7 @@ function wordObject(text: string, col: number, around: boolean, big: boolean, co
  * selects the first pair that ends at or after it. `a` swallows the trailing whitespace, or the
  * leading run when there is none.
  */
-function quoteObject(text: string, col: number, quote: string, around: boolean): [number, number] | null {
+export function quoteObject(text: string, col: number, quote: string, around: boolean): [number, number] | null {
 	const marks = quoteMarks(text, quote);
 	for (let p = 0; p + 1 < marks.length; p += 2) {
 		const open = marks[p]!;
@@ -308,7 +320,7 @@ export function offsetToPos(lines: readonly string[], offset: number): VimPositi
  * cursor sitting on either delimiter counts as being on that pair. Charwise in both variants;
  * Vim's linewise-ish `i{` reshaping is deliberately not reproduced.
  */
-function bracketObject(buf: VimBuffer, open: string, close: string, around: boolean): TextObjectRange | null {
+export function bracketObject(buf: VimBuffer, open: string, close: string, around: boolean): TextObjectRange | null {
 	const { text, cursor } = flatten(buf);
 	let depth = 0;
 	let openAt = -1;
@@ -347,7 +359,7 @@ function bracketObject(buf: VimBuffer, open: string, close: string, around: bool
  * `ip`/`ap`: the run of lines matching the cursor line's blankness. `ap` also takes the run that
  * follows, or the one before it when the paragraph ends the buffer. Always linewise.
  */
-function paragraphObject(buf: VimBuffer, around: boolean): TextObjectRange {
+export function paragraphObject(buf: VimBuffer, around: boolean): TextObjectRange {
 	const last = buf.lines.length - 1;
 	const blank = (line: number): boolean => (buf.lines[line] ?? "").trim() === "";
 	const target = blank(buf.cursorLine);
@@ -393,7 +405,7 @@ function quoteMate(marks: readonly number[], col: number): number | null {
 }
 
 /** Column of the match for `%`: the next bracket or quote on this line, then its pair. */
-function matchDelimiter(buf: VimBuffer): VimPosition | null {
+export function matchDelimiter(buf: VimBuffer): VimPosition | null {
 	const line = buf.lines[buf.cursorLine] ?? "";
 	const quotes = {
 		'"': quoteMarks(line, '"'),
@@ -448,7 +460,7 @@ function isParagraphBlank(lines: readonly string[], line: number): boolean {
 }
 
 /** Line `{`/`}` land on. A missing boundary stays on the first or last line. */
-function paragraphBoundary(lines: readonly string[], line: number, forward: boolean): number {
+export function paragraphBoundary(lines: readonly string[], line: number, forward: boolean): number {
 	const last = lines.length - 1;
 	if (last < 0) return 0;
 	let i = Math.max(0, Math.min(line, last));

@@ -26,7 +26,8 @@ export const cfgMcpStartupTimeoutMs = register({
 		tab: "tools",
 		group: "Discovery & MCP",
 		label: "MCP Startup Window",
-		description: "Wait this many milliseconds for initial MCP tool discovery; 0 waits until connections settle",
+		description:
+			"Set the initial MCP discovery wait in ms. Slower servers can appear later. With 0, discovery waits for all initial attempts to finish.",
 	},
 });
 
@@ -38,6 +39,32 @@ export const cfgMcpIncludeServers = register({
 	id: "mcp.includeServers",
 	type: "array",
 	default: [] as string[],
+});
+
+export const cfgMcpEvalNamespaces = register({
+	id: "mcp.evalNamespaces",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Eval Namespaces",
+		description:
+			"Expose each MCP server as an eval global (github.create_issue(...)) instead of top-level or xd:// tools",
+	},
+});
+
+export const cfgMcpBuiltinTransforms = register({
+	id: "mcp.builtinTransforms",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "MCP Built-in Transforms",
+		description:
+			"Skip recognized MCP servers that omp's own tools replace (Codex's node_repl while eval runs JavaScript)",
+	},
 });
 
 export const cfgMcpRenderMarkdownResults = register({
@@ -74,6 +101,6 @@ export const cfgMcpNotificationDebounceMs = register({
 		group: "Discovery & MCP",
 		label: "MCP Notification Debounce",
 		description:
-			"Debounce window in milliseconds for MCP resource updates before injecting them into the conversation",
+			"With MCP notices on, wait this many ms after the last update notification for a subscribed resource before queuing a notice. Each server and resource pair has its own timer.",
 	},
 });

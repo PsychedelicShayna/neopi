@@ -17,6 +17,8 @@ import * as AIError from "../../error";
 import { classifyGatewayError } from "../../error/gateway";
 import { checkNativeJudgmentImages, createNativeJudge, isJudgmentApi } from "../../judgment/native";
 import * as systemOne from "../../providers/systemone-server";
+import type { Api, Model, Usage } from "../../types";
+import type { ClientUsageIdentity } from "../../usage";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
@@ -28,13 +30,29 @@ import {
 } from "../dispatch";
 import { gatewayResponseHeaders, json, noStoreErrorResponse, resolveClientIdentity } from "../http";
 
+/**
+ * Settle a judgment's usage. A judgment wire stores the cost the upstream
+ * billed on `cost.input` (OpenRouter Decisions); one that reports tokens only
+ * leaves it zero and is priced from the catalog here.
+ */
+function recordJudgmentUsage(
+	bootOpts: AuthGatewayRouteOptions,
+	model: Model<Api>,
+	client: ClientUsageIdentity,
+	usage: Usage,
+): void {
+	const billedUsd = usage.cost.total > 0 ? usage.cost.total : undefined;
+	if (billedUsd === undefined) calculateCost(model, usage);
+	recordGatewayUsage(bootOpts, model, client, usage, { billedUsd });
+}
+
 export async function handleSystemOne(
 	bootOpts: AuthGatewayRouteOptions,
 	req: Request,
 	peer: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => noStoreErrorResponse(499, "request_aborted", "client closed request");
 	if (controller.signal.aborted) return aborted();
@@ -100,22 +118,19 @@ export async function handleSystemOne(
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await judge.judge(parsed.request, {
 			signal: controller.signal,
 			imageAssets: parsed.imageAssets,
 			// A split judgment that fails still billed the chunks that succeeded.
-			onPartialUsage: usage => {
-				if (usage.cost.total === 0) calculateCost(model, usage);
-				recordGatewayUsage(bootOpts.storage, model, client, usage);
-			},
+			onPartialUsage: usage => recordJudgmentUsage(bootOpts, model, client, usage),
 		});
 		// Encode before pricing: the body's `cost` means "upstream billed this"
 		// (OpenRouter), while the header and ledger carry the catalog estimate
 		// when the upstream reported tokens only (TypeSafe).
 		const body = systemOne.encodeResponse(result);
-		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordJudgmentUsage(bootOpts, model, client, result.usage);
 		return json(200, body, gatewayResponseHeaders(model, { requestId, costUsd: result.usage.cost.total, startedAt }));
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
@@ -126,5 +141,7 @@ export async function handleSystemOne(
 				: classifyGatewayError(error);
 		logger.warn("auth-gateway judgment failed", { format: "systemone", error: classified.message, peer });
 		return noStoreErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

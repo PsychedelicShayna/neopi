@@ -1,8 +1,8 @@
-import { bottomBorder, dividerSplit, PanelRows, row, topBorderSplit } from "../chrome/overlay-box";
+import { bottomBorder, divider, dividerSplit, PanelRows, row, topBorder, topBorderSplit } from "../chrome/overlay-box";
 import { SplitPane } from "../components/layout/split-pane";
 import { Stack } from "../components/layout/stack";
 import { matchesKey } from "../keys";
-import { theme } from "../theme/theme";
+import { type ThemeColor, theme } from "../theme/theme";
 import { truncateToWidth, visibleWidth } from "../utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { node, span, text } from "../native/describe";
@@ -10,7 +10,10 @@ import type { NativeChild, NativeNode } from "../native/node";
 import { overlayCard } from "../native/overlay";
 import { plainText } from "../native/spans";
 
-/** A scope row shared by fullscreen hubs, with hub-specific kinds and metadata. */
+/** Largest share of the frame a sidebar may take to fit its own rows. */
+const SIDEBAR_FIT_SHARE = 0.34;
+
+/** A sidebar row shared by fullscreen hubs, with hub-specific kinds and metadata. */
 export interface SidebarEntry<TKind extends string> {
 	id: string;
 	kind: TKind;
@@ -45,6 +48,8 @@ export interface SidebarStyle {
 	muted?: boolean;
 	hovered?: boolean;
 	padTruncated?: boolean;
+	labelColor?: ThemeColor;
+	labelSuffix?: string;
 }
 
 /** Cycle a strip's selection for directional and tab input, returning whether it handled the key. */
@@ -67,15 +72,18 @@ export function renderHubChips(
 	strip: StripState<StripChip<unknown>>,
 	ranges: ChipRange[],
 	start = 0,
+	selectedOnly = false,
 ): string {
 	ranges.length = 0;
+	const end = selectedOnly ? strip.index + 1 : strip.chips.length;
+	if (selectedOnly) start = strip.index;
 	let line = prefix;
 	let col = 2 + visibleWidth(prefix);
-	if (start > 0) {
+	if (start > 0 && !selectedOnly) {
 		line += theme.fg("dim", "… ");
 		col += 2;
 	}
-	for (let i = start; i < strip.chips.length; i++) {
+	for (let i = start; i < end; i++) {
 		const chip = strip.chips[i];
 		if (!chip) continue;
 		const selected = i === strip.index;
@@ -99,27 +107,33 @@ export function renderHubChips(
 export function describeHubSidebar<TEntry extends SidebarEntry<string>>(
 	entries: readonly TEntry[],
 	selectedId: string,
-	style: (entry: TEntry, index: number) => Pick<SidebarStyle, "icon" | "annotation" | "muted">,
+	style: (
+		entry: TEntry,
+		index: number,
+	) => Pick<SidebarStyle, "icon" | "annotation" | "muted" | "labelColor" | "labelSuffix">,
 	key = "sidebar",
 ): NativeNode {
 	const items: NativeNode[] = [];
 	for (let i = 0; i < entries.length; i++) {
 		const entry = entries[i]!;
 		if (entry.kind === "separator") {
-			items.push(node("rule", undefined, undefined, entry.id));
+			items.push(
+				entry.label
+					? node("text", { spans: [span(entry.label, "dim")] }, undefined, entry.id)
+					: node("rule", undefined, undefined, entry.id),
+			);
 			continue;
 		}
 		const decoration = style(entry, i);
+		const label = entry.label + (decoration.labelSuffix ?? "");
+		const labelColor = decoration.muted ? "dim" : decoration.labelColor;
 		items.push(
 			node(
 				"item",
 				{
 					label: decoration.icon
-						? [
-								span(`${plainText(decoration.icon)} `, "muted"),
-								span(entry.label, decoration.muted ? "dim" : undefined),
-							]
-						: [span(entry.label, decoration.muted ? "dim" : undefined)],
+						? [span(`${plainText(decoration.icon)} `, "muted"), span(label, labelColor)]
+						: [span(label, labelColor)],
 					value: decoration.annotation ? plainText(decoration.annotation) : undefined,
 				},
 				undefined,
@@ -132,15 +146,20 @@ export function describeHubSidebar<TEntry extends SidebarEntry<string>>(
 }
 
 /**
- * Native footer chip strip: a `tabs` node whose tab ids are the chip indices
- * (`select` events carry the index as `item`), with an optional prefix label.
+ * Native footer chip strip: a `tabs` node whose tab ids come from the caller.
+ * `select` events carry the id as `item`.
  */
-export function describeHubChips(strip: StripState<StripChip<unknown>>, prefix?: TspText, key = "chips"): NativeNode {
+export function describeHubChips<TChip extends StripChip<unknown>>(
+	strip: StripState<TChip>,
+	id: (chip: TChip) => string,
+	prefix?: TspText,
+	key = "chips",
+): NativeNode {
 	const tabs = node(
 		"tabs",
 		{
-			items: strip.chips.map((chip, index) => ({ id: String(index), label: chip.label })),
-			active: String(strip.index),
+			items: strip.chips.map(chip => ({ id: id(chip), label: chip.label })),
+			active: id(strip.chips[strip.index]!),
 		},
 		undefined,
 		"tabs",
@@ -284,17 +303,22 @@ export class HubFrame {
 			const entry = entries[i];
 			if (!entry) continue;
 			if (entry.kind === "separator") {
-				lines.push(theme.fg("border", "─".repeat(width)));
+				const label = entry.label ? `─ ${entry.label} ` : "";
+				lines.push(
+					theme.fg(
+						"border",
+						truncateToWidth(`${label}${"─".repeat(Math.max(0, width - visibleWidth(label)))}`, width),
+					),
+				);
 				continue;
 			}
 			const active = entry.id === selection.id;
 			const cursor = active && selection.focused ? theme.fg("accent", theme.nav.cursor) : " ";
 			const decoration = style(entry, i);
-			const label = decoration.muted
-				? theme.fg("dim", entry.label)
-				: active
-					? theme.bold(theme.fg("accent", entry.label))
-					: entry.label;
+			const name = entry.label + (decoration.labelSuffix ?? "");
+			const color = decoration.muted ? "dim" : (decoration.labelColor ?? (active ? "accent" : undefined));
+			const painted = color ? theme.fg(color, name) : name;
+			const label = active && !decoration.muted ? theme.bold(painted) : painted;
 			const left = `${cursor} ${decoration.icon} ${label}`;
 			const leftWidth = visibleWidth(left);
 			const annWidth = visibleWidth(decoration.annotation);
@@ -330,6 +354,7 @@ export class HubFrame {
 		const hit = this.#stack.locate(row, col);
 		const bodyHeight = this.#stack.childRect(1)?.height ?? 0;
 		let contentLine = -1;
+		let contentColumn = -1;
 		let overSidebar = false;
 		let overBody = false;
 		if (hit && hit.index === 1) {
@@ -337,9 +362,11 @@ export class HubFrame {
 			if (pane?.pane === "left") {
 				overSidebar = true;
 				contentLine = pane.line;
+				contentColumn = pane.col;
 			} else if (pane?.pane === "right") {
 				overBody = true;
 				contentLine = pane.line;
+				contentColumn = pane.col;
 			}
 		}
 		const overContent = contentLine >= 0 && contentLine < bodyHeight;
@@ -347,24 +374,40 @@ export class HubFrame {
 			footerColumn: hit?.index === 3 ? hit.col : undefined,
 			bodyHeight,
 			contentLine,
+			contentColumn,
 			overSidebar: overSidebar && overContent,
 			overBody: overBody && overContent,
 			bodyLine: contentLine - 1,
 		};
 	}
 
-	/** Paint a complete fullscreen hub with its title, width bounds, and contextual footer. */
+	/**
+	 * Paint a complete fullscreen hub with its title, width bounds, and contextual footer.
+	 * `sidebarFit` is the width the hub's own sidebar rows (a roster under the scopes) want:
+	 * the sidebar grows past its usual maximum for them, up to a share of the frame.
+	 */
 	render(
 		width: number,
 		height: number,
 		entries: readonly SidebarEntry<string>[],
 		footer: string | readonly string[],
-		chrome?: { title?: string; borderColor?: "error" },
+		chrome?: {
+			title?: string;
+			borderColor?: "error";
+			sidebarFit?: number;
+			narrow?: "left" | "right";
+			splitAt?: number;
+		},
 	): readonly string[] {
 		this.#borderColor = chrome?.borderColor;
+		this.#split.setNarrowPane(chrome?.narrow);
+		this.#split.setSplitAt(chrome?.splitAt ?? 0);
 		const footerLines = typeof footer === "string" ? [footer] : footer;
 		const contentRows = Math.max(1, height - 3 - footerLines.length);
-		const sidebarWidth = this.sidebarWidth(entries);
+		const sidebarWidth = Math.max(
+			this.sidebarWidth(entries),
+			Math.min(chrome?.sidebarFit ?? 0, Math.floor(width * SIDEBAR_FIT_SHARE)),
+		);
 		this.#split.setLeftSize({
 			fixed: sidebarWidth,
 			min: this.#preserveSidebar ? this.#sidebarBounds.min : undefined,
@@ -375,9 +418,17 @@ export class HubFrame {
 			const rightMinWidth = Math.max(0, Math.min(this.#bodyMinWidth, splitWidth - this.#sidebarBounds.min));
 			this.#split.setRightMinWidth(rightMinWidth);
 		}
-		const leftWidth = this.#split.measure(width).left?.width ?? 0;
-		this.#top.setLines([topBorderSplit(width, chrome?.title ?? this.#title, leftWidth, this.#borderColor)]);
-		this.#divider.setLines([dividerSplit(width, leftWidth, this.#borderColor)]);
+		const geometry = this.#split.measure(width);
+		const leftWidth = geometry.left?.width ?? 0;
+		const title = chrome?.title ?? this.#title;
+		this.#top.setLines([
+			geometry.mode === "split"
+				? topBorderSplit(width, title, leftWidth, this.#borderColor)
+				: topBorder(width, title, this.#borderColor),
+		]);
+		this.#divider.setLines([
+			geometry.mode === "split" ? dividerSplit(width, leftWidth, this.#borderColor) : divider(width),
+		]);
 		this.#footer.setLines(footerLines.map(line => row(line, width, this.#borderColor)));
 		this.#bottom.setLines([bottomBorder(width, this.#borderColor)]);
 		this.#stack.setHeight(contentRows + 3 + footerLines.length);

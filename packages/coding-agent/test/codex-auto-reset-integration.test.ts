@@ -16,8 +16,8 @@ import {
 	createCodexAutoRedeemCoordinator,
 } from "@oh-my-pi/pi-coding-agent/session/codex-auto-reset";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import type { AgentSideConnection, CreateElicitationRequest } from "@oh-my-pi/pi-utils/acp";
+import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection, CreateElicitationRequest, CreateElicitationResponse } from "@oh-my-pi/pi-utils/acp";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
 
@@ -79,7 +79,7 @@ function liveCreditStatus(account: CodexAccount, active: boolean): ResetCreditAc
 	};
 }
 
-describe("Codex saved-reset consent without a prompt UI", () => {
+describe("Codex saved-reset consent", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let sessions: AgentSession[];
@@ -116,6 +116,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 	function buildSession(options: {
 		accounts: CodexAccount[];
 		streamErrorFirst?: boolean;
+		settings?: Settings;
 		/** Builds the session the way ACP does for a client with or without form elicitation. */
 		acpForm?: boolean;
 	}): {
@@ -150,14 +151,14 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 				return mock.stream(requestedModel, context, streamOptions);
 			},
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-			"codexResets.autoRedeem": "unset",
-			"claudeResets.autoRedeem": "no",
-		});
+		const settings =
+			options.settings ??
+			Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.maxRetries": 1,
+			});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
 		const sessionManager = SessionManager.inMemory();
 		managers.push(sessionManager);
@@ -184,12 +185,12 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 	}
 
 	/** Initializes extensions with ACP's elicitation-bridged UI context, installed whether or not the client can show forms. */
-	async function attachAcpClient(session: AgentSession, form: boolean): Promise<string[]> {
+	async function attachAcpClient(session: AgentSession, form: boolean, answer?: "Yes"): Promise<string[]> {
 		const elicitations: string[] = [];
 		const connection = {
-			unstable_createElicitation: async (request: CreateElicitationRequest) => {
+			unstable_createElicitation: async (request: CreateElicitationRequest): Promise<CreateElicitationResponse> => {
 				elicitations.push(request.message);
-				return { action: "decline" };
+				return answer ? { action: "accept", content: { value: answer } } : { action: "decline" };
 			},
 		} as unknown as AgentSideConnection;
 		await initializeExtensions(session, {
@@ -204,6 +205,71 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		});
 		return elicitations;
 	}
+
+	describe.each(["blocked account", "expiry sweep"] as const)("%s", trigger => {
+		it.each([
+			{ consent: "project only", project: "yes", global: undefined, answer: undefined, spends: 0 },
+			{ consent: "global", project: "no", global: "yes", answer: undefined, spends: 1 },
+			{ consent: "interactive", project: "yes", global: undefined, answer: "Yes" as const, spends: 1 },
+		])("honours $consent consent at the correct scope", async ({ project, global, answer, spends }) => {
+			const cwd = tempDir.join("project");
+			const agentDir = tempDir.join("profile");
+			await Bun.write(`${getProjectAgentDir(cwd)}/config.yml`, `codexResets:\n  autoRedeemWeekly: ${project}\n`);
+			if (global) await Bun.write(`${agentDir}/config.yml`, `codexResets:\n  autoRedeemWeekly: ${global}\n`);
+			const warnings = vi.spyOn(logger, "warn");
+			const settings = await Settings.loadReadOnly({
+				cwd,
+				agentDir,
+				overrides: {
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 5,
+					"retry.maxDelayMs": 100,
+					"retry.maxRetries": 1,
+				},
+			});
+			const blocked = trigger === "blocked account";
+			const { session, coordinator, targets, notices } = buildSession({
+				accounts: [
+					{
+						accountId: "acct-a",
+						credentialId: 1,
+						weeklyUsed: blocked ? 1 : 0.8,
+						limitReached: blocked,
+						creditExpiresInMs: blocked ? 24 * HOUR : 4 * MINUTE,
+					},
+				],
+				settings,
+				streamErrorFirst: blocked,
+				acpForm: answer ? true : undefined,
+			});
+			const elicitations = answer ? await attachAcpClient(session, true, answer) : [];
+
+			if (blocked) {
+				mockSchedulerWaitWithClock();
+				await session.prompt("trigger a codex usage limit");
+				await session.waitForIdle();
+			} else {
+				await session.fetchUsageReports();
+				expect(coordinator.sweepPromise).toBeDefined();
+				await coordinator.sweepPromise;
+			}
+
+			expect(targets).toHaveLength(spends);
+			if (answer) {
+				expect(elicitations).toEqual([expect.stringContaining("Spend a saved Codex rate-limit reset?")]);
+				expect(settings.getGlobalSettings()).toMatchObject({ codexResets: { autoRedeemWeekly: "yes" } });
+			} else if (!global) {
+				expect(notices).toContainEqual(
+					expect.stringContaining("auto-redeem is unset and no prompt UI is available"),
+				);
+			}
+			expect(
+				warnings.mock.calls.filter(
+					([message]) => message === "Settings: ignoring global-only keys in project settings",
+				),
+			).toHaveLength(1);
+		});
+	});
 
 	it.each([4 * MINUTE, 6 * HOUR])(
 		"never spends a reset expiring in %i ms without a prompt UI while auto-redeem is unset",

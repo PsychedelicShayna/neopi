@@ -15,7 +15,12 @@ import type { Judge, JudgmentRequest, JudgmentResult, Questions } from "@oh-my-p
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { fitHopRequest, type HopParts, truncateToTokens } from "@oh-my-pi/pi-coding-agent/moa/budget";
+import {
+	fitHopRequest,
+	fittingHistoryStart,
+	type HopParts,
+	truncateToTokens,
+} from "@oh-my-pi/pi-coding-agent/moa/budget";
 import { streamMixture } from "@oh-my-pi/pi-coding-agent/moa/engine";
 import { createSessionMixtureHost, type SessionMixtureHost } from "@oh-my-pi/pi-coding-agent/moa/host";
 import { MIXTURE_API, MixtureCatalog, registerMixtureApi } from "@oh-my-pi/pi-coding-agent/moa/provider";
@@ -1660,6 +1665,26 @@ describe("hop fitting", () => {
 	const PARTS: HopParts = { output: LONG, input: LONG, reasoning: LONG, conversation: LONG };
 	const RESERVE = 100;
 
+	it("keeps the longest fitting suffix while counting each exchange at most once", () => {
+		const messages = Array.from({ length: 800 }, (_, index) => ({
+			role: "user" as const,
+			content: `turn ${index}`,
+			timestamp: 0,
+		}));
+		let counted = 0;
+		const tokenizer = {
+			countMessage: () => {
+				counted++;
+				return 1;
+			},
+		};
+		expect(fittingHistoryStart(messages, 120, tokenizer)).toBe(680);
+		expect(counted).toBe(122);
+		counted = 0;
+		expect(fittingHistoryStart(messages, Infinity, tokenizer)).toBe(0);
+		expect(counted).toBe(0);
+	});
+
 	function assemble(parts: HopParts): string {
 		return [
 			"You are the editor.",
@@ -1767,6 +1792,142 @@ describe("hop fitting", () => {
 		const sent = tokenizer.countTokens([...(call.context.systemPrompt ?? []), userText(call.context.messages[0])]);
 		expect(sent).toBeLessThanOrEqual(600);
 		expect(userText(call.context.messages[0])).toContain("[… truncated");
+		expect(lastAssistant(session).stopReason).toBe("stop");
+	});
+});
+
+/** Two agents on the same model and prompt, then a plain model: only identity can keep them apart. */
+const AGENTS_TOML = `
+[[mixtures]]
+name = "remembering"
+entry = "memory"
+
+[[mixtures.members]]
+id = "memory"
+kind = "agent"
+model = "fake/writer"
+system_prompt = "Keep track."
+tools = false
+
+[[mixtures.members]]
+id = "scribe"
+kind = "agent"
+model = "fake/writer"
+system_prompt = "Keep track."
+tools = false
+
+[[mixtures.members]]
+id = "plain"
+model = "fake/editor"
+system_prompt = "Answer."
+tools = false
+
+[[mixtures.edges]]
+from = "memory"
+to = "scribe"
+x = { output = true }
+
+[[mixtures.edges]]
+from = "scribe"
+to = "plain"
+x = { output = true }
+`;
+
+describe("agent members", () => {
+	/** What a member was sent, as `role: text` per message. */
+	function sent(call: { context: { messages: Message[] } }): string[] {
+		return call.context.messages.map(message =>
+			message.role === "assistant"
+				? `assistant: ${message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("")}`
+				: `${message.role}: ${envelopeRequest(message) || userText(message)}`,
+		);
+	}
+
+	it("sends each agent its own earlier exchanges on the next turn, and a model none", async () => {
+		const session = await mixtureSession(AGENTS_TOML, undefined, undefined, "remembering");
+		members.script("writer", { text: "memory one" }, { text: "scribe one" });
+		await session.sendUserMessage("first");
+		members.script("writer", { text: "memory two" }, { text: "scribe two" });
+		await session.sendUserMessage("second");
+
+		const [memoryFirst, scribeFirst, memorySecond, scribeSecond] = members.callsTo("writer");
+		expect(sent(memoryFirst!)).toEqual(["user: first"]);
+		expect(sent(scribeFirst!)).toEqual(["user: first"]);
+		expect(sent(memorySecond!)).toEqual(["user: first", "assistant: memory one", "user: second"]);
+		expect(sent(scribeSecond!)).toEqual(["user: first", "assistant: scribe one", "user: second"]);
+		// The handoff is the only thing of memory's that scribe ever holds: its retained request names memory's output.
+		expect(userText(scribeSecond!.context.messages[0])).toContain("memory one");
+		expect(userText(memorySecond!.context.messages[0])).not.toContain("scribe one");
+		// Its own history replaces the operator-facing one after the first turn.
+		expect(userText(memorySecond!.context.messages[2])).not.toContain("<conversation>");
+		for (const call of members.callsTo("editor")) expect(call.context.messages).toHaveLength(1);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "editor reply" }]);
+	});
+
+	it("forgets a failed attempt and the whole context when the conversation is cleared", async () => {
+		const session = await mixtureSession(AGENTS_TOML, undefined, undefined, "remembering");
+		members.script("writer", { error: { message: "503 Service Unavailable", status: 503 } });
+		members.script("writer", { text: "memory one" }, { text: "scribe one" });
+		await session.sendUserMessage("first");
+		// The retry of the failed entry hop starts as empty as the attempt it repeats.
+		expect(members.callsTo("writer").map(call => call.context.messages.length)).toEqual([1, 1, 1]);
+		expect([...session.mixtureAgentContexts("remembering")!].map(([id, held]) => [id, held.messages.length])).toEqual(
+			[
+				["memory", 2],
+				["scribe", 2],
+			],
+		);
+
+		expect(await session.resetSessionContext()).toBeDefined();
+		expect(session.mixtureAgentContexts("remembering")).toBeUndefined();
+		await session.sendUserMessage("again");
+		expect(sent(members.callsTo("writer")[3]!)).toEqual(["user: again"]);
+	});
+
+	it("lets go of its oldest exchanges instead of failing when they no longer fit the model", async () => {
+		const tight = AGENTS_TOML.replace('model = "fake/writer"', 'model = "tight/memory"');
+		await ensureFixture(tight);
+		fixture.registry.registerProvider("tight", {
+			baseUrl: "http://127.0.0.1:1/v1",
+			apiKey: "k",
+			api: "moa-fake",
+			models: [
+				{
+					id: "memory",
+					name: "memory",
+					reasoning: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 700,
+					maxTokens: 100,
+				},
+			],
+		});
+		const session = await mixtureSession(tight, undefined, undefined, "remembering");
+		const long = Array.from({ length: 260 }, (_, index) => `item${index}`).join(" ");
+		members.script("memory", { text: long }, { text: long });
+		await session.sendUserMessage("one");
+		await session.sendUserMessage("two");
+		const held = session.mixtureAgentContexts("remembering")!.get("memory")!;
+		const before = structuredClone(held);
+		// Even discarding all history cannot accommodate this request. Fitting it must
+		// leave the last successful exchange available for a later, smaller turn.
+		await session.sendUserMessage(Array.from({ length: 2000 }, (_, i) => `token${i}`).join(" "));
+		expect(lastAssistant(session).stopReason).toBe("error");
+		expect(held).toEqual(before);
+		members.script("memory", { error: { message: "provider refused request", status: 400 } });
+		await session.sendUserMessage("provider failure");
+		const rejected = members.callsTo("memory")[2]!;
+		expect(rejected.context.messages.length).toBeLessThan(before.messages.length + 1);
+		expect(lastAssistant(session).stopReason).toBe("error");
+		expect(held).toEqual(before);
+		members.script("memory", { text: "third" });
+		await session.sendUserMessage("three");
+
+		const third = members.callsTo("memory")[3]!;
+		expect(sent(third).at(-1)).toBe("user: three");
+		expect(third.context.messages.length).toBeLessThan(5);
+		expect(session.mixtureAgentContexts("remembering")!.get("memory")!.dropped).toBeGreaterThan(0);
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 });

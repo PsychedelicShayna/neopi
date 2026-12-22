@@ -64,10 +64,21 @@ function renderOptionsWithTheme<T extends object>(options: T, theme: Theme): T &
 	}) as T & Theme;
 }
 
+const REGISTERED_TOOL_ORIGIN = Symbol("registered-tool-origin");
+type RegisteredToolOrigin = "extension" | "sdk";
+
+/** Read the winning adapter's source, not a same-named registration in the runner. */
+export function registeredToolOrigin(tool: AgentTool): RegisteredToolOrigin | undefined {
+	if (!(REGISTERED_TOOL_ORIGIN in tool)) return undefined;
+	const source = tool[REGISTERED_TOOL_ORIGIN];
+	return source === "extension" || source === "sdk" ? source : undefined;
+}
+
 /**
  * Adapts a RegisteredTool into an AgentTool.
  */
 export class RegisteredToolAdapter implements AgentTool<any, any, any> {
+	readonly [REGISTERED_TOOL_ORIGIN]: RegisteredToolOrigin;
 	declare name: string;
 	get description(): string {
 		const description = this.registeredTool.definition.description;
@@ -78,6 +89,7 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	}
 	declare parameters: any;
 	declare label: string;
+	declare slashCommandTags?: readonly string[];
 	declare strict: boolean;
 
 	renderCall?: (args: any, options: any, theme: any) => any;
@@ -87,7 +99,9 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	constructor(
 		private registeredTool: RegisteredTool,
 		private runner: ExtensionRunner,
+		origin: RegisteredToolOrigin = "extension",
 	) {
+		this[REGISTERED_TOOL_ORIGIN] = origin;
 		applyToolProxy(registeredTool.definition, this);
 		this.loadMode = defaultLoadModeForToolName(registeredTool.definition.name, registeredTool.definition.loadMode);
 
@@ -152,8 +166,12 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 /**
  * Wrap all registered tools into AgentTools.
  */
-export function wrapRegisteredTools(registeredTools: RegisteredTool[], runner: ExtensionRunner): AgentTool[] {
-	return registeredTools.map(rt => wrapRegisteredTool(rt, runner));
+export function wrapRegisteredTools(
+	registeredTools: RegisteredTool[],
+	runner: ExtensionRunner,
+	origin: RegisteredToolOrigin = "extension",
+): AgentTool[] {
+	return registeredTools.map(rt => new RegisteredToolAdapter(rt, runner, origin));
 }
 
 const LOOP_DISPATCH_CONTEXT = Symbol("omp.loop-dispatch");
@@ -513,12 +531,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						: [];
 				let approved: boolean;
 				try {
-					const answer = await requestApproval(uiContext, this.tool, resolvedArgs, {
-						reason: approvalCheck.reason,
-						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
-						grants: cacheTargets,
-					});
+					// The call's signal closes the prompt: aborting the turn (Esc, a session switch) must not
+					// wait on an approval the user can no longer see or answer.
+					const answer = await untilAborted(signal, () =>
+						requestApproval(uiContext, this.tool, resolvedArgs, {
+							reason: approvalCheck.reason,
+							appendix: safetyAppendix,
+							sessionSubject: sessionScope?.subject,
+							grants: cacheTargets,
+							signal,
+						}),
+					);
 					approved = answer !== "deny";
 					if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 					if (typeof answer === "object" && approvalGrants) {

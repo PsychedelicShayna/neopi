@@ -529,7 +529,7 @@ async def test_remove_issue_label(proxy_settings: Settings) -> None:
         return httpx.Response(200, json={})
 
     app = _build_app(proxy_settings, gh)
-    body = b'{"repo":"octo/widget","number":1,"label":"needs-info"}'
+    body = b'{"repo":"octo/widget","number":1,"label":"triage"}'
     async with await _async_client(app) as client:
         resp = await client.post(
             "/gh/v1/remove_issue_label",
@@ -539,7 +539,7 @@ async def test_remove_issue_label(proxy_settings: Settings) -> None:
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
     assert captured["req"].method == "DELETE"
-    assert captured["req"].url.path == "/repos/octo/widget/issues/1/labels/needs-info"
+    assert captured["req"].url.path == "/repos/octo/widget/issues/1/labels/triage"
 
 
 async def test_add_assignees(proxy_settings: Settings) -> None:

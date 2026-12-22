@@ -6,7 +6,7 @@ import type { DescribeContext, NativeNode } from "../native/node";
 import { ImageProtocol, TERMINAL } from "../terminal-capabilities";
 import { getThemeEpoch, type Theme } from "../theme/theme";
 import type { Component } from "../tui";
-import { getPaddingX, getWidthConfigEpoch } from "../utils";
+import { getPaddingX, getWidthConfigEpoch, padding, visibleWidth, wrapTextWithAnsi } from "../utils";
 import { truncateToVisualLines } from "../chrome/visual-truncate";
 import { getSixelLineMask, replaceSixelSequences } from "./sixel";
 import { formatExpandHint, replaceTabs } from "./render-utils";
@@ -26,6 +26,13 @@ export interface OutputPaneFormatOptions {
 	/** Content width used by visual capping. Required when `visual` is true. */
 	width?: number;
 	styleLine?: (line: string, index: number) => string;
+	/**
+	 * Promise that `styleLine` keeps printable-ASCII text unchanged and, on a
+	 * line without ESC, only adds escapes it closes again (e.g. `theme.fg`).
+	 * Visual capping may then skip styling and wrapping rows it hides; without
+	 * a `styleLine` the raw rows qualify as they are.
+	 */
+	balancedPlainStyle?: boolean;
 	/** Keep sixel payload rows byte-for-byte and show the complete payload. */
 	uncapSixel?: boolean;
 	/**
@@ -64,6 +71,93 @@ function defaultHiddenLabel(hidden: number, shown: number, total: number, edge: 
 		: `… ${hidden} more line${hidden === 1 ? "" : "s"}`;
 }
 
+interface VisualClip {
+	visibleLines: readonly string[];
+	hiddenCount: number;
+}
+
+/**
+ * Visual capping that styles and wraps only the logical rows it shows,
+ * byte-identical to wrapping every styled row as one text. Returns
+ * `undefined` (joined wrapping) for any raw row with ESC, whose state can
+ * carry across rows, or when the shown rows wrap to other than their
+ * separate heights.
+ *
+ * Without ESC in the raw rows, the balanced style leaves no state between
+ * rows, so each hidden row's height is its own and hidden rows are neither
+ * styled nor wrapped unless they need wrapping or blankness is still open.
+ */
+function clipVisualRows(
+	rawLines: readonly string[],
+	style: (index: number) => string,
+	limit: number,
+	width: number,
+	edge: OutputPaneEdge,
+): VisualClip | undefined {
+	for (const line of rawLines) {
+		if (line.includes("\x1b")) return undefined;
+	}
+	const total = rawLines.length;
+	const shownStyled = new Map<number, string>();
+	const showRow = (index: number): number => {
+		const line = style(index);
+		shownStyled.set(index, line);
+		return fitsOneAsciiRow(rawLines[index]!, width) ? 1 : wrapTextWithAnsi(replaceTabs(line), width).length;
+	};
+
+	// Shown logical rows [start, end).
+	let start = edge === "tail" ? total : 0;
+	let end = start;
+	let shownRows = 0;
+	while (shownRows < limit && (edge === "tail" ? start > 0 : end < total)) {
+		shownRows += showRow(edge === "tail" ? --start : end++);
+	}
+
+	let hiddenRows = 0;
+	let blank = true;
+	for (const line of shownStyled.values()) {
+		if (line.trim() !== "") {
+			blank = false;
+			break;
+		}
+	}
+	for (let index = edge === "tail" ? 0 : end, hiddenTo = edge === "tail" ? start : total; index < hiddenTo; index++) {
+		let line: string | undefined;
+		if (fitsOneAsciiRow(rawLines[index]!, width)) {
+			hiddenRows += 1;
+		} else {
+			line = replaceTabs(style(index));
+			hiddenRows += wrapTextWithAnsi(line, width).length;
+		}
+		if (blank) blank = (line ?? style(index)).trim() === "";
+	}
+	// A wholly blank styled text renders no rows at all, as `Text` does.
+	if (blank) return { visibleLines: [], hiddenCount: 0 };
+
+	const shown: string[] = [];
+	for (let index = start; index < end; index++) shown.push(shownStyled.get(index)!);
+	const wrapped = wrapTextWithAnsi(replaceTabs(shown.join("\n")), width);
+	if (wrapped.length !== shownRows) return undefined;
+
+	const keep = Math.min(limit, wrapped.length);
+	const kept = edge === "tail" ? wrapped.slice(wrapped.length - keep) : wrapped.slice(0, keep);
+	const visibleLines = kept.map(row => {
+		const fill = width - visibleWidth(row);
+		return fill > 0 ? row + padding(fill) : row;
+	});
+	return { visibleLines, hiddenCount: hiddenRows + wrapped.length - keep };
+}
+
+/** Printable ASCII no wider than `width`: one wrapped row under any balanced style. */
+function fitsOneAsciiRow(line: string, width: number): boolean {
+	if (line.length > width) return false;
+	for (let i = 0; i < line.length; i++) {
+		const code = line.charCodeAt(i);
+		if (code < 0x20 || code > 0x7e) return false;
+	}
+	return true;
+}
+
 /**
  * Style and cap output rows for code cells, tool cards, and live execution
  * panes. Sixel rows are never styled or split; with `uncapSixel`, the complete
@@ -97,35 +191,58 @@ export function formatOutputPaneLines(options: OutputPaneFormatOptions, theme: T
 		sixelMask = undefined;
 		hasSixel = false;
 	}
-	const styledLines = rawLines.map((line, index) =>
-		sixelMask?.[index] ? line : (options.styleLine?.(line, index) ?? line),
-	);
+	const styleLine = options.styleLine;
+	const lines = rawLines;
+	const mask = sixelMask;
+	const style = (index: number): string => {
+		const line = lines[index]!;
+		return mask?.[index] ? line : (styleLine?.(line, index) ?? line);
+	};
+	const styleRange = (from: number, to: number): string[] => {
+		const styled: string[] = [];
+		for (let index = from; index < to; index++) styled.push(style(index));
+		return styled;
+	};
 
 	const configuredLimit = options.expanded ? options.expandedMaxLines : options.collapsedMaxLines;
 	const limit = sixelSpan && options.uncapSixel ? undefined : configuredLimit;
-	let visibleLines: readonly string[] = styledLines;
+	let visibleLines: readonly string[];
 	let hiddenCount = 0;
 
-	if (limit !== undefined && Number.isFinite(limit)) {
+	if (limit === undefined || !Number.isFinite(limit)) {
+		visibleLines = styleRange(0, lines.length);
+	} else {
 		const boundedLimit = Math.max(0, Math.floor(limit));
+		const width = Math.max(1, options.width ?? 1);
+		const clip =
+			options.visual && boundedLimit > 0 && lines.length > 0 && (!styleLine || options.balancedPlainStyle)
+				? clipVisualRows(lines, style, boundedLimit, width, edge)
+				: undefined;
 		if (boundedLimit === 0) {
 			visibleLines = [];
-			hiddenCount = styledLines.length;
+			hiddenCount = lines.length;
+		} else if (clip) {
+			visibleLines = clip.visibleLines;
+			hiddenCount = clip.hiddenCount;
 		} else if (options.visual && edge === "tail") {
-			const visual = truncateToVisualLines(styledLines.join("\n"), boundedLimit, Math.max(1, options.width ?? 1));
+			const visual = truncateToVisualLines(styleRange(0, lines.length).join("\n"), boundedLimit, width);
 			visibleLines = visual.visualLines;
 			hiddenCount = visual.skippedCount;
 		} else if (options.visual) {
-			const rendered = new Text(styledLines.join("\n"), 0, 0).render(Math.max(1, options.width ?? 1));
+			const rendered = new Text(styleRange(0, lines.length).join("\n"), 0, 0).render(width);
 			visibleLines = rendered.slice(0, boundedLimit);
 			hiddenCount = Math.max(0, rendered.length - visibleLines.length);
-		} else if (styledLines.length > boundedLimit) {
-			hiddenCount = styledLines.length - boundedLimit;
-			visibleLines = edge === "tail" ? styledLines.slice(-boundedLimit) : styledLines.slice(0, boundedLimit);
+		} else if (lines.length > boundedLimit) {
+			// Hidden rows are never styled.
+			hiddenCount = lines.length - boundedLimit;
+			visibleLines =
+				edge === "tail" ? styleRange(lines.length - boundedLimit, lines.length) : styleRange(0, boundedLimit);
+		} else {
+			visibleLines = styleRange(0, lines.length);
 		}
 	}
 
-	const lines = [...visibleLines];
+	const rows = [...visibleLines];
 	if (hiddenCount > 0 && options.showHiddenMarker !== false) {
 		const label = (options.formatHidden ?? defaultHiddenLabel)(
 			hiddenCount,
@@ -135,14 +252,14 @@ export function formatOutputPaneLines(options: OutputPaneFormatOptions, theme: T
 		);
 		const hint = options.showExpandHint === false ? "" : formatExpandHint(theme, options.expanded, true);
 		const marker = theme.fg("dim", `${label}${hint ? ` ${hint}` : ""}`);
-		if (edge === "tail") lines.unshift(marker);
-		else lines.push(marker);
+		if (edge === "tail") rows.unshift(marker);
+		else rows.push(marker);
 	} else if (!options.expanded && options.showExpandHintWhenUncapped) {
 		const hint = formatExpandHint(theme, false, true);
-		if (hint) lines.push(hint);
+		if (hint) rows.push(hint);
 	}
 
-	return { lines, hiddenCount, hasSixel };
+	return { lines: rows, hiddenCount, hasSixel };
 }
 
 /** Display policy for {@link describeOutputLines}. */

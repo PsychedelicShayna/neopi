@@ -18,6 +18,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { getPluginsDir, isEnoent, logger, tryParseJson } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 export { getMarketplacesRegistryPath } from "@oh-my-pi/pi-utils";
 
@@ -27,7 +28,7 @@ import type {
 	MarketplaceRegistryEntry,
 	MarketplacesRegistry,
 } from "./types";
-import { nameSegmentCollisionKey } from "./types";
+import { nameSegmentCollisionKey, parsePluginId } from "./types";
 
 export function getInstalledPluginsRegistryPath(): string {
 	return path.join(getPluginsDir(), "installed_plugins.json");
@@ -78,11 +79,38 @@ function emptyMarketplacesRegistry(): MarketplacesRegistry {
 	return { version: 1, marketplaces: [] };
 }
 
-export async function readMarketplacesRegistry(filePath: string): Promise<MarketplacesRegistry> {
+function isMarketplaceEntry(entry: MarketplaceRegistryEntry): boolean {
+	return (
+		!!entry &&
+		typeof entry.name === "string" &&
+		(entry.sourceType === "github" ||
+			entry.sourceType === "git" ||
+			entry.sourceType === "url" ||
+			entry.sourceType === "local") &&
+		typeof entry.sourceUri === "string" &&
+		typeof entry.catalogPath === "string" &&
+		typeof entry.addedAt === "string" &&
+		typeof entry.updatedAt === "string"
+	);
+}
+
+export async function readMarketplacesRegistry(
+	filePath: string,
+	options?: { strict?: boolean },
+): Promise<MarketplacesRegistry> {
 	try {
 		const content = await Bun.file(filePath).text();
 		const data = tryParseJson<MarketplacesRegistry>(content);
-		if (!data || typeof data !== "object" || data.version !== 1 || !Array.isArray(data.marketplaces)) {
+		if (
+			!data ||
+			typeof data !== "object" ||
+			data.version !== 1 ||
+			!Array.isArray(data.marketplaces) ||
+			(options?.strict && !data.marketplaces.every(isMarketplaceEntry))
+		) {
+			if (options?.strict) {
+				throw new Error(t("overlaysModel.controller.plugin.invalid_marketplaces_registry", { path: filePath }));
+			}
 			logger.warn("Invalid marketplaces registry, returning empty", { path: filePath });
 			return emptyMarketplacesRegistry();
 		}
@@ -103,7 +131,23 @@ function emptyInstalledPluginsRegistry(): InstalledPluginsRegistry {
 	return { version: 2, plugins: {} };
 }
 
-export async function readInstalledPluginsRegistry(filePath: string): Promise<InstalledPluginsRegistry> {
+function isInstalledEntry(entry: InstalledPluginEntry): boolean {
+	return (
+		!!entry &&
+		(entry.scope === "user" || entry.scope === "project") &&
+		typeof entry.installPath === "string" &&
+		typeof entry.version === "string" &&
+		typeof entry.installedAt === "string" &&
+		typeof entry.lastUpdated === "string" &&
+		(entry.gitCommitSha === undefined || typeof entry.gitCommitSha === "string") &&
+		(entry.enabled === undefined || typeof entry.enabled === "boolean")
+	);
+}
+
+export async function readInstalledPluginsRegistry(
+	filePath: string,
+	options?: { strict?: boolean },
+): Promise<InstalledPluginsRegistry> {
 	try {
 		const content = await Bun.file(filePath).text();
 		const data = tryParseJson<InstalledPluginsRegistry>(content);
@@ -113,8 +157,19 @@ export async function readInstalledPluginsRegistry(filePath: string): Promise<In
 			typeof data.version !== "number" ||
 			!data.plugins ||
 			typeof data.plugins !== "object" ||
-			Array.isArray(data.plugins)
+			Array.isArray(data.plugins) ||
+			(options?.strict &&
+				!Object.entries(data.plugins).every(
+					([id, entries]) =>
+						parsePluginId(id) !== null &&
+						Array.isArray(entries) &&
+						entries.length > 0 &&
+						entries.every(isInstalledEntry),
+				))
 		) {
+			if (options?.strict) {
+				throw new Error(t("overlaysModel.controller.plugin.invalid_installed_registry", { path: filePath }));
+			}
 			logger.warn("Invalid installed plugins registry, returning empty", { path: filePath });
 			return emptyInstalledPluginsRegistry();
 		}

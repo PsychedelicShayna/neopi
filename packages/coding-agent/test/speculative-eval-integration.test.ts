@@ -15,6 +15,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { namespaceSessionId as namespaceJavaScriptSessionId } from "@oh-my-pi/pi-coding-agent/eval/js/index";
 import * as jsContextManager from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { EvalShadowCellSession } from "@oh-my-pi/pi-coding-agent/eval/speculation/cell-session";
@@ -874,6 +875,94 @@ describe("streamed eval speculation", () => {
 
 		expect(admittedAfterKnownReset).toHaveLength(1);
 		await fresh.discard("test complete");
+	});
+
+	it("plans each streamed JavaScript cell against a fresh retained snapshot", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "speculative-eval-fresh-stream-"));
+		temporaryDirectories.push(directory);
+		const flag = path.join(directory, "flip");
+		const sessionId = "speculative-eval-fresh-stream-test";
+		const settings = Settings.isolated({
+			"eval.autoBackground.enabled": false,
+			"images.autoResize": false,
+			"tools.speculativeExecution.enabled": true,
+		});
+		const session: ToolSession = {
+			cwd: directory,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getEvalSessionId: () => sessionId,
+			getToolForEvalBridge: name => (name === "read" ? eraseToolSchema(read) : undefined),
+			getAdvertisedEvalToolNames: () => ["read"],
+			settings,
+		};
+		const read = new ReadTool(session);
+		const evalTool = new EvalTool(session);
+		// A timer rebinds the retained target after the first stream without starting a run.
+		const warm = await evalTool.execute("warm-fresh-stream", {
+			language: "js",
+			code: `globalThis.shadowTarget = "a.txt"; { const fs = require("node:fs"); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(flag)})) { globalThis.shadowTarget = "b.txt"; clearInterval(timer); } }, 5); }`,
+		});
+		expect(warm.isError).not.toBe(true);
+		const code = "tool.read({ path: shadowTarget })";
+		const args = { language: "js", reset: false, code };
+		const openStream = (id: string) => {
+			const paths: unknown[] = [];
+			const reasons: string[] = [];
+			const admitted = Promise.withResolvers<void>();
+			const shadow = new EvalShadowCellSession({
+				coordinator: {
+					maxInFlight: 2,
+					async admit(definition) {
+						paths.push(definition.toolCall.arguments.path);
+						admitted.resolve();
+						return undefined;
+					},
+					close(reason) {
+						reasons.push(reason);
+					},
+				},
+				parentToolCallId: id,
+				session,
+				cwd: directory,
+				sessionId,
+			});
+			const call = { type: "toolCall" as const, id, name: "eval", arguments: args };
+			return { shadow, paths, reasons, admitted: admitted.promise, call };
+		};
+
+		const first = openStream("eval-fresh-first");
+		await first.shadow.update(first.call, JSON.stringify(args));
+		await first.admitted;
+		await first.shadow.discard("stream discarded");
+		expect(first.paths).toEqual(["a.txt"]);
+
+		await Bun.write(flag, "");
+		const namespaced = namespaceJavaScriptSessionId(sessionId);
+		const deadline = performance.now() + 10_000;
+		let target: unknown;
+		while (target !== "b.txt" && performance.now() < deadline) {
+			const snapshot = await jsContextManager.snapshotVmContext({
+				sessionKey: namespaced,
+				cwd: directory,
+				sessionId: namespaced,
+			});
+			target = snapshot?.values.shadowTarget;
+		}
+		expect(target).toBe("b.txt");
+
+		const second = openStream("eval-fresh-second");
+		await second.shadow.update(second.call, JSON.stringify(args).slice(0, -2));
+		await second.admitted;
+		expect(second.paths).toEqual(["b.txt"]);
+
+		// A run between prefixes changes the namespace the admitted operations were evaluated against.
+		await evalTool.execute("rebind-fresh-stream", { language: "js", code: 'globalThis.shadowTarget = "c.txt"' });
+		await second.shadow.update(second.call, JSON.stringify(args));
+		await second.shadow.finalize({ args });
+		expect(second.reasons).toEqual(["retained eval namespace changed while the cell streamed"]);
+		expect(second.paths).toEqual(["b.txt"]);
 	});
 
 	it("falls back when a speculative child returns or throws an error", async () => {

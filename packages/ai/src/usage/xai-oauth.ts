@@ -28,6 +28,7 @@ import type {
 	UsageReport,
 	UsageWindow,
 } from "../usage";
+import { routingOnlyUsageLimit } from "../usage";
 import { isRecord } from "../utils";
 import { DAY_MS, HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
 
@@ -43,6 +44,7 @@ interface XaiBillingPeriod {
 interface XaiProductUsage {
 	product: string;
 	usagePercent: number;
+	inferredPercent: boolean;
 }
 
 /** Legacy SuperGrok weekly credits (`?format=credits`). */
@@ -151,10 +153,10 @@ function parseWeeklyBillingConfig(raw: Record<string, unknown>): XaiWeeklyBillin
 		for (const item of raw.productUsage) {
 			if (!isRecord(item)) continue;
 			const product = typeof item.product === "string" ? item.product.trim() : "";
-			const usagePercent =
-				item.usagePercent === undefined || item.usagePercent === null ? 0 : parsePercent(item.usagePercent);
+			const inferredPercent = item.usagePercent === undefined || item.usagePercent === null;
+			const usagePercent = inferredPercent ? 0 : parsePercent(item.usagePercent);
 			if (!product || usagePercent === undefined) continue;
-			productUsage.push({ product, usagePercent });
+			productUsage.push({ product, usagePercent, inferredPercent });
 		}
 	}
 
@@ -250,6 +252,7 @@ function buildLimits(config: XaiBillingConfig, accountId: string | undefined): U
 				window,
 				amount: overall,
 				status: usageStatus(overall.usedFraction ?? 0),
+				...(config.inferredPercent && { [routingOnlyUsageLimit]: true }),
 			},
 		];
 
@@ -264,6 +267,7 @@ function buildLimits(config: XaiBillingConfig, accountId: string | undefined): U
 				window,
 				amount,
 				status: usageStatus(amount.usedFraction ?? 0),
+				...(item.inferredPercent && { [routingOnlyUsageLimit]: true }),
 			});
 		}
 		const onDemand = buildOnDemandLimit(config.onDemandCap, config.onDemandUsed, accountId);

@@ -11,7 +11,10 @@ import { createAcpSessionFactory } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { rescopeSessionToCwd } from "@oh-my-pi/pi-coding-agent/session/cwd-rescope";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { migrateDefinitions } from "../src/neopi/definition-migration";
+import { createPersonaFeature, PersonaStore } from "../src/neopi/persona";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage = createInMemoryAuthStorage();
@@ -119,4 +122,58 @@ describe("concurrent ACP sessions", () => {
 			AgentStorage.close();
 		}
 	});
+});
+
+it("imports Project personas before ACP creation and interactive workspace refresh", async () => {
+	using launch = TempDir.createSync("@pi-migration-launch-");
+	using project = TempDir.createSync("@pi-migration-project-");
+	using moved = TempDir.createSync("@pi-migration-move-");
+	for (const workspace of [project, moved]) {
+		await Bun.write(
+			workspace.join(".omp/omomp-persona.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				personas: { guide: { mode: "replace", source: { kind: "inline", content: workspace.path() } } },
+				sessionPersonas: {},
+			}),
+		);
+	}
+	const agentDir = launch.join("agent");
+	const settings = await Settings.loadIsolated({ agentDir, cwd: launch.path() });
+	const feature = createPersonaFeature(new PersonaStore(launch.join("agent/neopi-persona.json")), () => agentDir);
+	await migrateDefinitions(settings, launch.path());
+	const factory = createAcpSessionFactory({
+		baseOptions: {
+			agentDir,
+			model,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			enableLsp: false,
+			skipPythonPreflight: true,
+		},
+		settings,
+		sessionDir: launch.join("sessions"),
+		authStorage,
+		modelRegistry,
+		parsedArgs: { invalidFlagValues: [] },
+		rawArgs: [],
+		createSession: async options => {
+			expect(await feature.instructions("guide", { cwd: project.path() })).toBe(project.path());
+			return createAgentSession(options);
+		},
+	});
+	const { session } = await factory(project.path());
+	try {
+		session.sessionManager.setCwdWithoutRelocation(moved.path());
+		await rescopeSessionToCwd(session, settings, moved.path());
+		expect(await feature.instructions("guide", { cwd: moved.path() })).toBe(moved.path());
+	} finally {
+		await session.dispose();
+		settings.cancelPendingSaves();
+		AgentStorage.close();
+	}
 });

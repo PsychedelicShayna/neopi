@@ -1,4 +1,5 @@
 import type { AvailableCommand } from "@oh-my-pi/pi-utils/acp";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
@@ -57,7 +58,11 @@ export async function buildAvailableSlashCommands(
 			aliases: command.aliases,
 			description: command.acpDescription ?? command.description,
 			input: hint ? { hint } : undefined,
-			subcommands: command.subcommands,
+			subcommands: command.subcommands?.map(({ name, description, usage }) => ({
+				name,
+				...(description === undefined ? {} : { description }),
+				...(usage === undefined ? {} : { usage }),
+			})),
 			source: "builtin",
 			availability: command.handle ? "headless" : "tui",
 		});
@@ -74,8 +79,8 @@ export async function buildAvailableSlashCommands(
 		for (const skill of session.skills) {
 			appendCommand({
 				name: getSkillSlashCommandName(skill),
-				description: skill.description || `Run ${skill.name} skill`,
-				input: { hint: "arguments" },
+				description: skill.description || t("commands.available.skill", { skill: skill.name }),
+				input: { hint: t("commands.available.arguments") },
 				source: "skill",
 				availability: "headless",
 			});
@@ -88,8 +93,8 @@ export async function buildAvailableSlashCommands(
 			if (isAcpBuiltinShadowedName(command.name)) continue;
 			appendCommand({
 				name: command.name,
-				description: command.description ?? "(extension command)",
-				input: { hint: "arguments" },
+				description: command.description ?? t("commands.available.extension"),
+				input: { hint: t("commands.available.arguments") },
 				source: "extension",
 				availability: "headless",
 			});
@@ -101,7 +106,7 @@ export async function buildAvailableSlashCommands(
 		appendCommand({
 			name: command.command.name,
 			description: command.command.description,
-			input: { hint: "arguments" },
+			input: { hint: t("commands.available.arguments") },
 			source,
 			availability: "headless",
 		});

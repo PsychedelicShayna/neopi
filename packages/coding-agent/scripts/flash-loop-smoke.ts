@@ -3,12 +3,14 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Database } from "bun:sqlite";
 import { partitionPath } from "../src/cli/flash-cli";
 
 if (process.getuid?.() !== 0) throw new Error("flash-loop-smoke must run as root");
-const userIndex = process.argv.indexOf("--user");
-const username = userIndex >= 0 ? process.argv[userIndex + 1] : process.env.SUDO_USER;
-if (!username || username === "root") throw new Error("pass --user <non-root-payload-user>");
+if (process.env.NPI_FLASH_SMOKE_DISPOSABLE_VM !== "1") {
+	throw new Error("This destructive image test requires NPI_FLASH_SMOKE_DISPOSABLE_VM=1 inside a disposable VM");
+}
+const username = `npi-fixture-${process.pid}`;
 
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 const bundle = path.join(repoRoot, "packages/coding-agent/dist/portable");
@@ -20,6 +22,7 @@ const image = path.join(work, "stick.img");
 let loop = "";
 let mapper = "";
 let mountRoot = "";
+let userCreated = false;
 
 async function run(argv: string[], stdinData?: string): Promise<string> {
 	process.stderr.write(`$ ${argv.join(" ")}\n`);
@@ -43,10 +46,20 @@ async function requireFile(relative: string): Promise<void> {
 }
 
 try {
+	await run(["systemd-detect-virt", "--vm"]);
+	const home = path.join(work, "home");
+	await fs.mkdir(path.join(home, ".omp", "agent", "sessions"), { recursive: true });
+	const database = new Database(path.join(home, ".omp", "agent", "agent.db"));
+	database.exec("CREATE TABLE synthetic_state (value TEXT); INSERT INTO synthetic_state VALUES ('fixture-only')");
+	database.close();
+	await Bun.write(path.join(home, ".omp", "agent", "sessions", "fixture.jsonl"), '{"synthetic":true}\n');
+	await run(["useradd", "--no-create-home", "--home-dir", home, username]);
+	userCreated = true;
+	await run(["chown", "-R", `${username}:${username}`, home]);
 	await run(["truncate", "-s", "16G", image]);
 	loop = await run(["losetup", "--find", "--show", "--partscan", image]);
 	const common = [binary, "flash", "--force", "--user", username, loop];
-	await run(common, `${loop}\n${passphrase}\n${passphrase}\n`);
+	await run(common, `${loop}\nTRANSFER\n${passphrase}\n${passphrase}\n`);
 	const esp = partitionPath(loop, 2);
 	const luks = partitionPath(loop, 3);
 	const espUuid = await run(["blkid", "-o", "value", "-s", "UUID", esp]);
@@ -57,11 +70,11 @@ try {
 	await run(["mount", esp, stateMount]);
 	const statePath = path.join(stateMount, "npi-flash-state.json");
 	const state = JSON.parse(await fs.readFile(statePath, "utf8")) as { completedPhases: string[] };
-	state.completedPhases = ["partitioned", "formatted", "base-installed"];
+	state.completedPhases = state.completedPhases.slice(0, -2);
 	await fs.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`);
 	await run(["umount", stateMount]);
 
-	await run([binary, "flash", "--resume", "--force", "--user", username, loop], `${loop}\n${passphrase}\n`);
+	await run([binary, "flash", "--resume", "--force", "--user", username, loop], `${loop}\nTRANSFER\n${passphrase}\n`);
 	if ((await run(["blkid", "-o", "value", "-s", "UUID", esp])) !== espUuid)
 		throw new Error("ESP UUID changed on resume");
 	if ((await run(["blkid", "-o", "value", "-s", "UUID", luks])) !== luksUuid)
@@ -82,13 +95,20 @@ try {
 		"usr/local/lib/npi-portable/pi_natives.linux-x64-baseline.node",
 		"usr/local/lib/npi-portable/ram-filter.rules",
 		"usr/local/bin/npi",
+		"usr/local/bin/npi-system",
+		"etc/npi-system.json",
+		".npi-system/core.squashfs",
+		".npi-system/modules/recovery.raw",
+		".npi-system/modules/network.raw",
+		".npi-system/modules/filesystems.raw",
+		".npi-system/modules/development.raw",
 	]) {
 		await requireFile(relative);
 	}
 	const hooks = await fs.readFile(path.join(mountRoot, "etc/mkinitcpio.conf"), "utf8");
 	if (
 		!hooks.includes(
-			"HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont block encrypt filesystems fsck)",
+			"HOOKS=(base udev microcode modconf keyboard keymap consolefont block encrypt filesystems npi_ram)",
 		)
 	) {
 		throw new Error("mkinitcpio HOOKS differ from the pinned set");
@@ -104,5 +124,6 @@ try {
 	if (mountRoot) await Bun.$`umount -R ${mountRoot}`.quiet().nothrow();
 	if (mapper) await Bun.$`cryptsetup close ${mapper}`.quiet().nothrow();
 	if (loop) await Bun.$`losetup -d ${loop}`.quiet().nothrow();
+	if (userCreated) await run(["userdel", username]);
 	await fs.rm(work, { recursive: true, force: true });
 }

@@ -3,6 +3,7 @@ import http2 from "node:http2";
 import * as net from "node:net";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import * as proxy from "@oh-my-pi/pi-ai/utils/proxy";
+import { providerTransportAttemptScope } from "@oh-my-pi/pi-ai/utils/request-receipt";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -170,11 +171,20 @@ it(
 		const proxy = await interceptHttp2();
 		try {
 			const model = makeModel(runSse.server.url.toString());
-			const turn = () =>
-				streamCursor(model, context, {
-					apiKey: "test-token",
-					providerRetryWait: async () => {},
-				}).result();
+			const turn = async () => {
+				let attempts = 0;
+				const result = await providerTransportAttemptScope.run(
+					() => attempts++,
+					() =>
+						streamCursor(model, context, {
+							apiKey: "test-token",
+							providerRetryWait: async () => {},
+						}).result(),
+				);
+				// RunSSE counts; the failed handshake and BidiAppend do not.
+				expect(attempts).toBe(1);
+				return result;
+			};
 
 			expect((await turn()).stopReason).toBe("stop");
 			const dropped = proxy.connections;

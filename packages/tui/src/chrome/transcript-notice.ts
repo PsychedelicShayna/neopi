@@ -1,7 +1,8 @@
 import type { TspText } from "@oh-my-pi/pi-wire";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { Spacer } from "../components/spacer";
 import { Text } from "../components/text";
-import { node, text } from "../native/describe";
+import { col, node, text } from "../native/describe";
 import type { NativeNode } from "../native/node";
 import { styledSpans } from "../native/spans";
 import { theme } from "../theme";
@@ -19,18 +20,13 @@ const ICONS: Readonly<Record<NoticeTone, string>> = {
 	error: "error",
 };
 
-/**
- * The word a warning or error leads with: a text terminal writes it
- * (`Warning: …`); a native row leaves it to the icon, whose name it becomes
- * for screen readers.
- */
-const LABELS = { warning: "Warning", error: "Error" } as const;
-
 /** Optional parts of a {@link noticeRow}. */
 export interface NoticeRowOptions {
 	/** Icon name in place of the tone's own (`read` for a file read, `download` for an update). */
 	readonly icon?: string;
 	readonly key?: string;
+	/** Lines under the message, aligned to it, with no icon of their own (a job's output beneath its header). */
+	readonly body?: readonly NativeNode[];
 }
 
 /**
@@ -38,20 +34,19 @@ export interface NoticeRowOptions {
  * leading icon beside the wrapped message. Warnings, errors, background-job
  * completions and prompt file reads all draw as this row, so they read alike.
  * The tone colors the icon (an info notice keeps it quiet); the message spans
- * carry emphasis only (`path`, `mono`, `dim`), never the tone itself.
+ * carry emphasis only (`path`, `mono`, `dim`), never the tone itself. A
+ * `body` stacks beneath the message in the same column.
  */
 export function noticeRow(tone: NoticeTone, message: TspText, options: NoticeRowOptions = {}): NativeNode {
 	const icon = node("icon", {
 		name: options.icon ?? ICONS[tone],
 		tone: tone === "info" ? undefined : tone,
-		aria: tone === "warning" || tone === "error" ? LABELS[tone] : undefined,
+		aria: tone === "warning" || tone === "error" ? t(`status.chrome.${tone}`) : undefined,
 	});
-	return node(
-		"row",
-		{ role: `omp.notice.${tone}`, tone, gap: "sm", align: "start" },
-		[icon, text(message, { wrap: "word", grow: 1, shrink: 1 })],
-		options.key,
-	);
+	const content = options.body?.length
+		? col([text(message, { wrap: "word" }), ...options.body], { grow: 1, shrink: 1 })
+		: text(message, { wrap: "word", grow: 1, shrink: 1 });
+	return node("row", { role: `omp.notice.${tone}`, tone, gap: "sm", align: "start" }, [icon, content], options.key);
 }
 
 /**
@@ -73,7 +68,7 @@ export class TranscriptNotice extends TranscriptBlock {
 	 * message, the label left to the icon.
 	 */
 	static line(tone: "warning" | "error", message: string): TranscriptNotice {
-		const line = new Text(`${LABELS[tone]}: ${message}`, 1, 0).setStyleFn(t => theme.fg(tone, t));
+		const line = new Text(`${t(`status.chrome.${tone}`)}: ${message}`, 1, 0).setStyleFn(t => theme.fg(tone, t));
 		return new TranscriptNotice(noticeRow(tone, styledSpans(message)), [new Spacer(1), line]);
 	}
 

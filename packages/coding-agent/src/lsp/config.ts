@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, pathIsWithin, WhichCachePolicy, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { parseSettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
@@ -18,6 +19,15 @@ export interface LspConfig {
 	servers: Record<string, ServerConfig>;
 	/** Idle timeout in milliseconds. If set, LSP clients will be shutdown after this period of inactivity. Disabled by default. */
 	idleTimeoutMs?: number;
+	/**
+	 * Servers whose root markers are not in the session cwd itself, e.g. a monorepo
+	 * root whose `package.json` or `go.mod` sits in a subdirectory. Each joins
+	 * `servers` the first time a file is looked up below a directory holding one of
+	 * its markers.
+	 */
+	nested?: { cwd: string; servers: Record<string, ServerConfig> };
+	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
+	unresolved?: Record<string, ServerConfig>;
 }
 
 // =============================================================================
@@ -36,9 +46,10 @@ interface NormalizedConfig {
 	idleTimeoutMs?: number;
 }
 
-/** Parse a config file as YAML (`.yaml`/`.yml`) or JSON. */
+/** Parse a config file as TOML, YAML (`.yaml`/`.yml`), or JSON. */
 export function parseConfigContent(content: string, filePath: string): unknown {
 	const extension = path.extname(filePath).toLowerCase();
+	if (extension === ".toml") return parseSettingsToml(content, filePath);
 	if (extension === ".yaml" || extension === ".yml") {
 		return YAML.parse(content) as unknown;
 	}
@@ -168,38 +179,53 @@ function applyRuntimeDefaults(servers: Record<string, ServerConfig>): Record<str
 // Configuration Loading
 // =============================================================================
 
+/** Probe results for one directory, shared across the marker lists checked during one config load. */
+interface RootMarkerMemo {
+	/** Marker → whether it is present; omitted for one-shot checks. */
+	found?: Map<string, boolean>;
+	/** One-level listing shared by every glob marker. */
+	entries?: string[];
+}
+
 /**
  * Check if any root marker file exists in the directory
  */
 export function hasRootMarkers(cwd: string, markers: string[]): boolean {
-	let entries: string[] | null = null;
+	return probeRootMarkers(cwd, markers, {});
+}
+
+function probeRootMarkers(dir: string, markers: string[], memo: RootMarkerMemo): boolean {
 	for (const marker of markers) {
-		// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
-		// project root, so a one-level readdir is sufficient — and avoids
-		// Bun.Glob descending into node_modules for patterns like "**/*.cabal".
-		if (marker.includes("*")) {
-			if (entries === null) {
-				try {
-					entries = fs.readdirSync(cwd);
-				} catch {
-					entries = [];
-					logger.warn("Failed to list directory for glob root marker.", { marker, cwd });
-				}
-			}
-			const glob = new Bun.Glob(marker);
-			for (const entry of entries) {
-				if (glob.match(entry)) {
-					return true;
-				}
-			}
-			continue;
+		let present = memo.found?.get(marker);
+		if (present === undefined) {
+			present = rootMarkerPresent(dir, marker, memo);
+			memo.found?.set(marker, present);
 		}
-		const filePath = path.join(cwd, marker);
-		if (fs.existsSync(filePath)) {
-			return true;
-		}
+		if (present) return true;
 	}
 	return false;
+}
+
+function rootMarkerPresent(dir: string, marker: string, memo: RootMarkerMemo): boolean {
+	// Handle glob-like patterns (e.g., "*.cabal"). Root markers live at the
+	// project root, so a one-level readdir is sufficient — and avoids
+	// Bun.Glob descending into node_modules for patterns like "**/*.cabal".
+	if (marker.includes("*")) {
+		if (memo.entries === undefined) {
+			try {
+				memo.entries = fs.readdirSync(dir);
+			} catch {
+				memo.entries = [];
+				logger.warn("Failed to list directory for glob root marker.", { marker, cwd: dir });
+			}
+		}
+		const glob = new Bun.Glob(marker);
+		for (const entry of memo.entries) {
+			if (glob.match(entry)) return true;
+		}
+		return false;
+	}
+	return fs.existsSync(path.join(dir, marker));
 }
 
 /**
@@ -269,9 +295,14 @@ function resolveLocalCommand(basePath: string): string | null {
 	return null;
 }
 
-function resolveCommandFromLocalRoot(command: string, cwd: string): string | null {
+/** `memo` caches probes of `cwd`; bin directories share marker lists, so even a single lookup reuses it. */
+function resolveCommandFromLocalRoot(
+	command: string,
+	cwd: string,
+	memo: RootMarkerMemo = { found: new Map() },
+): string | null {
 	for (const { markers, binDir } of LOCAL_BIN_PATHS) {
-		if (!hasRootMarkers(cwd, markers)) continue;
+		if (!probeRootMarkers(cwd, markers, memo)) continue;
 		const resolved = resolveLocalCommand(path.join(cwd, binDir, command));
 		if (resolved) return resolved;
 	}
@@ -410,15 +441,16 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * Load LSP configuration.
  *
  * Priority (highest to lowest):
- * 1. Project root: lsp.json/.lsp.json/lsp.yml/.lsp.yml/lsp.yaml/.lsp.yaml
+ * 1. Project root: lsp.json/.lsp.json, then lsp/.lsp TOML or YAML
  * 2. Project config dirs: .omp/lsp.*, .pi/lsp.*, .claude/lsp.* (+ hidden variants)
  * 3. User config dirs: ~/.omp/agent/lsp.*, ~/.pi/agent/lsp.*, ~/.claude/lsp.* (+ hidden variants)
  * 4. User home root: ~/lsp.*, ~/.lsp.*
  * 5. Auto-detect from project markers + available binaries
  *
  * Config files are merged from lowest to highest priority; later files override earlier settings.
+ * Within a directory, a TOML file replaces both YAML extensions for the same basename.
  *
- * Config file format (JSON or YAML):
+ * Config file format (same fields in JSON, YAML, or TOML):
  * ```json
  * {
  *   "servers": {
@@ -455,20 +487,90 @@ export function loadConfig(cwd: string): LspConfig {
 		}
 	}
 
-	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
+	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH).
+	// Defaults and local bin directories share markers, so each is probed once per load.
+	const cwdMarkers: RootMarkerMemo = { found: new Map() };
 	const servers: Record<string, ServerConfig> = {};
+	const nested: Record<string, ServerConfig> = {};
+	const unresolved: Record<string, ServerConfig> = {};
 	const candidates = applyRuntimeDefaults(mergedServers);
 	for (const name in candidates) {
 		const config = candidates[name];
 		if (config.disabled) continue;
-		if (!hasRootMarkers(cwd, config.rootMarkers)) continue;
-		const resolved = resolveCommand(config.command, cwd);
-		if (!resolved) continue;
+		if (!probeRootMarkers(cwd, config.rootMarkers, cwdMarkers)) {
+			if (config.rootMarkers.length > 0) nested[name] = config;
+			continue;
+		}
+		// The startup probe must not cache a PATH miss across an install before first use.
+		const resolved =
+			resolveCommandFromLocalRoot(config.command, cwd, cwdMarkers) ??
+			$which(config.command, { cache: WhichCachePolicy.Bypass });
+		if (!resolved) {
+			unresolved[name] = config;
+			continue;
+		}
 		servers[name] = { ...config, resolvedCommand: resolved };
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs };
+	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved };
+}
+
+/**
+ * The nearest directory from `filePath` up to (not including) `cwd` that holds
+ * one of `markers`, or null when the file is outside `cwd` or none does.
+ */
+function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): string | null {
+	const root = path.resolve(cwd);
+	let dir = path.dirname(path.resolve(filePath));
+	while (dir !== root && dir.startsWith(root + path.sep)) {
+		if (hasRootMarkers(dir, markers)) return dir;
+		dir = path.dirname(dir);
+	}
+	return null;
+}
+
+/**
+ * Enable the nested servers that claim `filePath` and have a root marker between
+ * it and the session cwd, resolving their binary from that project first.
+ */
+function activateNestedServers(config: LspConfig, filePath: string): void {
+	const nested = config.nested;
+	if (!nested) return;
+	const activated: Record<string, ServerConfig> = {};
+	let projectDir: string | undefined;
+	for (const [name, serverConfig] of Object.entries(nested.servers)) {
+		if (!serverHandlesFile(serverConfig, filePath)) continue;
+		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
+		if (!markerDir) continue;
+		delete nested.servers[name];
+		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [markerDir, nested.cwd] });
+		if (!resolved) {
+			(config.unresolved ??= {})[name] = serverConfig;
+			continue;
+		}
+		activated[name] = { ...serverConfig, resolvedCommand: resolved };
+		projectDir ??= markerDir;
+	}
+	if (projectDir === undefined) return;
+	selectTypescriptServer(activated, projectDir);
+	Object.assign(config.servers, activated);
+}
+
+function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolean {
+	const ext = path.extname(filePath).toLowerCase();
+	const extNoDot = ext.startsWith(".") ? ext.slice(1) : ext;
+	const fileName = path.basename(filePath).toLowerCase();
+	return serverConfig.fileTypes.some(fileType => {
+		// Accept both `.ts` and `ts` forms in user config / fixtures so a
+		// missing dot in `fileTypes` doesn't silently exclude the server
+		// from extension-based routing (e.g. rename_file's relevance filter).
+		const normalized = fileType.toLowerCase();
+		const normalizedNoDot = normalized.startsWith(".") ? normalized.slice(1) : normalized;
+		return (
+			normalized === ext || normalized === fileName || normalizedNoDot === extNoDot || normalizedNoDot === fileName
+		);
+	});
 }
 
 // Cache config per cwd to avoid repeated file I/O
@@ -492,27 +594,11 @@ export function getConfig(cwd: string): LspConfig {
  * Returns servers sorted with primary (non-linter) servers first.
  */
 export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
-	const ext = path.extname(filePath).toLowerCase();
-	const extNoDot = ext.startsWith(".") ? ext.slice(1) : ext;
-	const fileName = path.basename(filePath).toLowerCase();
+	activateNestedServers(config, filePath);
 	const matches: Array<[string, ServerConfig]> = [];
 
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		const supportsFile = serverConfig.fileTypes.some(fileType => {
-			// Accept both `.ts` and `ts` forms in user config / fixtures so a
-			// missing dot in `fileTypes` doesn't silently exclude the server
-			// from extension-based routing (e.g. rename_file's relevance filter).
-			const normalized = fileType.toLowerCase();
-			const normalizedNoDot = normalized.startsWith(".") ? normalized.slice(1) : normalized;
-			return (
-				normalized === ext ||
-				normalized === fileName ||
-				normalizedNoDot === extNoDot ||
-				normalizedNoDot === fileName
-			);
-		});
-
-		if (supportsFile) {
+		if (serverHandlesFile(serverConfig, filePath)) {
 			matches.push([name, serverConfig]);
 		}
 	}
@@ -523,6 +609,28 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 		const bIsLinter = b[1].isLinter ? 1 : 0;
 		return aIsLinter - bIsLinter;
 	});
+}
+
+/**
+ * Why no server handles `filePath`: each server that claims its file type and
+ * what it lacks (a binary on PATH, or a root marker between the file and the
+ * session cwd).
+ */
+export function describeMissingServers(config: LspConfig, filePath: string): string {
+	const ext = path.extname(filePath) || path.basename(filePath);
+	const reasons: string[] = [];
+	for (const [name, serverConfig] of Object.entries(config.unresolved ?? {})) {
+		if (serverHandlesFile(serverConfig, filePath)) {
+			reasons.push(`${name}: \`${serverConfig.command}\` not found on PATH`);
+		}
+	}
+	for (const [name, serverConfig] of Object.entries(config.nested?.servers ?? {})) {
+		if (serverHandlesFile(serverConfig, filePath)) {
+			reasons.push(`${name}: no ${serverConfig.rootMarkers.join(", ")} in the file's directory or its parents`);
+		}
+	}
+	if (reasons.length === 0) return `No language server handles ${ext} files`;
+	return `No language server for ${ext}:\n${reasons.map(reason => `  ${reason}`).join("\n")}`;
 }
 
 /**

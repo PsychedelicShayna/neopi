@@ -5,11 +5,14 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import { NEOPROXY_PROVIDER_ID } from "../config/model-discovery";
 import { buildLivePromptContext } from "../prompts/contexts";
 import type { AgentSession } from "../session/agent-session";
 import type { CustomMessageDelivery } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../session/messages";
+import { getMessageEntryId } from "../session/message-entry-ids";
 import { sharedAudioCapture } from "../stt/shared-audio-capture";
 import {
 	buildLiveDelegationMessage,
@@ -17,12 +20,16 @@ import {
 	type LiveDelegationDetails,
 	type LiveVoiceNoteEntry,
 } from "./delegation-note";
+import { LiveHandoffTranscript } from "./handoff-transcript";
 import { buildLiveHistorySeed } from "./history-seed";
 import { resolveLiveIngestSettings } from "./ingest-settings";
 import { stripLiveKeyword } from "./keywords";
 import { resolveLiveInstructions } from "./personas";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
+import codexFinalMessageTemplate from "./prompts/codex-final-message.md" with { type: "text" };
+import eventGapTemplate from "./prompts/event-gap.md" with { type: "text" };
 import operatorSharedMessageTemplate from "./prompts/operator-shared-message.md" with { type: "text" };
+import operatorTurnAnswerTemplate from "./prompts/operator-turn-answer.md" with { type: "text" };
 import operatorSubmittedMessageTemplate from "./prompts/operator-submitted-message.md" with { type: "text" };
 import operatorTypedMessageTemplate from "./prompts/operator-typed-message.md" with { type: "text" };
 import sessionInstructionsTemplate from "./prompts/session-instructions.md" with { type: "text" };
@@ -32,13 +39,21 @@ import {
 	buildSessionContextAppend,
 	CONTEXT_CHUNK_BYTES,
 	chunkLiveContext,
+	codePointStartBefore,
 	DEFAULT_LIVE_MODEL,
 	type LiveContextChannel,
 	type LiveClientMessage,
 	type LiveServerEvent,
+	utf8PrefixEnd,
 } from "./protocol";
 import { OUTPUT_ACTIVE_LEVEL, OutputActivity } from "./output-activity";
-import { CodexLiveTransport } from "./transport";
+import {
+	type LiveDeliveryNotice,
+	type LiveEndpoint,
+	type LiveProvider,
+	LiveTransport,
+	resolveLiveEndpoint,
+} from "./transport";
 import { DEFAULT_LIVE_VOICE } from "./voices";
 
 const MIN_BARGE_IN_LEVEL = 0.04;
@@ -52,17 +67,18 @@ const DEFAULT_THINKING_FLUSH_MS = 3_000;
 const HELD_CONTEXT_CAP = 8;
 const ALWAYS_DELIVER = (): boolean => true;
 
+/**
+ * The first context chunk, ellipsized when more follows. Only that chunk is measured: when it exceeds the ellipsis
+ * budget, dropping its last four code points (at least four bytes) always suffices.
+ */
 function truncateToChunk(text: string): string {
-	const chunks = chunkLiveContext(text);
-	let item = chunks[0] ?? "";
-	if (chunks.length > 1) {
-		let units = [...item];
-		while (units.length > 0 && Buffer.byteLength(units.join(""), "utf8") > CONTEXT_CHUNK_BYTES - 3) {
-			units = units.slice(0, -4);
-		}
-		item = `${units.join("").trimEnd()}…`;
+	const end = utf8PrefixEnd(text, CONTEXT_CHUNK_BYTES);
+	if (end === text.length) return text;
+	let keep = end;
+	if (utf8PrefixEnd(text, CONTEXT_CHUNK_BYTES - 3) < end) {
+		for (let dropped = 0; dropped < 4 && keep > 0; dropped++) keep = codePointStartBefore(text, keep);
 	}
-	return item;
+	return `${text.slice(0, keep).trimEnd()}…`;
 }
 
 interface UserLedgerTurn {
@@ -130,13 +146,18 @@ export interface LiveSessionCallbacks {
 	/** Delivered text. Turn ids retire spoken spans; editor receipt ids also retire captured typed/edited ranges.
 	 * Without either scope, the entire composer was sent. */
 	onSpeechSent?(text: string, turns?: readonly number[], composerReceipts?: readonly number[]): void;
+	/** A non-terminal change in event delivery to show the operator (see {@link LiveDeliveryNotice}). */
+	onDeliveryNotice?(notice: LiveDeliveryNotice): void;
 }
 
 /** Structural transport surface the controller needs (test seam). */
-export type LiveTransportLike = Pick<CodexLiveTransport, "connect" | "send" | "close" | "setMuted" | "pushAudio"> & {
+export type LiveTransportLike = Pick<LiveTransport, "connect" | "send" | "close" | "setMuted" | "pushAudio"> & {
 	readonly sdpAnswer?: string;
+	readonly provider?: LiveProvider;
 	playbackQueueStats?(): { queuedMs: number; droppedMs: number };
 	setOutputSuppressed?(suppressed: boolean): void;
+	/** Cancel a sideband reconnection in progress. */
+	stopRecovery?(): void;
 };
 
 /** Structural recorder surface the controller needs (test seam). */
@@ -162,6 +183,10 @@ export interface LiveSessionControllerOptions {
 	delegationDelivery?: () => LiveDelegationDelivery;
 	/** Whether a voice-authored note reaches the main agent (read at dispatch). */
 	includeVoiceNote?: () => boolean;
+	/** A local composer dictation is recording right now; speech that starts meanwhile is its own. */
+	dictationRecording?: () => boolean;
+	/** Standalone Codex prompt for the transcript-aware command. */
+	codexInstructions?: string;
 	relayGates?: () => { reasoning: boolean; progress: boolean; finalAnswers: boolean };
 	/** Realtime output voice, defaulting to sol. */
 	voice?: string;
@@ -180,8 +205,8 @@ export interface LiveSessionControllerOptions {
 	speakableIdleMs?: number;
 	/** Test seam: minimum gap between reasoning narrations; defaults to 3000 ms. */
 	thinkingFlushMs?: number;
-	/** Test seam: builds the realtime transport; defaults to CodexLiveTransport. */
-	createTransport?(options: ConstructorParameters<typeof CodexLiveTransport>[0]): LiveTransportLike;
+	/** Test seam: builds the realtime transport; defaults to LiveTransport. */
+	createTransport?(options: ConstructorParameters<typeof LiveTransport>[0]): LiveTransportLike;
 	/** Test seam: builds the microphone recorder; defaults to the shared native capture. */
 	createRecorder?(
 		sampleRate: number,
@@ -189,15 +214,6 @@ export interface LiveSessionControllerOptions {
 	): LiveRecorderLike;
 	/** Caller-owned WebRTC audio; no host microphone or speaker is opened. */
 	sdpOffer?: string;
-}
-
-function joinDelegationContent(
-	content: Extract<LiveServerEvent, { type: "delegation.created" }>["item"]["content"],
-): string {
-	return content
-		.map(item => item.text)
-		.join("\n")
-		.trim();
 }
 
 function clampLevel(level: number): number {
@@ -262,6 +278,14 @@ export class LiveSessionController {
 	readonly #ircRelayTransform: (message: CustomMessage, body: string) => string | undefined;
 	readonly #ircRelayAllowed: (message: CustomMessage) => boolean;
 	readonly #includeVoiceNote: () => boolean;
+	readonly #dictationRecording: () => boolean;
+	/** The live user turn that began while composer dictation recorded; latched through its final. */
+	#dictationTurnOpen = false;
+	/** The latest operator speech was dictation-owned: a handoff it prompts must not carry its paraphrase. */
+	#latestSpeechDictated = false;
+	readonly #handoffTranscript = new LiveHandoffTranscript();
+	readonly #codexInstructions: string | undefined;
+	#transcriptFlush: Promise<void> | undefined;
 	readonly #delegationDelivery: () => LiveDelegationDelivery;
 	readonly #serverDelegationIds = new Set<string>();
 	readonly #delegationAliases = new Map<string, string>();
@@ -287,12 +311,15 @@ export class LiveSessionController {
 	#suppressedResponse = false;
 	readonly #sdpOffer: string | undefined;
 
-	readonly #createTransport: (options: ConstructorParameters<typeof CodexLiveTransport>[0]) => LiveTransportLike;
+	readonly #createTransport: (options: ConstructorParameters<typeof LiveTransport>[0]) => LiveTransportLike;
 	readonly #createRecorder: (
 		sampleRate: number,
 		callback: (error: Error | null, samples: Float32Array) => void,
 	) => LiveRecorderLike;
 	#transport: LiveTransportLike | undefined;
+	/** The custom server set by `live.endpoint`, resolved at start; unset uses automatic routing. */
+	#endpoint: LiveEndpoint | undefined;
+	readonly #transportAbort = new AbortController();
 	#recorder: LiveRecorderLike | undefined;
 	#unsubscribeSession: (() => void) | undefined;
 	#sendChain: Promise<void> = Promise.resolve();
@@ -348,8 +375,14 @@ export class LiveSessionController {
 	/** The voice agent is mid-response (between its first output and its turn.done). */
 	#responding = false;
 	#pendingOperatorText: Array<{ message: LiveClientMessage; sent: (delivered: boolean) => void }> = [];
-	/** See {@link expectOperatorTurn}. */
+	/** The current main-agent turn came from an operator message sent with the destination `both`. */
 	#operatorTurnPending = false;
+	/** Reserved entry ids of operator messages sent with the destination `both`, until consumed. */
+	readonly #audibleOperatorEntries = new Set<string>();
+	/** An operator message (typed, RPC, queued) started the current main-agent turn without a handoff. */
+	#silentOperatorTurn = false;
+	/** The run delivered its answer at a pause; the next operator message starts a new route. */
+	#answeredAtPause = false;
 	#userLedgerTurn = 0;
 	readonly #seenDelegationIds = new Set<string>();
 	#pendingDelegation:
@@ -362,6 +395,7 @@ export class LiveSessionController {
 				dispatchEnabled: boolean;
 				dispatching: boolean;
 				voiceText: string;
+				transcriptThrough?: number;
 		  }
 		| undefined;
 	#pendingDelivery: CustomMessageDelivery | undefined;
@@ -415,6 +449,8 @@ export class LiveSessionController {
 		this.#ircRelayTransform = options.ircRelayTransform ?? ((_, body) => body);
 		this.#ircRelayAllowed = options.ircRelayAllowed ?? (() => true);
 		this.#includeVoiceNote = options.includeVoiceNote ?? (() => true);
+		this.#dictationRecording = options.dictationRecording ?? (() => false);
+		this.#codexInstructions = options.codexInstructions;
 		this.#delegationDelivery = options.delegationDelivery ?? (() => "steer");
 		this.#relayGates = options.relayGates ?? (() => ({ reasoning: true, progress: true, finalAnswers: true }));
 		this.#delegationKeywords = options.delegationKeywords ?? (() => ({ suppress: "", force: "" }));
@@ -433,7 +469,7 @@ export class LiveSessionController {
 			typeof thinkingFlushMs === "number" && Number.isFinite(thinkingFlushMs) && thinkingFlushMs >= 0
 				? thinkingFlushMs
 				: DEFAULT_THINKING_FLUSH_MS;
-		this.#createTransport = options.createTransport ?? (transportOptions => new CodexLiveTransport(transportOptions));
+		this.#createTransport = options.createTransport ?? (transportOptions => new LiveTransport(transportOptions));
 		this.#createRecorder = options.createRecorder ?? sharedAudioCapture;
 		this.#sdpOffer = options.sdpOffer;
 	}
@@ -482,19 +518,32 @@ export class LiveSessionController {
 		}
 
 		try {
+			this.#endpoint = await resolveLiveEndpoint(this.#session.settings);
+			if (this.#stopped) {
+				throw this.#failure ?? new Error("The live session stopped while starting.");
+			}
+			this.#assertProviderAllowed();
 			const user = currentUser();
-			const instructions = renderPromptAsset(
-				"live/session-instructions.md",
-				sessionInstructionsTemplate,
-				{
-					personaInstructions: prompt.render(
-						await resolveLiveInstructions(undefined, this.#session.sessionManager.getCwd()),
-						user,
-					),
-				},
-				{ cwd: this.#session.sessionManager.getCwd() },
+			const userContext = { ...user, user_first_name: user.firstName };
+			const cwd = this.#session.sessionManager.getCwd();
+			const instructions =
+				this.#codexInstructions !== undefined
+					? prompt.render(this.#codexInstructions, userContext)
+					: renderPromptAsset(
+							"live/session-instructions.md",
+							sessionInstructionsTemplate,
+							{
+								personaInstructions: prompt.render(
+									await resolveLiveInstructions(this.#session.settings, cwd),
+									userContext,
+								),
+							},
+							{ cwd },
+						);
+			const historySettings = await resolveLiveIngestSettings(
+				this.#session.settings,
+				this.#codexInstructions !== undefined,
 			);
-			const historySettings = await resolveLiveIngestSettings();
 			const history = historySettings.seedHistory
 				? buildLiveHistorySeed(
 						this.#session.messages,
@@ -504,14 +553,19 @@ export class LiveSessionController {
 				: [];
 			const transport = this.#createTransport({
 				authStorage: this.#session.modelRegistry.authStorage,
+				endpoint: this.#endpoint,
+				modelRegistry: this.#session.modelRegistry,
+				canUseProvider: provider => this.#canUseProvider(provider),
 				sessionId: this.#session.sessionId,
 				instructions,
 				voice: this.#voice,
 				model: this.#model,
 				sdpOffer: this.#sdpOffer,
+				signal: this.#transportAbort.signal,
 				callbacks: {
 					onEvent: event => this.#guardEvent(() => this.#handleLiveEvent(event)),
 					onOutputLevel: level => this.#guardEvent(() => this.#handleOutputLevel(level)),
+					onDeliveryNotice: notice => this.#guardEvent(() => this.#handleDeliveryNotice(notice)),
 				},
 			});
 			// Stop may have finished while persona/settings loaded, before it could own this transport.
@@ -525,6 +579,7 @@ export class LiveSessionController {
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped while connecting.");
 			}
+			this.#assertProviderAllowed();
 			// Seed before queued operator input or microphone capture can begin a live turn.
 			for (const chunk of history) {
 				if (!(await this.#queueSend(buildSessionContextAppend(chunk, "commentary")))) {
@@ -600,6 +655,7 @@ export class LiveSessionController {
 		// that case retire its speech from the composer now, while the caller still listens.
 		const pending = this.#pendingDelegation;
 		if (pending?.dispatching && this.#pendingDelivery && !this.#pendingDelivery.cancel()) {
+			if (pending.transcriptThrough !== undefined) this.#handoffTranscript.accept(pending.transcriptThrough);
 			const turns = this.#deleteTurns(turn => turn.claim === pending.generation);
 			this.#acceptSpeech(
 				turns
@@ -615,6 +671,12 @@ export class LiveSessionController {
 		this.#pendingDelegation = undefined;
 		this.#pendingDelivery = undefined;
 		this.#stopped = true;
+		if (
+			this.#phase === "connecting" ||
+			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
+		) {
+			this.#transportAbort.abort();
+		}
 		clearTimeout(this.#voiceFloorTimer);
 		this.#voiceFloorTimer = undefined;
 		clearTimeout(this.#transcriptKeywordTimer);
@@ -655,17 +717,28 @@ export class LiveSessionController {
 		}
 		this.#recordAudioDropSummary();
 		await this.#transcriptLogChain;
+		await this.#transcriptFlush;
+		await this.#flushHandoffTranscript(true);
 
+		// Pending sends and session.close must not wait out a sideband reconnection.
+		this.#transport?.stopRecovery?.();
 		await this.#sendChain;
 		const transport = this.#transport;
 		this.#transport = undefined;
 		if (transport) {
 			try {
-				await transport.send(buildSessionClose());
+				if (
+					!this.#transportAbort.signal.aborted &&
+					(!cfgOffline.get(this.#session.settings) || this.#session.model?.provider === "openai-codex")
+				) {
+					await transport.send(buildSessionClose());
+				}
 			} catch (cause) {
-				cleanupError ??= toError(cause);
+				// A graceful close is best-effort: with no channel left, closing the transport ends the call.
+				logger.debug("Live session.close was not sent", { error: toError(cause).message });
 			}
 			try {
+				this.#transportAbort.abort();
 				await transport.close();
 			} catch (cause) {
 				cleanupError ??= toError(cause);
@@ -687,6 +760,11 @@ export class LiveSessionController {
 
 	#handleLiveEvent(event: LiveServerEvent, serverCreated = true): void {
 		if (event.type === "delegation.created" && serverCreated) this.#serverDelegationIds.add(event.item.id);
+		// A handoff prompted by dictated speech carries only earlier pending turns: the voice model's
+		// paraphrase of the dictated words never rides along as a note, held or not.
+		if (event.type === "delegation.created" && this.#latestSpeechDictated && event.item.content.length) {
+			event = { ...event, item: { ...event.item, content: [] } };
+		}
 		const assistantOutput =
 			event.type === "output_transcript.added" ||
 			event.type === "output_audio.delta" ||
@@ -710,21 +788,26 @@ export class LiveSessionController {
 				break;
 			case "input_transcript.added":
 				this.#recordLiveTranscript("user", event.item.text, false);
+				this.#handoffTranscript.delta("user", event.item.text);
 				this.#ingestUserTurn(event.item.text, false);
 				this.#addTranscript("user", event.item.text);
 				break;
 			case "output_transcript.added":
+				this.#handoffTranscript.delta("assistant", event.item.text);
 				this.#noteResponseStart();
 				this.#addTranscript("assistant", event.item.text);
 				break;
 			case "turn.done":
 				this.#recordLiveTranscript(event.turn.role, event.turn.transcript, true);
+				// User turns settle into the handoff transcript once routing knows their final text.
 				if (event.turn.role === "user") this.#ingestUserTurn(event.turn.transcript, true);
 				else {
+					this.#handoffTranscript.assistantDone(event.turn.transcript);
 					this.#noteResponseStart();
 					this.#retireAnsweredTurns();
 				}
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
+				void this.#flushHandoffTranscript(false);
 				break;
 			case "delegation.created":
 				// This response hands the operator's words off rather than answering them.
@@ -735,6 +818,41 @@ export class LiveSessionController {
 				this.#reportFailure(new Error(event.message));
 				break;
 		}
+	}
+
+	/**
+	 * Show a delivery change. After a gap the voice model is told too: a delegation it made in that
+	 * window may never have reached the agent.
+	 */
+	#handleDeliveryNotice(notice: LiveDeliveryNotice): void {
+		try {
+			this.#callbacks.onDeliveryNotice?.(notice);
+		} catch {}
+		if (notice.kind !== "gap") return;
+		const text = renderPromptAsset(
+			"live/event-gap.md",
+			eventGapTemplate,
+			{},
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		);
+		void this.#sendBestEffort(buildSessionContextAppend(text));
+	}
+
+	/** Send in order with other sends, reporting failure instead of ending the call. */
+	#sendBestEffort(message: LiveClientMessage): Promise<boolean> {
+		const transport = this.#transport;
+		if (!transport || this.#stopped) return Promise.resolve(false);
+		const sent = this.#sendChain
+			.then(() => transport.send(message))
+			.then(
+				() => true,
+				cause => {
+					logger.warn("Live best-effort send failed", { error: toError(cause).message });
+					return false;
+				},
+			);
+		this.#sendChain = sent.then(() => {});
+		return sent;
 	}
 
 	/**
@@ -773,7 +891,7 @@ export class LiveSessionController {
 			latest.forcedDelegationId = event.item.id;
 		}
 
-		const voiceText = joinDelegationContent(event.item.content);
+		const voiceText = event.item.content.map(part => part.text).join("");
 		// A claimed turn belongs to an earlier handoff; it cannot authorize superseding it.
 		const newOperatorWork =
 			this.#turnsWhere(turn => this.#mayDelegateTurn(turn) && turn.claim === undefined).length > 0;
@@ -792,6 +910,9 @@ export class LiveSessionController {
 			// agent turn and must never be folded into this handoff. The old
 			// continuation stops at the generation check, so retire their speech
 			// from the composer here.
+			if (previousPending?.transcriptThrough !== undefined) {
+				this.#handoffTranscript.accept(previousPending.transcriptThrough);
+			}
 			const accepted = this.#deleteTurns(turn => turn.claim === previousGeneration);
 			this.#acceptSpeech(
 				accepted
@@ -854,7 +975,33 @@ export class LiveSessionController {
 		await this.#dispatchPendingDelegation(generation);
 	}
 
+	#flushHandoffTranscript(tail: boolean): Promise<void> | undefined {
+		const transcript = this.#handoffTranscript;
+		if (this.#transcriptFlush || (!tail && (this.#stopped || this.#pendingDelegation))) return;
+		const entries = tail ? transcript.tail() : transcript.completed();
+		if (!entries.length) return;
+		const delivery = this.#session.sendCustomMessageWithReceipt(
+			{
+				customType: "live-transcript-context",
+				content: transcript.formatContext(entries, tail),
+				display: false,
+				attribution: "agent",
+			},
+			{ deliverAs: "nextTurn", triggerTurn: false },
+		);
+		void delivery.completed.catch(() => {});
+		const flush = delivery.accepted
+			.then(() => transcript.flushed(entries))
+			.catch(cause => logger.warn("Live transcript context delivery failed", { error: String(cause) }))
+			.finally(() => {
+				this.#transcriptFlush = undefined;
+			});
+		this.#transcriptFlush = flush;
+		return flush;
+	}
+
 	async #dispatchPendingDelegation(generation: number): Promise<void> {
+		if (this.#transcriptFlush) await this.#transcriptFlush;
 		const pending = this.#pendingDelegation;
 		if (!pending || pending.generation !== generation || !pending.dispatchEnabled || pending.dispatching) {
 			return;
@@ -870,12 +1017,19 @@ export class LiveSessionController {
 			.trim();
 		if (!merged) return;
 		pending.dispatching = true;
-		const { content, details } = buildLiveDelegationMessage(merged, pending.voiceText, this.#includeVoiceNote());
+		// The operator's claimed words are canonical; the voice model's text is only its note.
+		const transcript = this.#handoffTranscript.snapshot(
+			merged,
+			!pending.forced && this.#includeVoiceNote() ? pending.voiceText : "",
+		);
+		pending.transcriptThrough = transcript.through;
+		const { details } = buildLiveDelegationMessage(merged, pending.voiceText, false);
+		const handoffContent = transcript.content;
 		if (pending.delivery !== "interrupt") details.delegationId = pending.id;
 		const delivery = this.#session.sendCustomMessageWithReceipt(
 			{
 				customType: LIVE_DELEGATION_MESSAGE_TYPE,
-				content,
+				content: handoffContent,
 				display: true,
 				attribution: "agent",
 				details,
@@ -891,6 +1045,7 @@ export class LiveSessionController {
 		let accepted = false;
 		try {
 			await delivery.accepted;
+			this.#handoffTranscript.accept(transcript.through);
 			accepted = true;
 			if (generation !== this.#delegationGeneration) return;
 			this.#deleteTurns(turn => turn.claim === generation);
@@ -899,6 +1054,7 @@ export class LiveSessionController {
 			if (pending.delivery === "interrupt") {
 				this.#activeDelegationId = this.#delegationAliases.get(pending.id) ?? pending.id;
 				this.#completedResponse = undefined;
+				this.#answeredAtPause = false;
 				this.#coConsumedDelegationIds.length = 0;
 				this.#awaitingDelegatedResponse = false;
 				this.#lastRelayedResponse = undefined;
@@ -988,11 +1144,59 @@ export class LiveSessionController {
 		this.#scheduleTranscriptKeyword();
 	}
 
+	#canUseProvider(provider: LiveProvider): boolean {
+		return !cfgOffline.get(this.#session.settings) || this.#session.model?.provider === provider;
+	}
+
+	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */
+	#assertProviderAllowed(): void {
+		if (this.#endpoint) return;
+		const provider = this.#transport?.provider;
+		const allowed = provider
+			? this.#canUseProvider(provider)
+			: this.#canUseProvider("openai-codex") || this.#canUseProvider(NEOPROXY_PROVIDER_ID);
+		if (allowed) return;
+		throw new Error(
+			provider
+				? `Live audio cannot use ${provider} outside the active session provider in offline mode.`
+				: "Live audio requires an openai-codex or neoproxy session provider, or live.endpoint, in offline mode.",
+		);
+	}
+
 	#handleSessionEvent(event: AgentSessionEvent): void {
+		if (event.type === "model_changed") this.#assertProviderAllowed();
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			// A provider continuation still belongs to the current handoff, not its prior stop.
 			this.#completedResponse = undefined;
 			this.#awaitingDelegatedResponse = false;
+		}
+		if (
+			event.type === "message_start" &&
+			event.message.role === "user" &&
+			!event.message.synthetic &&
+			event.message.attribution !== "agent"
+		) {
+			// The session consumed an operator message: tell the voice agent once, at the point it is
+			// real (never on queue admission or for a prompt that was rejected before running).
+			const content = event.message.content;
+			const text = (
+				typeof content === "string"
+					? content
+					: content
+							.filter(part => part.type === "text")
+							.map(part => part.text)
+							.join("\n")
+			).trim();
+			this.#settlePriorRoute();
+			if (text) void this.sendOperatorText(text, "both");
+			const entryId = getMessageEntryId(event.message);
+			const audible = entryId !== undefined && this.#audibleOperatorEntries.delete(entryId);
+			if (!this.#activeDelegationId) {
+				// Messages consumed into one answer share its route: any `both` among them makes it
+				// spoken. Settlement (closeDelegation) clears both flags for the next answer.
+				this.#operatorTurnPending ||= audible;
+				this.#silentOperatorTurn = !this.#operatorTurnPending;
+			}
 		}
 		if (
 			event.type === "message_start" &&
@@ -1003,10 +1207,7 @@ export class LiveSessionController {
 			if (details?.delegationId) {
 				// Queue membership cannot predict whether steering or follow-up runs next.
 				// Retire the preceding answer only when this handoff actually takes over.
-				if (this.#completedResponse) {
-					this.#appendFinalResponse([this.#completedResponse], { closeDelegation: true });
-					this.#completedResponse = undefined;
-				}
+				this.#settlePriorRoute();
 				if (this.#awaitingDelegatedResponse && this.#activeDelegationId) {
 					if (!this.#coConsumedDelegationIds.includes(this.#activeDelegationId)) {
 						this.#coConsumedDelegationIds.push(this.#activeDelegationId);
@@ -1041,7 +1242,7 @@ export class LiveSessionController {
 			this.#completedResponse = event.message.stopReason === "stop" ? event.message : undefined;
 			return;
 		}
-		if (event.type !== "agent_end") return;
+		if (event.type !== "agent_end" && event.type !== "agent_pause") return;
 		// Expected obsolete settle from a live-handoff abort: agent-core emits a
 		// fresh empty assistant message with stopReason "aborted" for a deliberate
 		// abort. Consume the token and ignore the settle entirely — relaying would
@@ -1056,10 +1257,28 @@ export class LiveSessionController {
 				return;
 			}
 		}
-		const { relay, closeDelegation } = classifyRelaySettle(event);
+		const { relay, closeDelegation } = classifyRelaySettle(
+			event.type === "agent_pause" ? { isTerminal: false, hasFinalResponse: event.hasFinalResponse } : {},
+		);
 		if (!relay) return;
 		this.#appendFinalResponse(event.messages, { closeDelegation });
+		this.#answeredAtPause = !closeDelegation;
 		this.#completedResponse = undefined;
+	}
+
+	/**
+	 * New input (operator message or handoff) is taking over the run. A queued answer of the previous
+	 * route settles under that route first (no agent_end separates them); a route whose answer was
+	 * already delivered at a pause, spoken or gated, ends without replay.
+	 */
+	#settlePriorRoute(): void {
+		if (this.#completedResponse) {
+			this.#appendFinalResponse([this.#completedResponse], { closeDelegation: true });
+			this.#completedResponse = undefined;
+		} else if (this.#answeredAtPause) {
+			this.#appendFinalResponse([], { closeDelegation: true });
+		}
+		this.#answeredAtPause = false;
 	}
 
 	#appendProgress(message: AssistantMessage): void {
@@ -1091,15 +1310,23 @@ export class LiveSessionController {
 		const released = this.#releasedReplyTurns;
 		this.#releasedReplyTurns = undefined;
 		if (this.#answeredTurns || fromContext) return;
+		// Only speech addressed to Iris is hers to answer; a backchannel or reply to anything
+		// else must not swallow the operator's pending words before the next handoff.
 		this.#answeredTurns =
 			released ??
-			this.#turnsWhere(turn => turn.final && !turn.blocked && turn.claim === undefined).map(turn => turn.turn);
+			this.#turnsWhere(
+				turn =>
+					turn.final &&
+					!turn.blocked &&
+					turn.claim === undefined &&
+					this.#isDirectAddress(turn.routingText ?? turn.text),
+			).map(turn => turn.turn);
 	}
 
-	/** A main-agent turn the operator started from the composer with the destination `both`:
-	 *  its final answer goes to the voice agent like a delegated one. */
-	expectOperatorTurn(): void {
-		if (!this.#stopped) this.#operatorTurnPending = true;
+	/** The operator sent the message reserved as `entryId` with the destination `both`: once the
+	 *  session consumes it, its final answer goes to the voice agent like a delegated one. */
+	expectOperatorTurn(entryId: string): void {
+		if (!this.#stopped) this.#audibleOperatorEntries.add(entryId);
 	}
 
 	#appendFinalResponse(messages: readonly AgentMessage[], options: { closeDelegation: boolean }): void {
@@ -1107,6 +1334,7 @@ export class LiveSessionController {
 		if (!delegationId) {
 			if (this.#operatorTurnPending || this.#hasConsumedVoiceNote())
 				this.#relayOperatorTurnResult(messages, options);
+			else if (this.#silentOperatorTurn) this.#mirrorOperatorTurnResult(messages, options);
 			return;
 		}
 		// A shared operator prompt folded into the delegated turn is answered by this settle.
@@ -1121,12 +1349,7 @@ export class LiveSessionController {
 				const text = this.#extractAssistantText(message).trim();
 				if (!text) continue;
 				this.#lastRelayedResponse = message;
-				const finalContext = renderPromptAsset(
-					"live/agent-final-message.md",
-					agentFinalMessageTemplate,
-					{ message: text },
-					{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-				);
+				const finalContext = this.#renderFinalMessage(text);
 				// The operator asked for this answer: deliver it now. The speakable hold is for
 				// unsolicited context only; holding a final answer delays it until the next handoff.
 				this.#contextSinceResponse = true;
@@ -1148,9 +1371,20 @@ export class LiveSessionController {
 			this.#coConsumedDelegationIds.length = 0;
 			this.#awaitingDelegatedResponse = false;
 			this.#lastRelayedResponse = undefined;
+			this.#silentOperatorTurn = false;
 			this.#retireConsumedVoiceNotes();
 		}
 		this.#refreshAudioPhase();
+	}
+
+	#renderFinalMessage(message: string): string {
+		const codex = this.#codexInstructions !== undefined;
+		return renderPromptAsset(
+			codex ? "live/codex-final-message.md" : "live/agent-final-message.md",
+			codex ? codexFinalMessageTemplate : agentFinalMessageTemplate,
+			{ message },
+			{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+		);
 	}
 
 	/** Relay the final answer of an operator-started turn at session level, labeled per chunk. */
@@ -1161,35 +1395,43 @@ export class LiveSessionController {
 				message && message !== this.#lastRelayedResponse ? this.#extractAssistantText(message).trim() : "";
 			if (text && message) {
 				this.#lastRelayedResponse = message;
-				const labelBytes = Buffer.byteLength(
-					renderPromptAsset(
-						"live/agent-final-message.md",
-						agentFinalMessageTemplate,
-						{ message: "" },
-						{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-					),
-					"utf8",
-				);
+				const labelBytes = Buffer.byteLength(this.#renderFinalMessage(""), "utf8");
 				this.#contextSinceResponse = true;
 				this.refreshTurnGate(false);
 				for (const part of chunkLiveContext(text, CONTEXT_CHUNK_BYTES - labelBytes)) {
-					this.#queueSend(
-						buildSessionContextAppend(
-							renderPromptAsset(
-								"live/agent-final-message.md",
-								agentFinalMessageTemplate,
-								{ message: part },
-								{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
-							),
-						),
-					);
+					this.#queueSend(buildSessionContextAppend(this.#renderFinalMessage(part)));
 				}
 			}
 		}
 		if (options.closeDelegation) {
 			this.#operatorTurnPending = false;
+			this.#silentOperatorTurn = false;
 			this.#lastRelayedResponse = undefined;
 			this.#retireConsumedVoiceNotes();
+		}
+	}
+
+	/** The answer to an operator turn the voice agent did not delegate: silent context, never spoken. */
+	#mirrorOperatorTurnResult(messages: readonly AgentMessage[], options: { closeDelegation: boolean }): void {
+		const message = messages.findLast(candidate => candidate?.role === "assistant");
+		const text = message && message !== this.#lastRelayedResponse ? this.#extractAssistantText(message).trim() : "";
+		if (text && message) {
+			this.#lastRelayedResponse = message;
+			const render = (part: string) =>
+				renderPromptAsset(
+					"live/operator-turn-answer.md",
+					operatorTurnAnswerTemplate,
+					{ message: part },
+					{ cwd: this.#session.sessionManager.getCwd(), kind: "notice" },
+				);
+			const labelBytes = Buffer.byteLength(render(""), "utf8");
+			for (const part of chunkLiveContext(text, CONTEXT_CHUNK_BYTES - labelBytes)) {
+				this.#queueSend(buildSessionContextAppend(render(part), "commentary"));
+			}
+		}
+		if (options.closeDelegation) {
+			this.#silentOperatorTurn = false;
+			this.#lastRelayedResponse = undefined;
 		}
 	}
 
@@ -1271,6 +1513,8 @@ export class LiveSessionController {
 		if (last && !last.final && !this.#userTurns.has(last.turn)) this.#retiredPartialTurn = last.turn;
 		this.#answeredTurns = undefined;
 		this.#releasedReplyTurns = undefined;
+		// The submitted (possibly edited) composer supersedes every transcript line heard so far.
+		this.#handoffTranscript.retireAll();
 		return true;
 	}
 
@@ -1393,6 +1637,7 @@ export class LiveSessionController {
 		const answered = this.#answeredTurns;
 		this.#answeredTurns = undefined;
 		if (!answered?.length) return;
+		// Classified at response start: released turns, or speech addressed to Iris.
 		const turns = this.#deleteTurns(turn => turn.claim === undefined && answered.includes(turn.turn));
 		const text = turns
 			.map(turn => turn.text)
@@ -1596,10 +1841,17 @@ export class LiveSessionController {
 		} else if (delegation && this.#turnsWhere(turn => !turn.blocked && turn.claim === undefined).length > 0) {
 			void this.#handleDelegation(delegation.event).catch(cause => this.#reportFailure(toError(cause)));
 		} else if (this.#suppressedResponse) {
-			const turns = this.#turnsWhere(turn => turn.final && !turn.blocked && turn.claim === undefined);
+			// Only speech addressed to Iris is hers to answer; other pending speech waits for a handoff.
+			const turns = this.#turnsWhere(
+				turn =>
+					turn.final &&
+					!turn.blocked &&
+					turn.claim === undefined &&
+					this.#isDirectAddress(turn.routingText ?? turn.text),
+			);
 			this.#suppressedResponse = false;
 			if (turns.length) {
-				this.#answeredTurns = turns.filter(turn => !turn.blocked).map(turn => turn.turn);
+				this.#answeredTurns = turns.map(turn => turn.turn);
 				void this.sendOperatorText(turns.map(turn => turn.text).join("\n\n"), "voice");
 			}
 		}
@@ -1736,6 +1988,12 @@ export class LiveSessionController {
 
 	#handleMicrophoneAudio(samples: Float32Array): void {
 		if (this.#stopped || !this.#transport) return;
+		try {
+			this.#assertProviderAllowed();
+		} catch (cause) {
+			this.#reportFailure(toError(cause));
+			return;
+		}
 		if (this.#muted) return;
 		this.#inputLevel = microphoneLevel(samples);
 		this.#emitLevels();
@@ -1829,14 +2087,31 @@ export class LiveSessionController {
 		const normalized = text.trim();
 		const retired = this.#retiredPartialTurn;
 		if (retired !== undefined) {
-			if (final) this.#retiredPartialTurn = undefined;
+			if (final) {
+				this.#retiredPartialTurn = undefined;
+				this.#handoffTranscript.userDiscard();
+			}
 			this.#emitUserSpeech({ role: "user", turn: retired, text: normalized, final });
 			return;
 		}
+		// Composer dictation owns the words spoken while it records: they land once, through the
+		// dictation, and never reach the composer, a handoff or the main agent's transcript. Iris
+		// still hears them. Earlier pending speech is untouched.
+		const startsTurn = !this.#tailTurn() || this.#tailTurn()!.final;
+		if (this.#dictationTurnOpen || (normalized && startsTurn && this.#dictationRecording())) {
+			this.#dictationTurnOpen = !final;
+			this.#latestSpeechDictated = true;
+			if (final) this.#handoffTranscript.userDiscard();
+			return;
+		}
+		if (normalized) this.#latestSpeechDictated = false;
 		let current = this.#tailTurn();
 		if (!normalized) {
 			// An empty authoritative final retracts the partial it closes.
-			if (final && current && !current.final) this.#retractPartialTurn(current);
+			if (final) {
+				this.#handoffTranscript.userDiscard();
+				if (current && !current.final) this.#retractPartialTurn(current);
+			}
 			return;
 		}
 		if (!current || current.final) {
@@ -1860,6 +2135,9 @@ export class LiveSessionController {
 				current.text = block.text;
 				current.blocked = true;
 			}
+			// Blocked speech stays with Iris; only routed final text reaches the main agent's transcript.
+			if (current.blocked) this.#handoffTranscript.userDiscard();
+			else this.#handoffTranscript.userFinal(current.text);
 		}
 		this.#emitUserSpeech({ role: "user", turn: current.turn, text: current.text, final: current.final });
 		this.noteComposerActivity();
@@ -2089,7 +2367,7 @@ export class LiveSessionController {
 	async #appendTranscriptLine(line: string): Promise<void> {
 		if (this.#transcriptLogPath === null) return;
 		if (this.#transcriptLogPath === undefined) {
-			const allocated = await this.#session.sessionManager.allocateArtifactPath("live-transcript");
+			const allocated = await this.#session.sessionManager.allocateArtifactPath();
 			if (allocated.path) {
 				this.#transcriptLogPath = allocated.path;
 				logger.info("Live transcript artifact allocated", { id: allocated.id, path: allocated.path });
@@ -2111,12 +2389,15 @@ export class LiveSessionController {
 		if (!transport || this.#stopped) return Promise.resolve(false);
 		const sent = this.#sendChain.then(async () => {
 			if (this.#stopped) return false;
+			this.#assertProviderAllowed();
 			await transport.send(message);
 			return true;
 		});
 		this.#sendChain = sent.then(
 			() => {},
-			cause => this.#reportFailure(toError(cause)),
+			cause => {
+				if (!this.#stopped) this.#reportFailure(toError(cause));
+			},
 		);
 		return sent.catch(() => false);
 	}

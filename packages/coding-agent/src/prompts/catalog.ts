@@ -10,6 +10,8 @@ import asset0 from "./advisor/active-repo-watchdog.md" with { type: "text" };
 import asset1 from "./advisor/advise-tool.md" with { type: "text" };
 import asset2 from "./advisor/boundary-guidance.md" with { type: "text" };
 import asset3 from "./advisor/context-files.md" with { type: "text" };
+import advisorGenerationRequest from "./advisor/generate-request.md" with { type: "text" };
+import advisorGenerationSystem from "./advisor/generate-system.md" with { type: "text" };
 import asset4 from "./advisor/memory-context.md" with { type: "text" };
 import asset5 from "./advisor/system.md" with { type: "text" };
 import asset6 from "../../../agent/src/prompts/dsml-tool-call-leak.md" with { type: "text" };
@@ -129,7 +131,6 @@ import asset121 from "../if-bench/prompts/cat-directive.md" with { type: "text" 
 import asset122 from "../if-bench/prompts/system.md" with { type: "text" };
 import asset123 from "../if-bench/prompts/turn.md" with { type: "text" };
 import asset124 from "./internal-urls/agent.md" with { type: "text" };
-import asset125 from "./internal-urls/artifact.md" with { type: "text" };
 import asset126 from "./internal-urls/cfg.md" with { type: "text" };
 import asset127 from "./internal-urls/compaction.md" with { type: "text" };
 import internalEnvironment from "./internal-urls/env.md" with { type: "text" };
@@ -170,6 +171,8 @@ import asset160 from "../live/prompts/subagent-importance.md" with { type: "text
 import asset161 from "../live/prompts/voice-agent-note.md" with { type: "text" };
 import livePersonaGenerationSystem from "../live/prompts/generate-persona.md" with { type: "text" };
 import livePersonaGenerationUser from "../live/prompts/generate-persona-user.md" with { type: "text" };
+import personalityGenerationSystem from "../neopi/prompts/generate-personality.md" with { type: "text" };
+import sessionPersonaGenerationSystem from "../neopi/prompts/generate-session-persona.md" with { type: "text" };
 import livePrimaryHistory from "../live/prompts/primary-history.md" with { type: "text" };
 import liveOperatorSubmittedMessage from "../live/prompts/operator-submitted-message.md" with { type: "text" };
 import liveSessionInstructions from "../live/prompts/session-instructions.md" with { type: "text" };
@@ -349,7 +352,6 @@ import asset335 from "./tools/github.md" with { type: "text" };
 import asset336 from "./tools/glob.md" with { type: "text" };
 import asset337 from "./tools/goal.md" with { type: "text" };
 import asset338 from "./tools/grep.md" with { type: "text" };
-import asset339 from "./tools/ida.md" with { type: "text" };
 import asset340 from "./tools/image-attachment-describe-system.md" with { type: "text" };
 import asset341 from "./tools/image-attachment-describe.md" with { type: "text" };
 import asset342 from "./tools/image-gen.md" with { type: "text" };
@@ -400,10 +402,47 @@ import asset386 from "../work-contracts/tool.md" with { type: "text" };
 import asset387 from "./system/chillax-notice.md" with { type: "text" };
 import asset388 from "./system/skill-notice.md" with { type: "text" };
 import asset389 from "./tools/wait-idle.md" with { type: "text" };
+import ircGroupAdded from "./system/irc-group-added.md" with { type: "text" };
+import ircGroupMessage from "./system/irc-group-message.md" with { type: "text" };
+import ircGroupReminder from "./system/irc-group-reminder.md" with { type: "text" };
+import ircTool from "./tools/irc.md" with { type: "text" };
 import chroniclerStatusNotice from "./chronicler/status-notice.md" with { type: "text" };
+import chroniclerNoteTool from "./chronicler/note-tool.md" with { type: "text" };
+import chroniclerNoteMessage from "./chronicler/note-message.md" with { type: "text" };
+import chroniclerStartupConsent from "./chronicler/startup-consent.md" with { type: "text" };
 
 /** Static embeds are the release source; agents remain inspectable without changing discovery. */
 export const promptAssets: readonly PromptAsset[] = [
+	{
+		id: "chronicler/note-tool.md",
+		relPath: "chronicler/note-tool.md",
+		bundled: chroniclerNoteTool,
+		scope: "feature:chronicler/note-tool",
+		group: "core",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/chronicler/note-tool.ts"],
+	},
+	{
+		id: "chronicler/note-message.md",
+		relPath: "chronicler/note-message.md",
+		bundled: chroniclerNoteMessage,
+		scope: "feature:chronicler/note-message",
+		group: "core",
+		keys: [{ path: "note", type: "string", required: true, resolution: "session-dependent" }],
+		fixture: { note: "I will honor that recording limit." },
+		consumerHints: ["packages/coding-agent/src/chronicler/note-tool.ts"],
+	},
+	{
+		id: "chronicler/startup-consent.md",
+		relPath: "chronicler/startup-consent.md",
+		bundled: chroniclerStartupConsent,
+		scope: "feature:chronicler/startup-consent",
+		group: "core",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/session/agent-session.ts"],
+	},
 	{
 		id: "chronicler/status-notice.md",
 		relPath: "chronicler/status-notice.md",
@@ -504,6 +543,33 @@ export const promptAssets: readonly PromptAsset[] = [
 			"packages/coding-agent/src/prompts/advisor/context-files.md",
 			"packages/coding-agent/src/advisor/watchdog.ts",
 		],
+	},
+	{
+		id: "advisor/generate-request.md",
+		relPath: "advisor/generate-request.md",
+		bundled: advisorGenerationRequest,
+		scope: "feature:advisor/generate-request",
+		group: "feature",
+		keys: [
+			{ path: "bases", type: "string", resolution: "session-dependent" },
+			{ path: "comment", type: "string", resolution: "session-dependent" },
+			{ path: "definition", type: "string", resolution: "session-dependent" },
+		],
+		fixture: { bases: '[{"name":"Example advisor"}]', comment: "Review only data-loss risks.", definition: "{}" },
+		consumerHints: ["packages/coding-agent/src/advisor/generate.ts"],
+	},
+	{
+		id: "advisor/generate-system.md",
+		relPath: "advisor/generate-system.md",
+		bundled: advisorGenerationSystem,
+		scope: "feature:advisor/generate-system",
+		group: "feature",
+		keys: [
+			{ path: "schema", type: "string", resolution: "session-dependent" },
+			{ path: "tools", type: "string[]", resolution: "session-dependent" },
+		],
+		fixture: { schema: '{"type":"object"}', tools: ["read"] },
+		consumerHints: ["packages/coding-agent/src/advisor/generate.ts"],
 	},
 	{
 		id: "advisor/memory-context.md",
@@ -1240,6 +1306,15 @@ export const promptAssets: readonly PromptAsset[] = [
 					{ path: "text", type: "string" },
 				],
 			},
+			{
+				path: "recordingLimits",
+				type: "object",
+				resolution: "session-dependent",
+				children: [
+					{ path: "sources", type: "string[]" },
+					{ path: "text", type: "string" },
+				],
+			},
 			{ path: "delta", type: "string", required: true, resolution: "session-dependent" },
 		],
 		fixture: {
@@ -1249,6 +1324,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			beats: [{ id: "example-1", title: "Example title", kind: "Example kind", eventTime: "Example eventTime" }],
 			omitted: "Example omitted",
 			carry: [{ sources: "Example sources", text: "Example text" }],
+			recordingLimits: { sources: ["directive-1"], text: "Exclude the participant's private topic." },
 			delta: "Example delta",
 		},
 		consumerHints: [
@@ -2866,24 +2942,14 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset124,
 		scope: "feature:internal-urls/agent",
 		group: "core",
-		keys: [{ path: "subagent", type: "boolean", required: false, resolution: "session-dependent" }],
-		fixture: { subagent: true },
+		keys: [
+			{ path: "subagent", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "crossInstanceAgents", type: "boolean", required: false, resolution: "session-dependent" },
+		],
+		fixture: { subagent: true, crossInstanceAgents: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/internal-urls/agent.md",
 			"packages/coding-agent/src/internal-urls/agent-protocol.ts",
-		],
-	},
-	{
-		id: "internal-urls/artifact.md",
-		relPath: "internal-urls/artifact.md",
-		bundled: asset125,
-		scope: "feature:internal-urls/artifact",
-		group: "core",
-		keys: [],
-		fixture: {},
-		consumerHints: [
-			"packages/coding-agent/src/prompts/internal-urls/artifact.md",
-			"packages/coding-agent/src/internal-urls/artifact-protocol.ts",
 		],
 	},
 	{
@@ -4706,6 +4772,26 @@ export const promptAssets: readonly PromptAsset[] = [
 		consumerHints: ["packages/coding-agent/src/prompts/moa/verdict.md", "packages/coding-agent/src/moa/envelopes.ts"],
 	},
 	{
+		id: "neopi/generate-personality.md",
+		relPath: "neopi/generate-personality.md",
+		bundled: personalityGenerationSystem,
+		scope: "feature:neopi/generate-personality",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/live/persona-generation.ts"],
+	},
+	{
+		id: "neopi/generate-session-persona.md",
+		relPath: "neopi/generate-session-persona.md",
+		bundled: sessionPersonaGenerationSystem,
+		scope: "feature:neopi/generate-session-persona",
+		group: "feature",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/live/persona-generation.ts"],
+	},
+	{
 		id: "npi-update.md",
 		relPath: "npi-update.md",
 		bundled: asset185,
@@ -5096,6 +5182,7 @@ export const promptAssets: readonly PromptAsset[] = [
 				children: [
 					{ path: "name", type: "string" },
 					{ path: "description", type: "string" },
+					{ path: "readOnly", type: "boolean" },
 				],
 			},
 			{
@@ -5108,11 +5195,52 @@ export const promptAssets: readonly PromptAsset[] = [
 					{ path: "scope", type: "string" },
 				],
 			},
+			{
+				path: "agents",
+				type: "array",
+				required: true,
+				resolution: "runtime-only",
+				children: [
+					{ path: "name", type: "string" },
+					{ path: "description", type: "string" },
+					{ path: "source", type: "string" },
+					{ path: "spawns", type: "string" },
+					{ path: "readOnly", type: "boolean" },
+				],
+			},
+			{
+				path: "skills",
+				type: "array",
+				required: true,
+				resolution: "runtime-only",
+				children: [
+					{ path: "name", type: "string" },
+					{ path: "description", type: "string" },
+				],
+			},
+			{
+				path: "roles",
+				type: "array",
+				required: true,
+				resolution: "runtime-only",
+				children: [
+					{ path: "id", type: "string" },
+					{ path: "name", type: "string" },
+					{ path: "description", type: "string" },
+				],
+			},
+			{ path: "maxRecursionDepth", type: "number", required: true, resolution: "runtime-only" },
 		],
 		fixture: {
 			fieldSchema: '{"type":"object","properties":{"name":{"type":"string"}}}',
-			tools: [{ name: "read", description: "Read files" }],
+			tools: [{ name: "read", description: "Read files", readOnly: true }],
 			advisors: [{ name: "reviewer", scope: "project" }],
+			agents: [
+				{ name: "scout", description: "Fast read-only research", source: "bundled", spawns: "", readOnly: true },
+			],
+			skills: [{ name: "tdd", description: "Test-first development" }],
+			roles: [{ id: "smol", name: "Smol", description: "Fast model" }],
+			maxRecursionDepth: 2,
 		},
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/agent-fields-system.md",
@@ -5129,6 +5257,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "target", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "definition", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "comment", type: "string", resolution: "session-dependent" },
+			{ path: "sources", type: "string", resolution: "session-dependent" },
 			{
 				path: "baseDefinitions",
 				type: "array",
@@ -5144,6 +5273,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			definition: '{"name":"reviewer","systemPrompt":"Review changes"}',
 			comment: "Make it more specific",
 			baseDefinitions: [{ name: "base", definition: '{"name":"base","description":"Review code"}' }],
+			sources: '[{"kind":"skill","name":"tdd","content":"Write the failing test first."}]',
 		},
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/agent-fields-user.md",
@@ -5156,8 +5286,11 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset205,
 		scope: "feature:system/agent-telemetry",
 		group: "core",
-		keys: [{ path: "json", type: "string", required: true, resolution: "session-dependent" }],
-		fixture: { json: "{}" },
+		keys: [
+			{ path: "json", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "rewindRequired", type: "boolean", required: false, resolution: "session-dependent" },
+		],
+		fixture: { json: "{}", rewindRequired: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/agent-telemetry.md",
 			"packages/coding-agent/src/session/usage-notices.ts",
@@ -5506,16 +5639,19 @@ export const promptAssets: readonly PromptAsset[] = [
 				children: [
 					{ path: "name", type: "string", required: true, resolution: "session-dependent" },
 					{ path: "summary", type: "string", required: true, resolution: "session-dependent" },
+					{ path: "firstCall", type: "boolean", required: true, resolution: "session-dependent" },
 				],
 			},
 			{ path: "removed", type: "unknown[]", required: true, resolution: "session-dependent" },
 			{ path: "canRead", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "anyFirstCall", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "sections", type: "unknown[]", required: true, resolution: "session-dependent" },
 		],
 		fixture: {
-			added: [{ name: "Example name", summary: "Example summary" }],
+			added: [{ name: "Example name", summary: "Example summary", firstCall: true }],
 			removed: ["example"],
 			canRead: true,
+			anyFirstCall: true,
 			sections: ["example"],
 		},
 		consumerHints: [
@@ -5631,6 +5767,45 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 	},
 	{
+		id: "system/irc-group-added.md",
+		relPath: "system/irc-group-added.md",
+		bundled: ircGroupAdded,
+		scope: "feature:system/irc-groups",
+		group: "core",
+		keys: [
+			{ path: "group", type: "string", required: true, resolution: "runtime-only" },
+			{ path: "verbose", type: "boolean", required: true, resolution: "runtime-only" },
+		],
+		fixture: { group: "council", verbose: true },
+		consumerHints: ["packages/coding-agent/src/irc/bus.ts"],
+	},
+	{
+		id: "system/irc-group-message.md",
+		relPath: "system/irc-group-message.md",
+		bundled: ircGroupMessage,
+		scope: "feature:system/irc-groups",
+		group: "core",
+		keys: [
+			{ path: "group", type: "string", required: true, resolution: "runtime-only" },
+			{ path: "sender", type: "string", required: true, resolution: "runtime-only" },
+		],
+		fixture: { group: "council", sender: "Scout" },
+		consumerHints: ["packages/coding-agent/src/irc/groups.ts"],
+	},
+	{
+		id: "system/irc-group-reminder.md",
+		relPath: "system/irc-group-reminder.md",
+		bundled: ircGroupReminder,
+		scope: "feature:system/irc-groups",
+		group: "core",
+		keys: [
+			{ path: "group", type: "string", required: true, resolution: "runtime-only" },
+			{ path: "minutes", type: "number", required: true, resolution: "runtime-only" },
+		],
+		fixture: { group: "council", minutes: 10 },
+		consumerHints: ["packages/coding-agent/src/irc/groups.ts"],
+	},
+	{
 		id: "system/irc-incoming.md",
 		relPath: "system/irc-incoming.md",
 		bundled: asset234,
@@ -5638,6 +5813,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "from", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "remoteSessionId", type: "string", resolution: "session-dependent" },
+			{ path: "remotePrimary", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "message", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "replyTo", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "interrupting", type: "boolean", required: true, resolution: "session-dependent" },
@@ -5646,6 +5823,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 		fixture: {
 			from: "Example from",
+			remoteSessionId: "Example remote session",
+			remotePrimary: true,
 			message: "Example message",
 			replyTo: "Example replyTo",
 			interrupting: true,
@@ -6187,9 +6366,14 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: describePromptContext({
 			...systemPromptContextFixture,
+			contextOnly: false,
 			activeRepoContext: "Active repository: /workspace",
 		}),
-		fixture: { ...systemPromptContextFixture, activeRepoContext: "Active repository: /workspace" },
+		fixture: {
+			...systemPromptContextFixture,
+			contextOnly: false,
+			activeRepoContext: "Active repository: /workspace",
+		},
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/project-prompt.md",
 			"packages/coding-agent/src/system-prompt.ts",
@@ -6455,8 +6639,9 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "count", type: "number", required: true, resolution: "session-dependent" },
 			{ path: "multiple", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "jobs", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "workPool", type: "boolean", required: true, resolution: "session-dependent" },
 		],
-		fixture: { count: 2, multiple: true, jobs: "Example jobs" },
+		fixture: { count: 2, multiple: true, jobs: "Example jobs", workPool: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/subagent-async-pending.md",
 			"packages/coding-agent/src/task/executor.ts",
@@ -6546,6 +6731,8 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "ircParkedCount", type: "number", required: true, resolution: "session-dependent" },
 			{ path: "ircOmittedCount", type: "number", required: true, resolution: "session-dependent" },
 			{ path: "ircSelfId", type: "string", required: false, resolution: "runtime-only" },
+			{ path: "ircToolEnabled", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "ircWriteEnabled", type: "boolean", required: false, resolution: "session-dependent" },
 		],
 		fixture: {
 			agent: "Example agent",
@@ -6573,6 +6760,8 @@ export const promptAssets: readonly PromptAsset[] = [
 			ircParkedCount: 2,
 			ircOmittedCount: 2,
 			ircSelfId: "example-1",
+			ircToolEnabled: true,
+			ircWriteEnabled: true,
 		},
 		localHelpers: ["jtdToTypeScript", "renderYieldSchema"],
 		consumerHints: [
@@ -7044,6 +7233,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "status", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "lastText", type: "string", required: false, resolution: "session-dependent" },
 			{ path: "empty", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "publishedEmpty", type: "boolean", required: true, resolution: "session-dependent" },
 			{
 				path: "sections",
 				type: "object[]",
@@ -7060,6 +7250,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			status: "Example status",
 			lastText: "Example lastText",
 			empty: true,
+			publishedEmpty: true,
 			sections: [{ labels: "Example labels", data: "Example data" }],
 		},
 		consumerHints: [
@@ -7169,6 +7360,7 @@ export const promptAssets: readonly PromptAsset[] = [
 							{ path: "jobId", type: "string" },
 							{ path: "namedByCommand", type: "boolean" },
 							{ path: "headerLabel", type: "string" },
+							{ path: "request", type: "string" },
 						],
 					},
 					{ path: "jobId", type: "string" },
@@ -7176,6 +7368,7 @@ export const promptAssets: readonly PromptAsset[] = [
 					{ path: "namedByCommand", type: "boolean" },
 					{ path: "headerLabel", type: "string" },
 					{ path: "result", type: "string" },
+					{ path: "request", type: "string" },
 					{ path: "schemaStatus", type: "string" },
 					{ path: "schemaStatusLabel", type: "string" },
 					{ path: "schemaError", type: "string" },
@@ -7192,12 +7385,13 @@ export const promptAssets: readonly PromptAsset[] = [
 			multiple: true,
 			jobs: [
 				{
-					"[0]": { jobId: "example-1" },
+					"[0]": { jobId: "example-1", request: "Example request" },
 					jobId: "example-1",
 					label: "Example label",
 					namedByCommand: true,
 					headerLabel: "Example command identity",
 					result: "Example result",
+					request: "Example request",
 					schemaStatus: "Example schemaStatus",
 					schemaStatusLabel: "Example schemaStatusLabel",
 					schemaError: "Example schemaError",
@@ -7231,8 +7425,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset317,
 		scope: "tool:browser",
 		group: "core",
-		keys: [{ path: "linux", type: "boolean", required: true, resolution: "session-dependent" }],
-		fixture: { linux: true },
+		keys: [{ path: "x11Guidance", type: "string", required: false, resolution: "session-dependent" }],
+		fixture: { x11Guidance: "Example X11 guidance" },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/browser.md",
 			"packages/coding-agent/src/tools/browser/prelude-definition.ts",
@@ -7344,8 +7538,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset323,
 		scope: "tool:computer-screen-locked-capture",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "windows", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { windows: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/computer-screen-locked-capture.md",
 			"packages/coding-agent/src/tools/computer/protocol.ts",
@@ -7360,8 +7554,9 @@ export const promptAssets: readonly PromptAsset[] = [
 		keys: [
 			{ path: "screenLocked", type: "boolean", required: false, resolution: "session-dependent" },
 			{ path: "displayAsleep", type: "boolean", required: false, resolution: "session-dependent" },
+			{ path: "windows", type: "boolean", required: true, resolution: "session-dependent" },
 		],
-		fixture: { screenLocked: true, displayAsleep: false },
+		fixture: { screenLocked: true, displayAsleep: false, windows: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/computer-screen-state.md",
 			"packages/coding-agent/src/tools/computer/protocol.ts",
@@ -7587,6 +7782,16 @@ export const promptAssets: readonly PromptAsset[] = [
 				required: true,
 				resolution: "session-dependent",
 			},
+			{
+				path: "firstCallPreludes",
+				type: "object[]",
+				required: false,
+				resolution: "session-dependent",
+				children: [
+					{ path: "name", type: "string" },
+					{ path: "summary", type: "string" },
+				],
+			},
 		],
 		fixture: {
 			py: true,
@@ -7607,6 +7812,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			toolNames: ["read"],
 			inlinePreludes: [{ name: "example", documentation: "Example prelude documentation" }],
 			preludes: [{ name: "Example name", summary: "Example summary" }],
+			firstCallPreludes: [{ name: "example", summary: "Example first-call guide" }],
 		},
 		consumerHints: ["packages/coding-agent/src/prompts/tools/eval.md", "packages/coding-agent/src/tools/eval.ts"],
 	},
@@ -7616,8 +7822,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset334,
 		scope: "tool:find",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "hasGrep", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { hasGrep: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/find.md",
 			"packages/coding-agent/src/tools/jfind/index.ts",
@@ -7683,16 +7889,6 @@ export const promptAssets: readonly PromptAsset[] = [
 		consumerHints: ["packages/coding-agent/src/prompts/tools/grep.md", "packages/coding-agent/src/tools/grep.ts"],
 	},
 	{
-		id: "tools/ida.md",
-		relPath: "tools/ida.md",
-		bundled: asset339,
-		scope: "tool:ida",
-		group: "core",
-		keys: [],
-		fixture: {},
-		consumerHints: ["packages/coding-agent/src/prompts/tools/ida.md", "packages/coding-agent/src/tools/ida.ts"],
-	},
-	{
 		id: "tools/image-attachment-describe-system.md",
 		relPath: "tools/image-attachment-describe-system.md",
 		bundled: asset340,
@@ -7743,6 +7939,16 @@ export const promptAssets: readonly PromptAsset[] = [
 			"packages/coding-agent/src/prompts/tools/image-question-system.md",
 			"packages/coding-agent/src/utils/image-question.ts",
 		],
+	},
+	{
+		id: "tools/irc.md",
+		relPath: "tools/irc.md",
+		bundled: ircTool,
+		scope: "tool:irc",
+		group: "core",
+		keys: [],
+		fixture: {},
+		consumerHints: ["packages/coding-agent/src/prompts/tools/irc.md", "packages/coding-agent/src/tools/irc.ts"],
 	},
 	{
 		id: "tools/isolation-error.md",
@@ -8198,6 +8404,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "mixed", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "lifecycle", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "ircEnabled", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "singular", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "singleCall", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "showListing", type: "boolean", required: true, resolution: "session-dependent" },
@@ -8220,6 +8428,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		],
 		fixture: {
 			mixed: true,
+			lifecycle: true,
+			ircEnabled: true,
 			singular: true,
 			singleCall: true,
 			showListing: true,
@@ -8244,10 +8454,10 @@ export const promptAssets: readonly PromptAsset[] = [
 		group: "core",
 		keys: [
 			{ path: "count", type: "number", required: true, resolution: "session-dependent" },
-			{ path: "agent", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "agents", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "scoutAvailable", type: "boolean", required: true, resolution: "session-dependent" },
 		],
-		fixture: { count: 2, agent: "Example agent", scoutAvailable: true },
+		fixture: { count: 2, agents: "`task`, `worker`", scoutAvailable: true },
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/task-specialization-advisory.md",
 			"packages/coding-agent/src/task/index.ts",
@@ -8346,6 +8556,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "scoutAvailable", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "spawningDisabled", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "defaultAgent", type: "string", required: true, resolution: "session-dependent" },
+			{ path: "steps", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "isolationEnabled", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "applyIsolatedChanges", type: "boolean", required: true, resolution: "session-dependent" },
 			{ path: "batchEnabled", type: "boolean", required: true, resolution: "session-dependent" },
@@ -8408,6 +8619,7 @@ export const promptAssets: readonly PromptAsset[] = [
 			scoutAvailable: true,
 			spawningDisabled: true,
 			defaultAgent: "Example defaultAgent",
+			steps: true,
 			isolationEnabled: true,
 			applyIsolatedChanges: true,
 			batchEnabled: true,
@@ -8591,8 +8803,12 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset378,
 		scope: "tool:wait",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [
+			{ path: "endTurn", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "subagent", type: "boolean", required: true, resolution: "session-dependent" },
+			{ path: "longest", type: "string", required: true, resolution: "session-dependent" },
+		],
+		fixture: { endTurn: true, subagent: true, longest: "1m" },
 		consumerHints: ["packages/coding-agent/src/prompts/tools/wait.md", "packages/coding-agent/src/tools/wait.ts"],
 	},
 	{
@@ -8701,8 +8917,8 @@ export const promptAssets: readonly PromptAsset[] = [
 		bundled: asset383,
 		scope: "tool:write",
 		group: "core",
-		keys: [],
-		fixture: {},
+		keys: [{ path: "readActive", type: "boolean", required: true, resolution: "session-dependent" }],
+		fixture: { readActive: true },
 		consumerHints: ["packages/coding-agent/src/prompts/tools/write.md", "packages/coding-agent/src/tools/write.ts"],
 	},
 	{

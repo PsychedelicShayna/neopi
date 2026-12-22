@@ -1,4 +1,5 @@
 import type { TspScrollBy } from "@oh-my-pi/pi-wire";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getKeybindings, type KeybindingsManager } from "../keybindings";
 import { extractPrintableText, matchesKey } from "../keys";
 import { compileMenuRegex } from "../menu-search";
@@ -130,6 +131,8 @@ export interface MenuSearchState {
 
 export interface MenuSearchTheme {
 	muted(text: string): string;
+	/** Disable when the surrounding list already renders its diagnostic. */
+	showRegexError?: boolean;
 }
 
 let menuSearchVimMode = false;
@@ -142,6 +145,9 @@ export function setMenuSearchVimMode(enabled: boolean): void {
 export function getMenuSearchVimMode(): boolean {
 	return menuSearchVimMode;
 }
+
+/** Cells a focused search field keeps for its text and cursor before its key hint is shown. */
+const MIN_SEARCH_FIELD = 12;
 
 /**
  * Transactional search composer shared by menus. `query` is the last valid
@@ -257,21 +263,39 @@ export class MenuSearchField {
 		return "edited";
 	}
 
-	render(width: number, theme: MenuSearchTheme): string {
+	render(width: number, theme: MenuSearchTheme, options?: { showKeyHints?: boolean }): string {
 		const columns = Math.max(0, Math.trunc(width));
-		if (!this.focused && this.value.length === 0) return theme.muted(truncateToWidth("/ search", columns));
-		const prefix = "Search: ";
-		const error = compileMenuRegex(this.value)?.error;
+		const showKeyHints = options?.showKeyHints !== false;
+		if (showKeyHints && !this.focused && this.value.length === 0)
+			return theme.muted(truncateToWidth(t("tui.components.search.placeholder"), columns));
+		const prefix = t("tui.components.search.prefix");
+		const error = theme.showRegexError === false ? undefined : compileMenuRegex(this.value)?.error;
 		const hint = error
-			? ` · Invalid regex: ${error}`
-			: this.focused
-				? ` · ${menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : ""}Enter confirm · Esc ${menuSearchVimMode && this.vimMode === "insert" ? "normal" : "cancel"} · Ctrl-c clear`
-				: " · / search · ? help";
-		const fieldWidth = Math.max(0, columns - visibleWidth(prefix) - visibleWidth(hint));
+			? ` · ${t("tui.components.search.invalid_regex", { error })}`
+			: !showKeyHints
+				? this.focused && menuSearchVimMode
+					? ` · ${this.vimMode === "insert" ? "I" : "N"}`
+					: ""
+				: this.focused
+					? t("tui.components.search.focused_hint", {
+							vim: menuSearchVimMode ? `${this.vimMode === "insert" ? "I" : "N"} · ` : "",
+							escape: t(
+								menuSearchVimMode && this.vimMode === "insert"
+									? "tui.components.search.normal"
+									: "tui.components.search.cancel",
+							),
+						})
+					: t("tui.components.search.idle_hint");
+		// The field (its text and cursor) comes first; a hint that does not fit whole beside it is dropped,
+		// an invalid-regex error is cut instead, since it explains why nothing matches.
+		const room = Math.max(0, columns - visibleWidth(prefix));
+		const wanted = Math.min(room, Math.max(MIN_SEARCH_FIELD, visibleWidth(replaceTabs(this.value)) + 1));
+		const shownHint = error || visibleWidth(hint) <= room - wanted ? hint : "";
+		const fieldWidth = error ? wanted : room - visibleWidth(shownHint);
 		const value = this.focused
 			? (this.#input.render(fieldWidth)[0] ?? "")
 			: truncateToWidth(replaceTabs(this.value), fieldWidth);
-		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${hint}`, columns));
+		return theme.muted(truncateToWidth(`${prefix}${replaceTabs(value)}${shownHint}`, columns));
 	}
 
 	navigationSnapshot(): MenuSearchState {
@@ -309,6 +333,11 @@ export class MenuViewport {
 
 	get top(): MenuViewportPosition | undefined {
 		return this.#top;
+	}
+
+	/** A selection motion since the last layout still needs to bring its row into view. */
+	get revealPending(): boolean {
+		return this.#revealPending;
 	}
 
 	/** Items the last layout showed (at least 1). */
@@ -374,7 +403,9 @@ export class MenuViewport {
 				top = selectedIndex;
 				lineOffset = 0;
 			} else {
-				while (top < selectedIndex && rowsBetween(rowCounts, top, selectedIndex + 1) - lineOffset > budget) {
+				let span = rowsBetween(rowCounts, top, selectedIndex + 1);
+				while (top < selectedIndex && span - lineOffset > budget) {
+					span -= Math.max(0, rowCounts[top] ?? 0);
 					top++;
 					lineOffset = 0;
 				}
@@ -450,7 +481,7 @@ const NOT_A_MOTION: MenuMotionResult = { handled: false, selectionChanged: false
 export function applyMenuMotion(
 	action: MenuNavAction,
 	target: MenuMotionTarget,
-	viewport: MenuViewport,
+	viewport: Pick<MenuViewport, "visibleItems" | "scroll" | "reveal">,
 	options: { wrap?: boolean } = {},
 ): MenuMotionResult {
 	let selectionChanged: boolean;
@@ -499,6 +530,10 @@ export interface MenuHistoryParticipant {
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	/** True only during an in-flight operation or credential prompt, not a pending second-press confirmation. */
 	readonly blocksMenuHistory?: boolean;
+	/** Why history cannot restore this snapshot, or leave the menu (no snapshot). Check before moving the cursor. */
+	menuHistoryBlockedReason?(snapshot: unknown): string | undefined;
+	/** Render the rejection in a fullscreen view whose ANSI transcript is hidden. */
+	onMenuHistoryBlocked?(reason: string): void;
 }
 
 export function isMenuHistoryParticipant(value: unknown): value is MenuHistoryParticipant {

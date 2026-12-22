@@ -7,6 +7,8 @@ import {
 	CONTEXT_CHUNK_BYTES,
 	chunkLiveContext,
 	parseLiveServerEvent,
+	utf8PrefixEnd,
+	utf8SuffixStart,
 } from "../../src/live/protocol";
 
 describe("Frameless Bidi server events", () => {
@@ -112,5 +114,25 @@ test("context chunks are UTF-8 safe, bounded, and perfectly reassemble", () => {
 	expect(chunks.join("")).toBe(text);
 	for (const chunk of chunks) {
 		expect(encoder.encode(chunk).byteLength).toBeLessThanOrEqual(CONTEXT_CHUNK_BYTES);
+	}
+});
+
+test("UTF-8 byte bounds keep the longest run of whole code points, lone surrogates included", () => {
+	const text = "aé漢🙂\ud800b\udc00🙂z";
+	const codePoints = [...text];
+	const bytes = (value: string) => Buffer.byteLength(value, "utf8");
+	for (let max = 0; max <= bytes(text) + 1; max++) {
+		let prefix = "";
+		for (const point of codePoints) {
+			if (bytes(prefix + point) > max) break;
+			prefix += point;
+		}
+		let suffix = "";
+		for (const point of codePoints.toReversed()) {
+			if (bytes(point + suffix) > max) break;
+			suffix = point + suffix;
+		}
+		expect(text.slice(0, utf8PrefixEnd(text, max))).toBe(prefix);
+		expect(text.slice(utf8SuffixStart(text, max))).toBe(suffix);
 	}
 });

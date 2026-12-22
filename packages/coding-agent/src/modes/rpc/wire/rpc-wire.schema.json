@@ -439,6 +439,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "set_form_dialog",
+				"doc": "Opt in to `form` UI requests; returns the applied setting.",
+				"params": "SetFormDialogParams",
+				"result": "SetFormDialogResult",
+				"nullable": false,
+				"unwrap": "enabled",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_available_commands",
 				"doc": "List the slash-command catalog.",
 				"params": null,
@@ -640,9 +651,20 @@
 			},
 			{
 				"name": "set_subagent_fast",
-				"doc": "Enable or disable fast mode only for a running subagent, from its next request.",
+				"doc": "Enable or disable fast mode for a running subagent from its next request. For explicit fast, ultra, or off selection, use set_subagent_priority_tier.",
 				"params": "SetSubagentFastParams",
 				"result": "FastModeResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "set_subagent_priority_tier",
+				"doc": "Set a running subagent's priority tier from its next request, using the same model support as /fast. Returns an error if the requested tier is unavailable.",
+				"params": "SetSubagentPriorityTierParams",
+				"result": null,
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
@@ -1543,6 +1565,14 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"speech": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
+				},
+				"billedUsd": {
+					"type": "number"
 				}
 			},
 			"required": [
@@ -1926,6 +1956,9 @@
 				"details": {},
 				"attribution": {
 					"$ref": "#/$defs/Attribution"
+				},
+				"excludeFromContext": {
+					"type": "boolean"
 				}
 			},
 			"required": [
@@ -3559,7 +3592,11 @@
 					"type": "string"
 				},
 				"kind": {
-					"const": "model"
+					"enum": [
+						"model",
+						"agent"
+					],
+					"type": "string"
 				},
 				"role": {
 					"type": "string"
@@ -4040,8 +4077,7 @@
 				"pending",
 				"in_progress",
 				"completed",
-				"abandoned",
-				"blocked"
+				"abandoned"
 			],
 			"type": "string"
 		},
@@ -4089,7 +4125,8 @@
 			"enum": [
 				"bundled",
 				"user",
-				"project"
+				"project",
+				"session"
 			],
 			"type": "string"
 		},
@@ -4111,10 +4148,6 @@
 				},
 				"status": {
 					"$ref": "#/$defs/TodoStatus"
-				},
-				"blocker": {
-					"type": "string",
-					"description": "What a `blocked` task is waiting on."
 				},
 				"details": {
 					"type": "string"
@@ -4502,7 +4535,7 @@
 				},
 				"hasPendingAsyncWork": {
 					"type": "boolean",
-					"description": "Background jobs or deliveries can still inject a follow-up and wake the session.",
+					"description": "Background jobs, their deliveries, child agents or queued peer messages can still wake the session.",
 					"default": false
 				},
 				"isSettled": {
@@ -4648,6 +4681,10 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."
+				},
+				"fork": {
+					"$ref": "#/$defs/ShellForkOutcome",
+					"description": "Set when the command overlapped another one on the session's persistent shell and ran in a fork of it."
 				}
 			},
 			"required": [
@@ -4658,6 +4695,23 @@
 				"totalBytes",
 				"outputLines",
 				"outputBytes"
+			]
+		},
+		"ShellForkOutcome": {
+			"type": "object",
+			"properties": {
+				"carried": {
+					"type": "boolean",
+					"description": "What the command set carried back into the session's shell; `false`: it stayed in the fork."
+				},
+				"jobs": {
+					"type": "boolean",
+					"description": "It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them."
+				}
+			},
+			"required": [
+				"carried",
+				"jobs"
 			]
 		},
 		"LineRange": {
@@ -5260,18 +5314,17 @@
 			],
 			"description": "Raw session tree roots."
 		},
-		"TreeAskOptionNote": {
+		"TreeAskItemNote": {
 			"type": "object",
 			"properties": {
-				"option": {
+				"note": {
 					"type": "string"
 				},
-				"note": {
+				"option": {
 					"type": "string"
 				}
 			},
 			"required": [
-				"option",
 				"note"
 			]
 		},
@@ -5302,17 +5355,11 @@
 				"customInput": {
 					"type": "string"
 				},
-				"note": {
-					"type": "string"
-				},
-				"optionNotes": {
+				"notes": {
 					"type": "array",
 					"items": {
-						"$ref": "#/$defs/TreeAskOptionNote"
+						"$ref": "#/$defs/TreeAskItemNote"
 					}
-				},
-				"noteOption": {
-					"type": "string"
 				},
 				"timedOut": {
 					"type": "boolean"
@@ -5350,17 +5397,11 @@
 				"customInput": {
 					"type": "string"
 				},
-				"note": {
-					"type": "string"
-				},
-				"optionNotes": {
+				"notes": {
 					"type": "array",
 					"items": {
-						"$ref": "#/$defs/TreeAskOptionNote"
+						"$ref": "#/$defs/TreeAskItemNote"
 					}
-				},
-				"noteOption": {
-					"type": "string"
 				},
 				"timedOut": {
 					"type": "boolean"
@@ -6166,6 +6207,13 @@
 			"enum": [
 				"streaming",
 				"idle"
+			],
+			"type": "string"
+		},
+		"CacheWarmingMethod": {
+			"enum": [
+				"prewarm",
+				"replay"
 			],
 			"type": "string"
 		},
@@ -7405,7 +7453,7 @@
 			"required": [
 				"type"
 			],
-			"description": "A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted."
+			"description": "A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle."
 		},
 		"ManualCompactionEndEvent": {
 			"type": "object",
@@ -7506,6 +7554,9 @@
 				"phase": {
 					"$ref": "#/$defs/CacheWarmingPhase"
 				},
+				"method": {
+					"$ref": "#/$defs/CacheWarmingMethod"
+				},
 				"provider": {
 					"type": "string"
 				},
@@ -7516,6 +7567,7 @@
 			"required": [
 				"type",
 				"phase",
+				"method",
 				"provider",
 				"model"
 			],
@@ -7529,6 +7581,9 @@
 				},
 				"phase": {
 					"$ref": "#/$defs/CacheWarmingPhase"
+				},
+				"method": {
+					"$ref": "#/$defs/CacheWarmingMethod"
 				},
 				"provider": {
 					"type": "string"
@@ -7551,6 +7606,7 @@
 			"required": [
 				"type",
 				"phase",
+				"method",
 				"provider",
 				"model",
 				"outcome"
@@ -8765,6 +8821,29 @@
 						"$ref": "#/$defs/SelectOptionDetail"
 					}
 				},
+				"initialIndex": {
+					"type": "integer",
+					"description": "Index into `options` to focus first."
+				},
+				"selectionMarker": {
+					"enum": [
+						"radio",
+						"checkbox"
+					],
+					"type": "string",
+					"description": "Marker style for the first `markableCount` options."
+				},
+				"checkedIndices": {
+					"type": "array",
+					"items": {
+						"type": "integer"
+					},
+					"description": "For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."
+				},
+				"markableCount": {
+					"type": "integer",
+					"description": "Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."
+				},
 				"timeout": {
 					"type": "integer"
 				}
@@ -8902,7 +8981,419 @@
 				"method",
 				"questions"
 			],
-			"description": "Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it."
+			"description": "Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it."
+		},
+		"FormSpan": {
+			"type": "object",
+			"properties": {
+				"text": {
+					"type": "string"
+				},
+				"style": {
+					"enum": [
+						"code",
+						"strong",
+						"em"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"text"
+			]
+		},
+		"FormChoiceOption": {
+			"type": "object",
+			"properties": {
+				"value": {
+					"type": "string"
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"checked": {
+					"type": "boolean"
+				},
+				"disabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"value",
+				"label",
+				"checked",
+				"disabled"
+			]
+		},
+		"FormChoiceField": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "choice"
+				},
+				"name": {
+					"type": "string"
+				},
+				"multi": {
+					"type": "boolean"
+				},
+				"select": {
+					"type": "boolean"
+				},
+				"other": {
+					"type": "boolean"
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"options": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormChoiceOption"
+					}
+				},
+				"required": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"name",
+				"multi",
+				"select",
+				"other",
+				"label",
+				"options",
+				"required"
+			]
+		},
+		"FormTextField": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "text"
+				},
+				"name": {
+					"type": "string"
+				},
+				"type": {
+					"type": "string"
+				},
+				"multiline": {
+					"type": "boolean"
+				},
+				"label": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"value": {
+					"type": "string"
+				},
+				"placeholder": {
+					"type": "string"
+				},
+				"required": {
+					"type": "boolean"
+				},
+				"rows": {
+					"type": "number"
+				},
+				"min": {
+					"type": "number"
+				},
+				"max": {
+					"type": "number"
+				},
+				"pattern": {
+					"type": "string"
+				},
+				"minLength": {
+					"type": "number"
+				},
+				"maxLength": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"kind",
+				"name",
+				"type",
+				"multiline",
+				"label",
+				"value",
+				"placeholder",
+				"required",
+				"rows"
+			]
+		},
+		"FormField": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/FormChoiceField"
+				},
+				{
+					"$ref": "#/$defs/FormTextField"
+				}
+			]
+		},
+		"FormTextBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "text"
+				},
+				"spans": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"heading": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"spans",
+				"heading"
+			]
+		},
+		"FormListBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "list"
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"type": "array",
+						"items": {
+							"$ref": "#/$defs/FormSpan"
+						}
+					}
+				},
+				"ordered": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"kind",
+				"items",
+				"ordered"
+			]
+		},
+		"FormPreBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "pre"
+				},
+				"text": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"text"
+			]
+		},
+		"FormTableBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "table"
+				},
+				"rows": {
+					"type": "array",
+					"items": {
+						"type": "array",
+						"items": {
+							"type": "array",
+							"items": {
+								"$ref": "#/$defs/FormSpan"
+							}
+						}
+					}
+				},
+				"headerRows": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"rows",
+				"headerRows"
+			]
+		},
+		"FormImageBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "image"
+				},
+				"src": {
+					"type": "string"
+				},
+				"alt": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"src",
+				"alt"
+			]
+		},
+		"FormSvgBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "svg"
+				},
+				"markup": {
+					"type": "string"
+				},
+				"alt": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"kind",
+				"markup",
+				"alt"
+			]
+		},
+		"FormFieldBlock": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "field"
+				},
+				"field": {
+					"$ref": "#/$defs/FormField"
+				},
+				"optionsEnd": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"field"
+			]
+		},
+		"FormBlock": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/FormTextBlock"
+				},
+				{
+					"$ref": "#/$defs/FormListBlock"
+				},
+				{
+					"$ref": "#/$defs/FormPreBlock"
+				},
+				{
+					"$ref": "#/$defs/FormTableBlock"
+				},
+				{
+					"$ref": "#/$defs/FormImageBlock"
+				},
+				{
+					"$ref": "#/$defs/FormSvgBlock"
+				},
+				{
+					"$ref": "#/$defs/FormFieldBlock"
+				}
+			]
+		},
+		"FormSection": {
+			"type": "object",
+			"properties": {
+				"title": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSpan"
+					}
+				},
+				"blocks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormBlock"
+					}
+				},
+				"fieldset": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"title",
+				"blocks",
+				"fieldset"
+			]
+		},
+		"FormHiddenInput": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"value": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"name",
+				"value"
+			]
+		},
+		"FormUiRequest": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"method": {
+					"const": "form"
+				},
+				"sections": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormSection"
+					}
+				},
+				"hidden": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormHiddenInput"
+					}
+				},
+				"timeout": {
+					"type": "integer"
+				},
+				"acceptImages": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"method",
+				"sections",
+				"hidden"
+			],
+			"description": "One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it."
 		},
 		"CancelUiRequest": {
 			"type": "object",
@@ -9119,6 +9610,9 @@
 					"$ref": "#/$defs/AskUiRequest"
 				},
 				{
+					"$ref": "#/$defs/FormUiRequest"
+				},
+				{
 					"$ref": "#/$defs/CancelUiRequest"
 				},
 				{
@@ -9162,7 +9656,7 @@
 				"id",
 				"selectedOptions"
 			],
-			"description": "Answer to one `ask` question: exact option labels, plus optional free text."
+			"description": "Answer to one `ui.askDialog` question: exact option labels, plus optional free text."
 		},
 		"ValueUiResponse": {
 			"type": "object",
@@ -9225,7 +9719,7 @@
 				"id",
 				"cancelled"
 			],
-			"description": "Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` then takes its recommended answers)."
+			"description": "Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers)."
 		},
 		"AnswersUiResponse": {
 			"type": "object",
@@ -9250,6 +9744,107 @@
 			],
 			"description": "Answers an `ask` request: one `AskAnswer` per question, in question order."
 		},
+		"FormValue": {
+			"anyOf": [
+				{
+					"type": "string"
+				},
+				{
+					"type": "number"
+				},
+				{
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			]
+		},
+		"FormNoteImage": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "image"
+				},
+				"data": {
+					"type": "string"
+				},
+				"mimeType": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			]
+		},
+		"FormOptionNote": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"question": {
+					"type": "string"
+				},
+				"option": {
+					"type": "string"
+				},
+				"value": {
+					"type": "string"
+				},
+				"text": {
+					"type": "string"
+				},
+				"images": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormNoteImage"
+					}
+				}
+			},
+			"required": [
+				"name",
+				"question",
+				"option",
+				"value",
+				"text"
+			]
+		},
+		"FormUiResponse": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "extension_ui_response"
+				},
+				"id": {
+					"type": "string"
+				},
+				"data": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {
+						"$ref": "#/$defs/FormValue"
+					}
+				},
+				"notes": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/FormOptionNote"
+					}
+				},
+				"timedOut": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"type",
+				"id",
+				"data"
+			],
+			"description": "Submits a form, keyed by field name. The server restores its own hidden input values."
+		},
 		"ExtensionUiResponse": {
 			"anyOf": [
 				{
@@ -9263,6 +9858,9 @@
 				},
 				{
 					"$ref": "#/$defs/AnswersUiResponse"
+				},
+				{
+					"$ref": "#/$defs/FormUiResponse"
 				}
 			],
 			"description": "Host reply to an extension UI request; variants share `type` and differ by their payload key."
@@ -10536,6 +11134,28 @@
 				"enabled"
 			]
 		},
+		"SetFormDialogParams": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"enabled"
+			]
+		},
+		"SetFormDialogResult": {
+			"type": "object",
+			"properties": {
+				"enabled": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"enabled"
+			]
+		},
 		"GetAvailableCommandsResult": {
 			"type": "object",
 			"properties": {
@@ -10937,6 +11557,26 @@
 			"required": [
 				"subagentId",
 				"enabled"
+			]
+		},
+		"SetSubagentPriorityTierParams": {
+			"type": "object",
+			"properties": {
+				"subagentId": {
+					"type": "string"
+				},
+				"tier": {
+					"enum": [
+						"fast",
+						"ultra",
+						"off"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"subagentId",
+				"tier"
 			]
 		},
 		"GetCommandCompletionsParams": {

@@ -15,10 +15,11 @@ import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type Component, Container, type TUI } from "../tui";
 import type { AdvisorMessageDetails } from "./messages";
+import type { ChroniclerMessageDetails } from "./messages";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "./messages";
 import { chatTranscriptDisplayPreferences as displayPreferences } from "./display-preferences";
 import type { AssistantTextRenderer, MessageRenderer } from "./extension-types";
-import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "./messages";
+import { ASYNC_NOTIFY_MESSAGE_TYPE, LAUNCH_COMPLETION_MESSAGE_TYPE } from "./messages";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	type CustomMessage,
@@ -37,6 +38,7 @@ import { theme } from "../theme";
 import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
+	buildAsyncNotifyBlock,
 	buildAsyncResultComponent,
 	buildFileMentionBlock,
 	buildIrcMessageCard,
@@ -47,6 +49,7 @@ import {
 	splitAssistantMessageToolTimeline,
 } from "./transcript-render-helpers";
 import { createAdvisorMessageCard } from "./advisor-message";
+import { ChroniclerMessageCard } from "./chronicler-message";
 import { AssistantMessageComponent } from "./assistant-message";
 import { createBackgroundTanDispatchBlock } from "./background-tan-message";
 import { BashExecutionComponent } from "./bash-execution";
@@ -538,9 +541,7 @@ export class ChatTranscriptBuilder {
 				if (message.role === "user") this.#resolveWaitingPoll();
 				if (message.role === "user") this.#resolveTodoSnapshot();
 				if (message.role === "user" && message.parentIrc) {
-					this.container.addChild(
-						buildParentIrcMessageCard(message.parentIrc, message.timestamp, () => this.#expanded),
-					);
+					this.container.addChild(buildParentIrcMessageCard(message.parentIrc, message.timestamp));
 					break;
 				}
 				const userText = message.role === "user" ? textContent(message.content) : "";
@@ -876,6 +877,10 @@ export class ChatTranscriptBuilder {
 			this.container.addChild(buildIrcMessageCard(message, () => this.#expanded));
 			return;
 		}
+		if (message.customType === "chronicler") {
+			this.container.addChild(new ChroniclerMessageCard(message as CustomMessage<ChroniclerMessageDetails>, theme));
+			return;
+		}
 		if (message.customType === "advisor") {
 			const details = (message as CustomMessage<AdvisorMessageDetails>).details;
 			const card = createAdvisorMessageCard(details, () => this.#expanded, theme);
@@ -886,6 +891,10 @@ export class ChatTranscriptBuilder {
 		}
 		if (message.customType === LAUNCH_COMPLETION_MESSAGE_TYPE) {
 			this.container.addChild(buildLaunchCompletionBlock(message));
+			return;
+		}
+		if (message.customType === ASYNC_NOTIFY_MESSAGE_TYPE) {
+			this.container.addChild(buildAsyncNotifyBlock(message));
 			return;
 		}
 		if (message.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {

@@ -34,10 +34,20 @@ export type AnsiColor = keyof typeof ANSI_COLOR_INDEX;
 /**
  * Tokens a theme is allowed to omit. Marker colors inherit light/dark defaults
  * in the loader; other omitted tokens resolve to the terminal default foreground
- * so `Theme.fg()` remains total while `Theme.hasColor()` reports them as unset.
+ * so `Theme.fg()` remains total while `Theme.hasColor()` reports them as unset. `mdExtensionLink` is the
+ * exception: `createTheme` derives it from `mdLink` and `text` when omitted.
  */
 export const OPTIONAL_THEME_COLOR_RECORD = {
+	liveMeterMic: true,
+	liveMeterOutput: true,
 	assistantMessageText: true,
+	mdExtensionLink: true,
+	subagent1: true,
+	subagent2: true,
+	subagent3: true,
+	subagent4: true,
+	subagent5: true,
+	subagent6: true,
 	provenancePurple: true,
 	provenanceGold: true,
 	provenanceSilver: true,
@@ -108,6 +118,7 @@ export type ThemeColor =
 	| "toolOutput"
 	| "mdHeading"
 	| "mdLink"
+	| "mdExtensionLink"
 	| "mdLinkUrl"
 	| "mdCode"
 	| "mdCodeBlock"
@@ -137,7 +148,10 @@ export type ThemeColor =
 	| "thinkingMax"
 	| "bashMode"
 	| "pythonMode"
+	| "btwMode"
 	| "statusLineSep"
+	| "liveMeterMic"
+	| "liveMeterOutput"
 	| "statusLineModel"
 	| "statusLinePath"
 	| "statusLineGitClean"
@@ -149,7 +163,13 @@ export type ThemeColor =
 	| "statusLineUntracked"
 	| "statusLineOutput"
 	| "statusLineCost"
-	| "statusLineSubagents";
+	| "statusLineSubagents"
+	| "subagent1"
+	| "subagent2"
+	| "subagent3"
+	| "subagent4"
+	| "subagent5"
+	| "subagent6";
 
 /** Set of all valid ThemeColor string values for runtime validation */
 const THEME_COLOR_RECORD = {
@@ -176,6 +196,7 @@ const THEME_COLOR_RECORD = {
 	toolOutput: true,
 	mdHeading: true,
 	mdLink: true,
+	mdExtensionLink: true,
 	mdLinkUrl: true,
 	mdCode: true,
 	mdCodeBlock: true,
@@ -205,7 +226,10 @@ const THEME_COLOR_RECORD = {
 	thinkingMax: true,
 	bashMode: true,
 	pythonMode: true,
+	btwMode: true,
 	statusLineSep: true,
+	liveMeterMic: true,
+	liveMeterOutput: true,
 	statusLineModel: true,
 	statusLinePath: true,
 	statusLineGitClean: true,
@@ -218,6 +242,12 @@ const THEME_COLOR_RECORD = {
 	statusLineOutput: true,
 	statusLineCost: true,
 	statusLineSubagents: true,
+	subagent1: true,
+	subagent2: true,
+	subagent3: true,
+	subagent4: true,
+	subagent5: true,
+	subagent6: true,
 } satisfies Record<ThemeColor, true>;
 
 const VALID_THEME_COLORS: ReadonlySet<string> = new Set(Object.keys(THEME_COLOR_RECORD));

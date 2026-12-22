@@ -41,6 +41,10 @@ export class CompactionProtocolHandler implements ProtocolHandler {
 		}
 		const session = context?.session;
 		if (!session) throw new Error("Compaction controls require a calling session.");
-		return runCompactionControl(session.settings, input, { agent: true, model: session.getActiveModel?.() });
+		return runCompactionControl(session.settings, input, {
+			agent: true,
+			model: session.getActiveModel?.(),
+			tokens: session.getContextTokens?.(),
+		});
 	}
 }

@@ -1,4 +1,6 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
+import { insideQuotedFileReference, quotedFileReferenceRanges } from "../prompt/agent-mention-syntax";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import {
 	type AutocompleteItem,
@@ -80,6 +82,8 @@ export interface NativeEditorLayout {
 	readonly role: string;
 	/** Tone of the root (`pending` while a turn runs). */
 	readonly tone?: TspTone;
+	/** Folds the root to its compact row while the keys are elsewhere in the document (an ask above it). */
+	readonly folded?: boolean;
 	readonly children: readonly NativeChild[];
 	/** Keypath of the `editor` node inside the root (the autocomplete's caret anchor). */
 	readonly caret: string;
@@ -91,10 +95,18 @@ export interface NativeEditorLayout {
  */
 const VIM_MODE_LABELS: Record<VimMode, string | undefined> = {
 	insert: undefined,
-	normal: "NORMAL",
-	visual: "VISUAL",
-	"visual-line": "VISUAL",
-	replace: "REPLACE",
+	get normal() {
+		return t("status.vim.normal");
+	},
+	get visual() {
+		return t("status.vim.visual");
+	},
+	get "visual-line"() {
+		return t("status.vim.visual");
+	},
+	get replace() {
+		return t("status.vim.replace");
+	},
 };
 
 const PASSTHROUGH_COLOR = (text: string): string => text;
@@ -105,7 +117,7 @@ function sameDecorations(a: readonly TspEditorDecoration[], b: readonly TspEdito
 	for (let i = 0; i < a.length; i++) {
 		const x = a[i]!;
 		const y = b[i]!;
-		if (x.from !== y.from || x.to !== y.to || x.s !== y.s || x.fx !== y.fx) return false;
+		if (x.from !== y.from || x.to !== y.to || x.s !== y.s || x.fx !== y.fx || x.blob !== y.blob) return false;
 	}
 	return true;
 }
@@ -119,11 +131,13 @@ const AUTOCOMPLETE_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
  * `@` file lists are narrowed in place (`setFilter(liveToken)`) while a fresh
  * search runs, so a slow walk never leaves entries that contradict the typed
  * token on screen. An emptied list means the refresh is still pending; the
- * popup stays open but renders nothing until results arrive.
+ * popup stays open but renders nothing until results arrive. Agent rows match
+ * their own captured fields and are replaced from the provider instead.
  */
 const AT_FILE_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	...AUTOCOMPLETE_SELECT_LIST_LAYOUT,
-	filterItems: (items, token) => items.filter(item => atCompletionMatches(token, item.value)),
+	filterItems: (items, token) =>
+		items.filter(item => (item as AutocompleteItem).agentMention === true || atCompletionMatches(token, item.value)),
 };
 
 const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -755,7 +769,9 @@ export interface EditorTextAssistProvider {
 }
 
 type HistoryCursorAnchor = "start" | "end";
-type AutocompleteRequest = { kind: "regular"; explicitTab: boolean } | { kind: "force" };
+type AutocompleteRequest = ({ kind: "regular"; explicitTab: boolean } | { kind: "force" }) & {
+	onNoMatch?: () => boolean | void;
+};
 
 /** What the paste transport knew about the input burst before the editor inserts the payload. */
 export interface PasteOptions {
@@ -871,7 +887,13 @@ export class Editor implements Component, Focusable {
 	#nativeDecor?: { text: string; generation: number; decor: readonly TspEditorDecoration[] | undefined };
 	#nativeEditor?: { props: TspEditorProps; node: NativeNode };
 	#nativeOverlay?: { list: SelectList; caret: string; node: NativeNode };
-	#nativeRoot?: { role: string; tone: TspTone | undefined; children: readonly NativeChild[]; node: NativeNode };
+	#nativeRoot?: {
+		role: string;
+		tone: TspTone | undefined;
+		folded: boolean | undefined;
+		children: readonly NativeChild[];
+		node: NativeNode;
+	};
 
 	// Store last layout width for cursor navigation
 	#lastLayoutWidth: number = 80;
@@ -886,8 +908,9 @@ export class Editor implements Component, Focusable {
 	// Line measurement + word-wrap cache shared by #layoutText,
 	// #buildVisualLineMap, and key handlers within a frame. Line text is a
 	// sound key (strings are immutable); cleared on layout-width or
-	// width-config (Hangul jamo setting) change and size-bounded so stale
-	// lines don't accumulate.
+	// width-config (Hangul jamo setting) change, and bounded relative to the
+	// buffer's line count so every current line stays cached across frames
+	// while stale edited-away lines can't accumulate unboundedly.
 	#wrapCache = new Map<string, WrapEntry>();
 	#wrapCacheWidth = -1;
 	#wrapCacheEpoch = -1;
@@ -945,15 +968,21 @@ export class Editor implements Component, Focusable {
 		  }
 		| undefined;
 	#autocompletePrefix: string = "";
+	/** Empty argument prefixes match every suffix; retain their whole input to reject stale rows. */
+	#autocompleteEmptyArgumentAnchor: string | undefined;
+	/** Escape opts this revision of a slash draft out of automatic Enter completion. */
+	#dismissedSlashCompletionRevision: number | undefined;
 	/** The line a prediction insert (Tab, Right, or the alternatives list) left in the buffer; any later edit clears it. */
 	#insertedPrediction: string | undefined;
-	/** False while the popup's untouched top row is a description-only slash hit ({@link AutocompleteItem.descriptionMatch}): Enter then submits the typed text. */
+	/** False when untouched rows opt out of Enter acceptance; Enter submits the typed text. */
 	#enterAcceptsSelection = true;
 	#autocompleteRequestId: number = 0;
 	#autocompletePendingRequest: AutocompleteRequest | undefined;
 	#autocompleteRequestRunning = false;
 	#autocompleteAbortController: AbortController | undefined;
 	#autocompleteWaiters: Array<() => void> = [];
+	/** Discovery pass the shown `^` list rebuilds after (see {@link ModelMentionCompletion.pending}). */
+	#awaitedMentionDiscovery: Promise<void> | undefined;
 	#autocompleteMaxVisible: number = 10;
 	onAutocompleteUpdate?: () => void;
 	/** Called after an async text-assist result mutates the document outside an input event, so hosts can schedule a repaint. */
@@ -990,6 +1019,7 @@ export class Editor implements Component, Focusable {
 
 	// Undo stack for editor state changes
 	#undoStack: EditorState[] = [];
+	#redoStack: EditorState[] = [];
 	#suspendUndo = false;
 	/** Snapshots evicted from the front of {@link #undoStack}, so {@link UndoMark}s stay aligned. */
 	#undoShifts = 0;
@@ -999,6 +1029,13 @@ export class Editor implements Component, Focusable {
 	 */
 	#pinnedUndo: UndoMark | null = null;
 
+	/**
+	 * Up (or Vim Normal `k`) on the first visual row, not browsing history:
+	 * true when the host took the keys (to an ask waiting above the composer).
+	 */
+	onUpFromTop?: () => boolean;
+	/** Tab without a completion action and with Vim disabled; true when the host took the keys. */
+	onUnclaimedTab?: () => boolean;
 	onSubmit?: (text: string) => void | Promise<void>;
 	onAltEnter?: (text: string) => void;
 	onChange?: (text: string) => void;
@@ -1093,7 +1130,15 @@ export class Editor implements Component, Focusable {
 	}
 
 	setAutocompleteProvider(provider: AutocompleteProvider): void {
+		if (this.#autocompleteProvider === provider) return;
 		this.#autocompleteProvider = provider;
+		// A locale change can replace invocable names while an old popup is open.
+		// Recompute the live slash list, or discard any rows from the old provider.
+		if (this.#autocompleteState === "assist" || this.#refreshSlashCommandListSync()) return;
+		if (this.#autocompleteState || this.#autocompleteRequestRunning) {
+			this.#cancelAutocomplete();
+			this.onAutocompleteUpdate?.();
+		}
 	}
 
 	/** Install prose assistance without changing command/file autocomplete. */
@@ -1219,8 +1264,7 @@ export class Editor implements Component, Focusable {
 	/**
 	 * Whether Escape belongs to the editor right now rather than to the app.
 	 *
-	 * Hosts bind Escape to interrupt/clear; in Vim mode it first has to mean "leave Insert mode" and
-	 * "cancel a half-typed operator". Only a quiet Normal mode gives Escape back to the app.
+	 * Escape leaves Insert mode or cancels a half-typed operator before app navigation.
 	 */
 	vimConsumesEscape(): boolean {
 		const vim = this.#vim;
@@ -1335,15 +1379,46 @@ export class Editor implements Component, Focusable {
 	}
 
 	#isOnFirstVisualLine(): boolean {
-		const visualLines = this.#buildVisualLineMap(this.#caretRowWidth);
-		const currentVisualLine = this.#findCurrentVisualLine(visualLines);
-		return currentVisualLine === 0;
+		const segment = this.#cursorSegmentInLine(this.#caretRowWidth);
+		if (segment.index === -1) return this.#state.lines.length === 1 && segment.count === 1;
+		return this.#state.cursorLine === 0 && segment.index === 0;
+	}
+
+	#tryHandoffUpFromTop(): boolean {
+		if (!this.onUpFromTop || this.#historyIndex !== -1) return false;
+		return this.#isOnFirstVisualLine() && this.onUpFromTop();
 	}
 
 	#isOnLastVisualLine(): boolean {
-		const visualLines = this.#buildVisualLineMap(this.#caretRowWidth);
-		const currentVisualLine = this.#findCurrentVisualLine(visualLines);
-		return currentVisualLine === visualLines.length - 1;
+		const segment = this.#cursorSegmentInLine(this.#caretRowWidth);
+		if (segment.index === -1) return true;
+		return this.#state.cursorLine === this.#state.lines.length - 1 && segment.index === segment.count - 1;
+	}
+
+	/**
+	 * The cursor's wrapped row within its own logical line, using the same segment
+	 * ownership rules as {@link #findCurrentVisualLine}; `index` is -1 when no row owns
+	 * the cursor (that lookup then falls back to the last visual line).
+	 */
+	#cursorSegmentInLine(width: number): { index: number; count: number } {
+		const line = this.#state.lines[this.#state.cursorLine] || "";
+		const cursorCol = this.#state.cursorCol;
+		if (line.length === 0 || this.#lineEntry(line, width).width <= width) {
+			return { index: cursorCol <= line.length ? 0 : -1, count: 1 };
+		}
+		const chunks = this.#wrapLine(line, width);
+		for (let j = 0; j < chunks.length; j++) {
+			const chunk = chunks[j];
+			const colInSegment = cursorCol - chunk.startIndex;
+			const length = chunk.endIndex - chunk.startIndex;
+			if (
+				(colInSegment >= 0 || j === 0) &&
+				(colInSegment < length || (j === chunks.length - 1 && colInSegment <= length))
+			) {
+				return { index: j, count: chunks.length };
+			}
+		}
+		return { index: -1, count: chunks.length };
 	}
 
 	#navigateHistory(direction: 1 | -1): void {
@@ -1371,6 +1446,7 @@ export class Editor implements Component, Focusable {
 	#setTextInternal(text: string, cursorAnchor: HistoryCursorAnchor = "end"): void {
 		this.#endVimSession();
 		this.#undoStack.length = 0;
+		this.#redoStack.length = 0;
 		const lines = sanitizeLoadedText(text).split("\n");
 		this.#state.lines = lines.length === 0 ? [""] : lines;
 		// A single-row entry's top and bottom are the same row, so the directional
@@ -1612,14 +1688,22 @@ export class Editor implements Component, Focusable {
 		return Math.max(1, visibleHeight - 1);
 	}
 
-	#updateScrollOffset(layoutWidth: number, layoutLines: LayoutLine[], visibleHeight: number): void {
+	#updateScrollOffset(layoutLines: LayoutLine[], visibleHeight: number): void {
 		if (layoutLines.length <= visibleHeight) {
 			this.#scrollOffset = 0;
 			return;
 		}
 
-		const visualLines = this.#buildVisualLineMap(layoutWidth);
-		const cursorLine = this.#findCurrentVisualLine(visualLines);
+		// The cursor row is already marked in the computed layout; re-wrapping the
+		// buffer through #buildVisualLineMap() would find the same row. With no
+		// owner, follow #findCurrentVisualLine and fall back to the last row.
+		let cursorLine = layoutLines.length - 1;
+		for (let i = 0; i < layoutLines.length; i++) {
+			if (layoutLines[i]!.hasCursor) {
+				cursorLine = i;
+				break;
+			}
+		}
 		if (cursorLine < this.#scrollOffset) {
 			this.#scrollOffset = cursorLine;
 		} else if (cursorLine >= this.#scrollOffset + visibleHeight) {
@@ -1646,7 +1730,7 @@ export class Editor implements Component, Focusable {
 		// Layout the text
 		const layoutLines = this.#layoutText(layoutWidth);
 		const visibleContentHeight = this.#getVisibleContentHeight(layoutLines.length);
-		this.#updateScrollOffset(layoutWidth, layoutLines, visibleContentHeight);
+		this.#updateScrollOffset(layoutLines, visibleContentHeight);
 		const visibleLayoutLines = layoutLines.slice(this.#scrollOffset, this.#scrollOffset + visibleContentHeight);
 
 		const result: string[] = [];
@@ -2038,11 +2122,21 @@ export class Editor implements Component, Focusable {
 			this.#nativeOverlay = undefined;
 		}
 		const root = this.#nativeRoot;
-		if (root && root.role === layout.role && root.tone === layout.tone && sameItems(root.children, children)) {
+		if (
+			root &&
+			root.role === layout.role &&
+			root.tone === layout.tone &&
+			root.folded === layout.folded &&
+			sameItems(root.children, children)
+		) {
 			return root.node;
 		}
-		const described = col(children, layout.tone ? { role: layout.role, tone: layout.tone } : { role: layout.role });
-		this.#nativeRoot = { role: layout.role, tone: layout.tone, children, node: described };
+		const described = col(children, {
+			role: layout.role,
+			...(layout.tone ? { tone: layout.tone } : {}),
+			...(layout.folded ? { folded: true } : {}),
+		});
+		this.#nativeRoot = { role: layout.role, tone: layout.tone, folded: layout.folded, children, node: described };
 		return described;
 	}
 
@@ -2206,6 +2300,12 @@ export class Editor implements Component, Focusable {
 			return;
 		}
 
+		if (this.#vim?.mode === "normal" && kb.matchesCanonical(canonical, "tui.editor.redo")) {
+			this.#vim.handleKey("escape", this.#state);
+			this.#applyRedo();
+			return;
+		}
+
 		if (kb.matchesCanonical(canonical, "tui.editor.spellingSuggestions")) {
 			void this.#showSpellingSuggestions();
 			return;
@@ -2218,6 +2318,14 @@ export class Editor implements Component, Focusable {
 			// falls through: the user never saw anything to dismiss.
 			if (kb.matchesCanonical(canonical, "tui.select.cancel")) {
 				const visible = this.isShowingAutocomplete();
+				if (
+					visible &&
+					(this.#autocompleteList.items[0] as AutocompleteItem | undefined)?.tagMatch &&
+					findLeadingSlashCommandStart(this.#autocompletePrefix) !== null &&
+					this.#isInSubmittedSlashCommandContext()
+				) {
+					this.#dismissedSlashCompletionRevision = this.#textRevision;
+				}
 				this.#cancelAutocomplete(true);
 				if (visible) return;
 			}
@@ -2269,7 +2377,9 @@ export class Editor implements Component, Focusable {
 
 				// If Tab was pressed, always apply the selection
 				if (kb.matchesCanonical(canonical, "tui.input.tab") || rightArrowAccepts) {
-					const selected = this.#autocompleteList.getSelectedItem();
+					// A disabled row (an agent that cannot be messaged) is never accepted, even when it is the only row.
+					const highlighted = this.#autocompleteList.getSelectedItem();
+					const selected = highlighted?.disabled ? null : highlighted;
 					// Check for stale autocomplete state due to buffer edits since last refresh
 					// (destructive keys or paste can outrun the async refresh).
 					const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
@@ -2333,7 +2443,8 @@ export class Editor implements Component, Focusable {
 				}
 				// Otherwise, apply the completion without submitting the surrounding draft.
 				else if (kb.matchesCanonical(canonical, "tui.input.submit") || data === "\n") {
-					const selected = this.#autocompleteList.getSelectedItem();
+					const highlighted = this.#autocompleteList.getSelectedItem();
+					const selected = highlighted?.disabled ? null : highlighted;
 					// Check for stale autocomplete state due to buffer edits since last refresh.
 					const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 					const currentTextBeforeCursor = currentLine.slice(0, this.#state.cursorCol);
@@ -2413,7 +2524,7 @@ export class Editor implements Component, Focusable {
 
 		// Tab key - context-aware completion (but not when already autocompleting)
 		if (kb.matchesCanonical(canonical, "tui.input.tab") && !this.#autocompleteState) {
-			void this.#handleTabCompletion();
+			this.#handleTabCompletion();
 			return;
 		}
 
@@ -2500,7 +2611,7 @@ export class Editor implements Component, Focusable {
 			// Synchronous slash command completion for the race condition where
 			// async autocomplete hasn't resolved yet (user types /q quickly + Enter).
 			// Match the existing selected-item behavior when autocomplete IS showing.
-			if (!this.#autocompleteState) {
+			if (!this.#autocompleteState && this.#dismissedSlashCompletionRevision !== this.#textRevision) {
 				const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 				const textBeforeCursor = currentLine.slice(0, this.#state.cursorCol);
 				if (
@@ -2572,8 +2683,10 @@ export class Editor implements Component, Focusable {
 		}
 		// Arrow keys
 		else if (kb.matchesCanonical(canonical, "tui.editor.cursorUp")) {
-			// Up - history navigation or cursor movement
-			if (this.#isEditorEmpty()) {
+			// Up - out to what waits above (an ask), else history navigation or cursor movement
+			if (this.#tryHandoffUpFromTop()) {
+				// The host took the keys.
+			} else if (this.#isEditorEmpty()) {
 				this.#navigateHistory(-1); // Start browsing history
 			} else if (this.#historyIndex > -1 && this.#isOnFirstVisualLine()) {
 				this.#navigateHistory(-1); // Navigate to older history entry
@@ -2656,12 +2769,21 @@ export class Editor implements Component, Focusable {
 		if (awaitingTarget && (canonical === "space" || data === " ")) return this.#runVimKey(" ", vim);
 		const mapped = canonical === undefined ? undefined : VIM_NAV_KEYS[canonical];
 		if (awaitingTarget && mapped !== undefined) return this.#runVimKey("escape", vim);
+		const printable = mapped === undefined ? extractPrintableText(data) : undefined;
+		if (
+			(mapped === "k" || printable === "k") &&
+			vim.mode === "normal" &&
+			!vim.pending &&
+			!this.isShowingAutocomplete() &&
+			this.#tryHandoffUpFromTop()
+		) {
+			return true;
+		}
 		if (mapped !== undefined) return this.#runVimKey(mapped, vim);
 
 		// Control chords, Enter, and Tab carry no printable text and stay with the host. A half-typed
 		// command (`r`, `f`, `d`) is cancelled first, like character-jump mode, so it cannot outlive a
 		// submit and swallow the first key of the next prompt.
-		const printable = extractPrintableText(data);
 		if (!printable) {
 			if (vim.pending) this.#runVimKey("escape", vim);
 			return false;
@@ -3236,7 +3358,7 @@ export class Editor implements Component, Focusable {
 		}
 		let entry = this.#wrapCache.get(line);
 		if (entry === undefined) {
-			if (this.#wrapCache.size >= 256) {
+			if (this.#wrapCache.size >= Math.max(256, this.#state.lines.length * 2)) {
 				this.#wrapCache.clear();
 			}
 			entry = { width: visibleWidth(line), chunks: null };
@@ -3253,6 +3375,8 @@ export class Editor implements Component, Focusable {
 
 	#layoutText(contentWidth: number): LayoutLine[] {
 		const layoutLines: LayoutLine[] = [];
+		// A shrunk buffer (submit, clear, deletion) must not keep the old draft's lines cached.
+		if (this.#wrapCache.size > Math.max(256, this.#state.lines.length * 2)) this.#wrapCache.clear();
 
 		if (this.#state.lines.length === 0 || (this.#state.lines.length === 1 && this.#state.lines[0] === "")) {
 			// Empty editor
@@ -3470,6 +3594,7 @@ export class Editor implements Component, Focusable {
 				atoms: Map<string, string>;
 				pasteCounter: number;
 				speechSpans: SpeechSpan[];
+				slashCompletionDismissed: boolean;
 		  }
 		| undefined;
 
@@ -3493,6 +3618,7 @@ export class Editor implements Component, Focusable {
 		this.#historyIndex = -1;
 		this.#lastAction = null;
 		this.#notifyChange();
+		this.#dismissedSlashCompletionRevision = draft.slashCompletionDismissed ? this.#textRevision : undefined;
 		return true;
 	}
 
@@ -3574,7 +3700,7 @@ export class Editor implements Component, Focusable {
 	}
 
 	/** The `tui.editor.deleteCharForward` operation, callable by hosts that resolve the chord
-	 *  themselves rather than redispatching the raw key (see CustomEditor's exit-chord overlap).
+	 *  themselves rather than redispatching the raw key (see CustomEditor's Agent Menu chord).
 	 *  Mirrors the transient state the key dispatch tears down before this action so the two
 	 *  cannot diverge: a pending character jump is cancelled by any other key, and an open
 	 *  spelling-assist popup is dismissed by anything that is not one of its accept keys (its
@@ -4200,7 +4326,14 @@ export class Editor implements Component, Focusable {
 		this.#exitHistoryForEditing();
 		// Undo coalescing: consecutive word typing collapses into one undo unit
 		// (mirrors Input); any other action resets the run via #lastAction.
-		const isWordChunk = [...segmenter.segment(char)].every(seg => getWordNavKind(seg.segment) !== "whitespace");
+		// Printable ASCII skips Intl.Segmenter: only the space is whitespace there.
+		// Everything else (controls, accented letters, CJK, emoji) keeps the full
+		// Unicode classification so undo grouping stays identical.
+		const code = char.length === 1 ? char.charCodeAt(0) : -1;
+		const isWordChunk =
+			code >= 0x20 && code < 0x7f
+				? code !== 0x20
+				: [...segmenter.segment(char)].every(seg => getWordNavKind(seg.segment) !== "whitespace");
 		let line = this.#state.lines[this.#state.cursorLine] || "";
 		// The space a Tab word accept added is provisional until the next keystroke:
 		// a typed space is swallowed, closing punctuation or a hyphen replaces it,
@@ -4260,6 +4393,11 @@ export class Editor implements Component, Focusable {
 			}
 		}
 
+		// Each `@` typed is a fresh mention gesture: the provider captures its agent rows now.
+		if (char === "@") {
+			this.#autocompleteProvider?.beginAtMention?.(this.#state.lines, this.#state.cursorLine, this.#state.cursorCol);
+		}
+
 		// Check if we should trigger or update autocomplete
 		if (!this.#autocompleteState) {
 			// Auto-trigger for "/" at the start of a submitted command or a mid-prompt skill lookup.
@@ -4296,7 +4434,7 @@ export class Editor implements Component, Focusable {
 				this.#tryTriggerAutocomplete();
 			}
 			// Argument providers may expose candidates only after a separator.
-			else if (char === " " && this.#isInSubmittedSlashCommandContext()) {
+			else if ((char === " " || char === ":") && this.#isInSubmittedSlashCommandContext()) {
 				this.#tryTriggerAutocomplete();
 			}
 			// Also auto-trigger when typing letters/path chars in a completable context
@@ -4506,6 +4644,7 @@ export class Editor implements Component, Focusable {
 			atoms: new Map(this.#atoms),
 			pasteCounter: this.#pasteCounter,
 			speechSpans: this.#speechSpans.map(span => ({ ...span })),
+			slashCompletionDismissed: this.#dismissedSlashCompletionRevision === this.#textRevision,
 		};
 
 		this.#state = { lines: [""], cursorLine: 0, cursorCol: 0 };
@@ -4545,6 +4684,7 @@ export class Editor implements Component, Focusable {
 	#atomicTokenAt(line: string, col: number): { start: number; end: number } | undefined {
 		const re = this.#getAtomicTokenRe();
 		if (re === undefined) return undefined;
+		const quoted = line.includes("@") ? quotedFileReferenceRanges(line) : [];
 		re.lastIndex = 0;
 		for (;;) {
 			const match = re.exec(line);
@@ -4555,6 +4695,7 @@ export class Editor implements Component, Focusable {
 			}
 			const start = match.index;
 			const end = start + match[0].length;
+			if (quoted.some(range => start >= range.start && start < range.end)) continue;
 			if (col < start) break;
 			if (col < end) return { start, end };
 		}
@@ -4566,6 +4707,7 @@ export class Editor implements Component, Focusable {
 	#spanCutsAtomicToken(line: string, from: number, to: number): boolean {
 		const re = this.#getAtomicTokenRe();
 		if (re === undefined) return false;
+		const quoted = line.includes("@") ? quotedFileReferenceRanges(line) : [];
 		re.lastIndex = 0;
 		for (;;) {
 			const match = re.exec(line);
@@ -4574,6 +4716,7 @@ export class Editor implements Component, Focusable {
 				re.lastIndex = match.index + 1;
 				continue;
 			}
+			if (quoted.some(range => match.index >= range.start && match.index < range.end)) continue;
 			if (match.index + match[0].length > from) return true;
 		}
 	}
@@ -4806,14 +4949,9 @@ export class Editor implements Component, Focusable {
 
 	#recordUndoState(): void {
 		if (this.#suspendUndo) return;
-		// EditorState holds only primitives plus an array of immutable strings:
-		// a shallow array copy is a complete snapshot. structuredClone pays for
-		// general-case dispatch per element on every edit keystroke.
-		this.#undoStack.push({
-			lines: this.#state.lines.slice(),
-			cursorLine: this.#state.cursorLine,
-			cursorCol: this.#state.cursorCol,
-		});
+		this.#redoStack.length = 0;
+		// Snapshot only the array of immutable lines and the cursor coordinates.
+		this.#undoStack.push(this.#copyEditState());
 		if (this.#undoStack.length <= MAX_UNDO_STACK) return;
 		const pin = this.#pinnedUndo;
 		const anchorIndex = pin === null ? -1 : pin.depth - (this.#undoShifts - pin.shifts);
@@ -4831,10 +4969,31 @@ export class Editor implements Component, Focusable {
 		const snapshot = this.#undoStack.pop();
 		if (!snapshot) return;
 
+		this.#redoStack.push(this.#copyEditState());
+		this.#restoreEditState(snapshot);
+	}
+
+	#applyRedo(): void {
+		const snapshot = this.#redoStack.pop();
+		if (!snapshot) return;
+		this.#undoStack.push(this.#copyEditState());
+		this.#restoreEditState(snapshot);
+	}
+
+	#copyEditState(): EditorState {
+		return {
+			lines: this.#state.lines.slice(),
+			cursorLine: this.#state.cursorLine,
+			cursorCol: this.#state.cursorCol,
+		};
+	}
+
+	#restoreEditState(snapshot: EditorState): void {
 		this.#historyIndex = -1;
 		this.#resetKillSequence();
 		this.#preferredVisualCol = null;
 		Object.assign(this.#state, snapshot);
+		this.#clampVimCursor();
 
 		this.#notifyChange();
 
@@ -5452,6 +5611,9 @@ export class Editor implements Component, Focusable {
 	 * - Everything else is stale — accepting it would corrupt the buffer (issue #4295).
 	 */
 	#autocompletePrefixMatchesCursorText(currentTextBeforeCursor: string, item?: SelectItem | null): boolean {
+		if (this.#autocompleteEmptyArgumentAnchor !== undefined) {
+			return this.#autocompleteEmptyArgumentAnchor === currentTextBeforeCursor;
+		}
 		if (currentTextBeforeCursor === this.#autocompletePrefix) return true;
 
 		if (
@@ -5486,7 +5648,10 @@ export class Editor implements Component, Focusable {
 		}
 
 		if (this.#autocompletePrefix.startsWith("@")) {
-			return extractAtFilePrefix(currentTextBeforeCursor) !== null;
+			if (extractAtFilePrefix(currentTextBeforeCursor) === null) return false;
+			const selected = this.#autocompleteList?.getSelectedItem() as AutocompleteItem | null | undefined;
+			if (selected?.agentMention && insideQuotedFileReference(currentTextBeforeCursor)) return false;
+			return true;
 		}
 
 		if (this.#autocompletePrefix.startsWith("^")) {
@@ -5573,7 +5738,7 @@ export class Editor implements Component, Focusable {
 		return /(?:^|[\s"'`(<=])[a-z][a-z0-9+.-]*:\/{1,2}[^\s"'`()<>]*$/i.test(textBeforeCursor);
 	}
 
-	async #tryTriggerAutocomplete(explicitTab: boolean = false): Promise<void> {
+	async #tryTriggerAutocomplete(explicitTab: boolean = false, onNoMatch?: () => boolean | void): Promise<void> {
 		if (!this.#autocompleteProvider) return;
 		if (
 			explicitTab &&
@@ -5584,15 +5749,19 @@ export class Editor implements Component, Focusable {
 				this.#state.cursorCol,
 			)
 		) {
+			onNoMatch?.();
 			return;
 		}
-		await this.#queueAutocompleteRequest({ kind: "regular", explicitTab });
+		await this.#queueAutocompleteRequest({ kind: "regular", explicitTab, onNoMatch });
 	}
 	/** Apply `selected` the way Tab does: complete it in place and chain into directories/commands. */
 	#acceptAutocompleteSelection(selected: SelectItem): void {
 		if (!this.#autocompleteProvider) return;
+		const slashArgument = this.#isInSubmittedSlashCommandContext() && !this.#autocompletePrefix.startsWith("@");
 		const shouldChainAutocomplete =
-			this.#isSlashCommandNameAutocompleteSelection() || isDirectoryCompletionValue(selected.value);
+			this.#isSlashCommandNameAutocompleteSelection() ||
+			isDirectoryCompletionValue(selected.value) ||
+			(slashArgument && (selected as AutocompleteItem).submitsCommand === false && selected.value.endsWith(" "));
 		const result = this.#autocompleteProvider.applyCompletion(
 			this.#state.lines,
 			this.#state.cursorLine,
@@ -5636,24 +5805,39 @@ export class Editor implements Component, Focusable {
 		return list;
 	}
 
-	async #handleTabCompletion(): Promise<void> {
+	#handleTabCompletion(): void {
 		if (this.#acceptPrediction()) return;
 		if (this.#showPredictionAlternatives()) return;
 		if (this.#acceptWordCompletion({ space: true })) return;
-		if (!this.#autocompleteProvider) return;
 
 		const currentLine = this.#state.lines[this.#state.cursorLine] || "";
 		const beforeCursor = currentLine.slice(0, this.#state.cursorCol);
+		// With no token, a forced file lookup would list the working directory.
+		// Keep that behavior when no ask claims Tab, but let a waiting ask take it first.
+		const handoff = this.#vim === null ? this.onUnclaimedTab : undefined;
+		const hasToken = beforeCursor.trim() !== "";
+		if ((!hasToken || !this.#autocompleteProvider) && handoff?.()) return;
+		if (!this.#autocompleteProvider) return;
+		const onNoMatch = handoff && hasToken ? () => this.focused && this.#vim === null && handoff() : undefined;
 
-		if (this.#isInSubmittedSlashCommandContext() && !beforeCursor.trimStart().includes(" ")) {
-			await this.#handleSlashCommandCompletion();
-		} else if (this.#isInMidPromptSkillSlashContext()) {
-			await this.#handleSlashCommandCompletion();
-			if (!this.#autocompleteState) {
-				await this.#forceFileAutocomplete();
+		if (this.#isInSubmittedSlashCommandContext()) {
+			if (!beforeCursor.trimStart().includes(" ")) {
+				void this.#tryTriggerAutocomplete(false, onNoMatch);
+			} else if (this.#autocompleteProvider.hasSlashArgumentCompletions?.(beforeCursor) !== false) {
+				// A pasted argument or an Esc-dismissed popup has no active list.
+				// Ask the slash command before trying the generic file fallback.
+				void this.#tryTriggerAutocomplete(false, () => {
+					void this.#forceFileAutocomplete(onNoMatch);
+				});
+			} else {
+				void this.#forceFileAutocomplete(onNoMatch);
 			}
+		} else if (this.#isInMidPromptSkillSlashContext()) {
+			void this.#tryTriggerAutocomplete(false, () => {
+				void this.#forceFileAutocomplete(onNoMatch);
+			});
 		} else {
-			await this.#forceFileAutocomplete();
+			void this.#forceFileAutocomplete(onNoMatch);
 		}
 	}
 	/**
@@ -5781,17 +5965,13 @@ export class Editor implements Component, Focusable {
 			if (index >= 0) this.onPredictionAccepted?.(index);
 		}
 	}
-	async #handleSlashCommandCompletion(): Promise<void> {
-		await this.#tryTriggerAutocomplete();
-	}
-
-	async #forceFileAutocomplete(): Promise<void> {
+	async #forceFileAutocomplete(onNoMatch?: () => boolean | void): Promise<void> {
 		if (!this.#autocompleteProvider) return;
 		if (typeof this.#autocompleteProvider.getForceFileSuggestions !== "function") {
-			await this.#tryTriggerAutocomplete(true);
+			await this.#tryTriggerAutocomplete(true, onNoMatch);
 			return;
 		}
-		await this.#queueAutocompleteRequest({ kind: "force" });
+		await this.#queueAutocompleteRequest({ kind: "force", onNoMatch });
 	}
 
 	#cancelAutocomplete(notifyCancel: boolean = false): void {
@@ -5801,6 +5981,7 @@ export class Editor implements Component, Focusable {
 		this.#autocompleteList = undefined;
 		this.#textAssistReplacement = undefined;
 		this.#autocompletePrefix = "";
+		this.#autocompleteEmptyArgumentAnchor = undefined;
 		if (notifyCancel && wasAutocompleting) {
 			this.onAutocompleteCancel?.();
 		}
@@ -5899,20 +6080,24 @@ export class Editor implements Component, Focusable {
 			}
 		} catch (error) {
 			if (!signal.aborted && requestId === this.#autocompleteRequestId) {
+				const canFallback = request.onNoMatch !== undefined && isCurrent();
 				logger.debug("Autocomplete provider failed", { error: String(error) });
 				this.#cancelAutocomplete();
 				this.onAutocompleteUpdate?.();
+				if (canFallback) request.onNoMatch?.();
 			}
 			return;
 		}
 		if (!isCurrent()) return;
 
 		if (suggestions && Array.isArray(suggestions.items) && suggestions.items.length > 0) {
+			if (request.kind === "force" && suggestions.prefix === "" && request.onNoMatch?.()) return;
 			this.#showAutocompleteSuggestions(suggestions, request.kind === "force" ? "force" : "regular");
 			return;
 		}
 		this.#cancelAutocomplete();
 		this.onAutocompleteUpdate?.();
+		request.onNoMatch?.();
 	}
 
 	#showAutocompleteSuggestions(
@@ -5920,6 +6105,11 @@ export class Editor implements Component, Focusable {
 		state: "regular" | "force",
 	): void {
 		this.#autocompletePrefix = suggestions.prefix;
+		this.#dismissedSlashCompletionRevision = undefined;
+		this.#autocompleteEmptyArgumentAnchor =
+			state === "regular" && suggestions.prefix === "" && this.#isInSubmittedSlashCommandContext()
+				? (this.#state.lines[this.#state.cursorLine] ?? "").slice(0, this.#state.cursorCol)
+				: undefined;
 		this.#autocompleteList = this.#createAutocompleteList(suggestions.prefix, suggestions.items);
 		this.#enterAcceptsSelection =
 			!suggestions.items[0]?.descriptionMatch && !suggestions.items[0]?.preserveInputOnSubmit;
@@ -5927,12 +6117,25 @@ export class Editor implements Component, Focusable {
 		this.onAutocompleteUpdate?.();
 	}
 
-	/** Filter a shown `@` file list to the live `@` token until the async refresh replaces it. */
+	/**
+	 * Filter a shown `@` file list to the live `@` token until the async refresh replaces it.
+	 * Agent rows come synchronously from the provider's capture for this `@`, so an agent
+	 * matched only by slug or activity, or past the unfiltered cap, is never dropped meanwhile.
+	 */
 	#narrowAtFileList(): void {
-		if (!this.#autocompleteList || !this.#autocompletePrefix.startsWith("@")) return;
+		const list = this.#autocompleteList;
+		if (!list || !this.#autocompletePrefix.startsWith("@")) return;
 		const currentLine = this.#state.lines[this.#state.cursorLine] ?? "";
 		const token = extractAtFilePrefix(currentLine.slice(0, this.#state.cursorCol));
-		if (token !== null) this.#autocompleteList.setFilter(token);
+		if (token === null) return;
+		const agents = this.#autocompleteProvider?.trySyncAgentMentionRows?.(
+			this.#state.lines,
+			this.#state.cursorLine,
+			this.#state.cursorCol,
+		);
+		if (agents) list.setItems([...agents, ...list.items.filter(item => !(item as AutocompleteItem).agentMention)]);
+		else if (agents === null) list.setItems(list.items.filter(item => !(item as AutocompleteItem).agentMention));
+		list.setFilter(token);
 	}
 
 	#invalidateAutocompleteRequests(): void {
@@ -5996,11 +6199,23 @@ export class Editor implements Component, Focusable {
 		this.#invalidateAutocompleteRequests();
 		if (completion.kind === "matched") {
 			this.#showAutocompleteSuggestions(completion.suggestions, "regular");
+			if (completion.pending) this.#refreshModelMentionsAfter(completion.pending);
 		} else {
 			this.#cancelAutocomplete();
 			this.onAutocompleteUpdate?.();
 		}
 		return true;
+	}
+
+	/** Rebuild the shown `^` list from the live token once `pending` discovery settles; one rebuild per pass. */
+	#refreshModelMentionsAfter(pending: Promise<void>): void {
+		if (this.#awaitedMentionDiscovery === pending) return;
+		this.#awaitedMentionDiscovery = pending;
+		void pending.then(() => {
+			if (this.#awaitedMentionDiscovery !== pending) return;
+			this.#awaitedMentionDiscovery = undefined;
+			this.#refreshModelMentionListSync();
+		});
 	}
 
 	/**
@@ -6021,7 +6236,11 @@ export class Editor implements Component, Focusable {
 		if (alternatives) {
 			// Tab opens the alternatives list from here; without a bound key there is nothing to hint.
 			const tab = editorKey("tui.input.tab");
-			if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
+			if (tab)
+				return t("overlays.editor.alternatives_more", {
+					tab: `${tab}`,
+					value: `${alternatives.choices.length - 1}`,
+				});
 		}
 		// Fall back to provider's getInlineHint
 		if (this.#autocompleteProvider?.getInlineHint) {

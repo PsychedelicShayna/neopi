@@ -1,3 +1,4 @@
+import { providerSendScope, providerTransportAttemptScope } from "../utils/request-receipt";
 import type { IncomingMessage } from "node:http";
 import type { RawSseEvent } from "../types";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
@@ -520,6 +521,11 @@ export class ResponsesWebSocketConnection {
 		}
 		try {
 			socket.send(payload);
+			if (frame.type === "response.create") {
+				const receipt = providerSendScope.getStore();
+				if (receipt) receipt.sent = true;
+				providerTransportAttemptScope.getStore()?.(this.#options.headers);
+			}
 		} catch (error) {
 			throw new ResponsesWebSocketTransportError(
 				"send",

@@ -11,13 +11,26 @@
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentAwaitsApi } from "../../registry/agent-awaits";
+import type {
+	IrcBusApi,
+	IrcLocalMessage,
+	IrcSend,
+	IrcSendOptions,
+	IrcSessionSendOptions,
+	IrcSessionSendResult,
+	IrcWaitFilter,
+	UnansweredSend,
+} from "../../irc/bus";
+import type { IrcGroupRequest, IrcGroupResult } from "../../irc/groups";
+import type { SessionIrcPeer } from "../../irc/session-transport";
+import type { AgentAwaitsApi, AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
 import type {
 	AdoptOptions,
 	AgentLifecycleApi,
 	AgentReleaseOptions,
 	PersistedSubagentReviverFactory,
 } from "../../registry/agent-lifecycle";
+import { assertNotHoldingTranscript } from "../../registry/agent-registry";
 import type {
 	AgentHistorySummary,
 	AgentRef,
@@ -27,12 +40,15 @@ import type {
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
+	SubagentTranscriptReservation,
+	SubagentTranscriptSelection,
+	TranscriptHandoff,
+	TranscriptPlacement,
 } from "../../registry/agent-registry";
-import type { IrcBusApi, IrcSendOptions, IrcWaitFilter } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../../session/agent-session-types";
 import type { RemoteObject } from "../rpc";
-import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol, UnansweredSend } from "./agents-protocol";
+import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /** Local listeners fed by one lazily opened remote subscription. */
 class ForwardedListeners<A extends unknown[]> {
@@ -58,6 +74,7 @@ class ForwardedListeners<A extends unknown[]> {
 	}
 
 	#emit(args: A): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
 				listener(...args);
@@ -78,12 +95,20 @@ export class RemoteAgentAwaits implements AgentAwaitsApi {
 		this.#listeners = new ForwardedListeners("agent-awaits", forward => remote.callSync("awaitsSubscribe", forward));
 	}
 
-	hold(waiter: string, awaited: readonly string[], options: { interruptible: boolean }): () => void {
+	hold(waiter: string, awaited: readonly string[], options: AwaitHoldOptions): () => void {
 		return this.#remote.callSync("awaitsHold", waiter, awaited, options);
 	}
 
 	blocksOn(agent: string, target: string, sentAt: number): boolean {
 		return this.#remote.callSync("awaitsBlocksOn", agent, target, sentAt);
+	}
+
+	blockedVia(agent: string, target: string, sentAt: number): readonly string[] | undefined {
+		return this.#remote.callSync("awaitsBlockedVia", agent, target, sentAt);
+	}
+
+	waitersOn(target: string): AwaitWaiter[] {
+		return this.#remote.callSync("awaitsWaitersOn", target);
 	}
 
 	onChange(listener: () => void): () => void {
@@ -150,6 +175,46 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {
 		return this.#remote.callSync("unregister", id, expected);
+	}
+
+	async beginTranscriptMove(source: string): Promise<() => void> {
+		assertNotHoldingTranscript(source);
+		return this.#remote.call("beginTranscriptMove", source);
+	}
+
+	reserveSubagentTranscript(
+		parentId: string,
+		parentFile: string,
+		targetFile?: string,
+		targetToken?: number,
+	): Promise<SubagentTranscriptReservation> {
+		return this.#remote.call("reserveSubagentTranscript", parentId, parentFile, targetFile, targetToken);
+	}
+
+	watchTranscriptTarget(
+		file: string,
+		verifyIdentity?: boolean,
+		handoff?: TranscriptHandoff,
+	): SubagentTranscriptSelection {
+		return this.#remote.callSync("watchTranscriptTarget", file, verifyIdentity, handoff);
+	}
+
+	resolveSubagentParent(parentId: string, parentFile: string): string {
+		return this.#remote.callSync("resolveSubagentParent", parentId, parentFile);
+	}
+
+	isTranscriptMoveActive(source: string, includeAncestors?: boolean): boolean {
+		return this.#remote.callSync("isTranscriptMoveActive", source, includeAncestors);
+	}
+
+	rebaseSessionFiles(
+		source: string,
+		destination: string,
+		transcripts: readonly (readonly [string, string])[],
+		artifactsRenamed?: boolean,
+		placement?: TranscriptPlacement,
+	): void {
+		this.#remote.callSync("rebaseSessionFiles", source, destination, transcripts, artifactsRenamed, placement);
 	}
 
 	get(id: string): AgentRef | undefined {
@@ -275,8 +340,29 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: Omit<IrcMessage, "id" | "ts">, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
+	send(msg: IrcSend, opts?: IrcSendOptions): Promise<IrcDeliveryReceipt> {
 		return this.#remote.call("send", msg, opts);
+	}
+
+	listSessions(sender: string): Promise<SessionIrcPeer[]> {
+		return this.#remote.call("listSessions", sender);
+	}
+
+	sendToSession(
+		sender: string,
+		sessionId: string,
+		body: string,
+		options?: IrcSessionSendOptions,
+	): Promise<IrcSessionSendResult> {
+		return this.#remote.call("sendToSession", sender, sessionId, body, options);
+	}
+
+	group(sender: string, request: IrcGroupRequest): Promise<IrcGroupResult> {
+		return this.#remote.call("group", sender, request);
+	}
+
+	filterBroadcastTargets(sender: string, targets: string[]): string[] {
+		return this.#remote.callSync("filterBroadcastTargets", sender, targets);
 	}
 
 	sentSince(from: string, to: string, sinceTs: number): boolean {
@@ -285,6 +371,10 @@ export class RemoteIrcBus implements IrcBusApi {
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
 		return this.#remote.callSync("unansweredSends", from, sinceTs);
+	}
+
+	lastMessageAt(from: string, to: string): number | undefined {
+		return this.#remote.callSync("lastMessageAt", from, to);
 	}
 
 	wait(
@@ -299,6 +389,10 @@ export class RemoteIrcBus implements IrcBusApi {
 
 	take(agentId: string, from?: string): IrcMessage | undefined {
 		return this.#remote.callSync("take", agentId, from);
+	}
+
+	park(msg: IrcLocalMessage): IrcMessage {
+		return this.#remote.callSync("park", msg);
 	}
 
 	peek(agentId: string, from?: string): IrcMessage[] {

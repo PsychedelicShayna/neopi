@@ -1098,6 +1098,95 @@ class SyncSlashProvider implements AutocompleteProvider {
 }
 
 describe("Editor Enter handler sync slash completion", () => {
+	it("submits a tag completion on Enter, without letting it steal commands or aliases", async () => {
+		for (const popupResolved of [false, true]) {
+			for (const [token, expected] of [
+				["sprache", "/idioma"],
+				["real", "/real"],
+				["alternate", "/alternate"],
+				["legacy", "/legacy"],
+			]) {
+				const editor = new Editor(defaultEditorTheme);
+				editor.setAutocompleteProvider(
+					new CombinedAutocompleteProvider([
+						{ name: "language", displayName: "idioma", tags: ["sprache", "real", "alternate", "legacy"] },
+						{ name: "real", aliases: ["alternate"], hiddenAliases: ["legacy"] },
+						{ name: "legacylonger" },
+					]),
+				);
+				let submitted: string | undefined;
+				editor.onSubmit = value => {
+					submitted = value;
+				};
+				editor.handleInput(`/${token}`);
+				if (popupResolved) await untilAutocompleteShown(editor);
+				editor.handleInput("\r");
+				expect(submitted).toBe(expected);
+			}
+		}
+	});
+
+	it("submits the localized spelling for the exact canonical ID ahead of a longer command", async () => {
+		for (const popupResolved of [false, true]) {
+			const editor = new Editor(defaultEditorTheme);
+			editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([
+					{ name: "language-review" },
+					{ name: "language", displayName: "idioma", tags: ["language"] },
+					{ name: "skill:language" },
+				]),
+			);
+			const submissions: string[] = [];
+			editor.onSubmit = value => {
+				submissions.push(value);
+			};
+			editor.handleInput("/language");
+			if (popupResolved) await untilAutocompleteShown(editor);
+			editor.handleInput("\r");
+			expect(submissions).toEqual(["/idioma"]);
+		}
+	});
+
+	it("still completes an ordinary slash prefix on Enter after Esc", async () => {
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "settings" }]));
+		let submitted: string | undefined;
+		editor.onSubmit = value => {
+			submitted = value;
+		};
+		editor.handleInput("/sett");
+		await untilAutocompleteShown(editor);
+		editor.handleInput("\x1b");
+		editor.handleInput("\r");
+		expect(submitted).toBe("/settings");
+	});
+
+	it("does not accept a dismissed tag, including when the raw submission is restored for confirmation", async () => {
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "language", tags: ["idioma"] }]));
+		const submissions: string[] = [];
+		editor.onSubmit = value => {
+			submissions.push(value);
+		};
+		editor.handleInput("/idioma");
+		await untilAutocompleteShown(editor);
+		editor.handleInput("\x1b");
+		editor.handleInput("\r");
+		expect(editor.restoreSubmittedDraft()).toBeTrue();
+		editor.handleInput("\r");
+		expect(submissions).toEqual(["/idioma", "/idioma"]);
+	});
+
+	it("refreshes an open slash popup before Tab can accept a retired locale spelling", async () => {
+		const editor = new Editor(defaultEditorTheme);
+		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "language", tags: ["idioma"] }]));
+		editor.handleInput("/id");
+		await untilAutocompleteShown(editor);
+		editor.setAutocompleteProvider(new CombinedAutocompleteProvider([{ name: "language", displayName: "idioma" }]));
+		editor.handleInput("\t");
+		expect(editor.getText()).toBe("/idioma ");
+	});
+
 	it.each(["models", "switch", "MoDeLs", "SwItCh", "launch"])(
 		"submits canonical hidden /%s rather than a competing popup row",
 		async alias => {

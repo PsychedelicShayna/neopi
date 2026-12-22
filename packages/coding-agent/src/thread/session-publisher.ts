@@ -53,6 +53,7 @@ import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import { captureRpcSessionControlState } from "../modes/rpc/rpc-session-state";
+import { withBorrowedTranscripts } from "../registry/agent-registry";
 import { deobfuscateAssistantContent } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
@@ -64,7 +65,8 @@ import {
 	toRestoredQueuedMessage,
 } from "../session/queued-messages";
 import type { SessionEntry } from "../session/session-entries";
-import { sessionApprovalGrantKeys } from "../tools/approval-cache";
+import { assertTreeNavigationExpected } from "../session/tree-navigation";
+import { runFocusedAgentCommand } from "../slash-commands/focused-agent-command";
 import { isRpcProxy, type RpcServe } from "./rpc";
 import {
 	SESSION_STATE_READERS as read,
@@ -85,6 +87,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		isStreaming: read.isStreaming(session),
 		runStartedAt: read.runStartedAt(session),
 		ircWakesPending: read.ircWakesPending(session),
+		hasPendingWake: read.hasPendingWake(session),
 		ircQueuedFrom: session.queuedIrcSenders(),
 		isPaused: read.isPaused(session),
 		streamMessage: read.streamMessage(session),
@@ -229,7 +232,7 @@ export class SessionPublisher {
 	readonly #gate: QueuedMessageGate;
 	readonly #unsubscribe: () => void;
 	readonly #unsubscribeRunState: () => void;
-	readonly #unsubscribeIrcWakeHolds: () => void;
+	readonly #unsubscribeWakeState: () => void;
 	readonly #unsubscribeSubmissionState: () => void;
 	#unsubscribeAsyncJobs: (() => void) | undefined;
 
@@ -262,12 +265,13 @@ export class SessionPublisher {
 		session.agent.queuedMessageGate = this.#gate;
 		this.#unsubscribe = session.subscribe(event => this.#onEvent(event));
 		this.#unsubscribeRunState = session.subscribeRunState(state => this.#onRunState(state));
-		// `ircWakesPending` gates main's idle parking and changes without an event.
-		this.#unsubscribeIrcWakeHolds = session.subscribeIrcWakeHolds(() => this.schedule());
+		// `ircWakesPending` gates main's idle parking and, like `hasPendingWake`, changes without an event.
+		this.#unsubscribeWakeState = session.subscribeWakeState(() => this.schedule());
 		// Admission may wait or cancel without a run/session event.
 		this.#unsubscribeSubmissionState = session.subscribeSubmissionState(() => {
 			if (this.#watched) this.schedule();
 		});
+		session.sessionManager.setTranscriptRelocationPublisher(() => this.flush());
 		session.addDisposer(() => this.close());
 	}
 
@@ -325,7 +329,7 @@ export class SessionPublisher {
 		if (this.session.agent.queuedMessageGate === this.#gate) this.session.agent.queuedMessageGate = undefined;
 		this.#unsubscribe();
 		this.#unsubscribeRunState();
-		this.#unsubscribeIrcWakeHolds();
+		this.#unsubscribeWakeState();
 		this.#unsubscribeSubmissionState();
 		this.#unsubscribeAsyncJobs?.();
 		this.#unsubscribeAsyncJobs = undefined;
@@ -406,7 +410,7 @@ export class SessionPublisher {
 		this.#publishedSource = current;
 		if (extends_) {
 			const added = current.slice(published.length);
-			this.#published = [...current];
+			for (const message of added) published.push(message);
 			this.#bridge.remote.notify("messages", this.#key, { kind: "append", messages: toWireData(added) });
 			return;
 		}
@@ -427,7 +431,7 @@ export class SessionPublisher {
 	 */
 	#entriesDelta(): SessionEntriesDelta | undefined {
 		const manager = this.session.sessionManager;
-		const current = manager.getEntries();
+		const current = manager.getEntriesView();
 		const revision = manager.bodyRevision;
 		const published = this.#entries;
 		const last = published.length - 1;
@@ -436,11 +440,15 @@ export class SessionPublisher {
 			current.length >= published.length &&
 			(published.length === 0 || (current[0] === published[0] && current[last] === published[last]));
 		if (extends_ && current.length === published.length) return undefined;
-		this.#entries = current;
 		this.#entriesRevision = revision;
 		const obfuscator = this.session.obfuscator;
-		if (extends_) return { kind: "append", entries: displayEntries(current.slice(published.length), obfuscator) };
-		return { kind: "replace", entries: displayEntries(current, obfuscator) };
+		if (extends_) {
+			const added = current.slice(published.length);
+			for (const entry of added) published.push(entry);
+			return { kind: "append", entries: displayEntries(added, obfuscator) };
+		}
+		this.#entries = [...current];
+		return { kind: "replace", entries: displayEntries(this.#entries, obfuscator) };
 	}
 
 	#publishView(): void {
@@ -503,7 +511,7 @@ export class SessionPublisher {
 			activeTimeMs: session.getActiveTimeMs(),
 			providerSessionId: session.sessionId,
 			sessionName: manager.getSessionName(),
-			seanceSourceArtifactsDir: manager.getSeanceSourceArtifactsDir(),
+			additionalDirectories: manager.getAdditionalDirectories(),
 			leafId: manager.getLeafId(),
 			agentEffort: session.agent.state.thinkingLevel,
 			tools,
@@ -523,7 +531,6 @@ export class SessionPublisher {
 			compactionSpeculation: session.compactionSpeculation,
 			contextUsageRevision: session.contextUsageRevision,
 			contextUsage: toWireData(session.getContextUsage()),
-			isGeneratingHandoff: session.isGeneratingHandoff,
 			isRetrying: session.isRetrying,
 			retryAttempt: session.retryAttempt,
 			isTtsrAbortPending: session.isTtsrAbortPending,
@@ -536,10 +543,6 @@ export class SessionPublisher {
 			todoPhases: toWireData(session.getTodoPhases()),
 			queuedMessages: toWireData(session.getQueuedMessages()),
 			restorableQueue: toWireData({ steering: steering.map(queuedEntry), followUp: followUp.map(queuedEntry) }),
-			approvals: {
-				scopes: session.extensionRunner?.sessionApprovalKeys() ?? [],
-				grants: sessionApprovalGrantKeys(session.settings.getAgentDir(), session.sessionManager.getSessionId()),
-			},
 			ephemeralMaxTokensPreservesRequest: session.ephemeralMaxTokensPreservesRequest(),
 			settings: settingsSource(session.settings),
 		};
@@ -580,9 +583,12 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
-	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
+	dispose: (publisher, options, held) =>
+		withBorrowedTranscripts(held, () => settle(publisher, publisher.session.dispose(options))),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),
 	waitForIrcReplies: async publisher => settle(publisher, publisher.session.waitForIrcReplies()),
+	relocateTranscript: (publisher, source, destination, oldRoot) =>
+		publisher.session.relocateTranscript(source, destination, oldRoot),
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
@@ -619,6 +625,38 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		publisher.session.sessionManager.appendCustomEntry(customType, data);
 		publisher.schedule();
 	},
+	commitUserTodoEdit: (publisher, phases, reminder) => {
+		publisher.session.commitUserTodoEdit(phases, reminder);
+		publisher.flush(true);
+	},
+	appendLabelChange: (publisher, entryId, label, expected) => {
+		const session = publisher.session;
+		assertTreeNavigationExpected(
+			expected,
+			session.sessionId,
+			session.sessionFile,
+			session.sessionManager.getLeafId(),
+		);
+		const id = session.sessionManager.appendLabelChange(entryId, label);
+		publisher.flush(true);
+		return id;
+	},
+	navigateTree: async (publisher, entryId, options) => {
+		const result = await settle(publisher, publisher.session.navigateTree(entryId, options));
+		// The watched transcript is already flushed; do not clone another copy in the response.
+		delete result.sessionContext;
+		return toWireData(result);
+	},
+	abortBranchSummary: publisher => publisher.session.abortBranchSummary(),
+	resumeAfterAskReanswer: (publisher, request) => publisher.session.resumeAfterAskReanswer(request),
+	listCurrentProviderOAuthAccounts: publisher => publisher.session.listCurrentProviderOAuthAccounts(),
+	pinProviderOAuthAccount: (publisher, provider, credentialId) => {
+		const session = publisher.session;
+		if (session.model?.provider !== provider) return false;
+		const pinned = session.pinProviderOAuthAccount(provider, credentialId);
+		publisher.flush(true);
+		return pinned;
+	},
 	appendModelUsage: (publisher, usage, owner) => {
 		publisher.session.sessionManager.appendModelUsage(usage, owner);
 		publisher.schedule();
@@ -626,19 +664,16 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	flushSession: async publisher => settle(publisher, publisher.session.sessionManager.flush()),
 	ensureOnDisk: async publisher => settle(publisher, publisher.session.sessionManager.ensureOnDisk()),
 	getArtifactPath: (publisher, id) => publisher.session.sessionManager.getArtifactPath(id),
-	getArtifactContent: (publisher, id) => publisher.session.sessionManager.getArtifactContent(id),
 	resume: async publisher => settle(publisher, publisher.session.resume()),
 	retry: async publisher => settle(publisher, publisher.session.retry()),
+	runFocusedAgentCommand: async (publisher, text, actor, images) =>
+		settle(publisher, runFocusedAgentCommand(publisher.session, text, actor, images)),
 	abortRetry: publisher => {
 		publisher.session.abortRetry();
 		publisher.schedule();
 	},
 	abortCompaction: (publisher, reason) => {
 		publisher.session.abortCompaction(reason);
-		publisher.schedule();
-	},
-	abortHandoff: publisher => {
-		publisher.session.abortHandoff();
 		publisher.schedule();
 	},
 	setModelTemporary: async (publisher, model, thinkingLevel, options) =>

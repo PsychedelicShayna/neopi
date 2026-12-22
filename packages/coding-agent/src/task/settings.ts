@@ -11,7 +11,8 @@ import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { $which, APP_NAME, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
 import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
@@ -53,7 +54,7 @@ export const cfgIsolationBackend = register({
 				value: "auto",
 				label: "Auto",
 				description:
-					"Isolated subagents use ovnfs checkouts when ovnfs is found; otherwise (and for worktrees) the PAL picks the best available backend",
+					"Isolated subagents and `/wt` use ovnfs checkouts when ovnfs is found; otherwise (and for other worktrees) the PAL picks the best available backend",
 			},
 			{ value: "apfs", label: "APFS", description: "macOS clonefile reflink (APFS)" },
 			{ value: "btrfs", label: "btrfs", description: "btrfs subvolume snapshot" },
@@ -89,7 +90,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored build artifacts (node_modules, target) carry over; falls back to a plain checkout when the filesystem cannot clone",
+			"Clone NeoPi’s Git worktrees to reuse build files. Clones skip untracked dotenv files; if cloning fails, a regular checkout may copy them when keeping local changes.",
 	},
 });
 
@@ -130,7 +131,7 @@ export const cfgWorktreeOnExit = register({
 	id: "worktree.onExit",
 	protocolDefault: ["rpc", "acp"],
 	type: "enum",
-	values: ["keep", "ask", "remove"] as const,
+	values: ["keep", "ask", "remove", "force"] as const,
 	default: "keep",
 	ui: {
 		tab: "tasks",
@@ -145,6 +146,12 @@ export const cfgWorktreeOnExit = register({
 				label: "Remove",
 				description:
 					"Remove clean worktrees; ask when they have uncommitted changes or new commits. Gitignored files (e.g. `.env`) are deleted too",
+			},
+			{
+				value: "force",
+				label: "Force Remove",
+				description:
+					"Remove every worktree without asking, even with uncommitted changes. Uncommitted work, gitignored files (e.g. `.env`), and commits only on a detached HEAD are lost; new commits on the branch are kept",
 			},
 		],
 	},
@@ -173,18 +180,18 @@ export const cfgOvnfsPath = register({
 		group: "Isolation",
 		label: "ovnfs Binary",
 		description:
-			"ovnfs executable; unset looks for `ovnfs` on PATH. When it is found, ovnfs checkouts (copy-on-write views of a folder, ready in about a second at any size) serve every separate copy: the system prompt tells agents to open checkouts instead of git worktrees or copies, and isolated subagents (when allowed, with `isolation.backend` on auto) run in checkouts instead of native clones",
+			"Path to ovnfs; leave blank to search PATH. Auto uses it for /wt and isolated tasks when found; a checkout failure does not switch backends.",
 	},
 });
 
 /**
  * The ovnfs command agents and isolated subagents use (`ovnfs.path`, else `ovnfs`),
  * or `undefined` when that binary is not found. Read by the system prompt (checkout
- * guidance), the bash git guard, `grep`/`glob` (searches through the daemon), and the
- * task runner (ovnfs-backed isolation when `isolation.backend` is auto).
+ * guidance), the bash git guard, and, when `isolation.backend` is auto, the task
+ * runner (ovnfs-backed isolation) and `/wt` (ovnfs-backed session worktrees).
  */
-export function ovnfsCommand(settings: Settings): string | undefined {
-	const command = cfgOvnfsPath.get(settings)?.trim() || "ovnfs";
+export function ovnfsCommand(settings?: Settings): string | undefined {
+	const command = (settings && cfgOvnfsPath.get(settings)?.trim()) || "ovnfs";
 	return $which(command) ? command : undefined;
 }
 
@@ -232,7 +239,8 @@ export const cfgWorktreeBase = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Worktree Base Directory",
-		description: `Base directory for agent-managed worktrees — task-isolation copies, \`github\` PR checkouts, and \`${APP_NAME} worktree\` cleanup all live here. Unset uses ~/.omp/wt. Must be an absolute or ~-relative path; relative paths are ignored. The OMP_WORKTREE_DIR env var overrides this.`,
+		description:
+			"Base for Git worktrees, native task copies and ovnfs records, not ovnfs mounts. Use an absolute or ~/ path; leave blank for the default. A valid OMP_WORKTREE_DIR wins.",
 	},
 });
 effect(cfgWorktreeBase, value => {
@@ -254,7 +262,8 @@ export const cfgTaskEager = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Prefer Task Delegation",
-		description: "How strongly to push the main agent to delegate work; subagents keep the model's own policy",
+		description:
+			"Choose how strongly NeoPi encourages the main agent to delegate work. This does not change a worker’s own delegation instructions.",
 		options: [
 			{
 				value: "default",
@@ -262,7 +271,39 @@ export const cfgTaskEager = register({
 				description: "Uses the selected model's policy; some models require an explicit delegation request",
 			},
 			{ value: "preferred", label: "Preferred", description: "Adds delegation guidance to the system prompt" },
-			{ value: "always", label: "Always", description: "Prompt guidance plus a first-turn delegation reminder" },
+			{
+				value: "always",
+				label: "Always",
+				description: "Adds prompt guidance and reminders on eligible first turns and after compaction.",
+			},
+		],
+	},
+});
+
+export const cfgTaskAutoParallel = register({
+	id: "task.autoParallel",
+	protocolDefault: ["rpc", "acp"],
+	type: "enum",
+	values: ["off", "suggest", "on"] as const,
+	default: "off",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Auto Parallel",
+		description:
+			"Send excerpts from eligible prompts to the native judge (may cost extra). Requires task outside Plan Mode. Suggest reports the split; On urges the main agent to delegate.",
+		options: [
+			{ value: "off", label: "Off", description: "Never split prompts" },
+			{
+				value: "suggest",
+				label: "Suggest",
+				description: "Ask the native judge to split eligible prompts and report its result without acting on it.",
+			},
+			{
+				value: "on",
+				label: "On",
+				description: "When a prompt splits into independent subtasks, tell the agent to delegate them in parallel",
+			},
 		],
 	},
 });
@@ -277,20 +318,21 @@ export const cfgTaskBatch = register({
 		group: "Subagents",
 		label: "Batch Task Calls",
 		description:
-			"Switch the task tool to its batch shape: one call carries { context, tasks[] } — one subagent per item, with an optional per-item agent (defaulting to the session spawn-policy agent), per-item isolation, and a required shared context prepended to every assignment. With async.enabled=true, each spawn runs as an independent background agent with the normal idle/parked lifecycle; otherwise the call blocks for merged results. Disable to restore the flat single-spawn schema.",
+			"Assign several workers in one task call with shared instructions. The call waits for blocking workers, or for all workers if background jobs aren't available.",
 	},
 });
 
-export const cfgTaskFile = register({
-	id: "task.file",
+export const cfgTaskSteps = register({
+	id: "task.steps",
+	protocolDefault: ["rpc", "acp"],
 	type: "boolean",
 	default: false,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
-		label: "Task Instructions from Files",
+		label: "Sequential Task Steps",
 		description:
-			"Let the task tool read subagent instructions from a file (taskFile), recording its path and SHA-256.",
+			"Give each worker an ordered assignment in stages instead of one prompt. Steps are released as it finishes; long lists may group early steps.",
 	},
 });
 
@@ -304,7 +346,7 @@ export const cfgTaskStructured = register({
 		group: "Subagents",
 		label: "Structured Task Results",
 		description:
-			"Expose outputSchema/schemaMode on the task tool and return subagent results through the yield tool, validated against caller or agent output schemas. Off: task subagents have no yield tool and return their final message as plain text, except agents whose definition sets structured: true. Eval agent()/workpool spawns always keep structured results.",
+			"Allow result schemas for task and /spawn. Without a schema, workers answer normally. Turning this off leaves explicitly structured agents and eval unchanged.",
 	},
 });
 
@@ -317,7 +359,7 @@ export const cfgTaskSpeculativeLaunch = register({
 		group: "Subagents",
 		label: "Speculative Task Launch",
 		description:
-			"Start each batch subagent as soon as its tasks[] item finishes streaming instead of waiting for the whole task call. Launched agents are aborted if the finished call fails validation, is blocked, or its arguments change. Requires auto-allowed task approval and no extension tool lifecycle handlers.",
+			"Start batch workers during streaming if task auto-allows and no lifecycle hooks are active. Rejected or changed calls stop them, but requests may already have been billed.",
 	},
 });
 
@@ -344,7 +386,7 @@ export const cfgTaskPerCallModel = register({
 		group: "Subagents",
 		label: "Per-Call Model",
 		description:
-			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
+			"Allow an exact model choice per subagent call from the routes already permitted. Choose eval only or also task. Project settings can restrict this, not grant access.",
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
@@ -397,7 +439,7 @@ export const cfgTaskPerCallModelAllow = register({
 		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
 		condition: "perCallModelAllowNotProject",
 		description:
-			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
+			"Use exact provider/model-id (with @upstream for pinned OpenRouter or Vercel routes). An empty list adds no filter; project lists can only narrow access, not grant it.",
 	},
 });
 
@@ -446,13 +488,13 @@ export const cfgTaskWorkerThreads = register({
 		group: "Subagents",
 		label: "Subagent Worker Threads",
 		description:
-			"Maximum worker threads for subagents. Up to 8 concurrent subagents run on the main thread; at 9 one worker joins, and one more each time the count doubles (18, 36, 72). Workers stop a minute after no subagent is live in them; 0 keeps every subagent on the main thread",
+			"Cap helper threads, not subagents. Zero disables offloading. The CLI can place new runs on helper threads starting at nine concurrent runs.",
 		options: [
 			{ value: "0", label: "Main thread only" },
-			{ value: "1", label: "Up to 1 worker" },
-			{ value: "2", label: "Up to 2 workers" },
-			{ value: "4", label: "Up to 4 workers", description: "Default" },
-			{ value: "8", label: "Up to 8 workers" },
+			{ value: "1", label: "Up to 1 helper thread" },
+			{ value: "2", label: "Up to 2 helper threads" },
+			{ value: "4", label: "Up to 4 helper threads", description: "Default" },
+			{ value: "8", label: "Up to 8 helper threads" },
 		],
 	},
 });
@@ -464,9 +506,22 @@ export const cfgTaskEnableLsp = register({
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
-		label: "LSP in Subagents",
+		label: "LSP Edit Checks in Subagents",
 		description:
-			"Allow subagents spawned via the task tool to use the lsp tool. Off by default to keep subagents cheap; enable when LSP-aware delegation is worth the extra tokens.",
+			"Run LSP formatting and diagnostics on subagent edits. Off by default to keep subagents cheap; the lsp tool stays available to them either way.",
+	},
+});
+
+/** Allow interactive instances in the same folder to discover and message each other's agents. */
+export const cfgTaskCrossInstance = register({
+	id: "task.crossInstance",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Messaging",
+		label: t("en", "settings.setting.task.crossInstance.label"),
+		description: t("en", "settings.setting.task.crossInstance.description"),
 	},
 });
 
@@ -499,7 +554,7 @@ export const cfgTaskMaxRuntimeMs = register({
 		group: "Subagents",
 		label: "Max Subagent Runtime",
 		description:
-			"Hard wall-clock limit per subagent (ms). 0 disables it. Defense-in-depth against provider-side stream hangs that escape the inference-layer watchdog; triggers a normal subagent abort with a 'timed out' reason.",
+			"Stop a worker after this many milliseconds of elapsed time, even if it is still waiting on a provider. Zero means no time limit.",
 		options: [
 			{ value: "0", label: "Unlimited", description: "Default" },
 			{ value: "300000", label: "5 minutes" },
@@ -519,7 +574,7 @@ export const cfgTaskCompletionProbe = register({
 		group: "Subagents",
 		label: "Subagent Completion Probe",
 		description:
-			"Ask a working subagent, through a cached side request like /btw, to estimate how complete its task is: after 2, 5, 10 and 30 more minutes, then hourly. The estimate shows next to the subagent in wait and task views. Only subagents spawned by the main agent of an interactive session are asked; print, RPC, ACP and SDK runs never probe.",
+			"In the TUI, ask active first-level NeoPi workers for progress. Each check sends worker context in an extra model request. External harnesses are excluded.",
 	},
 });
 
@@ -539,7 +594,7 @@ export const cfgDefinitionGenerationConversationTtlMs = register({
 		group: "Agent Definitions",
 		label: "Generation Conversation TTL",
 		description:
-			"Keep agent and advisor generation conversations in memory for this many milliseconds after the last generation. Default: 1 hour. 0 disables retention; nothing is saved to disk.",
+			"Milliseconds NeoPi keeps generation chats in memory for follow-up edits. Zero stops retaining the chat locally, not sending requests or caching by the provider.",
 		options: [
 			{ value: "0", label: "No retention" },
 			{ value: "300000", label: "5 minutes" },
@@ -557,7 +612,7 @@ export const cfgTaskAgentIdleTtlMs = register({
 		group: "Subagents",
 		label: "Agent Idle TTL",
 		description:
-			"How long an idle subagent stays live in memory before being parked to disk (ms). Parked agents are revived automatically when messaged or resumed. 0 keeps idle agents live until exit.",
+			"Park keep-alive workers after this many idle milliseconds. They can reopen from a saved transcript. Zero disables automatic parking.",
 	},
 });
 
@@ -570,9 +625,9 @@ export const cfgTaskSoftRequestBudget = register({
 		group: "Subagents",
 		label: "Soft Subagent Request Budget",
 		description:
-			"Soft per-subagent request budget (assistant requests per run). Crossing it injects a wrap-up steering notice (see task.softRequestBudgetNotice); at 1.5x the budget the run is force-stopped and the agent must hand back its partial findings. 0 disables the guard. Bundled scout/sonic agents cap out at a lower built-in budget, so a value below that cap still applies to them. A task.agentSoftRequestBudget entry replaces this budget for the agent it names.",
+			"For NeoPi workers: may warn at the request limit, ask for a final report at 1.5×, and abort after 5 more requests. 0 disables the general limit, not agent overrides.",
 		options: [
-			{ value: "0", label: "Disabled" },
+			{ value: "0", label: "No general budget" },
 			{ value: "90", label: "90 requests" },
 			{ value: "150", label: "150 requests" },
 			{ value: "200", label: "200 requests", description: "Default" },
@@ -631,9 +686,12 @@ export const cfgTaskMaxEffort = register({
 		group: "Subagents",
 		label: "Legacy Per-Spawn Effort Ceiling",
 		description:
-			"Only in legacy effort mode: cap coarse per-spawn effort hints and per-call model effort. Explicit levels are clamped to the highest supported effort at or below this ceiling; per-call models with no supported effort at or below it are refused. Cold revival re-applies the cap. Replacement mode uses per-model effort rules instead.",
+			"In Legacy Hints, cap effort for per-call models and explicit lo/med/hi hints. A call can be rejected if the model has no allowed effort level.",
 		condition: "legacyEffortPolicy",
-		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
+		options: THINKING_EFFORTS.map(level => {
+			const { value, label } = getThinkingLevelMetadata(level);
+			return { value, label, description: level === "max" ? "Allow any supported effort" : `Cap at ${label}` };
+		}),
 	},
 });
 
@@ -646,6 +704,7 @@ export const cfgTaskDisabledAgents = register({
 
 export const cfgTaskAgentModelOverrides = register({
 	id: "task.agentModelOverrides",
+	modelSelectors: "record",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: DEFAULT_AGENT_MODEL_OVERRIDES,
@@ -677,6 +736,14 @@ export const cfgTaskAgentAccountPools = register({
 
 export const cfgTaskAgentPrewalk = register({
 	id: "task.agentPrewalk",
+	modelSelectors: "record",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: {} as Record<string, string>,
+});
+
+export const cfgTaskAgentPrewalkAuto = register({
+	id: "task.agentPrewalkAuto",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
@@ -684,6 +751,7 @@ export const cfgTaskAgentPrewalk = register({
 
 export const cfgTaskAgentAdvisor = register({
 	id: "task.agentAdvisor",
+	modelSelectors: "record",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
@@ -698,7 +766,7 @@ export const cfgTaskPrewalk = register({
 		group: "Subagents",
 		label: "Generic Task Prewalk",
 		description:
-			"Arm prewalk for the bundled generic `task` subagent: it starts on its resolved model, plans and begins the implementation, then hands off to the 'smol' role at its first edit/write. Per-agent overrides (task.agentPrewalk, configured from the /agents hub) and user agent `prewalk` frontmatter apply regardless of this toggle.",
+			"Switch the bundled task agent’s model on a qualifying edit or write after it uses todo, if available. Agent overrides win; per-call models skip prewalk.",
 	},
 });
 

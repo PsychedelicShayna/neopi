@@ -17,6 +17,7 @@
  * (`app.tools.expand`) swaps it in, wrapped.
  */
 import { type Component, Ellipsis, ScrollView, type TUI, truncateToWidth, wrapTextWithAnsi } from "../index";
+import { t, t as translate } from "@oh-my-pi/pi-utils/i18n";
 import { formatKeyHints, formatTooltipKey } from "../app-keybindings";
 import { OverlayPanel, PanelDivider, PanelRows } from "../chrome/overlay-box";
 import { editorKey, editorKeys } from "../chrome/keybinding-hints";
@@ -26,16 +27,18 @@ import {
 	appToolsExpandKey,
 	matchesAppApprove,
 	matchesAppToolsExpand,
-	matchesSelectCancel,
+	matchesAppInterrupt,
 	matchesSelectDown,
 	matchesSelectPageDown,
 	matchesSelectPageUp,
 	matchesSelectUp,
 } from "../keybinding-matchers";
-import { col, item, node } from "../native/describe";
-import { leafKey, type NativeNode, type NativeUiEvent } from "../native/node";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { col, item, node, span } from "../native/describe";
+import { leafKey, type NativeNode, type NativeScroll, type NativeUiEvent } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../render/render-utils";
+import { provenanceColor, uiProvenance, uiProvenanceSuffix } from "../theme/provenance";
 import { theme } from "../theme/theme";
 import { CountdownTimer } from "../chrome/countdown-timer";
 
@@ -43,8 +46,6 @@ import { CountdownTimer } from "../chrome/countdown-timer";
 const MAX_DETAIL_ROWS: number = PREVIEW_LIMITS.COLLAPSED_ITEMS;
 /** Enter and the approve key are ignored this long after mount, so a key sent as the prompt appears cannot answer it. */
 export const APPROVE_ARM_MS = 500;
-/** The Deny row while a composer draft holds Enter: sending it denies the call and steers the turn. */
-const DENY_AND_SEND_LABEL = "Deny and send message";
 
 /** `grant<N>` takes the Nth of {@link ApprovalDialogOptions.grants}; `remember` toggles their lifetime. */
 type ApprovalAnswer = "once" | "session" | "deny" | "remember" | `grant${number}`;
@@ -105,6 +106,61 @@ function promptDetails(lines: string[]): string[] {
 	return details;
 }
 
+const ALLOWED_SEGMENT_RE = /^(\s*)✓(\s+)(.+)(\s+\((?:allowed: .*|\d+ allowed segments?)\))$/u;
+const PROMPTED_SEGMENT_RE = /^(\s*)\?(\s+)(.+)(\s+\((?:requires approval|prompt: .*|critical pattern)\))$/u;
+
+/**
+ * Indexes `[start, end)` of compound bash segment rows: the indented rows right after the first
+ * `Command:` row, when that row is bare. Lines elsewhere (a multi-line command, code, file
+ * content) are never styled as covered or prompted, however they read.
+ */
+function segmentRowRange(details: readonly string[]): readonly [number, number] {
+	const label = details.findIndex(line => line.startsWith("Command:"));
+	if (label < 0 || details[label] !== "Command:") return [0, 0];
+	let end = label + 1;
+	while (end < details.length && details[end]!.startsWith("  ")) end++;
+	return [label + 1, end];
+}
+
+/** Styles each detail row: segment rows by their covered/prompted marker, the rest in accent. */
+function styleApprovalDetails(details: readonly string[]): { ansi: string; spans?: TspSpan[] }[] {
+	const [start, end] = segmentRowRange(details);
+	return details.map((line, index) =>
+		index >= start && index < end ? styleSegmentLine(line) : { ansi: theme.fg("accent", line) },
+	);
+}
+
+function styleSegmentLine(line: string): { ansi: string; spans?: TspSpan[] } {
+	const allowed = ALLOWED_SEGMENT_RE.exec(line);
+	if (allowed) {
+		const [, indent = "", space = " ", command = "", suffix = ""] = allowed;
+		return {
+			ansi: `${indent}${theme.fg("success", "✓")}${space}${theme.fg("dim", `${command}${suffix}`)}`,
+			spans: [
+				...(indent ? [span(indent)] : []),
+				span("✓", "success"),
+				span(space),
+				span(`${command}${suffix}`, "dim"),
+			],
+		};
+	}
+	const prompted = PROMPTED_SEGMENT_RE.exec(line);
+	if (prompted) {
+		const [, indent = "", space = " ", command = "", suffix = ""] = prompted;
+		return {
+			ansi: `${indent}${theme.fg("warning", "?")}${space}${theme.bold(theme.fg("accent", command))}${theme.fg("warning", suffix)}`,
+			spans: [
+				...(indent ? [span(indent)] : []),
+				span("?", "warning"),
+				span(space),
+				span(command, "accent strong"),
+				span(suffix, "warning"),
+			],
+		};
+	}
+	return { ansi: theme.fg("accent", line) };
+}
+
 export class ApprovalDialogComponent implements Component {
 	readonly #title: string;
 	readonly #summary: readonly string[];
@@ -125,6 +181,10 @@ export class ApprovalDialogComponent implements Component {
 	#native: NativeNode | undefined;
 	/** Whether a draft held the keys when {@link #native} was described: it moves the highlight. */
 	#nativeDrafting = false;
+	/** Page Up/Down forwarded to the terminal's details scroller: bumped per key press. */
+	#nativeScroll: NativeScroll = { by: "start", n: 0 };
+	/** The summary's first prompted compound-bash segment row when it opens past {@link MAX_DETAIL_ROWS}. */
+	#promptedRow: number | undefined;
 	readonly #armedAt = performance.now() + APPROVE_ARM_MS;
 	readonly #countdown: CountdownTimer | undefined;
 
@@ -140,9 +200,20 @@ export class ApprovalDialogComponent implements Component {
 		this.#summary = promptDetails(lines);
 		this.#full =
 			options.fullPrompt === undefined ? undefined : promptDetails(sanitizeDisplayLines(options.fullPrompt));
+		const [segmentStart, segmentEnd] = segmentRowRange(this.#summary);
+		const firstPrompted = this.#summary
+			.slice(segmentStart, segmentEnd)
+			.findIndex(line => PROMPTED_SEGMENT_RE.test(line));
+		if (firstPrompted >= 0 && segmentStart + firstPrompted >= MAX_DETAIL_ROWS) {
+			this.#promptedRow = segmentStart + firstPrompted;
+			this.#scrollOffset = this.#promptedRow - MAX_DETAIL_ROWS + 1;
+		}
 		this.#choices = this.#buildChoices();
 		this.#choice = this.#choices.findIndex(choice => choice.answer === "once");
-		this.#panel = new OverlayPanel(title, "omp.overlay.approval");
+		this.#panel = new OverlayPanel(
+			title + uiProvenanceSuffix("features", "approval-dialog", true),
+			"omp.overlay.approval",
+		);
 		this.#footer.setHeight(1);
 		this.#panel.addChild(this.#body);
 		this.#panel.addChild(this.#choiceRows);
@@ -154,7 +225,7 @@ export class ApprovalDialogComponent implements Component {
 				options.timeout,
 				options.tui,
 				seconds => {
-					this.#panel.title = `${title} (${seconds}s)`;
+					this.#panel.title = `${title}${uiProvenanceSuffix("features", "approval-dialog", true)} (${seconds}s)`;
 				},
 				() => {
 					options.onTimeout?.();
@@ -168,14 +239,16 @@ export class ApprovalDialogComponent implements Component {
 		const grants = this.options.grants ?? [];
 		const glyph = this.#rememberAlways ? theme.checkbox.checked : theme.checkbox.unchecked;
 		return [
-			...(grants.length > 0 ? [{ label: `${glyph} Remember across sessions`, answer: "remember" as const }] : []),
+			...(grants.length > 0
+				? [{ label: `${glyph} ${t("tui.approval.remember")}`, answer: "remember" as const }]
+				: []),
 			...grants.map((grant, index) => ({
 				label: this.#rememberAlways ? grant.alwaysLabel : grant.label,
 				answer: `grant${index}` as const,
 			})),
-			{ label: grants.length > 0 ? "Approve Once" : "Approve", answer: "once" },
+			{ label: t(grants.length > 0 ? "tui.approval.approve_once" : "tui.approval.approve"), answer: "once" },
 			...(this.options.session ? [{ label: this.options.session.label, answer: "session" as const }] : []),
-			{ label: "Deny", answer: "deny" },
+			{ label: t("tui.approval.deny"), answer: "deny" },
 		];
 	}
 
@@ -214,12 +287,7 @@ export class ApprovalDialogComponent implements Component {
 			return;
 		}
 		const draft = this.options.draft;
-		// The composer's clear key (Ctrl+C, also a cancel key) clears a draft before it denies.
-		if (draft?.hasDraft() && getKeybindings().matches(keyData, "app.clear")) {
-			this.#editDraft(draft, keyData);
-			return;
-		}
-		if (matchesSelectCancel(keyData)) {
+		if (matchesAppInterrupt(keyData)) {
 			this.#finish("deny");
 			return;
 		}
@@ -230,8 +298,8 @@ export class ApprovalDialogComponent implements Component {
 		const page = Math.max(1, this.#bodyRows - 1);
 		if (matchesSelectUp(keyData)) this.#moveChoice(-1);
 		else if (matchesSelectDown(keyData)) this.#moveChoice(1);
-		else if (matchesSelectPageUp(keyData)) this.#scroll(-page);
-		else if (matchesSelectPageDown(keyData)) this.#scroll(page);
+		else if (matchesSelectPageUp(keyData)) this.#scroll(-page, "page-up");
+		else if (matchesSelectPageDown(keyData)) this.#scroll(page, "page-down");
 		else if (getKeybindings().matches(keyData, "tui.select.confirm")) {
 			if (performance.now() >= this.#armedAt) this.#take(this.#choices[this.#choice]!.answer);
 		}
@@ -309,7 +377,7 @@ export class ApprovalDialogComponent implements Component {
 		const shown = drafting ? this.#choices.length - 1 : this.#choice;
 		this.#choiceRows.setLines(
 			this.#choices.map((choice, index) => {
-				const label = drafting && choice.answer === "deny" ? DENY_AND_SEND_LABEL : choice.label;
+				const label = drafting && choice.answer === "deny" ? t("tui.approval.deny_send") : choice.label;
 				if (index !== shown) return truncateToWidth(`  ${label}`, innerWidth, Ellipsis.Unicode);
 				const color = choice.answer === "deny" ? "error" : "accent";
 				const row = truncateToWidth(`${theme.nav.cursor} ${label}`, innerWidth, Ellipsis.Unicode);
@@ -330,36 +398,74 @@ export class ApprovalDialogComponent implements Component {
 	describe(): NativeNode {
 		const drafting = this.options.draft?.hasDraft() ?? false;
 		if (this.#native && this.#nativeDrafting === drafting) return this.#native;
-		const cancelKey = getKeybindings().getKeys("tui.select.cancel")[0];
+		const cancelKey = getKeybindings().getKeys("app.interrupt")[0] ?? "ctrl+c";
 		const approveKey = appApproveKeys()[0];
-		const deny = actionButton("Deny", "deny", {
+		const deny = actionButton(t("tui.approval.deny"), "deny", {
 			...(cancelKey ? { keys: cancelKey } : {}),
 			tone: "error",
-			title: `Deny this call${cancelKey ? `  ${formatTooltipKey(cancelKey)}` : ""}`,
+			title: `${t("tui.approval.deny_call")}${cancelKey ? `  ${formatTooltipKey(cancelKey)}` : ""}`,
 		});
-		const approve = actionButton(this.options.grants?.length ? "Approve Once" : "Approve", "approve", {
-			...(approveKey ? { keys: approveKey } : {}),
-			tone: "accent",
-			title: `Approve this call${approveKey ? `  ${formatTooltipKey(approveKey)}` : ""}`,
-		});
+		const approve = actionButton(
+			t(this.options.grants?.length ? "tui.approval.approve_once" : "tui.approval.approve"),
+			"approve",
+			{
+				...(approveKey ? { keys: approveKey } : {}),
+				tone: "accent",
+				title: `${t("tui.approval.approve_call")}${approveKey ? `  ${formatTooltipKey(approveKey)}` : ""}`,
+			},
+		);
 		const expandKey = appToolsExpandKey();
 		const expand = this.#full
 			? [
-					actionButton(this.#expanded ? "Less" : "Details", "expand", {
+					actionButton(t(this.#expanded ? "tui.approval.less" : "tui.approval.details"), "expand", {
 						keys: expandKey,
-						title: `${this.#expanded ? "Summarize" : "Show every detail of"} this call  ${formatTooltipKey(expandKey)}`,
+						title: `${t(this.#expanded ? "tui.approval.summarize_call" : "tui.approval.show_details")}  ${formatTooltipKey(expandKey)}`,
 					}),
 				]
 			: [];
 		const children: NativeNode[] = [
-			node("text", { text: this.#title, role: "omp.approval.title", tone: "accent" }, undefined, "title"),
+			node(
+				"text",
+				{
+					spans: [
+						span(this.#title, "accent"),
+						span(
+							uiProvenanceSuffix("features", "approval-dialog"),
+							provenanceColor(uiProvenance("features", "approval-dialog")),
+						),
+					],
+					role: "omp.approval.title",
+				},
+				undefined,
+				"title",
+			),
 		];
 		if (this.#details.length > 0) {
-			// One clipped row per detail like the text view; expanded details wrap.
-			const rows = this.#details.map((line, index) =>
-				node("text", this.#expanded ? { text: line } : { text: line, truncate: "end" }, undefined, String(index)),
+			// One clipped row per detail like the text view; expanded details wrap. A `list` capped at the
+			// text view's row budget is the terminal's scroller (a capped `col` would only clip), so the
+			// rest scrolls by wheel or Page Up/Down while the choices and action bar stay in view.
+			const styledRows = styleApprovalDetails(this.#details);
+			const rows = this.#details.map((line, index) => {
+				const styled = styledRows[index]!;
+				const content = styled.spans ? { spans: styled.spans } : { text: line };
+				const row = node(
+					"text",
+					this.#expanded ? content : { ...content, truncate: "end" },
+					undefined,
+					String(index),
+				);
+				// Like the text view's opening offset: the first prompted segment past the fold scrolls into view on mount.
+				return !this.#expanded && index === this.#promptedRow ? { ...row, reveal: "nearest" as const } : row;
+			});
+			const details = node("col", { role: "omp.approval.details" }, rows, "details");
+			children.push(
+				node(
+					"list",
+					{ max: { lines: MAX_DETAIL_ROWS } },
+					[{ ...details, scroll: this.#nativeScroll }],
+					"details-scroll",
+				),
 			);
-			children.push(node("col", { role: "omp.approval.details" }, rows, "details"));
 		}
 		const choices = this.#choices.map(choice =>
 			item(choice.answer, {
@@ -398,25 +504,39 @@ export class ApprovalDialogComponent implements Component {
 	/** Detail rows at `width`: one clipped row per detail, or wrapped rows once expanded. */
 	#detailLines(width: number): string[] {
 		if (!this.#expanded) {
-			return this.#details.map(line => truncateToWidth(theme.fg("accent", line), width, Ellipsis.Unicode));
+			return styleApprovalDetails(this.#details).map(styled =>
+				truncateToWidth(styled.ansi, width, Ellipsis.Unicode),
+			);
 		}
-		return this.#details.flatMap(line => (line === "" ? [""] : wrapTextWithAnsi(theme.fg("accent", line), width)));
+		const styledRows = styleApprovalDetails(this.#details);
+		return this.#details.flatMap((line, index) =>
+			line === "" ? [""] : wrapTextWithAnsi(styledRows[index]!.ansi, width),
+		);
 	}
 
 	#footerHint(overflows: boolean, drafting: boolean): string {
 		const approve = formatKeyHints(appApproveKeys());
 		const expand = this.#full
-			? ` · ${formatKeyHints([appToolsExpandKey()])} ${this.#expanded ? "less" : "details"}`
+			? ` · ${formatKeyHints([appToolsExpandKey()])} ${t(this.#expanded ? "tui.approval.hint.less" : "tui.approval.hint.details")}`
 			: "";
-		const keys = `${approve} approve · ${editorKey("tui.select.cancel")} deny${expand}`;
-		if (drafting) return `${editorKey("tui.input.submit")} deny and send · ${keys}`;
-		const choose = `${editorKeys("tui.select.up", "tui.select.down")} choose · ${editorKey("tui.select.confirm")} select`;
-		const scroll = overflows ? ` · ${editorKeys("tui.select.pageUp", "tui.select.pageDown")} scroll` : "";
-		return `${choose} · ${keys}${scroll}${this.options.draft ? " · type to deny and steer" : ""}`;
+		const keys = `${approve} ${t("tui.approval.hint.approve")} · ${editorKey("app.interrupt")} ${t("tui.approval.hint.deny")}${expand}`;
+		if (drafting) return `${editorKey("tui.input.submit")} ${t("tui.approval.hint.deny_send")} · ${keys}`;
+		const choose = translate("overlays.approval_dialog.choose_select_hint", {
+			editorKeys: `${editorKeys("tui.select.up", "tui.select.down")}`,
+			editorKey: `${editorKey("tui.select.confirm")}`,
+		});
+		const scroll = overflows
+			? translate("overlays.approval_dialog.scroll_hint", {
+					editorKeys: `${editorKeys("tui.select.pageUp", "tui.select.pageDown")}`,
+				})
+			: "";
+		return `${choose} · ${keys}${scroll}${this.options.draft ? translate("overlays.approval_dialog.deny_steer_hint") : ""}`;
 	}
 
-	#scroll(delta: number): void {
+	#scroll(delta: number, by: "page-up" | "page-down"): void {
 		this.#scrollOffset = Math.max(0, this.#scrollOffset + delta);
+		this.#nativeScroll = { by, n: this.#nativeScroll.n + 1 };
+		this.#native = undefined;
 		this.options.tui?.requestRender();
 	}
 

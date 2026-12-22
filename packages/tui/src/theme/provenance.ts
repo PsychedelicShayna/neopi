@@ -1,6 +1,7 @@
 import { activeThemeSymbol } from "./active-symbols";
 import uiData from "./ui-entry-provenance.json" with { type: "json" };
 import type { ThemeColor } from "./schema";
+import { SYMBOL_PRESETS, type SymbolPreset } from "./symbols";
 import { theme } from "./theme";
 
 export type EntryProvenance = "nightly" | "stable" | "gold" | "silver" | "bronze";
@@ -46,10 +47,16 @@ export function createProvenanceLookup<Kind extends string>(data: ProvenanceEntr
 	return (kind: Kind, id: string): EntryProvenance | undefined => lookup.get(kind)?.get(id);
 }
 
+/** Plain glyph for the active terminal or an explicit transport preset. */
+export function provenanceGlyph(provenance: EntryProvenance, preset?: SymbolPreset): string {
+	const key = provenance === "nightly" || provenance === "stable" ? "provenance.moon" : "provenance.star";
+	return preset ? SYMBOL_PRESETS[preset][key] : activeThemeSymbol(key);
+}
+
 /** Display-only suffix; keep the registry identifier and completion value untouched. */
 export function provenanceSuffix(provenance: EntryProvenance | undefined): string {
 	if (!provenance) return "";
-	return ` ${theme.fg(PROVENANCE_COLORS[provenance], theme.symbol(provenance === "nightly" || provenance === "stable" ? "provenance.moon" : "provenance.star"))}`;
+	return ` ${theme.fg(PROVENANCE_COLORS[provenance], provenanceGlyph(provenance))}`;
 }
 
 export type UiRegistryKind = keyof typeof uiData.fork.nightly;
@@ -59,7 +66,5 @@ export const uiProvenance = createProvenanceLookup(uiData);
 export function uiProvenanceSuffix(kind: UiRegistryKind, id: string, colored = false): string {
 	const provenance = uiProvenance(kind, id);
 	if (colored) return provenanceSuffix(provenance);
-	return provenance
-		? ` ${activeThemeSymbol(provenance === "nightly" || provenance === "stable" ? "provenance.moon" : "provenance.star")}`
-		: "";
+	return provenance ? ` ${provenanceGlyph(provenance)}` : "";
 }

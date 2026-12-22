@@ -167,6 +167,24 @@ describe("dropUnreadableContextImages", () => {
 		expect(await dropUnreadableContextImages(context, OPENAI_RESPONSES_MODEL)).toBe(context);
 	});
 
+	test("re-checks a block whose bytes were replaced while its first decode was pending", async () => {
+		// Unique bytes, so the first pass really decodes instead of hitting a cached verdict.
+		const intact = Buffer.from(
+			await new Bun.Image(Buffer.from(ODD_FRAMED_PNG, "base64")).resize(3, 5).png().bytes(),
+		).toBase64();
+		const image: ImageContent = { type: "image", data: intact, mimeType: "image/png" };
+		const context: Context = { messages: [userMessage([image])] };
+
+		const pending = dropUnreadableContextImages(context, OPENAI_RESPONSES_MODEL);
+		image.data = MIDDLE_ELIDED_PNG;
+		await pending;
+
+		const guarded = await dropUnreadableContextImages(context, OPENAI_RESPONSES_MODEL);
+		const message = guarded.messages[0];
+		if (message?.role !== "user" || !Array.isArray(message.content)) throw new Error("expected user content");
+		expect(textOf(message.content[0])).toContain("image omitted");
+	});
+
 	test("degrades empty inline data and provider references unusable by the active API", async () => {
 		const emptyInline: ImageContent = { type: "image", data: "", mimeType: "image/png" };
 		const foreignReference: ImageContent = {

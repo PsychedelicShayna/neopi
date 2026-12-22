@@ -25,11 +25,15 @@ export function usageFromWire(value: unknown): Usage {
 	if (value === null || typeof value !== "object") return emptyUsage();
 	const usage = value as Record<string, unknown>;
 	const number = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
-	return emptyUsage(
+	const usd =
+		typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0 ? usage.cost : undefined;
+	const result = emptyUsage(
 		number("input_tokens") || number("prompt_tokens"),
 		number("output_tokens") || number("completion_tokens"),
-		number("cost"),
+		usd,
 	);
+	if (usd !== undefined) result.billedUsd = usd;
+	return result;
 }
 
 export function imageBaseUrl(model: Model): string {

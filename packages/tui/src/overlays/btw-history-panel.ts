@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	type Component,
@@ -23,16 +24,17 @@ import {
 	splitBtwInject,
 } from "./btw-history";
 import { BtwInjectAnswer, type BtwInjectState, describeBtwInjectAnswer } from "./btw-inject";
-import { compactImageMarkers, formatVisionMarker } from "../prompt/composer-attachments";
-import { extractImagePastePathsFromText } from "../prompt/custom-editor";
+import { compactImageAttachments, formatVisionMarker } from "../prompt/composer-attachments";
+import { classifyImagePaste } from "../prompt/custom-editor";
+import { OrderedPastes } from "../prompt/ordered-pastes";
 import { BracketedPasteHandler } from "../bracketed-paste";
 import { routeSgrMouseInput, type SgrMouseEvent } from "../mouse";
 import { getMarkdownTheme, type ThemeColor, theme } from "../theme/theme";
-import { appBtwInjectKey, matchesAppBtwInject } from "../keybinding-matchers";
+import { appBtwInjectKey, matchesAppBtwInject, matchesAppInterrupt } from "../keybinding-matchers";
 import type { SpaceHoldHandler } from "../space-hold";
 import { sanitizeErrorLine } from "../chrome/error-block";
 import { sanitizeDisplayLine, sanitizeDisplayText } from "./extensions/display-text";
-import { editorKey, keyHint, rawKeyHint } from "../chrome/keybinding-hints";
+import { boundKeys, editorKey, keyHint, rawKeyHint } from "../chrome/keybinding-hints";
 import { formatKeyHint } from "../app-keybindings";
 import { bottomBorder, row, topBorder } from "../chrome/overlay-box";
 import { padToWidth } from "../render/utils";
@@ -73,6 +75,9 @@ interface BtwHistoryPanelOptions {
 	onCopy: (record: BtwHistoryRecord) => void;
 	onCancel: (record: BtwHistoryRecord) => void;
 	canFollowUp?: (record: BtwHistoryRecord) => boolean;
+	/** Promote this answer into a branch; false keeps the sheet's branch hint hidden. */
+	canBranch?: (record: BtwHistoryRecord) => boolean;
+	onBranch?: (record: BtwHistoryRecord) => void;
 	onFollowUp?: (
 		record: BtwHistoryRecord,
 		question: string,
@@ -87,11 +92,9 @@ interface BtwHistoryPanelOptions {
 	requestRender: () => void;
 	getHeight: () => number;
 	/**
-	 * When true, Esc puts the sheet away (the running answer keeps
-	 * streaming in the background) and `x` cancels it, instead of Esc cancelling
-	 * first. For a host with no inline panel to fall back to (Tern).
+	 * Keep `x` as an additional way to cancel a running answer in hosts without an inline panel.
 	 */
-	escapeHides?: boolean;
+	cancelWithX?: boolean;
 	/** `btw.inject` hooks, given only while it is on for this view. */
 	inject?: BtwHistoryInject;
 }
@@ -119,9 +122,7 @@ interface FollowUpComposer {
 	abortController: AbortController;
 	/** Images pasted into this follow-up, numbered by their `[Image #N]` markers. */
 	images: ImageContent[];
-	/** Image pastes still loading, in paste order; Enter waits for them. */
-	pendingPastes: { settled: boolean; text: string | undefined }[];
-	submitQueued: boolean;
+	pastes: OrderedPastes;
 	notice?: string;
 }
 
@@ -152,6 +153,7 @@ interface BtwHistoryNativeMemo {
 	notice: string | undefined;
 	followUpPending: boolean;
 	canFollowUp: boolean;
+	canBranch: boolean;
 	copied: boolean;
 	canInject: boolean;
 	latestInject: BtwInjectState | undefined;
@@ -164,27 +166,66 @@ interface BtwHistoryNativeMemo {
 }
 
 const STATUS: Record<BtwHistoryRecord["status"], { label: string; color: ThemeColor }> = {
-	running: { label: "Running", color: "accent" },
-	complete: { label: "Complete", color: "success" },
-	cancelled: { label: "Cancelled", color: "warning" },
-	error: { label: "Error", color: "error" },
-	interrupted: { label: "Interrupted", color: "warning" },
+	running: {
+		get label() {
+			return t("overlays.btw_history_panel.status_running");
+		},
+		color: "accent",
+	},
+	complete: {
+		get label() {
+			return t("overlays.btw_history_panel.status_complete");
+		},
+		color: "success",
+	},
+	cancelled: {
+		get label() {
+			return t("overlays.btw_history_panel.status_cancelled");
+		},
+		color: "warning",
+	},
+	error: {
+		get label() {
+			return t("status.chrome.error");
+		},
+		color: "error",
+	},
+	interrupted: {
+		get label() {
+			return t("overlays.btw_history_panel.status_interrupted");
+		},
+		color: "warning",
+	},
 };
 
-const SHEET = { role: "omp.overlay.btwHistory", anchor: "center", size: "lg", head: "BTW history" } as const;
-const EMPTY_SHEET = { role: "omp.overlay.btwHistory", anchor: "center", size: "md", head: "BTW history" } as const;
+const SHEET = {
+	role: "omp.overlay.btwHistory",
+	anchor: "center",
+	size: "lg",
+	get head() {
+		return t("overlays.btw_history_panel.history_title");
+	},
+} as const;
+const EMPTY_SHEET = {
+	role: "omp.overlay.btwHistory",
+	anchor: "center",
+	size: "md",
+	get head() {
+		return t("overlays.btw_history_panel.history_title");
+	},
+} as const;
 
-/** A status worth naming next to an answer natively; an answered question needs none. */
-function describeStatus(status: BtwHistoryTurn["status"]): TspSpan[] | undefined {
+/** A status worth naming next to an answer natively (history rows, transcript notes); an answered question needs none. */
+export function describeBtwStatus(status: BtwHistoryTurn["status"]): TspSpan[] | undefined {
 	switch (status) {
 		case "running":
-			return [span("●", "accent", { fx: "pulse" }), span(" Answering", "accent")];
+			return [span("●", "accent", { fx: "pulse" }), span(t("overlays.btw_history_panel.answering"), "accent")];
 		case "cancelled":
-			return [span("Cancelled", "warning")];
+			return [span(t("overlays.btw_history_panel.cancelled"), "warning")];
 		case "error":
-			return [span("Failed", "error")];
+			return [span(t("overlays.btw_history_panel.failed"), "error")];
 		case "interrupted":
-			return [span("Interrupted", "warning")];
+			return [span(t("overlays.btw_history_panel.interrupted"), "warning")];
 		case "complete":
 			return undefined;
 	}
@@ -518,8 +559,8 @@ export class BtwHistoryPanel implements Component, Focusable {
 		this.#search.focused = false;
 		this.#keys.reset();
 		const input = new Input();
-		input.prompt = theme.fg("accent", "Follow up: ");
-		input.placeholder = "Ask about this answer…";
+		input.prompt = theme.fg("accent", t("overlays.btw_history_panel.follow_up_prompt"));
+		input.placeholder = t("overlays.btw_history_panel.follow_up_placeholder");
 		input.setUseTerminalCursor(this.#useTerminalCursor);
 		input.spaceHold.handler = this.#options.spaceHold?.(input);
 		const draft = this.#drafts.get(record.id);
@@ -528,8 +569,12 @@ export class BtwHistoryPanel implements Component, Focusable {
 			input,
 			abortController: new AbortController(),
 			images: draft?.images ?? [],
-			pendingPastes: [],
-			submitQueued: false,
+			pastes: new OrderedPastes({
+				deliver: text => input.pasteText(text),
+				run: () => void this.#submitFollowUp(composer, input.getValue()),
+				live: () => this.#composer === composer,
+				afterSettle: () => this.#options.requestRender(),
+			}),
 		};
 		if (draft) {
 			input.setValue(draft.value);
@@ -559,29 +604,26 @@ export class BtwHistoryPanel implements Component, Focusable {
 
 	async #submitFollowUp(composer: FollowUpComposer, value: string): Promise<void> {
 		if (this.#followUpPending || this.#composer !== composer) return;
-		if (composer.pendingPastes.length > 0) {
-			composer.submitQueued = true;
-			return;
-		}
+		if (composer.pastes.holdAction()) return;
 		let question = value.trim();
 		if (!question) {
-			composer.notice = "Enter a follow-up question.";
+			composer.notice = t("overlays.btw_history_panel.follow_up_required");
 			return;
 		}
 		const record = this.#records.find(record => record.id === composer.recordId);
 		if (!record || !this.#canFollowUp(record)) {
-			composer.notice = "A BTW request is busy. Try again when it finishes.";
+			composer.notice = t("overlays.btw_history_panel.request_busy");
 			return;
 		}
 		this.#followUpPending = true;
-		composer.notice = "Starting follow-up…";
+		composer.notice = t("overlays.btw_history_panel.follow_up_starting");
 		this.#options.requestRender();
 		let images: ImageContent[] | undefined;
 		if (composer.images.length > 0) {
 			// Path pastes attach as they finish loading; submit numbers images in text order.
-			const compacted = compactImageMarkers(question, composer.images.length, { byAppearance: true });
-			images = compacted ? compacted.keep.map(index => composer.images[index]!) : composer.images;
-			if (compacted) question = compacted.text.trim();
+			const compacted = compactImageAttachments(question, composer.images);
+			images = compacted.images;
+			question = compacted.text.trim();
 		}
 		try {
 			const accepted = await this.#options.onFollowUp!(
@@ -598,11 +640,15 @@ export class BtwHistoryPanel implements Component, Focusable {
 				this.#focus = "answer";
 				this.#jumpToEnd();
 			} else {
-				composer.notice = `Follow-up was not started. Your draft is kept; ${editorKey("tui.input.submit")} to retry.`;
+				composer.notice = t("overlays.btw_history_panel.follow_up_not_started", {
+					editorKey: `${editorKey("tui.input.submit")}`,
+				});
 			}
 		} catch {
 			if (this.#composer === composer) {
-				composer.notice = `Could not start the follow-up. Your draft is kept; ${editorKey("tui.input.submit")} to retry.`;
+				composer.notice = t("overlays.btw_history_panel.follow_up_start_failed", {
+					editorKey: `${editorKey("tui.input.submit")}`,
+				});
 			}
 		} finally {
 			this.#followUpPending = false;
@@ -632,45 +678,24 @@ export class BtwHistoryPanel implements Component, Focusable {
 	beginPaste(): (text: string | undefined) => boolean {
 		const composer = this.#composer;
 		if (!composer) return () => false;
-		const pending: { settled: boolean; text: string | undefined } = { settled: false, text: undefined };
-		composer.pendingPastes.push(pending);
-		return text => {
-			if (this.#composer !== composer || pending.settled) return false;
-			pending.settled = true;
-			pending.text = text;
-			// A failed read releases the wait, but must not send the follow-up without its image.
-			if (!text) composer.submitQueued = false;
-			let delivered = 0;
-			for (const paste of composer.pendingPastes) {
-				if (!paste.settled) break;
-				if (paste.text) composer.input.pasteText(paste.text);
-				delivered++;
-			}
-			composer.pendingPastes.splice(0, delivered);
-			if (composer.pendingPastes.length === 0 && composer.submitQueued) {
-				composer.submitQueued = false;
-				void this.#submitFollowUp(composer, composer.input.getValue());
-			}
-			this.#options.requestRender();
-			return !!text;
-		};
+		return composer.pastes.begin();
 	}
 
 	/** Enhanced clipboard pastes belong only to the active composer, behind any image still loading. */
 	pasteText(text: string): void {
 		const composer = this.#composer;
 		if (!composer) return;
-		if (composer.pendingPastes.length > 0) this.beginPaste()(text);
-		else composer.input.pasteText(text);
+		composer.pastes.paste(text);
 		this.#options.requestRender();
 	}
 
 	/** A pasted image path or an empty (clipboard image) paste attaches an image; other text is typed. */
 	#paste(content: string): void {
-		const imagePaths = extractImagePastePathsFromText(content);
-		if (content.length === 0 && this.#options.onPasteImage) void this.#options.onPasteImage();
-		else if (imagePaths && this.#options.onPasteImagePath) {
-			for (const path of imagePaths) void this.#options.onPasteImagePath(path);
+		const { onPasteImage, onPasteImagePath } = this.#options;
+		const image = classifyImagePaste(content);
+		if (image.kind === "clipboard" && onPasteImage) void onPasteImage();
+		else if (image.kind === "paths" && onPasteImagePath) {
+			for (const path of image.paths) void onPasteImagePath(path);
 		} else this.pasteText(content);
 	}
 
@@ -729,8 +754,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 		}
 		const record = this.#selected();
 		const running = record !== undefined && getBtwLatestTurn(record).status === "running" ? record : undefined;
-		const hides = this.#options.escapeHides === true;
-		if (hides && matchesKey(data, "x")) {
+		if (matchesAppInterrupt(data) || (this.#options.cancelWithX && matchesKey(data, "x"))) {
 			if (running) this.#options.onCancel(running);
 			return;
 		}
@@ -740,6 +764,10 @@ export class BtwHistoryPanel implements Component, Focusable {
 		}
 		if (matchesKey(data, "c")) {
 			if (record && getBtwCopyText(record) !== undefined) this.#options.onCopy(record);
+			return;
+		}
+		if (matchesKey(data, "b")) {
+			if (record && this.#options.canBranch?.(record)) this.#options.onBranch?.(record);
 			return;
 		}
 		if (this.#options.inject && matchesAppBtwInject(data)) {
@@ -755,8 +783,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 		const action = this.#keys.read(data);
 		if (!action || action === "pending") return;
 		if (action.kind === "cancel") {
-			if (running && !hides) this.#options.onCancel(running);
-			else this.#options.onClose();
+			this.#options.onClose();
 			return;
 		}
 		if (action.kind === "search") {
@@ -838,6 +865,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 		const records = this.#visibleRecords();
 		const composer = this.#composer;
 		const canFollowUp = record !== undefined && this.#canFollowUp(record);
+		const canBranch = record !== undefined && this.#options.canBranch?.(record) === true;
 		const copied = record !== undefined && this.#isCopied(record);
 		const canInject = record !== undefined && this.#options.inject?.canSend(record) === true;
 		const latestInject = record && this.#options.inject?.state(record, getBtwTurns(record).length - 1);
@@ -851,6 +879,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 			memo.notice === composer?.notice &&
 			memo.followUpPending === this.#followUpPending &&
 			memo.canFollowUp === canFollowUp &&
+			memo.canBranch === canBranch &&
 			memo.copied === copied &&
 			memo.canInject === canInject &&
 			memo.latestInject === latestInject &&
@@ -885,7 +914,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 		} else {
 			children.push(this.#describeEmpty());
 		}
-		children.push(this.#describeActions(record, canFollowUp, copied, canInject));
+		children.push(this.#describeActions(record, canFollowUp, canBranch, copied, canInject));
 		// The sheet is the frame (`nativeOverlay`); its last row is the pinned footer.
 		const described = col(children, { gap: "none" });
 		this.#native = {
@@ -897,6 +926,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 			notice: composer?.notice,
 			followUpPending: this.#followUpPending,
 			canFollowUp,
+			canBranch,
 			copied,
 			canInject,
 			latestInject,
@@ -920,6 +950,9 @@ export class BtwHistoryPanel implements Component, Focusable {
 					return;
 				case "copy-answer":
 					if (record && getBtwCopyText(record) !== undefined) this.#options.onCopy(record);
+					break;
+				case "branch":
+					if (record && this.#options.canBranch?.(record)) this.#options.onBranch?.(record);
 					break;
 				case "inject":
 					this.#sendInject(record);
@@ -971,8 +1004,16 @@ export class BtwHistoryPanel implements Component, Focusable {
 		const items = this.#visibleRecords().map(record => {
 			const followUps = record.followUps?.length ?? 0;
 			const detail: TspSpan[] = [span(this.#listStamp(record.createdAt, now), "mono")];
-			if (followUps > 0) detail.push(span(` · ${followUps} follow-up${followUps === 1 ? "" : "s"}`));
-			const status = describeStatus(getBtwLatestTurn(record).status);
+			if (followUps > 0)
+				detail.push(
+					span(
+						t("overlays.btw_history_panel.follow_up_count", {
+							followUps: `${followUps}`,
+							plural: `${followUps === 1 ? "" : "s"}`,
+						}),
+					),
+				);
+			const status = describeBtwStatus(getBtwLatestTurn(record).status);
 			// The question is markdown: its `code` reads as mono, without the backticks.
 			const label = sanitizeDisplayLine(getBtwTopicLabel(record))
 				.split(/`([^`]+)`/)
@@ -1032,14 +1073,14 @@ export class BtwHistoryPanel implements Component, Focusable {
 			index === 0
 				? [span(this.#dateFormat.format(turn.createdAt))]
 				: [
-						span("Follow-up · "),
+						span(t("overlays.btw_history_panel.follow_up_heading")),
 						span(
 							(isSameLocalDay(turn.createdAt, topicCreatedAt) ? this.#timeFormat : this.#dateFormat).format(
 								turn.createdAt,
 							),
 						),
 					];
-		const status = describeStatus(turn.status);
+		const status = describeBtwStatus(turn.status);
 		if (status) meta.push(span("  ·  "), ...status);
 		// The question stays markdown so its inline code and links render.
 		const children: NativeChild[] = [
@@ -1053,14 +1094,24 @@ export class BtwHistoryPanel implements Component, Focusable {
 				? describeBtwInjectAnswer(block.parts, block.state === "sent", stream)
 				: turn.answer.trim()
 					? md(sanitizeDisplayText(turn.answer), { stream })
-					: text([span(stream ? "Thinking…" : "No answer text.", "dim")], { role: "omp.btw.pending" });
+					: text(
+							[
+								span(
+									stream
+										? t("overlays.btw_history_panel.thinking")
+										: t("overlays.btw_history_panel.no_answer_text"),
+									"dim",
+								),
+							],
+							{ role: "omp.btw.pending" },
+						);
 			children.push(node("col", { role: "omp.btw.answer" }, [answer], "answer"));
 		}
 		if (turn.error) {
 			children.push(text([span(sanitizeErrorLine(turn.error), "error")], { role: "omp.btw.error", wrap: "word" }));
 		}
 		if (turn.status === "interrupted") {
-			children.push(text([span("Not resumed in this view.", "muted")], { role: "omp.btw.note" }));
+			children.push(text([span(t("overlays.btw_history_panel.not_resumed"), "muted")], { role: "omp.btw.note" }));
 		}
 		return node("col", { role: "omp.btw.turn" }, children, key);
 	}
@@ -1085,14 +1136,19 @@ export class BtwHistoryPanel implements Component, Focusable {
 			"col",
 			{ role: "omp.btw.empty", align: "center", gap: "sm" },
 			[
-				text(this.#search.query ? "No matching side questions" : "No side questions yet", {
-					role: "omp.btw.empty.title",
-				}),
+				text(
+					this.#search.query
+						? t("overlays.btw_history_panel.no_matching_questions")
+						: t("overlays.btw_history_panel.no_questions"),
+					{
+						role: "omp.btw.empty.title",
+					},
+				),
 				text(
 					[
-						span("Ask one with "),
+						span(t("overlays.btw_history_panel.ask_with")),
 						span("/btw <question>", "code"),
-						span(". The answer stays out of the main conversation."),
+						span(t("overlays.btw_history_panel.answer_outside_main")),
 					],
 					{ role: "omp.btw.empty.hint", wrap: "word" },
 				),
@@ -1109,30 +1165,58 @@ export class BtwHistoryPanel implements Component, Focusable {
 	#describeActions(
 		record: BtwHistoryRecord | undefined,
 		canFollowUp: boolean,
+		canBranch: boolean,
 		copied: boolean,
 		canInject: boolean,
 	): NativeNode {
 		if (this.#composer) {
 			return actionBar([
 				null,
-				actionButton(this.#followUpPending ? "Cancel send" : "Back", "back", { keys: "escape" }),
-				actionButton("Discard draft", "discard"),
-				actionButton(this.#followUpPending ? "Sending…" : "Send", "send", { keys: "enter", tone: "accent" }),
+				actionButton(
+					this.#followUpPending
+						? t("overlays.btw_history_panel.cancel_send")
+						: t("overlays.btw_history_panel.back"),
+					"back",
+					{ keys: "escape" },
+				),
+				actionButton(t("overlays.btw_history_panel.discard_draft"), "discard"),
+				actionButton(
+					this.#followUpPending ? t("overlays.btw_history_panel.sending") : t("overlays.btw_history_panel.send"),
+					"send",
+					{ keys: "enter", tone: "accent" },
+				),
 			]);
 		}
 		const running = record !== undefined && getBtwLatestTurn(record).status === "running";
-		const hides = this.#options.escapeHides === true;
 		const buttons: (NativeNode | null)[] = [];
-		if (running) buttons.push(actionButton("Stop answer", "stop", { keys: hides ? "x" : "escape" }));
-		if (canInject) buttons.push(actionButton("Inject into main", "inject", { keys: appBtwInjectKey() }));
+		if (running)
+			buttons.push(
+				actionButton(t("overlays.btw_controller.stop_answer"), "stop", {
+					keys: boundKeys("app.interrupt", ["ctrl+c"])[0],
+				}),
+			);
+		if (canInject)
+			buttons.push(actionButton(t("overlays.btw_history_panel.inject_main"), "inject", { keys: appBtwInjectKey() }));
+		if (canBranch) buttons.push(actionButton(t("overlays.btw_history_panel.branch_chat"), "branch", { keys: "b" }));
 		if (record && getBtwCopyText(record) !== undefined) {
-			buttons.push(actionButton(copied ? "Copy again" : "Copy answer", "copy-answer", { keys: "c" }));
-			if (copied) buttons.push(text([span("✓ Copied", "success")], { role: "omp.btw.copied" }));
+			buttons.push(
+				actionButton(
+					copied ? t("overlays.btw_history_panel.copy_again") : t("overlays.btw_controller.copy_answer"),
+					"copy-answer",
+					{ keys: "c" },
+				),
+			);
+			if (copied)
+				buttons.push(text([span(t("overlays.btw_history_panel.copied"), "success")], { role: "omp.btw.copied" }));
 		}
 		buttons.push(null);
-		// Clicking Close always dismisses the sheet; its tooltip names Esc only where Esc does too.
-		buttons.push(actionButton("Close", "close", running && !hides ? undefined : { keys: "escape" }));
-		if (canFollowUp) buttons.push(actionButton("Follow up", "follow-up", { keys: "f", tone: "accent" }));
+		buttons.push(
+			actionButton(t("tui.picker.close"), "close", { keys: boundKeys("app.navigation.dismiss", ["escape"])[0] }),
+		);
+		if (canFollowUp)
+			buttons.push(
+				actionButton(t("overlays.btw_history_panel.follow_up"), "follow-up", { keys: "f", tone: "accent" }),
+			);
 		return actionBar(buttons);
 	}
 
@@ -1145,8 +1229,8 @@ export class BtwHistoryPanel implements Component, Focusable {
 				theme.fg(
 					"muted",
 					this.#search.query
-						? "No matching side questions."
-						: "No side questions yet.\n\nUse /btw QUESTION to start one.",
+						? t("overlays.btw_history_panel.no_matching_questions_full")
+						: t("overlays.btw_history_panel.no_questions_help"),
 				),
 				0,
 				0,
@@ -1231,23 +1315,28 @@ export class BtwHistoryPanel implements Component, Focusable {
 				width,
 			),
 			"",
-			theme.bold(theme.fg("accent", "Question")),
+			theme.bold(theme.fg("accent", t("tui.ask.question"))),
 			...question.render(width),
 			"",
-			theme.bold(theme.fg("accent", "Answer")),
+			theme.bold(theme.fg("accent", t("overlays.btw_history_panel.answer"))),
 		];
 		if (block) lines.push(...new BtwInjectAnswer(block.parts, block.state === "sent").render(width));
 		else if (turn.answer.trim()) lines.push(...answer.render(width));
 		else
 			lines.push(
 				...wrapTextWithAnsi(
-					theme.fg("dim", turn.status === "running" ? "Waiting for response…" : "No answer text."),
+					theme.fg(
+						"dim",
+						turn.status === "running"
+							? t("overlays.btw_history_panel.waiting_response")
+							: t("overlays.btw_history_panel.no_answer_text"),
+					),
 					width,
 				),
 			);
 		if (turn.error) lines.push("", ...wrapTextWithAnsi(theme.fg("error", sanitizeErrorLine(turn.error)), width));
 		if (turn.status === "interrupted")
-			lines.push("", ...wrapTextWithAnsi(theme.fg("muted", "Not resumed in this view."), width));
+			lines.push("", ...wrapTextWithAnsi(theme.fg("muted", t("overlays.btw_history_panel.not_resumed")), width));
 		return {
 			turn: {
 				question: turn.question,
@@ -1272,7 +1361,10 @@ export class BtwHistoryPanel implements Component, Focusable {
 			const inner = Math.max(1, width - 1);
 			const lines: string[] = [];
 			if (record && this.#isCopied(record)) {
-				lines.push(...wrapTextWithAnsi(theme.fg("success", "✓ Copied to clipboard"), inner), "");
+				lines.push(
+					...wrapTextWithAnsi(theme.fg("success", t("overlays.btw_history_panel.copied_clipboard")), inner),
+					"",
+				);
 			}
 			if (record) {
 				const turns = getDisplayTurns(record);
@@ -1294,8 +1386,8 @@ export class BtwHistoryPanel implements Component, Focusable {
 						theme.fg(
 							"muted",
 							this.#search.query
-								? "No matching side questions."
-								: "No side questions yet. Use /btw QUESTION to start one.",
+								? t("overlays.btw_history_panel.no_matching_questions_full")
+								: t("overlays.btw_history_panel.no_questions_help_inline"),
 						),
 						inner,
 					),
@@ -1311,7 +1403,10 @@ export class BtwHistoryPanel implements Component, Focusable {
 	}
 
 	#focusLabel(focus: "list" | "answer"): string {
-		const label = focus === "list" ? `History (${this.#records.length})` : "Details";
+		const label =
+			focus === "list"
+				? t("overlays.btw_history_panel.history_count", { length: `${this.#records.length}` })
+				: t("tools.common.details");
 		return this.#focus === focus
 			? theme.bold(theme.fg("accent", `${theme.nav.cursor} ${label}`))
 			: theme.fg("muted", `  ${label}`);
@@ -1340,26 +1435,52 @@ export class BtwHistoryPanel implements Component, Focusable {
 		const running = latest?.status === "running";
 		const actions = composer
 			? [
-					keyHint("tui.input.submit", this.#followUpPending ? "starting…" : "send"),
-					keyHint("tui.select.cancel", this.#followUpPending ? "cancel send (keep draft)" : "back (keep draft)"),
+					keyHint(
+						"tui.input.submit",
+						this.#followUpPending
+							? t("overlays.btw_history_panel.hint_starting")
+							: t("overlays.btw_history_panel.hint_send"),
+					),
+					keyHint(
+						"tui.select.cancel",
+						this.#followUpPending
+							? t("overlays.btw_history_panel.hint_cancel_send")
+							: t("overlays.btw_history_panel.hint_back"),
+					),
 				]
 			: [
-					keyHint("tui.select.cancel", running && !this.#options.escapeHides ? "cancel answer" : "close"),
-					...(running && this.#options.escapeHides ? [rawKeyHint("x", "cancel")] : []),
-					...(this.#records.length > 1 ? [rawKeyHint(["tab", "ctrl+/"], "switch pane")] : []),
+					keyHint("app.navigation.dismiss", t("settings.selector.close")),
+					...(running ? [keyHint("app.interrupt", t("overlays.btw_history_panel.hint_cancel_answer"))] : []),
+					...(running && this.#options.cancelWithX ? [rawKeyHint("x", t("tui.ask.hint.cancel"))] : []),
+					...(this.#records.length > 1
+						? [rawKeyHint(["tab", "ctrl+/"], t("overlays.btw_history_panel.hint_switch_pane"))]
+						: []),
 				];
 		if (!composer) {
-			if (record && this.#canFollowUp(record)) actions.push(rawKeyHint(["f", "enter"], "follow up"));
+			if (record && this.#canFollowUp(record))
+				actions.push(rawKeyHint(["f", "enter"], t("overlays.btw_history_panel.hint_follow_up")));
 			const injectKey = appBtwInjectKey();
 			if (injectKey && record && this.#options.inject?.canSend(record))
 				actions.push(rawKeyHint(injectKey, "inject"));
 			if (record && getBtwCopyText(record) !== undefined) {
 				if (this.#isCopied(record))
-					actions.push(theme.fg("success", `✓ copied · ${formatKeyHint("c")} to copy again`));
-				else actions.push(rawKeyHint("c", inner < 40 ? "copy" : "copy answer"));
+					actions.push(
+						theme.fg("success", t("overlays.btw_history_panel.hint_copied", { value: `${formatKeyHint("c")}` })),
+					);
+				else
+					actions.push(
+						rawKeyHint(
+							"c",
+							inner < 40
+								? t("overlays.btw_history_panel.hint_copy")
+								: t("overlays.btw_history_panel.hint_copy_answer"),
+						),
+					);
 			}
+			if (record && this.#options.canBranch?.(record))
+				actions.push(rawKeyHint("b", inner < 40 ? "branch" : t("overlays.btw_history_panel.hint_branch_chat")));
 		}
-		if (!composer) actions.push("/ search · PgUp/PgDn page · ? help");
+		if (!composer) actions.push(t("overlays.btw_history_panel.hint_navigation"));
 		const actionLines = menuHintLines(actions.join(" · "), inner, composer ? "" : undefined);
 		const chrome = (framed ? 3 + actionLines.length : height >= 3 ? 1 + actionLines.length : 0) + 1;
 		const composerLines: string[] = [];
@@ -1369,7 +1490,12 @@ export class BtwHistoryPanel implements Component, Focusable {
 				composerLines.push(
 					theme.fg(
 						"dim",
-						truncateToWidth(`Topic: ${sanitizeDisplayLine(record ? getBtwTopicLabel(record) : "")}`, inner),
+						truncateToWidth(
+							t("overlays.btw_history_panel.topic", {
+								getBtwTopicLabel: `${sanitizeDisplayLine(record ? getBtwTopicLabel(record) : "")}`,
+							}),
+							inner,
+						),
 					),
 				);
 			}
@@ -1392,7 +1518,7 @@ export class BtwHistoryPanel implements Component, Focusable {
 		this.#bodyHeightLast = bodyHeight;
 		const lines: string[] = [];
 		if (framed) {
-			lines.push(topBorder(width, "BTW history"));
+			lines.push(topBorder(width, t("overlays.btw_history_panel.history_title")));
 			lines.push(this.#labels.render(width)[0] ?? "");
 		} else if (height >= 3) {
 			lines.push(truncateToWidth(this.#focusLabel(this.#focus), width));

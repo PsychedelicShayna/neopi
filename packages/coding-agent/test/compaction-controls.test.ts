@@ -186,7 +186,26 @@ describe("session compaction controls", () => {
 		const read = JSON.parse((await handler.resolve(url, { session })).content);
 		expect(read.resolved.thresholdTokens).toBe(90_000);
 		expect(read.boundaries).toEqual(getSessionCompactionBoundaries(settings, 200_000, model));
+		expect(read.currentTokens).toBeNull();
 		await expect(handler.resolve(url)).rejects.toThrow("calling session");
+	});
+
+	it("reads live session token usage on each protocol call", async () => {
+		const settings = Settings.isolated();
+		let tokens: number | undefined = 0;
+		const session = { settings, getActiveModel: () => model, getContextTokens: () => tokens } as ToolSession;
+		const handler = new CompactionProtocolHandler();
+		const url = parseInternalUrl("compaction://")!;
+		expect(JSON.parse((await handler.resolve(url, { session })).content).currentTokens).toBe(0);
+		tokens = 416_450;
+		expect(JSON.parse((await handler.resolve(url, { session })).content).currentTokens).toBe(416_450);
+		const written = await handler.write(url, JSON.stringify({ action: "propose", values: { asyncEnabled: false } }), {
+			session,
+		});
+		const text = written.content[0]!;
+		expect(text.type === "text" && JSON.parse(text.text).currentTokens).toBe(416_450);
+		tokens = undefined;
+		expect(JSON.parse((await handler.resolve(url, { session })).content).currentTokens).toBeNull();
 	});
 
 	it("dispatches operator JSON from ACP and TUI without invoking manual compaction", async () => {

@@ -3,6 +3,16 @@ import type { InbandTool } from "./types";
 
 const INTENT_PLACEHOLDER = "…";
 
+/** The task recipe leads with the active shape; keep its example ahead of the variable roster. */
+export function placeToolExamples(name: string, description: string, examples: string): string {
+	if (!examples) return description;
+	if (!description) return examples;
+	const split = name === "task" ? description.indexOf("\n") : -1;
+	return split < 0
+		? `${description}\n\n${examples}`
+		: `${description.slice(0, split)}\n${examples}${description.slice(split)}`;
+}
+
 /**
  * Render a tool's examples as an `<examples>` block. Calls render in Python
  * keyword-argument syntax (`name(key="value", n=1)`) regardless of the model's

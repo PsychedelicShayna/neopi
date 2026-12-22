@@ -454,7 +454,7 @@ async function main(): Promise<number> {
 	if (missing.length > 0) {
 		fail(
 			`dependencies are missing (${missing.join(", ")} do not resolve from ${SERVER_DIR}); ` +
-				`run \`bun install --frozen-lockfile\` in the NeoPi checkout root ${path.dirname(DECK_ROOT)}`,
+				`run \`bun install --frozen-lockfile\` in ${DECK_ROOT}`,
 			CONFIG_EXIT_CODE,
 		);
 	}

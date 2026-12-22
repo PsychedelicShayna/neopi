@@ -17,7 +17,13 @@
 import type { Dirent, Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getPluginsDir, isEnoent, normalizeFrontmatterKeys, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import {
+	frontmatterSidecarPath,
+	getPluginsDir,
+	isEnoent,
+	normalizeFrontmatterKeys,
+	parseFrontmatterFile,
+} from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -149,6 +155,13 @@ async function scanStandardSkills(
 				return;
 			}
 			if (!stat.isFile()) return;
+			// Hold the exact sidecar the parser will read (derived from the resolved path) to the same §4.1 boundary.
+			const sidecarPath = frontmatterSidecarPath(skillPath);
+			const sidecar = sidecarPath ? await resolveContainedPath(realRoot, sidecarPath) : undefined;
+			if (sidecar?.status === "outside") {
+				warnings.push(`Skipping skill "${entry.name}": TOML sidecar resolves outside the plugin root`);
+				return;
+			}
 			const content = await readFile(skillPath);
 			if (content === null) {
 				warnings.push(`Skipping skill "${entry.name}": failed to read SKILL.md`);
@@ -159,14 +172,14 @@ async function scanStandardSkills(
 			let rawFrontmatter: Record<string, unknown>;
 			let body: string;
 			try {
-				({ frontmatter: rawFrontmatter, body } = parseFrontmatter(content, {
+				({ frontmatter: rawFrontmatter, body } = parseFrontmatterFile(skillPath, content, {
 					source: skillPath,
 					level: "fatal",
 					repair: false,
 					rawKeys: true,
 				}));
 			} catch {
-				warnings.push(`Skipping skill "${entry.name}": malformed YAML frontmatter`);
+				warnings.push(`Skipping skill "${entry.name}": malformed YAML frontmatter or TOML sidecar`);
 				return;
 			}
 			// §7.1: the Agent Skills specification is the source of truth for skill

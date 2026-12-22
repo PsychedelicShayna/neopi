@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "../../src/config/settings";
 import type { AgentSession } from "../../src/session/agent-session";
 import type { AgentSessionEvent } from "../../src/session/agent-session-events";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../src/session/messages";
@@ -39,6 +40,7 @@ function harness(includeVoiceNote: () => boolean = () => true) {
 	let onSend: ((message: { details?: { noteId?: string } }) => void) | undefined;
 	const session = {
 		modelRegistry: { authStorage: {} },
+		settings: Settings.isolated(),
 		sessionId: "delegation-note-test",
 		sessionManager: {
 			getCwd: () => process.cwd(),
@@ -197,7 +199,9 @@ describe("live delegation provenance", () => {
 		h.fire({ type: "turn.done", turn: { role: "user", transcript: "fix the build" } });
 		h.fire(delegation("d1", "Should I check tests too?"));
 		await flush();
-		expect(h.received[0]?.message.content).toStartWith("fix the build\n\n<voice-agent-note>");
+		expect(h.received[0]?.message.content).toBe(
+			"<realtime_delegation>\n  <input>fix the build</input>\n  <transcript_delta>user: fix the build</transcript_delta>\n  <voice_note>Should I check tests too?</voice_note>\n</realtime_delegation>",
+		);
 		expect(h.received[0]?.message.details).toEqual({
 			operator: "fix the build",
 			voice: "Should I check tests too?",
@@ -206,7 +210,7 @@ describe("live delegation provenance", () => {
 		expect(h.spoken).toEqual(["fix the build"]);
 		await h.controller.stop();
 	});
-	it("reads includeVoiceNote at dispatch, and duplicate voice text never adds a wrapper", async () => {
+	it("reads includeVoiceNote at dispatch and omits an exact repeat from the wrapper", async () => {
 		let include = true;
 		const h = harness(() => include);
 		await h.controller.start();
@@ -216,14 +220,17 @@ describe("live delegation provenance", () => {
 		h.fire({ type: "turn.done", turn: { role: "user", transcript: "the final" } });
 		await flush();
 		expect(h.received[0]?.message).toMatchObject({
-			content: "the final",
+			content:
+				"<realtime_delegation>\n  <input>the final</input>\n  <transcript_delta>user: the final</transcript_delta>\n</realtime_delegation>",
 			details: { operator: "the final", voice: "my note" },
 		});
 		h.fire({ type: "turn.done", turn: { role: "user", transcript: "FIX the build" } });
 		include = true;
-		h.fire(delegation("duplicate", "fix  THE build"));
+		h.fire(delegation("duplicate", "  FIX the build  "));
 		await flush();
-		expect(h.received[1]?.message.content).toBe("FIX the build");
+		expect(h.received[1]?.message.content).toBe(
+			"<realtime_delegation>\n  <input>FIX the build</input>\n  <transcript_delta>user: FIX the build</transcript_delta>\n</realtime_delegation>",
+		);
 		await h.controller.stop();
 	});
 	it("delivers an idle voice-only question and speaks only its consumed answer", async () => {
@@ -279,7 +286,9 @@ describe("live delegation provenance", () => {
 		h.accept(0);
 		await flush();
 		expect(h.spoken).toEqual(["do the first task"]);
-		expect(h.received[0]?.message.content).toBe("do the first task");
+		expect(h.received[0]?.message.content).toBe(
+			"<realtime_delegation>\n  <input>do the first task</input>\n  <transcript_delta>user: do the first task</transcript_delta>\n</realtime_delegation>",
+		);
 		await h.controller.stop();
 	});
 	it("observes consumption before synchronous idle delivery completion", async () => {

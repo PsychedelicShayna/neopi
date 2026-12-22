@@ -62,6 +62,104 @@ function makeBrowser(
 	return browser;
 }
 
+test("availability changes browse group order but not selection, search, or picker stats", async () => {
+	await initTheme(false);
+	const models = ["recent", "blocked", "ordinary"].map(id => makeModel("demo", id));
+	const items = buildBrowserItems(models);
+	const makeSnapshot = (denied: boolean) => ({
+		availabilityFor: (model: Model) =>
+			denied && model.id !== "ordinary"
+				? { source: "catalog" as const, reason: "Unavailable at provider" }
+				: undefined,
+	});
+	let snapshot = makeSnapshot(false);
+	const source = createModelBrowserSource(Settings.isolated(), undefined, undefined, undefined, () => snapshot);
+	const browser = new ModelBrowser(source);
+	browser.setMruOrder(["demo/recent"]);
+	browser.setItems(items);
+	browser.selectSelector("demo/blocked");
+	const grouping = { providers: false, rest: "Models" };
+	const facts = browser.pickerItems(items).items.find(row => row.id === "demo/blocked")?.facts;
+	snapshot = makeSnapshot(true);
+	expect(browser.pickerOrder(grouping).order).toEqual([
+		{ group: "recent", label: "Recent", count: 1 },
+		"demo/recent",
+		{ group: "rest", label: "Models", count: 1 },
+		"demo/ordinary",
+		{ group: "unavailable", label: "Unavailable or recently failed", count: 1 },
+		"demo/blocked",
+	]);
+	const fallback = JSON.stringify(browser.describe());
+	expect(fallback).toContain('"key":"section:heading"');
+	expect(fallback).toContain('"label":"Models"');
+	expect(fallback).toContain('"label":"Unavailable or recently failed"');
+	const catalogue = browser.pickerItems(items);
+	const denied = (catalogue.itemsAdd ?? catalogue.items).find(row => row.id === "demo/blocked");
+	expect(denied?.facts).toEqual(facts);
+	expect(denied?.detail).toEqual([{ t: "Unavailable at provider", s: "error" }]);
+	expect(denied?.disabled).toBeUndefined();
+	expect(browser.getSelected()?.selector).toBe("demo/blocked");
+	browser.setQuery("blocked");
+	expect(browser.pickerOrder(grouping).order).toContain("demo/blocked");
+	expect(browser.render(100).join("\n")).toContain("Unavailable at provider");
+	expect(browser.render(24).join("\n")).not.toContain("Unavailable at provider");
+	browser.setQuery("");
+	snapshot = makeSnapshot(false);
+	expect(browser.pickerOrder(grouping).order.filter(row => typeof row === "string")).toEqual(
+		items.map(item => item.selector),
+	);
+	browser.setMruOrder([]);
+	snapshot = makeSnapshot(true);
+	browser.setItems([items[1]!]);
+	const onlyRestricted = browser.render(24).map(line => Bun.stripANSI(line));
+	expect(onlyRestricted[1]).toContain("Unavailable");
+	expect(onlyRestricted[2]).toContain("demo/blocked");
+	expect(JSON.stringify(browser.describe())).toContain('"t":"Unavailable or recently failed"');
+});
+
+test("regex search follows availability order, and clearing it re-seats current recent and role groups", async () => {
+	await initTheme(false);
+	const items = buildBrowserItems(["model-a", "model-b", "model-c"].map(id => makeModel("demo", id)));
+	const restrict = (restricted: string) => ({
+		availabilityFor: (model: Model) =>
+			model.id === restricted ? { source: "catalog" as const, reason: "Unavailable at provider" } : undefined,
+	});
+	let snapshot = restrict("model-a");
+	const browser = new ModelBrowser(
+		createModelBrowserSource(Settings.isolated(), undefined, undefined, undefined, () => snapshot),
+	);
+	browser.setItems(items);
+	const grouping = { providers: false, rest: "Models" };
+	const recentRows = () => {
+		const order = browser.pickerOrder(grouping).order;
+		const start = order.findIndex(row => typeof row !== "string" && row.group === "recent");
+		if (start < 0) return [];
+		const end = order.findIndex((row, index) => index > start && typeof row !== "string");
+		return order.slice(start + 1, end < 0 ? undefined : end);
+	};
+
+	browser.setQuery("re:^model");
+	expect(browser.queryMatches?.map(item => item.selector)).toEqual(["demo/model-b", "demo/model-c", "demo/model-a"]);
+	expect(browser.getSelected()?.selector).toBe("demo/model-b");
+
+	snapshot = restrict("model-b");
+	browser.pickerOrder(grouping);
+	expect(browser.queryMatches?.map(item => item.selector)).toEqual(["demo/model-a", "demo/model-c", "demo/model-b"]);
+	expect(browser.getSelected()?.selector).toBe("demo/model-b");
+	snapshot = restrict("model-a");
+
+	browser.setMruOrder(["demo/model-c"]);
+	browser.setQuery("");
+	expect(recentRows()).toEqual(["demo/model-c"]);
+
+	browser.setQuery("model");
+	browser.setRoles({ default: { model: items[1]!.model, thinkingLevel: ThinkingLevel.Inherit, autoSelected: false } });
+	browser.setMruOrder([]);
+	browser.setQuery("");
+	expect(recentRows()).toEqual(["demo/model-b"]);
+	expect(browser.pickerOrder(grouping).order.at(-1)).toBe("demo/model-a");
+});
+
 describe("resolveRoleAssignments", () => {
 	test("rejects configured models that do not match the role's accepted kind", () => {
 		const chat = makeModel("demo", "chat");
@@ -130,7 +228,12 @@ describe("createModelMentionSource", () => {
 		const settings = Settings.isolated({ modelRoles: { default: "b/example-2" } });
 		const candidates = createModelMentionSource({
 			source: createModelBrowserSource(settings),
-			registry: { getError: () => undefined, getAvailable: () => [...available], getAll: () => [...available] },
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [...available],
+				getAll: () => [...available],
+				retryUnavailableDiscovery: () => undefined,
+			},
 			scopedModels: () => [],
 		});
 		const selectors = (query: string) => candidates(query).map(item => item.selector);
@@ -162,7 +265,12 @@ describe("createModelMentionSource", () => {
 		const glmMax = makeModel("a", "glm:max");
 		const candidates = createModelMentionSource({
 			source: createModelBrowserSource(Settings.isolated()),
-			registry: { getError: () => undefined, getAvailable: () => [glm, glmMax], getAll: () => [glm, glmMax] },
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [glm, glmMax],
+				getAll: () => [glm, glmMax],
+				retryUnavailableDiscovery: () => undefined,
+			},
 			scopedModels: () => [glm],
 		});
 
@@ -239,6 +347,50 @@ describe("ModelBrowser search ranking", () => {
 		browser.setQuery("gpt-5.5");
 
 		expect(browser.getSelected()?.selector).toBe("zenmux/gpt-5.5");
+	});
+
+	describe("provider/model queries", () => {
+		const models = [
+			makeModel("openai", "gpt-6-sol"),
+			makeModel("ollama-cloud", "deepseek-v4"),
+			makeModel("ollama", "qwen3.8:27b"),
+			makeModel("ollama", "gemma-4"),
+			makeModel("openrouter", "openai/gpt-6-sol"),
+		];
+		const mruOrder = ["openai/gpt-6-sol", "ollama-cloud/deepseek-v4"];
+		const rank = (query: string) =>
+			rankModelItems(query, buildBrowserItems(models), {
+				roles: {},
+				mruOrder,
+				affinity: buildSearchAffinity([], {}, mruOrder),
+			}).map(item => item.selector);
+
+		test("a provider prefix lists that provider's models before recent whole-text matches", () => {
+			// Regression: "ol/" collapsed to "ol", so recent "...-sol" models outranked ollama.
+			const ranked = rank("ol/");
+			expect(ranked.slice(0, 3).sort()).toEqual([
+				"ollama-cloud/deepseek-v4",
+				"ollama/gemma-4",
+				"ollama/qwen3.8:27b",
+			]);
+			// The fork's menu search keeps punctuation-bearing words literal (83c8cc6130), so the
+			// whole-text pass needs "ol/" itself and adds no "...-sol" row behind them.
+			expect(ranked).toHaveLength(3);
+		});
+
+		test("an exact provider outranks a recently used provider it prefixes", () => {
+			const ranked = rank("ollama/");
+			expect(ranked.slice(0, 2).sort()).toEqual(["ollama/gemma-4", "ollama/qwen3.8:27b"]);
+			expect(ranked[2]).toBe("ollama-cloud/deepseek-v4");
+		});
+
+		test("the model part filters the prefixed providers' models by id", () => {
+			expect(rank("ol/qw")).toEqual(["ollama/qwen3.8:27b"]);
+		});
+
+		test("a model id containing a slash stays reachable after the scoped rows", () => {
+			expect(rank("openai/gpt-6")).toEqual(["openai/gpt-6-sol", "openrouter/openai/gpt-6-sol"]);
+		});
 	});
 
 	test("a configured role provider outranks punctuation-biased fuzzy scores", () => {

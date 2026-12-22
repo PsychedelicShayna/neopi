@@ -1,5 +1,7 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
 import type { ModelHubSource } from "@oh-my-pi/pi-tui/overlays/model-hub";
+import type { ModelAvailabilitySnapshot } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { formatModelStringWithRouting, resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
@@ -15,12 +17,17 @@ import {
 import { getSupportedThinkingLevels } from "@oh-my-pi/pi-catalog/model-thinking";
 import { describeModelCompactionPoint, resolveEffectiveContextWindow } from "../session/model-compaction-threshold";
 import { cfgContextRules } from "../config/context-policy";
+import type { ModelRegistry } from "../config/model-registry";
+import { cfgModelVariants, MODEL_VARIANT_FIELDS, type ModelVariantDefinition } from "../config/model-variant-settings";
 import { cfgCompactionThresholdTokens } from "../session/context-settings";
 
 import {
+	cfgCatalogProviderStalenessMinutes,
 	cfgCycleOrder,
 	cfgDisabledProviders,
+	cfgModelFolders,
 	cfgModelProviderOrder,
+	cfgNewModelTierDays,
 	cfgModelRoleStorage,
 } from "../config/model-settings";
 import {
@@ -41,16 +48,53 @@ import {
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
-	editingScope?: SettingsScope,
+	initialEditingScope?: SettingsScope,
+	variantRegistry?: Pick<ModelRegistry, "find">,
+	modelAvailability?: () => ModelAvailabilitySnapshot | undefined,
 ): ModelHubSource {
+	let editingScope = initialEditingScope;
+	const readVariants = (scope: SettingsScope): ModelVariantDefinition[] =>
+		(settings.readScopeValue(cfgModelVariants, scope) as ModelVariantDefinition[] | undefined) ?? [];
+	const persistVariants = async (scope: SettingsScope, variants: ModelVariantDefinition[]) => {
+		const receipt = await settings.persistWithReceipt(() =>
+			settings.writeScopeValue(cfgModelVariants, variants.length > 0 ? variants : undefined, scope),
+		);
+		if (receipt.status === "conflict") throw new Error(`Model Variants changed concurrently in ${scope} settings`);
+	};
+	const resolveFolders = () =>
+		settings.resolveFileScopeValue(cfgModelFolders, editingScope === "global" ? "global" : "project");
 	return {
-		editingScope,
-		getRoleScopeNote: editingScope ? role => {
+		get modelAvailability() {
+			return modelAvailability?.();
+		},
+		get editingScope() {
+			return editingScope;
+		},
+		modelFolders: {
+			get entries() {
+				return resolveFolders().value as typeof cfgModelFolders.default;
+			},
+			save(folders) {
+				const scope = editingScope === "project" || resolveFolders().source === "project" ? "project" : "global";
+				settings.writeScopeValue(cfgModelFolders, folders, scope);
+			},
+		},
+		get newModelTierDays() {
+			return cfgNewModelTierDays.get(settings);
+		},
+		cycleScope: initialEditingScope
+			? () => {
+					const scopes = SETTINGS_FILE_SCOPES;
+					editingScope = scopes[(scopes.indexOf(editingScope ?? initialEditingScope) + 1) % scopes.length];
+				}
+			: undefined,
+		getRoleScopeNote: role => {
+			if (editingScope === undefined) return undefined;
 			const details = settings.getModelRoleScopeDetails(role, editingScope);
 			return details.shadowed
 				? `${editingScope} · shadowed by ${details.winner}: ${String(details.effective ?? "inherit")}`
 				: `${editingScope} · effective ${details.winner}: ${String(details.effective ?? "inherit")}`;
-		} : undefined,
+		},
 		get revision() {
 			return settings.revision;
 		},
@@ -87,6 +131,9 @@ export function createModelBrowserSource(
 		get disabledProviders() {
 			return cfgDisabledProviders.get(settings);
 		},
+		get providerRefreshStalenessMs() {
+			return cfgCatalogProviderStalenessMinutes.get(settings) * 60_000;
+		},
 		get fallbackChains() {
 			return cfgRetryFallbackChains.get(settings);
 		},
@@ -102,6 +149,56 @@ export function createModelBrowserSource(
 		get contextRules() {
 			return cfgContextRules.get(settings);
 		},
+		get modelVariants() {
+			return variantRegistry && editingScope ? readVariants(editingScope) : undefined;
+		},
+		modelVariantFields: variantRegistry ? MODEL_VARIANT_FIELDS : undefined,
+		onSaveModelVariant: variantRegistry
+			? async draft => {
+					const scope = editingScope;
+					if (!scope) throw new Error("Select a scope to save a Model Variant");
+					const name = draft.name.trim();
+					const baseSelector = draft.baseModel.trim();
+					const slash = baseSelector.indexOf("/");
+					const base =
+						slash > 0
+							? variantRegistry.find(baseSelector.slice(0, slash), baseSelector.slice(slash + 1))
+							: undefined;
+					if (!base || base.variant) throw new Error("Choose an ordinary base model for this Model Variant");
+					await settings.reloadFromDisk();
+					const scoped = readVariants(scope);
+					if (draft.id && !scoped.some(entry => entry.id === draft.id)) {
+						throw new Error(`The Model Variant no longer exists in ${scope} settings`);
+					}
+					if (
+						cfgModelVariants
+							.get(settings)
+							.some(entry => entry.id !== draft.id && entry.name.toLowerCase() === name.toLowerCase())
+					) {
+						throw new Error(`A Model Variant named ${name} already exists`);
+					}
+					const next: ModelVariantDefinition = {
+						id: draft.id ?? `variant--${crypto.randomUUID()}`,
+						name,
+						baseModel: `${base.provider}/${base.id}`,
+						overrides: draft.overrides,
+					};
+					await persistVariants(
+						scope,
+						draft.id ? scoped.map(entry => (entry.id === draft.id ? next : entry)) : [...scoped, next],
+					);
+				}
+			: undefined,
+		onDeleteModelVariant: variantRegistry
+			? async id => {
+					const scope = editingScope;
+					if (!scope) throw new Error("Select a scope to delete a Model Variant");
+					await settings.reloadFromDisk();
+					const scoped = readVariants(scope);
+					const next = scoped.filter(entry => entry.id !== id);
+					if (next.length !== scoped.length) await persistVariants(scope, next);
+				}
+			: undefined,
 		effectiveContextWindowFor: model => resolveEffectiveContextWindow(settings, model),
 		permittedEfforts: model => {
 			const rule =
@@ -110,10 +207,14 @@ export function createModelBrowserSource(
 		},
 		getProjectRoleEffortSelection: role => settings.getProjectRoleEffortSelection(role),
 		getGlobalRoleEffortSelection: role => settings.getGlobalRoleEffortSelection(role),
-		getRoleEffortSelection: role => editingScope === "session"
-			? settings.getSessionRoleEffortSelection(role)
-			: editingScope === "project" ? settings.getProjectRoleEffortSelection(role)
-				: editingScope === "global" ? settings.getGlobalRoleEffortSelection(role) : settings.getRoleEffortSelection(role),
+		getRoleEffortSelection: role =>
+			editingScope === "session"
+				? settings.getSessionRoleEffortSelection(role)
+				: editingScope === "project"
+					? settings.getProjectRoleEffortSelection(role)
+					: editingScope === "global"
+						? settings.getGlobalRoleEffortSelection(role)
+						: settings.getRoleEffortSelection(role),
 		getRoleTokenBudget: role => {
 			if (!editingScope) return settings.getRoleSetting(role, cfgCompactionThresholdTokens);
 			const entries = settings.readScopeValue(cfgRoleSettings, editingScope) as RoleSettings | undefined;
@@ -121,10 +222,14 @@ export function createModelBrowserSource(
 			return typeof value === "number" ? value : undefined;
 		},
 		getFallbackEffortSelection: (role, selector) => cfgFallbackEffortSelections.get(settings)[role]?.[selector],
-		getModelRole: role => editingScope === "session"
-			? settings.getSessionModelRole(role)
-			: editingScope === "project" ? settings.getProjectModelRole(role)
-				: editingScope === "global" ? settings.getGlobalModelRole(role) : settings.getModelRole(role),
+		getModelRole: role =>
+			editingScope === "session"
+				? settings.getSessionModelRole(role)
+				: editingScope === "project"
+					? settings.getProjectModelRole(role)
+					: editingScope === "global"
+						? settings.getGlobalModelRole(role)
+						: settings.getModelRole(role),
 		getSessionModelRole: role => settings.getSessionModelRole(role),
 		getProjectModelRole: role => settings.getProjectModelRole(role),
 		getGlobalModelRole: role => settings.getGlobalModelRole(role),

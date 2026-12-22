@@ -2449,7 +2449,7 @@ async def test_handle_comment_finalized_without_directive_still_replies(
 async def test_handle_comment_resumes_needs_info_without_preemptive_cleanup(
     settings: Settings, tmp_path: Path, stub_run_task, monkeypatch
 ) -> None:
-    """A needs-info reply resumes first; host tools clear state only after actionable work."""
+    """A reporter reply resumes first; host tools advance state only after actionable work."""
     from robomp import tasks
     from robomp.github_client import GitHubClient, IssueInfo, RepoInfo
 
@@ -2473,7 +2473,7 @@ async def test_handle_comment_resumes_needs_info_without_preemptive_cleanup(
         body="details",
         state="open",
         author="alice",
-        labels=("needs-info",),
+        labels=(),
         is_pull_request=False,
     )
 
@@ -2513,7 +2513,7 @@ async def test_handle_comment_resumes_needs_info_without_preemptive_cleanup(
         git_transport=LocalGitTransport(token=None),
         sandbox=sandbox,
         payload=payload,
-        delivery_id="test-delivery-needs-info",
+        delivery_id="test-delivery-reporter-reply",
     )
     assert len(stub_run_task) == 1
     call = stub_run_task[0]
@@ -2521,7 +2521,7 @@ async def test_handle_comment_resumes_needs_info_without_preemptive_cleanup(
     assert call["comment"].body == "I am on Bun 1.3.14 and here is the trace"
     assert sandbox.ensure_calls[0]["existing_branch"] == "farm/old/branch"
     assert removed_labels == []
-    assert post_comment_calls == [], "needs-info replies must not get the finalized-issue notice"
+    assert post_comment_calls == [], "reporter replies must not get the finalized-issue notice"
     row = db.get_issue("octo/widget#88")
     assert row is not None and row.state == "needs_info"
     close_database()

@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
+	AuthBrokerError,
 	type AuthBrokerServerHandle,
+	type AuthBrokerStartupRetry,
+	openAuthCredentialStore,
 	readAuthBrokerSnapshotCache,
 	type SnapshotResponse,
 	startAuthBroker,
@@ -12,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
 
 const ENV_KEYS = [
 	"OMP_AUTH_BROKER_URL",
@@ -165,6 +169,178 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 			expect(await storage.keys.get(PROVIDER)).toBe("cached-api-key");
 		} finally {
 			storage?.close();
+			server.stop(true);
+		}
+	});
+
+	// A TCP proxy in front of the broker sends a raw reply to the first connection
+	// (the startup snapshot request), as during a restart, and pipes later ones through.
+	const interruptions = [
+		{
+			name: "answers 503",
+			firstReply: "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 10\r\nConnection: close\r\n\r\nrestarting",
+			status: 503,
+		},
+		{
+			name: "drops the connection mid-body",
+			firstReply: 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"generation":',
+			status: undefined,
+		},
+	];
+	test.each(interruptions)(
+		"retries the initial snapshot when the broker $name, reporting the retry",
+		async ({ firstReply, status }) => {
+			const brokerStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "broker.db"));
+			await brokerStore.saveApiKey(PROVIDER, "broker-api-key");
+			const brokerStorage = new AuthStorage(brokerStore);
+			await brokerStorage.credentials.reload();
+			const handle = startAuthBroker({
+				storage: brokerStorage,
+				bind: "127.0.0.1:0",
+				bearerTokens: [TOKEN],
+				disableRefresher: true,
+			});
+			const brokerPort = Number(new URL(handle.url).port);
+			let connections = 0;
+			const proxy = Bun.listen<{ first: boolean; upstream?: Promise<Bun.Socket> }>({
+				hostname: "127.0.0.1",
+				port: 0,
+				socket: {
+					open(client) {
+						client.data = { first: ++connections === 1 };
+						if (client.data.first) return;
+						client.data.upstream = Bun.connect({
+							hostname: "127.0.0.1",
+							port: brokerPort,
+							socket: {
+								data: (_upstream, chunk) => {
+									client.write(chunk);
+								},
+								close: () => {
+									client.end();
+								},
+							},
+						});
+					},
+					async data(client, chunk) {
+						if (client.data.first) client.end(firstReply);
+						else (await client.data.upstream)?.write(chunk);
+					},
+					async close(client) {
+						(await client.data.upstream)?.end();
+					},
+				},
+			});
+			const proxyUrl = `http://127.0.0.1:${proxy.port}/`;
+			let storage: AuthStorage | undefined;
+			try {
+				process.env.OMP_AUTH_BROKER_URL = proxyUrl;
+				process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
+				process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "0";
+				const retries: AuthBrokerStartupRetry[] = [];
+				storage = await discoverAuthStorage(tempDir, { onBrokerRetry: retry => retries.push(retry) });
+				expect(await storage.keys.get(PROVIDER)).toBe("broker-api-key");
+				expect(retries).toMatchObject([{ url: proxyUrl, error: { status }, delayMs: 500, budgetMs: 30_000 }]);
+			} finally {
+				storage?.close();
+				proxy.stop(true);
+				await handle.close();
+				brokerStorage.close();
+				brokerStore.close();
+			}
+		},
+	);
+
+	test("fails at once on a rejected token, and on any failure when switching brokers at runtime", async () => {
+		let status = 401;
+		let requests = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch: () => {
+				requests += 1;
+				return new Response("refused", { status });
+			},
+		});
+		try {
+			process.env.OMP_AUTH_BROKER_URL = server.url.toString();
+			process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
+			process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "0";
+			expect(await rejectionOf(discoverAuthStorage(tempDir))).toMatchObject({ status: 401 });
+			expect(requests).toBe(1);
+
+			status = 503;
+			requests = 0;
+			const switched = openAuthCredentialStore({ brokerConfig: { url: server.url.toString(), token: TOKEN } });
+			expect(await rejectionOf(switched)).toMatchObject({ status: 503 });
+			expect(requests).toBe(1);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test("fails startup once the broker stays unreachable for the whole retry budget", async () => {
+		// Only the client's timeouts should interrupt these requests.
+		const reached = [
+			Promise.withResolvers<void>(),
+			Promise.withResolvers<void>(),
+			Promise.withResolvers<void>(),
+		] as const;
+		let requests = 0;
+		const hang = Promise.withResolvers<Response>();
+		const server = Bun.serve({
+			port: 0,
+			idleTimeout: 0,
+			fetch: () => {
+				reached[requests++]?.resolve();
+				return hang.promise;
+			},
+		});
+		const url = server.url.toString();
+		const turn = () => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			return promise;
+		};
+		vi.useFakeTimers();
+		try {
+			process.env.OMP_AUTH_BROKER_URL = url;
+			process.env.OMP_AUTH_BROKER_TOKEN = TOKEN;
+			process.env.OMP_AUTH_BROKER_SNAPSHOT_TTL_MS = "0";
+			let settled = false;
+			const retries: AuthBrokerStartupRetry[] = [];
+			const retryReported = Promise.withResolvers<void>();
+			const discovered = discoverAuthStorage(tempDir, {
+				onBrokerRetry: retry => {
+					retries.push(retry);
+					retryReported.resolve();
+				},
+			});
+			const outcome = rejectionOf(discovered).finally(() => {
+				settled = true;
+			});
+			await reached[0].promise;
+			// Synchronize with the real HTTP requests before moving the fake clock
+			// again. Two 10 s client timeouts cause a legitimate startup retry.
+			vi.advanceTimersByTime(10_000);
+			await reached[1].promise;
+			vi.advanceTimersByTime(10_000);
+			await retryReported.promise;
+			vi.advanceTimersByTime(500);
+			await reached[2].promise;
+
+			vi.advanceTimersByTime(9_499);
+			await turn();
+			expect(settled).toBe(false);
+			// At 30 s the deadline cancels the request in flight.
+			vi.advanceTimersByTime(1);
+			const error = await outcome;
+			expect(error).toBeInstanceOf(AuthBrokerError);
+			expect(error).toMatchObject({ message: expect.stringContaining("after retrying for 30s") });
+			// Giving up is not reported as one more retry.
+			expect(retries).toMatchObject([{ url, delayMs: 500, budgetMs: 30_000 }]);
+		} finally {
+			vi.useRealTimers();
+			hang.resolve(new Response(null, { status: 503 }));
 			server.stop(true);
 		}
 	});

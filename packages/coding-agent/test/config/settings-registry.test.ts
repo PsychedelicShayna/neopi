@@ -4,9 +4,13 @@ import * as path from "node:path";
 import { orderedSettings } from "@oh-my-pi/pi-coding-agent/config/all-settings";
 import { all, bindEffects, combine, effect, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
+import { cfgChroniclerEnabled } from "@oh-my-pi/pi-coding-agent/chronicler/settings";
+import { getSettingDef } from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 
+import { cfgAgentWake } from "@oh-my-pi/pi-coding-agent/session/wake-settings";
 import {
 	cfgProvidersMaxInFlightRequests,
 	cfgTemperature,
@@ -19,6 +23,11 @@ import { cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgSearxngBasicPassword, cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
+import {
+	cfgBashInterceptorPatterns,
+	cfgBashPatterns,
+	DEFAULT_BASH_INTERCEPTOR_RULES,
+} from "@oh-my-pi/pi-coding-agent/exec/settings";
 
 const tick = () => Promise.resolve();
 
@@ -43,6 +52,66 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void): void
 }
 
 describe("settings registry", () => {
+	it("accepts session consent without changing ordinary boolean settings", () => {
+		for (const value of [true, false, "ask"] as const) {
+			const settings = Settings.isolated({ "chronicler.enabled": value });
+			expect(cfgChroniclerEnabled.get(settings)).toBe(value);
+			expect(cfgChroniclerEnabled.accepts(value)).toBe(true);
+		}
+		expect(cfgChroniclerEnabled.parse("ask")).toBe("ask");
+		expect(cfgChroniclerEnabled.parse('"ask"')).toBe("ask");
+		expect(cfgChroniclerEnabled.parse("on")).toBe(true);
+		expect(cfgChroniclerEnabled.parse("off")).toBe(false);
+		expect(cfgEvalPy.accepts("ask")).toBe(false);
+		expect(() => cfgEvalPy.parse("ask")).toThrow("Invalid boolean");
+	});
+
+	it("shows On, Off and Ask while writing compatible boolean capture values", () => {
+		const settings = Settings.isolated();
+		const host = createSettingsHost(settings, "session");
+		host.set(cfgChroniclerEnabled.id, "ask");
+		const def = getSettingDef(host.entries, cfgChroniclerEnabled.id);
+		expect(def?.type).toBe("submenu");
+		if (def?.type !== "submenu") throw new Error("Expected Chronicler consent submenu");
+		expect(def.options).toEqual([
+			{ value: "true", label: "On" },
+			{ value: "false", label: "Off" },
+			{ value: "ask", label: "Ask" },
+		]);
+		expect(host.get(cfgChroniclerEnabled.id)).toBe("ask");
+		host.set(cfgChroniclerEnabled.id, "true");
+		expect(cfgChroniclerEnabled.get(settings)).toBe(true);
+		host.set(cfgChroniclerEnabled.id, "false");
+		expect(cfgChroniclerEnabled.get(settings)).toBe(false);
+		host.set(cfgChroniclerEnabled.id, "ask");
+		expect(cfgChroniclerEnabled.get(settings)).toBe("ask");
+	});
+
+	it("exposes independent idle and post-interrupt agent wake choices in one checklist", () => {
+		const settings = Settings.isolated();
+		const host = createSettingsHost(settings, "session");
+		const def = getSettingDef(host.entries, cfgAgentWake.id);
+		expect(def?.label).toBe("Notify Agent When...");
+		expect(def?.type).toBe("multiselect");
+		if (def?.type !== "multiselect") throw new Error("Expected the agent wake checklist");
+		expect(def.options.map(option => option.value)).toContain("afterInterrupt.subagents");
+		expect(def.options.map(option => option.value)).toContain("afterInterrupt.asyncJobs");
+		expect(def.options.map(option => option.value)).toContain("afterInterrupt.advisors");
+		expect(host.get(cfgAgentWake.id)).toEqual([
+			"asyncJobs",
+			"subagents",
+			"advisors",
+			"irc",
+			"launches",
+			"notices",
+			"afterInterrupt.irc",
+		]);
+		host.set(cfgAgentWake.id, ["afterInterrupt.advisors"]);
+		expect(cfgAgentWake.get(settings)).toEqual(["afterInterrupt.advisors"]);
+		host.set(cfgAgentWake.id, []);
+		expect(cfgAgentWake.get(settings)).toEqual([]);
+	});
+
 	it("ranks a runtime override over an override env, that env over persisted layers, and a fallback env only over the default", () => {
 		withEnv({ PI_EDIT_FUZZY: "0", SEARXNG_ENDPOINT: "https://env.example" }, () => {
 			const settings = Settings.isolated();
@@ -294,13 +363,12 @@ describe("settings registry", () => {
 			const cwd = tempDir.join("project");
 			fs.mkdirSync(agentDir, { recursive: true });
 			fs.mkdirSync(cwd, { recursive: true });
-			await Bun.write(
-				path.join(agentDir, "config.yml"),
-				YAML.stringify({ temperature: "hot", statusLine: { leftSegments: ["modle"] } }),
-			);
+			const configPath = path.join(agentDir, "config.yml");
+			await Bun.write(configPath, YAML.stringify({ temperature: "hot", statusLine: { leftSegments: ["modle"] } }));
 			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 			const warnings = (prefix: string) => warn.mock.calls.filter(([message]) => String(message).startsWith(prefix));
-			const invalid = () => warnings("Settings: ignoring invalid value");
+			const invalidWarning = `Settings: ${configPath}: temperature: expected a number; using the default`;
+			const invalid = () => warn.mock.calls.filter(([message]) => message === invalidWarning);
 			const unknownItems = () => warnings("Settings: unknown status line segment");
 
 			const settings = await Settings.loadReadOnly({ cwd, agentDir });
@@ -319,11 +387,16 @@ describe("settings registry", () => {
 			expect(invalid()).toHaveLength(1);
 			expect(unknownItems()).toHaveLength(1);
 
-			// Fixing the value in the same instance re-arms it.
+			// Changing the effective value does not re-emit a startup warning.
 			cfgTemperature.override(settings, 0.5);
 			cfgTemperature.get(settings);
 			cfgTemperature.clearOverride(settings);
 			cfgTemperature.get(settings);
+			expect(invalid()).toHaveLength(1);
+
+			// Loading another instance reports its own startup warning.
+			const other = await Settings.loadReadOnly({ cwd, agentDir });
+			expect(cfgTemperature.get(other)).toBe(cfgTemperature.default);
 			expect(invalid()).toHaveLength(2);
 		} finally {
 			vi.restoreAllMocks();
@@ -426,5 +499,240 @@ describe("settings registry", () => {
 		).toThrow("Invalid task.agentCompactionThresholdOverrides.scout");
 		expect(() => Settings.isolated({ temperature: "hot" })).toThrow("Invalid value for temperature");
 		expect(cfgModelRoles.get(Settings.isolated({ modelRoles: { smol: "a/b" } }))).toEqual({ smol: "a/b" });
+	});
+
+	it("resolves path-scoped object entries in bash.patterns and bashInterceptor.patterns across cwd changes", async () => {
+		const dir = TempDir.createSync("@omp-path-scoped-bash-");
+		try {
+			const agentDir = path.join(dir.path(), "agent");
+			const repoA = path.join(dir.path(), "repo-a");
+			const repoASub = path.join(repoA, "packages", "sub");
+			const repoB = path.join(dir.path(), "repo-b");
+			fs.mkdirSync(repoASub, { recursive: true });
+			fs.mkdirSync(repoB, { recursive: true });
+
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				YAML.stringify({
+					bash: {
+						patterns: [
+							{
+								path: repoA,
+								patterns: [{ match: "make lint*", approval: "allow" }],
+							},
+							{
+								paths: [repoA],
+								match: "rm -rf *",
+								approval: "deny",
+							},
+							{
+								paths: [repoB],
+								patterns: [{ match: "cargo test*", approval: "allow" }],
+							},
+							{ match: "git status*", approval: "allow" },
+						],
+					},
+					bashInterceptor: {
+						patterns: [
+							{
+								pathPrefix: repoA,
+								patterns: [{ pattern: "^\\s*repo-a-tool\\b", tool: "read", message: "Use read in repo-a." }],
+							},
+						],
+					},
+				}),
+			);
+
+			const settings = await Settings.loadIsolated({ cwd: repoASub, agentDir });
+			expect(cfgBashPatterns.get(settings)).toEqual([
+				{ match: "make lint*", approval: "allow" },
+				{ match: "rm -rf *", approval: "deny" },
+				{ match: "git status*", approval: "allow" },
+			]);
+			expect(cfgBashInterceptorPatterns.get(settings)).toEqual([
+				{ pattern: "^\\s*repo-a-tool\\b", tool: "read", message: "Use read in repo-a." },
+				...DEFAULT_BASH_INTERCEPTOR_RULES,
+			]);
+
+			await settings.reloadForCwd(repoB);
+			expect(cfgBashPatterns.get(settings)).toEqual([
+				{ match: "cargo test*", approval: "allow" },
+				{ match: "git status*", approval: "allow" },
+			]);
+			expect(cfgBashInterceptorPatterns.get(settings)).toEqual(DEFAULT_BASH_INTERCEPTOR_RULES);
+		} finally {
+			await dir.remove();
+		}
+	});
+
+	it("keeps every bash.patterns rule a path-scoped entry carries inside its scope", async () => {
+		const dir = TempDir.createSync("@omp-path-scoped-bash-deny-");
+		try {
+			const agentDir = path.join(dir.path(), "agent");
+			const repoA = path.join(dir.path(), "repo-a");
+			const prod = path.join(repoA, "prod");
+			const other = path.join(dir.path(), "other");
+			fs.mkdirSync(prod, { recursive: true });
+			fs.mkdirSync(other, { recursive: true });
+
+			// `path: ~` is YAML null, so that entry names no usable path.
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				[
+					"bash:",
+					"  patterns:",
+					`    - path: ${JSON.stringify(repoA)}`,
+					'      match: "rm -rf *"',
+					"      approval: deny",
+					"      patterns:",
+					'        - match: "make*"',
+					"          approval: allow",
+					`        - path: ${JSON.stringify(prod)}`,
+					'          match: "terraform apply*"',
+					"          approval: deny",
+					"    - path: ~",
+					'      match: "curl *"',
+					"      approval: prompt",
+					"",
+				].join("\n"),
+			);
+
+			const settings = await Settings.loadIsolated({ cwd: prod, agentDir });
+			expect(cfgBashPatterns.get(settings)).toMatchObject([
+				{ match: "rm -rf *", approval: "deny" },
+				{ match: "make*", approval: "allow" },
+				{ match: "terraform apply*", approval: "deny" },
+				{ match: "curl *", approval: "prompt" },
+			]);
+
+			await settings.reloadForCwd(repoA);
+			expect(cfgBashPatterns.get(settings)).toMatchObject([
+				{ match: "rm -rf *", approval: "deny" },
+				{ match: "make*", approval: "allow" },
+				{ match: "curl *", approval: "prompt" },
+			]);
+
+			await settings.reloadForCwd(other);
+			expect(cfgBashPatterns.get(settings)).toMatchObject([{ match: "curl *", approval: "prompt" }]);
+		} finally {
+			await dir.remove();
+		}
+	});
+
+	it("prepends project and overlay bash.patterns and bashInterceptor.patterns onto global rules", async () => {
+		const dir = TempDir.createSync("@omp-settings-array-merge-");
+		try {
+			const agentDir = path.join(dir.path(), "agent");
+			const projectDir = path.join(dir.path(), "project");
+			const overlayFile = path.join(dir.path(), "overlay.yml");
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				YAML.stringify({
+					bash: {
+						patterns: [
+							{ match: "git status*", approval: "allow" },
+							{ match: "*", approval: "prompt" },
+						],
+					},
+				}),
+			);
+			await Bun.write(
+				path.join(projectDir, ".omp", "config.yml"),
+				YAML.stringify({
+					bash: {
+						patterns: [
+							{ match: "make build*", approval: "allow" },
+							{ match: "make lint*", approval: "allow" },
+						],
+					},
+					bashInterceptor: {
+						patterns: [{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." }],
+					},
+				}),
+			);
+			await Bun.write(
+				overlayFile,
+				YAML.stringify({
+					bash: {
+						patterns: [{ match: "cargo test*", approval: "allow" }],
+					},
+				}),
+			);
+
+			const settings = await Settings.loadReadOnly({
+				cwd: projectDir,
+				agentDir,
+				configFiles: [overlayFile],
+			});
+
+			expect(cfgBashPatterns.get(settings)).toEqual([
+				{ match: "cargo test*", approval: "allow" },
+				{ match: "make build*", approval: "allow" },
+				{ match: "make lint*", approval: "allow" },
+				{ match: "git status*", approval: "allow" },
+				{ match: "*", approval: "prompt" },
+			]);
+			expect(cfgBashInterceptorPatterns.get(settings)).toEqual([
+				{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." },
+				...DEFAULT_BASH_INTERCEPTOR_RULES,
+			]);
+
+			// Runtime overrides still replace the effective list wholesale until cleared.
+			cfgBashPatterns.override(settings, [{ match: "echo *", approval: "allow" }]);
+			expect(cfgBashPatterns.get(settings)).toEqual([{ match: "echo *", approval: "allow" }]);
+			cfgBashPatterns.clearOverride(settings);
+			expect(cfgBashPatterns.get(settings)).toHaveLength(5);
+
+			// Configuring an explicit empty array in a higher layer resets the inherited list.
+			const resetOverlayFile = path.join(dir.path(), "reset-overlay.yml");
+			await Bun.write(resetOverlayFile, YAML.stringify({ bash: { patterns: [] } }));
+			const resetSettings = await Settings.loadReadOnly({
+				cwd: projectDir,
+				agentDir,
+				configFiles: [resetOverlayFile],
+			});
+			expect(cfgBashPatterns.get(resetSettings)).toEqual([]);
+
+			// A global `null` counts as unset, so project rules still prepend to the schema default.
+			const nullAgentDir = path.join(dir.path(), "null-agent");
+			await Bun.write(
+				path.join(nullAgentDir, "config.yml"),
+				YAML.stringify({ bashInterceptor: { patterns: null } }),
+			);
+			const nullGlobalSettings = await Settings.loadReadOnly({ cwd: projectDir, agentDir: nullAgentDir });
+			expect(cfgBashInterceptorPatterns.get(nullGlobalSettings)).toEqual([
+				{ pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." },
+				...DEFAULT_BASH_INTERCEPTOR_RULES,
+			]);
+		} finally {
+			await dir.remove();
+		}
+	});
+
+	it("keeps built-in interceptor rules when a project rule joins a global list of only path-scoped entries", async () => {
+		const dir = TempDir.createSync("@omp-settings-scoped-layer-");
+		try {
+			const agentDir = path.join(dir.path(), "agent");
+			const projectDir = path.join(dir.path(), "project");
+			const scopedRule = { pattern: "^\\s*scoped\\s+", tool: "read", message: "Use read." };
+			const projectRule = { pattern: "^\\s*custom\\s+", tool: "read", message: "Use read." };
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				YAML.stringify({ bashInterceptor: { patterns: [{ path: projectDir, patterns: [scopedRule] }] } }),
+			);
+			await Bun.write(
+				path.join(projectDir, ".omp", "config.yml"),
+				YAML.stringify({ bashInterceptor: { patterns: [projectRule] } }),
+			);
+
+			const settings = await Settings.loadReadOnly({ cwd: projectDir, agentDir });
+			expect(cfgBashInterceptorPatterns.get(settings)).toEqual([
+				projectRule,
+				scopedRule,
+				...DEFAULT_BASH_INTERCEPTOR_RULES,
+			]);
+		} finally {
+			await dir.remove();
+		}
 	});
 });

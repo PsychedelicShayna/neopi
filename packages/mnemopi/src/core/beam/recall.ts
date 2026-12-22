@@ -423,16 +423,33 @@ function queryGet(beam: BeamMemoryState, sql: string, params: readonly DbValue[]
 	return (beam.db.query(sql).get(...params) as Row | null) ?? null;
 }
 
+// Schema probes run several times per recall. Tables and columns are only ever added to a
+// bank, so a positive answer is cached per connection; a negative one is re-probed.
+const knownTablesByDb = new WeakMap<object, Set<string>>();
+const factsScopeColumnDbs = new WeakSet<object>();
+
 function tableExists(beam: BeamMemoryState, table: string): boolean {
-	return (
+	let known = knownTablesByDb.get(beam.db);
+	if (known?.has(table)) return true;
+	const found =
 		queryGet(beam, "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = ?", [table]) !==
-		null
-	);
+		null;
+	if (found) {
+		if (!known) {
+			known = new Set<string>();
+			knownTablesByDb.set(beam.db, known);
+		}
+		known.add(table);
+	}
+	return found;
 }
 
 function factsHaveScopeColumn(beam: BeamMemoryState): boolean {
+	if (factsScopeColumnDbs.has(beam.db)) return true;
 	const rows = queryAll(beam, "PRAGMA table_info(facts)");
-	return rows.some(row => asString(row.name) === "scope");
+	const hasScope = rows.some(row => asString(row.name) === "scope");
+	if (hasScope) factsScopeColumnDbs.add(beam.db);
+	return hasScope;
 }
 
 function factVisibilityWhere(beam: BeamMemoryState, tableAlias: string): { where: string; params: DbValue[] } {
@@ -998,19 +1015,27 @@ function diversifyByCoverage(
 ): RecallResult[] {
 	const selected: RecallResult[] = [];
 	const covered = new Set<string>();
-	const pool = [...results];
 	const querySet = new Set(tokens);
+	// Pre-extract only query-relevant tokens per candidate once instead of
+	// re-tokenizing every remaining candidate on every selection round.
+	const pool = results.map(row => {
+		const relevant: string[] = [];
+		for (const token of tokenize(row.content)) {
+			if (querySet.has(token)) relevant.push(token);
+		}
+		return { row, relevant };
+	});
 	while (pool.length > 0 && selected.length < topK) {
 		let bestIdx = 0;
 		let bestScore = Number.NEGATIVE_INFINITY;
 		for (let i = 0; i < pool.length; i += 1) {
-			const row = pool[i];
-			if (row === undefined) continue;
+			const item = pool[i];
+			if (item === undefined) continue;
 			let additions = 0;
-			for (const token of tokenize(row.content)) {
-				if (querySet.has(token) && !covered.has(token)) additions += 1;
+			for (const token of item.relevant) {
+				if (!covered.has(token)) additions += 1;
 			}
-			const score = (row.score ?? 0) + 0.06 * additions;
+			const score = (item.row.score ?? 0) + 0.06 * additions;
 			if (score > bestScore) {
 				bestScore = score;
 				bestIdx = i;
@@ -1018,8 +1043,8 @@ function diversifyByCoverage(
 		}
 		const picked = pool.splice(bestIdx, 1)[0];
 		if (picked === undefined) break;
-		selected.push(picked);
-		for (const token of tokenize(picked.content)) if (querySet.has(token)) covered.add(token);
+		selected.push(picked.row);
+		for (const token of picked.relevant) covered.add(token);
 	}
 	return selected;
 }

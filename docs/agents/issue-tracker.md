@@ -3,12 +3,12 @@
 Issues and specs live in `PsychedelicShayna/neopi` GitHub Issues. Use `gh` from
 this clone so `origin` resolves the repository. Read [policy.md](policy.md) for
 posting identity, branches and authority; read [triage.md](triage.md) before
-intake classification, relationship reconciliation, actor transitions or closure.
-The label vocabulary is [triage-labels.md](triage-labels.md).
+intake classification, relationship reconciliation or closure.
+The label vocabulary is [issue-labels.md](issue-labels.md).
 
 ## CLI mechanics
 
-- Create: `gh issue create --title "..." --body-file <path> --label needs-triage`.
+- Create: `gh issue create --title "..." --body-file <path> --label "<kind>" --label "<state>"`.
 - Read the full record: `gh issue view <number> --comments` including labels.
 - List candidates: `gh issue list --state open --limit 1000 --json number,title,body,labels,comments,updatedAt`; paginate through the API if the result reaches the limit.
 - Apply verified deltas: `gh issue edit <number> --add-label "..." --remove-label "..."`.
@@ -42,10 +42,10 @@ Record proposals in a persistent working file with URL, observed `updatedAt`,
 labels, proposed additions/removals, evidence and uncertainty. Re-read changed
 records before applying state deltas. The initial reconciliation includes open
 and closed issues/PRs; subsequent at-least-daily passes cover all open work and
-changed closed/merged records. Each pass also checks open issues against merged
-PR bodies (`Fixes`/`Closes`) and upstream changelog entries since the last sync,
-closing those fixed by our own merges with the PR and nightly SHA as evidence,
-and commenting "fixed upstream in <version>, lands with the next sync" on those
-fixed upstream. An assignment may separate proposal from application; apply only
-within its authority. The [publication seat](issue-funnel.md) has its own queue
-and amendment boundaries. No scheduler is installed by these docs.
+changed closed/merged records. Each pass also compares open issues with merged
+PR bodies (`Fixes`/`Closes`) and upstream changelog entries since the last sync.
+When the [closure criteria](triage.md#closure-and-daily-reconciliation) are met,
+close with the PR and nightly SHA as evidence. If the fix is only upstream,
+note "fixed upstream in <version>, lands with the next sync". An assignment may
+separate proposal from application; apply only within its authority. The
+[publication seat](issue-funnel.md) has its own queue and amendment boundaries.

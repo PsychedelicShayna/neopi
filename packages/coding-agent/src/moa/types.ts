@@ -29,17 +29,22 @@ import type {
 	MixtureTraceDetails,
 	TransitPartName,
 } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { TranslationValues } from "@oh-my-pi/pi-utils/i18n";
 import type { RoleChainCandidate } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import type { JudgeKind, JudgmentUsage } from "../judgment";
 import type { MixtureRunStore } from "./run-store";
 import type { PreparedDocumentPresets } from "./validate";
 
+/** Interpolation metadata survives path-prefix spreads but is not serialized on existing issue payloads. */
+export const mixtureIssueValues = Symbol("mixtureIssueValues");
+
 /** A validation or resolution finding. */
 export interface MixtureIssue {
 	code: string;
 	path: string;
 	message: string;
+	[mixtureIssueValues]?: TranslationValues;
 }
 
 /** Effective tool policy of a model member: none, all caller tools, or an allow-list. */
@@ -59,6 +64,8 @@ export type ResolvedMember =
 			rolePrompt: string;
 			toolPolicy: ToolPolicy;
 			inherit: boolean;
+			/** An agent member: its hops replay the context it retained in this conversation. */
+			agent?: true;
 			show: MixtureShow;
 	  }
 	| {
@@ -77,6 +84,8 @@ export type ResolvedModelMember = Extract<ResolvedMember, { kind: "model" }>;
 export interface ResolvedMixture {
 	/** Frozen copy. */
 	definition: MixtureDefinition;
+	/** File that supplied the registered definition, if discovered from disk. */
+	sourcePath?: string;
 	/** Members that resolved; one that did not is absent and named in `issues`. */
 	members: Record<string, ResolvedMember>;
 	/** Every preset the mixture references, inlined, keyed by preset name. */
@@ -237,7 +246,7 @@ export interface MixtureRun {
 
 /** A run as persisted in a checkpoint: the resolution is reduced to what identifies it. */
 export type SerializedMixtureRun = Omit<MixtureRun, "resolved"> & {
-	resolved: { revision: string; definition: MixtureDefinition };
+	resolved: Pick<ResolvedMixture, "revision" | "definition" | "sourcePath">;
 };
 
 export interface MixtureCheckpoint {

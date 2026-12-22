@@ -1,9 +1,12 @@
 import * as fs from "node:fs/promises";
 import { disambiguateDisplayLabels, replaceTabs, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
-import type { SessionManager } from "../session/session-manager";
 import { getEditorCommand, openEditorOnPath } from "../utils/external-editor";
+import { sessionLocalProtocolOptions } from "../internal-urls/context";
+import type { AgentViewSession } from "../session/agent-session-handle";
 import type { InteractiveModeContext } from "./types";
 
 const PICKER_TITLE = "Open local:// file in external editor";
@@ -15,15 +18,6 @@ function errorMessage(error: unknown): string {
 /** Error text safe for the UI: strips ANSI/C0 bytes and tabs, shortens home paths. */
 function showErrorMessage(error: unknown): string {
 	return shortenPath(replaceTabs(sanitizeText(errorMessage(error))));
-}
-
-export function sessionLocalProtocolOptions(
-	sessionManager: Pick<SessionManager, "getArtifactsDir" | "getSessionId">,
-): LocalProtocolOptions {
-	return {
-		getArtifactsDir: () => sessionManager.getArtifactsDir(),
-		getSessionId: () => sessionManager.getSessionId(),
-	};
 }
 
 /** Encode a filesystem name as `local://` path segments. `/` stays a separator; `%`, `#`, `?` are encoded once. */
@@ -97,7 +91,7 @@ async function pickLocalFile(
 		[],
 	);
 	const choice = await ctx.showHookSelector(
-		PICKER_TITLE,
+		PICKER_TITLE + uiProvenanceSuffix("features", "local-file-picker"),
 		files.map((file, i) => ({ label: displayLabels[i]!, description: formatBytes(file.size) })),
 	);
 	if (!choice) return undefined;
@@ -106,17 +100,24 @@ async function pickLocalFile(
 }
 
 /** `/local [target]` and the `app.local.open` key: picker when target is blank, else open target directly. */
-export async function openLocalFileInEditor(ctx: InteractiveModeContext, target?: string): Promise<void> {
+export async function openLocalFileInEditor(
+	ctx: InteractiveModeContext,
+	target?: string,
+	session?: AgentViewSession,
+): Promise<void> {
 	if (ctx.collabGuest) {
 		ctx.showStatus("/local is host-only during a collab session");
 		return;
 	}
 	const editorCmd = getEditorCommand();
 	if (!editorCmd) {
-		ctx.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
+		ctx.showWarning(t("interactive.editor.unconfigured"));
 		return;
 	}
-	const options = sessionLocalProtocolOptions(ctx.sessionManager);
+	const source = session ?? ctx.viewSession;
+	const manager = source?.sessionManager ?? ctx.sessionManager;
+	const sessionId = manager.getSessionId();
+	const options = sessionLocalProtocolOptions(manager);
 	let chosen: { url: string; path: string } | undefined;
 	if (target?.trim()) {
 		try {
@@ -138,6 +139,7 @@ export async function openLocalFileInEditor(ctx: InteractiveModeContext, target?
 			return;
 		}
 	}
+	if (source && (ctx.viewSession !== source || manager.getSessionId() !== sessionId)) return;
 
 	let exitCode: number;
 	try {

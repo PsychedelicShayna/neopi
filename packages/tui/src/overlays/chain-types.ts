@@ -1,8 +1,8 @@
 /**
  * Post-processing chains: named, ordered model passes that rewrite composer
  * text before it is sent. Each step's output is the next step's input; the
- * last step's output is what gets sent. Declared in `CHAINS.yml` at the
- * project root or the user agent dir, and edited by `/chain configure`.
+ * last step's output is what gets sent. Declared in `CHAINS.toml` in the
+ * user agent directory, project or session artifacts, and edited by `/chain configure`.
  */
 
 /** One step of a chain: a single model pass over the previous step's text. */
@@ -29,10 +29,10 @@ export interface ChainConfig {
 	steps: ChainStep[];
 }
 
-/** Which level a `CHAINS.yml` lives at: the project root or the user agent dir. */
-export type ChainConfigScope = "project" | "user";
+/** The owner of one chain roster. */
+export type ChainConfigScope = "project" | "user" | "session";
 
-/** Editable raw contents of one `CHAINS.yml`, without cross-level merging, for exact round trips. */
+/** Editable raw contents of one `CHAINS.toml`, without cross-level merging. */
 export interface ChainsConfigDoc {
 	chains: ChainConfig[];
 	/** Per-entry problems found while loading (dropped entries), shown when the file becomes active in the editor. */

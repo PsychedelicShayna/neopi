@@ -15,8 +15,10 @@ untracked_digest() {
 }
 
 # Identity of the checkout as it is now: commit, uncommitted diff, and untracked files.
+# --full-index: abbreviated blob ids in `index` lines vary with git version and repository
+# size, so a build on another host (offload) would otherwise record a different identity.
 source_id() {
 	git rev-parse HEAD
-	git diff --no-ext-diff --no-textconv --no-color --binary HEAD | sha256sum | cut -d' ' -f1
+	git diff --no-ext-diff --no-textconv --no-color --binary --full-index HEAD | sha256sum | cut -d' ' -f1
 	untracked_digest | sha256sum | cut -d' ' -f1
 }

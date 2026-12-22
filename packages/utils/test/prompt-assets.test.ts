@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ import {
 	inspectPromptAsset,
 	renderPromptAsset,
 	resolvePromptAsset,
+	withPromptAssetBatch,
 } from "@oh-my-pi/pi-utils/prompt-assets";
 import { TemplateSyntaxError } from "@oh-my-pi/pi-utils/template";
 
@@ -240,5 +242,64 @@ describe("invalid override policy and provenance", () => {
 		expect(getPromptAssetProvenance(options())[0].source).toBe("bundled");
 		expect(compiled({ value: "fine" })).toBe('"fine"');
 		expect(getPromptAssetProvenance(options())[0].source).toBe("project");
+	});
+});
+
+describe("prompt asset batches", () => {
+	function writeSync(file: string, text: string): void {
+		fsSync.mkdirSync(path.dirname(file), { recursive: true });
+		fsSync.writeFileSync(file, text);
+	}
+
+	it("observes synchronous creation, replacement and deletion between unbatched reads", () => {
+		// No await between steps: every independent resolution must read the disk.
+		expect(resolvePromptAsset(id, bundled, options()).source).toBe("bundled");
+		writeSync(projectFile(), "Valid {{username}}");
+		expect(resolvePromptAsset(id, bundled, options())).toMatchObject({
+			source: "project",
+			text: "Valid {{username}}",
+		});
+		writeSync(projectFile(), "Broken {{#if ready}} without a close");
+		expect(() => resolvePromptAsset(id, bundled, options())).toThrow(TemplateSyntaxError);
+		fsSync.rmSync(projectFile());
+		expect(resolvePromptAsset(id, bundled, options()).source).toBe("bundled");
+	});
+
+	it("stats each missing root once for a whole assembly pass", () => {
+		const statSpy = vi.spyOn(fsSync, "statSync");
+		const ids = Array.from({ length: 20 }, (_, index) => `tools/asset-${index}.md`);
+		const texts = withPromptAssetBatch(() =>
+			ids.map(assetId => resolvePromptAsset(assetId, bundled, options()).text),
+		);
+		expect(texts).toEqual(ids.map(() => bundled));
+		expect(statSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it("resolves overrides inside a batch and joins nested batches", () => {
+		writeSync(userFile("tools/a.md"), "User A");
+		const statSpy = vi.spyOn(fsSync, "statSync");
+		const result = withPromptAssetBatch(() => [
+			resolvePromptAsset("tools/a.md", "bundled a", options()).text,
+			withPromptAssetBatch(() => resolvePromptAsset("tools/a.md", "bundled a", options()).text),
+			resolvePromptAsset("tools/b.md", "bundled b", options()).text,
+		]);
+		expect(result).toEqual(["User A", "User A", "bundled b"]);
+		// project root (missing), user root, tools/a.md and tools/b.md under the user root.
+		expect(statSpy).toHaveBeenCalledTimes(4);
+	});
+
+	it("ends the snapshot when the batch returns, before awaited work continues", async () => {
+		const seen = await withPromptAssetBatch(async () => {
+			const before = resolvePromptAsset(id, bundled, options()).source;
+			await Promise.resolve();
+			writeSync(projectFile(), "Created {{username}}");
+			return [before, resolvePromptAsset(id, bundled, options()).source];
+		});
+		expect(seen).toEqual(["bundled", "project"]);
+		// The next independent read after a batch is fresh, too.
+		fsSync.rmSync(projectFile());
+		withPromptAssetBatch(() => resolvePromptAsset(id, bundled, options()));
+		writeSync(projectFile(), "Again {{username}}");
+		expect(resolvePromptAsset(id, bundled, options()).source).toBe("project");
 	});
 });

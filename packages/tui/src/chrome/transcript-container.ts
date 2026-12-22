@@ -116,6 +116,8 @@ interface TranscriptEntry {
 	 * state for emitted-row slicing but never emits another mid-stream row.
 	 */
 	stableFrozen: boolean;
+	/** Proves each frame that the published stable rows still prefix the block's render. */
+	stableRenderPrefix: RowPrefixCheck;
 	/**
 	 * Head rows of a settled block already in native history while the rest
 	 * stays live: pressure commits only the rows that left the screen, so no
@@ -297,6 +299,43 @@ export function isRowPrefix(prefix: readonly string[], rows: readonly string[]):
 	return true;
 }
 
+/**
+ * {@link isRowPrefix} for a check repeated every frame on rows that mostly
+ * carry over. Stable rows and a block's render are separate renders, so their
+ * equal rows are distinct strings that compare byte by byte; this keeps copies
+ * of the last pair it proved and re-proves a row that is still the same string
+ * on both sides by transitivity, which compares pointers. The copies, not the
+ * caller's arrays, are the proof, so a renderer that reuses and rewrites a
+ * returned array is still caught.
+ */
+export class RowPrefixCheck {
+	#prefix: string[] = [];
+	#rows: string[] = [];
+
+	/** Whether `prefix` matches `rows` byte-for-byte from the top. */
+	holds(prefix: readonly string[], rows: readonly string[]): boolean {
+		if (prefix.length > rows.length) return false;
+		const proven = this.#prefix;
+		const provenRows = this.#rows;
+		const carried = Math.min(proven.length, prefix.length);
+		let index = 0;
+		while (index < carried && prefix[index] === proven[index] && rows[index] === provenRows[index]) index++;
+		for (let i = index; i < prefix.length; i++) {
+			if (prefix[i] !== rows[i]) return false;
+		}
+		// Already proven byte-identical at the exact same length: skip copying.
+		if (index === prefix.length && prefix.length === proven.length) return true;
+		// Update only the changed/appended tail while keeping detached internal copies.
+		proven.length = prefix.length;
+		provenRows.length = prefix.length;
+		for (let i = index; i < prefix.length; i++) {
+			proven[i] = prefix[i]!;
+			provenRows[i] = rows[i]!;
+		}
+		return true;
+	}
+}
+
 function isStablePrefix(prefix: readonly TranscriptStableRow[], rows: readonly TranscriptStableRow[]): boolean {
 	if (prefix.length > rows.length) return false;
 	for (let index = 0; index < prefix.length; index++) {
@@ -366,6 +405,17 @@ export class TranscriptContainer extends Container {
 	#lastFrame: AnimationFrame = { tick: 0, now: 0 };
 	// Start rows from the last full render(), keyed by child component (transcript deep-links).
 	#childStartRows = new Map<Component, number>();
+	// Last full render() while no block is committed (transcript viewers), reused while
+	// every block returns the same rows: a viewer repaints on every key and tick.
+	#fullRender:
+		| {
+				width: number;
+				components: Component[];
+				blocks: (readonly string[])[];
+				compact: boolean[];
+				rows: readonly string[];
+		  }
+		| undefined;
 	// Watchdog for the wedge where an unfinalized frontier block pins pressure
 	// retirement: everything behind it stays live and degrades to one-line
 	// allocations. Logs once per pinned episode after a grace period.
@@ -418,6 +468,7 @@ export class TranscriptContainer extends Container {
 			stableRowCountByWidth: new Map(),
 			emitted: 0,
 			stableFrozen: false,
+			stableRenderPrefix: new RowPrefixCheck(),
 			split: undefined,
 		});
 		// `children` is public and may be edited externally; re-check the whole
@@ -472,6 +523,7 @@ export class TranscriptContainer extends Container {
 		this.#entries.splice(index, 1);
 		this.#frontier = Math.min(this.#frontier, this.#entries.length);
 		this.#childStartRows.delete(component);
+		this.#fullRender = undefined;
 	}
 
 	override clear(): void {
@@ -480,6 +532,7 @@ export class TranscriptContainer extends Container {
 		this.#frontier = 0;
 		this.#offered = undefined;
 		this.#childStartRows.clear();
+		this.#fullRender = undefined;
 		this.#pinnedFrontier = undefined;
 		this.#replayPending = false;
 		this.#replayRequested = false;
@@ -599,7 +652,10 @@ export class TranscriptContainer extends Container {
 
 	/** Whether visible active capacity and live-block memory permit another admission. */
 	canAdmit(rows: number): boolean {
-		const active = this.#entries.filter(entry => entry.state === "active").length;
+		let active = 0;
+		for (let index = this.#frontier; index < this.#entries.length; index++) {
+			if (this.#entries[index]!.state === "active") active++;
+		}
 		return Math.max(0, Math.trunc(rows)) > active && this.#liveCount() < MAX_LIVE_BLOCKS;
 	}
 
@@ -777,6 +833,11 @@ export class TranscriptContainer extends Container {
 		const blocks: (readonly string[])[] = [];
 		const measuredImages: boolean[] = [];
 		let unrendered = 0;
+		// Rows the collected blocks fill at full height, separators between them included.
+		let filled = 0;
+		let compactBelow: boolean | undefined;
+		let clipDecided = false;
+		let clip = false;
 		for (let cursor = live.length - 1; cursor >= 0; cursor--) {
 			if (shown.length > capacity) {
 				unrendered = cursor + 1;
@@ -788,6 +849,19 @@ export class TranscriptContainer extends Container {
 			shown.push(candidate);
 			blocks.push(block.rows);
 			measuredImages.push(block.images);
+			const compact = isCompact(candidate.entry.component);
+			filled += block.rows.length + (compactBelow === undefined ? 0 : separatorRows(compact, compactBelow));
+			compactBelow = compact;
+			// The newest blocks fill the screen. When pressure retirement will take
+			// everything above them, show them at full height and clip the rest off
+			// the top: that is the layout retirement converges to, so a resumed or
+			// refocused ledger still draining into scrollback over several budgeted
+			// frames paints its final tail at once instead of one-row stubs.
+			if (!clipDecided && filled >= capacity) {
+				clipDecided = true;
+				clip = this.#retiresThrough(live, cursor, filled > capacity);
+				if (clip) break;
+			}
 		}
 		shown.reverse();
 		blocks.reverse();
@@ -796,7 +870,7 @@ export class TranscriptContainer extends Container {
 			this.#lastViewportSpans = [];
 			return EMPTY_ROWS;
 		}
-		if (shown.length > capacity) {
+		if (!clip && shown.length > capacity) {
 			// Blocks the walk never reached are still transcript state: the
 			// emergency layout consults them only where it must.
 			return this.#renderEmergency(shown, live.slice(0, unrendered), width, capacity, frame);
@@ -823,7 +897,7 @@ export class TranscriptContainer extends Container {
 			total += gap + blocks[blockIndex]!.length;
 			above = compact;
 		}
-		if (total <= capacity) {
+		if (clip || total <= capacity) {
 			const output: string[] = [];
 			const owners: (Component | undefined)[] = [];
 			for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
@@ -837,8 +911,18 @@ export class TranscriptContainer extends Container {
 					owners.push(component);
 				}
 			}
-			this.#commitViewportSpans(owners, output.length);
-			return output;
+			const drop = Math.max(0, output.length - capacity);
+			// A terminal that cannot draw part of an image (iTerm2) draws the whole
+			// picture upward from its image row, so a clip through its reserved rows
+			// would paint it over whatever sits above the viewport. Blank that row
+			// until the split retires the image whole into scrollback.
+			const headClipped = drop - gaps[0]!;
+			if (headClipped > 0) {
+				const below = cutBelowWholeImage(blocks[0]!, headClipped);
+				if (below > headClipped) output[gaps[0]! + below - 1] = "";
+			}
+			this.#commitViewportSpans(owners.slice(drop), output.length - drop);
+			return drop > 0 ? output.slice(drop) : output;
 		}
 
 		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
@@ -878,6 +962,26 @@ export class TranscriptContainer extends Container {
 		const drop = Math.max(0, output.length - capacity);
 		this.#commitViewportSpans(owners.slice(drop), output.length - drop);
 		return drop > 0 ? output.slice(drop) : output;
+	}
+
+	/**
+	 * Whether every live block older than `live[cursor]`, and that block itself
+	 * (as a split) when `clipped`, is finalized, so pressure retirement takes it
+	 * into scrollback once it settles. A finalized block still pending (an async
+	 * figure render or image conversion in replayed history) may still swap a
+	 * placeholder for its figure, but it is off screen and not yet in scrollback,
+	 * so it retires with its final rows; a block still streaming or running
+	 * would stay pinned out of view instead.
+	 */
+	#retiresThrough(live: ReadonlyArray<{ entry: TranscriptEntry }>, cursor: number, clipped: boolean): boolean {
+		const end = clipped ? cursor + 1 : cursor;
+		for (let index = 0; index < end; index++) {
+			const { entry } = live[index]!;
+			if (entry.state === "settled") continue;
+			const block = entry.component as Component & FinalizableBlock;
+			if (block.isTranscriptBlockFinalized?.() === false) return false;
+		}
+		return true;
 	}
 
 	/**
@@ -1369,23 +1473,49 @@ export class TranscriptContainer extends Container {
 		return this.#nativeNode;
 	}
 
-	/** Full semantic render used by exports and non-terminal commands. */
+	/**
+	 * Full semantic render used by exports, non-terminal commands, and transcript
+	 * viewers. It writes no scrollback, so the append-only emission ledger is left
+	 * to the frame path.
+	 */
 	override render(width: number): readonly string[] {
 		this.#syncEntries();
+		const components: Component[] = [];
+		const blocks: (readonly string[])[] = [];
+		const compact: boolean[] = [];
+		let committed = false;
+		for (const entry of this.#entries) {
+			this.#setAllocation(entry.component, Number.MAX_SAFE_INTEGER, this.#lastFrame);
+			components.push(entry.component);
+			blocks.push(entry.component.render(width));
+			compact.push(isCompact(entry.component));
+			if (entry.state === "committed") {
+				committed = true;
+				this.#releaseRenderCaches(entry);
+			}
+		}
+		const memo = this.#fullRender;
+		if (
+			memo?.width === width &&
+			sameItems(memo.components, components) &&
+			sameItems(memo.blocks, blocks) &&
+			sameItems(memo.compact, compact)
+		) {
+			return memo.rows;
+		}
 		this.#childStartRows.clear();
 		const rows: string[] = [];
 		let above: RowsAbove;
-		for (const entry of this.#entries) {
-			this.#setAllocation(entry.component, Number.MAX_SAFE_INTEGER, this.#lastFrame);
-			const block = this.#renderEntry(entry, width);
-			if (entry.state === "committed") this.#releaseRenderCaches(entry);
+		for (let index = 0; index < blocks.length; index++) {
+			const block = trimBlankEdges(blocks[index]!);
 			if (block.length === 0) continue;
-			const compact = isCompact(entry.component);
-			if (separatorRows(above, compact) > 0) rows.push("");
-			this.#childStartRows.set(entry.component, rows.length);
-			rows.push(...block);
-			above = compact;
+			if (separatorRows(above, compact[index]!) > 0) rows.push("");
+			this.#childStartRows.set(components[index]!, rows.length);
+			for (const row of block) rows.push(row);
+			above = compact[index]!;
 		}
+		// Committed blocks drop their render caches, so they never return the same rows twice.
+		this.#fullRender = committed ? undefined : { width, components, blocks, compact, rows };
 		return rows;
 	}
 
@@ -1410,7 +1540,7 @@ export class TranscriptContainer extends Container {
 				? [...entry.stableRows, ...stable.slice(entry.stableRows.length)]
 				: entry.stableRows;
 		const stableRendered = appendOnly.renderTranscriptStableRows(published.length, width);
-		if (!isRowPrefix(stableRendered, rendered)) {
+		if (!entry.stableRenderPrefix.holds(stableRendered, rendered)) {
 			return this.#freezeStableRows(entry, rendered, "stable rows no longer render as a prefix of the block");
 		}
 		const priorRender = entry.renderedStableByWidth.get(width);
@@ -1763,6 +1893,7 @@ export class TranscriptContainer extends Container {
 		entry.stableRows = EMPTY_STABLE_ROWS;
 		entry.renderedStableByWidth = new Map();
 		entry.stableRowCountByWidth = new Map();
+		entry.stableRenderPrefix = new RowPrefixCheck();
 		this.#frameRows.delete(entry);
 		this.#releaseRenderCaches(entry);
 	}
@@ -1978,6 +2109,7 @@ export class TranscriptContainer extends Container {
 					stableRowCountByWidth: new Map(),
 					emitted: 0,
 					stableFrozen: false,
+					stableRenderPrefix: new RowPrefixCheck(),
 					split: undefined,
 				},
 		);

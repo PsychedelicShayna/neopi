@@ -27,6 +27,11 @@ import { normalizeCodexBaseUrl } from "./openai-codex-base-url";
 const RESET_CREDITS_PATH = "wham/rate-limit-reset-credits";
 const RESET_CREDITS_CONSUME_PATH = "wham/rate-limit-reset-credits/consume";
 
+/** Carry an exact account-scoped offer identity across broker reports without exporting the provider ID. */
+export function codexResetOfferFingerprint(accountId: string, creditId: string): string {
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(["codex-reset", accountId, creditId])).digest("hex");
+}
+
 /** A single redeemable (or already-spent) saved reset. */
 export interface CodexResetCredit {
 	/** Opaque credit id, e.g. `RateLimitResetCredit_…`. Pass to {@link consumeCodexResetCredit}. */

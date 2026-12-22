@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
@@ -104,6 +106,23 @@ async function mainSession(id: string): Promise<AgentSession> {
 }
 
 describe("agent bridging across subagent workers", () => {
+	it("reads a watched transcript's current path from a worker after moving", async () => {
+		const directory = TempDir.createSync("@omp-worker-transcript-watch-");
+		cleanups.push(() => directory.remove());
+		const { probe } = await startWorker();
+		const rootSource = directory.join("before.jsonl");
+		const rootDestination = directory.join("after.jsonl");
+		const source = directory.join("before", "child.jsonl");
+		const destination = directory.join("after", "child.jsonl");
+		await Bun.write(source, '{"type":"session"}\n');
+		expect(
+			await probe.readWatchedTranscript(source, async () => {
+				await fs.rename(directory.join("before"), directory.join("after"));
+				AgentRegistry.global().rebaseSessionFiles(rootSource, rootDestination, [[source, destination]], true);
+			}),
+		).toEqual([source, destination]);
+	});
+
 	it("mirrors a real worker-homed AgentSession on main: streaming, run state, events, messages", async () => {
 		const { worker, probe } = await startWorker();
 		const key = await probe.open("W1", { gated: true });
@@ -214,6 +233,27 @@ describe("agent bridging across subagent workers", () => {
 		await waitFor(async () => (await probe.localCustomTypes("W1")).includes("irc:incoming"));
 		await waitFor(() =>
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
+		);
+	});
+
+	it("lets a worker agent granted only irc create and message a host-owned group", async () => {
+		const { probe } = await startWorker();
+		await probe.open("W1", { ircOnly: true });
+		await probe.open("W2", {});
+		expect(await probe.ircTools("W1")).toEqual(["irc"]);
+		expect((await probe.irc("W1", { op: "create", group: "review", members: ["W1", "W2"] })).isError).toBe(false);
+		expect((await IrcBus.global().group("W2", { op: "members", group: "review" })).text).toContain("W1, W2");
+		const send = await probe.irc("W1", { op: "send", group: "review", message: "Ready for review." });
+		expect(send.isError).toBe(false);
+		const sibling = mirrorOf(liveRef("W2").session);
+		await waitFor(() =>
+			sibling.messages.some(
+				message =>
+					message.role === "custom" &&
+					message.customType === "irc:incoming" &&
+					Reflect.get(message.details ?? {}, "message") ===
+						"W1 sent this to group review, which you are part of.\n\nReady for review.",
+			),
 		);
 	});
 

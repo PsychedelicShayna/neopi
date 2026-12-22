@@ -1,15 +1,18 @@
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type } from "@oh-my-pi/omptype";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
+import { parseSettingsToml, patchSettingsToml, stringifySettingsToml } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
-import { type Document, isMap, isNode, isSeq, type ParsedNode, type YAMLMap, type YAMLSeq } from "yaml";
+import { Document, isMap, isNode, isSeq, type ParsedNode, type YAMLMap, type YAMLSeq } from "yaml";
 import { expandAtImports } from "../discovery/at-imports";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE, ADVISOR_MAX_BUDGET_PER_UPDATE } from "./emission-guard";
-import { collectConfigCandidates, readBoundedText } from "./watchdog";
+import { collectRosterCandidates, isTomlConfigPath, readBoundedText } from "./watchdog";
 import { materializeYamlAlias, parseYamlMappingDocument, yamlDocumentRoot } from "../config/yaml-document";
 import type { AgentAdvisor, InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
 
@@ -46,6 +49,7 @@ const WATCHDOG_ADVISOR_KEYS = [
 	"instructions",
 	"systemPrompt",
 	"enabled",
+	"parkedCopy",
 	"includeThinking",
 	"scope",
 	"maxNotesPerUpdate",
@@ -141,6 +145,7 @@ const advisorEntrySchema = type({
 	"instructions?": "string",
 	"systemPrompt?": "string",
 	"enabled?": "boolean",
+	"parkedCopy?": "boolean",
 	"includeThinking?": "boolean",
 	"maxNotesPerUpdate?": "number",
 	"scope?": sessionScopeSchema,
@@ -212,6 +217,7 @@ function editableAdvisorConfig(entry: AdvisorYamlEntry): AdvisorConfig {
 	if (entry.instructions?.trim()) advisor.instructions = entry.instructions;
 	if (entry.systemPrompt !== undefined) advisor.systemPrompt = entry.systemPrompt;
 	if (entry.enabled !== undefined) advisor.enabled = entry.enabled;
+	if (entry.parkedCopy && entry.enabled === false) advisor.parkedCopy = true;
 	if (entry.includeThinking !== undefined) advisor.includeThinking = entry.includeThinking;
 	if (entry.scope !== undefined) advisor.scope = entry.scope;
 	if (
@@ -360,7 +366,7 @@ export async function discoverAdvisorConfigs(
 	sessionDir?: string,
 ): Promise<DiscoveredAdvisors> {
 	let unsafeToReconcile = false;
-	const candidates = await collectConfigCandidates(cwd, agentDir, ["WATCHDOG.yml", "WATCHDOG.yaml"], {
+	const candidates = await collectRosterCandidates(cwd, agentDir, ["WATCHDOG.yml", "WATCHDOG.yaml"], {
 		onReadError: () => {
 			unsafeToReconcile = true;
 		},
@@ -376,18 +382,23 @@ export async function discoverAdvisorConfigs(
 	// The transcript artifact directory is also where scoped settings (#622) live.
 	// Session sources are last, so they override project/user legacy names and IDs.
 	if (sessionDir) {
-		for (const filename of ["WATCHDOG.yml", "WATCHDOG.yaml"]) {
+		for (const filename of ["WATCHDOG.toml", "WATCHDOG.yml", "WATCHDOG.yaml"]) {
 			const filePath = path.join(sessionDir, filename);
+			let present = true;
 			try {
 				const result = await readBoundedText(filePath, undefined);
 				if ("content" in result) items.push({ path: filePath, content: result.content, level: "session" });
 				else unsafeToReconcile = true;
 			} catch (error) {
-				if (!isEnoent(error)) {
+				if (isEnoent(error)) {
+					present = false;
+				} else {
 					unsafeToReconcile = true;
 					logger.warn("Cannot read session advisor configuration", { path: filePath, error: String(error) });
 				}
 			}
+			// A TOML roster replaces the session's YAML files even when it cannot be read.
+			if (present && isTomlConfigPath(filePath)) break;
 		}
 	}
 	const files: DiscoveredAdvisors["files"] = items.map(item => ({ path: item.path, scope: item.level }));
@@ -395,6 +406,7 @@ export async function discoverAdvisorConfigs(
 	const sources = new Map<string, { path: string; scope: AdvisorConfigScope }>();
 	const sharedParts: string[] = [];
 	let sharedMaxNotesPerUpdate: number | undefined;
+	let hasEnabledRoster = false;
 	const warnings: string[] = [];
 	const warn = (message: string, context?: Record<string, unknown>): void => {
 		warnings.push(message);
@@ -402,11 +414,14 @@ export async function discoverAdvisorConfigs(
 	};
 
 	for (const [index, item] of items.entries()) {
+		const toml = isTomlConfigPath(item.path);
 		let parsed: unknown;
 		try {
-			parsed = YAML.parse(item.content);
+			parsed = toml ? parseSettingsToml(item.content) : YAML.parse(item.content);
 		} catch (err) {
-			warn(`${item.path}: failed to parse YAML (${String(err)}) — file skipped`, { path: item.path });
+			warn(`${item.path}: failed to parse ${toml ? "TOML" : "YAML"} (${String(err)}) — file skipped`, {
+				path: item.path,
+			});
 			unsafeToReconcile = true;
 			continue;
 		}
@@ -425,6 +440,10 @@ export async function discoverAdvisorConfigs(
 		for (const message of docWarnings) warn(message, { path: item.path });
 		if (enabled !== undefined) files[index].enabled = enabled;
 		if (enabled === false) continue;
+		// A newly created destination containing only parked copies does not open
+		// an otherwise closed file gate. Explicitly enabled or empty files still do.
+		if (enabled === true || !entries.length || entries.some(entry => !entry.parkedCopy || entry.enabled !== false))
+			hasEnabledRoster = true;
 
 		if (instructions?.trim()) {
 			const expanded = (await expandAtImports(instructions, item.path)).trim();
@@ -459,6 +478,7 @@ export async function discoverAdvisorConfigs(
 						? Math.trunc(entry.maxNotesPerUpdate)
 						: undefined,
 				enabled: entry.enabled,
+				...(entry.parkedCopy && entry.enabled === false ? { parkedCopy: true } : {}),
 				includeThinking: entry.includeThinking,
 				scope: entry.scope,
 				instructions: entryInstructions,
@@ -466,6 +486,9 @@ export async function discoverAdvisorConfigs(
 		}
 	}
 
+	if (!hasEnabledRoster && files.some(file => file.enabled === false)) {
+		for (const advisor of advisors.values()) advisor.suppressImplicitDefault = true;
+	}
 	return {
 		advisors: [...advisors.values()],
 		sources,
@@ -504,12 +527,17 @@ export async function listNamedAdvisors(cwd: string, agentDir?: string, sessionD
 	return result;
 }
 
-/** Resolve the canonical user, project-root, project-.omp, or session roster file. */
+/**
+ * Resolve the canonical user, project-root, project-.omp, or session roster
+ * file: `WATCHDOG.toml` when that scope has one, otherwise `WATCHDOG.yml`.
+ */
 export function advisorConfigFilePath(
 	scope: AdvisorConfigScope,
 	dirs: { projectDir: string; agentDir: string; sessionDir?: string },
 ): string {
-	return path.join(advisorConfigDirectory(scope, dirs), "WATCHDOG.yml");
+	const dir = advisorConfigDirectory(scope, dirs);
+	const toml = path.join(dir, "WATCHDOG.toml");
+	return nodeFs.existsSync(toml) ? toml : path.join(dir, "WATCHDOG.yml");
 }
 
 function advisorConfigDirectory(
@@ -530,16 +558,19 @@ function advisorConfigDirectory(
 }
 
 /**
- * Resolve which `WATCHDOG.{yml,yaml}` to edit for a scope: prefer the canonical
- * `.yml`, but when only a `.yaml` exists for that scope, edit it in place so an
- * existing `.yaml` user isn't shown a blank editor and left with two files at the
- * same precedence. Falls back to `.yml` when neither exists.
+ * Resolve which roster file to edit for a scope. `WATCHDOG.toml` replaces the
+ * YAML files when present. Otherwise prefer the canonical `.yml`, but when only
+ * a `.yaml` exists for that scope, edit it in place so an existing `.yaml` user
+ * isn't shown a blank editor and left with two files at the same precedence.
+ * Falls back to `.yml` when none exists.
  */
 export async function resolveAdvisorConfigEditPath(
 	scope: AdvisorConfigScope,
 	dirs: { projectDir: string; agentDir: string; sessionDir?: string },
 ): Promise<string> {
 	const dir = advisorConfigDirectory(scope, dirs);
+	const toml = path.join(dir, "WATCHDOG.toml");
+	if (await Bun.file(toml).exists()) return toml;
 	const yml = path.join(dir, "WATCHDOG.yml");
 	const yaml = path.join(dir, "WATCHDOG.yaml");
 	if (!(await Bun.file(yml).exists()) && (await Bun.file(yaml).exists())) return yaml;
@@ -554,9 +585,10 @@ function watchdogAdvisorFingerprint(value: unknown): string | undefined {
 	}
 }
 
-function watchdogAdvisorFingerprints(source: string): (string | undefined)[] {
+/** Accepts YAML text, or an already parsed document for a TOML roster. */
+function watchdogAdvisorFingerprints(source: string | Record<string, unknown>): (string | undefined)[] {
 	try {
-		const parsed: unknown = YAML.parse(source);
+		const parsed: unknown = typeof source === "string" ? YAML.parse(source) : source;
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
 		const rawAdvisors = (parsed as Record<string, unknown>).advisors;
 		if (!Array.isArray(rawAdvisors)) return [];
@@ -575,7 +607,7 @@ function rememberWatchdogBaseline(
 	doc: WatchdogConfigDoc,
 	filePath: string,
 	sourceWasPresent = true,
-	source = "",
+	source: string | Record<string, unknown> = "",
 ): void {
 	const occurrences = new Map<string, number>();
 	const fingerprints = watchdogAdvisorFingerprints(source);
@@ -613,14 +645,15 @@ export async function loadWatchdogConfigFile(filePath: string): Promise<Watchdog
 		rememberWatchdogBaseline(doc, filePath, false);
 		return doc;
 	}
+	const toml = isTomlConfigPath(filePath);
 	let parsed: unknown;
 	try {
-		parsed = YAML.parse(text);
+		parsed = toml ? parseSettingsToml(text) : YAML.parse(text);
 	} catch (err) {
 		logger.warn("Advisor config: failed to parse for edit", { path: filePath, error: String(err) });
 		const doc: WatchdogConfigDoc = {
 			advisors: [],
-			warnings: [`${filePath}: failed to parse YAML (${String(err)})`],
+			warnings: [`${filePath}: failed to parse ${toml ? "TOML" : "YAML"} (${String(err)})`],
 		};
 		watchdogRepairDocs.add(doc);
 		return doc;
@@ -644,7 +677,7 @@ export async function loadWatchdogConfigFile(filePath: string): Promise<Watchdog
 	if (instructions?.trim()) doc.instructions = instructions;
 	if (sharedMaxNotesPerUpdate !== undefined) doc.maxNotesPerUpdate = sharedMaxNotesPerUpdate;
 	if (warnings.length > 0) doc.warnings = warnings;
-	rememberWatchdogBaseline(doc, filePath, true, text);
+	rememberWatchdogBaseline(doc, filePath, true, toml ? (parsed as Record<string, unknown>) : text);
 	return doc;
 }
 
@@ -718,6 +751,7 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
 				appendYamlString(lines, "    ", "systemPrompt", advisor.systemPrompt);
 			}
 			if (advisor.enabled !== undefined) lines.push(`    enabled: ${advisor.enabled}`);
+			if (advisor.parkedCopy && advisor.enabled === false) lines.push("    parkedCopy: true");
 			if (advisor.includeThinking !== undefined) lines.push(`    includeThinking: ${advisor.includeThinking}`);
 			if (
 				typeof advisor.maxNotesPerUpdate === "number" &&
@@ -747,6 +781,7 @@ function watchdogAdvisorValues(advisor: AdvisorConfig): Record<(typeof WATCHDOG_
 		instructions: advisor.instructions?.trim() ? advisor.instructions : undefined,
 		systemPrompt: advisor.systemPrompt,
 		enabled: advisor.enabled,
+		parkedCopy: advisor.enabled === false && advisor.parkedCopy ? true : undefined,
 		includeThinking: advisor.includeThinking,
 		reviewMode: advisor.reviewMode,
 		reviewInterval: advisor.reviewInterval,
@@ -903,6 +938,7 @@ function patchWatchdogDocument(
 		for (const change of changes) {
 			if (change.value === undefined) change.map.delete(advisorField);
 			else change.map.set(advisorField, change.value);
+			if (advisorField === "enabled" && change.value !== false) change.map.delete("parkedCopy");
 		}
 		return document.toString({ lineWidth: 0 });
 	}
@@ -1063,12 +1099,45 @@ function ensureAdvisorIds(doc: WatchdogConfigDoc): void {
 	}
 }
 
+/** Render a TOML roster as the YAML document the patcher edits; an empty table is an empty source. */
+function tomlRosterAsYaml(source: string): string {
+	const value = parseSettingsToml(source);
+	if (Object.keys(value).length === 0) return "";
+	return new Document(value, { aliasDuplicateObjects: false }).toString({ lineWidth: 0 });
+}
+
+/**
+ * Rewrite a roster TOML file to hold `next`. Untouched top-level keys keep
+ * their bytes. A changed `listKey` list is re-emitted as `[[listKey]]` tables at
+ * the end of the file, so long prompts stay hand-editable instead of collapsing
+ * into one inline array; when that cannot reproduce `next` exactly the whole-key
+ * rewrite is used. Shared with chain config.
+ */
+export function patchRosterToml(source: string, next: Record<string, unknown>, listKey: string): string {
+	if (!source.trim()) return stringifySettingsToml(next);
+	const list = next[listKey];
+	if (Array.isArray(list) && list.length > 0 && !isDeepStrictEqual(parseSettingsToml(source)[listKey], list)) {
+		try {
+			const rest = Object.fromEntries(Object.entries(next).filter(([key]) => key !== listKey));
+			const head = patchSettingsToml(source, rest);
+			const gap = head === "" || head.endsWith("\n\n") ? "" : head.endsWith("\n") ? "\n" : "\n\n";
+			const content = `${head}${gap}${stringifySettingsToml({ [listKey]: list })}`;
+			if (isDeepStrictEqual(parseSettingsToml(content), next)) return content;
+		} catch {
+			// The whole-key rewrite below reports its own fidelity failure.
+		}
+	}
+	return patchSettingsToml(source, next);
+}
+
 /**
  * Write an editable doc under the file lock. Known fields are patched into the
  * latest document so comments, future fields, and disjoint edits survive. The
  * file is removed only when the resulting document is empty.
  * Restricted field saves bypass identity migration and malformed-row repair;
  * only that loaded advisor field may change, and stale targets fail atomically.
+ * A `.toml` target goes through the same patch and conflict rules and is
+ * written back as TOML.
  */
 export async function saveWatchdogConfigFile(
 	filePath: string,
@@ -1077,29 +1146,52 @@ export async function saveWatchdogConfigFile(
 ): Promise<void> {
 	const storedBaseline = watchdogBaselines.get(doc);
 	const baseline = storedBaseline?.filePath === filePath ? storedBaseline : undefined;
+	// Preserve an existing empty file's contribution to the implicit default when its first row is parked.
+	if (
+		((baseline?.sourceWasPresent && !baseline.doc.advisors.length) || watchdogRepairDocs.has(doc)) &&
+		doc.enabled === undefined &&
+		doc.advisors.length &&
+		doc.advisors.every(row => row.parkedCopy && row.enabled === false)
+	)
+		doc.enabled = true;
 	if (!options?.advisorField) ensureAdvisorIds(doc);
+	const toml = isTomlConfigPath(filePath);
 	await withFileLock(filePath, async () => {
 		let source = "";
 		try {
 			source = await fs.readFile(filePath, "utf8");
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
+			// TOML rosters are created only by the explicit converter, never by an editor save.
+			if (toml) throw new Error(`${filePath} no longer exists; reopen the editor to choose where to save`);
 		}
 		let content: string;
 		try {
-			content = patchWatchdogDocument(source, doc, baseline, options?.advisorField);
+			content = patchWatchdogDocument(
+				toml ? tomlRosterAsYaml(source) : source,
+				doc,
+				baseline,
+				options?.advisorField,
+			);
 		} catch (error) {
 			if (options?.advisorField || !watchdogRepairDocs.has(doc)) throw error;
 			content = serializeWatchdogConfig(doc);
+			// Repair replaces the broken file, as it does for YAML.
+			if (toml) source = "";
 		}
-		const root = yamlDocumentRoot(parseYamlMappingDocument(content));
-		const wroteFile = root.items.length > 0;
-		if (wroteFile) {
-			await writeFileAtomically(filePath, content);
-		} else {
+		const document = parseYamlMappingDocument(content);
+		const wroteFile = yamlDocumentRoot(document).items.length > 0;
+		let written: string | Record<string, unknown> = content;
+		if (!wroteFile) {
 			await fs.rm(filePath, { force: true });
+		} else if (toml) {
+			const tomlContent = patchRosterToml(source, document.toJS() as Record<string, unknown>, "advisors");
+			await writeFileAtomically(filePath, tomlContent);
+			written = parseSettingsToml(tomlContent);
+		} else {
+			await writeFileAtomically(filePath, content);
 		}
 		watchdogRepairDocs.delete(doc);
-		rememberWatchdogBaseline(doc, filePath, wroteFile, content);
+		rememberWatchdogBaseline(doc, filePath, wroteFile, written);
 	});
 }

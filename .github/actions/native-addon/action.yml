@@ -1,0 +1,201 @@
+name: "Provide one native addon"
+description: >
+   One matrix leg of the non-PR addon jobs. Restores the addon a previous run
+   of the same ref built from identical native sources (actions/cache, exact
+   key only) and builds it with Bazel only on a miss, then uploads it as the
+   `native-leg-<group>-<target>` artifact its assembling job collects. A
+   TypeScript-only push therefore compiles no Rust. These addons ship in
+   releases, so there is no restore-keys fallback and no npm fallback: a miss
+   always builds.
+
+inputs:
+   target:
+      description: The //:natives-* target name, e.g. natives-darwin-arm64
+      required: true
+   group:
+      description: Artifact group (x64 or cross) the assembling job downloads
+      required: true
+
+runs:
+   using: composite
+   steps:
+      - id: key
+        uses: ./.github/actions/native-addon-key
+      # `ci-natives` holds exactly this leg's `<target>/<addon>.node`. Save and
+      # restore must spell the path identically (the cache version hashes it).
+      - name: Restore native addon (exact key)
+        id: addon
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+           path: ci-natives
+           key: native-addon-v1-${{ inputs.target }}-${{ steps.key.outputs.hash }}
+      # Resolve the Mach-O inspector before a long uncached build, not after
+      # it: the hosted x64 image ships no llvm-objdump, and the pruned
+      # hermetic darwin toolchain ships none either. Only the darwin-arm64
+      # bridge check needs it, and that check also runs on a restored addon.
+      - name: Preflight llvm-objdump
+        if: inputs.target == 'natives-darwin-arm64'
+        shell: bash
+        run: |
+           set -euo pipefail
+           command -v llvm-objdump-14 >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq llvm-14 >/dev/null; }
+           llvm-objdump-14 --version | head -2
+           llvm-objdump-14 --help | grep -q -- '--dylibs-used' || { echo "::error::llvm-objdump-14 lacks --dylibs-used"; exit 1; }
+           echo "LLVM_OBJDUMP=llvm-objdump-14" >> "$GITHUB_ENV"
+
+      # ---- miss: bazel build ----
+      - id: cache
+        if: steps.addon.outputs.cache-hit != 'true'
+        uses: ./.github/actions/bazel-cache
+      # Downloaded toolchain, SDK and crate archives only. Content-addressed
+      # by sha256 and verified by Bazel on use, so it cannot change an output.
+      # Exact key only: a stale seed would also count against the size guard
+      # below and could keep every newer entry from being saved.
+      - name: Restore Bazel repository cache
+        id: repo
+        if: steps.addon.outputs.cache-hit != 'true' && steps.cache.outputs.repository-cache != ''
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+           path: ${{ steps.cache.outputs.repository-cache }}/content_addressable
+           key: bazel-repo-v1-${{ inputs.target }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelversion', 'rust-toolchain.toml', 'Cargo.lock', 'bazel/**') }}
+      - name: Build native addon
+        if: steps.addon.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+           TARGET: ${{ inputs.target }}
+           BAZELRC: ${{ steps.cache.outputs.rc }}
+        run: |
+           set -eo pipefail
+           if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 65536 ]; then ulimit -Sn 65536 || true; fi
+           # One addon per job: the cdylib link peaks at several GiB of rustc
+           # RSS, and concurrent links in one invocation OOM the runner.
+           bazelisk --bazelrc="$BAZELRC" build "//:$TARGET" 2>&1 | tee "$RUNNER_TEMP/bazel-build.log"
+           rm -rf ci-natives
+           mkdir -p "ci-natives/$TARGET"
+           cp -L bazel-bin/"$TARGET"/*.node "ci-natives/$TARGET/"
+      # A build that executes thousands of actions is the expected cost of a
+      # miss; keep it visible in the run summary.
+      - name: Report bazel build stats
+        if: steps.addon.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+           # Bazel runs with --color=yes (config=ci); strip ANSI before
+           # matching, since escapes split "INFO:" from the process count.
+           summary=$(sed -E 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/bazel-build.log" | grep -E '[0-9]+ processes:' | tail -1 || true)
+           echo "::notice title=Bazel build summary (${{ inputs.target }})::${summary:-no process summary found}"
+
+      # ---- both paths: everything below sees the bytes that get uploaded ----
+      - name: Check the addon to upload
+        shell: bash
+        env:
+           TARGET: ${{ inputs.target }}
+           EXACT: ${{ steps.addon.outputs.cache-hit }}
+           KEY: ${{ steps.addon.outputs.cache-primary-key }}
+        run: |
+           set -euo pipefail
+           mapfile -t files < <(find ci-natives -type f | sort)
+           if [ "${#files[@]}" -ne 1 ] || [[ "${files[0]}" != "ci-natives/$TARGET/"*.node ]] || [ ! -s "${files[0]}" ]; then
+             echo "::error::Expected exactly one non-empty ci-natives/$TARGET/*.node, found: ${files[*]:-nothing}"
+             exit 1
+           fi
+           if [ "$EXACT" = true ]; then
+             echo "::notice title=Native addon reused ($TARGET)::Restored the addon built from these exact native sources ($KEY); Bazel did not run."
+           else
+             echo "Built $TARGET with Bazel; no cache entry for $KEY."
+           fi
+           ls -l "${files[0]}"
+           sha256sum "${files[0]}"
+      # The linux-x64 addons load on this runner: dlopen them before they are
+      # uploaded or saved, so a broken build never becomes a cache entry that
+      # releases and PRs would reuse. `node -e 'require(...)'` keeps a
+      # failed dlopen fatal (bun -e swallows it).
+      - name: Smoke-load native addon
+        if: startsWith(inputs.target, 'natives-linux-x64-')
+        shell: bash
+        run: |
+           set -euo pipefail
+           for f in "$PWD"/ci-natives/natives-*/*.node; do
+             node -e 'const m = require(process.argv[1]); if (!m || Object.keys(m).length === 0) { console.error(`addon failed to load: ${process.argv[1]}`); process.exit(1); }' "$f"
+           done
+      - name: Verify Apple Foundation Models bridge
+        if: inputs.target == 'natives-darwin-arm64'
+        shell: bash
+        run: |
+           set -euo pipefail
+           addon=ci-natives/natives-darwin-arm64/pi_natives.darwin-arm64.node
+           # The bridge is embedded as a separate dylib (module OmpAppleFm),
+           # never linked: a linked Swift runtime crashes the addon on load
+           # on older macOS.
+           grep -aqF OmpAppleFm "$addon" ||
+              { echo "::error::Darwin arm64 addon was built without the Apple Foundation Models bridge"; exit 1; }
+           dylibs="$("$LLVM_OBJDUMP" --macho --dylibs-used "$addon")"
+           if grep -E 'libswift|FoundationModels' <<< "$dylibs"; then
+              echo "::error::Darwin arm64 addon links the Swift runtime or FoundationModels directly"; exit 1
+           fi
+      - name: Upload native addon leg artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+           name: native-leg-${{ inputs.group }}-${{ inputs.target }}
+           # A directory path keeps the `natives-<target>/` level that
+           # bazel-natives.ts --source expects; a lone file would lose it.
+           path: ci-natives
+           if-no-files-found: error
+           # Kept past one day: "Re-run failed jobs" rebuilds only the failed
+           # legs, and the assemblers still need every successful sibling's leg.
+           retention-days: 7
+
+      # ---- miss: save for later runs ----
+      # Only the two long-lived branches save: an entry saved on any other
+      # ref is readable by that ref alone yet counts against the shared 10 GB
+      # repo quota. Saved after the checks above, so a bad addon is never
+      # cached. All of this is pure optimization: a failure must not fail
+      # the leg.
+      - name: Save native addon
+        if: steps.addon.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/neopi')
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+           path: ci-natives
+           key: ${{ steps.addon.outputs.cache-primary-key }}
+      # Nightly only, and only below a size ceiling: the repository cache is
+      # read just on native-changing pushes, and must not crowd the addon
+      # entries (read on every push) out of the 10 GB quota.
+      - name: Measure Bazel repository cache
+        id: repo-size
+        if: steps.addon.outputs.cache-hit != 'true' && steps.cache.outputs.repository-cache != '' && steps.repo.outputs.cache-hit != 'true' && github.ref == 'refs/heads/nightly'
+        continue-on-error: true
+        shell: bash
+        env:
+           DIR: ${{ steps.cache.outputs.repository-cache }}/content_addressable
+        run: |
+           mb=0
+           if [ -d "$DIR" ]; then mb="$(du -sm "$DIR" | cut -f1)"; fi
+           echo "::notice title=Bazel repository cache (${{ inputs.target }})::${mb} MiB of downloads"
+           if [ "$mb" -gt 0 ] && [ "$mb" -le 400 ]; then echo "save=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Save Bazel repository cache
+        if: steps.repo-size.outputs.save == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+           path: ${{ steps.cache.outputs.repository-cache }}/content_addressable
+           key: ${{ steps.repo.outputs.cache-primary-key }}
+      # Keep this ref's newest two addon generations per target (a revert
+      # still hits) and its newest repository cache.
+      - name: Prune superseded cache entries
+        if: steps.addon.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/neopi')
+        continue-on-error: true
+        shell: bash
+        env:
+           GH_TOKEN: ${{ github.token }}
+           TARGET: ${{ inputs.target }}
+        run: |
+           # Best-effort: a failed prune leaves eviction to GitHub's LRU.
+           prune() {
+             gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key "$1" \
+                 --sort created_at --order desc --limit 100 --json id --jq ".[$2:][].id" \
+               | while read -r id; do
+                   gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
+                 done || true
+           }
+           prune "native-addon-v1-$TARGET-" 2
+           prune "bazel-repo-v1-$TARGET-" 1

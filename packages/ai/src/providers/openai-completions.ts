@@ -49,6 +49,7 @@ import {
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { readSafetyStopDetails } from "../utils/provider-stop-details";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
 	adaptSchemaForStrict,
@@ -121,6 +122,7 @@ import {
 	resolveOpenAIRequestSetup,
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
+	stripUnsupportedOpenAISamplingParams,
 } from "./openai-shared";
 import { completionsSendsOwnThinking, transformMessages } from "./transform-messages";
 import {
@@ -951,6 +953,7 @@ const streamOpenAICompletionsOnce = (
 				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey;
 				const replacedParams = await options?.onPayload?.(params, model);
 				if (replacedParams !== undefined) params = replacedParams as typeof params;
+				if (options?.onPayload) stripUnsupportedOpenAISamplingParams(params, policy.compat);
 				activeRequestParams = params;
 				rawRequestDump = {
 					provider: model.provider,
@@ -1086,6 +1089,7 @@ const streamOpenAICompletionsOnce = (
 			type OpenAIStreamBlock = TextContent | ThinkingContent | ToolCallStreamBlock;
 			const pendingToolCallBlocks: ToolCallStreamBlock[] = [];
 			const toolCallBlockByIndex = new Map<number, ToolCallStreamBlock>();
+			const toolCallBlockById = new Map<string, ToolCallStreamBlock>();
 			// Blocks born from an unkeyed multi-entry `tool_calls` array (no `id`,
 			// no `index`), tracked by array offset so continuation chunks that omit
 			// the entry name still route back to the sibling created earlier
@@ -1139,6 +1143,9 @@ const streamOpenAICompletionsOnce = (
 					}
 					delete block.streamIndex;
 				}
+				if (block.id && toolCallBlockById.get(block.id) === block) {
+					toolCallBlockById.delete(block.id);
+				}
 				const pendingIndex = pendingToolCallBlocks.indexOf(block);
 				if (pendingIndex >= 0) pendingToolCallBlocks.splice(pendingIndex, 1);
 				clearUnkeyedBatchSlot(block);
@@ -1167,22 +1174,29 @@ const streamOpenAICompletionsOnce = (
 				if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
 				finishPendingToolCallBlocks();
 			};
-			const appendText = (text: string): void => {
-				if (currentBlock?.type !== "text") {
+			const appendText = (text: string, refusal?: true): void => {
+				if (currentBlock?.type !== "text" || Boolean(currentBlock.refusalParts) !== Boolean(refusal)) {
 					// Leave toolCall blocks pending across text transitions: chunks after
 					// the first typically carry only `index`, so a finished (de-registered)
 					// call would be reborn as a nameless phantom block when its arguments
 					// resume. The stream-end sweep finalizes pending calls.
 					if (currentBlock?.type !== "toolCall") finishCurrentBlock(currentBlock);
-					currentBlock = { type: "text", text: "" };
+					currentBlock = {
+						type: "text",
+						text: "",
+						...(refusal ? { refusalParts: [{ type: "refusal", refusal: "" }] } : {}),
+					};
 					pushContentBlock(currentBlock);
 					stream.push({ type: "text_start", contentIndex: blockIndex(currentBlock), partial: output });
 				}
 				currentBlock.text += text;
+				const part = currentBlock.refusalParts?.[0];
+				if (part?.type === "refusal") part.refusal += text;
 				stream.push({
 					type: "text_delta",
 					contentIndex: blockIndex(currentBlock),
 					delta: text,
+					...(refusal ? { refusal } : {}),
 					partial: output,
 				});
 			};
@@ -1366,6 +1380,7 @@ const streamOpenAICompletionsOnce = (
 			// cache-read details in a trailing usage-only chunk, so only the
 			// no-choice terminal path may break while those details are pending.
 			let streamFinishedAt: number | undefined;
+			let terminalRefusal = "";
 			let sawUsagePayload = false;
 			let awaitTrailingUsageDetails = false;
 			/** Server-declared repetition stop; classified after the finalization sweep. */
@@ -1379,6 +1394,7 @@ const streamOpenAICompletionsOnce = (
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
+				stream.reportProviderUsage(output, "estimated");
 				sawUsagePayload = true;
 				awaitTrailingUsageDetails = !hasPositiveCacheReadTokenField(rawUsage);
 			};
@@ -1482,6 +1498,18 @@ const streamOpenAICompletionsOnce = (
 					if (finishReasonResult.errorMessage) {
 						output.errorMessage = finishReasonResult.errorMessage;
 					}
+					if (choice.finish_reason === "content_filter") {
+						const details = readSafetyStopDetails(Reflect.get(choice, "stop_details"));
+						// Ordinary provider content filters are still generic filter errors.
+						// Only the structured gateway stop can carry an Anthropic refusal kind.
+						if (details) {
+							output.stopDetails = details;
+							output.errorMessage = details.explanation ?? (terminalRefusal || finishReasonResult.errorMessage);
+						}
+					}
+					const stopSequence = Reflect.get(choice, "stop_sequence");
+					if (choice.finish_reason === "stop" && typeof stopSequence === "string")
+						output.stopSequence = stopSequence;
 					streamFinishedAt ??= Date.now();
 				}
 
@@ -1576,6 +1604,15 @@ const streamOpenAICompletionsOnce = (
 							appendProcessedText(normalizedDeltaText);
 						}
 					}
+					if (typeof choice.delta.refusal === "string" && choice.delta.refusal.length > 0) {
+						if (deltaRecord.refusal_terminal === true) {
+							// The gateway supplied a diagnostic, not a model-produced sample.
+							terminalRefusal += choice.delta.refusal;
+						} else {
+							if (!firstTokenTime) firstTokenTime = performance.now();
+							appendText(choice.delta.refusal, true);
+						}
+					}
 
 					if (choice?.delta?.tool_calls && choice.delta.tool_calls.length > 0) {
 						const toolCalls = choice.delta.tool_calls;
@@ -1599,9 +1636,7 @@ const streamOpenAICompletionsOnce = (
 							// a different id *and* a `function.name`. Some gateways (Gemini) stream every
 							// parallel call at `index: 0` with distinct ids; others mint a fresh id per
 							// argument fragment of one call, but only the opening fragment carries a name.
-							let block = toolCall.id
-								? pendingToolCallBlocks.find(candidate => candidate.id === toolCall.id)
-								: undefined;
+							let block = toolCall.id ? toolCallBlockById.get(toolCall.id) : undefined;
 							const indexedBlock = streamIndex !== undefined ? toolCallBlockByIndex.get(streamIndex) : undefined;
 							if (!block && indexedBlock && (!toolCall.id || !indexedBlock.id || !incomingName)) {
 								block = indexedBlock;
@@ -1632,6 +1667,7 @@ const streamOpenAICompletionsOnce = (
 									streamIndex,
 								};
 								if (streamIndex !== undefined) toolCallBlockByIndex.set(streamIndex, block);
+								if (block.id) toolCallBlockById.set(block.id, block);
 								pendingToolCallBlocks.push(block);
 								currentBlock = block;
 								pushContentBlock(block);
@@ -1655,7 +1691,13 @@ const streamOpenAICompletionsOnce = (
 								}
 							}
 
-							if (toolCall.id) block.id = toolCall.id;
+							if (toolCall.id && block.id !== toolCall.id) {
+								if (block.id && toolCallBlockById.get(block.id) === block) {
+									toolCallBlockById.delete(block.id);
+								}
+								block.id = toolCall.id;
+								toolCallBlockById.set(toolCall.id, block);
+							}
 							if (incomingName) block.name = incomingName;
 							const extraContent = getGeminiThoughtSignatureExtraContent(Reflect.get(toolCall, "extra_content"));
 							if (extraContent) {
@@ -2276,6 +2318,7 @@ function buildParams(
 	applyOpenAIExtraBody(params, compat.extraBody, {
 		dropThinkingWhenReasoningEffort: compat.dropThinkingWhenReasoningEffort,
 	});
+	stripUnsupportedOpenAISamplingParams(params, initialCompat);
 	applyOpenAIChatCompletionsPromptCachePolicy(params, model, options);
 
 	return {
@@ -2790,6 +2833,9 @@ export function convertMessages(
 				hasReasoningField = true;
 			}
 			if (toolCalls.length > 0) {
+				// Applied after `tool_calls` so the replayed message keeps its key order.
+				let messageSignature = undefined as GeminiMessageThoughtSignature | undefined;
+				const reasoningDetails: unknown[] = [];
 				assistantMsg.tool_calls = toolCalls.map((tc, toolCallIndex) => {
 					const toolCallId = ensureToolCallId(tc.id, `${i}:${toolCallIndex}:${tc.name}`, msg);
 					rememberToolCallId(tc.id, toolCallId);
@@ -2803,22 +2849,15 @@ export function convertMessages(
 					};
 					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(tc.thoughtSignature));
 					const extraContent = getGeminiThoughtSignatureExtraContent(stored?.perCall);
-					if (extraContent) replayedToolCall.extra_content = extraContent;
+					if (extraContent) {
+						replayedToolCall.extra_content = extraContent;
+					} else if (stored?.perCall !== undefined) {
+						reasoningDetails.push(stored.perCall);
+					}
+					messageSignature ??= getGeminiMessageThoughtSignature(stored?.message);
 					return replayedToolCall;
 				});
-				for (const toolCall of toolCalls) {
-					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(toolCall.thoughtSignature));
-					const messageSignature = getGeminiMessageThoughtSignature(stored?.message);
-					if (!messageSignature) continue;
-					assistantMsg[messageSignature.field] = messageSignature.signature;
-					break;
-				}
-				const reasoningDetails = toolCalls.flatMap(tc => {
-					const stored = normalizeStoredGeminiSignature(parseStoredThoughtSignature(tc.thoughtSignature));
-					const perCall = stored?.perCall;
-					if (perCall === undefined || getGeminiThoughtSignatureExtraContent(perCall)) return [];
-					return [perCall];
-				});
+				if (messageSignature) assistantMsg[messageSignature.field] = messageSignature.signature;
 				if (reasoningDetails.length > 0) {
 					assistantMsg.reasoning_details = reasoningDetails;
 				}

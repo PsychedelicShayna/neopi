@@ -116,7 +116,7 @@ describe("/fork slash command", () => {
 		const harness = createRuntime();
 
 		expect(await executeBuiltinSlashCommand(`/fork ${argument}`, harness.runtime)).toBe(true);
-		expect(harness.handleForkCommand).toHaveBeenCalledWith(expectedPlacement);
+		expect(harness.handleForkCommand).toHaveBeenCalledWith(expectedPlacement, undefined);
 	});
 
 	it("consumes invalid placement without submitting it as a prompt", async () => {

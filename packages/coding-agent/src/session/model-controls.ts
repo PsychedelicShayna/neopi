@@ -31,7 +31,6 @@ import {
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import { getKnownRoleIds } from "../config/model-roles";
 import { buildServiceTierByFamily } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
@@ -50,7 +49,7 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
+import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, TEMPORARY_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 import {
@@ -61,32 +60,21 @@ import {
 	cfgTierOpenai,
 } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
-
-/** Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix. */
-function takesPerMessageEffort(model: Model): boolean {
-	const { compat } = model;
-	return compat !== undefined && "supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true;
-}
+import { modelVariantSetting } from "../config/model-variant-settings";
 
 /**
- * Explicit thinking suffix of the first configured role that resolves to `model`
- * among `availableModels`; what a temporary picker applies when it selects that model.
+ * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
+ * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
  */
-export function roleThinkingLevelForModel(
-	settings: Settings,
-	availableModels: Model[],
-	model: Model,
-): ConfiguredThinkingLevel | undefined {
-	if (availableModels.length === 0) return undefined;
-	const matchPreferences = getModelMatchPreferences(settings);
-	for (const role of getKnownRoleIds(settings)) {
-		const roleValue = settings.getModelRole(role);
-		if (!roleValue) continue;
-		const resolved = resolveModelRoleValue(roleValue, availableModels, { settings, matchPreferences });
-		if (!resolved.explicitThinkingLevel || resolved.thinkingLevel === undefined || !resolved.model) continue;
-		if (modelsAreEqual(resolved.model, model)) return resolved.thinkingLevel;
-	}
-	return undefined;
+function takesPerMessageEffort(model: Model): boolean {
+	const { compat } = model;
+	if (compat === undefined) return false;
+	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
+	return (
+		"supportsConfigurationUpdate" in compat &&
+		compat.supportsConfigurationUpdate === true &&
+		model.reasoningMode !== "pro"
+	);
 }
 
 /**
@@ -143,8 +131,11 @@ export function serviceTierForModel(
 	model: Model,
 	tiers: ServiceTierByFamily,
 ): ServiceTier | undefined {
+	const variantTier = model.variant?.request.serviceTier;
+	if (variantTier !== undefined) return variantTier === "none" ? undefined : variantTier;
 	if (model.provider === "fireworks") {
-		return cfgProvidersFireworksTier.get(settings) === "priority" && !isFireworksFastModelId(model.id)
+		return modelVariantSetting(model, cfgProvidersFireworksTier, settings) === "priority" &&
+			!isFireworksFastModelId(model.variant?.baseModelId ?? model.id)
 			? "priority"
 			: undefined;
 	}
@@ -196,10 +187,13 @@ export class ModelControls {
 			thinkingOrigin?: EffortOrigin;
 			autoSelection?: EffortSelection;
 			serviceTierByFamily?: ServiceTierByFamily;
+			/** Role to start as; `null` starts roleless; absent restores the transcript's last recorded role. */
+			activeRole?: string | null;
 		},
 	) {
 		this.#host = host;
-		this.restoreActiveRole();
+		if (options.activeRole !== undefined) this.#host.settings.setActiveRole(options.activeRole ?? undefined);
+		else this.restoreActiveRole();
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;
@@ -307,6 +301,15 @@ export class ModelControls {
 		this.#scopedModels = scopedModels;
 	}
 
+	refreshScopedModelVariants(): void {
+		if (!this.#scopedModels.some(entry => entry.model.variant)) return;
+		this.#scopedModels = this.#scopedModels.flatMap(entry => {
+			if (!entry.model.variant) return [entry];
+			const model = this.#host.modelRegistry.find(entry.model.provider, entry.model.id);
+			return model ? [{ ...entry, model }] : [];
+		});
+	}
+
 	/** Live per-provider-family service-tier selection. */
 	get serviceTierByFamily(): ServiceTierByFamily {
 		return this.#serviceTierByFamily;
@@ -391,10 +394,6 @@ export class ModelControls {
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
 	}
 
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
-		return roleThinkingLevelForModel(this.#host.settings, this.#host.modelRegistry.getAvailable(), model);
-	}
-
 	async setModel(
 		model: Model,
 		role: string = "default",
@@ -461,7 +460,8 @@ export class ModelControls {
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { ephemeral?: boolean; prewalk?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
-	): Promise<void> {
+		isCurrent?: () => boolean,
+	): Promise<boolean> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -470,28 +470,40 @@ export class ModelControls {
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 		this.#validateTargetThinkingLevel(
 			targetModel,
-			thinkingLevel ?? this.#reappliedThinkingLevel(targetModel.thinking?.defaultLevel),
+			thinkingLevel ?? this.#reappliedThinkingLevel(targetModel.thinking?.defaultLevel, targetModel),
 			thinkingLevel === undefined ? this.#effortOrigin : "manual",
 		);
+		if (isCurrent?.() === false) return false;
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 		if (selection === "explicit") this.#host.settings.setActiveRole(undefined);
-		this.#host.sessionManager.appendModelChange(
-			`${targetModel.provider}/${targetModel.id}`,
-			options?.prewalk ? PREWALK_MODEL_CHANGE_ROLE : options?.ephemeral ? EPHEMERAL_MODEL_CHANGE_ROLE : "temporary",
-		);
-		this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+		// Identity, not object equality: the agent's resolver and metadata rebinds swap in refitted rows of the
+		// same model. Only a different model means another selection replaced this one during reconciliation.
+		const landed = modelsAreEqual(this.#model, targetModel);
+		if (landed) {
+			this.#host.sessionManager.appendModelChange(
+				`${targetModel.provider}/${targetModel.id}`,
+				options?.prewalk
+					? PREWALK_MODEL_CHANGE_ROLE
+					: options?.ephemeral
+						? EPHEMERAL_MODEL_CHANGE_ROLE
+						: TEMPORARY_MODEL_CHANGE_ROLE,
+			);
+			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+		}
 
-		// Apply explicit thinking level if given; otherwise prefer the model's
-		// configured defaultLevel; otherwise re-clamp the current level (or auto).
-		if (thinkingLevel !== undefined) {
+		// A user selection during the switch owns effort, even on the same model.
+		if (isCurrent?.() === false || !landed) {
+			this.#reapplyThinkingLevel();
+		} else if (thinkingLevel !== undefined) {
 			this.setThinkingLevel(thinkingLevel);
 		} else {
 			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 		}
 		await this.#host.syncAfterModelChange(previousEditMode);
+		return isCurrent?.() !== false && landed;
 	}
 
 	/**
@@ -603,7 +615,10 @@ export class ModelControls {
 		const len = scopedModels.length;
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const next = scopedModels[nextIndex];
-		const configured = this.#autoThinking ? AUTO_THINKING : next.thinkingLevel;
+		const configured =
+			(this.#effortOrigin !== "caller" && this.#effortOrigin !== "manual" && !next.explicitThinkingLevel
+				? next.model.variant?.request.thinkingLevel
+				: undefined) ?? (this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
 		const origin = this.#autoThinking ? this.#effortOrigin : next.explicitThinkingLevel ? "caller" : "default";
 		if (cfgEffortPolicyMode.get(this.#host.settings) === "replacement") {
 			resolveImplicitEffort(
@@ -648,7 +663,11 @@ export class ModelControls {
 		if (!apiKey) {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
-		this.#validateTargetThinkingLevel(nextModel, this.#reappliedThinkingLevel(), this.#effortOrigin);
+		this.#validateTargetThinkingLevel(
+			nextModel,
+			this.#reappliedThinkingLevel(undefined, nextModel),
+			this.#effortOrigin,
+		);
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
 		this.#host.clearActiveRetryFallback();
@@ -779,11 +798,17 @@ export class ModelControls {
 
 	/**
 	 * Re-apply the active thinking selection after a model change. Preserves `auto`
-	 * (re-clamping the provisional level to the new model); otherwise re-applies the
-	 * preferred default or the current effective level.
+	 * (re-clamping the provisional level to the new model); otherwise carries the
+	 * current level, clamped to the nearest effort the new model supports.
+	 * `fallback` (the new model's own default) applies only when no level is set.
 	 */
-	#reappliedThinkingLevel(preferredDefault?: ThinkingLevel): ConfiguredThinkingLevel | undefined {
+	#reappliedThinkingLevel(
+		preferredDefault?: ThinkingLevel,
+		target = this.#model,
+	): ConfiguredThinkingLevel | undefined {
 		const explicit = this.#effortOrigin === "manual" || this.#effortOrigin === "caller";
+		const variantLevel = target?.variant?.request.thinkingLevel;
+		if (!explicit && variantLevel !== undefined) return variantLevel;
 		return this.#autoThinking
 			? AUTO_THINKING
 			: explicit
@@ -808,6 +833,12 @@ export class ModelControls {
 		this.setThinkingLevel(this.#reappliedThinkingLevel(preferredDefault), false, this.#effortOrigin);
 	}
 
+	reapplyModelVariantThinking(previous: Model): void {
+		if (previous.variant?.request.thinkingLevel !== this.#model?.variant?.request.thinkingLevel) {
+			this.#reapplyThinkingLevel(this.#model?.thinking?.defaultLevel);
+		}
+	}
+
 	/** All selectable effort selectors for the active model, in cycle order. */
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
 		if (!this.#model?.reasoning) return [];
@@ -817,8 +848,6 @@ export class ModelControls {
 			ceiling === undefined
 				? efforts
 				: efforts.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(ceiling));
-		// Auto never opts an unverified model into thinking; only a concrete pick does.
-		if (this.#model.thinking?.unverified) return [ThinkingLevel.Off, ...selectable];
 		return [ThinkingLevel.Off, AUTO_THINKING, ...selectable];
 	}
 
@@ -856,7 +885,7 @@ export class ModelControls {
 		signal?: AbortSignal,
 	): Promise<void> {
 		const model = this.#model;
-		if (!model?.reasoning || model.thinking?.unverified) return;
+		if (!model?.reasoning) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
@@ -960,7 +989,7 @@ export class ModelControls {
 	applyChillax(promptText: string): boolean {
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
-		if (!model?.reasoning || model.thinking?.unverified || !takesPerMessageEffort(model)) return false;
+		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
 		const floor = getSupportedEfforts(model)[0];
 		if (floor === undefined) return false;
 		if (this.#autoThinking) {
@@ -987,6 +1016,23 @@ export class ModelControls {
 			this.setThinkingLevel(floor);
 		}
 		return true;
+	}
+
+	/**
+	 * Settle auto on the level a starting run thinks at when no classification
+	 * resolved it (IRC wakes, resumed runs, agent-originated and synthetic turns),
+	 * so readers stop showing auto as pending while the agent runs at a concrete
+	 * level. The replacement policy starts auto on a concrete level, `off`
+	 * included, and settles there; the legacy policy keeps upstream's rule and
+	 * settles only a reasoning effort. The next user turn still reclassifies.
+	 */
+	settleAutoThinkingLevel(): void {
+		if (!this.#autoThinking || this.#autoResolvedLevel !== undefined) return;
+		const effort =
+			this.#thinkingLevel === ThinkingLevel.Off && cfgEffortPolicyMode.get(this.#host.settings) === "replacement"
+				? ThinkingLevel.Off
+				: toReasoningEffort(this.#thinkingLevel);
+		if (effort !== undefined) this.#resolveAutoThinkingLevel(effort);
 	}
 
 	/** Publish the first concrete auto resolution, then only changed levels, preserving its selection provenance. */

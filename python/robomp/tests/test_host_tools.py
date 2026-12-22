@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -504,11 +505,11 @@ def test_repro_record_writes_transcript(db: Database, tmp_path: Path) -> None:
 
 
 def test_repro_record_clears_needs_info_after_actionable_reply(db: Database, tmp_path: Path) -> None:
-    removed: list[tuple[str, str]] = []
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        removed.append((request.method, request.url.path))
-        return httpx.Response(204)
+        requests.append(request)
+        return httpx.Response(500)
 
     bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
     db.set_issue_state(bindings.issue_key, "needs_info")
@@ -527,58 +528,7 @@ def test_repro_record_clears_needs_info_after_actionable_reply(db: Database, tmp
         _stop_loop(loop, t)
 
     assert result == "recorded"
-    assert removed == [("DELETE", "/repos/octo/widget/issues/42/labels/needs-info")]
-    issue = db.get_issue(bindings.issue_key)
-    assert issue and issue.state == "reproducing"
-
-
-def test_repro_record_advances_needs_info_when_label_is_missing(db: Database, tmp_path: Path) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.method == "DELETE"
-        assert request.url.path == "/repos/octo/widget/issues/42/labels/needs-info"
-        return httpx.Response(404, json={"message": "Label does not exist"})
-
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
-    db.set_issue_state(bindings.issue_key, "needs_info")
-    try:
-        tool = next(x for x in build(bindings) if x.name == "repro_record")
-        tool.execute(
-            {
-                "title": "panic on empty input",
-                "command": "bun test foo.test.ts",
-                "output": "Error: boom",
-                "exit_code": 1,
-            },
-            _ctx(),
-        )
-    finally:
-        _stop_loop(loop, t)
-
-    issue = db.get_issue(bindings.issue_key)
-    assert issue and issue.state == "reproducing"
-
-
-def test_repro_record_advances_needs_info_when_cleanup_transport_fails(db: Database, tmp_path: Path) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection dropped", request=request)
-
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
-    db.set_issue_state(bindings.issue_key, "needs_info")
-    try:
-        tool = next(x for x in build(bindings) if x.name == "repro_record")
-        result = tool.execute(
-            {
-                "title": "panic on empty input",
-                "command": "bun test foo.test.ts",
-                "output": "Error: boom",
-                "exit_code": 1,
-            },
-            _ctx(),
-        )
-    finally:
-        _stop_loop(loop, t)
-
-    assert result == "recorded"
+    assert requests == []
     issue = db.get_issue(bindings.issue_key)
     assert issue and issue.state == "reproducing"
 
@@ -624,13 +574,12 @@ def test_repro_record_rejects_bad_args(db: Database, tmp_path: Path) -> None:
         _stop_loop(loop, t)
 
 
-def test_mark_unable_posts_comment_marks_needs_info_and_labels_issue(db: Database, tmp_path: Path) -> None:
+def test_mark_unable_posts_comment_and_marks_needs_info_locally(db: Database, tmp_path: Path) -> None:
     captured: dict[str, Any] = {}
+    requests: list[tuple[str, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/labels"):
-            captured["labels"] = json.loads(request.content)
-            return httpx.Response(200, json=[{"name": "bug"}, {"name": "needs-info"}])
+        requests.append((request.method, request.url.path))
         captured["comment"] = json.loads(request.content)
         return httpx.Response(201, json={"id": 321, "user": {"login": "robomp-bot"}, "body": "x", "created_at": "t"})
 
@@ -641,56 +590,11 @@ def test_mark_unable_posts_comment_marks_needs_info_and_labels_issue(db: Databas
     finally:
         _stop_loop(loop, t)
 
-    assert "needs-info comment" in result
-    assert captured["labels"] == {"labels": ["needs-info"]}
+    assert result == "posted request for more information id=321"
+    assert requests == [("POST", "/repos/octo/widget/issues/42/comments")]
     assert "resume from this context" in captured["comment"]["body"]
     issue = db.get_issue(bindings.issue_key)
     assert issue and issue.state == "needs_info"
-
-
-def test_mark_unable_keeps_needs_info_when_label_is_missing(db: Database, tmp_path: Path) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/labels"):
-            return httpx.Response(422, json={"message": "Label does not exist"})
-        return httpx.Response(201, json={"id": 321, "user": {"login": "robomp-bot"}, "body": "x", "created_at": "t"})
-
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
-    try:
-        tool = next(x for x in build(bindings) if x.name == "mark_unable_to_reproduce")
-        tool.execute({"diagnosis": "needed exact version", "info_needed": "post bun --version"}, _ctx())
-    finally:
-        _stop_loop(loop, t)
-
-    issue = db.get_issue(bindings.issue_key)
-    assert issue and issue.state == "needs_info"
-
-
-def test_mark_unable_keeps_needs_info_when_label_transport_fails(db: Database, tmp_path: Path) -> None:
-    comments = 0
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal comments
-        if request.url.path.endswith("/labels"):
-            raise httpx.ConnectError("connection dropped", request=request)
-        comments += 1
-        return httpx.Response(201, json={"id": 321, "user": {"login": "robomp-bot"}, "body": "x", "created_at": "t"})
-
-    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
-    try:
-        tool = next(x for x in build(bindings) if x.name == "mark_unable_to_reproduce")
-        tool.execute({"diagnosis": "needed exact version", "info_needed": "post bun --version"}, _ctx())
-    finally:
-        _stop_loop(loop, t)
-
-    assert comments == 1
-    issue = db.get_issue(bindings.issue_key)
-    assert issue and issue.state == "needs_info"
-    row = db._conn.execute(
-        "SELECT result_json FROM tool_calls WHERE tool='mark_unable_to_reproduce' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    assert row is not None
-    result = json.loads(row["result_json"])
-    assert "ConnectError" in result["label_error"]
 
 
 def test_abort_task_signals_controller_and_abandons_without_comment(db: Database, tmp_path: Path) -> None:
@@ -840,6 +744,39 @@ def test_classify_issue_applies_labels_and_persists_primary(db: Database, tmp_pa
     ]
     row = db.get_issue(bindings.issue_key)
     assert row is not None and row.classification == "bug"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "args", "classification"),
+    [
+        ("classify_issue", {"primary": "question", "rationale": "how-to about config"}, "question"),
+        ("classify_pr", {"rank": "review:p1", "type": "fix", "rationale": "small bug fix"}, "review:p1"),
+    ],
+)
+def test_neopi_classification_does_not_publish_labels(
+    db: Database, tmp_path: Path, tool_name: str, args: dict[str, Any], classification: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"Unexpected GitHub request: {request.method} {request.url}")
+
+    bindings, loop, t = _bindings(db, tmp_path, httpx.MockTransport(handler))
+    repo = "PsychedelicShayna/neopi"
+    assert bindings.issue is not None
+    bindings = replace(
+        bindings,
+        repo=replace(bindings.repo, full_name=repo),
+        issue=replace(bindings.issue, repo=repo),
+        review_mode=tool_name == "classify_pr",
+    )
+    db.upsert_issue(key=bindings.issue_key, repo=repo, number=42, state="reproducing")
+    try:
+        tools = {tool.name: tool for tool in build(bindings)}
+        assert "GitHub labels unchanged" in tools[tool_name].execute(args, _ctx())
+        assert "repository triage policy" in tools["set_issue_labels"].execute({"labels": ["bug"]}, _ctx())
+    finally:
+        _stop_loop(loop, t)
+    issue = db.get_issue(bindings.issue_key)
+    assert issue is not None and issue.classification == classification
 
 
 def test_classify_issue_question_skips_repro_path(db: Database, tmp_path: Path) -> None:
@@ -992,7 +929,7 @@ def test_gh_search_issues_serves_from_local_index_once_synced(db: Database, tmp_
             state_reason="not_planned",
             merged_at="",
             author="bob",
-            labels=("wontfix",),
+            labels=("bug",),
             comments=3,
             created_at="2026-05-01T00:00:00Z",
             updated_at="2026-06-01T00:00:00Z",

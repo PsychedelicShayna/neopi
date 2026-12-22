@@ -11,10 +11,13 @@ import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { createMockModel, isMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { runSubagentFastCommand } from "../../src/registry/subagent-controls";
+import type { ExtensionAskDialogQuestion, ExtensionUIDialogOptions } from "../../src/extensibility/extensions";
+import { ExtensionUiController } from "../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import type { RpcSubagentSnapshot } from "../../src/modes/rpc/rpc-types";
@@ -22,26 +25,29 @@ import { RpcSessionEventForwarder } from "../../src/modes/rpc/rpc-session-events
 import { RpcHostToolBridge } from "../../src/modes/rpc/host-tools";
 import type { RpcProjectedSessionEventFrame } from "../../src/modes/rpc/rpc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { ctlList, ctlState, withCtlCaller, withCtlIo } from "../../src/cli/ctl-cli";
+import * as ctlCli from "../../src/cli/ctl-cli";
+import { runAsControlCommand } from "../../src/control/actor";
 import { ControlClient } from "../../src/control/client";
 import type { ControlPresenter } from "../../src/control/presenter";
-import { ControlHost } from "../../src/control/host";
+import { ControlHost, currentControlCaller } from "../../src/control/host";
 import { type ControlMetadata, readControlEntries } from "../../src/control/registry";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { AgentSession } from "../../src/session/agent-session";
 import type { CustomMessage } from "../../src/session/messages";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { SessionManager } from "../../src/session/session-manager";
+import { CtlTool } from "../../src/tools/ctl";
 import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
 import { EventBus } from "../../src/utils/event-bus";
 import type { ControlSnapshot } from "../../src/control/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { LiveSessionController } from "../../src/live/controller";
 import { LiveCommandController } from "../../src/modes/controllers/live-command-controller";
-import { Container } from "@oh-my-pi/pi-tui/tui";
+import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
 import { makeAssistantMessage } from "../session-manager/helpers";
@@ -107,7 +113,7 @@ describe("control host", () => {
 
 	async function start(
 		settings: Record<string, unknown> = {},
-		options: { subagentEventBus?: EventBus } = {},
+		options: { subagentEventBus?: EventBus; role?: "tui" | "rpc" } = {},
 	): Promise<{ host: ControlHost; client: ControlClient; hello: ControlSnapshot }> {
 		session = createSession(settings);
 		dir = mkdtempSync(join(tmpdir(), "omp-ctl-host-"));
@@ -130,6 +136,34 @@ describe("control host", () => {
 		return extra;
 	}
 
+	test.each(["rpc", "tui"] as const)("advertises rich-dialog provenance in %s ready frames", async role => {
+		const { host } = await start({}, { role });
+		const metadata = host.publication!.metadata();
+		const early = new ControlClient({ metadata, label: "early capability probe", kind: "cli" });
+		extraClients.push(early);
+		const earlyFrames: Record<string, unknown>[] = [];
+		early.onEvent(frame => earlyFrames.push(frame));
+		await early.connect();
+		await early.request({ type: "state" });
+		expect(earlyFrames.filter(frame => frame.type === "ready")).toHaveLength(1);
+		const earlyReady = earlyFrames.find(frame => frame.type === "ready");
+		expect(earlyReady?.capabilities).not.toContain("rich_dialog_provenance_v1");
+		if (role === "tui") host.presenter = stubPresenter({ approvalOpen: false }).presenter;
+		const peer = new ControlClient({ metadata, label: "capability probe", kind: "cli" });
+		extraClients.push(peer);
+		const ready = Promise.withResolvers<Record<string, unknown>>();
+		peer.onEvent(frame => {
+			if (frame.type === "ready") ready.resolve(frame);
+		});
+		await peer.connect();
+		const capabilities = (await ready.promise).capabilities;
+		expect(capabilities).toContain("control_v1");
+		if (role === "tui") expect(capabilities).toContain("rich_dialog_provenance_v1");
+		else expect(capabilities).not.toContain("rich_dialog_provenance_v1");
+		await early.request({ type: "state" });
+		expect(earlyFrames.filter(frame => frame.type === "ready")).toHaveLength(1);
+	});
+
 	function hostDefinition(name: string) {
 		return { name, description: name, parameters: { type: "object", properties: {} } };
 	}
@@ -149,6 +183,274 @@ describe("control host", () => {
 		});
 		return call.promise;
 	}
+
+	const askQuestions: ExtensionAskDialogQuestion[] = [
+		{
+			id: "storage",
+			question: "Which storage?",
+			options: [{ label: "SQLite" }, { label: "Memory" }],
+			recommended: 0,
+		},
+		{ id: "checks", question: "Which checks?", options: [{ label: "Unit" }, { label: "Smoke" }], multi: true },
+	];
+
+	async function startAskOwner(options?: ExtensionUIDialogOptions) {
+		const { host, client } = await start({}, { role: "tui" });
+		const editor = new CustomEditor(getEditorTheme());
+		const editorContainer = new Container();
+		const askContainer = new Container();
+		editorContainer.addChild(editor);
+		let focused: Component = editor;
+		const mounted = Promise.withResolvers<void>();
+		const ui = new ExtensionUiController({
+			session: session!,
+			editor,
+			editorContainer,
+			askContainer,
+			ui: {
+				getFocused: () => focused,
+				setFocus: (component: Component) => {
+					focused = component;
+				},
+				requestRender: () => {},
+			},
+			closeLinkBrowser: () => {},
+			closeTranscriptCopyMode: () => {},
+			statusLine: { setAwaitingAnswer: () => {} },
+		} as unknown as InteractiveModeContext);
+		host.presenter = {
+			...stubPresenter({ approvalOpen: false }).presenter,
+			async submit(_text, _images, commandActor) {
+				return runAsControlCommand(commandActor, async () => {
+					const answer = ui.showAskDialog(askQuestions, options);
+					mounted.resolve();
+					return { delivery: "local", answer: await answer };
+				});
+			},
+		};
+		return { client, ui, editor, askContainer, mounted: mounted.promise, focused: () => focused };
+	}
+
+	function nextAskFrame(connection: ControlClient, method: "ask" | "cancel") {
+		const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
+		const unsubscribe = connection.onEvent(frame => {
+			if (frame.type !== "extension_ui_request" || frame.method !== method) return;
+			unsubscribe();
+			resolve(frame);
+		});
+		return promise;
+	}
+
+	test("a terminal attachment negotiates and answers the typed Ask it initiates", async () => {
+		const { client, ui, editor, askContainer, focused } = await startAskOwner();
+		const other = await connectAnother("other guest");
+		const otherUiFrames: unknown[] = [];
+		other.onEvent(frame => {
+			if (frame.type === "extension_ui_request") otherUiFrames.push(frame);
+		});
+		expect(await client.request({ id: "ask-opt-in", type: "set_ask_dialog", enabled: true })).toMatchObject({
+			success: true,
+			data: { enabled: true },
+		});
+		expect(focused()).toBe(editor);
+		const model = session!.model;
+		if (!model || !isMockModel(model)) throw new Error("Expected scripted model");
+		model.push({ content: [{ type: "toolCall", id: "ask-1", name: "test_ask", arguments: {} }] });
+		model.push({ content: ["Done."] });
+		session!.agent.setTools([
+			{
+				name: "test_ask",
+				label: "Test Ask",
+				description: "Open the terminal Ask",
+				parameters: { type: "object", properties: {} },
+				execute: async (_id, _params, signal) => {
+					const answer = await ui.showAskDialog(askQuestions, { signal });
+					return { content: [], details: answer };
+				},
+			},
+		]);
+		const shown = nextAskFrame(client, "ask");
+		expect((await client.request({ type: "prompt", message: "Open the question" })).success).toBe(true);
+		const request = await shown;
+		expect(request).toMatchObject({ questions: askQuestions });
+		expect(typeof request.id).toBe("string");
+		const answers = [
+			{ id: "storage", selectedOptions: ["Memory"] },
+			{ id: "checks", selectedOptions: ["Unit", "Smoke"], customInput: "Manual too" },
+		];
+		await other.request({ type: "extension_ui_response", id: request.id, cancelled: true });
+		expect(askContainer.children).toHaveLength(1);
+		expect(otherUiFrames).toEqual([]);
+		expect((await client.request({ type: "extension_ui_response", id: request.id, answers })).success).toBe(true);
+		await session!.waitForIdle();
+		expect(session!.messages.find(message => message.role === "toolResult")).toMatchObject({
+			details: { kind: "submit", results: answers },
+		});
+		expect(focused()).toBe(editor);
+	});
+
+	test.each([
+		["follow_up", false],
+		["follow_up", true],
+		["steer", true],
+	] as const)("routes Ask by the delivered %s (author opted in: %s)", async (type, optedIn) => {
+		const { client, ui } = await startAskOwner();
+		const author = await connectAnother("queued author");
+		expect((await client.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
+		if (optedIn) expect((await author.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
+		const frames = [client, author].map(connection => {
+			const requests: Record<string, unknown>[] = [];
+			connection.onEvent(frame => {
+				if (frame.type === "extension_ui_request" && frame.method === "ask") requests.push(frame);
+			});
+			return requests;
+		});
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const mounted = Promise.withResolvers<void>();
+		const model = session!.model;
+		if (!model || !isMockModel(model)) throw new Error("Expected scripted model");
+		model.push(async () => {
+			started.resolve();
+			await release.promise;
+			return { content: ["First turn finished."] };
+		});
+		model.push({ content: [{ type: "toolCall", id: "queued-ask", name: "test_ask", arguments: {} }] });
+		model.push({ content: ["Done."] });
+		session!.agent.setTools([
+			{
+				name: "test_ask",
+				label: "Test Ask",
+				description: "Open the terminal Ask",
+				parameters: { type: "object", properties: {} },
+				execute: async (_id, _params, signal) => {
+					const answer = ui.showAskDialog(askQuestions, { signal });
+					mounted.resolve();
+					return { content: [], details: await answer };
+				},
+			},
+		]);
+		try {
+			expect((await client.request({ type: "prompt", message: "Start the run" })).success).toBe(true);
+			await started.promise;
+			expect((await author.request({ type, message: "Ask from the queued author" })).success).toBe(true);
+			release.resolve();
+			await mounted.promise;
+			expect(model.calls[1]?.context.messages).toContainEqual(
+				expect.objectContaining({
+					role: "user",
+					content: [expect.objectContaining({ type: "text", text: "Ask from the queued author" })],
+				}),
+			);
+			// Each connection's state reply comes after any request already written to it.
+			await Promise.all([client, author].map(connection => connection.request({ type: "state" })));
+			expect(frames.map(requests => requests.length)).toEqual([0, optedIn ? 1 : 0]);
+			if (optedIn) {
+				const answers = [
+					{ id: "storage", selectedOptions: ["Memory"] },
+					{ id: "checks", selectedOptions: ["Unit"] },
+				];
+				expect(
+					(await author.request({ type: "extension_ui_response", id: frames[1][0].id, answers })).success,
+				).toBe(true);
+				await session!.waitForIdle();
+				expect(session!.messages.find(message => message.role === "toolResult")).toMatchObject({
+					details: { kind: "submit", results: answers },
+				});
+			} else {
+				expect(ui.cancelAsk()).toBe(true);
+				await session!.waitForIdle();
+			}
+		} finally {
+			release.resolve();
+			ui.cancelAsk();
+		}
+	});
+
+	test.each(["opts back out", "never opts in"])("keeps the pane path when a second guest %s", async mode => {
+		const { client, ui, editor, mounted, focused } = await startAskOwner();
+		const other = await connectAnother("legacy guest");
+		expect((await client.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
+		if (mode === "opts back out") {
+			expect((await other.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
+			expect(await other.request({ type: "set_ask_dialog", enabled: false })).toMatchObject({
+				success: true,
+				data: { enabled: false },
+			});
+		}
+		const uiFrames: unknown[] = [];
+		for (const connection of [client, other]) {
+			connection.onEvent(frame => {
+				if (frame.type === "extension_ui_request") uiFrames.push(frame);
+			});
+		}
+		const ownerAsk = ui.showAskDialog(askQuestions);
+		expect(focused()).not.toBe(editor);
+		expect(ui.cancelAsk()).toBe(true);
+		expect(await ownerAsk).toBeUndefined();
+
+		const completed = other.request({ type: "input", text: "Open the question" });
+		await mounted;
+		expect(focused()).not.toBe(editor);
+		expect(ui.cancelAsk()).toBe(true);
+		expect(await completed).toMatchObject({ success: true, data: { delivery: "local" } });
+		await client.request({ type: "state" });
+		expect(uiFrames).toEqual([]);
+		expect(focused()).toBe(editor);
+	});
+
+	test.each(["guest dismissal", "guest timeout", "timer expiry", "abort", "pane dismissal"] as const)(
+		"settles an attached Ask only once on %s",
+		async end => {
+			const abort = new AbortController();
+			const onTimeout = vi.fn();
+			const timeout = end === "timer expiry" ? 100 : undefined;
+			const { client, ui, askContainer } = await startAskOwner({ signal: abort.signal, timeout, onTimeout });
+			expect((await client.request({ type: "set_ask_dialog", enabled: true })).success).toBe(true);
+			const cancels: unknown[] = [];
+			client.onEvent(frame => {
+				if (frame.type === "extension_ui_request" && frame.method === "cancel") cancels.push(frame.targetId);
+			});
+			const shown = nextAskFrame(client, "ask");
+			const completed = client.request({ type: "slash", text: "/open-test-ask" });
+			const request = await shown;
+			if (end === "abort") abort.abort();
+			else if (end === "pane dismissal") expect(ui.cancelAsk()).toBe(true);
+			else if (end !== "timer expiry") {
+				await client.request({
+					type: "extension_ui_response",
+					id: request.id,
+					cancelled: true,
+					timedOut: end === "guest timeout",
+				});
+			}
+			const result = await completed;
+			expect(result.success).toBe(true);
+			if (end === "guest timeout" || end === "timer expiry") {
+				expect(result.data).toMatchObject({
+					answer: {
+						kind: "submit",
+						results: [
+							{ id: "storage", selectedOptions: ["SQLite"] },
+							{ id: "checks", selectedOptions: ["Unit"] },
+						],
+					},
+				});
+				expect(onTimeout).toHaveBeenCalledTimes(1);
+			} else {
+				expect(result.data).toEqual({ delivery: "local" });
+				expect(onTimeout).not.toHaveBeenCalled();
+			}
+			await client.request({ type: "extension_ui_response", id: request.id, cancelled: true, timedOut: true });
+			abort.abort();
+			await client.request({ type: "state" });
+			expect(cancels).toEqual(
+				end === "abort" || end === "timer expiry" || end === "pane dismissal" ? [request.id] : [],
+			);
+			expect(onTimeout).toHaveBeenCalledTimes(end === "guest timeout" || end === "timer expiry" ? 1 : 0);
+			expect(askContainer.children).toEqual([]);
+		},
+	);
 
 	test("advertises connection-owned host tools to attached clients", async () => {
 		const { host } = await start();
@@ -382,7 +684,7 @@ describe("control host", () => {
 				settings: session!.settings,
 				editor: new CustomEditor(getEditorTheme()),
 				liveTranscriptContainer: new Container(),
-				statusLine: { setLiveStatus: () => {} },
+				statusLine: { setLiveStatus: () => {}, setLiveLevels: () => false },
 				ui: { requestRender: () => {} },
 				keybindings: { getKeys: () => [] },
 				showError: () => {},
@@ -991,15 +1293,322 @@ describe("control host", () => {
 		expect(seen.injected).toHaveLength(1);
 	});
 
+	test("ctl describes operation fields and defaults on the wire", () => {
+		const schema = toolWireSchema(new CtlTool()) as { properties: Record<string, { description?: string }> };
+		expect(schema.properties).toMatchObject({
+			op: { description: expect.stringContaining("list") },
+			target: { description: expect.stringContaining("self") },
+			text: { description: expect.stringContaining("keys") },
+			rpcType: { description: expect.stringContaining("get_state") },
+			params: { description: expect.stringContaining("{}") },
+			actionId: { description: expect.stringContaining("action") },
+			dialogId: { description: expect.stringContaining("dialogs") },
+			answer: { description: expect.stringContaining("dialog_answer") },
+		});
+	});
+
+	test("ctl retains successful JSON and a stderr diagnostic without treating it as failure or dispatch", async () => {
+		await start();
+		const tool = new CtlTool(() => session!.sessionId);
+		const run = ctlCli.withCtlIo;
+		vi.spyOn(ctlCli, "withCtlIo").mockImplementation((sink, fn) => {
+			sink.stderr("warning: dispatched\n");
+			return run(sink, fn);
+		});
+		const result = await tool.execute("settings", { op: "settings" });
+		expect(result.isError).not.toBe(true);
+		expect(result.details).toEqual({ status: "completed", exitCode: 0 });
+		const data = result.content[0];
+		expect(JSON.parse(data?.type === "text" ? data.text : "")).toMatchObject({
+			success: true,
+			data: { approvals: expect.any(Boolean) },
+		});
+		expect(result.content[1]).toMatchObject({ text: "warning: dispatched\n" });
+		expect(result.content[2]).toMatchObject({ text: "ctl: completed" });
+	});
+
+	test("ctl reports a rejected command as a failure and preserves the target response", async () => {
+		await start();
+		const tool = new CtlTool(() => session!.sessionId);
+		const result = await tool.execute("bad-setting", { op: "settings", text: "unknown.nonexistentSetting" });
+		expect(result.isError).toBe(true);
+		expect(result.details).toEqual({ status: "failed", exitCode: 1 });
+		const data = result.content[0];
+		expect(JSON.parse(data?.type === "text" ? data.text : "")).toMatchObject({
+			success: false,
+			code: "unknown_setting",
+		});
+		expect(result.content.at(-1)).toMatchObject({ text: "ctl: failed" });
+	});
+
+	test("ctl state and transcript RPCs report the target without shelling out", async () => {
+		const manager = SessionManager.create(tempDir.path(), tempDir.join("ctl-state-journal"));
+		await manager.ensureOnDisk();
+		session = createSession({}, manager);
+		await session.setSessionName("Named target", "user");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled test model");
+		await session.setModelTemporary(model, ThinkingLevel.Low);
+		session.agent.appendMessage({
+			...makeAssistantMessage(),
+			content: [{ type: "text", text: "Latest visible reply" }],
+		});
+		dir = tempDir.join("ctl-state-registry");
+		host = new ControlHost({ session, role: "rpc", dir });
+		await host.start();
+
+		const previous = process.env.PI_CONTROL_DIR;
+		process.env.PI_CONTROL_DIR = dir;
+		try {
+			const target = host.instanceId;
+			const tool = new CtlTool(() => "a different session");
+			const state = await tool.execute("state", { op: "state", target });
+			expect(state.details).toEqual({ status: "completed", exitCode: 0 });
+			expect(JSON.parse(state.content[0]!.type === "text" ? state.content[0]!.text : "")).toMatchObject({
+				session: {
+					model: { provider: model.provider, id: model.id },
+					thinkingLevel: ThinkingLevel.Low,
+					fastModeEnabled: false,
+					fastModeActive: false,
+					sessionName: "Named target",
+					sessionFile: manager.getSessionFile(),
+				},
+			});
+			const reply = await tool.execute("last", { op: "rpc", target, rpcType: "get_last_assistant_text" });
+			expect(JSON.parse(reply.content[0]!.type === "text" ? reply.content[0]!.text : "")).toMatchObject({
+				success: true,
+				data: { text: "Latest visible reply" },
+			});
+			const lines: string[] = [];
+			await ctlCli.withCtlIo({ stdout: line => lines.push(line), stderr: () => {} }, () =>
+				ctlCli.ctlState(target, false),
+			);
+			expect(lines.join("")).toContain(`model=${model.provider}/${model.id}  effort=low  fast=off`);
+			expect(lines.join("")).toContain(`sessionName="Named target"\nsessionFile=${manager.getSessionFile()}\n`);
+		} finally {
+			if (previous === undefined) delete process.env.PI_CONTROL_DIR;
+			else process.env.PI_CONTROL_DIR = previous;
+		}
+	});
+
+	test("ctl self reads and changes the caller's own state even in a controlled turn", async () => {
+		const { host } = await start();
+		const caller = session!;
+		const tool = new CtlTool(() => caller.sessionId);
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled test model");
+		await runAsControlCommand(
+			{
+				connectionId: "upstream",
+				label: "upstream",
+				hostInstanceId: host.instanceId,
+				controlChain: ["upstream-instance"],
+				humanAtAdmission: 0,
+				humanNow: () => 0,
+			},
+			async () => {
+				const execute = async (args: Parameters<CtlTool["execute"]>[1]) => {
+					const { content } = await tool.execute("self", args);
+					return JSON.parse(content[0]!.type === "text" ? content[0]!.text : "");
+				};
+				expect(await execute({ op: "state" })).toMatchObject({ session: { sessionId: caller.sessionId } });
+				expect(
+					await execute({
+						op: "rpc",
+						target: "self",
+						rpcType: "set_model",
+						params: { provider: model.provider, modelId: model.id },
+					}),
+				).toMatchObject({ success: true });
+				expect(
+					await execute({
+						op: "rpc",
+						rpcType: "set_thinking_level",
+						params: { level: ThinkingLevel.High },
+					}),
+				).toMatchObject({ success: true });
+				expect(await execute({ op: "state", target: "self" })).toMatchObject({
+					session: { model: { provider: model.provider, id: model.id }, thinkingLevel: ThinkingLevel.High },
+				});
+			},
+		);
+
+		const unpublished = new CtlTool(() => "unpublished-session");
+		const failure = await unpublished.execute("unpublished", { op: "state" });
+		expect(failure.isError).toBe(true);
+		expect(failure.details).toEqual({ status: "failed", exitCode: 1, diagnosticsOnly: true });
+		expect(failure.content[0]).toMatchObject({ text: expect.stringContaining("no_caller") });
+	});
+
+	test.each(["default target", "raw RPC"] as const)("ctl self abort unwinds its own turn (%s)", async mode => {
+		const { host } = await start();
+		const caller = session!;
+		const model = caller.model;
+		if (!model || !isMockModel(model)) throw new Error("Expected scripted model");
+		const ctl = new CtlTool(() => caller.sessionId);
+		const toolFinished = Promise.withResolvers<string>();
+		const releaseTool = Promise.withResolvers<void>();
+		model.push({ content: [{ type: "toolCall", id: "stop-self", name: "stop_self", arguments: {} }] });
+		caller.agent.setTools([
+			{
+				name: "stop_self",
+				label: "Stop self",
+				description: "Abort the running turn through ctl",
+				parameters: { type: "object", properties: {} },
+				execute: async (_id, _params, signal) => {
+					try {
+						const result = await ctl.execute(
+							"abort",
+							mode === "raw RPC" ? { op: "rpc", target: "self", rpcType: "abort" } : { op: "abort" },
+							signal,
+						);
+						expect(result.details).toEqual({ status: "dispatched", exitCode: 0 });
+						const content = result.content[0];
+						toolFinished.resolve(content?.type === "text" ? content.text : "");
+						// Keep the turn alive until the actual abort arrives, without deadlocking teardown on failure.
+						await untilAborted(signal, releaseTool.promise);
+						return result;
+					} catch (error) {
+						toolFinished.reject(error);
+						throw error;
+					}
+				},
+			},
+		]);
+		const turn = caller.prompt("Abort this turn");
+		try {
+			const receipt = await untilAborted(AbortSignal.timeout(2_000), toolFinished.promise);
+			expect(JSON.parse(receipt)).toMatchObject({ command: "abort", data: { dispatched: true } });
+			await untilAborted(AbortSignal.timeout(2_000), caller.agent.waitForIdle());
+			expect(caller.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+		} catch (error) {
+			await host.close();
+			throw error;
+		} finally {
+			releaseTool.resolve();
+			await turn;
+		}
+	});
+
+	test.each(["input", "slash"] as const)("ctl self %s does not wait for the TUI to finish submitting", async op => {
+		const { host } = await start({}, { role: "tui" });
+		const ctl = new CtlTool(() => session!.sessionId);
+		const submitted = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
+		const { presenter } = stubPresenter({ approvalOpen: false });
+		host.presenter = {
+			...presenter,
+			async submit(text) {
+				submitted.resolve(text);
+				await release.promise;
+				return { delivery: "started" };
+			},
+		};
+		try {
+			const result = await ctl.execute("submit", { op, text: "/test" }, AbortSignal.timeout(2_000));
+			expect(result.details).toEqual({ status: "dispatched", exitCode: 0 });
+			expect(result.content.at(-1)).toMatchObject({ text: "ctl: dispatched" });
+			const content = result.content[0];
+			expect(JSON.parse(content?.type === "text" ? content.text : "")).toMatchObject({
+				command: op,
+				data: { dispatched: true },
+			});
+			expect(await untilAborted(AbortSignal.timeout(2_000), submitted.promise)).toBe("/test");
+		} finally {
+			release.resolve();
+		}
+	});
+
+	test.each([false, true])(
+		"ctl abort on another session respects completion and cancellation (cancel: %s)",
+		async cancel => {
+			const { host } = await start();
+			const target = session!;
+			const caller = createSession();
+			extraSessions.push(caller);
+			const callerHost = new ControlHost({ session: caller, role: "rpc", dir });
+			const ctl = new CtlTool(() => caller.sessionId);
+			const model = target.model;
+			if (!model || !isMockModel(model)) throw new Error("Expected scripted model");
+			const toolStarted = Promise.withResolvers<void>();
+			const abortArrived = Promise.withResolvers<void>();
+			const releaseTool = Promise.withResolvers<void>();
+			model.push({ content: [{ type: "toolCall", id: "hold", name: "hold_turn", arguments: {} }] });
+			target.agent.setTools([
+				{
+					name: "hold_turn",
+					label: "Hold turn",
+					description: "Hold the turn open while its abort reply is pending",
+					parameters: { type: "object", properties: {} },
+					execute: async (_id, _params, signal) => {
+						signal?.addEventListener("abort", () => abortArrived.resolve(), { once: true });
+						toolStarted.resolve();
+						await releaseTool.promise;
+						return { content: [] };
+					},
+				},
+			]);
+			const previous = process.env.PI_CONTROL_DIR;
+			process.env.PI_CONTROL_DIR = dir;
+			const controller = new AbortController();
+			const deadline = AbortSignal.timeout(2_000);
+			let turn: Promise<boolean> | undefined;
+			try {
+				await callerHost.start();
+				turn = target.prompt("Hold until aborted");
+				await untilAborted(deadline, toolStarted.promise);
+				let settled = false;
+				const result = ctl.execute("other-abort", { op: "abort", target: host.instanceId }, controller.signal);
+				void result.then(
+					() => {
+						settled = true;
+					},
+					() => {
+						settled = true;
+					},
+				);
+				await untilAborted(deadline, abortArrived.promise);
+				expect(settled).toBe(false);
+				if (cancel) {
+					controller.abort(new Error("stop waiting for the other session"));
+					await expect(untilAborted(deadline, result)).rejects.toThrow("stop waiting for the other session");
+					releaseTool.resolve();
+				} else {
+					releaseTool.resolve();
+					const completed = await untilAborted(deadline, result);
+					expect(completed.details).toEqual({ status: "completed", exitCode: 0 });
+					const content = completed.content[0];
+					expect(JSON.parse(content?.type === "text" ? content.text : "")).toMatchObject({
+						type: "response",
+						command: "abort",
+						success: true,
+					});
+				}
+				await untilAborted(deadline, target.agent.waitForIdle());
+				expect(target.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			} finally {
+				controller.abort();
+				releaseTool.resolve();
+				await turn;
+				await callerHost.close();
+				if (previous === undefined) delete process.env.PI_CONTROL_DIR;
+				else process.env.PI_CONTROL_DIR = previous;
+			}
+		},
+	);
+
 	test("a ctl tool call stays bound to its caller while an overlapping call finishes", async () => {
 		const { host } = await start();
 		const previous = process.env.PI_CONTROL_DIR;
 		process.env.PI_CONTROL_DIR = dir;
 		try {
-			const quick = withCtlCaller(async () => {});
-			const slow = withCtlCaller(async () => {
+			const caller = currentControlCaller(session!.sessionId);
+			const quick = ctlCli.withCtlCaller(caller, async () => {});
+			const slow = ctlCli.withCtlCaller(caller, async () => {
 				await Bun.sleep(20);
-				return withCtlIo({ stdout: () => {}, stderr: () => {} }, () => ctlState(host.instanceId, true));
+				return ctlCli.withCtlIo({ stdout: () => {}, stderr: () => {} }, () =>
+					ctlCli.ctlState(host.instanceId, true),
+				);
 			});
 			await quick;
 			// Bound to this host's own publication, the target is itself: self-target is refused.
@@ -1055,10 +1664,10 @@ describe("ctl tool request scope", () => {
 		try {
 			let a = "";
 			let b = "";
-			const first = withCtlIo({ stdout: text => (a += text), stderr: () => {} }, async () => {});
-			const second = withCtlIo({ stdout: text => (b += text), stderr: () => {} }, async () => {
+			const first = ctlCli.withCtlIo({ stdout: text => (a += text), stderr: () => {} }, async () => {});
+			const second = ctlCli.withCtlIo({ stdout: text => (b += text), stderr: () => {} }, async () => {
 				await Bun.sleep(20);
-				await ctlList(true);
+				await ctlCli.ctlList(true);
 			});
 			await Promise.all([first, second]);
 			expect(a).toBe("");

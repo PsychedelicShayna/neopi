@@ -1,3 +1,4 @@
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import type { Component } from "../tui";
 import { Text } from "../components/text";
 import { visibleWidth } from "../utils";
@@ -11,6 +12,7 @@ import {
 	formatBadge,
 	formatDuration,
 	formatEmptyMessage,
+	formatExpandHint,
 	formatFeedModelBadge,
 	formatStatusIcon,
 	getPreviewLines,
@@ -22,11 +24,12 @@ import {
 	cappedHeadLines,
 	createCachedComponent,
 	type ConfiguredThinkingLevel,
+	wrapTextWithAnsi,
 } from "../render/render-utils";
 import type { StructuredSubagentOutput } from "./task";
 import { describeJobTiles, type JobTile, type JobTileType, type JobWidgetView, renderJobTileLines } from "./job-widget";
 import type { RenderResultOptions, ToolRenderer, ToolActivitySummary } from "./renderer";
-import type { IrcDeliveryReceipt, IrcMessage } from "./irc";
+import type { IrcDeliveryReceipt } from "./irc";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { card as cardNode, compact, elapsed, keyed, md, node, row, span, text } from "../native/describe";
 import type { NativeNode } from "../native/node";
@@ -39,7 +42,7 @@ import type { NativeToolView, ToolRenderResult } from "./renderer";
 export function isWaitingPollDetails(details: unknown): boolean {
 	const d = details as CoordinationDetails | undefined;
 	if (!d || !Array.isArray(d.jobs) || d.jobs.length === 0) return false;
-	if (d.cancelled?.length) return false;
+	if (d.cancelled?.length || d.status === "idle") return false;
 	return d.jobs.every(job => job?.status === "running");
 }
 /** Coordination details retained by wait and background job operations. */
@@ -155,11 +158,11 @@ export interface AgentActivitySnapshot {
 export interface CoordinationDetails {
 	meta?: OutputMeta;
 	op: CoordinationOp;
+	/** Final wait outcome, independent of the jobs' own running/settled states. */
+	status?: "idle" | "timeout";
 	from?: string;
 	to?: string;
 	receipts?: IrcDeliveryReceipt[];
-	/** Messages consumed by `wait`, oldest first. */
-	waited?: IrcMessage[];
 	jobs?: JobSnapshot[];
 	cancelled?: { id: string; status: CancelStatus }[];
 	/** Running subagents not represented by a job row in this result. */
@@ -269,6 +272,16 @@ function waitRenderCall(_args: object, _options: RenderResultOptions, uiTheme: T
 	return new Text(renderStatusLine({ icon: "pending", title: "Wait" }, uiTheme), 0, 0);
 }
 
+/** Keep the blocker visible even when the wait also carries a frozen job snapshot. */
+function waitOutcome(result: ToolRenderResult<CoordinationDetails>) {
+	switch (result.details?.status) {
+		case "idle":
+			return { title: "Wait · idle", reason: plainText(resultText(result)) };
+		case "timeout":
+			return { title: "Wait · timeout", reason: "" };
+	}
+}
+
 /** Result frame for wait snapshots and the agents roster. */
 function jobsRenderResult(
 	result: {
@@ -283,7 +296,7 @@ function jobsRenderResult(
 	const agents = result.details?.agents ?? [];
 
 	if (jobs.length === 0 && agents.length === 0) {
-		const fallback = result.content?.find(c => c.type === "text")?.text || "No jobs to process";
+		const fallback = result.content?.find(c => c.type === "text")?.text || t("tools.wait.no_jobs");
 		const header = renderStatusLine({ icon: "warning", title: "Wait" }, uiTheme);
 		return new Text([header, formatEmptyMessage(fallback, uiTheme)].join("\n"), 0, 0);
 	}
@@ -296,30 +309,48 @@ function jobsRenderResult(
 	// The title already carries the running count, so meta lists only the
 	// settled categories — "waiting on 19 of 19 · 19 running" read awkward.
 	const meta: string[] = [];
-	if (counts.completed > 0) meta.push(uiTheme.fg("success", `${counts.completed} done`));
-	if (counts.failed > 0) meta.push(uiTheme.fg("error", `${counts.failed} failed`));
-	if (counts.cancelled > 0) meta.push(uiTheme.fg("warning", `${counts.cancelled} cancelled`));
+	if (counts.completed > 0) meta.push(uiTheme.fg("success", t("tools.wait.done", { count: counts.completed })));
+	if (counts.failed > 0) meta.push(uiTheme.fg("error", t("tools.wait.failed", { count: counts.failed })));
+	if (counts.cancelled > 0) meta.push(uiTheme.fg("warning", t("tools.wait.cancelled", { count: counts.cancelled })));
 	if (agents.length > 0 && jobs.length > 0) {
-		meta.push(uiTheme.fg("accent", `${agents.length} agent${agents.length === 1 ? "" : "s"}`));
+		meta.push(
+			uiTheme.fg(
+				"accent",
+				t(agents.length === 1 ? "tools.wait.agents.one" : "tools.wait.agents.many", { count: agents.length }),
+			),
+		);
 	}
 
+	const outcome = waitOutcome(result);
 	const headerIcon: ToolUIStatus =
-		counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success";
-	const jobsNoun = jobs.length === 1 ? "job" : "jobs";
+		result.details?.status === "idle" || counts.failed > 0
+			? "warning"
+			: counts.running > 0 || agents.length > 0
+				? "info"
+				: "success";
 	const description =
 		jobs.length === 0
-			? `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`
+			? t(agents.length === 1 ? "tools.wait.running_agents.one" : "tools.wait.running_agents.many", {
+					count: agents.length,
+				})
 			: counts.running > 0
 				? counts.running === jobs.length
-					? `waiting on ${jobs.length} ${jobsNoun}`
-					: `waiting on ${counts.running} of ${jobs.length} ${jobsNoun}`
-				: `${jobs.length} ${jobsNoun} settled`;
+					? t(jobs.length === 1 ? "tools.wait.waiting_jobs.one" : "tools.wait.waiting_jobs.many", {
+							count: jobs.length,
+						})
+					: t(jobs.length === 1 ? "tools.wait.waiting_subset_one" : "tools.wait.waiting_subset_many", {
+							running: counts.running,
+							total: jobs.length,
+						})
+				: t(jobs.length === 1 ? "tools.wait.jobs_settled.one" : "tools.wait.jobs_settled.many", {
+						count: jobs.length,
+					});
 
 	const header = renderStatusLine(
 		{
 			icon: headerIcon,
 			spinnerFrame: counts.running > 0 || agents.length > 0 ? options.spinnerFrame : undefined,
-			title: description,
+			title: outcome?.title ?? description,
 			meta,
 		},
 		uiTheme,
@@ -398,10 +429,10 @@ function jobsRenderResult(
 		// Ctrl+O lists the rest.
 		for (const job of settledJobs.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS)) {
 			const icon = formatStatusIcon(statusToIcon(job.status), uiTheme);
-			const word = job.status === "completed" ? "done" : job.status;
+			const word = t(`tools.wait.job_state.${job.status}`);
 			const exit =
 				job.exitCode !== undefined && job.exitCode !== 0
-					? `${uiTheme.sep.dot}${uiTheme.fg("error", `exit ${job.exitCode}`)}`
+					? `${uiTheme.sep.dot}${uiTheme.fg("error", t("tools.wait.job_exit", { code: job.exitCode }))}`
 					: "";
 			// The outcome (status, exit, duration) is reserved first; a long id
 			// gives way so a failure is never cut off the row.
@@ -436,7 +467,9 @@ function jobsRenderResult(
 			// compact row carries it too — otherwise it only shows after Ctrl+O.
 			const artifactError = job.meta?.artifactError ?? job.artifactError;
 			if (artifactError) {
-				lines.push(uiTheme.fg("warning", truncateToWidth(formatArtifactErrorNotice(artifactError), width)));
+				lines.push(
+					uiTheme.fg("warning", truncateToWidth(formatArtifactErrorNotice(artifactError, getLocale()), width)),
+				);
 			}
 		}
 		const hiddenSettled = settledJobs.length - PREVIEW_LIMITS.COLLAPSED_ITEMS;
@@ -460,7 +493,7 @@ function jobsRenderResult(
 		// Running jobs without a drawn tile (no widget, or past the cap) collapse
 		// into one count; the header already carries it while nothing settled.
 		const quietRunning = counts.running - shownWidgetJobs.length;
-		if (quietRunning > 0 && (settledJobs.length > 0 || shownWidgetJobs.length < widgetJobs.length)) {
+		if (quietRunning > 0 && (outcome || settledJobs.length > 0 || shownWidgetJobs.length < widgetJobs.length)) {
 			lines.push(`${indent}${uiTheme.fg("dim", `${quietRunning} still running`)}`);
 		}
 		return lines;
@@ -516,7 +549,7 @@ function jobsRenderResult(
 									Ellipsis.Unicode,
 								);
 								const rowLabel = jobRowLabel(job);
-								const rawLabelLines = (rowLabel || "(no label)").split(/\r?\n/);
+								const rawLabelLines = (rowLabel || t("tools.wait.no_label")).split(/\r?\n/);
 								const maxLabelLines = expanded ? LABEL_LINES_EXPANDED : LABEL_LINES_COLLAPSED;
 								const visibleLabelLines = rawLabelLines
 									.slice(0, maxLabelLines)
@@ -590,7 +623,7 @@ function jobsRenderResult(
 									lines.push(
 										uiTheme.fg(
 											"warning",
-											truncateToWidth(formatArtifactErrorNotice(artifactError), rowWidth),
+											truncateToWidth(formatArtifactErrorNotice(artifactError, getLocale()), rowWidth),
 										),
 									);
 								}
@@ -644,9 +677,14 @@ function jobsRenderResult(
 							uiTheme,
 						);
 
-			const all = compactView && settledJobs.length > 0 ? [] : [header];
+			const all = !outcome && compactView && settledJobs.length > 0 ? [] : [header];
+			if (outcome?.reason) {
+				for (const line of wrapTextWithAnsi(replaceTabs(outcome.reason), Math.max(1, width))) {
+					all.push(uiTheme.fg("warning", line));
+				}
+			}
 			if (aggregateArtifactError) {
-				all.push(uiTheme.fg("warning", formatArtifactErrorNotice(aggregateArtifactError)));
+				all.push(uiTheme.fg("warning", formatArtifactErrorNotice(aggregateArtifactError, getLocale())));
 			}
 			all.push(...itemLines, ...agentLines);
 			for (let i = 0; i < all.length; i++) all[i] = truncateToWidth(all[i]!, width, Ellipsis.Unicode);
@@ -656,15 +694,18 @@ function jobsRenderResult(
 		invalidate() {
 			cached = undefined;
 		},
+		releaseRenderCaches() {
+			cached = undefined;
+			previewRows.clear();
+		},
 	};
 }
 
 // =============================================================================
-// Display-only IRC cards and wait-message results
+// Display-only IRC cards
 // =============================================================================
 
 const BODY_LINES_COLLAPSED = 2;
-const BODY_LINES_EXPANDED = 12;
 const BODY_LINE_WIDTH = 100;
 
 function ircGlyph(theme: Theme): string {
@@ -684,6 +725,7 @@ function bodyLines(
 	body: string,
 	expanded: boolean,
 	theme: Theme,
+	width: number,
 	options: {
 		indent?: string;
 		tone?: "dim" | "toolOutput";
@@ -692,19 +734,35 @@ function bodyLines(
 ): string[] {
 	const indent = options.indent ?? "";
 	const tone = options.tone ?? "toolOutput";
-	const max = expanded ? BODY_LINES_EXPANDED : (options.collapsedLines ?? BODY_LINES_COLLAPSED);
-	const preview = cappedHeadLines(
-		body.split("\n").filter(line => line.trim()),
-		max,
-	);
 	const quote = theme.fg("dim", theme.md.quoteBorder);
-	const lines = preview.lines.map(
-		line =>
-			`${indent}${quote} ${theme.fg(tone, replaceTabs(truncateToWidth(line.trim(), BODY_LINE_WIDTH, Ellipsis.Unicode)))}`,
-	);
-	const hidden = preview.hidden;
-	if (hidden > 0) {
-		lines.push(`${indent}${quote} ${theme.fg("dim", `… +${hidden} more ${hidden === 1 ? "line" : "lines"}`)}`);
+	const prefix = `${indent}${quote} `;
+	const source = body.split("\n").filter(line => line.trim());
+	// Expanded (Ctrl+O) shows the complete message; collapsed is a short preview.
+	const shown = expanded ? source : cappedHeadLines(source, options.collapsedLines ?? BODY_LINES_COLLAPSED).lines;
+	const hidden = source.length - shown.length;
+	const contentWidth = Math.max(1, width - visibleWidth(prefix));
+	// A row is cut when either the fixed cap or the card's own width clips it.
+	const cap = Math.min(BODY_LINE_WIDTH, contentWidth);
+	let cut = false;
+	const lines: string[] = [];
+	for (const line of shown) {
+		const text = replaceTabs(line.trim());
+		// Expanded: soft-wrap to the card width so a long single-line message
+		// shows in full instead of being cut at BODY_LINE_WIDTH.
+		if (expanded) {
+			for (const row of wrapTextWithAnsi(text, contentWidth)) lines.push(`${prefix}${theme.fg(tone, row)}`);
+			continue;
+		}
+		cut ||= visibleWidth(text) > cap;
+		lines.push(`${prefix}${theme.fg(tone, truncateToWidth(text, cap, Ellipsis.Unicode))}`);
+	}
+	if (hidden > 0 || cut) {
+		const hint = formatExpandHint(theme, expanded, true);
+		const marker =
+			hidden > 0
+				? t(hidden === 1 ? "tools.wait.more_lines.one" : "tools.wait.more_lines.many", { count: hidden })
+				: "…";
+		lines.push(`${prefix}${theme.fg("dim", `${marker}${hint ? ` ${hint}` : ""}`)}`);
 	}
 	return lines;
 }
@@ -750,7 +808,7 @@ export function createIrcMessageCard(
 		const lines = [renderStatusLine({ iconOverride: ircGlyph(uiTheme), title, meta }, uiTheme)];
 		if (body.trim()) {
 			lines.push(
-				...bodyLines(body, expanded, uiTheme, {
+				...bodyLines(body, expanded, uiTheme, width, {
 					indent: "  ",
 					collapsedLines: 3,
 				}),
@@ -783,6 +841,7 @@ export function createIrcMessageCard(
 function describeJobsResult(
 	result: ToolRenderResult<CoordinationDetails>,
 	isPartial: boolean,
+	tray: boolean,
 ): NativeToolView | undefined {
 	const jobs = result.details?.jobs ?? [];
 	const agents = result.details?.agents ?? [];
@@ -790,24 +849,33 @@ function describeJobsResult(
 		return {
 			head: toolHead("Wait"),
 			tone: "warning",
-			body: [text([span(plainText(resultText(result) || "No jobs to process"), "dim")])],
+			body: [text([span(plainText(resultText(result) || t("tools.wait.no_jobs")), "dim")])],
 		};
 	}
 	const counts = { completed: 0, failed: 0, cancelled: 0, running: 0 };
 	for (const job of jobs) counts[job.status]++;
-	const noun = jobs.length === 1 ? "job" : "jobs";
 	const title =
 		jobs.length === 0
-			? `${agents.length} running agent${agents.length === 1 ? "" : "s"} — no jobs`
+			? t(agents.length === 1 ? "tools.wait.running_agents.one" : "tools.wait.running_agents.many", {
+					count: agents.length,
+				})
 			: counts.running > 0
 				? counts.running === jobs.length
-					? `waiting on ${jobs.length} ${noun}`
-					: `waiting on ${counts.running} of ${jobs.length} ${noun}`
-				: `${jobs.length} ${noun} settled`;
-	const head: TspSpan[] = [span(title, "toolTitle strong")];
-	if (counts.completed > 0) head.push(span(` ${counts.completed} done`, "success"));
-	if (counts.failed > 0) head.push(span(` ${counts.failed} failed`, "error"));
-	if (counts.cancelled > 0) head.push(span(` ${counts.cancelled} cancelled`, "warning"));
+					? t(jobs.length === 1 ? "tools.wait.waiting_jobs.one" : "tools.wait.waiting_jobs.many", {
+							count: jobs.length,
+						})
+					: t(jobs.length === 1 ? "tools.wait.waiting_subset_one" : "tools.wait.waiting_subset_many", {
+							running: counts.running,
+							total: jobs.length,
+						})
+				: t(jobs.length === 1 ? "tools.wait.jobs_settled.one" : "tools.wait.jobs_settled.many", {
+						count: jobs.length,
+					});
+	const outcome = waitOutcome(result);
+	const head: TspSpan[] = [span(outcome?.title ?? title, "toolTitle strong")];
+	if (counts.completed > 0) head.push(span(t("tools.wait.done_inline", { count: counts.completed }), "success"));
+	if (counts.failed > 0) head.push(span(t("tools.wait.failed_inline", { count: counts.failed }), "error"));
+	if (counts.cancelled > 0) head.push(span(t("tools.wait.cancelled_inline", { count: counts.cancelled }), "warning"));
 	const order: Record<JobSnapshot["status"], number> = {
 		running: 0,
 		failed: 1,
@@ -818,12 +886,18 @@ function describeJobsResult(
 	// One frame of tiles: each job's status, title, figure and widget together. The job's output
 	// and errors fill the card of the call that started it (`parksAsBackground`), so no previews.
 	const body: NativeNode[] = [];
+	if (outcome?.reason) body.push(text([span(outcome.reason, "warning")]));
 	if (sorted.length > 0) {
 		body.push(keyed(describeJobTiles(sorted.slice(0, TILES_SHOWN).map(job => jobTile(job, isPartial))), "tiles"));
 	}
 	if (sorted.length > TILES_SHOWN) {
 		const rest = sorted.length - TILES_SHOWN;
-		body.push(text([span(`+${rest} more ${rest === 1 ? "job" : "jobs"} · /jobs`, "dim")], { role: "omp.wait.more" }));
+		body.push(
+			text(
+				[span(t(rest === 1 ? "tools.wait.more_jobs.one" : "tools.wait.more_jobs.many", { count: rest }), "dim")],
+				{ role: "omp.wait.more" },
+			),
+		);
 	}
 	for (const agent of agents) {
 		const spans: TspSpan[] = [span(plainText(agent.id), "muted")];
@@ -847,37 +921,17 @@ function describeJobsResult(
 	}
 	return {
 		head,
-		tone: counts.failed > 0 ? "warning" : counts.running > 0 || agents.length > 0 ? "info" : "success",
+		tone:
+			result.details?.status === "idle" || counts.failed > 0
+				? "warning"
+				: counts.running > 0 || agents.length > 0
+					? "info"
+					: "success",
 		// The tiles are what a wait shows: clamping the body by lines would cut them.
 		preview: "children",
+		// While it waits, a host's tray already shows these jobs live: the card starts folded.
+		...(isPartial && tray ? { folded: true } : {}),
 		body,
-	};
-}
-
-/** One received message: sender (when the card holds several), terminal-clocked age, markdown body. */
-function describeMessage(msg: IrcMessage, single: boolean): NativeNode[] {
-	const sender = single
-		? []
-		: [text([span(plainText(msg.from), "toolTitle strong"), ...(msg.replyTo ? [span(" reply", "muted")] : [])])];
-	const age = msg.ts
-		? [text([span("received", "dim")]), elapsed(Date.now() - msg.ts), text([span("ago", "dim")])]
-		: [];
-	const head = [...sender, ...age];
-	return compact([head.length > 0 ? row(head, { gap: "xs" }) : undefined, msg.body.trim() ? md(msg.body) : undefined]);
-}
-
-/** Received-messages view: senders head, then each message oldest first. */
-function describeMessages(messages: readonly IrcMessage[]): NativeToolView {
-	const single = messages.length === 1;
-	const senders = [...new Set(messages.map(msg => plainText(msg.from)))];
-	const head: TspSpan[] = [span(`IRC ← ${senders.join(", ")}`, "toolTitle strong")];
-	if (!single) head.push(span(` ${messages.length} messages`, "muted"));
-	else if (messages[0]?.replyTo) head.push(span(" reply", "muted"));
-	return {
-		head,
-		tone: "info",
-		preview: { lines: (BODY_LINES_COLLAPSED + 1) * messages.length },
-		body: messages.flatMap(msg => describeMessage(msg, single)),
 	};
 }
 
@@ -888,7 +942,7 @@ export const waitToolRenderer = {
 	inline: true,
 	mergeCallAndResult: true,
 	activitySummary(): ToolActivitySummary {
-		return { label: "Wait", detail: "Background work or peer message" };
+		return { label: "Wait", detail: t("tools.wait.background_or_message") };
 	},
 	renderCall: waitRenderCall,
 	describeCall(): NativeToolView {
@@ -898,20 +952,23 @@ export const waitToolRenderer = {
 		result: ToolRenderResult<CoordinationDetails>,
 		options: RenderResultOptions,
 	): NativeToolView | undefined {
-		return waitResultMemo.get(result, [options.isPartial, widgetStamp(result.details?.jobs)], () => {
-			if (result.isError) return errorView("Wait", resultText(result));
-			const details = result.details;
-			if (details?.interrupted) {
-				return {
-					head: toolHead("Wait", "interrupted by message"),
-					tone: "info",
-					inline: true,
-				};
-			}
-			const waited = details?.waited;
-			if (!waited?.length) return describeJobsResult(result, options.isPartial);
-			return describeMessages(waited);
-		});
+		const tray = options.tray === true;
+		return waitResultMemo.get(
+			result,
+			[getLocale(), options.isPartial, tray, widgetStamp(result.details?.jobs)],
+			() => {
+				if (result.isError) return errorView("Wait", resultText(result));
+				const details = result.details;
+				if (details?.interrupted) {
+					return {
+						head: toolHead("Wait", t("tools.wait.interrupted")),
+						tone: "info",
+						inline: true,
+					};
+				}
+				return describeJobsResult(result, options.isPartial, tray);
+			},
+		);
 	},
 	renderResult(
 		result: {
@@ -924,29 +981,11 @@ export const waitToolRenderer = {
 	): Component {
 		if (result.details?.interrupted && !result.isError) {
 			return new Text(
-				renderStatusLine({ icon: "info", title: "Wait", meta: ["interrupted by message"] }, uiTheme),
+				renderStatusLine({ icon: "info", title: "Wait", meta: [t("tools.wait.interrupted")] }, uiTheme),
 				0,
 				0,
 			);
 		}
-		const waited = result.details?.waited;
-		if (!waited?.length) return jobsRenderResult(result, options, uiTheme);
-		return createCachedComponent(
-			() => options.expanded,
-			(width, expanded) =>
-				waited
-					.flatMap(msg => [
-						renderStatusLine(
-							{
-								iconOverride: ircGlyph(uiTheme),
-								title: `IRC ${uiTheme.nav.back} ${replaceTabs(msg.from)}`,
-								meta: [messageAge(msg.ts), ...(msg.replyTo ? ["reply"] : [])],
-							},
-							uiTheme,
-						),
-						...bodyLines(msg.body, expanded, uiTheme, { indent: "  " }),
-					])
-					.map(line => truncateToWidth(line, width, Ellipsis.Unicode)),
-		);
+		return jobsRenderResult(result, options, uiTheme);
 	},
 } satisfies ToolRenderer<object, CoordinationDetails>;

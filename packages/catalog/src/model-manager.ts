@@ -3,10 +3,10 @@ import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { buildModel } from "./build";
 import { collapseBuiltVariants } from "./compat/collapse";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "./identity/metrics";
-import { readModelCache, writeModelCache } from "./model-cache";
+import { forEachInSlices, readModelCache, writeModelCacheAsync } from "./model-cache";
 import { type GeneratedProvider, getBundledModels } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import { type Api, type Model, type ModelCatalogAvailability, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
 const DEFAULT_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
@@ -50,6 +50,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	cacheTtlMs?: number;
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
 	dynamicModelsAuthoritative?: boolean;
+	/** Optional facts-only enrichment of existing rows. Never participates in roster authority. */
+	fetchCatalogAvailability?: () => Promise<ReadonlyMap<string, ModelCatalogAvailability>>;
 	/**
 	 * When true, a provider's dynamic rows are the deployment's whole truth
 	 * for input modality: a live text-only row strips the bundled reference's
@@ -101,6 +103,8 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	restoreCachedHeaders?: (model: Readonly<Model>) => Pick<Model, "headers" | "resolveHeaders"> | undefined;
 	/** Optional dynamic endpoint fetcher. */
 	fetchDynamicModels?: () => Promise<readonly ModelSpec<TApi>[] | null>;
+	/** A trusted, already resolved catalog, such as a NeoPi gateway. Do not run local model rules on its rows. */
+	fetchResolvedDynamicModels?: () => Promise<readonly Model<TApi>[] | null>;
 	/** Optional stencil.so fallback hook. */
 	modelsDev?: ModelsDevFallback<TApi, TModelsDevPayload>;
 	/** Clock override for deterministic tests. */
@@ -239,6 +243,9 @@ function restoreCachedModelHeaders<TApi extends Api>(
  *
  * Later sources override earlier ones by model id. Cached rows participate only
  * when at least one configured remote source did not refresh successfully.
+ * After a network fetch, models are built, merged and persisted in
+ * time-budgeted slices across event-loop turns; the returned promise settles
+ * once the cache row is stored.
  */
 export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPayload = unknown>(
 	options: ModelManagerOptions<TApi, TModelsDevPayload>,
@@ -309,8 +316,8 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		!cacheHasUnresolvedHeaders &&
 		!cacheNeedsModelMigration &&
 		(!dynamicModelsAuthoritative || cacheFingerprintMatches);
-	const dynamicFetcher = options.fetchDynamicModels;
-	const hasDynamicFetcher = typeof dynamicFetcher === "function";
+	const hasDynamicFetcher =
+		options.fetchResolvedDynamicModels !== undefined || options.fetchDynamicModels !== undefined;
 	const hasModelsDevFetcher = options.modelsDev !== undefined;
 	const hasRemoteFetcher = hasDynamicFetcher || hasModelsDevFetcher;
 	const hasAuthoritativeCache = ((cache?.authoritative ?? false) && hasUsableFreshCache) || !hasRemoteFetcher;
@@ -339,9 +346,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		};
 	}
 
-	const [fetchedModelsDevModels, dynamicFetch] = shouldFetchFromNetwork
-		? await Promise.all([fetchModelsDev(options), dynamicFetcher ? fetchDynamicModels(dynamicFetcher) : undefined])
-		: [null, undefined];
+	const [fetchedModelsDevModels, dynamicFetch, catalogAvailability] = shouldFetchFromNetwork
+		? await Promise.all([
+				fetchModelsDev(options),
+				hasDynamicFetcher ? fetchDynamicModels(options) : undefined,
+				options.fetchCatalogAvailability?.().catch(() => undefined),
+			])
+		: [null, undefined, undefined];
 	const fetchedDynamicModels = dynamicFetch?.models ?? null;
 	const modelsDevFetchSucceeded = fetchedModelsDevModels !== null;
 	const normalizedModelsDevModels = fetchedModelsDevModels?.models ?? [];
@@ -369,6 +380,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const cacheModels = cacheAdditiveStaticModelIds
 		? preparedCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
 		: preparedCacheModels;
+	// A non-authoritative carry-forward may keep the rows, never their old
+	// availability verdicts: a failed or partial refresh proves nothing current.
+	const carryForwardCacheModels = withoutCatalogAvailability(cacheModels);
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
 	// A successful empty endpoint result stays authoritative for THIS cycle (so an
 	// intentional catalog emptying still prunes removed models downstream), but
@@ -380,11 +394,11 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			dynamicModels.length > 0 &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
-	const mergedWithCache = mergeCachedModels(staticModels, cacheModels, {
+	const mergedWithCache = await mergeCachedModels(staticModels, carryForwardCacheModels, {
 		authority: mergeAuthority,
 		matchesStatic: cacheFingerprintMatches,
 	});
-	const mergedWithModelsDev = mergeDynamicModels(
+	const mergedWithModelsDev = await mergeDynamicModels(
 		mergedWithCache,
 		modelsDevModels,
 		mergeAuthority,
@@ -396,7 +410,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	)
 		? mergeCatalogMetrics(mergedWithModelsDev, catalogMetricsSource)
 		: mergedWithModelsDev;
-	const mergedModels = mergeDynamicModels(
+	const mergedModels = await mergeDynamicModels(
 		mergedWithCatalogMetrics,
 		dynamicModels,
 		mergeAuthority,
@@ -409,11 +423,23 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
 	);
+	if (dynamicFetchSucceeded && catalogAvailability?.size) {
+		await forEachInSlices(models, (model, index) => {
+			const facts = catalogAvailability.get(model.id);
+			if (!facts || facts.baseUrl?.replace(/\/+$/, "") !== model.baseUrl.replace(/\/+$/, "")) return;
+			const privateFacts = model.catalogAvailability;
+			const mergedFacts = { ...facts, ...privateFacts };
+			if (privateFacts?.available !== undefined) {
+				mergedFacts.unavailableReason = privateFacts.unavailableReason;
+			}
+			models[index] = { ...model, catalogAvailability: mergedFacts };
+		});
+	}
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork) {
 		if (anyRemoteFetchSucceeded) {
-			writeModelCache(
+			await writeModelCacheAsync(
 				cacheProviderId,
 				remoteUpdatedAt!,
 				models,
@@ -458,24 +484,26 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			const latestCacheModels = cacheAdditiveStaticModelIds
 				? preparedLatestCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
 				: preparedLatestCacheModels;
-			const mergedFallbackModels = mergeDynamicModels(
-				mergeCachedModels(staticModels, latestCacheModels, {
+			const mergedFallbackModels = await mergeDynamicModels(
+				await mergeCachedModels(staticModels, latestCacheModels, {
 					authority: mergeAuthority,
 					matchesStatic: cacheFingerprintMatches,
 				}),
 				modelsDevModels,
 				mergeAuthority,
 			);
-			const fallbackSnapshotModels = collapseBuiltVariants(
-				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
-					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
-					: mergedFallbackModels,
+			const fallbackSnapshotModels = withoutCatalogAvailability(
+				collapseBuiltVariants(
+					isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
+						? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
+						: mergedFallbackModels,
+				),
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
-				writeModelCache(
+				await writeModelCacheAsync(
 					cacheProviderId,
 					now(),
 					fallbackSnapshotModels,
@@ -524,7 +552,7 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 
 	try {
 		const payload = await options.modelsDev.fetch();
-		return buildDiscoveredModelSpecs<TApi>(options.modelsDev.map(payload, options.providerId));
+		return await buildDiscoveredModelSpecs<TApi>(options.modelsDev.map(payload, options.providerId));
 	} catch {
 		return null;
 	}
@@ -532,11 +560,15 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 
 /** The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did. */
 async function fetchDynamicModels<TApi extends Api>(
-	fetcher: () => Promise<readonly ModelSpec<TApi>[] | null>,
+	options: Pick<ModelManagerOptions<TApi>, "fetchDynamicModels" | "fetchResolvedDynamicModels">,
 ): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string }> {
 	try {
-		const models = await fetcher();
-		return { models: models === null ? null : buildDiscoveredModelSpecs<TApi>(models) };
+		if (options.fetchResolvedDynamicModels) {
+			const rows = await options.fetchResolvedDynamicModels();
+			return { models: rows === null ? null : { models: [...rows], explicitKindModels: new Set(rows) } };
+		}
+		const specs = await options.fetchDynamicModels?.();
+		return { models: specs == null ? null : await buildDiscoveredModelSpecs<TApi>(specs) };
 	} catch (error) {
 		return { models: null, error: error instanceof Error ? error.message : String(error) };
 	}
@@ -564,6 +596,18 @@ function shouldFetchRemoteSources(
 		return cacheAgeMs >= NON_AUTHORITATIVE_RETRY_MS;
 	}
 	return false;
+}
+
+/** Rows carried forward without catalog availability facts (unknown, never a stale denial). */
+function withoutCatalogAvailability<TApi extends Api>(models: Model<TApi>[]): Model<TApi>[] {
+	let result: Model<TApi>[] | undefined;
+	for (let index = 0; index < models.length; index++) {
+		const model = models[index]!;
+		if (model.catalogAvailability === undefined) continue;
+		result ??= models.slice();
+		result[index] = { ...model, catalogAvailability: undefined };
+	}
+	return result ?? models;
 }
 
 function prepareCacheModelsForStaticMismatch<TApi extends Api>(
@@ -611,32 +655,31 @@ interface DynamicMergeAuthority {
 	readonly staticNames: ReadonlyMap<string, string> | undefined;
 }
 
-function mergeDynamicModels<TApi extends Api>(
+/** Lays dynamic rows over `baseModels` by id; same-id rows are rebuilt merged, in slices. */
+async function mergeDynamicModels<TApi extends Api>(
 	baseModels: readonly Model<TApi>[],
 	dynamicModels: readonly Model<TApi>[],
 	authority: DynamicMergeAuthority,
 	explicitKindModels?: ReadonlySet<Model<TApi>>,
-): Model<TApi>[] {
+): Promise<Model<TApi>[]> {
 	// Empty-side fast paths: `mergeDynamicModels(base, [])` is the common shape
 	// after we've already merged the first pair, and `(...)` with no base
 	// happens for providers without static catalogs.
 	if (dynamicModels.length === 0) return baseModels.length === 0 ? [] : [...baseModels];
 	if (baseModels.length === 0) return [...dynamicModels];
 	const merged = new Map<string, Model<TApi>>(baseModels.map(model => [model.id, model]));
-	for (const dynamicModel of dynamicModels) {
-		if (!dynamicModel?.id) {
-			continue;
-		}
+	await forEachInSlices(dynamicModels, dynamicModel => {
+		if (!dynamicModel?.id) return;
 		const existingModel = merged.get(dynamicModel.id);
 		if (!existingModel) {
 			merged.set(dynamicModel.id, dynamicModel);
-			continue;
+			return;
 		}
 		// A policy-derived kind on a chat row is not permission to replace an
 		// authored runner. Only a kind present before materialization can do so.
-		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) continue;
+		if (modelKind(existingModel) !== "chat" && !explicitKindModels?.has(dynamicModel)) return;
 		merged.set(dynamicModel.id, mergeDynamicModel(existingModel, dynamicModel, authority));
-	}
+	});
 	return Array.from(merged.values());
 }
 
@@ -647,12 +690,12 @@ function mergeDynamicModels<TApi extends Api>(
  * only rebuild them and churn the persisted payload. A snapshot from another
  * static catalog re-merges so upgraded bundled metadata applies.
  */
-function mergeCachedModels<TApi extends Api>(
+async function mergeCachedModels<TApi extends Api>(
 	staticModels: readonly Model<TApi>[],
 	cacheModels: readonly Model<TApi>[],
 	options: { authority: DynamicMergeAuthority; matchesStatic: boolean },
-): Model<TApi>[] {
-	if (!options.matchesStatic) return mergeDynamicModels(staticModels, cacheModels, options.authority);
+): Promise<Model<TApi>[]> {
+	if (!options.matchesStatic) return await mergeDynamicModels(staticModels, cacheModels, options.authority);
 	const merged = new Map<string, Model<TApi>>(staticModels.map(model => [model.id, model]));
 	for (const cachedModel of cacheModels) merged.set(cachedModel.id, cachedModel);
 	return Array.from(merged.values());
@@ -717,7 +760,15 @@ function mergeDynamicModel<TApi extends Api>(
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
-	const reasoning = authority.reasoning ? dynamicModel.reasoning : existingModel.reasoning || dynamicModel.reasoning;
+	// A provisional ladder's derived `reasoning: true` is missing evidence,
+	// not capability, so it neither overrides nor joins the other side.
+	const liveReasoning = dynamicModel.thinking?.unverified ? undefined : dynamicModel.reasoning;
+	const fallbackReasoning = existingModel.thinking?.unverified ? undefined : existingModel.reasoning;
+	const reasoning = authority.reasoning
+		? (liveReasoning ?? fallbackReasoning)
+		: liveReasoning === true || fallbackReasoning === true
+			? true
+			: (liveReasoning ?? fallbackReasoning);
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;
@@ -746,14 +797,18 @@ function mergeDynamicModel<TApi extends Api>(
 		liveCompat !== undefined &&
 		"trustExplicitThinkingOnly" in liveCompat &&
 		liveCompat.trustExplicitThinkingOnly === true;
+	const thinking = trustsOwnThinking || "thinking" in dynamicModel ? dynamicModel.thinking : existingModel.thinking;
 	return buildModel({
 		...existingModel,
 		...dynamicModel,
+		catalogAvailability: dynamicModel.catalogAvailability,
 		name:
 			authority.staticNames?.get(dynamicModel.id) ??
 			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 		reasoning,
-		...(trustsOwnThinking ? { thinking: dynamicModel.thinking } : {}),
+		// `buildModel` re-derives a provisional ladder from the merged evidence;
+		// carried over, it would erase that evidence (see `resolveModelPolicy`).
+		thinking: thinking?.unverified ? undefined : thinking,
 		input: supportsImage ? ["text", "image"] : ["text"],
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input, authority.cost),
@@ -762,6 +817,9 @@ function mergeDynamicModel<TApi extends Api>(
 			cacheWrite: preferDiscoveryCost(dynamicModel.cost.cacheWrite, existingModel.cost.cacheWrite, authority.cost),
 			...(longContextCost ? { longContext: longContextCost } : {}),
 			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
+			...((dynamicModel.cost.speech ?? existingModel.cost.speech)
+				? { speech: dynamicModel.cost.speech ?? existingModel.cost.speech }
+				: {}),
 		},
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
@@ -815,19 +873,21 @@ function preferDiscoveryLimit(discoveryLimit: number | null, fallbackLimit: numb
  * than this build's rule tree that lands on an equal-rank overlap) is skipped
  * with a warning instead of discarding the source's other rows.
  *
+ * Rows are built in time-budgeted slices across event-loop turns.
+ *
  * @throws the first build error when rows were present but none built, so the
  * caller treats the source as failed (cache/static fallback) rather than as an
  * intentionally empty catalog that an authoritative provider would prune to.
  */
-function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): DiscoveredModelSet<TApi> {
+async function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Promise<DiscoveredModelSet<TApi>> {
 	const models: Model<TApi>[] = [];
 	const explicitKindModels = new Set<Model<TApi>>();
 	if (!Array.isArray(values)) {
 		return { models, explicitKindModels };
 	}
 	const failures: unknown[] = [];
-	for (const value of values) {
-		if (!ModelSpecShape.allows(value)) continue;
+	await forEachInSlices<unknown>(values, value => {
+		if (!ModelSpecShape.allows(value)) return;
 		const item = value as ModelSpec<TApi>;
 		let model: Model<TApi>;
 		try {
@@ -839,11 +899,11 @@ function buildDiscoveredModelSpecs<TApi extends Api>(values: unknown): Discovere
 				model: item.id,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			continue;
+			return;
 		}
 		models.push(model);
 		if (item.kind !== undefined) explicitKindModels.add(model);
-	}
+	});
 	if (models.length === 0 && failures.length > 0) throw failures[0];
 	return { models, explicitKindModels };
 }
@@ -858,7 +918,7 @@ const ModelSpecShape = type({
 	provider: "string > 0",
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
-	reasoning: "boolean",
+	"reasoning?": "boolean | undefined",
 	input: "('text' | 'image')[] > 0",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),

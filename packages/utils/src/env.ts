@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, getUserEnvPaths, refreshDirsFromEnv } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { getEnvValue, launchEnvFiles, launchEnvValues, startupCwd, startupProcessEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -74,7 +74,7 @@ export function filterProcessEnv(env: Record<string, string | undefined>): Recor
  * so forwarding them to a child shell makes `git` ignore the command's `cwd`
  * and mutate the wrong worktree or index. Stripped from child shell envs so git
  * rediscovers the repository from the working directory. Mirrors the
- * `env_remove` list in `crates/pi-vcs/src/git/cli.rs`.
+ * `env_remove` list in `crates/vcs/src/git/cli.rs`.
  */
 const GIT_REPO_LOCATION_ENV_NAMES = [
 	"GIT_DIR",
@@ -310,14 +310,14 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the current project's .env (from cwd)
-const homePath = os.homedir();
+// Eagerly parse the user's $HOME/.env and the launch project's .env
+const homePath = homeDir;
 const configRootPath = getConfigRootDir();
 const agentPath = getAgentDir();
 const homeEnv = parseEnvFile(path.join(homePath, ".env"));
 const piEnv = parseEnvFile(path.join(configRootPath, ".env"));
 const agentEnv = parseEnvFile(path.join(agentPath, ".env"));
-const projectEnv = parseEnvFile(path.join(getProjectDir(), ".env"));
+const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 // Read update-authority dotenv files from launch-derived locations. Reuse the
 // ordinary snapshots when their paths agree; do not change merged-env behavior.

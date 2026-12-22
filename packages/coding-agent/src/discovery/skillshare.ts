@@ -9,7 +9,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { APP_NAME, getAgentDir, isEnoent, logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { APP_NAME, getAgentDir, isEnoent, logger, parseFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { type Skill, type SkillFrontmatter, skillCapability } from "../capability/skill";
 import type { LoadContext, LoadResult } from "../capability/types";
@@ -58,7 +58,14 @@ async function loadLockedSkill(
 		else logger.debug("Skillshare store dir has no SKILL.md", { id, version: entry.version, storeDir });
 		return null;
 	}
-	const { frontmatter, body } = parseFrontmatter(text, { source: skillPath });
+	let parsed: { frontmatter: Record<string, unknown>; body: string };
+	try {
+		parsed = parseFrontmatterFile(skillPath, text, { source: skillPath });
+	} catch (error) {
+		warnings.push(`Failed to read skill file: ${skillPath} (${String(error)})`);
+		return null;
+	}
+	const { frontmatter, body } = parsed;
 	if (frontmatter.enabled === false) return null;
 	const rawName = frontmatter.name;
 	return {

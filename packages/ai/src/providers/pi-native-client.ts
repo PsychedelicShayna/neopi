@@ -16,7 +16,7 @@
  * itself stays credential-free.
  */
 import * as os from "node:os";
-import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
+import { getAppName, getInstallId, isRecord, readSseJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type {
 	Api,
@@ -27,6 +27,7 @@ import type {
 	Model,
 	SimpleStreamOptions,
 } from "../types";
+import { getHeaderCaseInsensitive } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
@@ -35,7 +36,8 @@ import {
 	getStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
-import { notifyProviderResponse } from "../utils/provider-response";
+import { normalizeProviderResponse } from "../utils/provider-response";
+import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -75,33 +77,58 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 	return wire;
 }
 
-async function decodeGatewayError(response: Response): Promise<AIError.AuthGatewayError> {
-	const status = response.status;
-	let body: unknown;
-	try {
-		body = await response.json();
-	} catch {
-		body = await response.text().catch(() => "");
-	}
-	if (typeof body === "object" && body !== null && "error" in body) {
-		const err = (body as { error: unknown }).error;
-		if (typeof err === "object" && err !== null) {
-			const message = (err as { message?: unknown }).message;
-			const type = (err as { type?: unknown }).type;
-			return new AIError.AuthGatewayError(
-				typeof message === "string" ? message : `auth-gateway ${status}`,
-				status,
-				response.headers,
-				typeof type === "string" ? type : undefined,
-			);
+function redactGatewayBearer(value: string, bearer: string | undefined): string {
+	return bearer ? value.replaceAll(bearer, "[redacted]") : value;
+}
+
+function safeGatewayHeaders(headers: Headers, bearer: string | undefined): Headers {
+	if (!bearer) return headers;
+	let redacted: Headers | undefined;
+	const lowerBearer = bearer.toLowerCase();
+	for (const [name, value] of headers) {
+		if (name.includes(lowerBearer)) {
+			redacted ??= new Headers(headers);
+			redacted.delete(name);
+		} else if (value.includes(bearer)) {
+			redacted ??= new Headers(headers);
+			redacted.set(name, redactGatewayBearer(value, bearer));
 		}
 	}
-	const text = typeof body === "string" ? body : JSON.stringify(body);
-	return new AIError.AuthGatewayError(
-		`auth-gateway ${status}: ${text || response.statusText}`,
-		status,
-		response.headers,
-	);
+	return redacted ?? headers;
+}
+
+async function decodeGatewayError(
+	response: Response,
+	headers: Headers,
+	bearer: string | undefined,
+): Promise<AIError.AuthGatewayError> {
+	const { status } = response;
+	const text = await response.text().catch(() => "");
+	let body: unknown;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		// A reverse proxy may return a plain-text or HTML error.
+	}
+	if (isRecord(body) && isRecord(body.error)) {
+		const { message, type } = body.error;
+		return new AIError.AuthGatewayError(
+			typeof message === "string" ? redactGatewayBearer(message, bearer) : `auth-gateway ${status}`,
+			status,
+			headers,
+			typeof type === "string" ? redactGatewayBearer(type, bearer) : undefined,
+		);
+	}
+	// An intermediary's unstructured error can reflect the bearer in an
+	// encoded form that literal redaction cannot safely recognize.
+	if (bearer) {
+		const delay = getRetryAfterMsFromHeaders(headers);
+		// Retain retry policy without attaching any of the original header text.
+		const timing =
+			delay === undefined || !Number.isFinite(delay) ? undefined : new Headers({ "retry-after-ms": String(delay) });
+		return new AIError.AuthGatewayError(`auth-gateway ${status}`, status, timing);
+	}
+	return new AIError.AuthGatewayError(`auth-gateway ${status}: ${text || response.statusText}`, status, headers);
 }
 
 /**
@@ -116,7 +143,8 @@ function resolveStreamUrl(model: Model<Api>): string {
 			`pi-native transport requires \`baseUrl\` on model ${model.id} (set it on the provider config in models.yml)`,
 		);
 	}
-	return `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/stream`;
+	const baseUrl = model.baseUrl.replace(/\/+$/, "");
+	return model.gatewayModelId ? `${baseUrl}/pi/stream` : `${baseUrl}/v1/pi/stream`;
 }
 
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
@@ -132,7 +160,7 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 		"x-omp-app": getAppName(),
 		...model.headers,
 	};
-	if (apiKey && !headers.Authorization) {
+	if (apiKey && !getHeaderCaseInsensitive(headers, "Authorization")) {
 		headers.Authorization = `Bearer ${apiKey}`;
 	}
 	return headers;
@@ -178,6 +206,7 @@ export function streamPiNative<TApi extends Api>(
 			}
 			callerSignal.addEventListener("abort", onAbort, { once: true });
 		}
+		let bearer: string | undefined;
 
 		try {
 			const url = resolveStreamUrl(model as Model<Api>);
@@ -186,8 +215,9 @@ export function streamPiNative<TApi extends Api>(
 				model as Model<Api>,
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,
 			);
+			bearer = /^Bearer\s+(.+)$/i.exec(getHeaderCaseInsensitive(headers, "Authorization") ?? "")?.[1];
 			const body = JSON.stringify({
-				modelId: `${model.provider}/${model.id}`,
+				modelId: model.gatewayModelId ?? `${model.provider}/${model.id}`,
 				context,
 				options: buildWireOptions(options),
 				stream: true,
@@ -208,11 +238,14 @@ export function streamPiNative<TApi extends Api>(
 				body,
 				signal: watchdog.signal,
 				timeout: false,
+				...(model.gatewayModelId && { redirect: "error", credentials: "omit" }),
 			};
+			let replyHeaders: Headers;
 			try {
 				response = await fetchImpl(url, init);
+				replyHeaders = safeGatewayHeaders(response.headers, bearer);
 				if (!response.ok) {
-					stream.fail(await decodeGatewayError(response));
+					stream.fail(await decodeGatewayError(response, replyHeaders, bearer));
 					return;
 				}
 			} finally {
@@ -220,15 +253,16 @@ export function streamPiNative<TApi extends Api>(
 			}
 			// Callers can truthfully inspect the gateway HTTP response, but its
 			// request body is opaque here; callbacks themselves never cross the wire.
-			await notifyProviderResponse(
-				options,
-				response,
-				model,
-				response.headers.get("x-request-id") ?? response.headers.get("request-id"),
-			);
+			if (options?.onResponse) {
+				const metadata = normalizeProviderResponse(
+					{ status: response.status, headers: replyHeaders },
+					replyHeaders.get("x-request-id") ?? replyHeaders.get("request-id"),
+				);
+				await options.onResponse(metadata, model);
+			}
 			if (!response.body) {
 				stream.fail(
-					new AIError.AuthGatewayError("auth-gateway returned empty body", response.status, response.headers),
+					new AIError.AuthGatewayError("auth-gateway returned empty body", response.status, replyHeaders),
 				);
 				return;
 			}
@@ -251,6 +285,8 @@ export function streamPiNative<TApi extends Api>(
 			let sawTerminal = false;
 			for await (const frame of watchedSource) {
 				const event = isGatewayFailureFrame(frame) ? gatewayFailureEvent(model as Model<Api>, frame) : frame;
+				const message = "partial" in event ? event.partial : event.type === "error" ? event.error : event.message;
+				if (message.errorMessage) message.errorMessage = redactGatewayBearer(message.errorMessage, bearer);
 				if (event.type === "done" || event.type === "error") sawTerminal = true;
 				stream.push(event);
 				// `stream.push` resolves `.result()` on `done`/`error`; subsequent
@@ -281,7 +317,11 @@ export function streamPiNative<TApi extends Api>(
 			}
 			stream.end();
 		} catch (err) {
-			stream.fail(err);
+			if (bearer && err instanceof Error && err.message.includes(bearer)) {
+				stream.fail(new Error(redactGatewayBearer(err.message, bearer)));
+			} else {
+				stream.fail(err);
+			}
 		} finally {
 			if (callerSignal) callerSignal.removeEventListener("abort", onAbort);
 		}

@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, test, beforeEach, afterEach } from "bun:te
 import { TSP_KINDS, type TspNode, type TspPickerItem, type TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { DescribeContext } from "../src/native/node";
 import { ExtensionDashboard, type ExtensionDashboardRuntime } from "../src/overlays/extensions/extension-dashboard";
+import type { LiveToolRecord } from "../src/overlays/extensions/inspector-model";
 import type { Extension, ExtensionProvider } from "../src/overlays/extensions/types";
 import { initTheme } from "../src/theme";
 import { TspHarness } from "./native/tsp-harness";
@@ -385,4 +386,85 @@ beforeEach(() => {
 });
 afterEach(() => {
 	setMenuSearchVimMode(previousVimMode);
+});
+
+describe("ExtensionDashboard live tool frames", () => {
+	function toolExtension(name: string): Extension {
+		return {
+			id: `tool:${name}`,
+			kind: "tool",
+			name,
+			displayName: name,
+			description: `${name} custom tool`,
+			path: `/home/u/.omp/tools/${name}.ts`,
+			source: { provider: "native", providerName: "OMP", level: "user" },
+			state: "active",
+			raw: { name, path: `/home/u/.omp/tools/${name}.ts` },
+		};
+	}
+
+	function liveTools(record: LiveToolRecord) {
+		const source = {
+			record,
+			reads: 0,
+			getLiveTool: (name: string) => (name === source.record.name ? source.record : undefined),
+			listLiveTools: () => {
+				source.reads++;
+				return [source.record];
+			},
+		};
+		return source;
+	}
+
+	test("does not enumerate live tools for frames without a tool row or tool inspector", async () => {
+		const source = liveTools({ name: "gmail_send" });
+		const dashboard = await ExtensionDashboard.create({
+			runtime: fixture().runtime,
+			terminalHeight: 30,
+			toolSource: source,
+		});
+		for (let i = 0; i < 3; i++) {
+			dashboard.render(120);
+			dashboard.handleInput("\x1b[B");
+		}
+		describedPicker(dashboard);
+		expect(source.reads).toBe(0);
+	});
+
+	test("shares one enumeration per ANSI frame and shows a changed tool on the next frame", async () => {
+		const source = liveTools({ name: "gmail_send", description: "Send mail" });
+		const dashboard = await ExtensionDashboard.create({
+			runtime: fixture([toolExtension("gmail_send")]).runtime,
+			terminalHeight: 30,
+			toolSource: source,
+		});
+		const first = dashboard.render(120).map(Bun.stripANSI).join("\n");
+		expect(source.reads).toBe(1);
+		expect(first).toContain("Send mail");
+		expect(first).not.toContain("hidden");
+
+		source.record = { name: "gmail_send", description: "Send drafts", hidden: true };
+		const next = dashboard.render(120).map(Bun.stripANSI).join("\n");
+		expect(source.reads).toBe(2);
+		expect(next).toContain("Send drafts");
+		expect(next).toContain("hidden");
+	});
+
+	test("rebuilds the native sheet when a read tool changes under the same name", async () => {
+		const source = liveTools({ name: "gmail_send", description: "Send mail" });
+		const dashboard = await ExtensionDashboard.create({
+			runtime: fixture([toolExtension("gmail_send")]).runtime,
+			terminalHeight: 30,
+			toolSource: source,
+		});
+		const first = dashboard.describe(pickerContext);
+		expect(JSON.stringify(first)).toContain("Send mail");
+		expect(dashboard.describe(pickerContext)).toBe(first);
+
+		source.record = { name: "gmail_send", description: "Send drafts" };
+		const next = dashboard.describe(pickerContext);
+		expect(next).not.toBe(first);
+		expect(JSON.stringify(next)).toContain("Send drafts");
+		expect(JSON.stringify(next)).not.toContain("Send mail");
+	});
 });

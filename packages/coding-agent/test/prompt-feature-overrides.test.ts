@@ -78,4 +78,16 @@ describe("feature prompt asset consumers", () => {
 		expect(renderDateCwdReminder("2026-10-20", cwd)).toBe(`2026-10-20 @ ${cwd}`);
 		expect(renderDateCwdReminder("2026-10-21", cwd)).toBe(`2026-10-21 @ ${cwd}`);
 	});
+
+	it("does not serve a memoized stock reminder after an override appears or disappears", async () => {
+		await using project = await projectFixture();
+		const cwd = project.path();
+		const overridePath = project.join(".omp", "builtin-prompts", "system", "date-cwd-reminder.md");
+		const stock = renderDateCwdReminder("2026-10-20", cwd);
+		expect(renderDateCwdReminder("2026-10-20", cwd)).toBe(stock);
+		await Bun.write(overridePath, "{{date}} in {{cwd}}");
+		expect(renderDateCwdReminder("2026-10-20", cwd)).toBe(`2026-10-20 in ${cwd}`);
+		await fs.rm(overridePath);
+		expect(renderDateCwdReminder("2026-10-20", cwd)).toBe(stock);
+	});
 });

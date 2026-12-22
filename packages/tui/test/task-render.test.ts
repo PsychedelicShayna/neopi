@@ -1,4 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { setModelIdPrefixSource, setShortModelSlugsEnabled } from "@oh-my-pi/pi-tui/render/model-slug";
+import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
 import { getThemeByName, setThemeInstance, type Theme } from "@oh-my-pi/pi-tui/theme";
 import { renderResult, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task";
 import { taskToolRenderer } from "@oh-my-pi/pi-tui/tools/task";
@@ -171,7 +173,7 @@ describe("task live progress rendering", () => {
 			"line 5",
 			"line 6",
 			"Wall time: 0.03 seconds",
-			"[raw output: artifact://123]",
+			"[raw output: local://123.log]",
 		];
 		const progress = makeProgress([...chronological].reverse());
 
@@ -287,6 +289,74 @@ describe("task live progress rendering", () => {
 			);
 
 		expect(render(0)).toBe(render(1));
+	});
+});
+
+describe("task rows with display.shortModelSlugs", () => {
+	let uiTheme: Theme;
+
+	beforeAll(async () => {
+		const loaded = await getThemeByName("dark");
+		if (!loaded) throw new Error("theme unavailable");
+		uiTheme = loaded;
+		setThemeInstance(uiTheme);
+	});
+
+	afterEach(() => {
+		setFeedModelBadgeEnabled(false);
+		setShortModelSlugsEnabled(false);
+		setModelIdPrefixSource(undefined);
+	});
+
+	const prefixes: Record<string, string> = { anthropic: "claude-", "openai-codex": "gpt-" };
+
+	it("shortens settled and live rows, and repaints a row already drawn in full", () => {
+		setFeedModelBadgeEnabled(true);
+		setModelIdPrefixSource(provider => prefixes[provider] ?? "");
+		const details: TaskToolDetails = {
+			projectAgentsDir: null,
+			results: [
+				makeSingleResult(0, { resolvedModelIdentity: "anthropic/claude-fable-5-2" }),
+				makeSingleResult(1, { resolvedModelIdentity: "openai-codex/gpt-6.2-astra" }),
+			],
+			totalDurationMs: 1,
+		};
+		const full = renderResultText(details, false, uiTheme);
+		expect(full).toContain("anthropic/claude-fable-5-2 Done1");
+		expect(full).toContain("openai-codex/gpt-6.2-astra Done2");
+
+		setShortModelSlugsEnabled(true);
+		const short = renderResultText(details, false, uiTheme);
+		expect(short).toContain(" fable-5-2 Done1");
+		expect(short).toContain(" 6.2-astra Done2");
+		expect(short).not.toContain("claude-");
+
+		const live = renderProgressText(
+			{ ...makeProgress([]), resolvedModelIdentity: "anthropic/claude-fable-5-2" },
+			false,
+			uiTheme,
+		);
+		expect(live).toContain(" fable-5-2 NoisySubagent");
+	});
+
+	it("keeps the provider on rows of one card that would read the same", () => {
+		setFeedModelBadgeEnabled(true);
+		setShortModelSlugsEnabled(true);
+		setModelIdPrefixSource(provider => prefixes[provider] ?? "");
+		const text = renderResultText(
+			{
+				projectAgentsDir: null,
+				results: [
+					makeSingleResult(0, { resolvedModelIdentity: "anthropic/claude-fable-5-2" }),
+					makeSingleResult(1, { resolvedModelIdentity: "mirror/fable-5-2" }),
+				],
+				totalDurationMs: 1,
+			},
+			false,
+			uiTheme,
+		);
+		expect(text).toContain("anthropic/fable-5-2 Done1");
+		expect(text).toContain("mirror/fable-5-2 Done2");
 	});
 });
 

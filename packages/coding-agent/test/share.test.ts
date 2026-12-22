@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { SessionData } from "../src/export/html";
 import {
@@ -9,6 +10,7 @@ import {
 	sealToFit,
 	shareSession,
 } from "../src/export/share";
+import { obfuscateMessages } from "../src/secrets/message-transform";
 import { SecretObfuscator } from "../src/secrets/obfuscator";
 import type { SessionEntry, SessionHeader } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
@@ -130,6 +132,43 @@ describe("buildShareSnapshot", () => {
 
 		const plain = buildShareSnapshot(sm, {});
 		expect(JSON.stringify(plain)).toContain("hunter2-XYZZY");
+	});
+
+	test("projects refusal replay metadata out of shares and obfuscates it in provider history", () => {
+		const token = "private-refusal-fixture";
+		const message: AssistantMessage = {
+			role: "assistant",
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5",
+			content: [
+				{
+					type: "text",
+					text: `Refusal: ${token}`,
+					refusalParts: [{ type: "refusal", refusal: `Refusal: ${token}` }],
+				},
+			],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 0,
+		};
+		const sm = SessionManager.inMemory();
+		sm.appendMessage(message);
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: token }]);
+		const shared = JSON.stringify(buildShareSnapshot(sm, { obfuscator }));
+		expect(shared).not.toContain(token);
+		expect(shared).not.toContain("refusalParts");
+		expect(JSON.stringify(buildShareSnapshot(sm))).not.toContain("refusalParts");
+		const replay = JSON.stringify(obfuscateMessages(obfuscator, [message]));
+		expect(replay).not.toContain(token);
+		expect(replay).toContain('"type":"refusal"');
 	});
 
 	test("drops revival-only work-pool yield items from a subagent's session_init", () => {

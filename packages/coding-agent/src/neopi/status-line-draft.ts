@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as nodePath from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { parseStatusLineEditorDraft, type StatusLineEditorDraft } from "@oh-my-pi/pi-tui/overlays/status-line-config";
+import { isIrcUnreadSegmentId } from "@oh-my-pi/pi-tui/status-line/schema";
 import type { StatusLineSegmentOptions } from "@oh-my-pi/pi-tui/status-line/types";
 import { JsonStateStore } from "./json-state";
 
@@ -43,13 +44,28 @@ export function statusLineDraftPath(agentDir: string): string {
 	return nodePath.join(agentDir, STATUS_LINE_DRAFT_FILE);
 }
 
-/** `options` with its usage-bar templates replaced; no templates removes the key rather than leaving `{}`. */
+/** Apply the template editor’s shared draft map to the corresponding segment settings. */
 export function withUsageTemplates(
 	options: StatusLineSegmentOptions | undefined,
 	templates: Record<string, string>,
 ): StatusLineSegmentOptions {
-	const { usageBars, ...rest } = options ?? {};
+	const { usageBars, liveMeter: _meter, ircUnread, ...rest } = options ?? {};
+	const usageTemplates: Record<string, string> = {};
+	const ircTemplates: Record<string, string> = {};
+	let meterTemplate: string | undefined;
+	for (const [id, template] of Object.entries(templates)) {
+		if (id === "live_meter") meterTemplate = template;
+		else if (isIrcUnreadSegmentId(id)) ircTemplates[id] = template;
+		else usageTemplates[id] = template;
+	}
 	const { templates: _previous, ...barRest } = usageBars ?? {};
-	const bars = Object.keys(templates).length > 0 ? { ...barRest, templates: { ...templates } } : barRest;
-	return Object.keys(bars).length > 0 ? { ...rest, usageBars: bars } : rest;
+	const bars = Object.keys(usageTemplates).length > 0 ? { ...barRest, templates: usageTemplates } : barRest;
+	const { templates: _previousIrc, ...ircRest } = ircUnread ?? {};
+	const irc = Object.keys(ircTemplates).length > 0 ? { ...ircRest, templates: ircTemplates } : ircRest;
+	return {
+		...rest,
+		...(Object.keys(bars).length ? { usageBars: bars } : {}),
+		...(meterTemplate ? { liveMeter: { template: meterTemplate } } : {}),
+		...(Object.keys(irc).length ? { ircUnread: irc } : {}),
+	};
 }

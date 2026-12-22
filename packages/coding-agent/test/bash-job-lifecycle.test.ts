@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
+import { isPidAlive, untilAborted } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/tools";
@@ -23,7 +25,8 @@ beforeEach(async () => {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
-		settings: Settings.isolated({}),
+		// This job is local. Don't spend its TERM deadline starting a daemon to check for service-name collisions.
+		settings: Settings.isolated({ "launch.enabled": false }),
 	};
 	tool = new BashTool(session);
 	write = new WriteTool(session);
@@ -37,45 +40,38 @@ afterEach(async () => {
 it.skipIf(process.platform === "win32")(
 	"allows a cancelled bash job to run its TERM cleanup",
 	async () => {
-		const script = path.join(cwd, "cleanup.sh");
 		await Bun.write(
-			script,
-			"trap 'sleep 0.2; printf cleaned >> cleaned; exit 0' TERM\nprintf 'ready\\n'\nwhile :; do :; done\n",
+			path.join(cwd, "cleanup.sh"),
+			"trap 'sleep 0.2; printf cleaned >> cleaned; exit 0' TERM\nprintf 'term-ready\\n'\nwhile :; do :; done\n",
 		);
 		const ready = Promise.withResolvers<void>();
 		const result = await tool.execute(
 			"term-cleanup",
-			{ command: `sh ${JSON.stringify(script)}`, async: true, timeout: 0 },
+			// Bare `sh` runs inside the shell VM; this test needs a real process to receive TERM.
+			{ command: "/bin/sh ./cleanup.sh", async: true, timeout: 0 },
 			undefined,
 			update => {
-				if (update.content?.some(block => block.type === "text" && block.text.includes("ready"))) ready.resolve();
+				if (update.content?.some(block => block.type === "text" && block.text.trim() === "term-ready")) {
+					ready.resolve();
+				}
 			},
 		);
 		await ready.promise;
 		const id = result.details?.async?.jobId;
 		if (!id) throw new Error("expected background job");
-		const watchAbort = new AbortController();
-		const watcher = fs.watch(cwd, { signal: watchAbort.signal });
-		const cleaned = (async () => {
-			for await (const event of watcher) {
-				if (event.filename === "cleaned") return true;
-			}
-			return false;
-		})();
-		// A real subprocess handles TERM; fake timers cannot bound its OS-level cleanup.
-		const deadline = Promise.withResolvers<false>();
-		const watchdog = setTimeout(() => deadline.resolve(false), 3_000);
-		try {
-			const cancelled = await write.execute("cancel-cleanup", { path: `proc://${id}/kill` });
-			expect(cancelled.details?.proc).toMatchObject({ cancelled: [{ id, status: "cancelled" }] });
-			await manager.waitForAll();
-			expect(await Promise.race([cleaned, deadline.promise])).toBe(true);
-			expect(await Bun.file(path.join(cwd, "cleaned")).text()).toBe("cleaned");
-		} finally {
-			clearTimeout(watchdog);
-			watchAbort.abort();
-			await cleaned.catch(() => {});
-		}
+		const pid = manager.getJob(id)?.process?.pids()[0];
+		if (!pid) throw new Error("expected an external shell process");
+
+		const deadline = AbortSignal.timeout(3_000);
+		const cancelled = await untilAborted(
+			deadline,
+			write.execute("cancel-cleanup", { path: `proc://${id}/kill`, content: "" }),
+		);
+		expect(cancelled.details?.proc).toMatchObject({ cancelled: [{ id, status: "cancelled" }] });
+		await untilAborted(deadline, manager.waitForAll());
+		// Native teardown can finish before the child exits. Read its final output, not a file creation event.
+		while (isPidAlive(pid)) await scheduler.wait(10, { signal: deadline });
+		expect(await untilAborted(deadline, Bun.file(path.join(cwd, "cleaned")).text())).toBe("cleaned");
 	},
 	10_000,
 );

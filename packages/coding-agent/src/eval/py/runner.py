@@ -206,6 +206,9 @@ class _RunnerState:
     def __init__(self) -> None:
         self.execution_count: int = 0
         self.namespace_revision: int = 0
+        # (stream key, revision, snapshot, digest) of the latest streamed cell's
+        # shadow plan, reused by that cell's later prefixes; see _emit_shadow_plan.
+        self.shadow_stream_snapshot: tuple[str, int, dict[str, Any], str] | None = None
         self.cancel_requested: bool = False
         # User globals — kept across requests when running in session mode.
         self.user_ns: dict[str, Any] = {
@@ -575,6 +578,27 @@ def _shadow_call_kind(node: ast.AST, tool_available: bool = True) -> str | None:
     return None
 
 
+def _shadow_plan_snapshot(stream_key: Any) -> tuple[int, dict[str, Any], str]:
+    """Revision, snapshot and digest a shadow plan projects against.
+
+    Later prefixes of one streamed cell (same string `stream_key`) reuse the
+    snapshot its first prefix captured while no cell has run since; any other
+    request takes a fresh one. Values set by background work after the first
+    prefix are caught by the authoritative revision/digest admission check.
+    """
+    revision = _STATE.namespace_revision
+    cached = _STATE.shadow_stream_snapshot
+    if type(stream_key) is not str:
+        snapshot = _snapshot_user_namespace()
+        return revision, snapshot, _shadow_snapshot_digest(snapshot)
+    if cached is not None and cached[0] == stream_key and cached[1] == revision:
+        return revision, cached[2], cached[3]
+    snapshot = _snapshot_user_namespace()
+    digest = _shadow_snapshot_digest(snapshot)
+    _STATE.shadow_stream_snapshot = (stream_key, revision, snapshot, digest)
+    return revision, snapshot, digest
+
+
 def _emit_shadow_plan(req: dict) -> None:
     rid = str(req.get("id"))
     if _STATE.active_executions != 0:
@@ -589,7 +613,10 @@ def _emit_shadow_plan(req: dict) -> None:
     except SyntaxError:
         _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "incomplete or invalid Python"})
         return
-    snapshot = _snapshot_user_namespace()
+    revision, snapshot, digest = _shadow_plan_snapshot(req.get("stream_key"))
+    # The streaming caller keeps the first prefix's values; later prefixes
+    # only need the plan, revision and digest.
+    wire_values = snapshot if req.get("include_values", True) is not False else {}
     try:
         # Whole-cell validity gate: `ast.parse` accepts cells that `compile()`
         # rejects (e.g. use-before-global), while authoritative
@@ -603,9 +630,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": revision,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -626,9 +653,9 @@ def _emit_shadow_plan(req: dict) -> None:
                 "type": "shadow_plan",
                 "id": rid,
                 "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
+                "revision": revision,
+                "digest": digest,
+                "values": wire_values,
                 "operations": [],
                 "controls": [],
                 "barrier": {
@@ -870,9 +897,9 @@ def _emit_shadow_plan(req: dict) -> None:
             "type": "shadow_plan",
             "id": rid,
             "eligible": True,
-            "revision": _STATE.namespace_revision,
-            "digest": _shadow_snapshot_digest(snapshot),
-            "values": snapshot,
+            "revision": revision,
+            "digest": digest,
+            "values": wire_values,
             "operations": operations,
             "controls": controls,
             "barrier": barrier,
@@ -1520,6 +1547,11 @@ def _run_pip(argv: list[str], args: str) -> None:
     if not _has_pip():
         code = _bootstrap_pip()
         if code != 0:
+            sys.stderr.write(
+                f"%pip: {sys.executable} has no pip and it could not be bootstrapped"
+                " (ensurepip failed and `uv` is not on PATH). Install `uv`, or your distribution's"
+                " python3-pip/python3-venv package, then retry.\n"
+            )
             _emit_status("pip", args=args, installed=[], exit_code=code)
             return
     installed_packages: list[str] = []
@@ -2404,7 +2436,9 @@ def _install_builtins(ns: dict) -> None:
     ns["__omp_magic_async"] = __omp_magic_async
     ns["__omp_magic_cell"] = __omp_magic_cell
     ns["__omp_shell"] = __omp_shell
-    ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get()
+    # Plain threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back
+    # to the request currently executing, the same target fd-1 capture uses.
+    ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
 
 
 _install_builtins(_STATE.user_ns)
@@ -2571,14 +2605,15 @@ def _prepare_file_source(
     if display_source and (not lines or not lines[-1].endswith(("\n", "\r"))):
         lines[-1] += "\n"
     linecache.cache[filename] = (len(display_source), None, lines, filename)
-    ns["__file__"] = filename
-    script_dir = os.path.dirname(filename)
-    if script_dir:
-        try:
-            sys.path.remove(script_dir)
-        except ValueError:
-            pass
-        sys.path.insert(0, script_dir)
+    if not (filename.startswith("<") and filename.endswith(">")):
+        ns["__file__"] = filename
+        script_dir = os.path.dirname(filename)
+        if script_dir:
+            try:
+                sys.path.remove(script_dir)
+            except ValueError:
+                pass
+            sys.path.insert(0, script_dir)
 
 
 def _exec_source(source: str, ns: dict) -> None:
@@ -2607,8 +2642,7 @@ async def _exec_source_async(
     regions yield to other requests in the runner's persistent event loop."""
     _restore_call_site_helper(ns)
     body_code, expr_code, has_expr = _compile_source(source, filename)
-    if filename != "<cell>":
-        _prepare_file_source(source, ns, filename, linecache_source)
+    _prepare_file_source(source, ns, filename, linecache_source)
     if body_code is None:
         return
     await _run_compiled_async(body_code, ns, want_value=False)
@@ -2708,10 +2742,29 @@ _MANAGED_ENV_KEYS = (
 )
 
 
-def _apply_request_runtime(req: dict) -> None:
+def _apply_request_runtime(req: dict, rid: str) -> None:
     cwd = req.get("cwd")
     if isinstance(cwd, str) and cwd:
-        os.chdir(cwd)
+        try:
+            os.chdir(cwd)
+        except OSError as exc:
+            # The session cwd was moved or removed (e.g. a deleted worktree): keep running
+            # in the last valid directory instead of failing every cell.
+            try:
+                fallback = os.getcwd()
+            except OSError:
+                # The process cwd is gone too (usually the same deleted directory).
+                fallback = os.path.expanduser("~")
+                os.chdir(fallback)
+            _emit(
+                {
+                    "type": "stderr",
+                    "id": rid,
+                    "data": f"Warning: session cwd {cwd} is unavailable ({exc.strerror or exc}); this cell runs in {fallback}\n",
+                }
+            )
+            cwd = None
+    if isinstance(cwd, str) and cwd:
         try:
             sys.path.remove(cwd)
         except ValueError:
@@ -2903,6 +2956,7 @@ async def _handle_request_async(req: dict) -> None:
     if callable(reset_call_occurrences):
         reset_call_occurrences()
     _STATE.namespace_revision += 1
+    _STATE.shadow_stream_snapshot = None
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
     _STATE.execution_count += 1
@@ -2914,17 +2968,17 @@ async def _handle_request_async(req: dict) -> None:
 
     try:
         try:
-            _apply_request_runtime(req)
+            _apply_request_runtime(req, rid)
             source = req.get("code", "")
-            transformed = transform_cell(source)
             requested_filename = req.get("filename")
             filename = (
                 requested_filename
                 if isinstance(requested_filename, str) and requested_filename
-                else "<cell>"
+                else f"<cell-{execution_count}>"
             )
+            transformed = transform_cell(source)
         except SyntaxError as exc:
-            _emit_error(rid, exc)
+            _emit_error(rid, exc, source_filename=filename)
             _emit(
                 {
                     "type": "done",
@@ -3018,8 +3072,8 @@ async def _handle_request_async(req: dict) -> None:
             _end_exec_sigint()
 
 
-def _emit_error(rid: str, exc: BaseException, source_filename: str = "<cell>") -> None:
-    if isinstance(exc, SyntaxError) and exc.filename in ("<cell>", source_filename):
+def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
+    if isinstance(exc, SyntaxError) and source_filename is not None and exc.filename == source_filename:
         # Syntax error in the executed source itself: every stack frame is
         # runner machinery, so emit only the caret display, like a REPL.
         tb_lines = traceback.format_exception_only(type(exc), exc)

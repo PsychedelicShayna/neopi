@@ -23,6 +23,7 @@ import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-cor
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -32,8 +33,10 @@ import { LIVE_INGEST_DEFAULTS, type LiveIngestSettingsSource } from "@oh-my-pi/p
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { cfgAgentWake } from "@oh-my-pi/pi-coding-agent/session/wake-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 interface MockYieldDetails {
@@ -70,6 +73,7 @@ interface AdvisorTestExtensionRunner {
 	hasHandlers(eventType: string): boolean;
 	emitBeforeAgentStart(): Promise<undefined>;
 	emit(event: { type: string; message?: AgentMessage }): Promise<void>;
+	emitSessionStop?(): Promise<undefined>;
 }
 
 describe("AgentSession advisor auto-resume suppression", () => {
@@ -100,7 +104,10 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	 * `streamStarted` promise resolves from the mock handler, before the delay, so
 	 * tests await the real stream-begin signal rather than a timer.
 	 */
-	async function createParkedSession(tailResponses: MockResponse[] = []): Promise<ParkedHarness> {
+	async function createParkedSession(
+		tailResponses: MockResponse[] = [],
+		options?: { manager?: AsyncJobManager; advisorMock?: MockModel },
+	): Promise<ParkedHarness> {
 		const started = Promise.withResolvers<void>();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
@@ -119,11 +126,19 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		});
 		const sessionManager = SessionManager.inMemory();
 		const settings = Settings.isolated({ "compaction.enabled": false });
+		if (options?.advisorMock) settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			...(options?.manager ? { agentId: "Main", ownedAsyncJobManager: options.manager } : {}),
+			advisorStreamFn: options?.advisorMock?.stream,
+		});
 		return { session, sessionManager, mock, streamStarted: started.promise };
 	}
 
@@ -242,7 +257,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			advisorTools: [],
 			advisorStreamFn: advisorMock.stream,
 			advisorConfigs: reviewMode === "agent-end" ? [{ name: "Final reviewer", reviewMode }] : undefined,
 			extensionRunner: extensionRunner as never,
@@ -409,7 +423,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				sessionManager: SessionManager.inMemory(),
 				settings,
 				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				advisorTools: [],
+				advisorTools: fixedAdvisorTools(),
 				advisorStreamFn: advisorMock.stream,
 				extensionRunner: extensionRunner as never,
 			});
@@ -446,7 +460,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			const advisor = session.getAdvisorAgent();
 			if (!advisor) throw new Error("Expected advisor");
 			const unsubscribeAdvice = advisor.subscribe(event => {
-				if (event.type === "message_end" && event.message.role === "toolResult" && event.message.toolName === "advise") {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "toolResult" &&
+					event.message.toolName === "advise"
+				) {
 					advised.resolve();
 				}
 			});
@@ -472,7 +490,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				if (event.type === "message_end" && isAdvisorCard(event.message) && event.message.content.includes(note)) {
 					visibleEvents.push("advice-card");
 				}
-				if (event.type === "agent_end" && event.isTerminal !== false) {
+				if (event.type === "agent_end") {
 					visibleEvents.push("terminal-end");
 					persistedAtEnd.push(
 						session.sessionManager
@@ -513,11 +531,13 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				await session.waitForIdle();
 				expect(mock.calls).toHaveLength(continuation ? 4 : 3);
 				const nextContext = JSON.stringify(mock.calls[2].context.messages);
-				expect(mock.calls[2].context.messages).toContainEqual(expect.objectContaining({
-					role: "toolResult",
-					toolName: "held",
-					content: [{ type: "text", text: "held complete" }],
-				}));
+				expect(mock.calls[2].context.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolName: "held",
+						content: [{ type: "text", text: "held complete" }],
+					}),
+				);
 				if (severity !== "nit") expect(nextContext).toContain(note);
 				else expect(nextContext).not.toContain(note);
 				const advisorCards = agent.state.messages.filter(isAdvisorCard);
@@ -530,9 +550,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 					expect(continuedContext).toContain("The terminal result needs its missing correction.");
 					expect(continuedContext).toContain(note);
 					expect(agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-					expect(advisorMock.calls.some(call =>
-						JSON.stringify(call.context.messages).includes("corrected terminal result"),
-					)).toBe(false);
+					expect(
+						advisorMock.calls.some(call =>
+							JSON.stringify(call.context.messages).includes("corrected terminal result"),
+						),
+					).toBe(false);
 				}
 				expect(spokenAdvice.some(text => text.includes(note))).toBe(true);
 			} finally {
@@ -588,7 +610,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			advisorTools: [],
 			advisorStreamFn: advisorMock.stream,
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -642,14 +663,16 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			if (!advisor) throw new Error("Expected advisor agent to be live");
 			const notes = ["First late regression needs a test.", "Second late regression needs a test."];
 			const advisorMock = createMockModel({
-				responses: [{
-					content: notes.map((note, index) => ({
-						type: "toolCall" as const,
-						id: `late-advice-${index}`,
-						name: "advise",
-						arguments: { note, severity: "concern" },
-					})),
-				}],
+				responses: [
+					{
+						content: notes.map((note, index) => ({
+							type: "toolCall" as const,
+							id: `late-advice-${index}`,
+							name: "advise",
+							arguments: { note, severity: "concern" },
+						})),
+					},
+				],
 				handler: () => ({ content: [], stopReason: "stop" }),
 			});
 			advisor.streamFn = advisorMock.stream;
@@ -794,25 +817,22 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			{ severity: "blocker" as const, continueSeverity: "blocker" as const, reviewMode },
 			{ severity: "nit" as const, continueSeverity: "nit" as const, reviewMode },
 		]),
-	)(
-		"steers late advice at advisor.continueSeverity after a terminal answer %j",
-		async opts => {
-			const { session, mock } = await createCompletedAdvisorSession(opts);
+	)("steers late advice at advisor.continueSeverity after a terminal answer %j", async opts => {
+		const { session, mock } = await createCompletedAdvisorSession(opts);
 
-			await session.prompt("read five fixture files and answer with exactly one line");
-			await session.waitForIdle();
-			expect(mock.calls.length).toBe(1);
+		await session.prompt("read five fixture files and answer with exactly one line");
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(1);
 
-			expect(session.setAdvisorEnabled(true)).toBe(true);
-			const advisor = session.getAdvisorAgent();
-			if (!advisor) throw new Error("Expected advisor agent to be live");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be live");
 
-			await advisor.prompt("inspect the completed turn");
-			await session.waitForIdle();
+		await advisor.prompt("inspect the completed turn");
+		await session.waitForIdle();
 
-			expect(mock.calls.length).toBe(2);
-		},
-	);
+		expect(mock.calls.length).toBe(2);
+	});
 
 	it("preserves another late advisor note after an existing advisor card", async () => {
 		const { session, mock } = await createCompletedAdvisorSession();
@@ -1098,7 +1118,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			sessionManager,
 			settings,
 			modelRegistry,
-			advisorTools: [parkTool],
+			advisorTools: fixedAdvisorTools(parkTool),
 			advisorStreamFn: advisorMock.stream,
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
@@ -1272,6 +1292,87 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		).toHaveLength(1);
 	});
 
+	it.each([
+		{ choice: "afterInterrupt.asyncJobs", wakesFor: "bash", folds: "task" },
+		{ choice: "afterInterrupt.subagents", wakesFor: "task", folds: "bash" },
+	] as const)("wakes only the selected managed result after Ctrl+C ($choice)", async ({ choice, wakesFor, folds }) => {
+		const manager = new AsyncJobManager({});
+		const { session, sessionManager, mock, streamStarted } = await createParkedSession(
+			[{ content: ["reading the result"] }],
+			{ manager },
+		);
+		cfgAgentWake.override(session.settings, [choice]);
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		await session.prompt("hold my follow-up", { streamingBehavior: "followUp" });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running.catch(() => {});
+
+		manager.publishCompleted(folds, "fold this", { text: "not a wake" }, { ownerId: "Main" });
+		await session.settleAsyncWork();
+		expect(mock.calls).toHaveLength(1);
+
+		manager.publishCompleted(wakesFor, "wake for this", { text: "start a turn" }, { ownerId: "Main" });
+		await session.settleAsyncWork();
+		expect(mock.calls).toHaveLength(2);
+		expect(
+			sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "async-result"),
+		).toHaveLength(2);
+		expect(session.agent.peekFollowUpQueue()).toHaveLength(1);
+		expect(userMessageText(session.agent.state.messages)).not.toContain("hold my follow-up");
+	});
+
+	it.each([false, true])("honors the advisor's independent post-interrupt wake choice: %j", async enabled => {
+		const advisorMock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							name: "advise",
+							arguments: { note: "Address the reported failure", severity: "concern" },
+						},
+					],
+				},
+			],
+			handler: () => ({ content: [], stopReason: "stop" }),
+		});
+		const { session, mock, streamStarted } = await createParkedSession([{ content: ["addressing the advice"] }], {
+			advisorMock,
+		});
+		cfgAgentWake.override(session.settings, enabled ? ["afterInterrupt.advisors"] : []);
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running.catch(() => {});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be live");
+		await advisor.prompt("inspect the interrupted work");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(enabled ? 2 : 1);
+		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
+	});
+
+	it("keeps IRC in context without waking when only its post-interrupt choice is disabled", async () => {
+		const { session, mock, streamStarted } = await createParkedSession();
+		cfgAgentWake.override(session.settings, ["irc"]);
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		const message = { id: "m1", from: "peer", to: "me", body: "ping", ts: Date.now() };
+		await session.deliverIrcMessage(message);
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running.catch(() => {});
+		expect(await session.deliverIrcMessage({ ...message, id: "m2", body: "second ping" })).toBe("injected");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(
+			session.agent.state.messages.filter(m => m.role === "custom" && m.customType === "irc:incoming"),
+		).toHaveLength(2);
+	});
+
 	it("wakes on a background completion when the user interrupt stopped nothing", async () => {
 		// Reported bug: one Esc on an idle session killed every later background wake for
 		// the rest of that session's life. An interrupt with nothing streaming and nothing
@@ -1343,7 +1444,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	});
 
 	it("keeps background wakes after an interrupt that lands while the finished turn still settles", async () => {
-		// The session reports streaming for the whole post-turn unwind — extension hooks,
+		// The session reports streaming for the whole post-turn unwind — stop hooks,
 		// compaction, the advisor drain — long after the turn reached its own end. An Esc
 		// there stops nothing a background completion could restart, and no later turn end
 		// would lift the suppression again, so the wake must survive it.
@@ -1352,10 +1453,11 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		const extensionRunner: AdvisorTestExtensionRunner = {
 			hasHandlers: () => true,
 			emitBeforeAgentStart: async () => undefined,
-			emit: async event => {
-				if (event.type !== "agent_end") return;
+			emit: async () => {},
+			emitSessionStop: async () => {
 				settling.resolve();
 				await releaseSettle.promise;
+				return undefined;
 			},
 		};
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;

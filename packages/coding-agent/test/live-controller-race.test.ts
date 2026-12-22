@@ -14,6 +14,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
+import { setMessageEntryId } from "../src/session/message-entry-ids";
 import { type LiveDelegationDelivery, LiveSessionController, type LiveTranscript } from "../src/live/controller";
 import { LiveIngest } from "../src/live/ingest";
 import { LIVE_INGEST_DEFAULTS, type LiveIngestSettingsSource } from "../src/live/ingest-settings";
@@ -23,6 +24,7 @@ import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecyclePayload } from "
 import { EventBus, emitSubagentFrame } from "../src/utils/event-bus";
 import type { LiveClientMessage, LiveServerEvent } from "../src/live/protocol";
 import { Settings } from "../src/config/settings";
+import { operatorInput } from "./helpers/live-handoff";
 import { RpcLiveBridge } from "../src/modes/rpc/rpc-live";
 
 function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (cause: unknown) => void } {
@@ -47,11 +49,33 @@ function assistant(text: string, stopReason: string): AgentMessage {
 	return { role: "assistant", stopReason, testText: text } as unknown as AgentMessage;
 }
 
-function agentEnd(
-	messages: AgentMessage[],
-	flags: { isTerminal?: boolean; hasFinalResponse?: boolean } = {},
-): AgentSessionEvent {
-	return { type: "agent_end", messages, ...flags } as unknown as AgentSessionEvent;
+function agentEnd(messages: AgentMessage[]): AgentSessionEvent {
+	return { type: "agent_end", messages } as unknown as AgentSessionEvent;
+}
+
+/** The session consumes an operator message reserved as `entryId`; `audible` marks it sent to `both`. */
+function operatorTurn(h: Harness, entryId: string, audible = true, text = "operator request"): void {
+	if (audible) h.controller.expectOperatorTurn(entryId);
+	const message = { role: "user", content: text, timestamp: 1 } as unknown as AgentMessage;
+	setMessageEntryId(message, entryId);
+	h.fireSession({ type: "message_start", message } as unknown as AgentSessionEvent);
+}
+
+/** Session context the voice model is told to speak: no channel (commentary is silent). */
+function audibleFinals(sent: LiveClientMessage[]): string[] {
+	return sent.flatMap(message =>
+		message.type === "session.context.append" && message.channel === undefined
+			? [message.content.map(item => item.text).join("")]
+			: [],
+	);
+}
+
+function commentaryTexts(sent: LiveClientMessage[]): string[] {
+	return sent.flatMap(message =>
+		message.type === "session.context.append" && message.channel === "commentary"
+			? [message.content.map(item => item.text).join("")]
+			: [],
+	);
 }
 
 function delegation(id: string, _text: string): LiveServerEvent {
@@ -131,6 +155,7 @@ function makeHarness(options?: {
 	ircRelayAllowed?: (message: CustomMessage) => boolean;
 	relayGates?: () => { reasoning: boolean; progress: boolean; finalAnswers: boolean };
 	onInstructions?: (instructions: string) => void;
+	dictationRecording?: () => boolean;
 }): Harness {
 	const sent: LiveClientMessage[] = [];
 	const aborts: Array<Record<string, unknown>> = [];
@@ -164,8 +189,10 @@ function makeHarness(options?: {
 			},
 		},
 		modelRegistry: { authStorage: {} },
+		settings: Settings.isolated(),
 		sessionId: "live-race-test",
 		sessionManager: {
+			getSessionId: () => "live-race-test",
 			getCwd: () => process.cwd(),
 			allocateArtifactPath: async () => (artifactPath ? { id: "t", path: artifactPath } : {}),
 		},
@@ -205,7 +232,8 @@ function makeHarness(options?: {
 				accept() {
 					if (delivery.accepted || delivery.cancelled) return;
 					delivery.accepted = true;
-					prompts.push(delivery.content);
+					// Context flushes (triggerTurn: false) stay in raw deliveries; prompts are turns started.
+					if (deliveryOptions?.triggerTurn !== false) prompts.push(operatorInput(delivery.content));
 					acceptedGate.resolve();
 					if (deliveryOptions?.deliverAs !== "followUp") {
 						sessionSubscriber?.({
@@ -281,6 +309,7 @@ function makeHarness(options?: {
 		ircRelayTransform: options?.ircRelayTransform,
 		ircRelayAllowed: options?.ircRelayAllowed,
 		relayGates: options?.relayGates,
+		dictationRecording: options?.dictationRecording,
 		extractAssistantText: message => (message as unknown as { testText?: string }).testText ?? "",
 		createTransport: transportOptions => {
 			options?.onInstructions?.(transportOptions.instructions);
@@ -344,6 +373,63 @@ function makeHarness(options?: {
 		artifactPath: artifactPath ?? "",
 	};
 }
+
+describe("composer dictation ownership", () => {
+	it("lands speech spoken while dictation records once, and keeps earlier pending speech for the handoff", async () => {
+		let recording = false;
+		const h = makeHarness({ dictationRecording: () => recording });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		recording = true;
+		h.fireLive({ type: "input_transcript.added", item: { text: "dictated words" } });
+		// Dictation stops before the recognizer's late final: ownership was latched when the turn began.
+		recording = false;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "dictated words here" } });
+		h.fireLive({
+			type: "delegation.created",
+			item: {
+				type: "delegation",
+				target: "client",
+				id: "dlg-after-dictation",
+				content: [{ type: "input_text", text: "Operator dictated words here" }],
+			},
+		});
+		await settle();
+		expect(h.speech.map(item => item.text)).toEqual(["fix the cache"]);
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(h.deliveries.map(delivery => delivery.content).join("\n")).not.toContain("dictated");
+		// The next ordinary utterance is the operator's again.
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "now ship it" } });
+		expect(h.speech.at(-1)?.text).toBe("now ship it");
+		await h.controller.stop();
+	});
+
+	it("keeps a held handoff free of the dictated paraphrase once the floor releases", async () => {
+		let recording = false;
+		const h = makeHarness({ dictationRecording: () => recording, quietFloorMs: () => 40 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		recording = true;
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "dictated words" } });
+		recording = false;
+		h.controller.noteComposerActivity();
+		h.fireLive({
+			type: "delegation.created",
+			item: {
+				type: "delegation",
+				target: "client",
+				id: "dlg-held",
+				content: [{ type: "input_text", text: "Operator dictated words" }],
+			},
+		});
+		expect(h.prompts).toEqual([]);
+		await wait(60);
+		await settle();
+		expect(h.prompts).toEqual(["fix the cache"]);
+		expect(h.deliveries.map(delivery => delivery.content).join("\n")).not.toContain("dictated");
+		await h.controller.stop();
+	});
+});
 
 describe("per-utterance delegation keywords", () => {
 	const defaults = () => ({ suppress: "Iris", force: "relay" });
@@ -1091,10 +1177,13 @@ describe("operator-owned live floor", () => {
 	});
 
 	it("never retires a quiet-floor-suppressed reply and reoffers the canonical text after quiet", async () => {
-		const h = makeHarness({ quietFloorMs: () => 40 });
+		const h = makeHarness({
+			quietFloorMs: () => 40,
+			delegationKeywords: () => ({ suppress: "Iris", force: "relay" }),
+		});
 		await h.controller.start();
 		try {
-			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "tell me a joke" } });
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Iris, tell me a joke" } });
 			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Too early!" } });
 			expect(h.sentSpeech).toEqual([]);
 			await wait(60);
@@ -1204,6 +1293,84 @@ function followUpMessage(id: string): CustomMessage {
 	};
 }
 
+describe("transcript-aware live handoff", () => {
+	it("keeps speech across a backchannel and hands off both utterances with two-sided context once", async () => {
+		const h = makeHarness();
+		await h.controller.start();
+		try {
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Keep the editor keyboard-first." } });
+			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Mm-hmm." } });
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Add a shortcut for creating an edge." } });
+			expect(h.prompts).toEqual([]);
+			h.fireLive({
+				type: "delegation.created",
+				item: {
+					type: "delegation",
+					target: "client",
+					id: "dlg-transcript-1",
+					content: [{ type: "input_text", text: "Add a shortcut for creating an edge." }],
+				},
+			});
+			await settle();
+			// The backchannel answered nothing addressed to Iris: the first utterance still rides along.
+			expect(h.prompts[0]).toBe("Keep the editor keyboard-first.\n\nAdd a shortcut for creating an edge.");
+			expect(h.deliveries[0]?.content).toContain(
+				"<transcript_delta>user: Keep the editor keyboard-first.\nassistant: Mm-hmm.\nuser: Add a shortcut for creating an edge.</transcript_delta>",
+			);
+
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Now document it." } });
+			h.fireLive(delegation("dlg-transcript-2", ""));
+			await settle();
+			expect(h.prompts[1]).toBe("Now document it.");
+			expect(h.deliveries[1]?.content).toContain("<transcript_delta>user: Now document it.</transcript_delta>");
+			expect(h.deliveries[1]?.content).not.toContain("keyboard-first");
+		} finally {
+			await h.controller.stop();
+		}
+	});
+
+	it("keeps the same transcript delta available when a handoff fails before acceptance", async () => {
+		const h = makeHarness({ holdDelivery: true });
+		await h.controller.start();
+		try {
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Keep the old wire settings." } });
+			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Mm-hmm." } });
+			h.fireLive(delegation("dlg-transcript-rejected", ""));
+			await settle();
+			const first = h.deliveries[0];
+			expect(first?.content).toContain("assistant: Mm-hmm.");
+			first?.failBeforeAcceptance();
+			await settle();
+
+			h.fireLive(delegation("dlg-transcript-retry", ""));
+			await settle();
+			const retry = h.deliveries[1];
+			expect(retry?.content).toEqual(first?.content);
+			retry?.accept();
+			await settle();
+			expect(h.prompts).toEqual(["Keep the old wire settings."]);
+		} finally {
+			await h.controller.stop();
+		}
+	});
+
+	it("queues overflow and the final tail as context without starting work", async () => {
+		const h = makeHarness();
+		await h.controller.start();
+		const longInput = "A".repeat(4100);
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: longInput } });
+		await settle();
+		expect(h.deliveries[0]?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });
+		expect(h.deliveries[0]?.content).toContain(`user: ${longInput}`);
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "A final listening cue." } });
+		await h.controller.stop();
+		expect(h.deliveries[1]?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });
+		expect(h.deliveries[1]?.content).toContain("<source>transcript_tail_flush</source>");
+		expect(h.deliveries[1]?.content).toContain("assistant: A final listening cue.");
+		expect(h.deliveries[1]?.content).not.toContain(longInput);
+	});
+});
+
 describe("live controller delegation ownership", () => {
 	it("does not create an empty forced handoff or discard speech awaiting delegation", async () => {
 		const h = makeHarness();
@@ -1217,15 +1384,27 @@ describe("live controller delegation ownership", () => {
 	});
 
 	it("does not replay Iris-answered speech in a later ordinary handoff", async () => {
-		const h = makeHarness();
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
 		await h.controller.start();
-		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "what time is it" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Iris, what time is it" } });
 		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "It is noon." } });
 		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "now fix the cache" } });
 		h.fireLive(delegation("dlg-after-answer", ""));
 		await settle();
 		expect(h.prompts).toEqual(["now fix the cache"]);
-		expect(h.sentSpeech).toEqual(["what time is it", "now fix the cache"]);
+		expect(h.sentSpeech).toEqual(["Iris, what time is it", "now fix the cache"]);
+		await h.controller.stop();
+	});
+
+	it("keeps unaddressed speech for the next handoff when the voice agent answers anyway", async () => {
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "the cache is stale" } });
+		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Mm-hmm." } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix it" } });
+		h.fireLive(delegation("dlg-after-filler", ""));
+		await settle();
+		expect(h.prompts).toEqual(["the cache is stale\n\nfix it"]);
 		await h.controller.stop();
 	});
 
@@ -1297,6 +1476,95 @@ describe("live controller delegation ownership", () => {
 		expect(answers.map(item => item.delegation_item_id)).toEqual(["dlg-first", "dlg-second"]);
 		expect(answers[0]?.text).toContain("first answer");
 		expect(answers[1]?.text).toContain("second answer");
+		await h.controller.stop();
+	});
+
+	it("settles a delegated answer under its route before a queued typed message takes over", async () => {
+		const h = makeHarness({ speakableIdleMs: 0 });
+		await h.controller.start();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "first task" } });
+		h.fireLive(delegation("dlg-first", ""));
+		await settle();
+		h.fireSession({ type: "turn_end", message: assistant("first answer", "stop"), toolResults: [] });
+		operatorTurn(h, "entry-typed", false, "typed follow-up");
+		h.fireSession(agentEnd([assistant("typed answer", "stop")]));
+		await settle();
+		const answers = finalAppends(h.sent);
+		expect(answers.map(item => item.delegation_item_id)).toEqual(["dlg-first"]);
+		expect(answers[0]?.text).toContain("first answer");
+		expect(audibleFinals(h.sent).filter(text => text.includes("typed answer"))).toEqual([]);
+		expect(commentaryTexts(h.sent).filter(text => text.includes("typed answer"))).toEqual([
+			expect.stringContaining('"Main Agent Answered Operator Message":'),
+		]);
+		await h.controller.stop();
+	});
+
+	it.each([
+		["both then primary", true, false],
+		["primary then both", false, true],
+	] as const)("speaks one answer to messages consumed together (%s)", async (_label, first, second) => {
+		const h = makeHarness({ speakableIdleMs: 0 });
+		await h.controller.start();
+		operatorTurn(h, "entry-a", first, "first message");
+		operatorTurn(h, "entry-b", second, "second message");
+		h.fireSession(agentEnd([assistant("combined answer", "stop")]));
+		await settle();
+		expect(audibleFinals(h.sent)).toEqual([expect.stringContaining("combined answer")]);
+		await h.controller.stop();
+	});
+
+	it.each([
+		["spoken", true],
+		["gated", false],
+	] as const)(
+		"keeps a primary message silent after the previous audible answer settled at a pause (%s)",
+		async (_label, spoken) => {
+			let finalAnswers = spoken;
+			const h = makeHarness({
+				speakableIdleMs: 0,
+				relayGates: () => ({ reasoning: true, progress: true, finalAnswers }),
+			});
+			await h.controller.start();
+			operatorTurn(h, "entry-a", true, "audible request");
+			h.fireSession({
+				type: "agent_pause",
+				messages: [assistant("paused answer", "stop")],
+				yielded: true,
+				hasFinalResponse: true,
+				awaiting: true,
+			});
+			await settle();
+			finalAnswers = true;
+			operatorTurn(h, "entry-b", false, "primary request");
+			h.fireSession(agentEnd([assistant("primary answer", "stop")]));
+			await settle();
+			expect(audibleFinals(h.sent)).toEqual(spoken ? [expect.stringContaining("paused answer")] : []);
+			await h.controller.stop();
+		},
+	);
+
+	it("gives a handoff that follows an answered pause its own answer, even with a typed message joining it", async () => {
+		const h = makeHarness({ speakableIdleMs: 0 });
+		await h.controller.start();
+		operatorTurn(h, "entry-a", true, "audible request");
+		h.fireSession({
+			type: "agent_pause",
+			messages: [assistant("paused answer", "stop")],
+			yielded: true,
+			hasFinalResponse: true,
+			awaiting: true,
+		});
+		await settle();
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "second task" } });
+		h.fireLive(delegation("dlg-b", ""));
+		await settle();
+		operatorTurn(h, "entry-c", false, "typed addition");
+		h.fireSession(agentEnd([assistant("handoff answer", "stop")]));
+		await settle();
+		const answers = finalAppends(h.sent);
+		expect(answers.map(item => item.delegation_item_id)).toEqual(["dlg-b"]);
+		expect(answers[0]?.text).toContain("handoff answer");
+		expect(audibleFinals(h.sent)).toEqual([expect.stringContaining("paused answer")]);
 		await h.controller.stop();
 	});
 
@@ -1424,15 +1692,15 @@ describe("live controller delegation ownership", () => {
 	});
 
 	it("does not retain answered turns when a later composer draft is force-delegated", async () => {
-		const h = makeHarness();
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
 		await h.controller.start();
-		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the cache" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Iris, fix the cache" } });
 		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "I can help." } });
-		expect(h.sentSpeech).toEqual(["fix the cache"]);
+		expect(h.sentSpeech).toEqual(["Iris, fix the cache"]);
 		expect(h.controller.forceDelegateComposer("new draft")).toBe(true);
 		await settle();
 		expect(h.prompts).toEqual(["new draft"]);
-		expect(h.sentSpeech).toEqual(["fix the cache", "new draft"]);
+		expect(h.sentSpeech).toEqual(["Iris, fix the cache", "new draft"]);
 		await h.controller.stop();
 	});
 
@@ -1589,11 +1857,11 @@ describe("live controller delegation ownership", () => {
 	});
 
 	it("saves speech answered by Iris even without an incremental output transcript", async () => {
-		const h = makeHarness();
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
 		await h.controller.start();
-		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "what time is it" } });
+		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "Iris, what time is it" } });
 		h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Noon." } });
-		expect(h.sentSpeech).toEqual(["what time is it"]);
+		expect(h.sentSpeech).toEqual(["Iris, what time is it"]);
 		await h.controller.stop();
 	});
 
@@ -1667,7 +1935,7 @@ describe("live controller delegation ownership", () => {
 	});
 
 	it("retires the turns an answer addressed but keeps speech spoken during it for a later handoff", async () => {
-		const h = makeHarness();
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
 		await h.controller.start();
 		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "iris, what time is it" } });
 		h.fireLive({ type: "output_transcript.added", item: { text: "It is noon" } });
@@ -1788,42 +2056,38 @@ describe("live controller delegation ownership", () => {
 		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "fix the parser" } });
 		h.fireLive(delegation("dlg-shared", "model-authored fallback"));
 		await settle();
-		h.controller.expectOperatorTurn();
+		operatorTurn(h, "entry-shared");
 		h.fireSession(agentEnd([assistant("Parser fixed.", "stop")]));
 		await settle();
 		h.fireSession(agentEnd([assistant("Unrelated later work.", "stop")]));
 		await settle();
-		expect(h.sent.filter(message => message.type === "session.context.append")).toHaveLength(0);
+		expect(audibleFinals(h.sent)).toEqual([]);
 	});
 
 	it("relays the final answer of a turn the operator shared from the composer", async () => {
 		const h = makeHarness({ speakableIdleMs: 0 });
 		await h.controller.start();
-		h.controller.expectOperatorTurn();
+		operatorTurn(h, "entry-composer");
 		h.fireSession(agentEnd([assistant("The build is fixed.", "stop")]));
 		await settle();
-		const finals = h.sent.flatMap(message =>
-			message.type === "session.context.append" ? [message.content.map(item => item.text).join("")] : [],
-		);
+		const finals = audibleFinals(h.sent);
 		expect(finals).toHaveLength(1);
 		expect(finals[0]).toContain("Agent Final Message");
 		expect(finals[0]).toContain("The build is fixed.");
 		// The turn is over: a later settle is not the operator's to relay.
 		h.fireSession(agentEnd([assistant("Unrelated later work.", "stop")]));
 		await settle();
-		expect(h.sent.filter(message => message.type === "session.context.append")).toHaveLength(1);
+		expect(audibleFinals(h.sent)).toHaveLength(1);
 	});
 
 	it("delivers a requested final answer at once even while operator activity holds speakables", async () => {
 		const h = makeHarness({ speakableIdleMs: 60_000 });
 		await h.controller.start();
-		h.controller.expectOperatorTurn();
+		operatorTurn(h, "entry-held");
 		h.controller.noteComposerActivity();
 		h.fireSession(agentEnd([assistant("The build is fixed.", "stop")]));
 		await settle();
-		const finals = h.sent.flatMap(message =>
-			message.type === "session.context.append" ? [message.content.map(item => item.text).join("")] : [],
-		);
+		const finals = audibleFinals(h.sent);
 		expect(finals).toHaveLength(1);
 		expect(finals[0]).toContain("The build is fixed.");
 	});
@@ -1926,7 +2190,10 @@ describe("live controller delegation ownership", () => {
 
 		h.fireLive(delegation("dlg-retry", "still wrong"));
 		await settle();
-		expect(h.deliveries.map(delivery => delivery.content)).toEqual(["retry this text", "retry this text"]);
+		expect(h.deliveries.map(delivery => operatorInput(delivery.content))).toEqual([
+			"retry this text",
+			"retry this text",
+		]);
 		h.deliveries[1]?.accept();
 		await settle();
 		expect(h.prompts).toEqual(["retry this text"]);
@@ -1973,7 +2240,7 @@ describe("live controller delegation ownership", () => {
 		h.fireLive(delegation("dlg-B", "wrong"));
 		await settle();
 		expect(h.deliveries[0]?.cancelled).toBe(true);
-		expect(h.deliveries.map(delivery => delivery.content)).toEqual(["A", "A\n\nB"]);
+		expect(h.deliveries.map(delivery => operatorInput(delivery.content))).toEqual(["A", "A\n\nB"]);
 		h.deliveries[1]?.accept();
 		await settle();
 		expect(h.prompts).toEqual(["A\n\nB"]);
@@ -1991,7 +2258,7 @@ describe("live controller delegation ownership", () => {
 		h.fireLive({ type: "turn.done", turn: { role: "user", transcript: "B" } });
 		h.fireLive(delegation("dlg-B", "wrong"));
 		await settle();
-		expect(h.deliveries.map(delivery => delivery.content)).toEqual(["A", "B"]);
+		expect(h.deliveries.map(delivery => operatorInput(delivery.content))).toEqual(["A", "B"]);
 	});
 
 	it("changes active delegation ownership only at acceptance", async () => {
@@ -2423,9 +2690,13 @@ describe("live controller delegation ownership", () => {
 			type: "message_end",
 			message: assistant("still running checks", "toolUse"),
 		} as AgentSessionEvent);
-		h.fireSession(
-			agentEnd([assistant("background checks started", "stop")], { isTerminal: false, hasFinalResponse: true }),
-		);
+		h.fireSession({
+			type: "agent_pause",
+			messages: [assistant("background checks started", "stop")],
+			yielded: true,
+			hasFinalResponse: true,
+			awaiting: true,
+		});
 		expect(h.controller.heldContextCount()).toBe(1);
 		h.fireOutputLevel(0.5);
 		await settle();
@@ -2450,14 +2721,15 @@ describe("live controller delegation ownership", () => {
 		await settle();
 		h.fireSession(agentEnd([assistant("hidden delegated answer", "stop")]));
 		await settle();
-		expect(speakableTexts(h.sent)).toEqual([]);
-		h.controller.expectOperatorTurn();
+		expect(finalAppends(h.sent)).toEqual([]);
+		expect(audibleFinals(h.sent)).toEqual([]);
+		operatorTurn(h, "entry-gated");
 		h.fireSession(agentEnd([assistant("hidden operator answer", "stop")]));
 		finalAnswers = true;
 		h.fireSession(agentEnd([assistant("unrelated", "stop")]));
 		await settle();
-		expect(speakableTexts(h.sent)).toEqual([]);
-		h.controller.expectOperatorTurn();
+		expect(audibleFinals(h.sent)).toEqual([]);
+		operatorTurn(h, "entry-visible");
 		h.fireSession(agentEnd([assistant("visible", "stop")]));
 		await settle();
 		expect(
@@ -2608,10 +2880,10 @@ describe("live controller delegation ownership", () => {
 
 describe("live voice backlog bounds", () => {
 	it("does not retain answered turns across a long call", async () => {
-		const h = makeHarness();
+		const h = makeHarness({ delegationKeywords: () => ({ suppress: "Iris", force: "relay" }) });
 		await h.controller.start();
 		for (let i = 0; i < 200; i += 1) {
-			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: `request ${i}` } });
+			h.fireLive({ type: "turn.done", turn: { role: "user", transcript: `Iris, request ${i}` } });
 			h.fireLive({ type: "output_transcript.added", item: { text: "ok" } });
 			h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "ok" } });
 			expect(h.controller.pendingUserTurnCount()).toBe(0);

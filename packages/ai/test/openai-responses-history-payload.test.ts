@@ -1609,6 +1609,69 @@ describe("OpenAI responses history payload", () => {
 		]);
 	});
 
+	it.each([false, true])(
+		"keeps native Codex statuses and strips compaction statuses (snapshot=%s)",
+		async snapshot => {
+			const items = [
+				{
+					type: "message",
+					id: "msg_previous",
+					role: "assistant",
+					content: [{ type: "output_text", text: "Previous answer", annotations: [] }],
+					status: "completed",
+				},
+				{
+					type: "function_call",
+					id: "fc_lookup",
+					call_id: "call_lookup",
+					name: "lookup_weather",
+					arguments: "{}",
+					status: "completed",
+				},
+				{ type: "function_call_output", call_id: "call_lookup", output: "72F" },
+				{
+					type: "custom_tool_call",
+					id: "ctc_apply",
+					call_id: "call_apply",
+					name: "apply_patch",
+					input: "*** Begin Patch\n*** End Patch\n",
+					status: "completed",
+				},
+				{ type: "custom_tool_call_output", call_id: "call_apply", output: "patch applied" },
+				{ type: "compaction", encrypted_content: "encrypted-compaction", status: "completed" },
+				{ type: "compaction_summary", summary: "compacted context", status: "completed" },
+			];
+			const payload = await buildTransformedCodexRequestBody(
+				createCodexModel("gpt-5.5"),
+				{
+					messages: [
+						snapshot
+							? {
+									role: "user",
+									content: "Compacted history",
+									providerPayload: createOpenAIResponsesHistoryPayload("openai-codex", items, false),
+									timestamp: Date.now(),
+								}
+							: makeAssistantMessage(items, false, "openai-codex"),
+						{ role: "user", content: "Continue", timestamp: Date.now() },
+					],
+				},
+				undefined,
+			);
+			for (const type of ["message", "function_call", "custom_tool_call"]) {
+				expect(findResponsesInputItem(payload.input, type)?.status).toBe("completed");
+			}
+			expect(findResponsesInputItem(payload.input, "compaction")).toEqual({
+				type: "compaction",
+				encrypted_content: "encrypted-compaction",
+			});
+			expect(findResponsesInputItem(payload.input, "compaction_summary")).toEqual({
+				type: "compaction_summary",
+				summary: "compacted context",
+			});
+		},
+	);
+
 	it("strips output-only replay metadata while echoing opaque call_id values verbatim", async () => {
 		const opaqueReasoningId = `item_${"copilot/reasoning+token=".repeat(8)}`;
 		const opaqueMessageId = `item_${"copilot/message+opaque=".repeat(8)}`;

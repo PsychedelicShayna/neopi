@@ -12,6 +12,7 @@ import {
 	normalizePathForComparison,
 	relativePathWithinNormalizedRoot,
 } from "@oh-my-pi/pi-utils";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { type SymbolKey, type Theme, type ThemeColor, theme } from "../theme";
 import { SYMBOL_PRESETS } from "../theme/symbols";
 import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
@@ -34,7 +35,12 @@ import { node, span } from "../native/describe";
 import { thinkingLevelToken } from "../theme/theme-class";
 import type { StatusLineSession } from "./host";
 import type { RenderedSegment, SegmentContext, SegmentView, StatusLineSegment, StatusLineSegmentId } from "./types";
-import { type BuiltinStatusLineSegmentId, parseUsageBarSegmentId, type UsageBarSelector } from "./schema";
+import {
+	type BuiltinStatusLineSegmentId,
+	type IrcUnreadSegmentId,
+	parseUsageBarSegmentId,
+	type UsageBarSelector,
+} from "./schema";
 
 export type { SegmentContext } from "./types";
 
@@ -226,9 +232,11 @@ const piSegment: StatusLineSegment = {
 		// whole-unit turn timer (port of the upstream Rust status-band active brand).
 		// No trailing pad: the group renderer owns inter-segment spacing, so a
 		// trailing space here would double the gap at the first separator (#11103).
+		// Waiting on the user's answer to an ask, a question mark stands in for the spinner.
+		const glyph = ctx.awaitingAnswer ? theme.symbol("cmd.question") || "?" : brandSpinnerFrame(ctx.now?.getTime());
 		const content =
 			ctx.turnElapsedMs != null
-				? `${brandMark(brandSpinnerFrame(ctx.now?.getTime()), profile)} ${brandTimer(ctx.turnElapsedMs)}`
+				? `${brandMark(glyph, profile)} ${brandTimer(ctx.turnElapsedMs)}`
 				: brandMark(theme.icon.omp, profile);
 		return { content: `${fgAnsi}${content}\x1b[39m`, visible: true };
 	},
@@ -321,10 +329,48 @@ const liveSegment: StatusLineSegment = {
 	},
 };
 
+export const LIVE_METER_TEMPLATE_TOKENS = ["mic", "output"] as const;
+export const DEFAULT_LIVE_METER_TEMPLATE = "Mic {mic}  Out {output}";
+
+function liveMeterPieces(ctx: SegmentContext): { text: string; color?: ThemeColor }[] | null {
+	if (!ctx.live || ctx.live.phase === "disconnected") return null;
+	const configured = ctx.options.liveMeter?.template;
+	const template = typeof configured === "string" && configured.trim() ? configured : t("status.live.meter");
+	const pieces: { text: string; color?: ThemeColor }[] = [];
+	for (const part of parseBarTemplate(template, LIVE_METER_TEMPLATE_TOKENS)) {
+		if ("text" in part) {
+			pieces.push(part);
+			continue;
+		}
+		const isMic = part.token === "mic";
+		const active = isMic && ctx.live.phase === "muted" ? 0 : (ctx.liveLevels?.[part.token] ?? 0);
+		const ascii = theme.getSymbolPreset() === "ascii";
+		if (active) {
+			pieces.push({ text: (ascii ? "#" : "▮").repeat(active), color: isMic ? "liveMeterMic" : "liveMeterOutput" });
+		}
+		if (active < 6) pieces.push({ text: (ascii ? "." : "▯").repeat(6 - active), color: "dim" });
+	}
+	return pieces;
+}
+
+const liveMeterSegment: StatusLineSegment = {
+	id: "live_meter",
+	render(ctx) {
+		const pieces = liveMeterPieces(ctx);
+		if (!pieces) return { content: "", visible: false };
+		const content = pieces.map(({ text, color }) => (color ? theme.fg(color, text) : text)).join("");
+		return { content, visible: content.length > 0 };
+	},
+	describe(ctx) {
+		const pieces = liveMeterPieces(ctx);
+		return pieces?.length ? segView(pieces.map(({ text, color }) => span(text, color))) : null;
+	},
+};
+
 /** Display name of the active model (`Claude ` prefix dropped). */
 function modelDisplayName(ctx: SegmentContext): string {
 	const state = ctx.session.state;
-	const modelName = state.model?.name || state.model?.id || "no-model";
+	const modelName = state.model?.name || state.model?.id || t("status.model.none");
 	return modelName.startsWith("Claude ") ? modelName.slice(7) : modelName;
 }
 
@@ -353,11 +399,11 @@ function modelThinkingDisplay(ctx: SegmentContext): string {
 		const resolved = ctx.session.autoResolvedThinkingLevel();
 		return resolved
 			? (theme.thinking[resolved as keyof Theme["thinking"]] ?? resolved)
-			: `${theme.thinking.autoPending} auto`;
+			: t("status.model.auto", { icon: theme.thinking.autoPending });
 	}
 	const level = state.thinkingLevel ?? ThinkingLevel.Off;
 	return level === ThinkingLevel.Off
-		? `${theme.status.disabled} off`
+		? t("status.model.off", { icon: theme.status.disabled })
 		: (theme.thinking[level as keyof Theme["thinking"]] ?? level);
 }
 
@@ -473,7 +519,7 @@ function describeGoalMode(ctx: SegmentContext, mode: { enabled: boolean; paused:
 		default:
 			break;
 	}
-	let label = "Goal";
+	let label = t("status.mode.goal");
 	if (ctx.goalStatusInFooter === true && goal) label += ` ${formatGoalBudget(goal.tokensUsed, goal.tokenBudget)}`;
 	const token = color === "accent" ? accentToken(ctx, color) : color;
 	return segView([span(label, token)], icon, toneOf(color));
@@ -506,7 +552,7 @@ function renderGoalMode(ctx: SegmentContext, mode: { enabled: boolean; paused: b
 			break;
 	}
 
-	const parts: string[] = [withIcon(icon, "Goal")];
+	const parts: string[] = [withIcon(icon, t("status.mode.goal"))];
 	const showBudget = ctx.goalStatusInFooter === true;
 	if (showBudget && goal) {
 		parts.push(formatGoalBudget(goal.tokensUsed, goal.tokenBudget));
@@ -528,19 +574,19 @@ function formatLoopLimit(
 	const hours = Math.floor(totalSeconds / 3_600);
 	const minutes = Math.floor((totalSeconds % 3_600) / 60);
 	const seconds = totalSeconds % 60;
-	if (hours > 0) return `${hours}h${minutes > 0 ? `${minutes}m` : ""} left`;
-	if (minutes > 0) return `${minutes}m${seconds > 0 ? `${seconds}s` : ""} left`;
-	return `${seconds}s left`;
+	if (hours > 0) return t("status.duration.left", { time: `${hours}h${minutes > 0 ? `${minutes}m` : ""}` });
+	if (minutes > 0) return t("status.duration.left", { time: `${minutes}m${seconds > 0 ? `${seconds}s` : ""}` });
+	return t("status.duration.left", { time: `${seconds}s` });
 }
 
 const modeSegment: StatusLineSegment = {
 	id: "mode",
 	render(ctx) {
-		const pauseSuffix = theme.icon.pause ? ` ${theme.icon.pause}` : " (paused)";
+		const pauseSuffix = theme.icon.pause ? ` ${theme.icon.pause}` : t("status.mode.pause_suffix");
 
 		const plan = ctx.planMode;
 		if (plan && (plan.enabled || plan.paused)) {
-			const label = plan.paused ? `Plan${pauseSuffix}` : "Plan";
+			const label = plan.paused ? t("status.mode.plan_suffix", { suffix: pauseSuffix }) : t("status.mode.plan");
 			const content = withIcon(theme.icon.plan, label);
 			return {
 				content: plan.paused ? theme.fg("warning", content) : accentFg(ctx, "accent", content),
@@ -569,8 +615,7 @@ const modeSegment: StatusLineSegment = {
 		if (loop) {
 			const icon = loop.state === "paused" ? theme.icon.pause || theme.icon.loop : theme.icon.loop;
 			const color: ThemeColor = loop.state === "paused" ? "warning" : "customMessageLabel";
-			const stateLabel = loop.state === "waiting" ? "next prompt repeats" : loop.state;
-			const label = `Loop${loop.state === "waiting" ? ":" : ""} ${stateLabel}`;
+			const label = t(`status.mode.loop.${loop.state}`);
 			const parts = [withIcon(icon, label)];
 			const limit = formatLoopLimit(loop.limit, ctx.now?.getTime());
 			if (limit) parts.push(limit);
@@ -586,8 +631,8 @@ const modeSegment: StatusLineSegment = {
 		const plan = ctx.planMode;
 		if (plan && (plan.enabled || plan.paused)) {
 			return plan.paused
-				? segView([span("Plan (paused)", "warning")], "plan", "warning")
-				: segView([span("Plan", accentToken(ctx, "accent"))], "plan");
+				? segView([span(t("status.mode.plan_paused"), "warning")], "plan", "warning")
+				: segView([span(t("status.mode.plan"), accentToken(ctx, "accent"))], "plan");
 		}
 		if (ctx.prewalk?.enabled) return segView([span("Prewalk", accentToken(ctx, "accent"))], "prewalk");
 		const goal = ctx.goalMode;
@@ -596,8 +641,8 @@ const modeSegment: StatusLineSegment = {
 		const loop = ctx.loopMode;
 		if (loop) {
 			const paused = loop.state === "paused";
-			const stateLabel = loop.state === "waiting" ? "next prompt repeats" : loop.state;
-			const parts = [`Loop${loop.state === "waiting" ? ":" : ""} ${stateLabel}`];
+			const label = t(`status.mode.loop.${loop.state}`);
+			const parts = [label];
 			const limit = formatLoopLimit(loop.limit, ctx.now?.getTime());
 			if (limit) parts.push(limit);
 			if (loop.condition) parts.push(summarizeLoopCondition(loop.condition, TRUNCATE_LENGTHS.SHORT));
@@ -1005,13 +1050,13 @@ const sessionSegment: StatusLineSegment = {
 	render(ctx) {
 		const sessionManager = ctx.session.sessionManager;
 		const sessionId = sessionManager?.getSessionId?.();
-		const display = sessionId?.slice(0, 8) || "new";
+		const display = sessionId?.slice(0, 8) || t("status.session.new");
 
 		return { content: withIcon(theme.icon.session, display), visible: true };
 	},
 	describe(ctx) {
 		const sessionId = ctx.session.sessionManager?.getSessionId?.();
-		return segView([span(sessionId?.slice(0, 8) || "new")], "session");
+		return segView([span(sessionId?.slice(0, 8) || t("status.session.new"))], "session");
 	},
 };
 
@@ -1116,13 +1161,19 @@ const collabSegment: StatusLineSegment = {
 	render(ctx) {
 		if (!ctx.collab) return { content: "", visible: false };
 		const participants = `${ctx.collab.participantCount}`;
-		const label = ctx.collab.role === "host" ? `⇄ collab:${participants}` : `⇄ collab guest:${participants}`;
+		const label =
+			ctx.collab.role === "host"
+				? t("status.collab.ansi_host", { count: participants })
+				: t("status.collab.ansi_guest", { count: participants });
 		return { content: accentFg(ctx, "accent", label), visible: true };
 	},
 	describe(ctx) {
 		if (!ctx.collab) return null;
 		const participants = `${ctx.collab.participantCount}`;
-		const label = ctx.collab.role === "host" ? `collab:${participants}` : `collab guest:${participants}`;
+		const label =
+			ctx.collab.role === "host"
+				? t("status.collab.host", { count: participants })
+				: t("status.collab.guest", { count: participants });
 		return segView([span(label, accentToken(ctx, "accent"))], "collab");
 	},
 };
@@ -1131,14 +1182,14 @@ const streamSegment: StatusLineSegment = {
 	id: "stream",
 	render(ctx) {
 		const badges: string[] = [];
-		if (ctx.stream) badges.push(`● LIVE ${ctx.stream.viewers}`);
+		if (ctx.stream) badges.push(t("status.stream.ansi_live", { count: ctx.stream.viewers }));
 		if (ctx.recording) badges.push("● REC");
 		if (badges.length === 0) return { content: "", visible: false };
 		return { content: theme.fg("thinkingHigh", badges.join(" ")), visible: true };
 	},
 	describe(ctx) {
 		const badges: string[] = [];
-		if (ctx.stream) badges.push(`LIVE ${ctx.stream.viewers}`);
+		if (ctx.stream) badges.push(t("status.stream.live", { count: ctx.stream.viewers }));
 		if (ctx.recording) badges.push("REC");
 		if (badges.length === 0) return null;
 		return segView([span(badges.join(" "), "thinkingHigh")], "live", "error");
@@ -1150,12 +1201,12 @@ const streamSegment: StatusLineSegment = {
  * (`showcmd`), and the Visual selection size. Hidden entirely when `tui.vimMode` is off, so it
  * costs nothing for everyone else. `tui.vimModeDisplay` picks the mode's presentation.
  */
-const VIM_MODE_LABELS: Record<NonNullable<SegmentContext["vim"]>["mode"], string> = {
-	insert: "INSERT",
-	normal: "NORMAL",
-	visual: "VISUAL",
-	"visual-line": "V-LINE",
-	replace: "REPLACE",
+const VIM_MODE_LABEL_KEYS: Record<NonNullable<SegmentContext["vim"]>["mode"], string> = {
+	insert: "status.vim.insert",
+	normal: "status.vim.normal",
+	visual: "status.vim.visual",
+	"visual-line": "status.vim.visual-line",
+	replace: "status.vim.replace",
 };
 
 /**
@@ -1184,7 +1235,8 @@ const vimSegment: StatusLineSegment = {
 	render(ctx) {
 		const vim = ctx.vim;
 		if (!vim || vim.display === "none") return { content: "", visible: false };
-		let label = vim.display === "icon" ? theme.symbol(VIM_MODE_ICON_KEYS[vim.mode]) : VIM_MODE_LABELS[vim.mode];
+		let label =
+			vim.display === "icon" ? theme.symbol(VIM_MODE_ICON_KEYS[vim.mode]) : t(VIM_MODE_LABEL_KEYS[vim.mode]);
 		// The selection height rides along in both presentations — it is the one part of the
 		// indicator with no other on-screen source.
 		if (vim.selectedLines > 1) label += ` ${vim.selectedLines}L`;
@@ -1202,7 +1254,9 @@ const vimSegment: StatusLineSegment = {
 		if (vim.display === "icon") {
 			if (lines) spans.push(span(lines, color));
 		} else {
-			spans.push(span(lines ? `${VIM_MODE_LABELS[vim.mode]} ${lines}` : VIM_MODE_LABELS[vim.mode], color));
+			spans.push(
+				span(lines ? `${t(VIM_MODE_LABEL_KEYS[vim.mode])} ${lines}` : t(VIM_MODE_LABEL_KEYS[vim.mode]), color),
+			);
 		}
 		if (vim.pending) spans.push(span(` ${vim.pending}`, "muted"));
 		return segView(spans, vim.display === "icon" ? `vim-${vim.mode}` : undefined, toneOf(color));
@@ -1236,6 +1290,8 @@ function usageBarWindowLabel(windowId: string): string {
 /** Shared label for a quota widget in both the bar and its configurator. */
 export function usageBarLabel(bar: UsageBarSelector): string {
 	const window = usageBarWindowLabel(bar.windowId);
+	const displayWindow =
+		window === "wk" || window === "day" || window === "mo" ? t(`status.usage.period.${window}`) : window;
 	const tier = bar.tier?.trim().toLowerCase();
 	const provider =
 		bar.provider === "anthropic"
@@ -1244,7 +1300,7 @@ export function usageBarLabel(bar: UsageBarSelector): string {
 				? "OA"
 				: truncateToWidth(sanitizeStatusText(bar.provider), TRUNCATE_LENGTHS.SHORT);
 	const tierLabel = tier ? sanitizeStatusText(tier[0]!.toUpperCase() + tier.slice(1)) : undefined;
-	return tierLabel ? (window === "wk" ? tierLabel : `${tierLabel} ${window}`) : `${provider} ${window}`;
+	return tierLabel ? (window === "wk" ? tierLabel : `${tierLabel} ${displayWindow}`) : `${provider} ${displayWindow}`;
 }
 
 function usageBarContent(
@@ -1269,14 +1325,15 @@ function usageBarContent(
 			)
 				continue;
 			const fraction = resolveUsedFraction(limit);
-			if (fraction === undefined || !Number.isFinite(fraction)) return { label, value: "n/a", color: "dim" };
+			if (fraction === undefined || !Number.isFinite(fraction))
+				return { label, value: t("status.usage.unavailable"), color: "dim" };
 			const percent = Math.round(fraction * 100);
 			const elapsed = Math.max(0, (ctx.now?.getTime() ?? Date.now()) - report.fetchedAt);
-			const age = elapsed < 60_000 ? "now" : formatDuration(Math.floor(elapsed / 60_000) * 60_000);
+			const age = elapsed < 60_000 ? t("status.usage.now") : formatDuration(Math.floor(elapsed / 60_000) * 60_000);
 			return { label, value: `${percent}%`, color: pickUsageColor(percent), age };
 		}
 	}
-	return { label, value: "n/a", color: "dim" };
+	return { label, value: t("status.usage.unavailable"), color: "dim" };
 }
 
 /** Placeholders a usage-bar template may contain; all other text renders literally. */
@@ -1297,10 +1354,6 @@ export type UsageBarTemplatePart = { readonly text: string } | { readonly token:
 const usageBarTemplateCache = new Map<string, readonly UsageBarTemplatePart[]>();
 const USAGE_BAR_TEMPLATE_CACHE_LIMIT = 64;
 
-function isUsageBarTemplateToken(name: string): name is UsageBarTemplateToken {
-	return USAGE_BAR_TEMPLATE_TOKENS.some(token => token === name);
-}
-
 /**
  * Split a usage-bar template into literal text and `{label}`/`{percent}`/`{age}`
  * placeholders. `{{` and `}}` produce literal braces; unknown or unclosed
@@ -1308,11 +1361,9 @@ function isUsageBarTemplateToken(name: string): name is UsageBarTemplateToken {
  * sequences are stripped before width limiting, so a cut cannot expose part
  * of one; literal spacing inside the template is kept.
  */
-export function parseUsageBarTemplate(template: string): readonly UsageBarTemplatePart[] {
-	const cached = usageBarTemplateCache.get(template);
-	if (cached) return cached;
+function parseBarTemplate<Token extends string>(template: string, tokens: readonly Token[]) {
 	const source = limitUsageBarTemplate(template);
-	const parts: UsageBarTemplatePart[] = [];
+	const parts: ({ text: string } | { token: Token })[] = [];
 	let text = "";
 	for (let index = 0; index < source.length; index++) {
 		const char = source[index]!;
@@ -1324,10 +1375,11 @@ export function parseUsageBarTemplate(template: string): readonly UsageBarTempla
 		if (char === "{") {
 			const end = source.indexOf("}", index + 1);
 			const name = end > index ? source.slice(index + 1, end) : "";
-			if (isUsageBarTemplateToken(name)) {
+			const token = tokens.find(candidate => candidate === name);
+			if (token !== undefined) {
 				if (text) parts.push({ text });
 				text = "";
-				parts.push({ token: name });
+				parts.push({ token });
 				index = end;
 				continue;
 			}
@@ -1338,6 +1390,13 @@ export function parseUsageBarTemplate(template: string): readonly UsageBarTempla
 		text += char;
 	}
 	if (text) parts.push({ text });
+	return parts;
+}
+
+export function parseUsageBarTemplate(template: string): readonly UsageBarTemplatePart[] {
+	const cached = usageBarTemplateCache.get(template);
+	if (cached) return cached;
+	const parts = parseBarTemplate(template, USAGE_BAR_TEMPLATE_TOKENS);
 	// Editing must not retain every historical template for the session's lifetime.
 	if (usageBarTemplateCache.size >= USAGE_BAR_TEMPLATE_CACHE_LIMIT) usageBarTemplateCache.clear();
 	usageBarTemplateCache.set(template, parts);
@@ -1551,6 +1610,58 @@ const usageSegment: StatusLineSegment = {
 	},
 };
 
+/** Placeholders an `irc_unread*` template may contain; all other text renders literally. */
+export const IRC_UNREAD_TEMPLATE_TOKENS = ["n", "k1", "k2", "hex"] as const;
+export type IrcUnreadTemplateToken = (typeof IRC_UNREAD_TEMPLATE_TOKENS)[number];
+export const DEFAULT_IRC_UNREAD_TEMPLATES: Record<IrcUnreadSegmentId, string> = {
+	irc_unread: "{n}",
+	irc_unread_k: "{k1}k",
+	irc_unread_hex: "0x{hex}",
+};
+
+/** One number form: decimal, thousands rounded to one or two decimals, or uppercase hexadecimal. */
+export function formatIrcUnread(count: number, form: IrcUnreadTemplateToken): string {
+	switch (form) {
+		case "n":
+			return `${count}`;
+		case "k1":
+			return (Math.round(count / 100) / 10).toFixed(1);
+		case "k2":
+			return (Math.round(count / 10) / 100).toFixed(2);
+		case "hex":
+			return count.toString(16).toUpperCase();
+	}
+}
+
+/** The segment's text and colour; null while nothing is unviewed. */
+function ircUnreadPiece(id: IrcUnreadSegmentId, ctx: SegmentContext): { text: string; color: ThemeColor } | null {
+	const status = ctx.ircUnread;
+	if (!status || status.count <= 0) return null;
+	// `statusLine.segmentOptions` is a free-form record; anything but non-blank text falls back to the default.
+	const configured: unknown = ctx.options.ircUnread?.templates?.[id];
+	const template = typeof configured === "string" && configured.trim() ? configured : DEFAULT_IRC_UNREAD_TEMPLATES[id];
+	let text = "";
+	for (const part of parseBarTemplate(template, IRC_UNREAD_TEMPLATE_TOKENS)) {
+		text += "text" in part ? part.text : formatIrcUnread(status.count, part.token);
+	}
+	// The IRC client's own unread colour, until the client is opened.
+	return text ? { text, color: status.fresh ? "accent" : "muted" } : null;
+}
+
+function ircUnreadSegment(id: IrcUnreadSegmentId): StatusLineSegment {
+	return {
+		id,
+		render(ctx) {
+			const piece = ircUnreadPiece(id, ctx);
+			return piece ? { content: theme.fg(piece.color, piece.text), visible: true } : { content: "", visible: false };
+		},
+		describe(ctx) {
+			const piece = ircUnreadPiece(id, ctx);
+			return piece ? segView([span(piece.text, piece.color)]) : null;
+		},
+	};
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Segment Registry
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1560,6 +1671,7 @@ export const SEGMENTS: Record<BuiltinStatusLineSegmentId, StatusLineSegment> = {
 	status: statusSegment,
 	model: modelSegment,
 	live: liveSegment,
+	live_meter: liveMeterSegment,
 	mode: modeSegment,
 	path: pathSegment,
 	git: gitSegment,
@@ -1592,6 +1704,9 @@ export const SEGMENTS: Record<BuiltinStatusLineSegmentId, StatusLineSegment> = {
 	collab: collabSegment,
 	stream: streamSegment,
 	vim: vimSegment,
+	irc_unread: ircUnreadSegment("irc_unread"),
+	irc_unread_k: ircUnreadSegment("irc_unread_k"),
+	irc_unread_hex: ircUnreadSegment("irc_unread_hex"),
 };
 
 export function renderSegment(id: StatusLineSegmentId, ctx: SegmentContext): RenderedSegment {

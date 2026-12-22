@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { setModelIdPrefixSource, setShortModelSlugsEnabled } from "@oh-my-pi/pi-tui/render/model-slug";
 
 import { cfgDisplayPinnedAgents, cfgDisplaySubagentLivePreview } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgTaskShowResolvedModelBadge } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -149,6 +150,36 @@ describe("subagent HUD lines", () => {
 			const withoutAdvisor = render([session]);
 			expect(withoutAdvisor).toContain("openai/gpt-5 BadgeWorker");
 			expect(withoutAdvisor).not.toContain(theme.icon.advisor);
+		});
+
+		it("shortens the model with display.shortModelSlugs and keeps the provider on rows that would read the same", () => {
+			const prefixes: Record<string, string> = { anthropic: "claude-", "openai-codex": "gpt-" };
+			const worker = (id: string, model: string) =>
+				makeSession({
+					id,
+					description: "Inspect rendering",
+					progress: makeProgress({ id, resolvedModelIdentity: model, resolvedThinkingLevel: ThinkingLevel.High }),
+				});
+			const sessions = [
+				worker("Fable", "anthropic/claude-fable-5-2"),
+				worker("Astra", "openai-codex/gpt-6.2-astra"),
+			];
+			setModelIdPrefixSource(provider => prefixes[provider] ?? "");
+			try {
+				const full = render(sessions);
+				expect(full).toContain(" anthropic/claude-fable-5-2 Fable");
+				setShortModelSlugsEnabled(true);
+				const short = render(sessions);
+				expect(short).toContain(`${theme.thinking.high.split(" ")[0]} fable-5-2 Fable`);
+				expect(short).toContain(" 6.2-astra Astra");
+				const clash = render([...sessions, worker("Mirror", "mirror/fable-5-2")]);
+				expect(clash).toContain(" anthropic/fable-5-2 Fable");
+				expect(clash).toContain(" mirror/fable-5-2 Mirror");
+				expect(clash).toContain(" 6.2-astra Astra");
+			} finally {
+				setShortModelSlugsEnabled(false);
+				setModelIdPrefixSource(undefined);
+			}
 		});
 
 		it("keeps metadata hidden when disabled or settings have not initialized", () => {

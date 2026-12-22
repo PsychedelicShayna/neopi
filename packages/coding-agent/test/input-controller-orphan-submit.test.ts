@@ -280,4 +280,93 @@ describe("InputController orphaned submit", () => {
 		expect(ctx.editor.pendingImages).toEqual([image]);
 		expect(ctx.editor.pendingImageLinks).toEqual([undefined]);
 	});
+
+	describe("during a live call", () => {
+		function liveContext() {
+			const created = createContext();
+			let next = 0;
+			const reserveEntryId = vi.fn(() => `live-${++next}`);
+			const releaseEntryId = vi.fn();
+			Object.assign(created.ctx, {
+				liveCallActive: true,
+				sessionManager: { getSessionName: () => "named-session", reserveEntryId, releaseEntryId },
+			});
+			return { ...created, reserveEntryId, releaseEntryId };
+		}
+
+		it("prompts under the entry id it shared with the voice agent", async () => {
+			const { ctx, editor, spies, releaseEntryId } = liveContext();
+			spies.prompt.mockImplementationOnce((async (_text: string, options: { onPromptAdmitted?: () => void }) => {
+				options.onPromptAdmitted?.();
+				return true;
+			}) as never);
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
+
+			await editor.onSubmit?.("answer me aloud");
+
+			expect(ctx.shareLiveSubmit).toHaveBeenCalledWith("live-1");
+			expect(spies.prompt).toHaveBeenCalledWith("answer me aloud", expect.objectContaining({ entryId: "live-1" }));
+			expect(releaseEntryId).not.toHaveBeenCalledWith("live-1");
+		});
+
+		it("releases the shared id when dispatch rejects before admission", async () => {
+			const { ctx, editor, spies, releaseEntryId } = liveContext();
+			spies.prompt.mockImplementationOnce(async () => {
+				throw new Error("queue exploded");
+			});
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
+
+			await editor.onSubmit?.("doomed live message");
+
+			expect(ctx.shareLiveSubmit).toHaveBeenCalledWith("live-1");
+			expect(releaseEntryId).toHaveBeenCalledWith("live-1");
+		});
+
+		it("reserves and shares one id per queue shorthand message", async () => {
+			const { ctx, editor, reserveEntryId } = liveContext();
+			const followUp = vi.fn(async (_text: string, _images: unknown, options: { onPromptQueued?: () => void }) => {
+				options.onPromptQueued?.();
+			});
+			Object.assign(ctx.session, { isStreaming: true, followUp });
+			Object.assign(ctx, {
+				releaseStaleYieldCompaction: vi.fn(),
+				showStatus: vi.fn(),
+				showWarning: vi.fn(),
+				yieldCompaction: undefined,
+			});
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
+
+			await editor.onSubmit?.("=>\n1. first\n2. second");
+
+			expect(reserveEntryId).toHaveBeenCalledTimes(2);
+			expect(ctx.shareLiveSubmit).toHaveBeenNthCalledWith(1, "live-1");
+			expect(ctx.shareLiveSubmit).toHaveBeenNthCalledWith(2, "live-2");
+			expect(followUp).toHaveBeenNthCalledWith(
+				1,
+				"first",
+				undefined,
+				expect.objectContaining({ entryId: "live-1" }),
+			);
+			expect(followUp).toHaveBeenNthCalledWith(
+				2,
+				"second",
+				undefined,
+				expect.objectContaining({ entryId: "live-2" }),
+			);
+		});
+	});
+
+	it("reserves no entry id outside a live call", async () => {
+		const { ctx, editor, spies } = createContext();
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+
+		await editor.onSubmit?.("ordinary message");
+
+		expect(ctx.shareLiveSubmit).not.toHaveBeenCalled();
+		expect(spies.prompt).toHaveBeenCalledWith("ordinary message", { streamingBehavior: "steer", images: undefined });
+	});
 });

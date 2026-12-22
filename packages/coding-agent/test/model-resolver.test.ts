@@ -2725,6 +2725,40 @@ describe("provider routing selector (@upstream)", () => {
 		).toBeUndefined();
 	});
 
+	test("declared @revision lookups stay provider-scoped on one shared catalog", () => {
+		const row = (id: string, provider: string, name = id, providerType?: string): Model<Api> =>
+			buildModel({
+				id,
+				name,
+				api: "anthropic-messages",
+				provider,
+				...(providerType ? { providerType } : {}),
+				baseUrl: "https://us-aiplatform.googleapis.com",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+				contextWindow: 200000,
+				maxTokens: 32000,
+			});
+		const catalog = [
+			row("claude-opus-4-8@default", "custom"),
+			row("Claude-Opus-4-8@Default", "google-vertex", "first"),
+			row("claude-opus-4-8@default", "google-vertex", "second"),
+			row("claude-sonnet-4-6@default", "google-vertex"),
+			row("claude-opus-4-8@default", "vertex-proxy", "proxied", "google-vertex"),
+		];
+		// A miss for one provider must not populate or shadow another provider's lookup.
+		expect(resolveProviderModelReference("custom", "claude-opus-4-8", catalog)).toBeUndefined();
+		expect(resolveProviderModelReference("google-vertex", "CLAUDE-OPUS-4-8", catalog)?.name).toBe("first");
+		expect(resolveProviderModelReference("Google-Vertex", "claude-sonnet-4-6", catalog)?.id).toBe(
+			"claude-sonnet-4-6@default",
+		);
+		expect(resolveProviderModelReference("custom", "claude-opus-4-8", catalog)).toBeUndefined();
+		expect(resolveProviderModelReference("google-vertex", "claude-haiku-4-5", catalog)).toBeUndefined();
+		// The policy provider is `providerType ?? provider`: a proxy on the Vertex backend keeps the suffix.
+		expect(resolveProviderModelReference("vertex-proxy", "claude-opus-4-8", catalog)?.name).toBe("proxied");
+	});
+
 	test("a selector naming a catalog provider missing from the pool never matches another provider's raw ids", () => {
 		const openRouterGemini = buildModel({
 			id: "google/gemini-openrouter-only",

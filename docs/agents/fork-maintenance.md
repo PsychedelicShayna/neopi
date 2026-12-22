@@ -16,7 +16,7 @@ Examples in this fork:
 
 ## Integrating an upstream release
 
-Pin the source fork commit, upstream release commit, and relevant open PR heads before resolving conflicts. Use a separate worktree for integration when the active checkout contains unrelated work or an open feature branch. Preserve a recovery ref.
+Pin the source fork commit, upstream release commit, and relevant open PR heads before resolving conflicts. Follow the [topic checkout policy](policy.md#branches-and-topic-checkouts) for integration. Preserve a recovery ref.
 
 Review upstream changes to every fork integration point, including files Git merged automatically. For each fork behavior, determine whether upstream preserves it, replaces it fully, overlaps it partly, or conflicts with it. A clean textual merge is not evidence of behavioral compatibility.
 

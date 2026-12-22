@@ -238,6 +238,27 @@ describe("model fact editor", () => {
 		expect(saved[0]!.sources).toEqual(["extension-only", "public-source"]);
 	});
 
+	test("slash neither activates the highlighted Model Facts row nor saves it", async () => {
+		const saved: ModelFactConfig[] = [];
+		const editor = create({
+			onSave: value => {
+				saved.push(value);
+			},
+		});
+		editor.handleInput("/");
+		expect(text(editor)).toContain("Fallback facts: enabled");
+
+		editor.handleInput("G");
+		expect(text(editor)).toContain("> Save model facts");
+		editor.handleInput("/");
+		expect(saved).toEqual([]);
+		expect(text(editor)).not.toContain("Enter or / edit");
+
+		editor.handleInput("\r");
+		await Promise.resolve();
+		expect(saved.map(value => value.enabled)).toEqual([true]);
+	});
+
 	test("Escape leaves text editing first, then closes without persisting drafts", () => {
 		let saves = 0;
 		let closes = 0;

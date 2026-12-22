@@ -34,8 +34,19 @@ export async function readResetMarker(lockPath: string): Promise<ResetMarker> {
 		if (!isEnoent(error)) throw error;
 		text = "";
 	}
-	const [state, timestamp] = text.split(":");
-	return { state, atMs: Number(timestamp) };
+	const [state, timestamp, extra] = text.split(":");
+	return { state: extra !== undefined ? "invalid" : state, atMs: Number(timestamp) };
+}
+
+/** Publish one complete marker; another holder sees the old or the new state after a crash. */
+async function writeResetMarker(lockPath: string, value: string): Promise<void> {
+	const temporary = `${lockPath}.${crypto.randomUUID()}.tmp`;
+	try {
+		await fs.writeFile(temporary, value, { flag: "wx", mode: 0o600 });
+		await fs.rename(temporary, lockPath);
+	} finally {
+		await fs.rm(temporary, { force: true });
+	}
 }
 
 /**
@@ -46,26 +57,35 @@ export async function withResetFence<T>(
 	lockPath: string,
 	onRecent: (marker: ResetMarker) => Promise<T>,
 	spend: (redeem: MarkedRedeem) => Promise<T>,
+	options?: { signal: AbortSignal; strictMarker: boolean },
 ): Promise<T> {
 	await fs.mkdir(path.dirname(lockPath), { recursive: true });
 	return withFileLock(
 		lockPath,
 		async () => {
 			const marker = await readResetMarker(lockPath);
+			if (
+				options?.strictMarker &&
+				(marker.state !== "" || !Number.isNaN(marker.atMs)) &&
+				((marker.state !== "pending" && marker.state !== "reset") ||
+					!Number.isFinite(marker.atMs) ||
+					marker.atMs <= 0)
+			)
+				return onRecent(marker);
 			if (Date.now() - marker.atMs < ATTEMPT_COOLDOWN_MS) return onRecent(marker);
 			return spend(async redeem => {
 				const attemptedAt = Date.now();
-				await Bun.write(lockPath, `pending:${attemptedAt}`);
+				await writeResetMarker(lockPath, `pending:${attemptedAt}`);
 				const outcome = await redeem();
 				if (outcome.code === "reset") {
-					await Bun.write(lockPath, `reset:${attemptedAt}`);
+					await writeResetMarker(lockPath, `reset:${attemptedAt}`);
 				} else if (outcome.code === "no_credit" || outcome.code === "nothing_to_reset") {
-					await Bun.write(lockPath, "");
+					await writeResetMarker(lockPath, "");
 				}
 				return { outcome, attemptedAt };
 			});
 		},
-		{ retries: 300, retryDelayMs: 100 },
+		{ retries: 300, retryDelayMs: 100, signal: options?.signal },
 	);
 }
 

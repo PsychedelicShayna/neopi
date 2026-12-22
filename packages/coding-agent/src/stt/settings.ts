@@ -73,7 +73,7 @@ export const cfgWakeSpeechSensitivity = register({
 		group: "Speech",
 		label: "Wake request speech sensitivity",
 		description:
-			"After the chirp, High keeps quieter speech from counting as silence, but background noise may delay submission. Low rejects more noise. Normal preserves the existing threshold. Does not change wake-word detection or manual dictation.",
+			"High catches softer speech after wake-up but noise can delay sending. Low rejects more noise. Does not affect the wake word or manual dictation.",
 		options: [
 			{ value: "low", label: "Low (less sensitive)" },
 			{ value: "normal", label: "Normal (default)" },
@@ -168,7 +168,7 @@ export const cfgWakePlaybackTailMs = register({
 		group: "Speech",
 		label: "Wake playback echo tail",
 		description:
-			"With wake suppression enabled, ignore microphone audio for this many milliseconds after assistant speech. Clamped to 0–3000. The readiness chirp has no tail delay.",
+			"Ignore wake audio for this many milliseconds after event sounds. Also applies after assistant speech when speech suppression is on.",
 		options: [
 			{ value: "150", label: "150 ms" },
 			{ value: "300", label: "300 ms" },

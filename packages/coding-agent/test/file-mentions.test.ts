@@ -37,6 +37,17 @@ async function createTempDir(): Promise<string> {
 	return dir;
 }
 
+describe("extractFileMentions agent exclusion", () => {
+	test("skips a recognized unquoted agent token but keeps the same name quoted", () => {
+		expect(extractFileMentions('@Scout see @"Scout" and @notes.md', ["Scout"])).toEqual(["Scout", "notes.md"]);
+		expect(extractFileMentions("@Scout, hi", ["Scout"])).toEqual([]);
+		// Only the occurrence that is itself an agent mention is excluded; a
+		// parenthesized same-name token is a file reference and stays.
+		expect(extractFileMentions("@Scout see (@Scout)", ["Scout"])).toEqual(["Scout"]);
+		expect(extractFileMentions("tell @Scout", ["Scout"])).toEqual([]);
+	});
+});
+
 describe("generateFileMentionMessages path resolution", () => {
 	test("auto-reads an exact file path", async () => {
 		const cwd = await createTempDir();

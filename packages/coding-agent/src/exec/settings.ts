@@ -13,6 +13,18 @@ export interface BashInterceptorRule {
 	allowSubcommands?: string[];
 }
 
+export type BashPatternApproval = "allow" | "deny" | "prompt";
+
+/** One bash approval pattern rule (`bash.patterns`). */
+export interface BashApprovalPatternRule {
+	match: string;
+	approval: BashPatternApproval;
+	/** Leading env assignment names this `allow` rule strips before matching. */
+	env?: string[];
+}
+
+const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
+
 const EMPTY_STRING_ARRAY: string[] = [];
 export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 	{
@@ -123,7 +135,7 @@ export const cfgBashAllowCompoundCommands = register({
 		group: "Bash",
 		label: "Allow Compound Commands",
 		description:
-			"Evaluate literal && chains per command; unmatched commands use normal bash approval policy and mode",
+			"For literal POSIX && chains, matching allow rules on every command can auto-approve the chain. Otherwise normal approval applies. Deny, prompt and safety checks still apply.",
 	},
 });
 
@@ -149,20 +161,35 @@ export const cfgBashGitGuard = register({
 		group: "Bash",
 		label: "Git Guard",
 		description:
-			"Refuse git commands that discard or move shared work in a repository's main checkout: stash, reset --hard or to another commit, and checkout/switch/restore outside a merge or rebase conflict. In a linked worktree they run, saving uncommitted changes they discard first",
+			"Git builtin only. Guard switch, checkout, restore, reset and stash in shared copies, except targeted conflict restores. Private copies save edits before guarded discards or refuse.",
 	},
 });
 
 export const cfgBashPatterns = register({
 	id: "bash.patterns",
 	type: "array",
-	default: [],
+	default: EMPTY_BASH_PATTERNS,
+	pathScoped: { valuesKey: "patterns", itemType: "object" },
+	merge: "prepend",
 	ui: {
 		tab: "shell",
 		group: "Bash",
 		label: "Bash Approval Patterns",
 		description:
-			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
+			"Set ordered rules with match patterns (* wildcard) and an approval of allow, prompt, or deny. Project rules can’t override the operator’s deny or prompt rules.",
+	},
+});
+
+export const cfgBashAllowedEnvVars = register({
+	id: "bash.allowedEnvVars",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash Allowed Environment Variables",
+		description:
+			"Ignore leading literal assignments with these exact names when matching allow rules. Values aren’t checked; exclude variables that change execution or executable lookup.",
 	},
 });
 
@@ -183,6 +210,8 @@ export const cfgBashInterceptorPatterns = register({
 	id: "bashInterceptor.patterns",
 	type: "array",
 	default: DEFAULT_BASH_INTERCEPTOR_RULES,
+	pathScoped: { valuesKey: "patterns", itemType: "object" },
+	merge: "prepend",
 });
 
 export const cfgBashDirenv = register({
@@ -195,7 +224,7 @@ export const cfgBashDirenv = register({
 		group: "Bash",
 		label: "direnv Auto-Load",
 		description:
-			"Auto-load a repo's direnv/devenv `.envrc` into the bash session so devenv tools and env vars are present without manual `direnv exec`. Honors direnv's allow list: an `.envrc` you haven't `direnv allow`ed is never executed",
+			"Load shell variables from the nearest .envrc if direnv trusts it, including paths on your direnv whitelist. NeoPi doesn’t approve files itself.",
 	},
 });
 
@@ -208,7 +237,7 @@ export const cfgBashDirenvLoadTimeoutMs = register({
 		group: "Bash",
 		label: "direnv Load Timeout (ms)",
 		description:
-			"Max wait for the first `direnv export` (a cold devenv shell can be slow); on timeout the session runs without the direnv env",
+			"Limit each direnv invocation in milliseconds. A shorter command timeout caps it; if direnv times out, the command continues without that load.",
 	},
 });
 

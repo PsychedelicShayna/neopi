@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
+import { streamGoogleGeminiCli as streamCliWithWatchdog } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as geminiHeaders from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 
@@ -317,6 +320,54 @@ describe("Google empty-response retry (Cloud Code Assist path)", () => {
 		expect(result.stopReason).toBe("stop");
 		expect(textOf(result)).toBe("Done.");
 		void events;
+	});
+
+	it.each(["retry backoff", "retry header wait"] as const)("retains the empty STOP usage during %s", async phase => {
+		const controller = new AbortController();
+		const backoff = Promise.withResolvers<void>();
+		const releaseBackoff = Promise.withResolvers<void>();
+		const retryRequested = Promise.withResolvers<void>();
+		const releaseHeaders = Promise.withResolvers<Response>();
+		const timestamp = 1_750_000_000_000;
+		const now = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+		vi.spyOn(scheduler, "wait").mockImplementation(() => {
+			backoff.resolve();
+			return releaseBackoff.promise;
+		});
+		let calls = 0;
+		const stream = streamCliWithWatchdog(cliModel, context, {
+			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+			fetch: async () => {
+				if (++calls === 1) {
+					now.mockReturnValue(timestamp + 500);
+					return withResponseUrl(sse(ccaChunk("")), cliModel.baseUrl);
+				}
+				retryRequested.resolve();
+				return releaseHeaders.promise;
+			},
+			signal: controller.signal,
+		});
+		const deadline = AbortSignal.timeout(2_000);
+		try {
+			await raceWithSignal(backoff.promise, deadline);
+			if (phase === "retry header wait") {
+				releaseBackoff.resolve();
+				await raceWithSignal(retryRequested.promise, deadline);
+			}
+			now.mockReturnValue(timestamp + 1000);
+			controller.abort();
+			const result = await raceWithSignal(stream.result(), deadline);
+			expect(calls).toBe(phase === "retry header wait" ? 2 : 1);
+			expect(result).toMatchObject({
+				stopReason: "aborted",
+				timestamp,
+				usage: { input: 10, output: 0, totalTokens: 15 },
+			});
+		} finally {
+			controller.abort();
+			releaseBackoff.resolve();
+			releaseHeaders.resolve(new Response(null, { status: 499 }));
+		}
 	});
 
 	it("classifies a MALFORMED_RESPONSE finish as transient, as on the public path", async () => {

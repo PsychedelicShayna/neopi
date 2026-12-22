@@ -1,94 +1,146 @@
-/**
- * Live personas: named instruction sets for the live voice model.
- *
- * Shares the NeoPi persona conventions: schema-v1 JSON state in the agent dir
- * written atomically through {@link JsonStateStore}, a named-persona record,
- * and loud errors on invalid mutations. The "default" persona is the bundled prompts/live-instructions.md
- * template: it is never stored, cannot be edited, deleted, or replaced (clone
- * it instead), and is what the resolver falls back to whenever the store is
- * missing, corrupt, or the selection dangles.
- *
- * Integration seam: {@link resolveLiveInstructions} returns the active
- * persona's raw instruction text with {{firstName}}/{{username}} template
- * variables intact, so the live controller can pass it through `prompt.render`
- * exactly as it renders the bundled template today.
- */
-import * as nodePath from "node:path";
-import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
+/** Live voice definitions and selection are independent settings, each scoped to the caller. */
+import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
-import { isRecord, JsonStateStore } from "../neopi/json-state";
-import { normalizeLiveIngestSettings, type LiveIngestPersonaSettings } from "./ingest-settings";
+import type { Settings, SettingsScope } from "../config/settings";
+import { codexLiveIngest, type LiveIngestPersonaSettings, normalizeLiveIngestSettings } from "./ingest-settings";
+import codexInstructionsTemplate from "./prompts/codex-backend.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
+import { DEFAULT_LIVE_MODEL } from "./protocol";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "./settings";
 
-/** Reserved name of the immutable bundled persona. */
 export const DEFAULT_LIVE_PERSONA = "default";
-
-/** Bundled default instruction template (raw, template variables intact). */
+export const CODEX_LIVE_PERSONA = "Codex";
 export const defaultLiveInstructions: string = liveInstructionsTemplate;
+const codexDefaults: LivePersonaDefinition = {
+	instructions: codexInstructionsTemplate.trimEnd(),
+	model: DEFAULT_LIVE_MODEL,
+	voice: "maple",
+};
 
 export interface LivePersonaDefinition {
 	/** Raw live-model instructions; may reference {{firstName}}/{{username}} for prompt.render. */
 	instructions: string;
 	ingest?: LiveIngestPersonaSettings;
+	model?: string;
+	voice?: string;
 }
 
-export interface LivePersonaState {
-	schemaVersion: 1;
-	/** Custom personas by name; the bundled "default" is never stored. */
+export type LivePersonaState = {
 	personas: Record<string, LivePersonaDefinition>;
-	/** Resolved settings for the bundled default, whose instruction text remains immutable. */
+	/** The bundled default's instruction text is immutable; only its ingest can be customized. */
 	defaultIngest?: LiveIngestPersonaSettings;
-	/** Selected persona name; absent means the bundled default. */
-	active?: string;
+	codex?: LivePersonaDefinition;
+};
+
+function assertMutable(name: string): void {
+	if (name.toLowerCase() === DEFAULT_LIVE_PERSONA)
+		throw new Error("The default live persona is immutable. Clone it instead.");
 }
 
-export const emptyLivePersonaState = (): LivePersonaState => ({ schemaVersion: 1, personas: {} });
+export function validateCustomName(name: string): void {
+	assertMutable(name);
+	if (name === CODEX_LIVE_PERSONA) throw new Error("Codex is a reserved live persona");
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(?: \((?:migrated|copy)\)(?: [0-9]+)?)*$/.test(name)) {
+		throw new Error(
+			"Live persona names allow letters, numbers, '.', '_' or '-' and generated copy/migration suffixes",
+		);
+	}
+}
 
-const isDefinition = (v: unknown): v is LivePersonaDefinition => isRecord(v) && typeof v.instructions === "string";
+function validateIngest(value: unknown, field: string): void {
+	if (value === undefined) return;
+	try {
+		normalizeLiveIngestSettings(value);
+	} catch (error) {
+		throw new Error(`${field} ${error instanceof Error ? error.message : String(error)}`);
+	}
+}
 
-export function validateLivePersonaState(v: unknown): LivePersonaState {
+function validateDefinition(value: unknown, field: string): void {
 	if (
-		!isRecord(v) ||
-		v.schemaVersion !== 1 ||
-		!isRecord(v.personas) ||
-		!Object.values(v.personas).every(isDefinition) ||
-		(v.active !== undefined && typeof v.active !== "string")
-	) {
-		throw new Error("Invalid schema-v1 neopi-live-personas.json");
+		!isRecord(value) ||
+		typeof value.instructions !== "string" ||
+		(value.model !== undefined && typeof value.model !== "string") ||
+		(value.voice !== undefined && typeof value.voice !== "string")
+	)
+		throw new Error(`Invalid live persona: ${field}`);
+	validateIngest(value.ingest, `${field}.ingest`);
+}
+
+export function validateLivePersonaState(value: unknown): LivePersonaState {
+	if (!isRecord(value) || !isRecord(value.personas)) throw new Error("Invalid live persona definitions");
+	for (const [name, definition] of Object.entries(value.personas)) {
+		validateCustomName(name);
+		validateDefinition(definition, `personas.${name}`);
 	}
-	const state = v as unknown as LivePersonaState;
-	const validateIngest = (value: unknown, field: string): void => {
-		if (value === undefined) return;
-		try {
-			normalizeLiveIngestSettings(value);
-		} catch (error) {
-			throw new Error(
-				`Invalid schema-v1 neopi-live-personas.json: ${field} ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+	if (value.codex !== undefined) validateDefinition(value.codex, "codex");
+	validateIngest(value.defaultIngest, "defaultIngest");
+	return value as LivePersonaState;
+}
+
+export function livePersonaLayer(settings: Settings, scope: SettingsScope): LivePersonaState {
+	const value = settings.readScopeValue(cfgLivePersonaDefinitions, scope);
+	return value === undefined ? { personas: {} } : validateLivePersonaState(value);
+}
+
+/** A narrower definition replaces the entire wider definition, including any optional fields. */
+export function resolveLivePersonaState(settings: Settings, through?: SettingsScope): LivePersonaState {
+	const state: LivePersonaState = { personas: {} };
+	for (const scope of SETTINGS_FILE_SCOPES) {
+		const layer = livePersonaLayer(settings, scope);
+		Object.assign(state.personas, layer.personas);
+		if (layer.codex) state.codex = layer.codex;
+		if (layer.defaultIngest) state.defaultIngest = layer.defaultIngest;
+		if (scope === through) break;
+	}
+	return state;
+}
+
+export function validatedLivePersonaName(name: string, state: LivePersonaState | undefined): string {
+	return state &&
+		(name === DEFAULT_LIVE_PERSONA || name === CODEX_LIVE_PERSONA || state.personas[name]?.instructions?.trim())
+		? name
+		: DEFAULT_LIVE_PERSONA;
+}
+
+export function resolveSelectedLivePersona(
+	settings: Settings,
+	scope?: SettingsScope,
+): { state: LivePersonaState; active: string } {
+	const state = resolveLivePersonaState(settings, scope);
+	const name = scope
+		? String(settings.resolveFileScopeValue(cfgLivePersona, scope).value)
+		: cfgLivePersona.get(settings);
+	const active = validatedLivePersonaName(name, state);
+	if (active !== name)
+		logger.warn("Selected live persona missing or empty; using the default live persona", { persona: name });
+	return { state, active };
+}
+
+function codexDefinition(state: LivePersonaState): LivePersonaDefinition {
+	const override = state.codex;
+	return {
+		instructions: override?.instructions.trim() ? override.instructions : codexDefaults.instructions,
+		model: override?.model?.trim() || codexDefaults.model,
+		voice: override?.voice?.trim() || codexDefaults.voice,
+		...(override?.ingest === undefined ? {} : { ingest: override.ingest }),
 	};
-	validateIngest(state.defaultIngest, "defaultIngest");
-	for (const [name, persona] of Object.entries(state.personas))
-		validateIngest(persona.ingest, `personas.${name}.ingest`);
-	return v as unknown as LivePersonaState;
 }
 
-/** State file beside neopi-persona.json: profile, XDG, and PI_CODING_AGENT_DIR aware. */
-export const defaultLivePersonaStatePath = (): string => nodePath.join(getAgentDir(), "neopi-live-personas.json");
-
-/** Atomic schema-v1 store for live personas; see {@link JsonStateStore}. */
-export class LivePersonaStore extends JsonStateStore<LivePersonaState> {
-	constructor(path: string | (() => string) = defaultLivePersonaStatePath) {
-		super(path, "omomp-live-personas.json", validateLivePersonaState, emptyLivePersonaState);
-	}
+function definition(state: LivePersonaState, name: string): LivePersonaDefinition {
+	if (name === DEFAULT_LIVE_PERSONA)
+		return { instructions: defaultLiveInstructions, ...(state.defaultIngest && { ingest: state.defaultIngest }) };
+	if (name === CODEX_LIVE_PERSONA) return codexDefinition(state);
+	if (!Object.hasOwn(state.personas, name)) throw new Error(`Unknown live persona: ${name}`);
+	return state.personas[name]!;
 }
 
-export interface LivePersonaItem {
+export interface LivePersonaItem extends LivePersonaDefinition {
 	name: string;
-	instructions: string;
 	active: boolean;
-	/** True only for the immutable bundled default. */
 	builtin: boolean;
+	editableBuiltin?: boolean;
 	ingest: LiveIngestPersonaSettings;
 }
 
@@ -98,208 +150,144 @@ export interface LivePersonaData {
 }
 
 export interface LivePersonaFeature {
-	data(): Promise<LivePersonaData>;
-	list(): Promise<string>;
-	show(name: string): Promise<string>;
-	status(): Promise<string>;
-	use(name: string): Promise<string>;
-	clone(source: string, name: string): Promise<string>;
-	edit(name: string, instructions: string): Promise<string>;
-	delete(name: string): Promise<string>;
-	/**
-	 * Replace every custom live persona at once (the configuration menu's save).
-	 * `active` undefined selects the bundled default.
-	 */
-	saveAll(
-		personas: Record<string, LivePersonaDefinition>,
-		active: string | undefined,
-		defaultIngest?: LiveIngestPersonaSettings,
-	): Promise<string>;
+	/** No scope: the effective roster. Scoped editor: local customs plus the two built-ins. */
+	data(scope?: SettingsScope): Promise<LivePersonaData>;
+	use(name: string, scope?: SettingsScope, beforeWrite?: () => void): Promise<string>;
+	inherit(scope: SettingsScope, beforeWrite?: () => void): Promise<string>;
+	clone(source: string, name: string, scope?: SettingsScope): Promise<string>;
+	edit(name: string, instructions: string, scope?: SettingsScope): Promise<string>;
+	delete(name: string, scope?: SettingsScope): Promise<string>;
+	/** Replace only the requested layer's definitions. Never activate a new definition. */
+	saveAll(scope: SettingsScope, state: LivePersonaState): Promise<string>;
 }
 
-const stateListeners = new Set<() => void>();
-
-export function onLivePersonaStateChanged(listener: () => void): () => void {
-	stateListeners.add(listener);
-	return () => {
-		stateListeners.delete(listener);
-	};
-}
-
-function notifyLivePersonaStateChanged(): void {
-	for (const listener of stateListeners) {
-		try {
-			listener();
-		} catch (error) {
-			logger.debug("live persona state listener failed", { error: String(error) });
+export function createLivePersonaFeature(settings: Settings): LivePersonaFeature {
+	async function persist(scope: SettingsScope, mutate: () => void): Promise<void> {
+		if (scope === "session") {
+			mutate();
+			await settings.saveSessionSettings();
+			return;
 		}
+		const receipt = await settings.persistWithReceipt(mutate);
+		if (receipt.status === "conflict")
+			throw new Error("Live persona settings changed; reopen the editor before saving");
 	}
-}
 
-const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-function validName(name: string): void {
-	if (!NAME_PATTERN.test(name)) {
-		throw new Error("Live persona name must contain only letters, numbers, '.', '_' or '-'");
-	}
-}
-
-/** The bundled default may be cloned but never edited, deleted, or shadowed. */
-function assertMutable(name: string): void {
-	if (name.toLowerCase() === DEFAULT_LIVE_PERSONA) {
-		throw new Error(
-			`Live persona '${DEFAULT_LIVE_PERSONA}' is immutable: it cannot be edited, deleted, or replaced. Clone it instead.`,
-		);
-	}
-}
-
-export function createLivePersonaFeature(store: LivePersonaStore = new LivePersonaStore()): LivePersonaFeature {
-	function instructionsOf(state: LivePersonaState, name: string): string {
-		if (name === DEFAULT_LIVE_PERSONA) return liveInstructionsTemplate;
-		const definition = state.personas[name];
-		if (!definition) throw new Error(`Unknown live persona: ${name}`);
-		return definition.instructions;
-	}
-	async function data(): Promise<LivePersonaData> {
-		const state = await store.read();
-		const active = state.active && state.personas[state.active] ? state.active : DEFAULT_LIVE_PERSONA;
-		const customs = Object.entries(state.personas)
-			.sort(([a], [b]) => a.localeCompare(b))
-			.map(([name, definition]) => ({
-				name,
-				instructions: definition.instructions,
-				active: name === active,
-				builtin: false,
-				ingest: normalizeLiveIngestSettings(definition.ingest),
-			}));
-		return {
-			active,
-			items: [
-				{
-					name: DEFAULT_LIVE_PERSONA,
-					instructions: liveInstructionsTemplate,
-					active: active === DEFAULT_LIVE_PERSONA,
-					builtin: true,
-					ingest: normalizeLiveIngestSettings(state.defaultIngest),
-				},
-				...customs,
-			],
-		};
+	async function saveAll(scope: SettingsScope, state: LivePersonaState): Promise<string> {
+		const names = Object.keys(state.personas);
+		for (const name of names) {
+			if (!state.personas[name]!.instructions.trim())
+				throw new Error(`${name}: live persona instructions are empty`);
+		}
+		if (state.codex && !state.codex.instructions.trim()) throw new Error("Codex live persona instructions are empty");
+		const value = names.length || state.codex || state.defaultIngest ? state : undefined;
+		if (!Bun.deepEquals(settings.readScopeValue(cfgLivePersonaDefinitions, scope), value)) {
+			await persist(scope, () => settings.writeScopeValue(cfgLivePersonaDefinitions, value, scope));
+		}
+		return `Saved ${names.length} live persona${names.length === 1 ? "" : "s"}.`;
 	}
 	return {
-		data,
-		async list() {
-			const d = await data();
-			return d.items.map(x => `${x.active ? "*" : "-"} ${x.name}${x.builtin ? " (built-in)" : ""}`).join("\n");
-		},
-		async show(name) {
-			return instructionsOf(await store.read(), name);
-		},
-		async status() {
-			return `Live persona: ${(await data()).active}`;
-		},
-		async use(name) {
-			const state = await store.read();
-			instructionsOf(state, name);
-			if (name === DEFAULT_LIVE_PERSONA) delete state.active;
-			else state.active = name;
-			await store.write(state);
-			notifyLivePersonaStateChanged();
-			return `Live persona '${name}' will be used for the next live session.`;
-		},
-		async clone(source, name) {
-			validName(name);
-			assertMutable(name);
-			const state = await store.read();
-			if (state.personas[name]) throw new Error(`Live persona already exists: ${name}`);
-			state.personas[name] = {
-				instructions: instructionsOf(state, source),
-				ingest:
-					source === DEFAULT_LIVE_PERSONA
-						? state.defaultIngest && normalizeLiveIngestSettings(state.defaultIngest)
-						: state.personas[source]?.ingest && normalizeLiveIngestSettings(state.personas[source]?.ingest),
+		saveAll,
+		async data(scope) {
+			const { state, active } = resolveSelectedLivePersona(settings, scope);
+			const owned = scope ? livePersonaLayer(settings, scope) : state;
+			const codex = codexDefinition(state);
+			const customs = Object.entries(owned.personas)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([name, item]) => ({
+					...item,
+					name,
+					active: name === active,
+					builtin: false,
+					ingest: normalizeLiveIngestSettings(item.ingest),
+				}));
+			return {
+				active,
+				items: [
+					{
+						name: DEFAULT_LIVE_PERSONA,
+						instructions: defaultLiveInstructions,
+						active: active === DEFAULT_LIVE_PERSONA,
+						builtin: true,
+						ingest: normalizeLiveIngestSettings(state.defaultIngest),
+					},
+					{
+						...codex,
+						name: CODEX_LIVE_PERSONA,
+						active: active === CODEX_LIVE_PERSONA,
+						builtin: true,
+						editableBuiltin: true,
+						ingest: codexLiveIngest(codex.ingest),
+					},
+					...customs,
+				],
 			};
-			await store.write(state);
-			notifyLivePersonaStateChanged();
+		},
+		async use(name, scope = "global", beforeWrite) {
+			definition(resolveLivePersonaState(settings, scope), name);
+			beforeWrite?.();
+			await persist(scope, () =>
+				settings.writeScopeValue(
+					cfgLivePersona,
+					name === DEFAULT_LIVE_PERSONA && scope === "global" ? undefined : name,
+					scope,
+				),
+			);
+			return `Live persona '${name}' selected in ${scope === "global" ? "user" : scope} scope.`;
+		},
+		async inherit(scope, beforeWrite) {
+			beforeWrite?.();
+			await persist(scope, () => settings.writeScopeValue(cfgLivePersona, undefined, scope));
+			return resolveSelectedLivePersona(settings, scope).active;
+		},
+		async clone(source, name, scope = "global") {
+			validateCustomName(name);
+			const layer = livePersonaLayer(settings, scope);
+			if (Object.hasOwn(layer.personas, name)) throw new Error(`Live persona already exists: ${name}`);
+			const item = definition(resolveLivePersonaState(settings, scope), source);
+			if (source === CODEX_LIVE_PERSONA) item.ingest = codexLiveIngest(item.ingest);
+			layer.personas[name] = item;
+			await saveAll(scope, layer);
 			return `Cloned live persona '${source}' into '${name}'.`;
 		},
-		async edit(name, instructions) {
-			validName(name);
+		async edit(name, instructions, scope = "global") {
 			assertMutable(name);
-			const state = await store.read();
-			if (!state.personas[name]) throw new Error(`Unknown live persona: ${name}`);
-			if (!instructions.trim()) throw new Error("live persona instructions are empty");
-			state.personas[name] = { ...state.personas[name], instructions };
-			await store.write(state);
-			notifyLivePersonaStateChanged();
+			const layer = livePersonaLayer(settings, scope);
+			if (name === CODEX_LIVE_PERSONA)
+				layer.codex = { ...codexDefinition(resolveLivePersonaState(settings, scope)), instructions };
+			else layer.personas[name] = { ...definition(layer, name), instructions };
+			await saveAll(scope, layer);
 			return `Updated live persona '${name}'.`;
 		},
-		async delete(name) {
+		async delete(name, scope = "global") {
+			if (name === CODEX_LIVE_PERSONA) throw new Error("Codex is a permanent live persona");
 			assertMutable(name);
-			const state = await store.read();
-			if (!state.personas[name]) throw new Error(`Unknown live persona: ${name}`);
-			delete state.personas[name];
-			if (state.active === name) delete state.active;
-			await store.write(state);
-			notifyLivePersonaStateChanged();
+			const layer = livePersonaLayer(settings, scope);
+			if (!Object.hasOwn(layer.personas, name)) throw new Error(`Unknown live persona: ${name}`);
+			delete layer.personas[name];
+			await saveAll(scope, layer);
 			return `Deleted live persona '${name}'.`;
-		},
-		async saveAll(personas, active, defaultIngest) {
-			for (const [name, definition] of Object.entries(personas)) {
-				validName(name);
-				assertMutable(name);
-				if (!definition.instructions.trim()) throw new Error(`${name}: live persona instructions are empty`);
-			}
-			const selected = active === DEFAULT_LIVE_PERSONA ? undefined : active;
-			if (selected !== undefined && !personas[selected]) throw new Error(`Unknown live persona: ${selected}`);
-			const state = await store.read();
-			state.personas = personas;
-			if (selected === undefined) delete state.active;
-			else state.active = selected;
-			if (defaultIngest === undefined) delete state.defaultIngest;
-			else state.defaultIngest = normalizeLiveIngestSettings(defaultIngest);
-			await store.write(state);
-			notifyLivePersonaStateChanged();
-			const count = Object.keys(personas).length;
-			return `Saved ${count} live persona${count === 1 ? "" : "s"} · next live session uses '${selected ?? DEFAULT_LIVE_PERSONA}'.`;
 		},
 	};
 }
 
-/**
- * Resolve the instruction template for the next live session.
- *
- * Returns the active persona's raw instruction text, or the bundled
- * live-instructions.md template when no custom persona is selected. Never
- * throws: a missing, corrupt, or dangling store degrades to the default with a
- * logged warning, so live call start cannot be broken by persona state.
- *
- * Template variables ({{firstName}}, {{username}}) are preserved verbatim for
- * the controller's existing `prompt.render(instructions, user)` call.
- */
-export async function resolveLiveInstructions(statePath?: string, cwd?: string): Promise<string> {
-	const store = new LivePersonaStore(statePath);
-	let state: LivePersonaState;
+/** Profile metadata for the next call. Only the Codex built-in bypasses the client protocol wrapper. */
+export function resolveLiveProfilePersona(
+	settings: Settings,
+): { name: string; definition: LivePersonaDefinition } | undefined {
 	try {
-		state = await store.read();
+		const { state, active } = resolveSelectedLivePersona(settings);
+		return active === DEFAULT_LIVE_PERSONA ? undefined : { name: active, definition: definition(state, active) };
 	} catch (error) {
-		logger.warn("Live persona state unreadable; using default live instructions", {
-			path: store.path,
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return resolvePromptAsset("live/live-instructions.md", liveInstructionsTemplate, { cwd }).text;
+		logger.warn("Live persona state unreadable; using default live instructions", { error: String(error) });
+		return undefined;
 	}
-	const active = state.active;
-	if (!active || active === DEFAULT_LIVE_PERSONA) {
-		return resolvePromptAsset("live/live-instructions.md", liveInstructionsTemplate, { cwd }).text;
-	}
-	const definition = state.personas[active];
-	if (!definition?.instructions.trim()) {
-		logger.warn("Active live persona missing or empty; using default live instructions", {
-			path: store.path,
-			active,
-		});
-		return resolvePromptAsset("live/live-instructions.md", liveInstructionsTemplate, { cwd }).text;
-	}
-	return definition.instructions;
+}
+
+/** Preserve template variables for the controller's prompt.render call. */
+export async function resolveLiveInstructions(settings: Settings, cwd?: string): Promise<string> {
+	return (
+		resolveLiveProfilePersona(settings)?.definition.instructions ??
+		resolvePromptAsset("live/live-instructions.md", liveInstructionsTemplate, { cwd }).text
+	);
 }

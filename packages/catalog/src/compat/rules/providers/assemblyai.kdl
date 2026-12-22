@@ -1,0 +1,50 @@
+provider "assemblyai" {
+	default-model "assemblyai-stt-3-7"
+	env "ASSEMBLYAI_API_KEY"
+	kind-apis {
+		stt "assemblyai-stt"
+		tts "assemblyai-tts"
+	}
+
+	seed api="assemblyai-stt" base-url="https://api.assemblyai.com/v2" bundle="always" {
+		model "assemblyai-stt-3-7" name="AssemblyAI-STT-3.7" {
+			reasoning #false
+			input "text"
+			// https://www.assemblyai.com/pricing (verified 2026-12-11)
+			cost input=0 output=0 cache-read=0 cache-write=0 audio-input-hour=0.21
+			limits
+			supports-tools #false
+		}
+		model "universal-2" name="Universal-2" {
+			reasoning #false
+			input "text"
+			// https://www.assemblyai.com/pricing (verified 2026-12-11)
+			cost input=0 output=0 cache-read=0 cache-write=0 audio-input-hour=0.15
+			limits
+			supports-tools #false
+		}
+		model "assemblyai-tts-1-1" name="AssemblyAI-TTS-1.1" api="assemblyai-tts" base-url="https://tts.us.assemblyai.com/v1" {
+			reasoning #false
+			input "text"
+			// https://www.assemblyai.com/products/text-to-speech (verified 2026-12-11)
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=15
+			limits
+			supports-tools #false
+		}
+		model "assemblyai-tts-1" name="AssemblyAI-TTS-1" api="assemblyai-tts" base-url="https://tts.us.assemblyai.com/v1" {
+			reasoning #false
+			input "text"
+			// https://www.assemblyai.com/pricing (verified 2026-12-11)
+			cost input=0 output=0 cache-read=0 cache-write=0 input-characters=15
+			limits
+			supports-tools #false
+		}
+	}
+
+	models "assemblyai-stt-3-7" "universal-2" {
+		kind "stt"
+	}
+	models "assemblyai-tts-1-1" "assemblyai-tts-1" {
+		kind "tts"
+	}
+}

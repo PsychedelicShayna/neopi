@@ -334,7 +334,7 @@ describe("AgentSession queued steer delivery", () => {
 		});
 		expect(session.agent.peekFollowUpQueue()[0]).toMatchObject({ attribution: "agent" });
 		expect(session.getQueuedMessages().followUp).toEqual(["spoken request"]);
-		expect(session.popLastQueuedMessage()).toEqual({ text: "spoken request", images: undefined });
+		expect(session.popLastQueuedMessage()).toMatchObject({ text: "spoken request", queue: "followUp" });
 		expect(session.popLastQueuedMessage()).toBeUndefined();
 		expect(session.clearQueue({ forInterrupt: true })).toEqual({ steering: [], followUp: [] });
 	});
@@ -436,7 +436,8 @@ describe("AgentSession queued steer delivery", () => {
 			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain("new spoken request");
 		} finally {
 			releaseOld.resolve();
-			await withTimeout(session.waitForIdle(), 2_000, "Queued request did not finish");
+			// The final answer relays on the run's terminal agent_end, which follows idle.
+			await withTimeout(session.waitForRunEnd(), 2_000, "Queued request did not finish");
 			await controller.stop();
 			unsubscribe();
 		}
@@ -635,6 +636,7 @@ describe("AgentSession queued steer delivery", () => {
 			let onLiveEvent: ((event: LiveServerEvent) => void) | undefined;
 			const speech: string[] = [];
 			const voiced: string[] = [];
+			const audible: string[] = [];
 			const controller = new LiveSessionController({
 				session,
 				delegationDelivery: () => mode,
@@ -659,7 +661,10 @@ describe("AgentSession queued steer delivery", () => {
 						async connect() {},
 						async send(message) {
 							if (message.type === "session.context.append" || message.type === "delegation.context.append") {
-								voiced.push(message.content.map(part => part.text).join(""));
+								const text = message.content.map(part => part.text).join("");
+								voiced.push(text);
+								// No channel: the voice model is told to speak it (commentary stays silent).
+								if (message.channel === undefined) audible.push(text);
 							}
 						},
 						async close() {},
@@ -670,8 +675,9 @@ describe("AgentSession queued steer delivery", () => {
 				createRecorder: () => ({ stop() {} }),
 			});
 			await controller.start();
-			controller.expectOperatorTurn();
-			const run = session.prompt("finish existing work");
+			const entryId = session.sessionManager.reserveEntryId();
+			controller.expectOperatorTurn(entryId);
+			const run = session.prompt("finish existing work", { entryId });
 			try {
 				await withTimeout(started.promise, 2_000, "Active work did not start");
 				onLiveEvent?.({ type: "turn.done", turn: { role: "user", transcript: "new spoken request" } });
@@ -700,7 +706,7 @@ describe("AgentSession queued steer delivery", () => {
 			expect(mock.calls).toHaveLength(mode === "followUp" ? 3 : 2);
 			const secondContext = JSON.stringify(mock.calls[1]?.context.messages);
 			expect(secondContext.includes("new spoken request")).toBe(mode === "steer");
-			expect(voiced.join("\n")).toContain("active run finished");
+			expect(audible.join("\n")).toContain("active run finished");
 			if (mode === "followUp") expect(voiced.join("\n")).toContain("follow-up finished");
 			if (mode === "followUp")
 				expect(JSON.stringify(mock.calls[2]?.context.messages)).toContain("new spoken request");
@@ -936,21 +942,23 @@ describe("AgentSession queued steer delivery", () => {
 	});
 
 	// Interrupt-and-send (empty Enter with a queued steer): the abort's own drain
-	// resumes the run, so its settle must not read as a stop — otherwise the UI
+	// resumes the run, so the interrupted loop only pauses it — otherwise the UI
 	// flips to idle (title, OSC 7501, loader) for one frame before the steer runs.
-	it("settles an interrupt non-terminally when a queued steer resumes the run", async () => {
+	it("pauses the run on an interrupt when a queued steer resumes it", async () => {
 		const { session } = await createSession([
 			{ content: ["slow response"], delayMs: 1_000 },
 			{ content: ["steered response"] },
 		]);
-		const settles: Array<boolean | undefined> = [];
+		const settles: string[] = [];
+		const runStates: string[] = [];
+		session.subscribeRunState(state => runStates.push(state));
 		const streaming = Promise.withResolvers<void>();
 		const steered = Promise.withResolvers<void>();
 		session.subscribe(event => {
 			if (event.type === "message_start" && event.message.role === "assistant") streaming.resolve();
-			if (event.type !== "agent_end") return;
-			settles.push(event.isTerminal);
-			if (settles.length === 2) steered.resolve();
+			if (event.type !== "agent_end" && event.type !== "agent_pause") return;
+			settles.push(event.type);
+			if (event.type === "agent_end") steered.resolve();
 		});
 
 		const run = session.prompt("hello").catch(() => {});
@@ -960,7 +968,8 @@ describe("AgentSession queued steer delivery", () => {
 		await withTimeout(steered.promise, 2_000, "queued steer never resumed the run");
 		await run;
 
-		expect(settles).toEqual([false, true]);
+		expect(settles).toEqual(["agent_pause", "agent_end"]);
+		expect(runStates).toEqual(["running", "idle"]);
 	});
 
 	// A host driving the session to a result (the subagent executor) awaits the
@@ -1133,13 +1142,13 @@ describe("AgentSession queued steer delivery", () => {
 		});
 	}
 
-	it("settles an interrupt terminally when nothing is queued to resume it", async () => {
+	it("ends the run on an interrupt when nothing is queued to resume it", async () => {
 		const { session } = await createSession([{ content: ["slow response"], delayMs: 1_000 }]);
-		const settles: Array<boolean | undefined> = [];
+		const settles: string[] = [];
 		const streaming = Promise.withResolvers<void>();
 		session.subscribe(event => {
 			if (event.type === "message_start" && event.message.role === "assistant") streaming.resolve();
-			if (event.type === "agent_end") settles.push(event.isTerminal);
+			if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
 		});
 
 		const run = session.prompt("hello").catch(() => {});
@@ -1148,7 +1157,7 @@ describe("AgentSession queued steer delivery", () => {
 		await session.waitForIdle();
 		await run;
 
-		expect(settles).toEqual([true]);
+		expect(settles).toEqual(["agent_end"]);
 	});
 
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {

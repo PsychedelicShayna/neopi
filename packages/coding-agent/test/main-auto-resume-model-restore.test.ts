@@ -358,7 +358,7 @@ describe("implicit auto-resume model restoration", () => {
 						throw new Error(`CLI exited before painting the warning (exit ${code}): ${output}`);
 					}),
 				]);
-				terminal.write("\x04");
+				terminal.write("/exit\r");
 				expect(await proc.exited).toBe(0);
 				terminal.close();
 				await closed.promise;

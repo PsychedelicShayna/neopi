@@ -120,3 +120,27 @@ describe("OpenAI Decisions judge row", () => {
 		}
 	});
 });
+
+describe("OpenAI image model discovery", () => {
+	test("keeps a GPT Image release newer than the bundle as an image model and still drops other product surfaces", async () => {
+		const fetchMock: FetchImpl = async () =>
+			Response.json({
+				data: ["gpt-5.5", "gpt-image-9", "chatgpt-image-next", "whisper-9", "text-embedding-9"].map(id => ({
+					id,
+					object: "model",
+					owned_by: "openai",
+				})),
+			});
+		const options = openaiModelManagerOptions({ apiKey: "sk-test", fetch: fetchMock });
+		const discovered = (await options.fetchDynamicModels?.()) ?? [];
+		const byId = new Map(discovered.map(spec => [spec.id, buildModel(spec)]));
+
+		// Previously the chat-id heuristic dropped every unbundled `gpt-image-*` row.
+		for (const id of ["gpt-image-9", "chatgpt-image-next"]) {
+			expect(byId.get(id)).toMatchObject({ api: "openai-responses", kind: "image" });
+		}
+		expect(byId.get("gpt-5.5")?.kind).toBeUndefined();
+		expect(byId.has("whisper-9")).toBe(false);
+		expect(byId.has("text-embedding-9")).toBe(false);
+	});
+});

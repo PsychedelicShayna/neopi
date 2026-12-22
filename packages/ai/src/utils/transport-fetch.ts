@@ -1,14 +1,33 @@
+import { getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { hasProviderTlsTrust, resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
+import { ACCOUNT_SELECTING_HEADER } from "../auth/account-headers";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
+import {
+	providerSendScope,
+	providerTransportAttemptScope,
+	providerProbeResponseScope,
+	providerWirePinScope,
+} from "./request-receipt";
 
 /** Stamped on a fetch already built by {@link transportFetch}. */
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+
+type OnTransportResponse = (response: Pick<Response, "headers" | "status" | "redirected">, capturedAt: number) => void;
+
+type TransportResponseObserver = (
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+) => OnTransportResponse | undefined;
+
+/** Request-local response tap. It cannot choose the transport or consume the body. */
+export const providerTransportResponseScope = new AsyncLocalStorage<TransportResponseObserver | undefined>();
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -46,9 +65,83 @@ export function transportFetch(
 			if (extraCa) init = withExtraCaInit(init, extraCa);
 		}
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
-		if (!isRequestDebugEnabled()) return base(input, init);
+		const pin = providerWirePinScope.getStore();
+		if (pin) {
+			const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+			const bearer = pin.bearer;
+			if (!bearer) return pin.refuse();
+			const account = model.api === "openai-codex-responses" ? getCodexAccountId(bearer) : undefined;
+			if (headers.get(OPENAI_HEADERS.ACCOUNT_ID) !== (account ?? null)) pin.refuse();
+			let credentials = 0;
+			for (const [name, value] of headers) {
+				if (!ACCOUNT_SELECTING_HEADER.test(name) || name === OPENAI_HEADERS.ACCOUNT_ID) continue;
+				const expected =
+					name === "authorization"
+						? `Bearer ${bearer}`
+						: name === "api-key" || name === "x-api-key"
+							? bearer
+							: null;
+				if (value !== expected) pin.refuse();
+				credentials++;
+			}
+			if (credentials !== 1) pin.refuse();
+			init = { ...init, credentials: "omit", redirect: "manual" };
+		}
+		const dispatch = () => {
+			const receipt = providerSendScope.getStore();
+			const post = (init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST";
+			if (post && !(init?.signal ?? (input instanceof Request ? input.signal : undefined))?.aborted) {
+				providerTransportAttemptScope.getStore()?.(
+					init?.headers ?? (input instanceof Request ? input.headers : undefined),
+				);
+			}
+			if (receipt && post) {
+				receipt.sent = true;
+				try {
+					const actual = new URL(input instanceof Request ? input.url : input);
+					const expected = new URL(model.baseUrl);
+					const prefix = expected.pathname.replace(/\/+$/, "");
+					if (
+						actual.origin !== expected.origin ||
+						(actual.pathname !== prefix && !actual.pathname.startsWith(`${prefix}/`))
+					) {
+						receipt.unattributable = true;
+					}
+				} catch {
+					receipt.unattributable = true;
+				}
+			}
+			const observeMeter = providerTransportResponseScope.getStore();
+			const observeProbe = post ? providerProbeResponseScope.getStore() : undefined;
+			let onMeterResponse: OnTransportResponse | undefined;
+			try {
+				onMeterResponse = observeMeter?.(input, init);
+			} catch {
+				// Collecting a measurement must not interfere with the dispatch.
+			}
+			const response = onMeterResponse
+				? providerTransportResponseScope.exit(() => base(input, init))
+				: base(input, init);
+			if (!onMeterResponse && !observeProbe) return response;
+			return response.then(result => {
+				observeProbe?.(result.status);
+				try {
+					onMeterResponse?.(result, Date.now());
+				} catch {
+					// Deliver the original response even if the meter fails.
+				}
+				return result;
+			});
+		};
+		if (!isRequestDebugEnabled()) return dispatch();
 		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+		const response = await dispatch();
+		// Request metadata already redacts Authorization. A gateway can echo
+		// its bearer in arbitrary response headers or stream bytes, though.
+		const authenticatedGateway =
+			model.transport === "pi-native" &&
+			new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).has("authorization");
+		return authenticatedGateway ? response : session.wrapResponse(response);
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;

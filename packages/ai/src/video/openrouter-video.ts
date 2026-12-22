@@ -108,7 +108,10 @@ function encodeRequest(model: Model<Api>, request: VideoGenerationRequest): Reco
 
 function decodeUsage(raw: unknown): Usage | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
-	const cost = "cost" in raw && typeof raw.cost === "number" && Number.isFinite(raw.cost) ? raw.cost : undefined;
+	const cost =
+		"cost" in raw && typeof raw.cost === "number" && Number.isFinite(raw.cost) && raw.cost >= 0
+			? raw.cost
+			: undefined;
 	if (cost === undefined) return undefined;
 	return {
 		input: 0,
@@ -116,6 +119,7 @@ function decodeUsage(raw: unknown): Usage | undefined {
 		cacheRead: 0,
 		cacheWrite: 0,
 		totalTokens: 0,
+		billedUsd: cost,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
 	};
 }

@@ -1,3 +1,5 @@
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
+import { formatCount } from "./localized-count";
 import type { NativeToolView, ToolRenderer, ToolRenderResult } from "./renderer";
 /**
  * Web Search TUI Rendering
@@ -11,15 +13,16 @@ import type { RenderResultOptions } from "./renderer";
 import { getMarkdownTheme, type Theme } from "../theme/theme";
 import {
 	formatAge,
-	formatCount,
 	formatExpandHint,
-	formatMoreItems,
 	formatStatusIcon,
 	getDomain,
 	PREVIEW_LIMITS,
 	replaceTabs,
+	sanitizeDisplayLines,
+	TRUNCATE_LENGTHS,
 	truncateToWidth,
 	clipCollapsed,
+	formatMoreItems,
 } from "../render/render-utils";
 import { renderStatusLine, renderTreeList, urlHyperlink } from "../render";
 import { framedToolCard } from "../render/tool-card";
@@ -32,6 +35,26 @@ import { errorText, noteText, resultText } from "./native-view";
 
 const MAX_COLLAPSED_ITEMS = PREVIEW_LIMITS.COLLAPSED_ITEMS;
 
+/** Most excerpt lines shown under a source when the provider returned no synthesized answer. */
+const EXCERPT_LINES = PREVIEW_LIMITS.COLLAPSED_LINES;
+
+/**
+ * A source's page excerpt as display lines: control characters and tabs removed,
+ * whitespace runs collapsed, lines without a letter or digit (blank lines, code
+ * fences, rules) dropped, capped at {@link EXCERPT_LINES}. Callers truncate to width.
+ */
+function excerptLines(snippet: unknown): string[] {
+	if (typeof snippet !== "string") return [];
+	const lines: string[] = [];
+	for (const raw of sanitizeDisplayLines(snippet)) {
+		const line = raw.replace(/\s+/g, " ").trim();
+		if (!/[\p{L}\p{N}]/u.test(line)) continue;
+		lines.push(line);
+		if (lines.length === EXCERPT_LINES) break;
+	}
+	return lines;
+}
+
 function renderFallbackText(contentText: string, expanded: boolean, theme: Theme): Component {
 	const lines = contentText.split("\n").filter(line => line.trim());
 	const maxLines = expanded ? lines.length : 6;
@@ -40,10 +63,10 @@ function renderFallbackText(contentText: string, expanded: boolean, theme: Theme
 
 	const headerIcon = formatStatusIcon("warning", theme);
 	const expandHint = formatExpandHint(theme, expanded, remaining > 0);
-	let text = `${headerIcon} ${theme.fg("dim", "Response")}${expandHint}`;
+	let text = `${headerIcon} ${theme.fg("dim", t("tools.web_search.response"))}${expandHint}`;
 
 	if (displayLines.length === 0) {
-		text += `\n ${theme.fg("dim", theme.tree.last)} ${theme.fg("muted", "No response data")}`;
+		text += `\n ${theme.fg("dim", theme.tree.last)} ${theme.fg("muted", t("tools.common.no_response"))}`;
 		return new Text(text, 0, 0);
 	}
 
@@ -69,7 +92,7 @@ export interface SearchRenderDetails {
 /** Render a web search failure as a framed error panel, matching the success layout. */
 function renderSearchErrorPanel(message: string, providerLabel: string | undefined, theme: Theme): Component {
 	const header = renderStatusLine({ icon: "error", title: "Web Search", description: providerLabel }, theme);
-	const body = theme.fg("error", `Error: ${replaceTabs(message)}`);
+	const body = theme.fg("error", t("tools.web_search.error", { message: replaceTabs(message) }));
 	return framedToolCard(theme, () => ({
 		header,
 		phase: "error",
@@ -110,9 +133,12 @@ export function renderSearchResult(
 		: [];
 	const provider = response.provider;
 
-	// Get answer text
+	// Without a synthesized answer the result text is the model-facing numbered listing of
+	// these same sources: show each source's excerpt under it instead of rendering that text.
 	const answerText = typeof response.answer === "string" ? response.answer.trim() : "";
-	const contentText = answerText || rawText;
+	const excerpts = answerText ? undefined : sources.map(src => excerptLines(src.snippet));
+	const fallbackLines =
+		!answerText && sourceCount === 0 ? sanitizeDisplayLines(rawText).filter(line => line.trim()) : [];
 
 	const providerLabel = provider !== "none" ? getSearchProviderLabel(provider) : "None";
 	const queryPreview = args?.query
@@ -145,15 +171,18 @@ export function renderSearchResult(
 	const metaLines: string[] = [`${theme.fg("muted", "Provider:")} ${theme.fg("text", providerInfo)}`];
 	if (response.usage) {
 		const usageParts: string[] = [];
-		if (response.usage.inputTokens !== undefined) usageParts.push(`in ${response.usage.inputTokens}`);
-		if (response.usage.outputTokens !== undefined) usageParts.push(`out ${response.usage.outputTokens}`);
+		if (response.usage.inputTokens !== undefined)
+			usageParts.push(t("tools.web_search.input", { count: response.usage.inputTokens }));
+		if (response.usage.outputTokens !== undefined)
+			usageParts.push(t("tools.web_search.output", { count: response.usage.outputTokens }));
 		if (response.usage.totalTokens !== undefined) usageParts.push(`total ${response.usage.totalTokens}`);
-		if (response.usage.searchRequests !== undefined) usageParts.push(`search ${response.usage.searchRequests}`);
+		if (response.usage.searchRequests !== undefined)
+			usageParts.push(t("tools.web_search.search", { count: response.usage.searchRequests }));
 		if (usageParts.length > 0)
 			metaLines.push(`${theme.fg("muted", "Usage:")} ${theme.fg("text", usageParts.join(theme.sep.dot))}`);
 	}
 
-	const answerMarkdown = contentText ? new Markdown(contentText, 0, 0, getMarkdownTheme()) : undefined;
+	const answerMarkdown = answerText ? new Markdown(answerText, 0, 0, getMarkdownTheme()) : undefined;
 
 	return framedToolCard(theme, ({ width, contentWidth }) => {
 		// Read mutable state at render time
@@ -161,9 +190,21 @@ export function renderSearchResult(
 
 		// Answer lines: full markdown when expanded, capped markdown preview when collapsed.
 		const renderedAnswer = answerMarkdown ? answerMarkdown.render(contentWidth) : [];
-		let answerLines: readonly string[];
-		if (renderedAnswer.length === 0) {
-			answerLines = [theme.fg("muted", "No answer text returned")];
+		let answerLines: readonly string[] | undefined;
+		if (excerpts && sourceCount > 0) {
+			// No answer: the excerpts under each source stand in for it.
+			answerLines = undefined;
+		} else if (fallbackLines.length > 0) {
+			const shown = expanded ? fallbackLines : fallbackLines.slice(0, PREVIEW_LIMITS.OUTPUT_COLLAPSED);
+			answerLines = shown.map(line => theme.fg("dim", truncateToWidth(line, contentWidth)));
+			if (shown.length < fallbackLines.length) {
+				answerLines = [
+					...answerLines,
+					theme.fg("muted", formatMoreItems(fallbackLines.length - shown.length, "line")),
+				];
+			}
+		} else if (renderedAnswer.length === 0) {
+			answerLines = [theme.fg("muted", t("tools.web_search.no_answer"))];
 		} else if (args?.maxAnswerLines !== undefined && !expanded) {
 			// CLI compact mode (`npi q`) caps the answer; the TUI passes no cap and shows it in full.
 			// `renderedAnswer` is the Markdown component's shared cache — slice copies before appending.
@@ -183,13 +224,13 @@ export function renderSearchResult(
 				expanded,
 				maxCollapsed: MAX_COLLAPSED_ITEMS,
 				itemType: "source",
-				renderItem: src => {
+				renderItem: (src, { index }) => {
 					const titleText =
 						typeof src.title === "string" && src.title.trim()
 							? src.title
 							: typeof src.url === "string" && src.url.trim()
 								? src.url
-								: "Untitled";
+								: t("tools.common.untitled");
 					const url = typeof src.url === "string" ? src.url : "";
 					const domain = url ? getDomain(url) : "";
 					const age =
@@ -205,7 +246,12 @@ export function renderSearchResult(
 					const titleBudget = Math.max(12, lineBudget - Bun.stringWidth(metaSuffix));
 					const title = theme.fg("accent", truncateToWidth(titleText, titleBudget));
 					const linkedTitle = url ? urlHyperlink(url, title) : title;
-					return [`${linkedTitle}${metaSuffix}`];
+					const excerpt = excerpts?.[index] ?? [];
+					const excerptShown = expanded ? excerpt : excerpt.slice(0, 1);
+					return [
+						`${linkedTitle}${metaSuffix}`,
+						...excerptShown.map(line => theme.fg("dim", truncateToWidth(line, lineBudget))),
+					];
 				},
 			},
 			theme,
@@ -222,15 +268,14 @@ export function renderSearchResult(
 							},
 						]
 					: []),
+				...(answerLines
+					? [{ label: theme.fg("toolTitle", t("tools.web_search.answer")), content: answerLines }]
+					: []),
 				{
-					label: theme.fg("toolTitle", "Answer"),
-					content: answerLines,
+					label: theme.fg("toolTitle", t("tools.web_search.sources")),
+					content: sourceTree.length > 0 ? sourceTree : [theme.fg("muted", t("tools.web_search.no_sources"))],
 				},
-				{
-					label: theme.fg("toolTitle", "Sources"),
-					content: sourceTree.length > 0 ? sourceTree : [theme.fg("muted", "No sources returned")],
-				},
-				{ label: theme.fg("toolTitle", "Metadata"), content: metaLines },
+				{ label: theme.fg("toolTitle", t("tools.common.metadata")), content: metaLines },
 			],
 		};
 	});
@@ -264,7 +309,8 @@ function searchHead(query: string | undefined, meta?: string, badge?: { text: st
 /** One cited source row: domain-initial mark, linked title, muted `domain · age`. */
 function sourceRow(src: SearchResponse["sources"][number], index: number): NativeChild {
 	const url = typeof src.url === "string" ? src.url : "";
-	const title = typeof src.title === "string" && src.title.trim() ? src.title : url.trim() ? url : "Untitled";
+	const title =
+		typeof src.title === "string" && src.title.trim() ? src.title : url.trim() ? url : t("tools.common.untitled");
 	const domain = url ? getDomain(url) : "";
 	const age =
 		formatAge(src.ageSeconds).replace(/ ago$/, "") ||
@@ -283,6 +329,23 @@ function sourceRow(src: SearchResponse["sources"][number], index: number): Nativ
 	);
 }
 
+/**
+ * One result of an answerless search: its {@link sourceRow} over the cleaned page
+ * excerpt, standing in for the model-facing numbered listing of the same sources.
+ */
+function sourceResult(src: SearchResponse["sources"][number], index: number): NativeChild {
+	const excerpt = excerptLines(src.snippet).map(line => truncateToWidth(line, TRUNCATE_LENGTHS.LINE));
+	return node(
+		"col",
+		{ gap: "none", role: "omp.tool.web.hit" },
+		compact([
+			sourceRow(src, index),
+			excerpt.length > 0 ? noteText(excerpt.join("\n"), "muted", EXCERPT_LINES) : undefined,
+		]),
+		`hit:${index}:${typeof src.url === "string" ? src.url : ""}`,
+	);
+}
+
 function describeSearchResult(
 	result: ToolRenderResult<SearchRenderDetails>,
 	args: SearchRenderArgs | undefined,
@@ -295,7 +358,7 @@ function describeSearchResult(
 		return {
 			tool: searchHead(argQuery, label),
 			tone: "error",
-			body: [errorText(plainText(details.error).trim() || "Web search failed")],
+			body: [errorText(plainText(details.error).trim() || t("tools.web_search.failed"))],
 		};
 	}
 
@@ -305,7 +368,7 @@ function describeSearchResult(
 		return {
 			tool: searchHead(argQuery),
 			tone: "warning",
-			body: [noteText(rawText || "No response data")],
+			body: [noteText(rawText || t("tools.common.no_response"))],
 		};
 	}
 
@@ -315,7 +378,7 @@ function describeSearchResult(
 		: [];
 	const providerLabel = response.provider !== "none" ? getSearchProviderLabel(response.provider) : "None";
 	const query = argQuery || searchQueries[0];
-	const answer = (typeof response.answer === "string" ? response.answer.trim() : "") || rawText;
+	const answer = typeof response.answer === "string" ? response.answer.trim() : "";
 
 	const authShort =
 		response.authMode === "oauth" ? "OAuth" : response.authMode === "api_key" ? "API" : response.authMode;
@@ -323,22 +386,29 @@ function describeSearchResult(
 	if (authShort) providerInfo += ` (${authShort})`;
 	const usage = response.usage;
 	const usageParts: string[] = [];
-	if (usage?.inputTokens !== undefined) usageParts.push(`in ${usage.inputTokens}`);
-	if (usage?.outputTokens !== undefined) usageParts.push(`out ${usage.outputTokens}`);
+	if (usage?.inputTokens !== undefined) usageParts.push(t("tools.web_search.input", { count: usage.inputTokens }));
+	if (usage?.outputTokens !== undefined) usageParts.push(t("tools.web_search.output", { count: usage.outputTokens }));
 	if (usage?.totalTokens !== undefined) usageParts.push(`total ${usage.totalTokens}`);
-	if (usage?.searchRequests !== undefined) usageParts.push(`search ${usage.searchRequests}`);
+	if (usage?.searchRequests !== undefined)
+		usageParts.push(t("tools.web_search.search", { count: usage.searchRequests }));
 	const tooltip = plainText([providerInfo, usageParts.join(" · ")].filter(Boolean).join("\n"));
 	const badge = response.model ? { text: plainText(response.model), title: tooltip } : undefined;
 
 	return {
 		tool: searchHead(query, `${providerLabel} · ${formatCount("source", sources.length)}`, badge),
 		tone: sources.length > 0 ? undefined : "warning",
-		body: compact([
-			answer ? { ...md(plainText(answer), { title: tooltip }), key: "answer" } : noteText("No answer text returned"),
-			sources.length > 0
-				? node("col", { role: "omp.tool.files" }, sources.map(sourceRow), "sources")
-				: noteText("No sources returned"),
-		]),
+		body: answer
+			? [
+					{ ...md(plainText(answer), { title: tooltip }), key: "answer" },
+					sources.length > 0
+						? node("col", { role: "omp.tool.files" }, sources.map(sourceRow), "sources")
+						: noteText(t("tools.web_search.no_sources")),
+				]
+			: sources.length > 0
+				? // No synthesized answer: the result text is the model-facing numbered listing of these
+					// sources, so list each source once with its excerpt instead of rendering that text.
+					[node("col", { gap: "sm" }, sources.map(sourceResult), "results")]
+				: [noteText(rawText || t("tools.web_search.no_answer")), noteText(t("tools.web_search.no_sources"))],
 	};
 }
 
@@ -356,7 +426,7 @@ export const webSearchToolRenderer = {
 		_options: RenderResultOptions,
 		args?: SearchRenderArgs,
 	): NativeToolView | undefined {
-		return searchResultMemo.get(result, [args?.query ?? ""], () => describeSearchResult(result, args));
+		return searchResultMemo.get(result, [getLocale(), args?.query ?? ""], () => describeSearchResult(result, args));
 	},
 	mergeCallAndResult: true,
 } satisfies ToolRenderer<{ query?: string; [key: string]: unknown }, SearchRenderDetails>;

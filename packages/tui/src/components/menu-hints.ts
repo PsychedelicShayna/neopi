@@ -1,10 +1,11 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { matchesKey } from "../keys";
 import { col, node, span } from "../native/describe";
 import type { NativeNode } from "../native/node";
 import { compositeLineAt } from "../render/composite";
 import type { Component } from "../tui";
 import { replaceTabs, visibleWidth, wrapTextWithAnsi } from "../utils";
-import { getMenuSearchVimMode } from "./menu-navigation";
+import { getMenuSearchVimMode, type MenuKeyReader, MenuViewport } from "./menu-navigation";
 
 export const MENU_VIM_HINT = "hjkl gg/G C-u d e y";
 
@@ -60,11 +61,22 @@ export class MenuHints implements Component {
 /** Small, host-owned help float. Text fields must receive literal ? before this reader. */
 export class MenuHelp {
 	#open = false;
+	readonly #extra: string | (() => string);
+	readonly #viewport: MenuViewport | undefined;
 
 	constructor(
 		readonly vim = MENU_VIM_HINT,
-		readonly extra = "",
-	) {}
+		extra: string | (() => string) = "",
+		/** When supplied, keep the card within the host's rows and let these keys scroll it. */
+		readonly keys?: MenuKeyReader,
+	) {
+		this.#extra = extra;
+		this.#viewport = keys ? new MenuViewport() : undefined;
+	}
+
+	get extra(): string {
+		return typeof this.#extra === "function" ? this.#extra() : this.#extra;
+	}
 
 	get open(): boolean {
 		return this.#open;
@@ -72,58 +84,96 @@ export class MenuHelp {
 
 	handleInput(data: string): boolean {
 		if (this.#open) {
-			if (matchesKey(data, "escape") || matchesKey(data, "enter") || data === "?") this.#open = false;
+			if (matchesKey(data, "escape") || matchesKey(data, "enter") || data === "?") {
+				this.#open = false;
+				this.keys?.reset();
+			} else if (this.#viewport) {
+				const action = this.keys?.read(data);
+				if (action && action !== "pending") {
+					switch (action.kind) {
+						case "move":
+						case "scroll":
+							this.#viewport.scroll(action.delta);
+							break;
+						case "page":
+							this.#viewport.scroll(action.delta * this.#viewport.visibleItems);
+							break;
+						case "halfPage":
+							this.#viewport.scroll(action.delta * Math.max(1, Math.floor(this.#viewport.visibleItems / 2)));
+							break;
+						case "boundary":
+							// Layout clamps End to the last full window.
+							this.#viewport.setTop(action.edge === "first" ? 0 : Number.MAX_SAFE_INTEGER);
+							break;
+					}
+				}
+			}
 			return true;
 		}
 		if (data !== "?") return false;
 		this.#open = true;
+		this.#viewport?.setTop(0);
+		this.keys?.reset();
 		return true;
 	}
 
 	describe(): NativeNode {
 		return node(
 			"card",
-			{ head: getMenuSearchVimMode() ? "Vim navigation" : "Menu navigation", role: "omp.menu.vim-help" },
+			{
+				head: getMenuSearchVimMode()
+					? t("tui.components.vim_help.title")
+					: t("overlays.menu_hints.navigation_title"),
+				role: "omp.menu.vim-help",
+			},
 			[col(this.#explanations().map(line => node("text", { spans: [span(line)] })))],
 		);
 	}
 
 	#explanations(): string[] {
+		const extra = this.extra;
 		if (!getMenuSearchVimMode()) {
 			return [
-				"Menu navigation",
+				t("overlays.menu_hints.navigation_title"),
 				"",
-				"↑ / ↓: previous / next row",
-				"← / →: switch pane, collapse / expand, or adjust",
-				"Home / End: first / last item",
-				"PageUp / PageDown: full page up / down",
-				"Tab / Shift-Tab: next / previous context",
-				"/: search · Enter: select · Esc: return",
-				...(this.extra ? [this.extra] : []),
+				t("overlays.menu_hints.previous_next_row"),
+				t("overlays.menu_hints.pane_navigation"),
+				t("overlays.menu_hints.first_last_item"),
+				t("overlays.menu_hints.page_navigation"),
+				t("overlays.menu_hints.context_navigation"),
+				t("overlays.menu_hints.search_select_return"),
+				...(extra ? [extra] : []),
 				"",
-				"? / Enter / Esc: return to menu",
+				t("tui.components.vim_help.return"),
 			];
 		}
-		const explanations = ["Vim navigation", ""];
-		if (this.vim.includes("j") || this.vim.includes("k"))
-			explanations.push("j / k: next / previous row (also arrow keys)");
-		if (this.vim.includes("h") || this.vim.includes("l"))
-			explanations.push("h / l: left / right (pane, branch or value)");
-		if (this.vim.includes("gg")) explanations.push("gg / G: first / last item (also Home / End)");
-		if (this.vim.includes("u") || this.vim.includes("d")) explanations.push("Ctrl-u / Ctrl-d: half page up / down");
-		if (this.vim.includes("e") || this.vim.includes("y")) explanations.push("Ctrl-e / Ctrl-y: scroll view down / up");
-		if (this.vim.includes("Pg") || this.vim.includes("gg")) explanations.push("PgUp / PgDn: full page up / down");
-		if (this.extra) explanations.push(this.extra);
-		explanations.push("", "? / Enter / Esc: return to menu");
+		const explanations = [t("tui.components.vim_help.title"), ""];
+		if (this.vim.includes("j") || this.vim.includes("k")) explanations.push(t("tui.components.vim_help.rows"));
+		if (this.vim.includes("h") || this.vim.includes("l")) explanations.push(t("tui.components.vim_help.horizontal"));
+		if (this.vim.includes("gg")) explanations.push(t("tui.components.vim_help.boundaries"));
+		if (this.vim.includes("u") || this.vim.includes("d")) explanations.push(t("tui.components.vim_help.half_page"));
+		if (this.vim.includes("e") || this.vim.includes("y")) explanations.push(t("tui.components.vim_help.scroll"));
+		if (this.vim.includes("Pg") || this.vim.includes("gg")) explanations.push(t("tui.components.vim_help.page"));
+		if (extra) explanations.push(extra);
+		explanations.push("", t("tui.components.vim_help.return"));
 		return explanations;
 	}
 
 	render(lines: readonly string[], width: number): string[] {
-		if (!this.#open || width < 6) return [...lines];
+		if (!this.#open || width < 6 || (this.#viewport && lines.length < 3)) return [...lines];
 		const boxWidth = Math.min(width, 64);
 		const innerWidth = boxWidth - 4;
 		const explanations = this.#explanations();
-		const contents = explanations.flatMap(line => (line ? wrapTextWithAnsi(line, innerWidth) : [""]));
+		let contents = explanations.flatMap(line => (line ? wrapTextWithAnsi(line, innerWidth) : [""]));
+		if (this.#viewport) {
+			// Each wrapped visual line is a viewport item, so page motions count rows.
+			const { startIndex, endIndex } = this.#viewport.layout(
+				contents.map(() => 1),
+				0,
+				lines.length - 2,
+			);
+			contents = contents.slice(startIndex, endIndex);
+		}
 		const box = [
 			`┌${"─".repeat(boxWidth - 2)}┐`,
 			...contents.map(line => `│ ${line}${" ".repeat(Math.max(0, innerWidth - visibleWidth(line)))} │`),

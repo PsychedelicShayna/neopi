@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { parsePersonaCommand } from "../../src/neopi/persona-config";
 import {
 	BUILTIN_SLASH_COMMANDS,
 	lookupBuiltinSlashCommand,
@@ -27,13 +28,12 @@ describe("NeoPi command completion", () => {
 			path.join(dir, "neopi-persona.json"),
 			JSON.stringify({
 				schemaVersion: 1,
-				personas: { reviewer: { mode: "replace", source: { kind: "inline", content: "Review." } } },
+				personas: {
+					reviewer: { mode: "replace", source: { kind: "inline", content: "Review." } },
+					"iris (migrated) 2": { mode: "replace", source: { kind: "inline", content: "Migrated." } },
+				},
 				sessionPersonas: {},
 			}),
-		);
-		await Bun.write(
-			path.join(dir, "neopi-live-personas.json"),
-			JSON.stringify({ schemaVersion: 1, personas: { iris: { instructions: "Iris." } } }),
 		);
 		await Bun.write(
 			path.join(dir, "neopi-loadout.json"),
@@ -68,10 +68,15 @@ describe("NeoPi command completion", () => {
 
 	it("completes persona names per scope, and a name completes the command", async () => {
 		expect(await complete("persona", "set r")).toEqual([{ value: "set reviewer", submitsCommand: true }]);
-		expect(await complete("persona", "live set ")).toEqual([
-			{ value: "live set default", submitsCommand: true },
-			{ value: "live set iris", submitsCommand: true },
+		expect(await complete("persona", "set iris (mig")).toEqual([
+			{ value: "set iris (migrated) 2", submitsCommand: true },
 		]);
+		expect(parsePersonaCommand("clone iris (migrated) 2 fern (copy) (copy) 3")).toEqual({
+			verb: "clone",
+			args: ["iris (migrated) 2", "fern (copy) (copy) 3"],
+		});
+		expect(parsePersonaCommand("clone iris (migrated) 2fern").args).toEqual(["iris (migrated)", "2fern"]);
+		expect(parsePersonaCommand('clone iris (migrated) "2"').args).toEqual(["iris (migrated)", "2"]);
 	});
 
 	it("keeps clone open for the new name", async () => {

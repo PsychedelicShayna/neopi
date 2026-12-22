@@ -1,6 +1,6 @@
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -19,6 +19,7 @@ export interface IrcBridgeHost {
 	isStreaming(): boolean;
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
+	canWake?(record: AgentMessage): boolean;
 	wakeForIrc(records: AgentMessage[]): void;
 }
 
@@ -41,6 +42,8 @@ export class IrcBridge {
 	 *  (no observer would reply to the sender); they resume into a monitored wake once
 	 *  the contract clears or the hold is released. */
 	#deferredWakes: AgentMessage[] = [];
+	/** Passive records received mid-turn. Folded into context without extending or starting a run. */
+	#passive: CustomMessage[] = [];
 	/** In-flight wake-turn relays owed to peers. */
 	readonly #pendingReplies = new Set<Promise<void>>();
 
@@ -68,6 +71,15 @@ export class IrcBridge {
 		return this.#asides.length > 0;
 	}
 
+	/**
+	 * Whether a queued record wakes a turn once the session idles. Parked deferred wakes do
+	 * not: they wait for a turn of their own after the driven run or pooled contract that
+	 * parked them.
+	 */
+	hasWakeable(): boolean {
+		return this.#interrupts.length > 0 || this.#asides.length > 0;
+	}
+
 	/** Whether any undelivered IRC record remains queued. */
 	hasPending(): boolean {
 		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#deferredWakes.length > 0;
@@ -81,6 +93,7 @@ export class IrcBridge {
 					record.role === "custom" &&
 					record.customType === "irc:incoming" &&
 					isRecord(record.details) &&
+					record.details.remote === undefined &&
 					record.details.from === from,
 			),
 		);
@@ -91,7 +104,13 @@ export class IrcBridge {
 		const senders = new Set<string>();
 		for (const queue of [this.#interrupts, this.#asides, this.#deferredWakes]) {
 			for (const record of queue) {
-				if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) continue;
+				if (
+					record.role !== "custom" ||
+					record.customType !== "irc:incoming" ||
+					!isRecord(record.details) ||
+					record.details.remote !== undefined
+				)
+					continue;
 				const from = record.details.from;
 				if (typeof from === "string") senders.add(from);
 			}
@@ -135,11 +154,22 @@ export class IrcBridge {
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session. Pass the snapshot to `restorePending` to undo the clear
 	 *  if the transition is rolled back. */
-	clearPending(): { interrupts: AgentMessage[]; asides: AgentMessage[]; deferredWakes: AgentMessage[] } {
-		const snapshot = { interrupts: this.#interrupts, asides: this.#asides, deferredWakes: this.#deferredWakes };
+	clearPending(): {
+		interrupts: AgentMessage[];
+		asides: AgentMessage[];
+		deferredWakes: AgentMessage[];
+		passive: CustomMessage[];
+	} {
+		const snapshot = {
+			interrupts: this.#interrupts,
+			asides: this.#asides,
+			deferredWakes: this.#deferredWakes,
+			passive: this.#passive,
+		};
 		this.#interrupts = [];
 		this.#asides = [];
 		this.#deferredWakes = [];
+		this.#passive = [];
 		return snapshot;
 	}
 
@@ -152,10 +182,15 @@ export class IrcBridge {
 		interrupts: AgentMessage[];
 		asides: AgentMessage[];
 		deferredWakes: AgentMessage[];
+		passive: CustomMessage[];
 	}): void {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
+		if (snapshot.passive.length > 0) {
+			this.#passive = [...snapshot.passive, ...this.#passive];
+			this.#flushPassiveAfterIdle();
+		}
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
@@ -178,59 +213,6 @@ export class IrcBridge {
 		return records;
 	}
 
-	/** Surfaces and consumes every queued incoming record before automatic injection; with
-	 *  `ifAny`, takes nothing unless at least one of them satisfies it. */
-	drainInboxMessages(agentId: string, opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[] {
-		const messages: IrcMessage[] = [];
-		const remainingInterrupts: AgentMessage[] = [];
-		const remainingAsides: AgentMessage[] = [];
-		const queues = [
-			{ records: this.#interrupts, remaining: remainingInterrupts },
-			{ records: this.#asides, remaining: remainingAsides },
-		];
-		for (const queue of queues) {
-			for (const record of queue.records) {
-				if (record.role !== "custom") {
-					queue.remaining.push(record);
-					continue;
-				}
-				if (record.customType !== "irc:incoming") {
-					queue.remaining.push(record);
-					continue;
-				}
-				const details = record.details;
-				if (!details || typeof details !== "object") {
-					queue.remaining.push(record);
-					continue;
-				}
-				const id = Reflect.get(details, "id");
-				const from = Reflect.get(details, "from");
-				const body = Reflect.get(details, "message");
-				const replyTo = Reflect.get(details, "replyTo");
-				const broadcast = Reflect.get(details, "broadcast") === true;
-				const progress = Reflect.get(details, "progress") === true;
-				if (typeof id !== "string" || typeof from !== "string" || typeof body !== "string") {
-					queue.remaining.push(record);
-					continue;
-				}
-				messages.push({
-					id,
-					from,
-					to: agentId,
-					body,
-					ts: record.timestamp,
-					...(typeof replyTo === "string" ? { replyTo } : {}),
-					...(broadcast ? { broadcast: true } : {}),
-					...(progress ? { progress: true } : {}),
-				});
-			}
-		}
-		if (opts?.ifAny && !messages.some(opts.ifAny)) return [];
-		this.#interrupts = remainingInterrupts;
-		this.#asides = remainingAsides;
-		return messages;
-	}
-
 	/** Delivers an IRC message into the recipient session without awaiting any wake turn. */
 	async deliver(msg: IrcMessage): Promise<"injected" | "woken"> {
 		if (this.#host.isDisposed()) throw new Error("Recipient session is disposed.");
@@ -239,7 +221,9 @@ export class IrcBridge {
 		const registry = AgentRegistry.global();
 		const recipient = registry.get(msg.to);
 		const parentId = recipient?.parentId;
-		const fromParent = parentId === msg.from;
+		const remote = msg.remote;
+		const from = remote?.actingId ?? msg.from;
+		const fromParent = !remote && parentId === msg.from;
 		// A subagent's result answers its parent, and its run may be waiting on its
 		// own descendants, whose questions it must see in-run. Anyone else's
 		// message, or a broadcast leg (which asks no one in particular), gets a
@@ -247,7 +231,7 @@ export class IrcBridge {
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
-			let id = registry.get(msg.from)?.parentId;
+			let id = remote ? undefined : registry.get(msg.from)?.parentId;
 			id !== undefined && !seen.has(id);
 			id = registry.get(id)?.parentId
 		) {
@@ -266,13 +250,15 @@ export class IrcBridge {
 		const relayOnStop =
 			!streaming &&
 			!planModeIdle &&
+			!msg.noWake &&
 			!recipientIsRoot &&
+			!remote &&
 			msg.wakeRelay !== true &&
 			msg.broadcast !== true &&
 			msg.progress !== true;
 		// A broadcast leg or progress note asks nothing of the recipient, so a
 		// busy one reads it at its next step boundary without being interrupted.
-		const quiet = msg.broadcast === true || msg.progress === true;
+		const quiet = msg.noWake === true || msg.broadcast === true || msg.progress === true;
 		const parentSteer = streaming && fromParent && !peerMessage && !quiet;
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
@@ -286,7 +272,9 @@ export class IrcBridge {
 				"system/irc-incoming.md",
 				ircIncomingTemplate,
 				{
-					from: msg.from,
+					from: escapeHarnessTags(from),
+					remoteSessionId: remote ? escapeHarnessTags(remote.sessionId) : undefined,
+					remotePrimary: remote?.role === "primary",
 					message: envelopeBody,
 					replyTo: msg.replyTo ?? "",
 					progress: msg.progress === true,
@@ -300,19 +288,30 @@ export class IrcBridge {
 			display: !parentSteer,
 			details: {
 				id: msg.id,
-				from: msg.from,
+				from,
 				message: msg.body,
+				...(remote ? { remote } : {}),
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
+				// Group identity as it was when sent; the transcript never re-derives it.
+				...(msg.group ? { group: msg.group } : {}),
+				...(msg.groupText !== undefined ? { groupText: msg.groupText } : {}),
+				...(msg.sharedGroups ? { sharedGroups: msg.sharedGroups } : {}),
+				...(msg.fanoutId ? { fanoutId: msg.fanoutId } : {}),
 			},
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
-		if (peerMessage) this.#peerMessages.add(record);
+		if (peerMessage && !msg.noWake) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
+		if (msg.noWake) {
+			this.#passive.push(record);
+			if (this.#passive.length === 1) this.#flushPassiveAfterIdle();
+			return "injected";
+		}
 		if (streaming) {
 			if (parentSteer) {
 				const steer: AgentMessage = {
@@ -336,22 +335,53 @@ export class IrcBridge {
 			}
 			return "injected";
 		}
-		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
-			setMessageEntryId(
-				record,
-				this.#host.sessionManager.appendCustomMessageEntry(
-					record.customType,
-					record.content,
-					record.display,
-					record.details,
-					record.attribution ?? "agent",
-				),
-			);
+		this.#flushPassive();
+		if (this.#host.planModeEnabled() || this.#host.canWake?.(record) === false) {
+			this.#appendWithoutTurn(record);
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);
 		return "woken";
+	}
+
+	#appendWithoutTurn(record: CustomMessage): void {
+		this.#host.agent.appendMessage(record);
+		setMessageEntryId(
+			record,
+			this.#host.sessionManager.appendCustomMessageEntry(
+				record.customType,
+				record.content,
+				record.display,
+				record.details,
+				record.attribution ?? "agent",
+				// The block shows the send time; a rebuilt transcript must show the same one.
+				record.timestamp,
+			),
+		);
+	}
+
+	#flushPassiveAfterIdle(): void {
+		const agent = this.#host.agent;
+		if (!agent.state.isStreaming) {
+			this.#flushPassive();
+			return;
+		}
+		const pending = this.#passive;
+		void agent
+			.waitForIdle()
+			.then(() => {
+				if (this.#passive === pending) this.#flushPassiveAfterIdle();
+			})
+			.catch(error => {
+				logger.warn("Could not fold passive IRC messages into the transcript", { error: String(error) });
+			});
+	}
+
+	#flushPassive(): void {
+		const pending = this.#passive;
+		if (pending.length === 0) return;
+		this.#passive = [];
+		for (const record of pending) this.#appendWithoutTurn(record);
 	}
 
 	/** Emits an IRC relay observation for rendering without persisting it. */
@@ -361,6 +391,7 @@ export class IrcBridge {
 
 	/** Persists queued IRC records that missed their step-boundary injection. */
 	flushPending(): void {
+		this.#flushPassive();
 		for (const record of this.drainPending()) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });

@@ -1,18 +1,31 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import type { TspPrefsProps } from "@oh-my-pi/pi-wire";
 import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import type { InstalledPlugin, PluginSettingsHost } from "@oh-my-pi/pi-tui/overlays/plugin-settings";
-import type { SettingsDisplayEntry, SettingsHost } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import {
+	SETTINGS_FILE_SCOPES,
+	type SettingsDisplayEntry,
+	type SettingsFileScope,
+	type SettingsHost,
+	type SettingsResolution,
+	type SettingsToolEntry,
+} from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { getCurrentThemeName, getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { getCurrentThemeName, getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
 import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { SelectListNavigationState } from "../src/components/select-list";
 import { getMenuSearchVimMode, isMenuHistoryLeaver, setMenuSearchVimMode } from "../src/components/menu-navigation";
+import { loadThemeSync } from "../src/theme/loader";
+import { getAvailableSymbolPresets, SYMBOL_PRESETS } from "../src/theme/symbols";
 import { visibleWidth } from "../src/utils";
 
 const ENTER = "\n";
 const DOWN = "\x1b[B";
+const BACKSPACE = "\x7f";
+const NEXT_SCOPE = "\x13";
+const PREVIOUS_SCOPE = "\x1b[115;6u";
 
 let previousVimMode: boolean;
 beforeEach(() => {
@@ -118,8 +131,10 @@ interface Harness {
 
 interface HarnessOptions {
 	entries?: readonly SettingsDisplayEntry[];
+	settings?: SettingsHost;
 	plugins?: PluginSettingsHost;
 	providers?: string[];
+	tools?: () => readonly SettingsToolEntry[];
 	onPluginsChanged?: () => void | Promise<void>;
 	onCancel?: () => void;
 	requestRender?: () => void;
@@ -161,7 +176,7 @@ function harness(initial: Record<string, unknown> = {}, options: HarnessOptions 
 	const values = new Map<string, unknown>();
 	for (const entry of entries) values.set(entry.path, entry.defaultValue);
 	for (const key in initial) values.set(key, initial[key]);
-	const settings: SettingsHost = {
+	const settings: SettingsHost = options.settings ?? {
 		entries,
 		get: path => values.get(path),
 		set: (path, value) => void values.set(path, value),
@@ -176,6 +191,7 @@ function harness(initial: Record<string, unknown> = {}, options: HarnessOptions 
 		{
 			settings,
 			plugins: options.plugins ?? pluginHost(),
+			tools: options.tools,
 			availableThinkingLevels: [],
 			thinkingLevel: undefined,
 			availableThemes: ["dark", "light", "titanium"],
@@ -233,11 +249,469 @@ function send(selector: SettingsSelectorComponent, event: NativeUiEvent): void {
 	selector.handleNativeEvent(event);
 }
 
+const LIMITS_LABEL = "Max In-Flight Requests";
+const LIMITS: SettingsDisplayEntry = {
+	path: "providers.maxInFlightRequests",
+	type: "record",
+	defaultValue: {},
+	ui: { tab: "providers", label: LIMITS_LABEL, description: "" },
+};
+const BRANCH_FLOOR: SettingsDisplayEntry = {
+	path: "chronicler.recall.branchFloor",
+	type: "record",
+	defaultValue: {},
+	ui: { tab: "chronicler", label: "Branch floor", description: "", editor: "json" },
+};
+const COLOR_BLIND = "display.colorBlind";
+const RISKY = "display.risky";
+
+function scopedSettings(
+	global: Record<string, unknown>,
+	project: Record<string, unknown>,
+	initialScope: SettingsFileScope = "project",
+	options?: HarnessOptions,
+) {
+	const entries = options?.entries ?? [...ENTRIES, LIMITS, BRANCH_FLOOR];
+	const layers: Record<SettingsFileScope, Map<string, unknown>> = {
+		global: new Map(Object.entries(global)),
+		project: new Map(Object.entries(project)),
+		session: new Map(),
+	};
+	let scope = initialScope;
+	const resolve = (path: string, through = scope): SettingsResolution => {
+		const entry = entries.find(entry => entry.path === path);
+		let value = entry?.defaultValue;
+		let source: SettingsFileScope | undefined;
+		for (const layer of SETTINGS_FILE_SCOPES) {
+			const settings = layers[layer];
+			if (settings.has(path)) {
+				const stored = settings.get(path);
+				value = entry?.type === "record" ? Object.assign({}, value, stored) : stored;
+				source = layer;
+			}
+			if (layer === through) break;
+		}
+		return { value, source };
+	};
+	const writes: [string, unknown][] = [];
+	const unsets: string[] = [];
+	let reload: (() => void) | undefined;
+	const settings: SettingsHost = {
+		entries,
+		get scope() {
+			return scope;
+		},
+		selectScope: next => {
+			scope = next;
+		},
+		details: path => {
+			const effective = resolve(path, "session");
+			const detail = (value: unknown) => ({ value: JSON.stringify(value) ?? "inherit" });
+			return {
+				global: detail(layers.global.get(path)),
+				project: detail(layers.project.get(path)),
+				session: detail(layers.session.get(path)),
+				effective: detail(effective.value),
+				winner: effective.source ?? "default",
+				shadowed:
+					effective.source !== undefined &&
+					SETTINGS_FILE_SCOPES.indexOf(effective.source) > SETTINGS_FILE_SCOPES.indexOf(scope),
+			};
+		},
+		get: path => resolve(path).value,
+		resolve,
+		// Like the real host (readScopeValue uses ??): a key stored as null reads as undefined.
+		own: path => layers[scope].get(path) ?? undefined,
+		onReload: listener => {
+			reload = listener;
+			return () => {
+				reload = undefined;
+			};
+		},
+		set: (path, value) => {
+			writes.push([path, value]);
+			layers[scope].set(path, value);
+		},
+		unset: path => {
+			unsets.push(path);
+			layers[scope].delete(path);
+		},
+		normalizeProviderLimits: providerLimits,
+		validateProviderLimits: providerLimits,
+	};
+	return {
+		...harness({}, { ...options, entries, settings }),
+		writes,
+		unsets,
+		global: layers.global,
+		project: layers.project,
+		session: layers.session,
+		reload: () => reload?.(),
+	};
+}
+
+function ansiRow(selector: SettingsSelectorComponent, label: string): string {
+	const line = selector.render(160).find(line => line.includes(label));
+	if (!line) throw new Error(`no ANSI row ${label}`);
+	return line;
+}
+
 describe("settings as a native prefs page", () => {
 	beforeAll(async () => {
 		const dark = await getThemeByName("dark");
 		if (!dark) throw new Error("Failed to load dark theme");
 		setThemeInstance(dark);
+	});
+
+	it("colors scoped values by file presence, including values explicitly set to their default", () => {
+		const { selector } = scopedSettings({}, { [COLOR_BLIND]: false });
+		const { props } = prefs(selector);
+		expect(props.pages.find(page => page.id === "appearance")?.changed).toBe(1);
+		expect(row(props, COLOR_BLIND)).toMatchObject({ changed: true, control: { k: "switch", on: false } });
+		expect(row(props, "theme.dark").changed).toBeUndefined();
+		expect(ansiRow(selector, "Color-blind mode")).toContain(theme.fg("statusLineGitDirty", "false"));
+		expect(ansiRow(selector, "Dark theme")).toContain(theme.fg("muted", "dark"));
+	});
+
+	for (const preset of getAvailableSymbolPresets()) {
+		it(`shows the inherited global and project scope icons with the ${preset} preset`, () => {
+			setThemeInstance(loadThemeSync("dark", { symbolPresetOverride: preset }));
+			try {
+				const { selector } = scopedSettings({ [COLOR_BLIND]: true }, { [RISKY]: true }, "session");
+				const { props } = prefs(selector);
+				const symbols = SYMBOL_PRESETS[preset];
+				expect(ansiRow(selector, "Color-blind mode")).toContain(`true ${symbols["scope.global"]}`);
+				expect(ansiRow(selector, "Risky")).toContain(`true ${symbols["scope.project"]}`);
+				expect(row(props, COLOR_BLIND)).toMatchObject({
+					label: `Color-blind mode ${symbols["scope.global"]}`,
+					changed: true,
+					control: { k: "switch", on: true },
+				});
+				expect(row(props, RISKY).label).toBe(`Risky ${symbols["scope.project"]}`);
+			} finally {
+				setThemeInstance(loadThemeSync("dark"));
+			}
+		});
+	}
+
+	it("previews hover without selecting or changing the Backspace target", () => {
+		const { selector, unsets, changes } = scopedSettings(
+			{ [COLOR_BLIND]: true },
+			{ [COLOR_BLIND]: false, "theme.dark": "light" },
+		);
+		const render = () => selector.render(160).map(Bun.stripANSI);
+		const before = render();
+		const y = before.findIndex(line => line.includes("Color-blind mode")) + 1;
+		expect(y).toBeGreaterThan(0);
+		selector.handleInput(`\x1b[<35;55;${y}M`);
+		const preview = render();
+		expect(preview.find(line => line.includes("Global: true"))).toContain("Project: false");
+		expect(preview.join("\n")).toContain("Blue additions");
+		expect(prefs(selector).props.focus).toBe("theme.dark");
+		expect(changes).toEqual([]);
+		expect(unsets).toEqual([]);
+		selector.handleInput(BACKSPACE);
+		expect(unsets).toEqual(["theme.dark"]);
+		expect(ansiRow(selector, "Color-blind mode")).toContain("false");
+		selector.handleInput(DOWN);
+		expect(render().find(line => line.includes("Global: true"))).toContain("Project: false");
+	});
+
+	it("cycles both ways without scope focus, including while typing a search", () => {
+		const { selector } = scopedSettings({}, {});
+		const plain = () => selector.render(80).map(Bun.stripANSI);
+		expect(plain()[0]).toMatch(/^╭─ Settings ─+╮$/);
+		expect(plain()[1]).toContain("[ Project ]");
+		for (const [key, scope] of [
+			[NEXT_SCOPE, "Session"],
+			[NEXT_SCOPE, "User"],
+			[PREVIOUS_SCOPE, "Session"],
+		]) {
+			selector.handleInput(key);
+			expect(plain()[1]).toContain(`[ ${scope} ]`);
+		}
+		selector.handleInput("/");
+		selector.handleInput("color");
+		selector.handleInput(NEXT_SCOPE);
+		expect(plain()[1]).toContain("[ User ]");
+		expect(prefs(selector).props).toMatchObject({ focus: COLOR_BLIND, query: "color", cursor: 5 });
+		const stroke = plain()[1]!.indexOf("Project") + 1;
+		selector.handleInput(`\x1b[<0;${stroke};2M`);
+		expect(plain()[1]).toContain("[ Project ]");
+		selector.handleInput(ENTER);
+		expect(plain().find(line => line.includes("Search: color"))).not.toContain("/ search");
+	});
+
+	it("uses supported native slots and scope tabs in Preferences and cards, with keyboard inspection", () => {
+		const { selector } = scopedSettings({ [COLOR_BLIND]: true }, {});
+		const before = prefs(selector);
+		expect(before.props.title).toBe("Settings");
+		expect(before.props.lead).not.toContain("Ctrl+S");
+		expect(before.props.sections[0]).toMatchObject({ id: "settings-chrome", rows: [] });
+		expect(before.node.c?.[0]).toMatchObject({ p: { slot: "section:settings-chrome" } });
+		send(selector, { type: "select", key: "settings-chrome/scope/tabs", item: "session" });
+		selector.handleInput(DOWN);
+		const selected = prefs(selector);
+		expect(selected.props.focus).toBe(COLOR_BLIND);
+		expect(row(selected.props, COLOR_BLIND).hint).toBe("Writes: Session · Source: global — Blue additions");
+		const chrome = JSON.stringify(selected.node.c?.[0]);
+		expect(chrome).toContain("omp.settings.values");
+		expect(chrome).toContain("Global: true · Project: inherit · Session: inherit · Effective: true (global)");
+		expect(chrome).not.toContain("Blue additions");
+		expect(row(selected.props, "theme.dark").hint).toBe("Theme on dark");
+		const describeCard = () => selector.describe({ ...PREFS, supports: kind => kind !== "prefs" });
+		expect(describeCard()).toMatchObject({ k: "card", p: { head: "Settings" } });
+		expect(JSON.stringify(describeCard().c)).toContain("Effective: true (global)");
+		send(selector, { type: "select", key: "scope/tabs", item: "global" });
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global" });
+	});
+
+	it("keeps provenance by a late native selection without putting layer values in its help", () => {
+		const entries = Array.from({ length: 80 }, (_, index): SettingsDisplayEntry => ({
+			path: `test.appearance${index}`,
+			type: "boolean",
+			defaultValue: false,
+			ui: { tab: "appearance", group: "Long Page", label: `Test setting ${index}`, description: `Help ${index}` },
+		}));
+		const last = entries[79]!.path;
+		const { selector } = scopedSettings({}, { [last]: true }, "project", { entries });
+		for (let i = 0; i < 79; i++) selector.handleInput(DOWN);
+		const { props, node } = prefs(selector);
+		expect(props.focus).toBe(last);
+		expect(row(props, last).hint).toBe("Writes: Project · Source: project — Help 79");
+		expect(row(props, entries[0]!.path).hint).toBe("Help 0");
+		const chrome = JSON.stringify(node.c?.[0]);
+		expect(chrome).toContain("omp.settings.values");
+		expect(chrome).toContain("Global: inherit · Project: true · Session: inherit · Effective: true (project)");
+		expect(chrome).not.toContain("Help 79");
+	});
+
+	it("rejects keyboard, ANSI pointer, native scope and old history targets while an editor owns a draft", () => {
+		const { selector, project, global } = scopedSettings({ "shell.path": "global-path" }, { "shell.path": "ab" });
+		send(selector, { type: "action", key: "", act: "page", value: "shell", mods: [] });
+		selector.handleInput(PREVIOUS_SCOPE);
+		const oldScope = selector.navigationSnapshot();
+		selector.handleInput(NEXT_SCOPE);
+		send(selector, { type: "activate", key: "", item: "shell.path" });
+		selector.handleInput("-draft");
+		const strip = Bun.stripANSI(selector.render(80)[1]!);
+		const x = strip.indexOf("Session") + 1;
+		selector.handleInput(`\x1b[<0;${x};2M`);
+		selector.handleInput(NEXT_SCOPE);
+		selector.handleInput(PREVIOUS_SCOPE);
+		send(selector, { type: "select", key: "settings-chrome/scope/tabs", item: "session" });
+		send(selector, { type: "select", key: "scope/tabs", item: "global" });
+		expect(selector.menuHistoryBlockedReason(oldScope)).toBeTruthy();
+		selector.restoreNavigation(oldScope);
+		expect(prefs(selector).props.editing).toMatchObject({ row: "shell.path", draft: "ab-draft" });
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "project" });
+		selector.handleInput(ENTER);
+		expect(project.get("shell.path")).toBe("ab-draft");
+		expect(global.get("shell.path")).toBe("global-path");
+		selector.handleInput(NEXT_SCOPE);
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "session" });
+	});
+
+	it("commits the Preferences Edit Mode popup to Project with an empty search field open", () => {
+		const { selector, project, session } = scopedSettings({}, { "edit.mode": "hashline" });
+		send(selector, { type: "action", key: "", act: "page", value: "files", mods: [] });
+		selector.handleInput("/");
+		expect(prefs(selector).props.query).toBe("");
+		send(selector, { type: "activate", key: "", item: "edit.mode" });
+		expect(prefs(selector).props.editing?.row).toBe("edit.mode");
+		selector.handleInput(NEXT_SCOPE);
+		send(selector, { type: "change", key: "", item: "edit.mode", value: "replace" });
+		expect(project.get("edit.mode")).toBe("replace");
+		expect(session.has("edit.mode")).toBe(false);
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "project" });
+	});
+
+	it("keeps Tools row geometry fixed when hovering from a catalogue row onto a setting", () => {
+		const id = "test.tool.enabled";
+		const label = "Tool toggle setting";
+		const { selector, writes } = scopedSettings({}, { [id]: true }, "project", {
+			entries: [
+				{
+					path: id,
+					type: "boolean",
+					defaultValue: false,
+					ui: { tab: "tools", group: "Available Tools", label, description: "Turn on the test tool." },
+				},
+			],
+			tools: () => [
+				{ name: "test-tool", available: true, status: "Direct", description: "Test tool.", setting: id },
+			],
+		});
+		send(selector, { type: "action", key: "", act: "page", value: "tools", mods: [] });
+		const y = selector.render(80).findIndex(line => line.includes(label));
+		expect(y).toBeGreaterThan(0);
+		expect(prefs(selector).props.focus).toBe("__tool:test-tool");
+		selector.handleInput(`\x1b[<35;20;${y + 1}M`);
+		const hovered = selector.render(80).map(Bun.stripANSI);
+		expect(hovered[y]).toContain(label);
+		expect(hovered.join("\n")).toContain("Project: true");
+		expect(prefs(selector).props.focus).toBe("__tool:test-tool");
+		expect(writes).toEqual([]);
+	});
+
+	it("does not scroll the list when a hovered row has longer help than the last selected row", () => {
+		const longHelp = "Hover-only explanation. " + "The complete explanation has several paragraphs. ".repeat(30);
+		const entries = Array.from({ length: 32 }, (_, index): SettingsDisplayEntry => ({
+			path: `test.long${index}`,
+			type: "boolean",
+			defaultValue: false,
+			ui: {
+				tab: "context",
+				group: "Long Page",
+				label: `Fixture ${index}`,
+				description: index === 31 ? "Last row's brief help." : longHelp,
+			},
+		}));
+		const { selector, writes } = scopedSettings({}, {}, "project", { entries });
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 24 });
+		try {
+			send(selector, { type: "action", key: "", act: "page", value: "context", mods: [] });
+			for (let i = 0; i < 31; i++) selector.handleInput(DOWN);
+			const before = selector.render(80).map(Bun.stripANSI);
+			const earlierRow = before.findIndex(line => line.includes("Fixture "));
+			expect(earlierRow).toBeGreaterThan(0);
+			expect(before[earlierRow]).not.toContain("Fixture 0 ");
+			expect(before[earlierRow]).not.toContain("Fixture 31 ");
+			const selectedRow = before.findIndex(line => line.includes("Fixture 31"));
+			expect(selectedRow).toBeGreaterThan(earlierRow);
+			expect(before.join("\n")).toContain("Last row's brief help.");
+			selector.handleInput(`\x1b[<35;20;${earlierRow + 1}M`);
+			const after = selector.render(80).map(Bun.stripANSI);
+			expect(after[earlierRow]?.match(/Fixture \d+/)?.[0]).toBe(before[earlierRow]?.match(/Fixture \d+/)?.[0]);
+			expect(after[selectedRow]).toContain("Fixture 31");
+			expect(after.join("\n")).toContain("Hover-only explanation.");
+			expect(prefs(selector).props.focus).toBe("test.long31");
+			expect(writes).toEqual([]);
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
+	});
+
+	it("keeps a short-terminal provider limit's invalid input and error visible together", () => {
+		const { selector, writes } = scopedSettings({}, {}, "project", { providers: ["one-provider"] });
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+		try {
+			send(selector, { type: "action", key: "", act: "page", value: "providers", mods: [] });
+			send(selector, { type: "activate", key: "", item: LIMITS.path });
+			selector.handleInput(ENTER);
+			selector.handleInput("-12");
+			selector.handleInput(ENTER);
+			const screen = selector.render(80).map(Bun.stripANSI);
+			expect(screen.length).toBeLessThanOrEqual(14);
+			expect(screen.join("\n")).toContain("-12");
+			expect(screen.join("\n")).toContain("Limit must be a positive number.");
+			expect(writes).toEqual([]);
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
+	});
+
+	it("keeps the end of a description reachable when it is taller than the whole terminal", () => {
+		const description = `${"Long explanatory text with several words. ".repeat(150)}The final sentence.`;
+		const { selector } = harness(
+			{},
+			{
+				entries: [
+					{
+						path: "example",
+						type: "boolean",
+						defaultValue: false,
+						ui: { tab: "appearance", label: "Example", description },
+					},
+				],
+			},
+		);
+		expect(selector.render(80).join("\n")).not.toContain("The final sentence.");
+		selector.handleInput("\x1bOQ"); // F2
+		expect(selector.render(80).join("\n")).toContain("Example");
+		selector.handleInput("\x1b[F"); // End
+		expect(selector.render(80).join("\n")).toContain("sentence.");
+		selector.handleInput("\x1b");
+		expect(Bun.stripANSI(selector.render(80)[0]!)).toContain("Settings");
+	});
+
+	it("lets search and text editors handle Backspace before unsetting a row", () => {
+		const { selector, unsets } = scopedSettings({}, { [COLOR_BLIND]: true, "shell.path": "ab" });
+		send(selector, { type: "select", key: "", item: COLOR_BLIND });
+		for (const key of ["/", "Color", BACKSPACE]) selector.handleInput(key);
+		expect(prefs(selector).props.query).toBe("Colo");
+		expect(unsets).toEqual([]);
+		selector.handleInput("\x03");
+		send(selector, { type: "action", key: "", act: "page", value: "shell", mods: [] });
+		send(selector, { type: "activate", key: "", item: "shell.path" });
+		selector.handleInput(BACKSPACE);
+		selector.handleInput(ENTER);
+		expect(row(prefs(selector).props, "shell.path").control).toMatchObject({ k: "text", value: "a" });
+		expect(unsets).toEqual([]);
+	});
+
+	it("native Reset clears an own file value even when it matches the default", () => {
+		const { selector, unsets } = scopedSettings({}, { [COLOR_BLIND]: false });
+		send(selector, { type: "change", key: "", item: COLOR_BLIND, value: null });
+		expect(unsets).toEqual([COLOR_BLIND]);
+		expect(row(prefs(selector).props, COLOR_BLIND).changed).toBeUndefined();
+		expect(ansiRow(selector, "Color-blind mode")).toContain(theme.fg("muted", "false"));
+	});
+
+	it("Backspace removes a key the selected file sets to null", () => {
+		const { selector, unsets } = scopedSettings({ [COLOR_BLIND]: true }, { [COLOR_BLIND]: null });
+		send(selector, { type: "change", key: "", item: COLOR_BLIND, value: null });
+		expect(unsets).toEqual([COLOR_BLIND]);
+	});
+
+	it("edits only the project provider map without pinning inherited global limits", () => {
+		const { selector, writes, global } = scopedSettings({ [LIMITS.path]: { a: 2 } }, { [LIMITS.path]: { b: 3 } });
+		send(selector, { type: "action", key: "", act: "page", value: "providers", mods: [] });
+		expect(ansiRow(selector, LIMITS_LABEL)).toContain("a: 2, b: 3");
+		send(selector, { type: "activate", key: "", item: LIMITS.path });
+		for (const key of [DOWN, ENTER, "\x01", "\x0b", "5", ENTER]) selector.handleInput(key);
+		expect(writes).toEqual([[LIMITS.path, { b: 5 }]]);
+		expect(ansiRow(selector, LIMITS_LABEL)).toContain("a: 2, b: 5");
+		global.set(LIMITS.path, { a: 7 });
+		selector.refreshValues();
+		expect(ansiRow(selector, LIMITS_LABEL)).toContain("a: 7, b: 5");
+	});
+
+	it("does not seed a project provider edit with its inherited limit", () => {
+		const { selector, writes } = scopedSettings({ [LIMITS.path]: { a: 2 } }, { [LIMITS.path]: { b: 3 } });
+		send(selector, { type: "action", key: "", act: "page", value: "providers", mods: [] });
+		send(selector, { type: "activate", key: "", item: LIMITS.path });
+		selector.handleInput(ENTER); // Edit provider a; its limit is inherited.
+		selector.handleInput(ENTER); // Submit without adding a project override.
+		expect(writes).toEqual([[LIMITS.path, { b: 3 }]]);
+		expect(ansiRow(selector, LIMITS_LABEL)).toContain("a: 2, b: 3");
+	});
+
+	it("edits only the project record and flags external changes to that scope", () => {
+		const { path } = BRANCH_FLOOR;
+		const { selector, writes, global, project, reload } = scopedSettings(
+			{ [path]: { year: 0.8 } },
+			{ [path]: { day: 0.25 } },
+		);
+		send(selector, { type: "action", key: "", act: "page", value: "chronicler", mods: [] });
+		expect(row(prefs(selector).props, path).control).toMatchObject({ value: '{"year":0.8,"day":0.25}' });
+		send(selector, { type: "activate", key: "", item: path });
+		expect(prefs(selector).props.editing?.draft).toBe('{"day":0.25}');
+		for (const key of ["\x01", "\x0b", '{"day":0.5}']) selector.handleInput(key);
+		global.set(path, { year: 0.9 });
+		reload();
+		expect(prefs(selector).props.lead).not.toContain("changed elsewhere");
+		project.set(path, { day: 0.4 });
+		reload();
+		expect(prefs(selector).props.lead).toContain("changed elsewhere");
+		expect(prefs(selector).props.editing?.draft).toBe('{"day":0.5}');
+		selector.handleInput(ENTER);
+		expect(writes).toEqual([[path, { day: 0.5 }]]);
+		expect(row(prefs(selector).props, path).control).toMatchObject({ value: '{"year":0.9,"day":0.5}' });
 	});
 
 	it("falls back to the overlay card when the terminal lacks prefs", () => {
@@ -272,6 +746,24 @@ describe("settings as a native prefs page", () => {
 		});
 		expect(row(props, "display.risky").warning).toBe("Can get you flagged");
 		expect(props.focus).toBe("theme.dark");
+	});
+
+	it("localizes section labels without changing native focus or setting identities", () => {
+		const previous = getLocale();
+		try {
+			setLocale("es");
+			const { selector, changes } = harness();
+			expect(prefs(selector).props.sections[0]).toMatchObject({ id: "theme", title: "Tema" });
+			expect(Bun.stripANSI(selector.render(180).join("\n"))).toContain("Tema");
+			selector.handleInput("\t");
+			expect(prefs(selector).props.focus).toBe("theme");
+			selector.handleInput("j");
+			expect(prefs(selector).props.focus).toBe("status-line");
+			send(selector, { type: "change", key: "", item: "display.colorBlind", value: true });
+			expect(changes).toContainEqual(["display.colorBlind", true]);
+		} finally {
+			setLocale(previous);
+		}
 	});
 
 	it("puts the status-line preview after its section on Appearance only", () => {
@@ -460,6 +952,40 @@ describe("settings as a native prefs page", () => {
 			expect(row(prefs(selector).props, path).control).toMatchObject({ value: "default" });
 		},
 	);
+
+	it("shows localized numeric validation without accepting an invalid setting", () => {
+		const previous = getLocale();
+		try {
+			setLocale("es");
+			const path = "compaction.thresholdTokens";
+			const entry: SettingsDisplayEntry = {
+				path,
+				type: "number",
+				defaultValue: -1,
+				ui: {
+					tab: "context",
+					label: "Token budget",
+					description: "Fixed token budget",
+					customInput: true,
+					options: [{ value: "default", label: "Default" }],
+				},
+			};
+			const { selector, values } = harness({}, { entries: [entry] });
+			send(selector, { type: "action", key: "", act: "page", value: "context", mods: [] });
+			send(selector, { type: "change", key: "", item: path, value: "__custom_number__" });
+			selector.handleInput("invalid");
+			selector.handleInput(ENTER);
+			expect(Bun.stripANSI(selector.render(180).join("\n"))).toContain("Ingresa un número finito.");
+			expect(values.get(path)).toBe(-1);
+			selector.handleInput("\x01");
+			selector.handleInput("\x0b");
+			selector.handleInput("120000");
+			selector.handleInput(ENTER);
+			expect(values.get(path)).toBe(120000);
+		} finally {
+			setLocale(previous);
+		}
+	});
 
 	it("shows the text editor's draft and cursor while the keys edit it, and submits a pointer change", () => {
 		const { selector, values } = harness();
@@ -1207,6 +1733,7 @@ describe("settings as a native prefs page", () => {
 it("Ctrl-G reloads the settings rows after editing and ignores repeated launches", async () => {
 	const edited = Promise.withResolvers<void>();
 	let opens = 0;
+	let cancelled = false;
 	const h = harness(
 		{},
 		{
@@ -1215,16 +1742,26 @@ it("Ctrl-G reloads the settings rows after editing and ignores repeated launches
 				await edited.promise;
 				h.values.set("display.colorBlind", true);
 			},
+			onCancel: () => {
+				cancelled = true;
+			},
 		},
 	);
 	const rendered = h.whenRendered(props => row(props, "display.colorBlind").changed === true);
 	h.selector.handleInput("\x07");
 	h.selector.handleInput("\x07");
 	expect(opens).toBe(1);
+	expect(h.selector.menuHistoryBlockedReason(undefined)).toBe("Finish the external settings edit first.");
+	expect(prefs(h.selector).props.lead).toContain("Finish the external settings edit first.");
+	send(h.selector, { type: "action", key: "", act: "close", mods: [] });
+	h.selector.handleInput("\x1b");
+	expect(cancelled).toBe(false);
 	edited.resolve();
 	await rendered;
 	expect(h.changes).toEqual([]);
 	expect(h.values.get("display.colorBlind")).toBe(true);
+	h.selector.handleInput("\x1b");
+	expect(cancelled).toBe(true);
 });
 
 it("an existing menu Ctrl-G binding wins over opening the settings file", () => {
@@ -1286,4 +1823,194 @@ it("Settings help is modal and focused search keeps question marks literal", () 
 	selector.handleInput("?");
 	expect(selector.render(80).join("\n")).not.toContain("Vim navigation");
 	expect(closed).toBe(false);
+});
+
+describe("settings global search drafts and exit", () => {
+	const ESC = "\x1b";
+	const PAGE_DOWN = "\x1b[6~";
+	const CARD: DescribeContext = { ...PREFS, supports: feature => feature !== "prefs" };
+	const ECHOES = Array.from({ length: 40 }, (_, index): SettingsDisplayEntry => ({
+		path: `test.echo${index}`,
+		type: "boolean",
+		defaultValue: false,
+		ui: { tab: "appearance", group: "Echoes", label: `Echo ${String(index).padStart(2, "0")}`, description: "" },
+	}));
+
+	beforeAll(async () => {
+		const dark = await getThemeByName("dark");
+		if (!dark) throw new Error("Failed to load dark theme");
+		setThemeInstance(dark);
+	});
+	beforeEach(() => {
+		setMenuSearchVimMode(false);
+	});
+
+	it("reveals the last confirmed match if End, / and Esc arrive before the next paint", () => {
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		try {
+			Object.defineProperty(process.stdout, "rows", { configurable: true, value: 24 });
+			const { selector } = harness({}, { entries: ECHOES });
+			for (const key of ["/", "echo", ENTER]) selector.handleInput(key);
+			expect(selector.render(120).map(Bun.stripANSI).join("\n")).not.toContain("Echo 39");
+
+			for (const key of ["\x1b[F", "/", ESC]) selector.handleInput(key);
+			expect(prefs(selector).props.focus).toBe("test.echo39");
+			const rows = selector.render(120).map(Bun.stripANSI).join("\n");
+			expect(rows).toContain("Echo 39");
+			expect(rows).not.toContain("Echo 00");
+		} finally {
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
+	});
+
+	it("returns to the paged result row when an emptied draft is cancelled", () => {
+		const { selector } = harness({}, { entries: ECHOES });
+		selector.handleInput("/");
+		selector.handleInput("echo");
+		selector.handleInput(ENTER);
+		for (let i = 0; i < 3; i++) selector.handleInput(PAGE_DOWN);
+		const before = selector.render(120);
+		const selected = prefs(selector).props.focus;
+		expect(selected).toMatch(/^test\.echo/);
+		expect(selected).not.toBe("test.echo0");
+
+		selector.handleInput("/");
+		for (let i = 0; i < 4; i++) selector.handleInput(BACKSPACE);
+		selector.render(120); // The empty draft paints the underlying tab.
+		selector.handleInput(ESC); // Cancelling the draft restores the confirmed pattern.
+
+		expect(selector.navigationSnapshot()).toMatchObject({ query: "echo", searchFocused: false });
+		expect(prefs(selector).props.focus).toBe(selected);
+		expect(selector.render(120)).toEqual(before);
+	});
+
+	it("seeds the full match count and selection on opening search and after clearing a draft", () => {
+		const entries: SettingsDisplayEntry[] = [
+			{
+				path: "appearance.themeBudget0",
+				type: "boolean",
+				defaultValue: false,
+				ui: { tab: "appearance", label: "Custom theme", description: "" },
+			},
+			{
+				path: "files.themeBudget19",
+				type: "boolean",
+				defaultValue: false,
+				ui: { tab: "files", label: "Theme", description: "" },
+			},
+		];
+		const { selector } = harness({}, { entries });
+		const checkBlank = () => {
+			expect(selector.render(120).map(Bun.stripANSI).join("\n")).toContain("2 matches");
+			expect(JSON.stringify(selector.describe(CARD))).toContain("2 matches");
+			expect(prefs(selector).props.sections.flatMap(section => section.rows.map(r => r.id))).toEqual([
+				"appearance.themeBudget0",
+			]);
+		};
+		const typeQuery = () => {
+			selector.handleInput("theme");
+			const { props } = prefs(selector);
+			// Files ranks higher, but the first row in the blank projection still matches.
+			expect(props.sections[0]?.page).toBe("files");
+			expect(props.focus).toBe("appearance.themeBudget0");
+		};
+
+		selector.handleInput("/");
+		checkBlank();
+		typeQuery();
+		selector.handleInput("zzzz");
+		expect(prefs(selector).props.focus).toBeNull();
+		selector.handleInput("\x01"); // Ctrl+A, Ctrl+K clear the draft in one edit.
+		selector.handleInput("\x0b");
+		checkBlank();
+		typeQuery();
+
+		// Clearing a nonempty result set retains its selected id in the full projection.
+		send(selector, { type: "select", key: "", item: "files.themeBudget19" });
+		selector.handleInput("\x01");
+		selector.handleInput("\x0b");
+		checkBlank();
+		selector.handleInput("theme");
+		expect(prefs(selector).props.focus).toBe("files.themeBudget19");
+	});
+
+	it("matches everything for whitespace, including rows on other tabs", () => {
+		const { selector } = harness();
+		selector.handleInput("/");
+		selector.handleInput(" ");
+		expect(prefs(selector).props.sections.flatMap(section => section.rows)).toHaveLength(ENTRIES.length);
+		expect(selector.render(120).map(Bun.stripANSI).join("\n")).toContain(`${ENTRIES.length} matches`);
+		expect(JSON.stringify(selector.describe(CARD))).toContain(`${ENTRIES.length} matches`);
+	});
+
+	it("restores the confirmed selection and viewport after a draft filters the selected row away", () => {
+		const { selector } = harness({}, { entries: ECHOES });
+		for (const key of ["/", "echo", ENTER, PAGE_DOWN, PAGE_DOWN, PAGE_DOWN]) selector.handleInput(key);
+		const before = selector.render(120);
+		const focus = prefs(selector).props.focus;
+		expect(focus).not.toBe("test.echo0");
+		selector.handleInput("/");
+		selector.handleInput(" zzzz");
+		expect(prefs(selector).props.focus).toBeNull();
+		selector.render(120);
+		selector.handleInput(ESC);
+		expect(prefs(selector).props).toMatchObject({ query: "echo", focus });
+		expect(selector.render(120)).toEqual(before);
+	});
+
+	it("shows a value changed through the search results on the returned-to tab", () => {
+		const { selector, values } = harness();
+		selector.handleInput("/");
+		selector.handleInput("color-blind");
+		selector.handleInput(ENTER);
+		selector.handleInput(ENTER); // Toggle the boolean result.
+		expect(values.get(COLOR_BLIND)).toBe(true);
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ tab: "appearance", searching: false });
+		expect(row(prefs(selector).props, COLOR_BLIND)).toEqual(
+			row(prefs(harness({ [COLOR_BLIND]: true }).selector).props, COLOR_BLIND),
+		);
+	});
+
+	it("shows the scope selected during search on the returned-to tab", () => {
+		const { selector } = scopedSettings({ [COLOR_BLIND]: false }, { [COLOR_BLIND]: true });
+		expect(ansiRow(selector, "Color-blind mode")).toContain("true");
+		selector.handleInput("/");
+		selector.handleInput("color");
+		selector.handleInput(PREVIOUS_SCOPE); // Project → User
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global", searching: false });
+		expect(ansiRow(selector, "Color-blind mode")).toContain("false");
+		expect(row(prefs(selector).props, COLOR_BLIND)).toEqual(
+			row(
+				prefs(scopedSettings({ [COLOR_BLIND]: false }, { [COLOR_BLIND]: true }, "global").selector).props,
+				COLOR_BLIND,
+			),
+		);
+	});
+
+	it("shows a tool registered just before search opens once search is cancelled", () => {
+		const tool = (name: string): SettingsToolEntry => ({
+			name,
+			available: true,
+			status: "Direct",
+			description: `${name} tool`,
+			setting: "",
+		});
+		let inventory = [tool("alpha_tool")];
+		const { selector } = harness({}, { tools: () => inventory });
+		send(selector, { type: "action", key: "", act: "page", value: "tools", mods: [] });
+		const labels = () => prefs(selector).props.sections.flatMap(section => section.rows.map(r => r.label));
+		expect(labels()).toContain("alpha_tool");
+
+		inventory = [tool("alpha_tool"), tool("beta_tool")];
+		selector.handleInput("/");
+		selector.handleInput(ESC);
+
+		expect(selector.navigationSnapshot()).toMatchObject({ tab: "tools", searching: false });
+		expect(labels()).toContain("beta_tool");
+	});
 });

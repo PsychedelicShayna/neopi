@@ -36,6 +36,7 @@ import autoloadTemplate from "../prompts/skills/autoload.md" with { type: "text"
 import userInvocationTemplate from "../prompts/skills/user-invocation.md" with { type: "text" };
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
 import type { SkillPromptDetails } from "../session/messages";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { expandTilde } from "../tools/path-utils";
 
 export { allowsSkillTokens, SKILL_TOKEN_RE };
@@ -46,6 +47,7 @@ const CUSTOM_DIR_PROVIDER_ID = "custom";
 export interface Skill {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	filePath: string;
 	baseDir: string;
 	source: string;
@@ -155,12 +157,21 @@ interface CollisionResolution {
 function resolveCollision(
 	skillMap: Map<string, Skill>,
 	admitted: Map<string, AdmittedBody>,
+	admittedByRawName: Map<string, Set<string>>,
 	candidate: Skill,
 	candidateBody: string,
 	candidateFrontmatter: SkillFrontmatter | undefined,
 	namespace: string,
 ): CollisionResolution | undefined {
-	const existingEntries = [...admitted.entries()].filter(([_, e]) => e.rawName === candidate.name);
+	const existingNames = admittedByRawName.get(candidate.name);
+	if (!existingNames || existingNames.size === 0) {
+		return { name: candidate.name, dropped: [] };
+	}
+	const existingEntries: Array<[string, AdmittedBody]> = [];
+	for (const name of existingNames) {
+		const entry = admitted.get(name);
+		if (entry) existingEntries.push([name, entry]);
+	}
 	if (existingEntries.length === 0) {
 		return { name: candidate.name, dropped: [] };
 	}
@@ -273,6 +284,7 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 		skills: result.items.map(capSkill => ({
 			name: capSkill.name,
 			description: typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: options.source,
@@ -359,18 +371,46 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	const realPathSet = new Set<string>();
 	/** Admission per registered skill name; identical raw name + body collapses silently. */
 	const admitted = new Map<string, AdmittedBody>();
+	/** Secondary index: rawName -> admitted registered names for O(1) collision lookup. */
+	const admittedByRawName = new Map<string, Set<string>>();
+	const recordAdmitted = (registeredName: string, entry: AdmittedBody): void => {
+		const previous = admitted.get(registeredName);
+		if (previous && previous.rawName !== entry.rawName) {
+			const prevSet = admittedByRawName.get(previous.rawName);
+			prevSet?.delete(registeredName);
+			if (prevSet && prevSet.size === 0) admittedByRawName.delete(previous.rawName);
+		}
+		admitted.set(registeredName, entry);
+		let names = admittedByRawName.get(entry.rawName);
+		if (!names) {
+			names = new Set();
+			admittedByRawName.set(entry.rawName, names);
+		}
+		names.add(registeredName);
+	};
+	const removeAdmitted = (registeredName: string): void => {
+		const existing = admitted.get(registeredName);
+		if (!existing) return;
+		admitted.delete(registeredName);
+		const names = admittedByRawName.get(existing.rawName);
+		names?.delete(registeredName);
+		if (names && names.size === 0) admittedByRawName.delete(existing.rawName);
+	};
 	const collisionWarnings: SkillWarning[] = [];
+
+	const includeGlobs = includeSkills.map(pattern => new Bun.Glob(pattern));
+	const ignoreGlobs = ignoredSkills.map(pattern => new Bun.Glob(pattern));
 
 	// Check if skill name matches any of the include patterns
 	function matchesIncludePatterns(name: string): boolean {
-		if (includeSkills.length === 0) return true;
-		return includeSkills.some(pattern => new Bun.Glob(pattern).match(name));
+		if (includeGlobs.length === 0) return true;
+		return includeGlobs.some(glob => glob.match(name));
 	}
 
 	// Check if skill name matches any of the ignore patterns
 	function matchesIgnorePatterns(name: string): boolean {
-		if (ignoredSkills.length === 0) return false;
-		return ignoredSkills.some(pattern => new Bun.Glob(pattern).match(name));
+		if (ignoreGlobs.length === 0) return false;
+		return ignoreGlobs.some(glob => glob.match(name));
 	}
 
 	const disabledSkillNames = new Set(
@@ -416,14 +456,14 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			});
 			return undefined;
 		}
-		const resolved = resolveCollision(skillMap, admitted, skill, body, frontmatter, namespace);
+		const resolved = resolveCollision(skillMap, admitted, admittedByRawName, skill, body, frontmatter, namespace);
 		if (!resolved) return undefined;
 		const { name, warning, dropped, displaced } = resolved;
 		if (disabledSkillNames.has(name) || matchesIgnorePatterns(name)) return undefined;
 
 		for (const droppedName of dropped) {
 			skillMap.delete(droppedName);
-			admitted.delete(droppedName);
+			removeAdmitted(droppedName);
 			// The alias no longer exists: retract the warning that advertised it.
 			const stale = collisionWarnings.findIndex(w => w.message.endsWith(`available as "${droppedName}"`));
 			if (stale !== -1) collisionWarnings.splice(stale, 1);
@@ -435,7 +475,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			displacedSkill.name = displaced.newName;
 			if (!disabledSkillNames.has(displaced.newName) && !matchesIgnorePatterns(displaced.newName)) {
 				skillMap.set(displaced.newName, displacedSkill);
-				admitted.set(displaced.newName, displacedEntry);
+				recordAdmitted(displaced.newName, displacedEntry);
 			}
 			collisionWarnings.push({ skillPath: displacedSkill.filePath, message: displaced.warning });
 		}
@@ -444,7 +484,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		const rawName = skill.name;
 		skill.name = name;
 		skillMap.set(name, skill);
-		admitted.set(name, { rawName, body, frontmatter, namespace, filePath: skill.filePath });
+		recordAdmitted(name, { rawName, body, frontmatter, namespace, filePath: skill.filePath });
 		return name;
 	}
 
@@ -472,6 +512,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		const skill: Skill = {
 			name: capSkill.name,
 			description: typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
@@ -515,6 +556,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					name: capSkill.name,
 					description:
 						typeof capSkill.frontmatter?.description === "string" ? capSkill.frontmatter.description : "",
+					tags: readSlashCommandTags(capSkill.frontmatter),
 					filePath: capSkill.path,
 					baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 					source: "custom:user",
@@ -598,6 +640,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		skillMap.set(capSkill.name, {
 			name: capSkill.name,
 			description: sanitizeManagedDescription(rawDescription),
+			tags: readSlashCommandTags(capSkill.frontmatter),
 			filePath: capSkill.path,
 			baseDir: capSkill.path.replace(/[\\/]SKILL\.md$/, ""),
 			source: `${capSkill._source.provider}:${capSkill.level}`,
@@ -857,7 +900,8 @@ export type SkillPromptInput = Pick<ParsedSkillInvocation, "args"> & Partial<Pic
 export async function loadSkillPromptBody(skill: Pick<Skill, "filePath">): Promise<string> {
 	const content = await Bun.file(skill.filePath).text();
 	// Only the body is used: keep HTML comments (`repair: false`) and leave YAML
-	// diagnostics to the loader, which already parsed this frontmatter.
+	// diagnostics to the loader, which already parsed this frontmatter. Stripping
+	// the fence needs no TOML sidecar, so none is read (plugin containment holds).
 	return parseFrontmatter(content, { source: skill.filePath, repair: false, level: "off" }).body.trim();
 }
 

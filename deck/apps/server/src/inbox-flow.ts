@@ -26,7 +26,7 @@ export function defaultInboxGraph(repository = ""): RoutineGraph {
 			{ id: "route", type: "operation.inbox-route", config: { repository } },
 			{ id: "file", type: "action.file-issue", config: { request: {
 				host: from("route", "host"), owner: from("route", "owner"), repo: from("route", "repo"),
-				title: from("inbox", "title"), body: from("inbox", "body"), labels: ["needs-triage"],
+				title: from("inbox", "title"), body: from("inbox", "body"), labels: ["needs triage"],
 			} } },
 			{ id: "acknowledge", type: "action.ack-inbox", config: {} },
 		],

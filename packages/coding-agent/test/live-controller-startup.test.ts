@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { LiveSessionController } from "../src/live/controller";
-import { LivePersonaStore, type LivePersonaState } from "../src/live/personas";
+import * as personas from "../src/live/personas";
+import * as ingest from "../src/live/ingest-settings";
+import { Settings } from "../src/config/settings";
 import type { AgentSession } from "../src/session/agent-session";
 
 afterEach(() => vi.restoreAllMocks());
@@ -12,16 +14,20 @@ describe("live startup cancellation", () => {
 	] as const) {
 		it(`closes a late transport without connecting after stop completes during ${window} loading`, async () => {
 			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<LivePersonaState>();
-			const state: LivePersonaState = { schemaVersion: 1, personas: {} };
-			let reads = 0;
-			vi.spyOn(LivePersonaStore.prototype, "read").mockImplementation(async () => {
-				if (++reads === pausedRead) {
+			const release = Promise.withResolvers<void>();
+			if (pausedRead === 1) {
+				vi.spyOn(personas, "resolveLiveInstructions").mockImplementation(async () => {
 					entered.resolve();
-					return release.promise;
-				}
-				return state;
-			});
+					await release.promise;
+					return personas.defaultLiveInstructions;
+				});
+			} else {
+				vi.spyOn(ingest, "resolveLiveIngestSettings").mockImplementation(async () => {
+					entered.resolve();
+					await release.promise;
+					return ingest.normalizeLiveIngestSettings(undefined);
+				});
+			}
 			const connect = vi.fn(async () => {});
 			const close = vi.fn(async () => {});
 			const recorder = vi.fn(() => ({ stop() {} }));
@@ -30,6 +36,7 @@ describe("live startup cancellation", () => {
 				session: {
 					messages: [],
 					modelRegistry: { authStorage: {} },
+					settings: Settings.isolated(),
 					sessionId: "startup-cancellation-test",
 					sessionManager: { getCwd: () => process.cwd() },
 					subscribe: () => () => {},
@@ -53,7 +60,7 @@ describe("live startup cancellation", () => {
 				expect(terminal).toHaveBeenCalledTimes(1);
 				expect(connect).not.toHaveBeenCalled();
 				expect(close).not.toHaveBeenCalled();
-				release.resolve(state);
+				release.resolve();
 				const error = await rejected;
 				expect(error).toBeInstanceOf(Error);
 				expect(String(error)).toContain("stopped");
@@ -64,7 +71,7 @@ describe("live startup cancellation", () => {
 				expect(close).toHaveBeenCalledTimes(1);
 				expect(terminal).toHaveBeenCalledTimes(1);
 			} finally {
-				release.resolve(state);
+				release.resolve();
 				await rejected;
 				await controller.stop();
 			}

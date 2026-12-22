@@ -15,6 +15,7 @@
     "allowImportingTsExtensions": false,
     "forceConsistentCasingInFileNames": true,
     "noEmit": true,
-    "types": ["bun", "assets"]
+    "types": ["bun", "assets"],
+    "typeRoots": ["./node_modules/@types", "../types"]
   }
 }

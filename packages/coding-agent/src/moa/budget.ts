@@ -37,7 +37,7 @@ export interface FitHopRequest {
 }
 
 export type FitHopResult =
-	| { ok: true; parts: HopParts; envelope: string }
+	| { ok: true; parts: HopParts; envelope: string; remainingTokens: number }
 	| { ok: false; neededTokens: number; availableTokens: number };
 
 const DEFAULT_RESERVE = 16_384;
@@ -119,8 +119,25 @@ export function fitHopRequest(request: FitHopRequest): FitHopResult {
 		const parts = fillParts(request, available, tokenizer);
 		const envelope = request.assemble(parts);
 		needed = measure(envelope);
-		if (needed <= budget) return { ok: true, parts, envelope };
+		if (needed <= budget) return { ok: true, parts, envelope, remainingTokens: budget - needed };
 		available = Math.max(0, available - (needed - budget));
 	}
 	return { ok: false, neededTokens: needed, availableTokens: Math.max(0, budget) };
+}
+
+/** Return the beginning of the longest contiguous exchange suffix that fits. */
+export function fittingHistoryStart(
+	messages: readonly Message[],
+	remainingTokens: number,
+	tokenizer: Pick<Tokenizer, "countMessage">,
+): number {
+	if (!Number.isFinite(remainingTokens)) return 0;
+	let start = messages.length;
+	while (start >= 2) {
+		const cost = tokenizer.countMessage(messages[start - 2]!) + tokenizer.countMessage(messages[start - 1]!);
+		if (cost > remainingTokens) break;
+		remainingTokens -= cost;
+		start -= 2;
+	}
+	return start;
 }

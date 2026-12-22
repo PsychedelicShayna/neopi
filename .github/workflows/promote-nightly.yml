@@ -1,7 +1,7 @@
 name: promote-nightly
 
 # Monthly promotion request from integration into the default branch.
-# Opens a sync/promote-<date> PR labelled human: pending; the owner merges.
+# Opens a sync/promote-<date> chore PR; the owner merges.
 
 on:
    schedule:
@@ -45,7 +45,7 @@ jobs:
               branch="sync/promote-$date"
               existing=$(gh pr list --base "$BASE" --head "$branch" --state open --json number --jq '.[0].number // empty')
               if [ -n "$existing" ]; then
-                 gh pr edit "$existing" --add-label "human: pending"
+                 gh pr edit "$existing" --add-label chore
                  echo "number=$existing" >> "$GITHUB_OUTPUT"
                  exit 0
               fi
@@ -73,10 +73,9 @@ jobs:
                  echo "- [ ] Tested locally (not run: promotion PR)"
                  echo "- [ ] CHANGELOG updated (not applicable: promotion PR)"
               } > "$body"
-              promotion_labels=(--label enhancement --label "human: pending" --label "review: codex")
               url=$(gh pr create --base "$BASE" --head "$branch" \
                  --title "chore(promote): nightly into neopi $date" \
-                 --body-file "$body" "${promotion_labels[@]}")
+                 --body-file "$body" --label chore)
               number=${url##*/}
               [ -n "$number" ] || { echo "::error::could not determine the promotion PR number"; exit 1; }
               echo "number=$number" >> "$GITHUB_OUTPUT"

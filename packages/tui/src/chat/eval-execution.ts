@@ -105,6 +105,7 @@ export class EvalExecutionComponent extends Container {
 			showHiddenMarker: false,
 			showExpandHint: false,
 			styleLine: line => theme.fg("muted", line),
+			balancedPlainStyle: true,
 			normalizeLine: clampDisplayLine,
 		});
 

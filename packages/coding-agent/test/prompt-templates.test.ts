@@ -465,7 +465,7 @@ describe("subagent peer roster prompt", () => {
 		expect(rendered).toContain("IdleReviewer");
 		expect(rendered).toContain("1 parked peer(s) omitted");
 		expect(rendered).toContain("Read bare `history://`");
-		expect(rendered).toContain('path: "agent://<id>"');
+		expect(rendered).toContain("Address peers by exact roster id");
 		expect(rendered).not.toContain("ParkedSecretId");
 		expect(rendered).not.toContain("secret parked label");
 		expect(rendered).not.toContain("reviewing classified.diff");

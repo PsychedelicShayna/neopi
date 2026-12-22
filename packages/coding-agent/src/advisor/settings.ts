@@ -37,7 +37,7 @@ function deliverySetting(severity: "nit" | "concern" | "blocker", defaultTiming:
 			group: "Advisor",
 			label: `Advisor ${severity.charAt(0).toUpperCase()}${severity.slice(1)} Delivery`,
 			description:
-				"When admitted notes reach the primary. On yield waits for the actual run end, not an intermediate step. Next tool call waits for a safe completed tool-call boundary without cancelling tools or generation. Interrupt is unsupported.",
+				"On yield waits for the run to end. Next tool call delivers at a safe boundary without cancelling work, even if there is no tool call.",
 			options: [
 				{ value: "on-yield", label: "On yield" },
 				{ value: "next-tool-call", label: "Next tool call" },
@@ -146,7 +146,7 @@ export const cfgAdvisorSyncBacklog = register({
 		group: "Advisor",
 		label: "Advisor Sync Backlog",
 		description:
-			"Pause main agent until advisor backlog falls below threshold. Numeric values cap wait at 30 seconds; strict waits for all scheduled reviews without a wall-clock cap. Off disables catch-up delays. Abort, failure, and disposal release waits.",
+			"For advisors scheduled now, wait for backlog to fall below the chosen number (up to 30 seconds). Strict waits for an empty backlog with no timeout. Advisors can override this default.",
 		condition: "advisorEnabled",
 	},
 });
@@ -161,14 +161,14 @@ export const cfgAdvisorImmuneTurns = register({
 		group: "Advisor",
 		label: "Advisor Immune Turns",
 		description:
-			"After an advisor concern or blocker interrupts, route further concerns as non-interrupting asides for this many primary turns. Blockers are exempt from the cooldown.",
+			"After advice redirects the main agent, keep non-blocking notes as asides for this many turns, or save them if the agent is idle. 0 disables the cooldown.",
 		options: [
-			{ value: "0", label: "0 steps", description: "No cooldown." },
-			{ value: "1", label: "1 step" },
-			{ value: "2", label: "2 steps" },
-			{ value: "3", label: "3 steps", description: "Default." },
-			{ value: "4", label: "4 steps" },
-			{ value: "5", label: "5 steps" },
+			{ value: "0", label: "0 turns", description: "No cooldown." },
+			{ value: "1", label: "1 turn" },
+			{ value: "2", label: "2 turns" },
+			{ value: "3", label: "3 turns", description: "Default." },
+			{ value: "4", label: "4 turns" },
+			{ value: "5", label: "5 turns" },
 		],
 		condition: "advisorEnabled",
 	},
@@ -185,11 +185,11 @@ export const cfgAdvisorContinueSeverity = register({
 		group: "Advisor",
 		label: "Advisor Continue Severity",
 		description:
-			"Minimum severity of an advisor note that wakes the agent after it finished with a final answer. Lower-severity notes stay as a card at the end of the transcript and reach the agent with your next message.",
+			"Minimum severity for advice to wake a finished agent if wake is allowed. Lower-severity notes stay in the transcript and reach the agent with your next message.",
 		options: [
-			{ value: "nit", label: "Nit", description: "Every note continues the run." },
-			{ value: "concern", label: "Concern", description: "Concerns and blockers continue the run. Default." },
-			{ value: "blocker", label: "Blocker", description: "Only blockers continue the run." },
+			{ value: "nit", label: "Nit", description: "Any severity can wake the agent." },
+			{ value: "concern", label: "Concern", description: "Concerns and blockers can wake the agent. Default." },
+			{ value: "blocker", label: "Blocker", description: "Only blockers can wake the agent." },
 		],
 		condition: "advisorEnabled",
 	},
@@ -205,8 +205,7 @@ export const cfgAdvisorReviewMode = register({
 		tab: "model",
 		group: "Advisor",
 		label: "Advisor Review Mode",
-		description:
-			"Default advisor cadence when no WATCHDOG.yml roster is present. turn reviews every primary turn; agent-end reviews only final yields.",
+		description: "Choose the default review cadence; an advisor’s own mode can override it.",
 		options: [
 			{ value: "turn", label: "Every turn", description: "Review every primary update (tool-call round)." },
 			{ value: "agent-end", label: "Agent end", description: "Review only at final yields (once per run)." },
@@ -225,7 +224,7 @@ export const cfgAdvisorReviewInterval = register({
 		group: "Advisor",
 		label: "Advisor Review Interval",
 		description:
-			"Default advisor cadence when no WATCHDOG.yml roster is present: review every Nth eligible primary update. 1 = every update. Skipped updates are sent with the next scheduled review.",
+			"Review every Nth eligible update unless the advisor specifies its own interval. Skipped updates are batched.",
 		options: [
 			{ value: "1", label: "Every eligible update", description: "Default." },
 			{ value: "2", label: "Every 2nd" },
@@ -268,7 +267,7 @@ export const cfgAdvisorEvictStaleResults = register({
 		group: "Advisor",
 		label: "Advisor Evict Stale Results",
 		description:
-			"Before each review, replace the advisor's read/grep/glob output from older reviews with a short placeholder. The latest review is kept.",
+			"Shrink advisor context by replacing some older read, grep and glob results when savings justify it. The last review’s tool results are kept.",
 		condition: "advisorEnabled",
 	},
 });

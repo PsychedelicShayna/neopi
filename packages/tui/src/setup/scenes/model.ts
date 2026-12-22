@@ -1,5 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { SgrMouseEvent } from "../../mouse";
 import { Text } from "../../components/text";
@@ -53,7 +54,15 @@ class ModelSceneController implements SetupSceneController {
 
 	constructor(host: SetupSceneHost) {
 		this.#host = host;
-		this.#browser = new ModelBrowser(host.ctx.modelSource);
+		this.#browser = new ModelBrowser(host.ctx.modelSource, {
+			emptyText: () => t("cli.commands.setup.model_picker.empty"),
+			listSource: () =>
+				this.#discoveryError !== undefined
+					? { kind: "error", reason: this.#discoveryError }
+					: this.#discovering
+						? { kind: "loading", message: t("cli.commands.setup.model_picker.discovering") }
+						: undefined,
+		});
 		this.#browser.onActivate = item => {
 			void this.#select(item.model, item.selector);
 		};
@@ -94,16 +103,18 @@ class ModelSceneController implements SetupSceneController {
 
 	render(width: number, maxLines?: number): readonly string[] {
 		const status = this.#status();
-		const intro = new Text(
-			status
-				? theme.fg(status.color, status.text)
-				: theme.fg(
-						"muted",
-						`Type to search. ${formatKeyHint("enter")} saves the highlighted model as your default.`,
-					),
-			0,
-			0,
-		);
+		const intro = status
+			? new Text(theme.fg(status.color, status.text), 0, 0)
+			: this.#items.length > 0
+				? new Text(
+						theme.fg(
+							"muted",
+							`Type to search. ${formatKeyHint("enter")} saves the highlighted model as your default.`,
+						),
+						0,
+						0,
+					)
+				: undefined;
 		if (!this.#step) {
 			this.#step = new WizardStep({
 				kind: "choice",
@@ -144,7 +155,7 @@ class ModelSceneController implements SetupSceneController {
 				this.#host.finish("skipped");
 				return;
 			case "retry":
-				if (this.#discoveryError !== undefined) void this.#refreshModels();
+				if (this.#canRetry()) void this.#refreshModels();
 				return;
 			case "save": {
 				const selected = this.#browser.pickerSelected;
@@ -157,20 +168,24 @@ class ModelSceneController implements SetupSceneController {
 		}
 	}
 
-	/** The latest in-flight or failed operation, as one line of status copy. */
+	/** Save status and background discovery above usable rows; the browser owns blocked list states. */
 	#status(): (StyledLine & { readonly busy: boolean }) | undefined {
 		if (this.#saving !== undefined) {
 			return { text: `Saving ${this.#saving} as the default model…`, color: "muted", busy: true };
 		}
 		if (this.#saveError !== undefined) return { text: this.#saveError, color: "error", busy: false };
+		if (this.#items.length === 0) return undefined;
 		if (this.#discoveryError !== undefined) return { text: this.#discoveryError, color: "error", busy: false };
-		if (this.#discovering) return { text: "Discovering available models…", color: "muted", busy: true };
+		if (this.#discovering)
+			return { text: t("cli.commands.setup.model_picker.discovering"), color: "muted", busy: true };
 		return undefined;
 	}
 
 	/** Discovery failed and nothing is listed: Enter and the primary action retry it. */
 	#canRetry(): boolean {
-		return this.#discoveryError !== undefined && this.#browser.pickerSelected === null;
+		return (
+			this.#discoveryError !== undefined && !this.#browser.filterFocused && this.#browser.pickerSelected === null
+		);
 	}
 
 	#describeSheet(): NativeNode {
@@ -189,6 +204,7 @@ class ModelSceneController implements SetupSceneController {
 			browser.value,
 			browser.cursor,
 			browser.pickerSelected,
+			browser.filterFocused,
 			this.#current,
 			this.#discovering,
 			this.#discoveryError,
@@ -197,26 +213,16 @@ class ModelSceneController implements SetupSceneController {
 		];
 		return this.#sheet.get(deps, () => {
 			const rows = browser.pickerRows(catalogue, view, this.#current);
-			const listed = view.count > 0 || query.length > 0;
-			const state: TspPickerProps["state"] = listed
-				? "ready"
-				: this.#discoveryError !== undefined
-					? "error"
-					: this.#discovering
-						? "loading"
-						: "ready";
 			const saving = this.#saving !== undefined;
 			const retry = this.#canRetry();
 			const primary = retry
 				? pickerAction("retry", "Retry", "enter", { primary: true })
-				: pickerAction("save", saving ? "Saving…" : "Set as default", "enter", {
-						primary: true,
-						...(saving
-							? { disabled: "Saving the default model" }
-							: rows.selected
-								? {}
-								: { disabled: "No model highlighted" }),
-					});
+				: saving || rows.selected
+					? pickerAction("save", saving ? "Saving…" : "Set as default", "enter", {
+							primary: true,
+							...(saving ? { disabled: "Saving the default model" } : {}),
+						})
+					: undefined;
 			// The reconciler hoists the picker into `layer`; the column is its place in the page.
 			return dockedPicker(
 				{
@@ -230,10 +236,7 @@ class ModelSceneController implements SetupSceneController {
 					preview: "side",
 					placeholder: "Search models…",
 					...rows,
-					state,
-					...(state === "error" && this.#discoveryError !== undefined ? { message: this.#discoveryError } : {}),
-					empty: "No models yet. Skip this step and run /login to sign in to a provider.",
-					actions: [pickerAction("skip", "Skip", "escape", { end: true }), primary],
+					actions: [pickerAction("skip", "Skip", "escape", { end: true }), ...(primary ? [primary] : [])],
 				},
 				this.#saveError === undefined
 					? preview
@@ -247,7 +250,7 @@ class ModelSceneController implements SetupSceneController {
 			return [span("Saving "), span(this.#saving, "mono"), span(" as your default model…")];
 		if (this.#saveError !== undefined) return [span(`Couldn't save the default model: ${this.#saveError}`, "error")];
 		if (this.#discoveryError !== undefined && this.#items.length > 0) return [span(this.#discoveryError, "error")];
-		if (this.#discovering && this.#items.length > 0) return "Looking for more models…";
+		if (this.#discovering && this.#items.length > 0) return t("cli.commands.setup.model_picker.discovering");
 		return SHEET_SUBTITLE;
 	}
 
@@ -255,16 +258,20 @@ class ModelSceneController implements SetupSceneController {
 	#describeInline(): NativeNode {
 		const status = this.#status();
 		const enter = formatKeyHint("enter");
-		return this.#inline.get([status?.text, status?.color, status?.busy, enter], () => {
-			let intro: NativeChild;
+		const hasModels = this.#items.length > 0;
+		return this.#inline.get([status?.text, status?.color, status?.busy, enter, hasModels], () => {
+			let intro: NativeChild | undefined;
 			if (status?.busy) {
 				intro = node("spinner", { label: [span(status.text, status.color)] });
 			} else if (status) {
 				intro = text([span(status.text, status.color)]);
-			} else {
+			} else if (hasModels) {
 				intro = text([span(`Type to search. ${enter} saves the highlighted model as your default.`, "muted")]);
 			}
-			return col([{ ...intro, key: "intro" }, this.#browser], { gap: "sm", role: "omp.setup.model" });
+			return col(intro ? [{ ...intro, key: "intro" }, this.#browser] : [this.#browser], {
+				gap: "sm",
+				role: "omp.setup.model",
+			});
 		});
 	}
 

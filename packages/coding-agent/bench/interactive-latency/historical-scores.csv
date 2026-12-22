@@ -1,0 +1,13 @@
+regime,round,idea,decision,metric,train,train_half_interval,held_out,held_out_half_interval,correct,exactly_once
+serial,0,stock,baseline,latency_s,2.147591,0.050927,2.184871,0.079896,1.000000,1.000000
+serial,1,native-locale-load,revert,latency_s,2.127284,0.038368,2.127008,0.046021,1.000000,1.000000
+serial,2,provider-scoped-context,keep,latency_s,2.062917,0.024356,2.071233,0.044863,1.000000,1.000000
+serial,3,pass-local-fingerprint,revert,latency_s,2.035247,0.017507,2.113056,0.110209,1.000000,1.000000
+serial,4,input-cadence,revert,latency_s,2.013734,0.025141,2.019535,0.025262,1.000000,1.000000
+serial,5,single-context-build,revert,latency_s,2.015085,0.023146,2.005137,0.011189,1.000000,1.000000
+parallel,0,provider-scoped-context,baseline,start_ratio,0.993919,0.038457,1.025457,0.037177,1.000000,1.000000
+parallel,1,revision-index,revert,start_ratio,0.995081,0.032509,1.006730,0.041090,1.000000,1.000000
+parallel,2,metadata-batching,revert,start_ratio,0.994587,0.030901,1.017395,0.029221,1.000000,1.000000
+parallel,3,launch-settings,revert,start_ratio,0.998689,0.028114,1.018788,0.037634,1.000000,1.000000
+parallel,4,empty-merge,revert,start_ratio,1.000660,0.041597,1.010452,0.048762,1.000000,1.000000
+parallel,5,unique-skill-index,revert,start_ratio,1.008726,0.041508,1.006205,0.072799,1.000000,1.000000

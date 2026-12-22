@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
+import { normalizeMeterReport } from "../src/auth/usage-report";
 import type { UsageFetchContext } from "../src/usage";
 import {
 	factoryDroidRankingStrategy,
@@ -73,6 +74,10 @@ describe("parseFactoryDroidUsage", () => {
 
 		const balance = report?.limits.find(limit => limit.id === "factory-droid:extra-balance");
 		expect(balance?.amount).toMatchObject({ limit: 12.5, remaining: 12.5, unit: "usd" });
+		if (!report) throw new Error("expected a Factory routing report");
+		expect(normalizeMeterReport(report, "factory-droid")?.limits.map(limit => limit.id)).not.toContain(
+			"factory-droid:extra-balance",
+		);
 	});
 
 	it("reads lapsed windows as fresh, even when frozen at 100% used", () => {
@@ -110,6 +115,11 @@ describe("parseFactoryDroidUsage", () => {
 		const standard5h = report?.limits.find(limit => limit.id === "factory-droid:standard:5h");
 		expect(standard5h?.amount.used).toBe(85);
 		expect(standard5h?.status).toBe("ok");
+		if (!report) throw new Error("expected a Factory routing report");
+		const meters = normalizeMeterReport(report, "factory-droid")?.limits.map(limit => limit.id);
+		expect(meters).toContain("factory-droid:core:monthly");
+		expect(meters).not.toContain("factory-droid:core:5h");
+		expect(meters).not.toContain("factory-droid:core:weekly");
 	});
 
 	it("treats a window ending exactly at fetch time as active but a past end as lapsed", () => {
@@ -237,6 +247,7 @@ describe("factoryDroidUsageProvider.fetchUsage", () => {
 		expect(seenUrl).toBe("https://api.eu.factory.ai/api/billing/limits");
 		expect(seenHeaders.authorization).toBe("Bearer workos-token");
 		expect(seenHeaders["x-factory-client"]).toBe("cli");
+		expect(seenHeaders["x-factory-request-surface"]).toBe("cli_tui");
 		expect(seenHeaders["x-factory-org-id"]).toBe("canonical-org");
 	});
 

@@ -4,15 +4,23 @@
  * transcript rows from persisted message entries; holding the row construction
  * here keeps the two byte-for-byte identical.
  */
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Component } from "../tui";
 import { formatBytes, formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import { span } from "../native/describe";
 import type { JobSnapshot } from "../tools/wait";
-import type { DaemonSnapshot } from "../tools/daemon";
-import { type CustomMessage, type FileMentionMessage, resolveAbortLabel, shouldRenderAbortReason } from "./messages";
+import { type PersistedSnapshot, serviceView } from "../tools/daemon";
+import {
+	type AsyncNotifyDetails,
+	type CustomMessage,
+	type FileMentionMessage,
+	resolveAbortLabel,
+	shouldRenderAbortReason,
+} from "./messages";
 import { createIrcMessageCard } from "../tools/wait";
+import { IrcMessageBlock, type IrcMessageDetails, ircMessageView, isOperatorIrcNotice } from "./irc-message";
 import {
 	formatArtifactErrorNotice,
 	formatMinimizedMeta,
@@ -20,7 +28,14 @@ import {
 	type OutputMeta,
 } from "../tools/output-meta";
 import type { OutputArtifactError } from "../tools/streaming-output";
-import { formatStyledPath, replaceTabs, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
+import {
+	formatStyledPath,
+	PREVIEW_LIMITS,
+	replaceTabs,
+	sanitizeDisplayLines,
+	TRUNCATE_LENGTHS,
+	truncateToWidth,
+} from "../render/render-utils";
 import { canonicalizeMessage } from "./thinking-display";
 import { ToolActivityContainer } from "../chrome/tool-activity";
 import { CustomMessageComponent } from "./custom-message";
@@ -34,8 +49,7 @@ type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
 
 /**
  * Render an `async-result` custom message (a completed background bash/task job,
- * or a batch of them) as a transcript block of one "Background job completed"
- * row per job.
+ * or a batch of them) as a completion row per job with opt-in output previews.
  */
 export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivityContainer {
 	const details = (
@@ -50,6 +64,7 @@ export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivit
 				label?: string;
 				durationMs?: number;
 				meta?: OutputMeta;
+				transcriptPreview?: string;
 			}>;
 			meta?: OutputMeta;
 		}>
@@ -63,6 +78,7 @@ export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivit
 						type: details?.type,
 						label: details?.label,
 						durationMs: details?.durationMs,
+						transcriptPreview: undefined,
 					},
 				];
 	const rows: TranscriptStatusRow[] = [];
@@ -72,16 +88,35 @@ export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivit
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
 		rows.push({
 			parts: [
-				{ text: `${theme.status.success} Background job completed`, color: "success" },
+				{
+					text: t("overlays.transcript_render_helpers.job_completed_status", {
+						success: `${theme.status.success}`,
+					}),
+					color: "success",
+				},
 				{ text: `[${type}]`, color: "dim" },
 				{ text: jobId, color: "accent" },
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
 			native: {
 				tone: "success",
-				message: [span("Background job completed"), ...facts([type, jobId, duration])],
+				message: [span(t("overlays.transcript_render_helpers.job_completed")), ...facts([type, jobId, duration])],
 			},
 		});
+		if (job.transcriptPreview) {
+			const lines = sanitizeDisplayLines(job.transcriptPreview);
+			const shown = lines.slice(0, PREVIEW_LIMITS.OUTPUT_EXPANDED);
+			if (lines.length > shown.length)
+				shown.push(t("overlays.transcript_render_helpers.more_lines", { value: `${lines.length - shown.length}` }));
+			for (const line of shown) {
+				const output = truncateToWidth(line, TRUNCATE_LENGTHS.LINE);
+				rows.push({
+					parts: [{ text: output, color: "dim" }],
+					indent: 3,
+					native: { tone: "info", body: true, message: [span(output, "mono")] },
+				});
+			}
+		}
 		if (job.meta?.artifactError) rows.push(artifactErrorRow(job.meta.artifactError));
 		if (job.meta?.minimized) rows.push(minimizedRow(job.meta.minimized));
 	}
@@ -123,13 +158,13 @@ export function buildAsyncResultComponent(
 
 /** The warning row under a background job whose output artifact could not be saved. */
 function artifactErrorRow(error: OutputArtifactError): TranscriptStatusRow {
-	const notice = formatArtifactErrorNotice(error);
+	const notice = formatArtifactErrorNotice(error, getLocale());
 	return { parts: [{ text: notice, color: "warning" }], native: { tone: "warning", message: [span(notice)] } };
 }
 
 /** The dim row under a background job whose output the minimizer shortened. */
 function minimizedRow(minimized: MinimizedMeta): TranscriptStatusRow {
-	const fact = `Minimized: ${formatMinimizedMeta(minimized)}`;
+	const fact = t("overlays.transcript_render_helpers.minimized", { minimized: `${formatMinimizedMeta(minimized)}` });
 	return { parts: [{ text: fact, color: "dim" }], native: { tone: "info", message: [span(fact, "dim")] } };
 }
 
@@ -143,13 +178,13 @@ function facts(values: readonly (string | undefined)[]): TspSpan[] {
 
 /**
  * Render a `launch-completion` custom message (terminal supervised-process
- * exits from the launch broker) as a transcript block of one compact
+ * exits reported by the daemon) as a transcript block of one compact
  * "Supervised process ..." row per daemon, matching background-job rows.
  */
 export function buildLaunchCompletionBlock(message: CustomOrHookMessage): ToolActivityContainer {
-	const details = (message as CustomMessage<{ daemons?: DaemonSnapshot[] }>).details;
+	const details = (message as CustomMessage<{ daemons?: PersistedSnapshot[] }>).details;
 	const rows: TranscriptStatusRow[] = [];
-	const daemons = details?.daemons ?? [];
+	const daemons = (details?.daemons ?? []).map(serviceView);
 	if (daemons.length === 0 && typeof message.content === "string") {
 		rows.push({
 			parts: [{ text: `${theme.status.success} ${message.content}`, color: "dim" }],
@@ -158,8 +193,13 @@ export function buildLaunchCompletionBlock(message: CustomOrHookMessage): ToolAc
 	}
 	for (const daemon of daemons) {
 		const failed = daemon.state === "failed" || (daemon.exitCode !== undefined && daemon.exitCode !== 0);
-		const label = failed ? "Supervised process failed" : "Supervised process completed";
-		const exit = daemon.exitCode !== undefined ? `exit ${daemon.exitCode}` : undefined;
+		const label = failed
+			? t("overlays.transcript_render_helpers.process_failed")
+			: t("overlays.transcript_render_helpers.process_completed");
+		const exit =
+			daemon.exitCode !== undefined
+				? t("overlays.transcript_render_helpers.exit_code", { exitCode: `${daemon.exitCode}` })
+				: undefined;
 		const duration =
 			daemon.exitedAt !== undefined && daemon.startedAt !== undefined
 				? formatDuration(daemon.exitedAt - daemon.startedAt)
@@ -183,37 +223,109 @@ export function buildLaunchCompletionBlock(message: CustomOrHookMessage): ToolAc
 }
 
 /**
- * Render an IRC coordination custom message (`irc:incoming` / `irc:autoreply` /
- * `irc:relay` / `irc:workpool`) as a tool-activity card. `getExpanded` supplies
- * the live expanded-state getter for the cached card.
+ * Render an `async-notify` custom message (output a running background job or
+ * service was asked to report) as a transcript block: one "Background job
+ * output" / "Supervised process output" row per source with its first matching
+ * lines beneath (natively the notice's body: wrapped in full, no icon per line).
  */
-export function buildIrcMessageCard(message: CustomOrHookMessage, getExpanded: () => boolean): Component {
+export function buildAsyncNotifyBlock(message: CustomOrHookMessage): ToolActivityContainer {
+	const details = (message as CustomMessage<AsyncNotifyDetails>).details;
+	const rows: TranscriptStatusRow[] = [];
+	const detail = (text: string, color: "dim" | "warning"): TranscriptStatusRow => ({
+		parts: [{ text, color }],
+		indent: 3,
+		native: {
+			tone: color === "warning" ? "warning" : "info",
+			message: [span(text, color === "dim" ? "mono" : undefined)],
+		},
+	});
+	for (const report of details?.reports ?? []) {
+		const label =
+			report.type === "service"
+				? t("overlays.transcript_render_helpers.process_output")
+				: t("overlays.transcript_render_helpers.job_output");
+		const total = report.lines.length + report.omitted;
+		const tally = formatCount("line", total);
+		rows.push({
+			parts: [
+				{ text: `${theme.status.info} ${label}`, color: "accent" },
+				{ text: report.id, color: "accent" },
+				{ text: `(${tally})`, color: "dim" },
+			],
+			native: { tone: "info", message: [span(label), ...facts([report.id, tally])] },
+		});
+		const shown = report.lines.slice(0, PREVIEW_LIMITS.OUTPUT_EXPANDED);
+		for (const line of shown) {
+			const output = replaceTabs(line);
+			rows.push({
+				// Process output: an overlong line would break the text terminal's row; a native one wraps it.
+				parts: [{ text: truncateToWidth(output, TRUNCATE_LENGTHS.LINE), color: "dim" }],
+				indent: 3,
+				native: { tone: "info", body: true, message: [span(output, "mono")] },
+			});
+		}
+		if (total > shown.length)
+			rows.push(
+				detail(t("overlays.transcript_render_helpers.more_rows", { value: `${total - shown.length}` }), "dim"),
+			);
+		if (report.stopped) rows.push(detail(t("overlays.transcript_render_helpers.notify_disabled"), "warning"));
+	}
+	return new ToolActivityContainer(new TranscriptStatusBlock(rows));
+}
+
+/**
+ * Render an IRC coordination custom message. A peer's message (`irc:incoming`)
+ * and one observed between two others (`irc:relay`) show whole, as an
+ * {@link IrcMessageBlock}; `irc:autoreply` and `irc:workpool` stay status cards,
+ * for which `getExpanded` supplies the live expanded-state getter. A message
+ * addressed to the operator `operatorId` is a notification: a short preview
+ * card, since she reads the message itself in the IRC viewer.
+ */
+export function buildIrcMessageCard(
+	message: CustomOrHookMessage,
+	getExpanded: () => boolean,
+	operatorId?: string,
+): Component {
+	if (isOperatorIrcNotice(message, operatorId)) {
+		const details = (message as CustomMessage<IrcMessageDetails>).details;
+		const group = typeof details?.groupText === "string" ? details.group?.trim() : undefined;
+		return new ToolActivityContainer(
+			createIrcMessageCard(
+				{
+					kind: "relay",
+					from: details?.from,
+					to: group ? `#${group}` : details?.to,
+					body: details?.groupText ?? details?.body,
+					replyTo: details?.replyTo,
+					timestamp: message.timestamp,
+				},
+				getExpanded,
+				theme,
+			),
+		);
+	}
+	if (message.customType === "irc:incoming" || message.customType === "irc:relay") {
+		const details = (message as CustomMessage<IrcMessageDetails>).details;
+		const kind = message.customType === "irc:incoming" ? "incoming" : "relay";
+		return new ToolActivityContainer(new IrcMessageBlock(ircMessageView(kind, details, message.timestamp)));
+	}
 	const details = (
 		message as CustomMessage<{
 			from?: string;
 			to?: string;
-			message?: string;
 			body?: string;
 			replyTo?: string;
 			pool?: string;
 			mode?: string;
 		}>
 	).details;
-	const kind =
-		message.customType === "irc:incoming"
-			? ("incoming" as const)
-			: message.customType === "irc:autoreply"
-				? ("autoreply" as const)
-				: message.customType === "irc:workpool"
-					? ("workpool" as const)
-					: ("relay" as const);
 	return new ToolActivityContainer(
 		createIrcMessageCard(
 			{
-				kind,
+				kind: message.customType === "irc:workpool" ? "workpool" : "autoreply",
 				from: details?.from,
 				to: details?.to,
-				body: kind === "incoming" ? details?.message : details?.body,
+				body: details?.body,
 				replyTo: details?.replyTo,
 				timestamp: message.timestamp,
 				pool: details?.pool,
@@ -225,17 +337,9 @@ export function buildIrcMessageCard(message: CustomOrHookMessage, getExpanded: (
 	);
 }
 
-/** Present a consumed parent steer as an IRC card without interpreting its model-facing envelope. */
-export function buildParentIrcMessageCard(
-	parentIrc: { from: string; body: string },
-	timestamp: number,
-	getExpanded: () => boolean,
-): Component {
-	return createIrcMessageCard(
-		{ kind: "incoming", from: parentIrc.from, body: parentIrc.body, timestamp },
-		getExpanded,
-		theme,
-	);
+/** Present a consumed parent steer as an IRC message without interpreting its model-facing envelope. */
+export function buildParentIrcMessageCard(parentIrc: { from: string; body: string }, timestamp: number): Component {
+	return new IrcMessageBlock({ kind: "incoming", from: parentIrc.from, body: parentIrc.body, timestamp });
 }
 
 /**
@@ -249,19 +353,25 @@ export function buildFileMentionBlock(files: FileMentionMessage["files"], indent
 	for (const file of files) {
 		let detail: string;
 		if (file.skippedReason === "tooLarge" || file.skippedReason === "binary") {
-			const size = typeof file.byteSize === "number" ? formatBytes(file.byteSize) : "unknown size";
-			detail = file.skippedReason === "binary" ? `skipped: binary, ${size}` : `skipped: ${size}`;
+			const size =
+				typeof file.byteSize === "number"
+					? formatBytes(file.byteSize)
+					: t("overlays.transcript_render_helpers.unknown_size");
+			detail =
+				file.skippedReason === "binary"
+					? t("overlays.transcript_render_helpers.skipped_binary", { size: `${size}` })
+					: t("overlays.transcript_render_helpers.skipped", { size: `${size}` });
 		} else {
 			detail = file.image
 				? "image"
 				: file.lineCount === undefined
-					? "unknown lines"
+					? t("overlays.transcript_render_helpers.unknown_lines")
 					: formatCount("line", file.lineCount);
 		}
 		rows.push({
 			parts: [
 				{ text: theme.tree.last, color: "dim" },
-				{ text: "Read", color: "muted" },
+				{ text: t("overlays.transcript_render_helpers.read"), color: "muted" },
 				{ text: formatStyledPath(file.path, theme) },
 				{ text: `(${detail})`, color: "dim" },
 			],
@@ -269,7 +379,12 @@ export function buildFileMentionBlock(files: FileMentionMessage["files"], indent
 			native: {
 				tone: "info",
 				icon: "read",
-				message: [span("Read"), span(" "), span(file.path, "path"), ...facts([detail])],
+				message: [
+					span(t("overlays.transcript_render_helpers.read")),
+					span(" "),
+					span(file.path, "path"),
+					...facts([detail]),
+				],
 			},
 		});
 	}
@@ -396,7 +511,7 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: resolveAbortLabel(message, retryAttempt), isError: true };
 	}
 	if (message.stopReason === "error") {
-		return { kind: "full", text: message.errorMessage || "Error", isError: true };
+		return { kind: "full", text: message.errorMessage || t("status.chrome.error"), isError: true };
 	}
 	if (message.errorMessage && shouldRenderAbortReason(message)) {
 		return { kind: "full", text: message.errorMessage, isError: true };

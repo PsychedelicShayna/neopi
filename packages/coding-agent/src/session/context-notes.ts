@@ -50,11 +50,10 @@ export function getContextNotes(entries: readonly SessionEntry[]): ContextNotesR
 }
 
 /**
- * Renders the context injection for the latest visible non-empty notebook revision.
+ * Renders the context injection for a notebook revision resolved by {@link getContextNotes}.
  * An absent or explicitly cleared notebook returns an empty string so callers add no context.
  */
-export function renderContextNotes(entries: readonly SessionEntry[]): string {
-	const notes = getContextNotes(entries);
+export function renderContextNotes(notes: ContextNotesRevision | undefined): string {
 	if (!notes || notes.text.length === 0) return "";
 	return renderPromptAsset("system/context-notes.md", contextNotesPrompt, { notes: notes.text }).trim();
 }

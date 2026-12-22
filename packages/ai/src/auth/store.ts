@@ -9,12 +9,15 @@ import type {
 	UsageHistoryQuery,
 	UsageReport,
 } from "../usage";
+import type { MeterObservation } from "./meter-observation";
 import type {
 	AuthCredential,
+	CredentialBinding,
 	CredentialUpsertOptions,
 	DisabledCredentialSummary,
 	OAuthCredential,
 	OAuthRefreshReason,
+	PausedCredentialSummary,
 	StoredAuthCredential,
 	StoredCredentialBlock,
 } from "./types";
@@ -36,7 +39,7 @@ export interface CredentialRowStore {
 	/** Record the current auth revision after a local mutation already notified consumers. */
 	acknowledgeLocalChanges?(): void;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
-	/** Run one pinned-ingest read/merge callback under the authoritative local SQLite transaction. */
+	/** Fence one exact active row read or usage-cache merge in a local SQLite transaction. */
 	withPinnedUsageTransaction?<T>(id: number, apply: (row: StoredAuthCredential | undefined) => T): T;
 	/**
 	 * Optional store hook to re-hydrate the credential snapshot from its
@@ -53,6 +56,7 @@ export interface CredentialRowStore {
 	 * endpoint); stores without tombstones omit it.
 	 */
 	listDisabledCredentials?(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	listPausedCredentials?(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]>;
 	updateAuthCredential(id: number, credential: AuthCredential): void;
 	/**
 	 * Disable one active row; return false if it was already absent or disabled.
@@ -216,7 +220,17 @@ export interface CredentialUpstream {
 	 *
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
-	fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null>;
+	fetchUsageReports(
+		signal?: AbortSignal,
+		provider?: Provider,
+		onMeterObservations?: (observations: MeterObservation[]) => void,
+	): Promise<UsageReport[] | null>;
+	observeMeterHeaders?(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+		capturedAt?: number,
+	): Promise<MeterObservation | undefined>;
 	/**
 	 * Optional store-supplied per-credential usage report lookup. When present,
 	 * `AuthStorage` consults this before its own per-credential upstream fetch
@@ -232,7 +246,12 @@ export interface CredentialUpstream {
 	 *
 	 * `signal` propagates the agent's cancel down to the broker fetch.
 	 */
-	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
+	getUsageReport(
+		provider: Provider,
+		credential: OAuthCredential,
+		signal?: AbortSignal,
+		options?: { gatewayPool: true },
+	): Promise<UsageReport | null>;
 	/**
 	 * Optional store hook to ingest a parsed provider usage report for one OAuth
 	 * credential. Remote broker stores use this to overlay header-derived limits

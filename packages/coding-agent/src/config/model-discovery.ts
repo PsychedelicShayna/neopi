@@ -5,11 +5,14 @@
  * `discoverModelsByProviderType` with a `DiscoveryContext`; built-in provider
  * discovery lives in pi-catalog's provider-models.
  */
+import { NATIVE_PROXY_PROVIDER_ID, parseAuthGatewayCatalog } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
 import { type ApiKey, withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
+import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
+import { AmbiguousIdentityError, classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -39,6 +42,7 @@ import {
 	CredentialScopeError,
 	type CredentialRequestScope,
 	isRecord,
+	logger,
 	wrapFetchForCredentialScope,
 } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -209,6 +213,7 @@ export interface DiscoveryProviderConfig {
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
+	transport?: Model["transport"];
 	discovery: ProviderDiscovery;
 	optional?: boolean;
 	/**
@@ -217,6 +222,15 @@ export interface DiscoveryProviderConfig {
 	 * and current (9931) default ports are discovered.
 	 */
 	fallbackBaseUrls?: string[];
+}
+
+/** Native discovery is opt-in; a hand-configured generic provider named `proxy` stays generic. */
+export function isNativeProxyDiscovery(config: DiscoveryProviderConfig): boolean {
+	return (
+		config.provider === NATIVE_PROXY_PROVIDER_ID &&
+		config.discovery.type === "proxy" &&
+		config.transport === "pi-native"
+	);
 }
 
 /** Registry-provided capabilities the protocol probes need; never the registry itself. */
@@ -236,7 +250,7 @@ export interface DiscoveryContext {
 	 */
 	getBearerApiKeyResolver(provider: string): Promise<ApiKey | undefined>;
 	/**
-	 * Every stored API key of a per-key discovery provider (NeoProxy), with its
+	 * Every stored API key of a per-key discovery provider, with its
 	 * request scope. Empty when a runtime/config override, env var, or OAuth
 	 * credential authenticates the provider instead of stored keys.
 	 */
@@ -244,7 +258,7 @@ export interface DiscoveryContext {
 }
 
 type OllamaDiscoveredModelMetadata = {
-	reasoning: boolean;
+	reasoning?: boolean;
 	input: ("text" | "image")[];
 	contextWindow?: number;
 };
@@ -510,7 +524,7 @@ async function discoverAppleFoundationModels(providerConfig: DiscoveryProviderCo
 			api: providerConfig.api,
 			provider: providerConfig.provider,
 			baseUrl: providerConfig.baseUrl ?? "local://apple-foundation-models",
-			reasoning: availability.reasoningCapable ?? false,
+			reasoning: availability.reasoningCapable,
 			input: availability.vision ? ["text", "image"] : ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow,
@@ -559,14 +573,13 @@ async function discoverOllamaModelMetadata(
 		}
 		if (!isRecord(capabilities)) {
 			return {
-				reasoning: false,
 				input: ["text"],
 				contextWindow,
 			};
 		}
 		const supportsVision = capabilities.vision === true || capabilities.image === true;
 		return {
-			reasoning: capabilities.thinking === true,
+			reasoning: typeof capabilities.thinking === "boolean" ? capabilities.thinking : undefined,
 			input: supportsVision ? ["text", "image"] : ["text"],
 			contextWindow,
 		};
@@ -616,7 +629,7 @@ export async function discoverOllamaModels(
 			api: providerConfig.api,
 			provider: providerConfig.provider,
 			baseUrl: `${endpoint}/v1`,
-			reasoning: metadata?.reasoning ?? false,
+			reasoning: metadata?.reasoning,
 			input: metadata?.input ?? ["text"],
 			imageInputDecoder: "stb",
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -734,7 +747,6 @@ async function discoverLlamaCppModelsAt(
 					api: providerConfig.api,
 					provider: providerConfig.provider,
 					baseUrl: ensureLlamaCppV1BaseUrl(baseUrl),
-					reasoning: false,
 					input: item.input ?? serverMetadata?.input ?? ["text"],
 					imageInputDecoder: "stb",
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -982,6 +994,8 @@ function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): bo
 type AdvertisedReasoning =
 	/** The row states it does not reason. */
 	| { kind: "none" }
+	/** The row confirms reasoning without advertising a controllable ladder. */
+	| { kind: "native" }
 	/** The row advertises an effort ladder, whether it accepts `none`, its aliases, and whether thinking can be off. */
 	| {
 			kind: "ladder";
@@ -1022,7 +1036,9 @@ function extractAdvertisedReasoning(item: {
 	if ((metadata?.reasoning ?? item.reasoning) === false) return { kind: "none" };
 	const raw = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
 	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) return undefined;
+	if (efforts === undefined) {
+		return (metadata?.reasoning ?? item.reasoning) === true ? { kind: "native" } : undefined;
+	}
 	const rawDefault = metadata?.default_reasoning_level ?? item.default_reasoning_level;
 	const defaultLevel = advertisedReasoningEffort(rawDefault);
 	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
@@ -1089,6 +1105,7 @@ function withAdvertisedEfforts(
 ): ModelSpec<Api> {
 	if (advertised === undefined) return spec;
 	if (advertised.kind === "none") return withoutReasoning(spec, isAnthropic);
+	if (advertised.kind === "native") return { ...spec, reasoning: true };
 	// `defaultLevel` is not decoration: `pickInitialThinkingLevel` (sdk.ts) and
 	// the model switcher read it ahead of the user's `defaultThinkingLevel`
 	// setting, so pinning it to the ladder's first tier would start every gateway
@@ -1350,7 +1367,7 @@ export async function discoverOpenAIModelsList(
 			kind: runnerApiKind(api),
 			provider: providerConfig.provider,
 			baseUrl,
-			reasoning: reference?.reasoning === true,
+			reasoning: reference?.reasoning,
 			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
 			input,
 			...(ctx.modelFactsEnabled
@@ -1381,19 +1398,50 @@ export async function discoverOpenAIModelsList(
 			compat: {
 				supportsStore: false,
 				supportsDeveloperRole: false,
-				supportsReasoningEffort: referenceCompat?.supportsReasoningEffort ?? false,
+				...(referenceCompat?.supportsReasoningEffort !== undefined
+					? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+					: {}),
 				...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
 				...(referenceCompat?.omitReasoningEffort !== undefined
 					? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
 					: {}),
 			},
 		} as ModelSpec<Api>;
-		specs.push(withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"));
+		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
+			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
+		);
+		if (prepared) specs.push(prepared);
 	}
 	// `discovery.type: "litellm"` keeps LiteLLM provider policy under any alias.
-	return providerConfig.discovery.type === "litellm"
-		? specs.map(spec => buildDiscoveredModel(spec, "litellm"))
-		: specs.map(spec => buildModel(spec));
+	const build =
+		providerConfig.discovery.type === "litellm"
+			? (spec: ModelSpec<Api>) => buildDiscoveredModel(spec, "litellm")
+			: (spec: ModelSpec<Api>) => buildModel(spec);
+	const built: Model<Api>[] = [];
+	for (const spec of specs) {
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () => build(spec));
+		if (model) built.push(model);
+	}
+	return built;
+}
+
+/**
+ * Runs one discovered model's catalog classification. Classification stays
+ * strict, so an upstream id that names two vendors (`amazon/openai.gpt-...`)
+ * throws; skip that one model rather than losing the provider's whole list.
+ */
+function skipAmbiguousModel<T>(provider: string, id: string, classify: () => T): T | undefined {
+	try {
+		return classify();
+	} catch (error) {
+		if (!(error instanceof AmbiguousIdentityError)) throw error;
+		logger.warn("Skipping discovered model with an ambiguous identity", {
+			provider,
+			model: id,
+			error: error.message,
+		});
+		return undefined;
+	}
 }
 
 export async function discoverLiteLLMModels(
@@ -1453,7 +1501,14 @@ export async function discoverLiteLLMModels(
 	if (richModels === null) {
 		return discoverOpenAIModelsList({ ...providerConfig, baseUrl }, ctx);
 	}
-	return richModels.map(spec => buildDiscoveredModel({ ...spec, headers: baseHeaders }, "litellm"));
+	const built: Model<Api>[] = [];
+	for (const spec of richModels) {
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+			buildDiscoveredModel({ ...spec, headers: baseHeaders }, "litellm"),
+		);
+		if (model) built.push(model);
+	}
+	return built;
 }
 
 /**
@@ -1463,6 +1518,7 @@ export async function discoverLiteLLMModels(
  * `GET /v1/models` (new-api / one-api-style proxies).
  *
  * Routing per model:
+ *   NeoProxy catalog route (KDL `api-routes`, e.g. `claude/`) -> that api, overriding advertisement
  *   supported_endpoint_types: ["anthropic", ...] -> api: "anthropic-messages"
  *   supported_endpoint_types: ["openai"]         -> api: "openai-completions"
  *   missing / neither                            -> provider-level api fallback
@@ -1477,6 +1533,7 @@ export async function discoverProxyModels(
 ): Promise<Model<Api>[]> {
 	const baseUrl = normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 	const modelsUrl = `${baseUrl}/models`;
+	const native = isNativeProxyDiscovery(providerConfig);
 
 	const baseHeaders: Record<string, string> = { ...providerConfig.headers };
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
@@ -1485,28 +1542,33 @@ export async function discoverProxyModels(
 			const res = await fetcher(modelsUrl, {
 				headers: h,
 				signal,
+				...(native && { redirect: "error", credentials: "omit" }),
 			});
 			if (!res.ok) {
 				throw new DiscoveryHttpError(res.status, modelsUrl);
 			}
-			return (await res.json()) as { data?: ProxyModelEntry[] };
+			return (await res.json()) as unknown;
 		});
-	const parse = (payload: { data?: ProxyModelEntry[] }) =>
-		proxyModelsFromPayload(payload.data ?? [], providerConfig, baseUrl, baseHeaders);
-	const keyAccounts =
-		providerConfig.provider === NEOPROXY_PROVIDER_ID
-			? ((await ctx.listApiKeyAccounts?.(providerConfig.provider)) ?? [])
-			: [];
+	const parse = (payload: unknown) => {
+		if (native) return nativeProxyModelsFromPayload(payload, baseUrl);
+		const rows: ProxyModelEntry[] = isRecord(payload) && Array.isArray(payload.data) ? payload.data : [];
+		return proxyModelsFromPayload(rows, providerConfig, baseUrl, baseHeaders);
+	};
+	const perKey = native || providerConfig.provider === NEOPROXY_PROVIDER_ID;
+	const accounts = perKey ? ((await ctx.listApiKeyAccounts?.(providerConfig.provider)) ?? []) : [];
+	const origin = native ? new URL(baseUrl).origin : undefined;
+	const keyAccounts = native ? accounts.filter(account => account.requestOrigin === origin) : accounts;
+	if (native && keyAccounts.length === 0) throw new DiscoveryHttpError(401, modelsUrl);
 	if (keyAccounts.length > 0) {
-		// NeoProxy administrators grant models per key: fetch each key's roster and
-		// record which keys serve each model so requests route to a granting key.
+		// Fetch each key's roster and record which keys serve each model so
+		// requests route to a key with the right grant.
 		const catalogs: Model<Api>[][] = [];
 		let rejection: unknown;
 		for (const account of keyAccounts) {
-			let payload: { data?: ProxyModelEntry[] };
+			let payload: unknown;
 			try {
 				payload = await attempt(
-					{ ...baseHeaders, Authorization: `Bearer ${account.apiKey}` },
+					{ ...(native ? undefined : baseHeaders), Authorization: `Bearer ${account.apiKey}` },
 					wrapFetchForCredentialScope(ctx.fetch, account),
 				);
 			} catch (error) {
@@ -1533,6 +1595,45 @@ export async function discoverProxyModels(
 			)
 		: await attempt(baseHeaders);
 	return parse(payload);
+}
+
+function nativeProxyModelsFromPayload(payload: unknown, baseUrl: string): Model<Api>[] {
+	const models: Model<Api>[] = [];
+	for (const row of parseAuthGatewayCatalog(payload)) {
+		// The other kinds have separate gateway endpoints, not /v1/pi/stream.
+		if (row.kind !== undefined && row.kind !== "chat" && row.kind !== "tiny") continue;
+		const thinking = row.thinking;
+		models.push({
+			id: `${row.owned_by}/${row.model_id}`,
+			gatewayModelId: row.id,
+			name: row.display_name,
+			kind: row.kind,
+			api: "pi-native",
+			provider: NATIVE_PROXY_PROVIDER_ID,
+			baseUrl,
+			transport: "pi-native",
+			identity: classifyModel(row.owned_by, row.model_id, { lenient: true }),
+			compat: undefined,
+			reasoning: row.reasoning,
+			thinking: thinking && {
+				mode: thinking.mode,
+				efforts: thinking.efforts,
+				defaultLevel: thinking.defaultLevel,
+				effortMap: thinking.effortMap,
+				requiresEffort: thinking.requiresEffort || (!thinking.unverified && !thinking.canDisable) || undefined,
+				suppressWhenOff: thinking.canDisable ? thinking.suppressWhenOff : undefined,
+				unverified: thinking.unverified,
+			},
+			input: row.input_modalities,
+			supportsTools: row.supports_tools,
+			contextWindow: row.context_length ?? null,
+			contextWindowAuthoritative: true,
+			maxTokens: row.max_output_tokens ?? null,
+			cost: row.cost,
+			pricingStatus: row.pricing_status === "fixed" ? undefined : row.pricing_status,
+		});
+	}
+	return models;
 }
 
 type ProxyModelEntry = {
@@ -1564,14 +1665,26 @@ function proxyModelsFromPayload(
 		const id = neoproxySelectorId(providerConfig.provider, advertisedId);
 		const requestModelId = id === advertisedId ? undefined : advertisedId;
 		const endpoints = item.supported_endpoint_types ?? [];
-		const api: Api | undefined = endpoints.includes("anthropic")
-			? "anthropic-messages"
-			: endpoints.includes("openai")
-				? "openai-completions"
-				: providerConfig.api;
+		// NeoProxy serves some namespaces on a wire it does not advertise per row
+		// (`api-routes provider="neoproxy"`); other proxies keep the advertisement.
+		const routedApi =
+			providerConfig.provider === NEOPROXY_PROVIDER_ID
+				? (apiRouteFor(NEOPROXY_PROVIDER_ID, id)?.api as Api | undefined)
+				: undefined;
+		const api: Api | undefined =
+			routedApi ??
+			(endpoints.includes("anthropic")
+				? "anthropic-messages"
+				: endpoints.includes("openai")
+					? "openai-completions"
+					: providerConfig.api);
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
 		const reference = resolveModelReference(advertisedId, getBundledModelReferenceIndex());
+		const referenceEffortSupport =
+			reference?.compat && "supportsReasoningEffort" in reference.compat
+				? reference.compat.supportsReasoningEffort
+				: undefined;
 		// A proxy that dispatches with its own catalog advertises the ladder it
 		// accepts for each row. That ladder is authoritative over the reference
 		// guess: cross-provider references carry no thinking at all, so rows whose
@@ -1591,7 +1704,7 @@ function proxyModelsFromPayload(
 			api,
 			provider: providerConfig.provider,
 			baseUrl,
-			reasoning: reference?.reasoning ?? false,
+			reasoning: reference?.reasoning,
 			thinking: inheritReferenceThinking(undefined, reference, providerConfig.provider),
 			input: reference?.input ?? ["text"],
 			// Proxy pricing is provider-specific and usually does not match
@@ -1616,10 +1729,13 @@ function proxyModelsFromPayload(
 				: {
 						supportsStore: false,
 						supportsDeveloperRole: false,
-						supportsReasoningEffort: false,
+						...(referenceEffortSupport !== undefined ? { supportsReasoningEffort: referenceEffortSupport } : {}),
 					},
 		} as ModelSpec<Api>;
-		discovered.push(buildModel(withAdvertisedEfforts(spec, advertised, isAnthropic)));
+		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
+			buildModel(withAdvertisedEfforts(spec, advertised, isAnthropic)),
+		);
+		if (model) discovered.push(model);
 	}
 	return discovered;
 }

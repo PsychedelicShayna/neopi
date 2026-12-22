@@ -111,10 +111,11 @@ export interface SecurityScanSession {
 		options?: { expandPromptTemplates?: boolean; synthetic?: boolean; userInitiated?: boolean },
 	): Promise<boolean>;
 	waitForIdle(): Promise<void>;
-	/** True while a background job owned by the session (e.g. a detached `task` worker) can still wake it. */
-	hasPendingAsyncWork(): boolean;
-	/** Waits for owned background jobs, delivers their results, and lets the woken turns finish. */
-	settleAsyncWork(): Promise<void>;
+	/**
+	 * Resolves once the session's run is over: no turn is live and nothing it owns (a detached `task`
+	 * worker, a child agent) can still wake it.
+	 */
+	waitForRunEnd(): Promise<void>;
 	getSessionStats?(): {
 		tokens: {
 			input: number;
@@ -337,6 +338,10 @@ function operationPhaseFromStatus(status: SecurityScan["status"]): SecurityOpera
 	return status === "running" || status === "planned" ? "failed" : status;
 }
 
+function isCancellablePhase(phase: SecurityOperationPhase): boolean {
+	return phase === "queued" || phase === "preparing" || phase === "reviewing" || phase === "publishing";
+}
+
 async function tryRemoveWorktree(repo: VcsGitRepo | null, cwd: string): Promise<boolean> {
 	if (!repo) return false;
 	try {
@@ -541,7 +546,13 @@ export class SecurityCoordinator {
 
 	async listOperations(): Promise<SecurityOperationSnapshot[]> {
 		await this.#ensureRecovered();
+		return this.knownOperations();
+	}
+
+	/** Snapshot existing operations without recovering interrupted operations or writing storage. */
+	knownOperations(cancellableOnly = false): SecurityOperationSnapshot[] {
 		return [...this.#operations.values()]
+			.filter(record => !cancellableOnly || isCancellablePhase(record.snapshot.phase))
 			.map(record => ({ ...record.snapshot }))
 			.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 	}
@@ -550,7 +561,7 @@ export class SecurityCoordinator {
 		await this.#ensureRecovered();
 		const record = this.#operations.get(operationId);
 		if (!record) return false;
-		if (["completed", "partial", "cancelled", "failed"].includes(record.snapshot.phase)) return false;
+		if (!isCancellablePhase(record.snapshot.phase)) return false;
 		if (record.snapshot.jobId && this.#host.asyncJobManager) {
 			return this.#host.asyncJobManager.cancel(record.snapshot.jobId, { ownerId: this.#host.agentId });
 		}
@@ -582,6 +593,7 @@ export class SecurityCoordinator {
 		const startedAt = toIsoTimestamp(this.#now);
 		let session: SecurityScanSession | undefined;
 		let publishedBundle: SecurityScanBundle | undefined;
+		const published = Promise.withResolvers<void>();
 		let executionTarget: PreparedSecurityExecutionTarget | undefined;
 		try {
 			await store.putBundle(
@@ -621,6 +633,7 @@ export class SecurityCoordinator {
 				operationId: record.snapshot.operationId,
 				onPublished: async bundle => {
 					publishedBundle = bundle;
+					published.resolve();
 					record.snapshot.findingCount = bundle.findings.length;
 					this.#update(record, "publishing");
 				},
@@ -651,10 +664,13 @@ export class SecurityCoordinator {
 					userInitiated: false,
 				});
 				await session.waitForIdle();
-				// With `async.enabled`, `task` workers run as background jobs and the coordinator
-				// may end its turn awaiting them; their delivered results wake it to publish.
-				while (!publishedBundle && session.hasPendingAsyncWork()) {
-					await untilAborted(signal, session.settleAsyncWork());
+				// With `async.enabled`, `task` workers run in the background and the coordinator
+				// may end its turn awaiting them; their delivered results wake it to publish. The
+				// run ends once nothing can wake it anymore. A publication ends the wait early,
+				// but the turn that published still finishes.
+				if (!publishedBundle) {
+					await untilAborted(signal, Promise.race([session.waitForRunEnd(), published.promise]));
+					await session.waitForIdle();
 				}
 				record.snapshot.sessionFile = session.sessionFile;
 				if (publishedBundle) {
@@ -729,8 +745,21 @@ export class SecurityCoordinator {
 
 const COORDINATORS = new Map<string, SecurityCoordinator>();
 
+function coordinatorKey(cwd: string, sessionId: string | undefined): string {
+	return `${path.resolve(cwd)}\u0000${sessionId ?? "sessionless"}`;
+}
+
+/** Completion uses the local coordinator's live state, without creating a coordinator. */
+export function listKnownSecurityOperations(
+	cwd: string,
+	sessionId: string | undefined,
+	cancellableOnly = false,
+): SecurityOperationSnapshot[] {
+	return COORDINATORS.get(coordinatorKey(cwd, sessionId))?.knownOperations(cancellableOnly) ?? [];
+}
+
 export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityCoordinator {
-	const key = `${path.resolve(host.cwd)}\u0000${host.sessionId ?? "sessionless"}`;
+	const key = coordinatorKey(host.cwd, host.sessionId);
 	const existing = COORDINATORS.get(key);
 	if (existing) return existing;
 	const coordinator = new SecurityCoordinator(host);

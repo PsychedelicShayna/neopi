@@ -15,7 +15,8 @@ export const cfgControlEnabled = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control socket",
-		description: "Publish a local control socket so another npi session can drive this one",
+		description:
+			"Open a local control socket at startup on supported hosts. Only clients under your OS user can connect. --no-control-socket overrides this setting.",
 	},
 });
 
@@ -27,7 +28,8 @@ export const cfgControlApprovals = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control approvals",
-		description: "Let a control connection answer tool approvals. Off: the pane's human owns every approval",
+		description:
+			"Let control clients answer tool approvals, register an approval handler, or edit protected settings, including control.secretInput. Does not change auto-approval rules.",
 	},
 });
 
@@ -39,7 +41,8 @@ export const cfgControlSecretInput = register({
 		tab: "interaction",
 		group: "Control",
 		label: "Control secret input",
-		description: "Let a control connection type secret login prompts and read credential settings",
+		description:
+			"Off blocks credential reads and secret login answers, not credential writes. A client with control.approvals can turn this setting on.",
 	},
 });
 

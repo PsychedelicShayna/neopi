@@ -155,7 +155,7 @@ describe("issue #970 custom provider discovery", () => {
 
 		const rendered = normalizeRenderedText(hub.render(200).join("\n"));
 		expect(rendered).toContain("Discovery succeeded but returned 0 models");
-		expect(rendered).toContain("/models returns { data: [{ id }] }");
+		expect(rendered).toContain("Check the provider's model catalog or grants");
 		hub.dispose();
 	});
 

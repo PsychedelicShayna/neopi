@@ -2,27 +2,24 @@ import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { bindEffects } from "../../src/config/registry";
+import { Settings } from "../../src/config/settings";
 import { MCPManager } from "../../src/mcp/manager";
-import { authService } from "../../src/thread/services/auth";
-import { integrationsThreadService } from "../../src/thread/services/integrations";
-import { settingsThreadService } from "../../src/thread/services/settings";
+import { AgentStorage } from "../../src/session/agent-storage";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { INTEGRATIONS_WORKER_SERVICES } from "../fixtures/integrations-worker-services";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 
 let dir: string;
-let authStorage: AuthStorage;
 let manager: MCPManager;
-let fixture: ServiceWorker<IntegrationsProbe>;
+let fixture: ServiceWorker<IntegrationsProbe> | undefined;
 
 beforeEach(async () => {
 	dir = path.join(os.tmpdir(), `omp-mcp-tools-version-${Snowflake.next()}`);
 	fs.mkdirSync(dir, { recursive: true });
-	authStorage = createInMemoryAuthStorage();
 	manager = new MCPManager(dir, null, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 	await manager.connectServers(
 		{
@@ -37,17 +34,22 @@ beforeEach(async () => {
 	);
 	expect((await manager.waitForStartup(0)).failed).toEqual([]);
 	MCPManager.setInstance(manager);
+	// Boot a storage-backed mirror even when no other suite has initialized Settings.
+	// The test preload routes the process-owned database to the suite's temporary agent dir.
+	const storage = await AgentStorage.open();
+	using bootSettings = new DisposableStack();
+	bootSettings.defer(bindEffects(Settings.isolated({}, { storage })));
 	fixture = await startServiceWorker<IntegrationsProbe>(
 		new URL("../fixtures/integrations-worker.ts", import.meta.url),
-		[settingsThreadService, authService, integrationsThreadService],
+		INTEGRATIONS_WORKER_SERVICES,
 	);
 });
 
 afterEach(async () => {
-	await fixture.stop();
+	await fixture?.stop();
+	fixture = undefined;
 	MCPManager.resetForTests();
 	await manager.disconnectAll();
-	authStorage.close();
 	removeSyncWithRetries(dir);
 });
 
@@ -59,6 +61,7 @@ function mainToolNames(): string[] {
 }
 
 it("a worker's MCP tool list follows main's tool set after it was read once", async () => {
+	if (!fixture) throw new Error("expected the integrations worker to be booted");
 	const before = mainToolNames();
 	expect((await fixture.probe.mcpGlobal()).tools.sort()).toEqual(before);
 	// Unchanged set: the worker answers from what it already holds.

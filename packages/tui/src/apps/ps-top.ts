@@ -1,12 +1,12 @@
 /**
  * Interactive alt-screen monitor for `npi ps` (btop idiom): a live process
- * table over every selected broker scope with in-place actions.
+ * table over the daemon's units, grouped by scope, with in-place actions.
  *
  * Keys — table: j/k select, Enter/i info, o logs, s stop,
  * `x` kill, `r` restart, `a` toggle all scopes, `q`/`esc`/`ctrl+c` quit.
  * Sub-views (info, logs): `esc`/`q` back.
  */
-import * as path from "node:path";
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { KeyValueList, type KeyValueRow } from "../components/key-value-list";
 import { ScrollView } from "../components/scroll-view";
 import { MenuKeyReader, MenuSearchField, menuScrollBy } from "../components/menu-navigation";
@@ -25,29 +25,37 @@ import { Memo } from "../native/memo";
 import { truncateToWidth } from "../utils";
 import { APP_NAME, formatDuration } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import type { DaemonSnapshot, DaemonSpec } from "../tools/daemon";
+import type { ProcSpec, UnitScope, UnitSnapshot } from "../tools/daemon";
 import {
 	collapseCommand,
-	daemonLabel,
+	daemonHeader,
+	flagsCell,
 	formatCommand,
-	type PsDaemonRow,
-	type PsScope,
+	idleCell,
+	type PsBoard,
 	type PsScopeReport,
 	type PsTarget,
+	pidsCell,
 	scopeHeader,
-	flagsCell,
-	TABLE_HEADER,
+	scopeId,
+	scopeTitle,
+	tableHeader,
 	TERMINAL_STATES,
 	tableCells,
+	unitLabel,
+	unitName,
 } from "./ps-data";
 
+/** Fallback poll; unit events from the daemon refresh sooner. */
 const REFRESH_MS = 2_000;
+/** Coalesces bursts of unit events into one refresh. */
+const EVENT_REFRESH_MS = 100;
 const LOGS_POLL_MS = 1_000;
 const STATUS_TTL_MS = 5_000;
 
 interface FlatRow {
-	scope: PsScope;
-	row: PsDaemonRow;
+	scope: UnitScope;
+	unit: UnitSnapshot;
 }
 
 type PsTopView = "table" | "info" | "logs";
@@ -61,17 +69,52 @@ const STATUS_PAINT: Record<PsStatusTone, (text: string) => string> = {
 	muted: chalk.dim,
 };
 
+const ACTION_MESSAGES = {
+	stop: {
+		pending: "cli.commands.ps.action.stop.pending",
+		success: "cli.commands.ps.action.stop.success",
+		failed: "cli.commands.ps.action.stop.failed",
+	},
+	kill: {
+		pending: "cli.commands.ps.action.kill.pending",
+		success: "cli.commands.ps.action.kill.success",
+		failed: "cli.commands.ps.action.kill.failed",
+	},
+	restart: {
+		pending: "cli.commands.ps.action.restart.pending",
+		success: "cli.commands.ps.action.restart.success",
+		failed: "cli.commands.ps.action.restart.failed",
+	},
+} as const;
+
 /** Options accepted by the interactive monitor: scope selection from the list flags. */
 export interface PsTopOptions extends PsTarget {
 	all: boolean;
 }
 
-/** Broker capabilities supplied by the process command. */
+/** Unit detail shown by the info view. */
+export interface PsUnitInfo {
+	unit: UnitSnapshot;
+	proc?: ProcSpec;
+}
+
+/** Unit log window shown by the logs view. */
+export interface PsUnitLogs {
+	text: string;
+	/** PTY output replayed into terminal rows; empty for non-PTY units. */
+	terminalOutput: string;
+	state: string;
+}
+
+/** Daemon capabilities supplied by the process command. */
 export interface PsTopHost {
-	collectReports(all: boolean, target: PsTarget): Promise<PsScopeReport[]>;
-	act(scope: PsScope, name: string, verb: "stop" | "kill" | "restart"): Promise<DaemonSnapshot>;
-	describe(scope: PsScope, name: string): Promise<{ daemon: DaemonSnapshot; spec: DaemonSpec }>;
-	logs(scope: PsScope, name: string, lines: number): Promise<{ terminalRows?: string[]; text: string; state: string }>;
+	/** The board for the selection; never starts the daemon. */
+	collectBoard(all: boolean, target: PsTarget): Promise<PsBoard>;
+	/** Calls `onChange` on every unit transition while a daemon answers; returns the unsubscribe. */
+	watch(onChange: () => void): () => void;
+	act(unit: UnitSnapshot, verb: "stop" | "kill" | "restart"): Promise<UnitSnapshot>;
+	describe(unit: UnitSnapshot): Promise<PsUnitInfo>;
+	logs(unit: UnitSnapshot, lines: number): Promise<PsUnitLogs>;
 	close(): void;
 }
 
@@ -82,37 +125,41 @@ export class PsTopComponent implements Component {
 	readonly #done = Promise.withResolvers<void>();
 	readonly #host: PsTopHost;
 	#all: boolean;
+	#board: PsBoard | undefined;
 	#reports: PsScopeReport[] = [];
 	#sourceReports: PsScopeReport[] = [];
 	#flat: FlatRow[] = [];
 	#selected = 0;
-	/** `runtimeDir\u0000name` of the selection, kept stable across refreshes. */
+	/** Unit id of the selection, kept stable across refreshes. */
 	#selectedKey: string | undefined;
 	readonly #tableView = new ScrollView([], { height: 1 });
 	readonly #infoView = new ScrollView([], { height: 1 });
 	readonly #logsView = new ScrollView([], { height: 1, followTail: true, anchor: "end" });
 	readonly #infoList = new KeyValueList([], { indent: "   ", labelWidth: 9, gap: " " });
 	#view: PsTopView = "table";
-	#info: { daemon: DaemonSnapshot; spec: DaemonSpec } | undefined;
+	#info: PsUnitInfo | undefined;
 	#logsLines: string[] = [];
 	#logsState = "";
 	#logsTimer: NodeJS.Timeout | undefined;
 	#refreshTimer: NodeJS.Timeout | undefined;
+	#eventTimer: NodeJS.Timeout | undefined;
+	#unwatch: (() => void) | undefined;
 	#refreshing = false;
 	#lastRefresh = 0;
 	#status = "";
 	#statusText = "";
 	readonly #keys = new MenuKeyReader();
 	readonly #search = new MenuSearchField();
-	readonly #help = new MenuHelp(undefined, "Left / Right or Tab: cycle table, info and logs");
+	readonly #help = new MenuHelp(undefined, () => t("cli.commands.ps.help.views"));
 	#filteredQuery = "";
 	#nativeScroll: NativeScroll | undefined;
 	#viewRequest = 0;
 	#statusTone: PsStatusTone = "muted";
 	#statusAt = 0;
 	#logsError: string | undefined;
-	/** Process key a pointer `Kill` waits on for confirmation. */
-	#killConfirm: string | undefined;
+	/** The exact unit generation shown by the pointer confirmation, and that prompt's actions. */
+	#killConfirm: { unit: UnitSnapshot; confirm: string; cancel: string } | undefined;
+	#killPromptId = 0;
 	#disposed = false;
 	readonly #native = new Memo();
 
@@ -120,12 +167,19 @@ export class PsTopComponent implements Component {
 		this.#ui = ui;
 		this.#host = host;
 		this.#all = options.all;
-		this.#target = { dir: options.dir, global: options.global };
+		this.#target = { dir: options.dir };
 	}
 
 	run(): Promise<void> {
 		void this.#refresh();
 		this.#refreshTimer = setInterval(() => void this.#refresh(), REFRESH_MS);
+		this.#unwatch = this.#host.watch(() => {
+			if (this.#eventTimer) return;
+			this.#eventTimer = setTimeout(() => {
+				this.#eventTimer = undefined;
+				void this.#refresh();
+			}, EVENT_REFRESH_MS);
+		});
 		return this.#done.promise;
 	}
 
@@ -133,6 +187,8 @@ export class PsTopComponent implements Component {
 		if (this.#disposed) return;
 		this.#disposed = true;
 		clearInterval(this.#refreshTimer);
+		clearTimeout(this.#eventTimer);
+		this.#unwatch?.();
 		this.#stopLogsPoll();
 		this.#tableView.dispose();
 		this.#infoView.dispose();
@@ -146,9 +202,10 @@ export class PsTopComponent implements Component {
 		if (this.#refreshing || this.#disposed) return;
 		this.#refreshing = true;
 		try {
-			const reports = await this.#host.collectReports(this.#all, this.#target);
+			const board = await this.#host.collectBoard(this.#all, this.#target);
 			if (this.#disposed) return;
-			this.#sourceReports = reports;
+			this.#board = board;
+			this.#sourceReports = board.reports;
 			this.#applyFilter();
 			this.#lastRefresh = Date.now();
 			this.#ui.requestRender();
@@ -176,11 +233,12 @@ export class PsTopComponent implements Component {
 		this.#reports = this.#search.query.trim()
 			? this.#sourceReports.map(report => ({
 					...report,
-					daemons: fuzzyFilter(report.daemons, this.#search.query, row => tableCells(row).join(" ")),
+					units: fuzzyFilter(report.units, this.#search.query, unit => tableCells(unit).join(" ")),
 				}))
 			: this.#sourceReports;
-		this.#flat = this.#reports.flatMap(report => report.daemons.map(row => ({ scope: report.scope, row })));
+		this.#flat = this.#reports.flatMap(report => report.units.map(unit => ({ scope: report.scope, unit })));
 		this.#restoreSelection();
+		this.#killConfirm = this.#currentKillConfirmation();
 	}
 
 	#setStatus(tone: PsStatusTone, text: string): void {
@@ -193,26 +251,35 @@ export class PsTopComponent implements Component {
 
 	// -- actions ---------------------------------------------------------------
 
-	async #act(verb: "stop" | "kill" | "restart"): Promise<void> {
-		const entry = this.#flat[this.#selected];
-		if (!entry) return;
-		const name = entry.row.snapshot.name;
-		this.#setStatus("warning", `${verb} ${name}…`);
+	#currentKillConfirmation() {
+		const pending = this.#killConfirm;
+		if (!pending || this.#view !== "table" || this.#disposed) return undefined;
+		const current = this.#flat[this.#selected]?.unit;
+		return current?.id === pending.unit.id && current.generation === pending.unit.generation ? pending : undefined;
+	}
+
+	async #act(verb: "stop" | "kill" | "restart", target = this.#flat[this.#selected]?.unit): Promise<void> {
+		if (!target) return;
+		this.#killConfirm = undefined;
+		const name = unitName(target);
+		const messages = ACTION_MESSAGES[verb];
+		this.#setStatus("warning", t(messages.pending, { name }));
 		try {
-			const daemon = await this.#host.act(entry.scope, name, verb);
-			this.#setStatus(
-				"success",
-				`${verb === "restart" ? "Restarted" : verb === "kill" ? "Killed" : "Stopped"} ${daemonLabel(daemon)}`,
-			);
+			const unit = await this.#host.act(target, verb);
+			this.#setStatus("success", t(messages.success, { unit: unitLabel(unit) }));
 			void this.#refresh();
 		} catch (error) {
-			this.#setStatus("error", `${verb} ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+			this.#setStatus(
+				"error",
+				t(messages.failed, { name, error: error instanceof Error ? error.message : String(error) }),
+			);
 		}
 	}
 
 	async #openInfo(): Promise<void> {
 		const entry = this.#flat[this.#selected];
 		if (!entry) return;
+		this.#killConfirm = undefined;
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#stopLogsPoll();
@@ -221,7 +288,7 @@ export class PsTopComponent implements Component {
 		this.#info = undefined;
 		const request = ++this.#viewRequest;
 		try {
-			const info = await this.#host.describe(entry.scope, entry.row.snapshot.name);
+			const info = await this.#host.describe(entry.unit);
 			if (this.#disposed || request !== this.#viewRequest || this.#view !== "info") return;
 			this.#info = info;
 			this.#ui.requestRender();
@@ -233,6 +300,7 @@ export class PsTopComponent implements Component {
 	#openLogs(): void {
 		const entry = this.#flat[this.#selected];
 		if (!entry) return;
+		this.#killConfirm = undefined;
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#view = "logs";
@@ -245,12 +313,8 @@ export class PsTopComponent implements Component {
 			const current = this.#flat[this.#selected];
 			if (this.#disposed || this.#view !== "logs" || !current) return;
 			try {
-				const result = await this.#host.logs(
-					current.scope,
-					current.row.snapshot.name,
-					Math.max(10, this.#ui.terminal.rows - 4),
-				);
-				this.#logsLines = result.terminalRows ?? result.text.replace(/\n$/, "").split("\n");
+				const result = await this.#host.logs(current.unit, Math.max(10, this.#ui.terminal.rows - 4));
+				this.#logsLines = (result.terminalOutput || result.text).replace(/\n$/, "").split("\n");
 				this.#logsState = result.state;
 				this.#logsError = undefined;
 				this.#ui.requestRender();
@@ -344,8 +408,9 @@ export class PsTopComponent implements Component {
 	}
 
 	#toggleAll(): void {
+		this.#killConfirm = undefined;
 		this.#all = !this.#all;
-		this.#setStatus("muted", this.#all ? "Showing all scopes" : "Showing current scope");
+		this.#setStatus("muted", this.#all ? t("cli.commands.ps.scope.showAll") : t("cli.commands.ps.scope.showCurrent"));
 		void this.#refresh();
 	}
 
@@ -353,6 +418,7 @@ export class PsTopComponent implements Component {
 		if (this.#flat.length === 0) return;
 		this.#selected = Math.max(0, Math.min(this.#flat.length - 1, this.#selected + delta));
 		this.#selectedKey = flatKey(this.#flat[this.#selected]);
+		this.#killConfirm = this.#currentKillConfirmation();
 		this.#ui.requestRender();
 	}
 
@@ -398,18 +464,14 @@ export class PsTopComponent implements Component {
 			case "restart":
 				void this.#act(act);
 				return;
-			case "kill":
-				this.#killConfirm = this.#selectedKey;
+			case "kill": {
+				const unit = this.#flat[this.#selected]?.unit;
+				if (!unit || this.#view !== "table" || this.#killConfirm) return;
+				const id = ++this.#killPromptId;
+				this.#killConfirm = { unit, confirm: `kill-confirm:${id}`, cancel: `kill-cancel:${id}` };
 				this.#ui.requestRender();
 				return;
-			case "kill-confirm":
-				this.#killConfirm = undefined;
-				void this.#act("kill");
-				return;
-			case "kill-cancel":
-				this.#killConfirm = undefined;
-				this.#ui.requestRender();
-				return;
+			}
 			case "back":
 				if (this.#search.focused || this.#search.value) this.handleInput("\x1b");
 				else this.#closeView();
@@ -418,12 +480,20 @@ export class PsTopComponent implements Component {
 				if (this.#search.focused || this.#search.value) this.handleInput("\x1b");
 				else this.#done.resolve();
 				return;
+			default: {
+				const pending = this.#currentKillConfirmation();
+				if (!pending || (act !== pending.confirm && act !== pending.cancel)) return;
+				this.#killConfirm = undefined;
+				if (act === pending.confirm) void this.#act("kill", pending.unit);
+				else this.#ui.requestRender();
+				return;
+			}
 		}
 	}
 
 	/**
 	 * The process monitor as a native page: a head (title, counts, the scope
-	 * control, freshness, close), one section per broker scope with a
+	 * control, freshness, close), one section per unit scope with a
 	 * selectable process list, the transient status, and an action bar that
 	 * mirrors the keys. Info and logs replace the list.
 	 */
@@ -435,8 +505,9 @@ export class PsTopComponent implements Component {
 		const queryError = compileMenuRegex(this.#search.value)?.error;
 		return this.#native.get(
 			[
+				getLocale(),
 				this.#view,
-				this.#reports,
+				this.#board,
 				this.#selected,
 				this.#all,
 				this.#lastRefresh,
@@ -483,32 +554,42 @@ export class PsTopComponent implements Component {
 		const entry = this.#flat[this.#selected];
 		const left: NativeNode[] = [];
 		if (this.#view === "table") {
-			const running = this.#flat.filter(flat => !TERMINAL_STATES[flat.row.snapshot.state]).length;
+			const running = this.#flat.filter(flat => !TERMINAL_STATES[flat.unit.state]).length;
 			const stopped = this.#flat.length - running;
 			left.push(
-				text("Processes", { role: "omp.app.title" }),
+				text(t("cli.commands.ps.header.processes"), { role: "omp.app.title" }),
 				text(
 					[
-						span(`${running} running`, running > 0 ? "success" : "muted"),
-						...(stopped > 0 ? [span(` · ${stopped} stopped`, "muted")] : []),
-						span(` · ${this.#reports.length} scope${this.#reports.length === 1 ? "" : "s"}`, "muted"),
+						span(t("cli.commands.ps.header.running", { count: running }), running > 0 ? "success" : "muted"),
+						...(stopped > 0 ? [span(t("cli.commands.ps.header.stopped", { count: stopped }), "muted")] : []),
+						span(
+							` · ${this.#reports.length === 1 ? t("cli.commands.ps.board.scopeCount", { count: this.#reports.length }) : t("cli.commands.ps.board.scopeCountPlural", { count: this.#reports.length })}`,
+							"muted",
+						),
+						this.#board?.daemon
+							? span(` · ${t("cli.commands.ps.board.daemonPid", { pid: this.#board.daemon.pid })}`, "muted")
+							: span(t("cli.commands.ps.header.daemonOffline"), "dim"),
 					],
 					{ truncate: "end" },
 				),
 			);
 		} else {
 			left.push(
-				iconButton("back", "back", "Back  esc", { aria: "Back" }),
+				iconButton("back", "back", t("cli.commands.ps.header.backHint"), { aria: t("cli.commands.ps.back") }),
 				text(
-					this.#view === "logs" ? `Logs · ${entry?.row.snapshot.name ?? "?"}` : (entry?.row.snapshot.name ?? "?"),
+					this.#view === "logs"
+						? t("cli.commands.ps.logs.title", { unit: entry ? unitName(entry.unit) : "?" })
+						: entry
+							? unitName(entry.unit)
+							: "?",
 					{
 						role: "omp.app.title",
 						truncate: "end",
 					},
 				),
 			);
-			const daemon = this.#view === "info" ? this.#info?.daemon : entry?.row.snapshot;
-			if (daemon) left.push(node("badge", { text: stateLabel(daemon), tone: daemonTone(daemon) }));
+			const unit = this.#view === "info" ? this.#info?.unit : entry?.unit;
+			if (unit) left.push(node("badge", { text: stateLabel(unit), tone: unitTone(unit) }));
 			if (this.#view === "logs" && this.#logsState) left.push(text([span(this.#logsState, "muted")]));
 		}
 		const right: NativeNode[] = [];
@@ -520,11 +601,11 @@ export class PsTopComponent implements Component {
 							{
 								id: "current",
 								label:
-									this.#target.dir !== undefined || this.#target.global !== undefined
-										? "Target"
-										: "This project",
+									this.#target.dir !== undefined
+										? t("cli.commands.ps.scope.target")
+										: t("cli.commands.ps.scope.projectTab"),
 							},
-							{ id: "all", label: "All scopes" },
+							{ id: "all", label: t("cli.commands.ps.scope.allTab") },
 						],
 						active: this.#all ? "all" : "current",
 						role: "omp.app.seg",
@@ -533,22 +614,30 @@ export class PsTopComponent implements Component {
 				),
 			);
 		}
+		// Keep the native elapsed timer between the translated parts of the message.
+		const [updatedPrefix, updatedSuffix] = t("cli.commands.ps.header.updated")
+			.split("{duration}")
+			.map(part => part.trim());
 		right.push(
 			this.#lastRefresh
 				? row(
-						[text([span("updated", "dim")]), elapsed(Date.now() - this.#lastRefresh), text([span("ago", "dim")])],
+						compact([
+							updatedPrefix ? text([span(updatedPrefix, "dim")]) : undefined,
+							elapsed(Date.now() - this.#lastRefresh),
+							updatedSuffix ? text([span(updatedSuffix, "dim")]) : undefined,
+						]),
 						{
 							gap: "xs",
 							align: "center",
 							role: "omp.app.fresh",
 						},
 					)
-				: row([node("spinner", { style: "dots" }), text([span("updating", "dim")])], {
+				: row([node("spinner", { style: "dots" }), text([span(t("cli.commands.ps.header.updating"), "dim")])], {
 						gap: "xs",
 						align: "center",
 						role: "omp.app.fresh",
 					}),
-			iconButton("x", "quit", "Quit  q", { aria: "Quit" }),
+			iconButton("x", "quit", t("cli.commands.ps.header.quitHint"), { aria: t("cli.commands.ps.quit") }),
 		);
 		return keyed(
 			row(
@@ -565,25 +654,30 @@ export class PsTopComponent implements Component {
 	/** The action bar for the view, or the kill confirmation that replaces it. */
 	#describeActions(): NativeNode {
 		const entry = this.#flat[this.#selected];
-		if (
-			this.#view === "table" &&
-			entry &&
-			this.#killConfirm === this.#selectedKey &&
-			this.#killConfirm !== undefined
-		) {
-			const pid = entry.row.snapshot.pid;
+		const pending = this.#currentKillConfirmation();
+		if (pending) {
+			const pids = pidsCell(pending.unit);
 			return keyed(
 				row(
 					[
 						text(
 							[
-								span(`Kill ${entry.row.snapshot.name}${pid === undefined ? "" : ` (pid ${pid})`}?`, "strong"),
-								span("  It stops at once, without cleanup.", "muted"),
+								span(
+									t("cli.commands.ps.confirm.kill", {
+										unit: unitName(pending.unit),
+										pid: pids === "-" ? "" : t("cli.commands.ps.confirm.pid", { pid: pids }),
+									}),
+									"strong",
+								),
+								span(t("cli.commands.ps.confirm.killWarning"), "muted"),
 							],
 							{ truncate: "end", grow: 1 },
 						),
-						actionButton("Cancel", "kill-cancel"),
-						actionButton("Kill", "kill-confirm", { tone: "error" }),
+						actionButton(t("cli.commands.ps.cancel"), pending.cancel, { key: "kill-cancel" }),
+						actionButton(t("cli.commands.ps.actions.kill"), pending.confirm, {
+							key: "kill-confirm",
+							tone: "error",
+						}),
 					],
 					{ gap: "sm", align: "center", role: "omp.app.confirm", tone: "error" },
 				),
@@ -592,19 +686,23 @@ export class PsTopComponent implements Component {
 		}
 		if (this.#view !== "table") {
 			return actionBar([
-				actionButton("Back", "back", { keys: "escape", tone: "accent" }),
-				...(this.#view === "info" ? [actionButton("Logs", "logs")] : []),
+				actionButton(t("cli.commands.ps.back"), "back", { keys: "escape", tone: "accent" }),
+				...(this.#view === "info" ? [actionButton(t("cli.commands.ps.actions.logs"), "logs")] : []),
 			]);
 		}
-		if (!entry) return actionBar([null, actionButton("Quit", "quit", { keys: "q" })]);
+		if (!entry) return actionBar([null, actionButton(t("cli.commands.ps.quit"), "quit", { keys: "q" })]);
 		return actionBar([
-			actionButton("Info", "info", { keys: "enter", tone: "accent" }),
-			actionButton("Logs", "logs", { keys: "o" }),
-			actionButton("Restart", "restart", { keys: "r" }),
-			actionButton("Stop", "stop", { keys: "s" }),
-			actionButton("Kill", "kill", { keys: "x", tone: "error", title: "Kill the process (asks first)" }),
+			actionButton(t("cli.commands.ps.actions.info"), "info", { keys: "enter", tone: "accent" }),
+			actionButton(t("cli.commands.ps.actions.logs"), "logs", { keys: "o" }),
+			actionButton(t("cli.commands.ps.actions.restart"), "restart", { keys: "r" }),
+			actionButton(t("cli.commands.ps.actions.stop"), "stop", { keys: "s" }),
+			actionButton(t("cli.commands.ps.actions.kill"), "kill", {
+				keys: "x",
+				tone: "error",
+				title: t("cli.commands.ps.actions.killHint"),
+			}),
 			null,
-			actionButton("Quit", "quit", { keys: "q" }),
+			actionButton(t("cli.commands.ps.quit"), "quit", { keys: "q" }),
 		]);
 	}
 
@@ -613,10 +711,18 @@ export class PsTopComponent implements Component {
 			return keyed(
 				col(
 					[
-						text("No broker scopes", { role: "omp.app.empty-title" }),
+						text(t("cli.commands.ps.board.noUnits"), { role: "omp.app.empty-title" }),
 						text([
-							span("No omp process broker runs here. ", "muted"),
-							span(this.#all ? "Nothing runs anywhere." : "Show every scope with ", "muted"),
+							span(
+								this.#board?.daemon
+									? t("cli.commands.ps.board.daemonEmpty")
+									: t("cli.commands.ps.board.daemonDown"),
+								"muted",
+							),
+							span(
+								this.#all ? t("cli.commands.ps.board.allEmpty") : t("cli.commands.ps.board.showAllWith"),
+								"muted",
+							),
 							...(this.#all ? [] : [span("a", "key"), span(".", "muted")]),
 						]),
 					],
@@ -635,16 +741,16 @@ export class PsTopComponent implements Component {
 						"list",
 						{
 							selected:
-								selected && selected.scope.runtimeDir === report.scope.runtimeDir
+								selected && scopeId(selected.scope) === scopeId(report.scope)
 									? stableKey(flatKey(selected))
 									: null,
-							empty: "No processes",
+							empty: t("cli.commands.ps.board.noUnits"),
 							role: "omp.ps.processes",
 						},
-						report.daemons.map(daemon => describeProcess(report.scope, daemon)),
+						report.units.map(unit => describeUnit(report.scope, unit)),
 					),
 				],
-				stableKey(report.scope.runtimeDir),
+				stableKey(scopeId(report.scope)),
 			),
 		);
 		return keyed(col(sections, { gap: "lg", grow: 1, role: "omp.app.ps.scopes" }), "scopes");
@@ -654,26 +760,42 @@ export class PsTopComponent implements Component {
 		const info = this.#info;
 		if (!info) {
 			return keyed(
-				row([node("spinner", { style: "dots" }), text([span("Loading…", "muted")])], { gap: "sm" }),
+				row([node("spinner", { style: "dots" }), text([span(t("cli.commands.ps.info.loading"), "muted")])], {
+					gap: "sm",
+				}),
 				"info",
 			);
 		}
-		const { daemon, spec } = info;
+		const { unit, proc } = info;
+		const command = collapseCommand(formatCommand(proc) ?? unit.command);
+		const cwd = proc?.cwd ?? unit.cwd;
 		const items: { k: string; v: TspText }[] = [
-			{ k: "Command", v: [span(collapseCommand(formatCommand(spec)), "mono")] },
-			{ k: "Directory", v: [span(spec.cwd, "path")] },
+			{ k: t("cli.commands.ps.info.kind"), v: unit.kind },
+			{ k: t("cli.commands.ps.info.key"), v: [span(unit.key, "mono")] },
+			{ k: t("cli.commands.ps.info.id"), v: [span(unit.id, "mono")] },
 		];
-		if (daemon.pid !== undefined && !TERMINAL_STATES[daemon.state])
-			items.push({ k: "PID", v: [span(String(daemon.pid), "num")] });
-		if (daemon.exitReason) items.push({ k: "Exit", v: [span(daemon.exitReason, "error")] });
-		items.push({ k: "Restarts", v: `${daemon.restartCount} (policy ${spec.restart})` });
-		items.push({ k: "Owner", v: daemon.owner ?? "—" });
-		const flags = [spec.pty && "pty", spec.persist && "persist", spec.detached && "detached"].filter(Boolean);
-		items.push({ k: "Flags", v: flags.length > 0 ? flags.join(" · ") : "—" });
+		if (command) items.push({ k: t("cli.commands.ps.info.command"), v: [span(command, "mono")] });
+		if (cwd) items.push({ k: t("cli.commands.ps.info.directory"), v: [span(cwd, "path")] });
+		const pids = pidsCell(unit);
+		if (pids !== "-") items.push({ k: "PID", v: [span(pids, "num")] });
+		if (unit.exitReason) items.push({ k: t("cli.commands.ps.info.exit"), v: [span(unit.exitReason, "error")] });
+		items.push({
+			k: t("cli.commands.ps.info.restarts"),
+			v: t("cli.commands.ps.info.restartPolicy", { count: unit.restartCount, policy: unit.policy.restart }),
+		});
+		items.push({ k: t("cli.commands.ps.info.leases"), v: String(unit.leases) });
+		items.push({ k: t("cli.commands.ps.info.idle"), v: idleCell(unit) });
+		items.push({ k: t("cli.commands.ps.info.owner"), v: unit.owner ?? "—" });
+		const flags = [
+			proc?.pty && "pty",
+			t("cli.commands.ps.info.hold", { policy: unit.policy.hold }),
+			t("cli.commands.ps.info.survive", { policy: unit.policy.survive }),
+		].filter(Boolean);
+		items.push({ k: t("cli.commands.ps.info.flags"), v: flags.join(" · ") });
 		const body: NativeNode[] = [];
-		if (!TERMINAL_STATES[daemon.state]) {
+		if (!TERMINAL_STATES[unit.state]) {
 			body.push(
-				row([text([span("Up for", "muted")]), elapsed(Date.now() - daemon.startedAt)], {
+				row([text([span(t("cli.commands.ps.info.upFor"), "muted")]), elapsed(Date.now() - unit.startedAt)], {
 					gap: "xs",
 					role: "omp.app.fresh",
 				}),
@@ -709,7 +831,9 @@ export class PsTopComponent implements Component {
 	}
 
 	#header(width: number, title: string): string {
-		const age = this.#lastRefresh ? `updated ${formatDuration(Date.now() - this.#lastRefresh)} ago` : "updating…";
+		const age = this.#lastRefresh
+			? t("cli.commands.ps.header.updated", { duration: formatDuration(Date.now() - this.#lastRefresh) })
+			: t("cli.commands.ps.header.updatingAnsi");
 		const left = ` ${chalk.bold(`${APP_NAME} ps`)} ${chalk.dim("·")} ${title}`;
 		const right = chalk.dim(age);
 		const pad = Math.max(1, width - Bun.stringWidth(left) - Bun.stringWidth(right) - 1);
@@ -723,21 +847,27 @@ export class PsTopComponent implements Component {
 
 	#renderTable(width: number, height: number): string[] {
 		const scopeKind = this.#all
-			? "(all)"
-			: this.#target.dir !== undefined || this.#target.global !== undefined
-				? "(target)"
-				: "(current + global)";
-		const scopesLabel = `${this.#flat.length} process${this.#flat.length === 1 ? "" : "es"} in ${this.#reports.length} scope${this.#reports.length === 1 ? "" : "s"} ${chalk.dim(scopeKind)}`;
+			? t("cli.commands.ps.scope.allAnsi")
+			: this.#target.dir !== undefined
+				? t("cli.commands.ps.scope.targetAnsi")
+				: t("cli.commands.ps.scope.currentAnsi");
+		const units =
+			this.#flat.length === 1
+				? t("cli.commands.ps.board.unitCount", { count: this.#flat.length })
+				: t("cli.commands.ps.board.unitCountPlural", { count: this.#flat.length });
+		const scopes =
+			this.#reports.length === 1
+				? t("cli.commands.ps.board.scopeCount", { count: this.#reports.length })
+				: t("cli.commands.ps.board.scopeCountPlural", { count: this.#reports.length });
+		const scopesLabel = t("cli.commands.ps.board.summary", { units, scopes, scopeKind: chalk.dim(scopeKind) });
 		const header = this.#header(width, scopesLabel);
-		const footer = this.#footer(
-			width,
-			`Space/Enter info · o logs · s stop · x kill · r restart · a scopes · Tab views · PgUp/PgDn page · / search · ? keys · q quit`,
-		);
+		const footer = this.#footer(width, t("cli.commands.ps.footer.table"));
 		footer.unshift(this.#search.render(width, { muted: chalk.dim }));
 		const bodyHeight = height - 1 - footer.length;
 
-		const cells = this.#flat.map(entry => tableCells(entry.row));
-		const widths = TABLE_HEADER.map((title, column) =>
+		const cells = this.#flat.map(entry => tableCells(entry.unit));
+		const headings = tableHeader();
+		const widths = headings.map((title, column) =>
 			Math.max(title.length, ...cells.map(row => Bun.stringWidth(row[column]))),
 		);
 		const columns: TableColumn[] = widths.map((columnWidth): TableColumn => ({
@@ -754,18 +884,18 @@ export class PsTopComponent implements Component {
 			).trimEnd();
 
 		// Body lines with the flat index carried for selection highlighting.
-		const body: { text: string; flat?: number }[] = [];
+		const body: { text: string; flat?: number }[] = [{ text: ` ${daemonHeader(this.#board?.daemon)}` }, { text: "" }];
 		let flatIndex = 0;
 		for (const report of this.#reports) {
 			body.push({ text: ` ${scopeHeader(report.scope)}` });
-			if (report.daemons.length === 0) {
-				body.push({ text: chalk.dim("   no processes") });
+			if (report.units.length === 0) {
+				body.push({ text: chalk.dim(t("cli.commands.ps.board.noUnitsScopeAnsi")) });
 			} else {
-				body.push({ text: chalk.dim(renderRow([...TABLE_HEADER])) });
-				for (const row of report.daemons) {
-					const line = renderRow(tableCells(row));
+				body.push({ text: chalk.dim(renderRow(headings)) });
+				for (const unit of report.units) {
+					const line = renderRow(tableCells(unit));
 					body.push({
-						text: TERMINAL_STATES[row.snapshot.state] ? chalk.dim(line) : line,
+						text: TERMINAL_STATES[unit.state] ? chalk.dim(line) : line,
 						flat: flatIndex,
 					});
 					flatIndex++;
@@ -773,7 +903,7 @@ export class PsTopComponent implements Component {
 			}
 			body.push({ text: "" });
 		}
-		if (body.length === 0) body.push({ text: chalk.dim(" No daemon broker scopes found.") });
+		if (this.#reports.length === 0) body.push({ text: chalk.dim(t("cli.commands.ps.board.noUnitsAnsi")) });
 
 		// Keep the selected logical row visible through refreshes and resizes.
 		const selectedLine = body.findIndex(line => line.flat === this.#selected);
@@ -799,27 +929,50 @@ export class PsTopComponent implements Component {
 
 	#renderInfo(width: number, height: number): string[] {
 		const info = this.#info;
-		const header = this.#header(width, "process info");
-		const footer = this.#footer(width, `Tab views · PgUp/PgDn page · Esc back · q back · ? keys`);
+		const header = this.#header(width, t("cli.commands.ps.info.titleAnsi"));
+		const footer = this.#footer(width, t("cli.commands.ps.footer.info"));
 		const body = [""];
 		if (info) {
-			const daemon = info.daemon;
-			body.push(` ${chalk.bold(daemonLabel(daemon))}`);
+			const { unit, proc } = info;
+			body.push(` ${chalk.bold(unitLabel(unit))}`);
 			body.push("");
 			const rows: KeyValueRow[] = [
-				{ label: "command:", value: collapseCommand(formatCommand(info.spec)) },
-				{ label: "cwd:", value: info.spec.cwd },
+				{ label: t("cli.commands.ps.info.idAnsi"), value: unit.id },
+				{ label: t("cli.commands.ps.info.scopeAnsi"), value: scopeHeader(unit.scope) },
 			];
-			if (!TERMINAL_STATES[daemon.state])
-				rows.push({ label: "uptime:", value: formatDuration(Date.now() - daemon.startedAt) });
-			if (daemon.exitReason) rows.push({ label: "exit:", value: daemon.exitReason });
-			rows.push({ label: "restarts:", value: `${daemon.restartCount} (policy: ${info.spec.restart})` });
-			rows.push({ label: "owner:", value: daemon.owner ?? "-" });
+			const command = formatCommand(proc) ?? unit.command;
+			if (command) rows.push({ label: t("cli.commands.ps.info.commandAnsi"), value: collapseCommand(command) });
+			const cwd = proc?.cwd ?? unit.cwd;
+			if (cwd) rows.push({ label: t("cli.commands.ps.info.cwdAnsi"), value: cwd });
+			if (!TERMINAL_STATES[unit.state])
+				rows.push({
+					label: t("cli.commands.ps.info.uptimeAnsi"),
+					value: formatDuration(Date.now() - unit.startedAt),
+				});
+			if (unit.exitReason) rows.push({ label: t("cli.commands.ps.info.exitAnsi"), value: unit.exitReason });
+			rows.push({
+				label: t("cli.commands.ps.info.restartsAnsi"),
+				value: t("cli.commands.ps.info.restartPolicyAnsi", {
+					count: unit.restartCount,
+					policy: unit.policy.restart,
+				}),
+			});
+			rows.push({
+				label: t("cli.commands.ps.info.leasesAnsi"),
+				value: t("cli.commands.ps.info.leasesIdle", { count: unit.leases, idle: idleCell(unit) }),
+			});
+			rows.push({ label: t("cli.commands.ps.info.ownerAnsi"), value: unit.owner ?? "-" });
 			this.#infoList.setRows(rows);
 			body.push(...this.#infoList.render(width));
-			body.push(`   pty: ${info.spec.pty}  persist: ${info.spec.persist}  detached: ${info.spec.detached}`);
+			body.push(
+				t("cli.commands.ps.info.flagsAnsi", {
+					pty: String(proc?.pty ?? false),
+					hold: unit.policy.hold,
+					survive: unit.policy.survive,
+				}),
+			);
 		} else {
-			body.push(chalk.dim(" loading…"));
+			body.push(chalk.dim(t("cli.commands.ps.info.loadingAnsi")));
 		}
 		this.#infoView.setLines(body);
 		this.#infoView.setHeight(height - 1 - footer.length);
@@ -828,12 +981,12 @@ export class PsTopComponent implements Component {
 
 	#renderLogs(width: number, height: number): string[] {
 		const entry = this.#flat[this.#selected];
-		const name = entry?.row.snapshot.name ?? "?";
+		const name = entry ? unitName(entry.unit) : "?";
 		const header = this.#header(
 			width,
-			`logs ${chalk.bold(name)}${this.#logsState ? chalk.dim(` · ${this.#logsState}`) : ""}`,
+			`${t("cli.commands.ps.logs.titleAnsi", { unit: chalk.bold(name) })}${this.#logsState ? chalk.dim(` · ${this.#logsState}`) : ""}`,
 		);
-		const footer = this.#footer(width, `Tab views · PgUp/PgDn page · Esc back · q back · live refresh · ? keys`);
+		const footer = this.#footer(width, t("cli.commands.ps.footer.logs"));
 		const bodyHeight = height - 1 - footer.length;
 		this.#logsView.setLines(this.#logsLines.map(line => ` ${line}`));
 		this.#logsView.setHeight(bodyHeight);
@@ -845,39 +998,31 @@ export class PsTopComponent implements Component {
 }
 
 function flatKey(entry: FlatRow): string {
-	return `${entry.scope.runtimeDir}\u0000${entry.row.snapshot.name}`;
+	return entry.unit.id;
 }
 
-/** Semantic tone of a process state (the ANSI STATE cell's colour). */
-function daemonTone(snapshot: DaemonSnapshot): TspTone {
+/** Semantic tone of a unit state (the ANSI STATE cell's colour). */
+function unitTone(snapshot: UnitSnapshot): TspTone {
 	if (snapshot.state === "ready" || snapshot.state === "running") return "success";
 	if (snapshot.state === "failed") return "error";
 	return TERMINAL_STATES[snapshot.state] ? "muted" : "warning";
 }
 
-/** Scope heading spans, e.g. `project /work/pi — broker pid 1234`. */
-function scopeSpans(scope: PsScope): TspSpan[] {
-	const spans =
-		scope.kind === "global"
-			? [span("global "), span(scope.service ?? path.basename(scope.runtimeDir), "strong")]
-			: [span("project "), span(scope.projectDir ?? path.basename(scope.runtimeDir), "strong path")];
-	spans.push(span(" — ", "dim"));
-	spans.push(
-		scope.brokerPid !== undefined
-			? span(`broker pid ${scope.brokerPid}`, "success")
-			: span("broker not running", "dim"),
-	);
-	return spans;
+/** Scope heading spans, e.g. `project /work/pi`. */
+function scopeSpans(scope: UnitScope): TspSpan[] {
+	const { kind, name } = scopeTitle(scope);
+	if (!name) return [span(kind, "strong")];
+	return [span(`${kind} `), span(name, scope.kind === "project" ? "strong path" : "strong mono")];
 }
 
 /** A state as the table shows it: `ready`, `exited(143)`. */
-function stateLabel(snapshot: DaemonSnapshot): string {
+function stateLabel(snapshot: UnitSnapshot): string {
 	return TERMINAL_STATES[snapshot.state] && snapshot.exitCode !== undefined
 		? `${snapshot.state}(${snapshot.exitCode})`
 		: snapshot.state;
 }
 
-/** Status icon of a process state (tinted by {@link daemonTone}). */
+/** Status icon of a unit state (tinted by {@link unitTone}). */
 const STATE_ICON: Record<TspTone, string> = {
 	success: "check",
 	error: "x",
@@ -890,31 +1035,43 @@ const STATE_ICON: Record<TspTone, string> = {
 	user: "user",
 };
 
-/** One selectable process row: name, state/pid/uptime/restarts/flags, and the launch command. */
-function describeProcess(scope: PsScope, daemon: PsDaemonRow): NativeNode {
-	const { snapshot } = daemon;
-	const terminal = TERMINAL_STATES[snapshot.state] === true;
-	const state = stateLabel(snapshot);
+/** One selectable unit row: kind and name, state/pids/uptime/leases/idle/flags, and the launch command. */
+function describeUnit(scope: UnitScope, unit: UnitSnapshot): NativeNode {
+	const terminal = TERMINAL_STATES[unit.state] === true;
+	const state = stateLabel(unit);
+	const pids = pidsCell(unit);
+	const idle = idleCell(unit);
 	const meta = [
-		snapshot.pid !== undefined && !terminal ? `pid ${snapshot.pid}` : undefined,
-		terminal ? undefined : formatDuration(Date.now() - snapshot.startedAt),
-		`${snapshot.restartCount} restart${snapshot.restartCount === 1 ? "" : "s"}`,
-		flagsCell(daemon) || undefined,
+		unit.kind,
+		pids === "-" ? undefined : t("cli.commands.ps.unit.rowPid", { pid: pids }),
+		terminal ? undefined : formatDuration(Date.now() - unit.startedAt),
+		unit.leases > 0
+			? unit.leases === 1
+				? t("cli.commands.ps.unit.leaseCount", { count: unit.leases })
+				: t("cli.commands.ps.unit.leaseCountPlural", { count: unit.leases })
+			: undefined,
+		idle === "-" ? undefined : t("cli.commands.ps.unit.rowIdle", { idle: idle }),
+		unit.restartCount > 0
+			? unit.restartCount === 1
+				? t("cli.commands.ps.unit.restartCount", { count: unit.restartCount })
+				: t("cli.commands.ps.unit.restartCountPlural", { count: unit.restartCount })
+			: undefined,
+		flagsCell(unit) || undefined,
 	].filter(part => part !== undefined);
-	const command = collapseCommand(daemon.command);
-	const tone = daemonTone(snapshot);
+	const command = collapseCommand(unit.command);
+	const tone = unitTone(unit);
 	return node(
 		"item",
 		{
-			label: [span(snapshot.name, terminal ? "dim" : "strong")],
+			label: [span(unitName(unit), terminal ? "dim" : "strong")],
 			detail: command ? [span(command, "mono muted")] : undefined,
 			value: [span(state, tone === "muted" ? "dim" : tone), span(` · ${meta.join(" · ")}`, "muted")],
 			icon: STATE_ICON[tone],
 			tone,
-			title: daemonLabel(snapshot),
+			title: unitLabel(unit),
 		},
 		undefined,
-		stableKey(flatKey({ scope, row: daemon })),
+		stableKey(flatKey({ scope, unit })),
 	);
 }
 

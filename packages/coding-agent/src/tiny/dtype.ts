@@ -81,7 +81,7 @@ export const TINY_MODEL_DTYPE_SETTING_VALUES = [
 
 /** Submenu metadata for the `providers.tinyModelDtype` setting. */
 export const TINY_MODEL_DTYPE_SETTING_OPTIONS = [
-	{ value: "default", label: "Default", description: "Each model's shipped dtype (currently q4)" },
+	{ value: "default", label: "Default", description: "Use the selected model’s shipped precision." },
 	{ value: "q4", label: "q4", description: "4-bit weights; smallest and fastest" },
 	{ value: "q4f16", label: "q4f16", description: "4-bit weights with fp16 activations" },
 	{ value: "q8", label: "q8", description: "8-bit quantization" },

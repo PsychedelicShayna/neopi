@@ -90,7 +90,7 @@ describe("issue #1909: tree-selector empty-state messaging", () => {
 		expect(text).not.toContain("hidden by the current filter");
 	});
 
-	it("falls back to the bare 'No entries found' line when the tree is genuinely empty", () => {
+	it("offers how to create the first entry when the tree is genuinely empty", () => {
 		const selector = new TreeSelectorComponent(
 			[],
 			null,
@@ -100,9 +100,33 @@ describe("issue #1909: tree-selector empty-state messaging", () => {
 		);
 		const text = renderSelector(selector);
 
-		expect(text).toContain("No entries found");
+		expect(text).toContain("No entries yet. Send a message to add one.");
 		expect(text).toContain("(0/0)");
 		// Don't tell the user to widen the filter when there's nothing to widen to.
 		expect(text).not.toContain("hidden by the current filter");
+	});
+
+	it("renders the invalid pattern once and blocks picker and list actions on retained results", () => {
+		const selected: string[] = [];
+		const selector = new TreeSelectorComponent(
+			userMessageTree(),
+			"e1",
+			60,
+			id => selected.push(id),
+			() => {},
+		);
+		const cx = { cols: 120, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+		selector.handleInput("/");
+		selector.handleInput("re:[");
+		expect(renderSelector(selector).match(/Invalid regex:/g)).toHaveLength(1);
+		expect(selector.describe(cx).c?.[0]).toMatchObject({
+			p: { state: "error", order: [], selected: null },
+		});
+		selector.handleNativeEvent({ type: "activate", key: "list", item: "e1" });
+		selector.handleNativeEvent({ type: "action", key: "^picker", act: "switch", mods: [] });
+		expect(selected).toEqual([]);
+		selector.handleNativeEvent({ type: "action", key: "^picker", act: "clear", mods: [] });
+		selector.handleNativeEvent({ type: "activate", key: "^picker", item: "e1" });
+		expect(selected).toEqual(["e1"]);
 	});
 });

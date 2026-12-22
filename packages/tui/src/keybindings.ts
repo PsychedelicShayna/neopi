@@ -27,6 +27,7 @@ export interface Keybindings {
 	"tui.editor.yank": true;
 	"tui.editor.yankPop": true;
 	"tui.editor.undo": true;
+	"tui.editor.redo": true;
 	"tui.editor.spellingSuggestions": true;
 	// Generic input actions
 	"tui.input.newLine": true;
@@ -59,13 +60,27 @@ export type Keybinding = keyof Keybindings;
 // Re-export KeyId from keys.ts
 export type { KeyId };
 
+/**
+ * Two keys pressed one after the other, written space-separated: `"ctrl+\\ ctrl+n"` is Ctrl+\
+ * then Ctrl+N. A binding's list of keys stays a list of alternatives; a sequence is one of them.
+ */
+export type KeySequence = `${string} ${string}`;
+
+/** One alternative of a binding: a single key, or an ordered {@link KeySequence}. */
+export type BindingKey = KeyId | KeySequence;
+
+/** Whether `key` is an ordered sequence rather than a single key. */
+export function isKeySequence(key: BindingKey): key is KeySequence {
+	return key.includes(" ");
+}
+
 export interface KeybindingDefinition {
-	defaultKeys: KeyId | KeyId[];
+	defaultKeys: BindingKey | BindingKey[];
 	description?: string;
 }
 
 export type KeybindingDefinitions = Record<string, KeybindingDefinition>;
-export type KeybindingsConfig = Record<string, KeyId | KeyId[] | undefined>;
+export type KeybindingsConfig = Record<string, BindingKey | BindingKey[] | undefined>;
 
 export const TUI_KEYBINDINGS = {
 	"tui.editor.cursorUp": { defaultKeys: "up", description: "Move cursor up" },
@@ -131,6 +146,7 @@ export const TUI_KEYBINDINGS = {
 	"tui.editor.yank": { defaultKeys: "ctrl+y", description: "Yank" },
 	"tui.editor.yankPop": { defaultKeys: "alt+y", description: "Yank pop" },
 	"tui.editor.undo": { defaultKeys: ["ctrl+-", "ctrl+_"], description: "Undo" },
+	"tui.editor.redo": { defaultKeys: ["ctrl+r", "alt+u"], description: "Redo (Vim normal mode)" },
 	"tui.editor.spellingSuggestions": {
 		defaultKeys: "ctrl+.",
 		description: "Show spelling replacements",
@@ -172,7 +188,7 @@ export const TUI_KEYBINDINGS = {
 } as const satisfies KeybindingDefinitions;
 
 export interface KeybindingConflict {
-	key: KeyId;
+	key: BindingKey;
 	keybindings: string[];
 }
 
@@ -257,13 +273,13 @@ export function addKeyAliases(keys: Set<string>, key: KeyId): void {
 	}
 }
 
-const normalizeKeyId = (key: KeyId): KeyId => key.toLowerCase() as KeyId;
+const normalizeKeyId = (key: BindingKey): BindingKey => key.toLowerCase() as BindingKey;
 
-function normalizeKeys(keys: KeyId | KeyId[] | undefined): KeyId[] {
+function normalizeKeys(keys: BindingKey | BindingKey[] | undefined): BindingKey[] {
 	if (keys === undefined) return [];
 	const keyList = Array.isArray(keys) ? keys : [keys];
-	const seen = new Set<KeyId>();
-	const result: KeyId[] = [];
+	const seen = new Set<BindingKey>();
+	const result: BindingKey[] = [];
 	for (const key of keyList) {
 		const normalized = normalizeKeyId(key);
 		if (!seen.has(normalized)) {
@@ -274,11 +290,53 @@ function normalizeKeys(keys: KeyId | KeyId[] | undefined): KeyId[] {
 	return result;
 }
 
+/**
+ * Follows ordered {@link KeySequence} bindings across keypresses. The first key of a sequence
+ * arms it; the very next key completes it or disarms it. The host disarms it with {@link reset}
+ * whenever the context the sequence was armed in goes away (focus moved, the mode changed).
+ */
+export class KeySequenceReader {
+	#armed: string | undefined;
+
+	/** Whether a first key is waiting for the second. */
+	get armed(): boolean {
+		return this.#armed !== undefined;
+	}
+
+	/**
+	 * Feed one canonical key against `sequences` (canonical `[first, second]` pairs). Returns
+	 * `"armed"` when it starts a sequence, `"complete"` when it finishes the armed one, and
+	 * `undefined` for any other key, which disarms.
+	 */
+	feed(
+		canonical: string | undefined,
+		sequences: readonly (readonly [string, string])[],
+	): "armed" | "complete" | undefined {
+		const armed = this.#armed;
+		this.#armed = undefined;
+		if (canonical === undefined) return undefined;
+		if (armed !== undefined && sequences.some(([first, second]) => first === armed && second === canonical))
+			return "complete";
+		if (sequences.some(([first]) => first === canonical)) {
+			this.#armed = canonical;
+			return "armed";
+		}
+		return undefined;
+	}
+
+	reset(): void {
+		this.#armed = undefined;
+	}
+}
+
 export class KeybindingsManager {
 	#definitions: KeybindingDefinitions;
 	#userBindings: KeybindingsConfig;
+	/** Every alternative, sequences included, as configured. */
+	#bindingKeysById = new Map<Keybinding, BindingKey[]>();
 	#keysById = new Map<Keybinding, KeyId[]>();
 	#matchKeysById = new Map<Keybinding, Set<string>>();
+	#sequencesById = new Map<Keybinding, Array<readonly [string, string]>>();
 	#conflicts: KeybindingConflict[] = [];
 
 	constructor(definitions: KeybindingDefinitions, userBindings: KeybindingsConfig = {}) {
@@ -292,7 +350,7 @@ export class KeybindingsManager {
 		this.#matchKeysById.clear();
 		this.#conflicts = [];
 
-		const userClaims = new Map<KeyId, Set<Keybinding>>();
+		const userClaims = new Map<BindingKey, Set<Keybinding>>();
 		for (const [keybinding, keys] of Object.entries(this.#userBindings)) {
 			if (!(keybinding in this.#definitions)) continue;
 			for (const key of normalizeKeys(keys)) {
@@ -310,12 +368,23 @@ export class KeybindingsManager {
 
 		for (const [id, definition] of Object.entries(this.#definitions)) {
 			const userKeys = this.#userBindings[id];
-			const keys = userKeys === undefined ? normalizeKeys(definition.defaultKeys) : normalizeKeys(userKeys);
-			this.#keysById.set(id as Keybinding, keys);
+			const bindingKeys = userKeys === undefined ? normalizeKeys(definition.defaultKeys) : normalizeKeys(userKeys);
+			const keys: KeyId[] = [];
+			const sequences: Array<readonly [string, string]> = [];
 			const matchKeys = new Set<string>();
-			for (const key of keys) {
+			for (const key of bindingKeys) {
+				if (isKeySequence(key)) {
+					const [first, second, ...rest] = key.split(" ").filter(part => part !== "");
+					if (first !== undefined && second !== undefined && rest.length === 0)
+						sequences.push([canonicalKeyId(first), canonicalKeyId(second)]);
+					continue;
+				}
+				keys.push(key);
 				addKeyAliases(matchKeys, key);
 			}
+			this.#bindingKeysById.set(id as Keybinding, bindingKeys);
+			this.#keysById.set(id as Keybinding, keys);
+			this.#sequencesById.set(id as Keybinding, sequences);
 			this.#matchKeysById.set(id as Keybinding, matchKeys);
 		}
 	}
@@ -336,8 +405,19 @@ export class KeybindingsManager {
 		return this.#matchKeysById.get(keybinding)?.has(canonical) ?? false;
 	}
 
+	/** Single keys bound to `keybinding`; ordered sequences are in {@link getSequences}. */
 	getKeys(keybinding: Keybinding): KeyId[] {
 		return [...(this.#keysById.get(keybinding) ?? [])];
+	}
+
+	/** Every alternative bound to `keybinding`, sequences included, for display. */
+	getBindingKeys(keybinding: Keybinding): BindingKey[] {
+		return [...(this.#bindingKeysById.get(keybinding) ?? [])];
+	}
+
+	/** Canonical `[first, second]` key pairs of the sequences bound to `keybinding`. */
+	getSequences(keybinding: Keybinding): readonly (readonly [string, string])[] {
+		return this.#sequencesById.get(keybinding) ?? [];
 	}
 
 	getDefinition(keybinding: Keybinding): KeybindingDefinition {
@@ -360,7 +440,7 @@ export class KeybindingsManager {
 	getResolvedBindings(): KeybindingsConfig {
 		const resolved: KeybindingsConfig = {};
 		for (const id of Object.keys(this.#definitions)) {
-			const keys = this.#keysById.get(id as Keybinding) ?? [];
+			const keys = this.#bindingKeysById.get(id as Keybinding) ?? [];
 			resolved[id] = keys.length === 1 ? keys[0]! : [...keys];
 		}
 		return resolved;

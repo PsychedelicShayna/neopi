@@ -144,6 +144,15 @@ function repetition(body: string): string {
 	return `{${count.startsWith(",") ? `0${count}` : count}}${lazy ? "?" : ""}`;
 }
 
+/** Compile a Vim search pattern (very-magic by default, as menu `/` patterns are); errors come back in `error`. */
+export function compileVimPattern(pattern: string): MenuRegex {
+	try {
+		return { regex: translateVimRegex(pattern) };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
 /** Parse Vim atoms before emitting JS, so unknown escapes never become literal letters. */
 function translateVimRegex(pattern: string): RegExp {
 	const tokens: VimToken[] = [];

@@ -1,3 +1,4 @@
+import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import { RunTrace } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace, type ShellVizPreferences, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { defaultShellVizPreferences, readShellPresentation, shellVisualization } from "../tools/shell-viz";
@@ -142,7 +143,7 @@ function cardPreview(preview: NativeToolView["preview"]): TspPreview | undefined
 type ToolDescriber = Pick<ToolRenderer, "describeCall" | "describeResult" | "mergeCallAndResult">;
 
 /** Optional kinds of the host's vocabulary the describe hooks branch on. */
-type NativeHostKinds = Required<Pick<RenderResultContextOptions, "media" | "json" | "shell">>;
+type NativeHostKinds = Required<Pick<RenderResultContextOptions, "media" | "json" | "shell" | "tray">>;
 
 class SafeToolRendererComponent implements Component {
 	#toolName: string;
@@ -440,6 +441,7 @@ export class ToolExecutionComponent extends Container {
 	// committed-render bypass must observe those mutations.
 	#blockVersion = 0;
 	#lastDisplayKey: string | undefined;
+	#displayLocale: Locale | undefined;
 	// Bumped whenever a render input that #rebuildDisplay consumes but the memo
 	// key cannot cheaply hash changes: streamed call args, native edit-diff
 	// previews, and Kitty PNG conversions. Folded into the dirty key so those
@@ -461,6 +463,7 @@ export class ToolExecutionComponent extends Container {
 	// Memoized #getTextOutput(), keyed by every input it reads: the result
 	// (versioned by #resultVersion), #showImages, and the image protocol.
 	#textOutput = "";
+	#textOutputTrimmed: string | undefined;
 	#textOutputKey: string | undefined;
 	#tool?: AgentTool;
 	#renderer?: ToolRenderer;
@@ -551,7 +554,7 @@ export class ToolExecutionComponent extends Container {
 		argsComplete?: boolean;
 		executionStarted?: boolean;
 		renderContext?: Record<string, unknown>;
-		shellPresentation?: ShellVizPresentation;
+		readonly shellPresentation?: ShellVizPresentation;
 		shellTrace?: ShellTrace;
 		shellReplayEpoch?: number;
 		/** Live: read at render time, so a ticking spinner advances it. */
@@ -575,6 +578,10 @@ export class ToolExecutionComponent extends Container {
 		super();
 		Object.defineProperty(this.#renderState, "elapsedMs", {
 			get: () => this.#elapsedMs(this.#nativeStatus()),
+			enumerable: true,
+		});
+		Object.defineProperty(this.#renderState, "shellPresentation", {
+			get: () => (this.#toolName === "bash" ? this.#getShellPresentation() : undefined),
 			enumerable: true,
 		});
 		ensureThemeSync();
@@ -666,6 +673,7 @@ export class ToolExecutionComponent extends Container {
 			this.#shellPreferences,
 			this.#shellTrace,
 			this.#result ? resultText(this.#result) : undefined,
+			!this.#shellTrace && !this.#argsComplete,
 		);
 		this.#shellPresentationKey = key;
 		return this.#shellPresentation;
@@ -1314,6 +1322,7 @@ export class ToolExecutionComponent extends Container {
 			media: cx?.supports("media") === true,
 			json: cx?.supports("json") === true,
 			shell: cx?.supports("shell") === true,
+			tray: cx?.feature("tray") === true,
 		};
 		const presentation = this.#presentation.draw();
 		const key = [
@@ -1333,7 +1342,9 @@ export class ToolExecutionComponent extends Container {
 			host.media,
 			host.json,
 			host.shell,
+			host.tray,
 			getThemeEpoch(),
+			getLocale(),
 			presentation,
 		];
 		return this.#native.get(key, () => {
@@ -1357,13 +1368,15 @@ export class ToolExecutionComponent extends Container {
 
 	/**
 	 * The native `collapsed` prop: the transcript's expand state, except that a
-	 * view that asks to be {@link NativeToolView.open} never starts folded, and
+	 * view that asks to be {@link NativeToolView.open} never starts folded, one
+	 * that asks to be {@link NativeToolView.folded} always does, and
 	 * a call streaming its body (edit, write) stays open until it settles, then
 	 * folds like a finished thought. The user's own toggle still wins meanwhile:
 	 * the terminal keeps local collapse state until this prop changes.
 	 */
 	#nativeCollapsed(status: TspCardStatus, view: NativeToolView): boolean {
 		if (view.open) return false;
+		if (view.folded) return true;
 		const live = status === "pending" || status === "running";
 		return !this.#expanded && !(live && streamsBody(this.#toolName));
 	}
@@ -1381,7 +1394,10 @@ export class ToolExecutionComponent extends Container {
 				: node("col", { gap: "sm", role: "omp.tool.diagnostics" }, sections, "late");
 		return {
 			section,
-			chip: { text: count === 1 ? "1 diagnostic" : `${count} diagnostics`, tone: errored ? "error" : "warning" },
+			chip: {
+				text: t(count === 1 ? "status.tool.diagnostics_one" : "status.tool.diagnostics_many", { count }),
+				tone: errored ? "error" : "warning",
+			},
 		};
 	}
 
@@ -1419,7 +1435,8 @@ export class ToolExecutionComponent extends Container {
 				href: head?.href,
 				meta: head?.meta,
 				badges: badges.length > 0 ? badges : undefined,
-				note: head?.note ?? (status === "cancelled" && !this.#isBenignSkip() ? "cancelled" : undefined),
+				note:
+					head?.note ?? (status === "cancelled" && !this.#isBenignSkip() ? t("status.tool.cancelled") : undefined),
 				exit: head?.exit ?? undefined,
 				status,
 				age: live ? ms : undefined,
@@ -1450,7 +1467,7 @@ export class ToolExecutionComponent extends Container {
 		const target = typeof head.target === "string" ? span(head.target, "muted") : head.target?.map(s => ({ ...s }));
 		const meta = (head.meta ?? []).map(m => (typeof m === "string" ? m : m.map(s => s.t).join("")));
 		const spans = toolHead(title, ...(Array.isArray(target) ? target : [target]), ...meta);
-		if (head.exit) spans.push(span(" "), span(`exit ${head.exit}`, "error"));
+		if (head.exit) spans.push(span(" "), span(t("status.tool.exit", { code: head.exit }), "error"));
 		if (head.note)
 			spans.push(
 				span(" "),
@@ -1559,6 +1576,7 @@ export class ToolExecutionComponent extends Container {
 				tone: resultView.tone ?? callView.tone,
 				preview: resultView.preview ?? callView.preview,
 				open: resultView.open ?? callView.open,
+				folded: resultView.folded ?? callView.folded,
 				inline: resultView.inline ?? callView.inline,
 				tools: resultView.tools ?? callView.tools,
 			};
@@ -1637,14 +1655,28 @@ export class ToolExecutionComponent extends Container {
 		this.#updateDisplay();
 	}
 
+	override releaseRenderCaches(): void {
+		super.releaseRenderCaches();
+		this.#textOutput = "";
+		this.#textOutputTrimmed = undefined;
+		this.#textOutputKey = undefined;
+		this.#shellPresentation = undefined;
+		this.#shellPresentationKey = undefined;
+		this.#shellPendingTrace = undefined;
+		this.#shellPendingScript = undefined;
+		this.#lateDiagnosticsBlock?.block.releaseRenderCaches();
+	}
+
 	#updateDisplay(): void {
 		// `TERMINAL.imageProtocol` is resolved by an async capability probe during
 		// TUI startup, so a result rendered before it lands must re-shape once it
 		// does (it gates Image children vs text fallback in #rebuildDisplay); keyed
 		// here for the same reason markdown.ts keys its render cache on it.
-		const key = `${this.#resultVersion}|${this.#expanded}|${this.#isPartial}|${this.#argsComplete ? "1" : "0"}|${this.#executionStarted ? "1" : "0"}|${this.#spinnerFrame ?? "-"}|${this.#showImages}|${getThemeEpoch()}|${this.#displayInputVersion}|${TERMINAL.imageProtocol ?? "-"}|${this.#imageSizeKey()}|${imageLinksEnabled()}|${this.#toolName === "bash" && chatTranscriptDisplayPreferences.shellVisualization}`;
+		const locale = getLocale();
+		const key = `${this.#resultVersion}|${this.#expanded}|${this.#isPartial}|${this.#argsComplete ? "1" : "0"}|${this.#executionStarted ? "1" : "0"}|${this.#spinnerFrame ?? "-"}|${this.#showImages}|${getThemeEpoch()}|${locale}|${this.#displayInputVersion}|${TERMINAL.imageProtocol ?? "-"}|${this.#imageSizeKey()}|${imageLinksEnabled()}|${this.#toolName === "bash" && chatTranscriptDisplayPreferences.shellVisualization}`;
 		if (key === this.#lastDisplayKey && this.#displayBuilt) return;
 		this.#lastDisplayKey = key;
+		this.#displayLocale = locale;
 
 		this.#rebuildDisplay();
 		this.#displayBuilt = true;
@@ -1688,6 +1720,7 @@ export class ToolExecutionComponent extends Container {
 		if (!this.#toolActivityVisible || this.#allocation === 0 || (this.#toolName === "wait" && this.#isBenignSkip())) {
 			return [];
 		}
+		if (this.#displayLocale !== getLocale()) this.#updateDisplay();
 		const presentation = this.#presentation.draw();
 		if (presentation.mode === "hidden") return [];
 		if (presentation.mode === "compact") {
@@ -1983,7 +2016,12 @@ export class ToolExecutionComponent extends Container {
 						{
 							iconOverride: spinner,
 							title: "Edit",
-							description: theme.fg("dim", `${remaining} more file${remaining > 1 ? "s" : ""} pending…`),
+							description: theme.fg(
+								"dim",
+								t(remaining > 1 ? "status.tool.files_pending_many" : "status.tool.files_pending_one", {
+									count: remaining,
+								}),
+							),
 						},
 						theme,
 					);
@@ -2186,22 +2224,25 @@ export class ToolExecutionComponent extends Container {
 			context.rawDetails = this.#rawDetails;
 		}
 		if (this.#toolName === "bash") {
-			this.#renderState.shellPresentation = this.#getShellPresentation();
 			this.#renderState.shellTrace = this.#shellTrace;
 			this.#renderState.shellReplayEpoch = this.#shellReplayEpoch;
 			// Bash needs render context even before a result exists. The renderer uses the pending-call args
 			// plus this context to keep the inline command preview visible while tool-call JSON is still streaming.
 			if (this.#result) {
 				// Pass raw output and expanded state - renderer handles width-aware truncation
-				const output = this.#getTextOutput().trimEnd();
-				context.output = output;
+				Object.defineProperty(context, "output", {
+					get: () => this.#getTrimmedTextOutput(),
+					enumerable: true,
+				});
 			}
 			context.expanded = this.#expanded;
 			context.previewLines = DEFAULT_TERMINAL_PREVIEW_LINES;
 			context.timeout = normalizeTimeoutSeconds(isRecord(this.#args) ? this.#args.timeout : undefined, 3600);
 		} else if (this.#toolName === "eval" && this.#result) {
-			const output = this.#getTextOutput().trimEnd();
-			context.output = output;
+			Object.defineProperty(context, "output", {
+				get: () => this.#getTrimmedTextOutput(),
+				enumerable: true,
+			});
 			context.expanded = this.#expanded;
 			context.previewLines = DEFAULT_TERMINAL_PREVIEW_LINES;
 		} else if (this.#toolName === "task") {
@@ -2277,7 +2318,14 @@ export class ToolExecutionComponent extends Container {
 
 		this.#textOutputKey = key;
 		this.#textOutput = output;
+		this.#textOutputTrimmed = undefined;
 		return output;
+	}
+
+	#getTrimmedTextOutput(): string {
+		const output = this.#getTextOutput();
+		this.#textOutputTrimmed ??= output.trimEnd();
+		return this.#textOutputTrimmed;
 	}
 
 	/** Re-tint (only when the tint changed) and reformat the generic #contentText card. */

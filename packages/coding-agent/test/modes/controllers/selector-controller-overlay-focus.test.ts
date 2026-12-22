@@ -163,7 +163,7 @@ describe("SelectorController session replacement overlay", () => {
 		const listed = [session];
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: listed,
-			complete: Promise.resolve(listed),
+			complete: Promise.resolve({ sessions: listed }),
 		});
 
 		const overlayHidden = Promise.withResolvers<void>();

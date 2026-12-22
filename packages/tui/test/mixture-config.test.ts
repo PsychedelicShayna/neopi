@@ -52,6 +52,7 @@ function makeOverlay(
 		start: () => {},
 		stop: () => {},
 	} as unknown as TUI;
+	let onIdle: (() => void) | undefined;
 	const overlay = new MixtureConfigOverlayComponent(tui, fixtureDeps, "project", structuredClone(doc), {
 		loadDoc: async () => ({ mixtures: [] }),
 		save: async (_scope, draft) => {
@@ -61,13 +62,12 @@ function makeOverlay(
 		apply: async () => {
 			actions.push("apply");
 		},
-		activate: async name => {
-			actions.push(`activate:${name}`);
+		activate: async (scope, name) => {
+			actions.push(`activate:${scope}:${name}`);
 		},
 		close: () => {
 			actions.push("close");
 		},
-		requestRender: () => {},
 		notify: message => {
 			notices.push(message);
 		},
@@ -75,6 +75,10 @@ function makeOverlay(
 			notices.push(message);
 		},
 		...overrides,
+		requestRender: () => {
+			overrides.requestRender?.();
+			if (onIdle && !overlay.blocksMenuHistory) onIdle();
+		},
 	});
 	const press = (...keys: string[]) => keys.forEach(key => overlay.handleInput(key));
 	return {
@@ -83,6 +87,14 @@ function makeOverlay(
 		actions,
 		notices,
 		press,
+		pressAndSettle: async (...keys: string[]) => {
+			press(...keys);
+			if (!overlay.blocksMenuHistory) return;
+			const settled = Promise.withResolvers<void>();
+			onIdle = settled.resolve;
+			await settled.promise;
+			onIdle = undefined;
+		},
 		choose: (query: string, key = ENTER) => press("/", "\x01", "\x0b", query, ENTER, key),
 	};
 }
@@ -119,8 +131,65 @@ describe("MixtureConfigOverlayComponent", () => {
 		expect(h.actions).toEqual(["save", "apply"]);
 		h.press(" ");
 		await Bun.sleep(0);
-		expect(h.actions).toEqual(["save", "apply", "activate:draft-then-edit"]);
+		expect(h.actions).toEqual(["save", "apply", "activate:project:draft-then-edit"]);
 		expect(h.notices).toEqual([]);
+	});
+
+	it("uses a registered mixture without saving or applying another mixture's draft", async () => {
+		const doc = structuredClone(graph);
+		doc.mixtures.push({ ...structuredClone(doc.mixtures[0]!), name: "other-mixture" });
+		const h = makeOverlay(doc);
+		h.press(DOWN, ENTER, HOME, DOWN, ENTER); // Other mixture's description.
+		await h.pressAndSettle("Keep this draft", ENTER, ESC, HOME, " ");
+		expect(h.actions).toEqual(["activate:project:draft-then-edit"]);
+		expect(h.notices).toEqual([]);
+
+		await h.pressAndSettle("s");
+		expect(h.actions).toEqual(["activate:project:draft-then-edit", "save"]);
+		expect(h.saved[0]?.mixtures[1]?.description).toBe("Keep this draft");
+
+		await h.pressAndSettle(" ");
+		expect(h.actions).toEqual(["activate:project:draft-then-edit", "save", "activate:project:draft-then-edit"]);
+		await h.pressAndSettle("a");
+		expect(h.actions).toEqual([
+			"activate:project:draft-then-edit",
+			"save",
+			"activate:project:draft-then-edit",
+			"apply",
+		]);
+	});
+
+	it("does not activate a new draft with a registered name even after restoring menu history", async () => {
+		const fixtureDeps = { ...deps, activeName: () => "scratch" };
+		const h = makeOverlay(graph, {}, fixtureDeps);
+		h.press(DOWN, ENTER, "scratch", ENTER, ESC, ESC, ESC); // Create, then return to the roster.
+		const restored = makeOverlay(graph, {}, fixtureDeps);
+		restored.overlay.restoreNavigation(h.overlay.navigationSnapshot());
+		await restored.pressAndSettle(HOME, DOWN, " ");
+		expect(restored.actions).toEqual([]);
+		expect(restored.notices).toEqual(["Save & apply before activating scratch."]);
+		const rows = Bun.stripANSI(restored.overlay.render(120).join("\n"));
+		expect(rows).toContain("○ scratch");
+		expect(rows).not.toContain("● scratch");
+	});
+
+	it("does not activate a saved row under its unsaved rename", async () => {
+		const h = makeOverlay(graph);
+		h.press(ENTER, HOME, ENTER, "2", ENTER, ESC);
+		await h.pressAndSettle(" ");
+		expect(h.actions).toEqual([]);
+		expect(h.notices).toEqual(["Save & apply before activating draft-then-edit2."]);
+	});
+
+	it("does not save or apply when Space is pressed on the Save or Save & apply row", async () => {
+		const h = makeOverlay(graph);
+		h.press(ENTER, HOME, DOWN, ENTER, "Still a draft", ENTER, ESC);
+		await h.pressAndSettle(HOME, DOWN, DOWN, DOWN, " ");
+		expect(h.actions).toEqual([]);
+		await h.pressAndSettle(DOWN, " ");
+		expect(h.actions).toEqual([]);
+		await h.pressAndSettle(ENTER);
+		expect(h.actions).toEqual(["save", "apply"]);
 	});
 
 	it("edits an edge endpoint and transit parts through the graph screens before saving", async () => {

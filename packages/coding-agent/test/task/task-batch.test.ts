@@ -14,7 +14,8 @@
  *    runtime for internal callers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, normalizeTools, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { renderToolInventory } from "@oh-my-pi/pi-ai/dialect";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -25,12 +26,19 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { isRecord } from "@oh-my-pi/pi-utils";
 
-import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskBatch,
+	cfgTaskDisabledAgents,
+	cfgTaskEnableEffort,
+	cfgTaskSteps,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgToolsIntentTracing } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { toolCatalogDocs } from "@oh-my-pi/pi-coding-agent/tools/tool-catalog";
+import { projectSystemPromptToolMetadata } from "../../src/system-prompt";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -104,6 +112,219 @@ function mockDiscovery(agent: AgentDefinition | AgentDefinition[] = taskAgent): 
 describe("task.batch schema gating", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	it("registers one runnable example for each live shape, including only injected intent", async () => {
+		mockDiscovery([taskAgent, { ...taskAgent, name: "scout" }]);
+		const session = createSession();
+		const tool = await TaskTool.create(session);
+		const registered = tool as unknown as AgentTool;
+		const tools = new Map([[tool.name, registered]]);
+		session.toolRegistry = tools;
+		session.isToolActive = name => name === tool.name;
+		for (const batch of [true, false]) {
+			cfgTaskBatch.override(session.settings, batch);
+			for (const steps of [false, true]) {
+				cfgTaskSteps.override(session.settings, steps);
+				const work = steps ? "steps" : "task";
+				const itemShape = `{${work}, solutionSpace?, agent?}`;
+				const shape = batch ? `{context, tasks:[${itemShape}]}` : itemShape;
+				expect(tool.description.startsWith(`\`${shape}\``)).toBe(true);
+				expect(tool.description).toContain("Auto uses the task text if omitted or blank");
+				expect(tool.examples).toHaveLength(1);
+				const example = tool.examples[0]!;
+				expect(example.call).not.toHaveProperty("i");
+				const item = batch ? parsedBatchExample(example.call) : example.call;
+				expect(Object.keys(item).sort()).toEqual(["agent", "solutionSpace", work]);
+				expect(item.agent).toBe("scout");
+				expect(tool.parameters(example.call)).toMatchObject(example.call);
+
+				for (const injectIntent of [false, true]) {
+					cfgToolsIntentTracing.override(session.settings, injectIntent);
+					const wire = normalizeTools([registered], { injectIntent })?.[0];
+					if (!wire) throw new Error("Missing normalized task tool");
+					const traced = injectIntent && Bun.env.PI_NO_INTENT !== "1";
+					expect(wire.description.includes("task(i=")).toBe(traced);
+					const lead = tool.description.split("\n")[0];
+					expect(wire.description).toStartWith(`${lead}\n<examples>\n<example>\ntask(`);
+					const expected = traced ? { i: expect.any(String), ...example.call } : example.call;
+					expect(wire.examples).toEqual([{ call: expected }]);
+					const metadata = projectSystemPromptToolMetadata(tools, {
+						mode: "full",
+						intentField: traced ? "i" : undefined,
+					});
+					expect(metadata.get(tool.name)?.examples).toEqual(wire.examples);
+					expect(metadata.get(tool.name)?.parameters).toEqual(wire.parameters);
+					expect(metadata.get(tool.name)?.description).not.toContain("<example>");
+					const entry = metadata.get(tool.name);
+					if (!entry?.parameters) throw new Error("Missing inline declaration");
+					const inline = renderToolInventory([
+						{
+							name: tool.name,
+							description: entry.description,
+							parameters: entry.parameters,
+							examples: entry.examples,
+						},
+					]);
+					expect(inline).toContain(`// ${lead}\n// @example\n// task(`);
+					expect(inline.includes("task(i=")).toBe(traced);
+					const docs = toolCatalogDocs(session, tool.name);
+					expect(docs).toContain(JSON.stringify(wire.examples, null, 2));
+					expect(docs).toContain(JSON.stringify(toolWireSchema(wire), null, 2));
+				}
+			}
+		}
+		session.isToolActive = () => false;
+		session.getEnabledToolNames = () => [tool.name];
+		const mounted = toolCatalogDocs(session, tool.name);
+		expect(mounted).toContain(JSON.stringify(tool.examples, null, 2));
+		expect(mounted).toContain(JSON.stringify(toolWireSchema(tool), null, 2));
+		cfgTaskDisabledAgents.override(session.settings, ["scout"]);
+		expect(tool.examples[0]).not.toHaveProperty("call.agent");
+	});
+
+	it.each([true, false])("uses the advertised dotted default without an explicit selector (batch=%s)", async batch => {
+		const name = "review.v2";
+		mockDiscovery({ ...taskAgent, name });
+		const tool = await TaskTool.create(createSession({ spawns: name, settings: { "task.batch": batch } }));
+		const call = tool.examples[0]!.call;
+		expect(batch ? parsedBatchExample(call) : call).not.toHaveProperty("agent");
+		expect(tool.description).toContain("Omit `agent` for the default (`review.v2`)");
+		const tasks = getSchemaProperties(tool).tasks;
+		const item = batch && isRecord(tasks) ? tasks.items : toolWireSchema(tool);
+		if (!isRecord(item)) throw new Error("Missing worker schema");
+		expect(item.required).toEqual(["task"]);
+		expect(tool.parameters(call)).toMatchObject(batch ? { tasks: [{ agent: name }] } : { agent: name });
+	});
+
+	it("selects a permitted worker when both Scout and the implicit default are disabled", async () => {
+		mockDiscovery([taskAgent, { ...taskAgent, name: "scout" }, { ...taskAgent, name: "reviewer" }]);
+		const session = createSession({ settings: { "task.batch": true, "task.disabledAgents": ["scout", "task"] } });
+		const tool = await TaskTool.create(session);
+		expect(parsedBatchExample(tool.examples[0]!.call).agent).toBe("reviewer");
+		expect(tool.description).toContain("default is unavailable");
+		cfgTaskDisabledAgents.override(session.settings, ["scout", "task", "reviewer"]);
+		expect(tool.examples).toEqual([]);
+		expect(tool.examplesForIntent("i")).toEqual([]);
+		cfgTaskDisabledAgents.override(session.settings, []);
+		session.getSessionSpawns = () => "reviewer";
+		expect(parsedBatchExample(tool.examples[0]!.call)).not.toHaveProperty("agent");
+		session.getSessionSpawns = () => "";
+		expect(tool.examples).toEqual([]);
+	});
+
+	function parsedBatchExample(call: Record<string, unknown>): Record<string, unknown> {
+		expect(Object.keys(call).sort()).toEqual(["context", "tasks"]);
+		if (!Array.isArray(call.tasks) || call.tasks.length !== 1 || !isRecord(call.tasks[0])) {
+			throw new Error("Expected one worker in batch example");
+		}
+		return call.tasks[0];
+	}
+
+	it.each([true, false])("describes all exposed fields and keeps worker options optional (batch=%s)", async batch => {
+		mockDiscovery();
+		const tool = await TaskTool.create(
+			createSession({
+				settings: {
+					"task.batch": batch,
+					"task.steps": true,
+					"task.enableEffort": true,
+					"task.isolation.enabled": true,
+					"task.perCallModel": "on",
+					"task.structured": true,
+					"eval.tools.enabled": true,
+				},
+			}),
+		);
+		const wire = toolWireSchema(tool);
+		const root = getSchemaProperties(tool);
+		const item = batch && isRecord(root.tasks) ? root.tasks.items : wire;
+		if (!isRecord(item) || !isRecord(item.properties)) throw new Error("Missing worker schema");
+		expect(wire.additionalProperties).toBe(false);
+		expect(item.additionalProperties).toBe(false);
+		expect(item.required).toEqual(["steps"]);
+		expect(item.properties.steps).toMatchObject({ minItems: 1 });
+		if (batch) expect(root.tasks).toMatchObject({ minItems: 1 });
+		for (const field of Object.values({ ...root, ...item.properties })) {
+			expect(isRecord(field) ? field.description : undefined).toMatch(/\S/);
+		}
+		expect(isRecord(item.properties.solutionSpace) ? item.properties.solutionSpace.description : undefined).toContain(
+			"Auto",
+		);
+	});
+
+	it("keeps conflicting work keys for preflight when an item omits solutionSpace", async () => {
+		mockDiscovery();
+		const tool = await TaskTool.create(createSession({ settings: { "task.batch": true } }));
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "mixed-work",
+			name: tool.name,
+			arguments: { context: "Read only.", tasks: [{ task: "Find parser.", steps: ["Edit parser."] }] },
+		});
+		const result = await tool.execute("mixed-work", args as TaskParams);
+		expect(result.isError).toBe(true);
+		expect(getFirstText(result)).toContain("takes `task` or `steps`, not both");
+	});
+
+	it.each([
+		["isolated", { isolated: true }, "requires task.isolation.enabled"],
+		["tools", { tools: ["probe"] }, "Eval-defined tools are disabled"],
+	] as const)(
+		"refuses disabled %s without launching a worker when solutionSpace is absent",
+		async (key, control, message) => {
+			mockDiscovery();
+			const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
+			const tool = await TaskTool.create(
+				createSession({
+					settings: {
+						"task.batch": true,
+						"async.enabled": false,
+						"task.isolation.enabled": false,
+						"eval.tools.enabled": false,
+					},
+				}),
+			);
+			expect(getBatchItemProperties(tool)).not.toHaveProperty(key);
+			const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+				type: "toolCall",
+				id: "disabled-control",
+				name: tool.name,
+				arguments: { context: "Shared context", tasks: [{ task: "Edit parser.", ...control }] },
+			});
+			const result = await tool.execute("disabled-control", args as TaskParams);
+			expect(result.isError).toBe(true);
+			expect(getFirstText(result)).toContain(message);
+			expect(run).not.toHaveBeenCalled();
+		},
+	);
+
+	it("strips stale legacy batch effort before replacement-mode preflight when effort is disabled", async () => {
+		mockDiscovery();
+		const tool = await TaskTool.create(
+			createSession({
+				settings: {
+					"task.batch": true,
+					"task.enableEffort": false,
+					"effort.mode": "replacement",
+					"async.enabled": false,
+				},
+			}),
+		);
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Solo"));
+		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: "stale-effort",
+			name: tool.name,
+			arguments: {
+				context: "Read only.",
+				tasks: [{ task: "Find parser.", solutionSpace: "Lookup.", effort: "hi" }],
+			},
+		});
+		expect(args).not.toHaveProperty("tasks.0.effort");
+		const result = await tool.execute("stale-effort", args as TaskParams);
+		expect(result.isError).not.toBe(true);
+		expect(run).toHaveBeenCalledTimes(1);
 	});
 
 	it("swaps between the flat and batch wire shapes", async () => {
@@ -328,7 +549,7 @@ describe("task.batch validation", () => {
 		expect(text).not.toContain("was missing");
 	});
 
-	it("advertises solutionSpace as required but still spawns a model call that omits it", async () => {
+	it("allows a model call to omit the advisory solutionSpace and still spawns its task", async () => {
 		mockDiscovery();
 		const spawned: Array<string | undefined> = [];
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -337,7 +558,7 @@ describe("task.batch validation", () => {
 		});
 		const tool = await TaskTool.create(createSession({ settings: { "async.enabled": false, "task.batch": true } }));
 		const items = getSchemaProperties(tool).tasks;
-		expect(isRecord(items) && isRecord(items.items) ? items.items.required : undefined).toContain("solutionSpace");
+		expect(isRecord(items) && isRecord(items.items) ? items.items.required : undefined).toEqual(["task"]);
 
 		const mock = createMockModel({
 			responses: [
@@ -371,94 +592,83 @@ describe("task.batch validation", () => {
 	});
 
 	it.each([
-		{ batch: false, structured: true, isolation: false, seance: false, model: "" },
-		{ batch: true, structured: false, isolation: true, seance: true, model: [] },
-	])(
-		"routes empty model placeholders through the agent loop: $batch $structured $isolation $seance",
-		async options => {
-			const configuredAgent = { ...taskAgent, model: ["default/route"] };
-			const bundledSeance = loadBundledAgents().find(agent => agent.name === "seance")!;
-			mockDiscovery(options.seance ? [configuredAgent, bundledSeance] : configuredAgent);
-			const seen: Array<{ model: unknown; grants: unknown }> = [];
-			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async spawn => {
-				seen.push({ model: spawn.modelOverride, grants: spawn.perCallModelGrants });
-				return makeResult(spawn.id ?? "?");
-			});
-			const tool = await TaskTool.create(
-				createSession({
-					settings: {
-						"async.enabled": false,
-						"task.batch": options.batch,
-						"task.structured": options.structured,
-						"task.isolation.enabled": options.isolation,
-						"task.perCallModel": "off",
-					},
-				}),
-			);
-			const item = { agent: "task", task: "Do A.", solutionSpace: "bounded", model: options.model };
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [
-							{
-								type: "toolCall",
-								id: "empty-model",
-								name: "task",
-								arguments: options.batch ? { context: "ctx", tasks: [item] } : item,
-							},
-						],
-					},
-					{ content: ["done"] },
-				],
-			});
-			const agent = new Agent({
-				initialState: {
-					model: mock.model,
-					systemPrompt: ["Test"],
-					tools: [tool as unknown as AgentTool],
-					messages: [],
+		{ batch: false, structured: true, isolation: false, model: "" },
+		{ batch: true, structured: false, isolation: true, model: [] },
+	])("routes empty model placeholders through the agent loop: $batch $structured $isolation", async options => {
+		const configuredAgent = { ...taskAgent, model: ["default/route"] };
+		mockDiscovery(configuredAgent);
+		const seen: Array<{ model: unknown; grants: unknown }> = [];
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async spawn => {
+			seen.push({ model: spawn.modelOverride, grants: spawn.perCallModelGrants });
+			return makeResult(spawn.id ?? "?");
+		});
+		const tool = await TaskTool.create(
+			createSession({
+				settings: {
+					"async.enabled": false,
+					"task.batch": options.batch,
+					"task.structured": options.structured,
+					"task.isolation.enabled": options.isolation,
+					"task.perCallModel": "off",
 				},
-				streamFn: mock.stream,
-			});
-			await agent.prompt("go");
-			const result = agent.state.messages.find(message => message.role === "toolResult");
-			expect(result?.role === "toolResult" && result.isError).toBe(false);
-			const omitted = { agent: "task", task: "Do B.", solutionSpace: "bounded" };
-			const baseline = await tool.execute(
-				"omitted-model",
-				options.batch ? { context: "ctx", tasks: [omitted] } : omitted,
-			);
-			expect(baseline.isError).not.toBe(true);
-			expect(seen).toEqual([
-				{ model: ["default/route"], grants: undefined },
-				{ model: ["default/route"], grants: undefined },
-			]);
-		},
-	);
+			}),
+		);
+		const item = { agent: "task", task: "Do A.", solutionSpace: "bounded", model: options.model };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "empty-model",
+							name: "task",
+							arguments: options.batch ? { context: "ctx", tasks: [item] } : item,
+						},
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const agent = new Agent({
+			initialState: {
+				model: mock.model,
+				systemPrompt: ["Test"],
+				tools: [tool as unknown as AgentTool],
+				messages: [],
+			},
+			streamFn: mock.stream,
+		});
+		await agent.prompt("go");
+		const result = agent.state.messages.find(message => message.role === "toolResult");
+		expect(result?.role === "toolResult" && result.isError).toBe(false);
+		const omitted = { agent: "task", task: "Do B.", solutionSpace: "bounded" };
+		const baseline = await tool.execute(
+			"omitted-model",
+			options.batch ? { context: "ctx", tasks: [omitted] } : omitted,
+		);
+		expect(baseline.isError).not.toBe(true);
+		expect(seen).toEqual([
+			{ model: ["default/route"], grants: undefined },
+			{ model: ["default/route"], grants: undefined },
+		]);
+	});
 
 	// The agent loop validates arguments against the wire schema before execute(),
-	// and that schema deletes undeclared keys. With per-call model off, `model` and
-	// `sourceSession` on an ordinary agent must still be refused by every call form
-	// instead of being dropped, leaving the child on its own model while the caller
+	// and that schema deletes undeclared keys. With per-call model off, `model`
+	// must still be refused by every call form instead of being dropped, leaving the child on its own model while the caller
 	// believes it pinned another.
 	// `task.structured` and `task.isolation.enabled` choose between the prebuilt and
 	// generated batch schemas, each with and without `isolated`.
 	it.each([
-		{ form: "batch", seance: "hidden", batch: true, structured: false, isolation: false, field: "model" },
-		{ form: "batch", seance: "hidden", batch: true, structured: true, isolation: false, field: "model" },
-		{ form: "batch", seance: "hidden", batch: true, structured: false, isolation: true, field: "model" },
-		{ form: "batch", seance: "hidden", batch: true, structured: true, isolation: true, field: "model" },
-		{ form: "batch", seance: "hidden", batch: true, structured: false, isolation: false, field: "sourceSession" },
-		{ form: "batch", seance: "hidden", batch: true, structured: true, isolation: false, field: "sourceSession" },
-		{ form: "batch", seance: "hidden", batch: true, structured: false, isolation: true, field: "sourceSession" },
-		{ form: "batch", seance: "hidden", batch: true, structured: true, isolation: true, field: "sourceSession" },
-		{ form: "batch", seance: "advertised", batch: true, structured: false, isolation: false, field: "model" },
-		{ form: "flat", seance: "hidden", batch: false, structured: false, isolation: false, field: "model" },
+		{ form: "batch", batch: true, structured: false, isolation: false },
+		{ form: "batch", batch: true, structured: true, isolation: false },
+		{ form: "batch", batch: true, structured: false, isolation: true },
+		{ form: "batch", batch: true, structured: true, isolation: true },
+		{ form: "flat", batch: false, structured: false, isolation: false },
 	])(
-		"refuses $field on an ordinary agent in the $form form with seance $seance (structured: $structured, isolation: $isolation)",
-		async ({ seance, batch, structured, isolation, field }) => {
-			const bundledSeance = loadBundledAgents().find(agent => agent.name === "seance")!;
-			mockDiscovery(seance === "advertised" ? [taskAgent, bundledSeance] : taskAgent);
+		"refuses model on an ordinary agent in the $form form (structured: $structured, isolation: $isolation)",
+		async ({ batch, structured, isolation }) => {
+			mockDiscovery(taskAgent);
 			const run = vi
 				.spyOn(executorModule, "runSubprocess")
 				.mockImplementation(async options => makeResult(options.id ?? "?"));
@@ -472,7 +682,7 @@ describe("task.batch validation", () => {
 					},
 				}),
 			);
-			const item = { name: "Alpha", agent: "task", task: "Do A.", solutionSpace: "c", [field]: "stub/model-b" };
+			const item = { name: "Alpha", agent: "task", task: "Do A.", solutionSpace: "c", model: "stub/model-b" };
 			const mock = createMockModel({
 				responses: [
 					{
@@ -501,12 +711,7 @@ describe("task.batch validation", () => {
 
 			const toolResult = agent.state.messages.find(message => message.role === "toolResult");
 			const text = toolResult?.role === "toolResult" ? getFirstText(toolResult) : "";
-			// `model` doubles as the per-call selector, whose disabled gate is reported first.
-			expect(text).toContain(
-				field === "model"
-					? "Per-call model is disabled for task calls (task.perCallModel: off)."
-					: `\`${field}\` is only accepted for the \`seance\` agent.`,
-			);
+			expect(text).toContain("Per-call model is disabled for task calls (task.perCallModel: off).");
 			expect(toolResult?.role === "toolResult" && toolResult.isError).toBe(true);
 			expect(run).not.toHaveBeenCalled();
 		},
@@ -791,10 +996,9 @@ describe("task.batch spawning", () => {
 
 	it("spawns schema-less, yield-less children with task.structured off even with caller and agent schemas", async () => {
 		mockDiscovery({ ...taskAgent, output: { type: "object", properties: { agent: { type: "string" } } } });
-		let captured: { structured?: boolean; outputSchema?: unknown; outputSchemaSource?: string } | undefined;
+		let captured: { outputSchema?: unknown; outputSchemaSource?: string } | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			captured = {
-				structured: options.structured,
 				outputSchema: options.outputSchema,
 				outputSchemaSource: options.outputSchemaSource,
 			};
@@ -814,7 +1018,7 @@ describe("task.batch spawning", () => {
 		} as TaskParams);
 
 		await manager.getJob(result.details!.async!.jobId)!.promise;
-		expect(captured).toEqual({ structured: false, outputSchema: undefined, outputSchemaSource: undefined });
+		expect(captured).toEqual({ outputSchema: undefined, outputSchemaSource: undefined });
 	});
 
 	it("blocks batch execution when async.enabled is false even with a job manager", async () => {
@@ -1015,7 +1219,7 @@ describe("batch model placement", () => {
 				createSession({ settings: { "task.batch": batch, "async.enabled": false, "task.perCallModel": mode } }),
 			);
 			// A role alias is not an exact selector, but the disabled gate is what the caller must hear first.
-			const work = { task: "Do work", solutionSpace: "c", model: "@smol" };
+			const work = { task: "Do work", model: "@smol" };
 			// Through shared argument validation, as a model's tool call arrives: `model` must reach preflight in both shapes.
 			const args = validateAgentToolArguments(tool as unknown as AgentTool, {
 				type: "toolCall",

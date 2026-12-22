@@ -5,9 +5,10 @@ import {
 	getProjectPromptsDir,
 	getPromptsDir,
 	logger,
-	parseFrontmatter,
+	parseFrontmatterFile,
 	prompt,
 } from "@oh-my-pi/pi-utils";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { jtdToTypeScript } from "../tools/jtd-to-typescript";
 import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
@@ -17,6 +18,7 @@ import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 export interface PromptTemplate {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	content: string;
 	source: string; // e.g., "(user)", "(project)", "(project:frontend)"
 }
@@ -100,7 +102,7 @@ async function loadTemplatesFromDir(
 
 				if (entry.endsWith(".md")) {
 					const rawContent = await file.text();
-					const { frontmatter, body } = parseFrontmatter(rawContent, { source: fullPath });
+					const { frontmatter, body } = parseFrontmatterFile(fullPath, rawContent, { source: fullPath });
 
 					const name = entry.split("/").pop()!.slice(0, -3); // Remove .md extension
 
@@ -132,6 +134,7 @@ async function loadTemplatesFromDir(
 					templates.push({
 						name,
 						description,
+						tags: readSlashCommandTags(frontmatter),
 						content: body,
 						source: sourceStr,
 					});

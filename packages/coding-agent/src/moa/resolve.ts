@@ -36,6 +36,7 @@ import {
 	isInlineTemplate,
 	LIMIT_ENVELOPE,
 } from "./envelopes";
+import { codedMixtureIssue } from "./findings";
 import { MIXTURE_API } from "./provider";
 import { cfgMoaSummaryModel } from "./settings";
 import type { MixtureIssue, ResolvedMember, ResolvedMixture, ToolPolicy } from "./types";
@@ -48,6 +49,14 @@ export interface ResolveMixtureContext {
 	documentEnvelopes?: Readonly<Record<string, string>>;
 	documentRoles?: Readonly<Record<string, string>>;
 	preparedPresets?: PreparedDocumentPresets;
+	/** Shares one model pool across the definitions of a document; called only once resolution needs it. */
+	modelPool?: () => MixtureModelPool;
+}
+
+/** The models a dependency resolves against, and the session allow-list over them. */
+export interface MixtureModelPool {
+	available: Model<Api>[];
+	isAllowed: (model: Model<Api>) => boolean;
 }
 
 function isMixtureApi(model: Model<Api>): boolean {
@@ -59,13 +68,22 @@ function isMixtureApi(model: Model<Api>): boolean {
  * `getAvailable()` and then be in this pool. Never resolve against the pool
  * itself, so fuzzy or role matching cannot land on a different allowed model.
  */
-function allowedModels(ctx: ResolveMixtureContext, available: Model<Api>[]): (model: Model<Api>) => boolean {
+export function allowedModels(
+	ctx: Pick<ResolveMixtureContext, "settings">,
+	available: Model<Api>[],
+): (model: Model<Api>) => boolean {
 	const patterns = cfgEnabledModels.get(ctx.settings);
 	if (patterns.length === 0) return () => true;
 	const allowed = new Set(
 		filterAvailableModelsByEnabledPatterns(available, patterns, ctx.settings).map(formatModelString),
 	);
 	return model => allowed.has(formatModelString(model));
+}
+
+/** The registry's available models and the allow-list over them, as one resolution sees them. */
+export function mixtureModelPool(ctx: Pick<ResolveMixtureContext, "registry" | "settings">): MixtureModelPool {
+	const available = ctx.registry.getAvailable();
+	return { available, isAllowed: allowedModels(ctx, available) };
 }
 
 /** Edge sources and fan-out branches of a definition, computed once per resolution. */
@@ -159,8 +177,7 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 	}
 	const definition = structuredClone(input);
 	const issues: MixtureIssue[] = [];
-	const available = ctx.registry.getAvailable();
-	const isAllowed = allowedModels(ctx, available);
+	const { available, isAllowed } = ctx.modelPool?.() ?? mixtureModelPool(ctx);
 	const shape = graphShape(definition);
 	const members: Record<string, ResolvedMember> = {};
 	definition.members.forEach((member, index) => {
@@ -185,25 +202,23 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 		if (rolePrompt === undefined && member.role !== undefined) {
 			rolePrompt = lookupPreset(member.role, definition.roles, presets.roles, BUNDLED_ROLES);
 			if (rolePrompt === undefined) {
-				issues.push({
-					code: "member.role.unresolved",
-					path: `${path}.role`,
-					message: `member ${member.id}: role preset "${member.role}" does not exist`,
-				});
+				issues.push(
+					codedMixtureIssue("member.role.unresolved", `${path}.role`, {
+						member: member.id,
+						role: member.role,
+					}),
+				);
 			}
 		} else if (rolePrompt === undefined) {
-			issues.push({
-				code: "member.prompt.missing",
-				path,
-				message: `member ${member.id} needs a system_prompt or a role`,
-			});
+			issues.push(codedMixtureIssue("member.prompt.missing", path, { member: member.id }));
 		}
 		if (!resolved.model) {
-			issues.push({
-				code: "member.model.unresolved",
-				path: `${path}.model`,
-				message: `member ${member.id}: model "${member.model}" does not resolve to an available model`,
-			});
+			issues.push(
+				codedMixtureIssue("member.model.unresolved", `${path}.model`, {
+					member: member.id,
+					model: member.model,
+				}),
+			);
 			return;
 		}
 		if (isMixtureApi(resolved.model)) {
@@ -235,6 +250,7 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 			rolePrompt: rolePrompt ?? "",
 			toolPolicy,
 			inherit: member.inherit ?? toolPolicy !== false,
+			agent: member.kind === "agent" ? true : undefined,
 			show,
 		};
 	});
@@ -249,11 +265,12 @@ export function resolveMixture(input: MixtureDefinition, ctx: ResolveMixtureCont
 		if (isInlineTemplate(reference) || envelopes[reference] !== undefined) return;
 		const preset = lookupPreset(reference, definition.envelopes, presets.envelopes, BUNDLED_ENVELOPES);
 		if (preset === undefined) {
-			issues.push({
-				code: "edge.envelope.unresolved",
-				path: `edges[${index}].envelope`,
-				message: `edge ${mixtureEdgeId(edge)}: envelope preset "${reference}" does not exist`,
-			});
+			issues.push(
+				codedMixtureIssue("edge.envelope.unresolved", `edges[${index}].envelope`, {
+					edge: mixtureEdgeId(edge),
+					envelope: reference,
+				}),
+			);
 			return;
 		}
 		envelopes[reference] = preset;

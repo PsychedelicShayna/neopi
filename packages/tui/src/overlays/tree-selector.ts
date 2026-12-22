@@ -1,15 +1,6 @@
+import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import {
-	type Component,
-	Container,
-	FuzzyQuery,
-	FuzzyText,
-	Input,
-	matchesKey,
-	Spacer,
-	TruncatedText,
-	truncateToWidth,
-} from "../index";
+import { type Component, Container, FuzzyQuery, FuzzyText, Input, matchesKey, Spacer, truncateToWidth } from "../index";
 import { isRecord, oklabDistance, sanitizeText } from "@oh-my-pi/pi-utils";
 /** Available session-tree display filters. */
 export const TREE_FILTER_MODES = ["default", "no-tools", "user-only", "labeled-only", "all"] as const;
@@ -17,8 +8,9 @@ export const TREE_FILTER_MODES = ["default", "no-tools", "user-only", "labeled-o
 export type TreeFilterMode = (typeof TREE_FILTER_MODES)[number];
 import { compileMenuRegex } from "../menu-search";
 import { theme } from "../theme/theme";
-import { matchesAppInterrupt } from "../keybinding-matchers";
+import { matchesAppDismiss } from "../keybinding-matchers";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../chat/transcript-entry";
+import { type ListState, pickerListState, resolveListState } from "../components/list-state";
 import { MenuHelp, MenuHints } from "../components/menu-hints";
 
 /** Fields consumed when displaying persisted entries in the session tree. */
@@ -52,9 +44,9 @@ import { resolveAssistantErrorPresentation } from "../chat/transcript-render-hel
 import { OverlayPanel, PanelDivider } from "../chrome/overlay-box";
 import { TreeView, type TreeAncestor, type TreeRow } from "../components/tree-view";
 import { formatKeyHint, formatKeyHints } from "../app-keybindings";
-import { boundKeys, editorKey, editorKeys, interruptKey } from "../chrome/keybinding-hints";
+import { boundKeys, dismissKey, editorKey } from "../chrome/keybinding-hints";
 import { getKeybindings } from "../keybindings";
-import type { TspPickerItem, TspPickerProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import type { TspPickerItem, TspPickerProps, TspSpan } from "@oh-my-pi/pi-wire";
 import type { ThemeColor } from "../theme/schema";
 import { col, keyed, node, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeScroll, NativeUiEvent } from "../native/node";
@@ -71,9 +63,12 @@ import {
 	menuScrollBy,
 	type MenuViewportPosition,
 } from "../components/menu-navigation";
+import { wrapTextWithAnsi } from "../utils";
 
 /** Filter mode for tree display */
 type FilterMode = TreeFilterMode;
+
+const EMPTY_TREE_ROWS: readonly TreeRow<TreeSelectorNode, string>[] = [];
 
 const FILTER_MODE_KEYS = [
 	["alt+d", "default"],
@@ -234,15 +229,40 @@ interface TreePickerView {
 	cursor: number;
 	filterMode: FilterMode;
 	total: number;
-	empty: TspText;
+	state: ListState | undefined;
 }
 
 const FILTER_TABS: readonly { id: TreeFilterMode; label: string }[] = [
-	{ id: "default", label: "Default" },
-	{ id: "no-tools", label: "No tools" },
-	{ id: "user-only", label: "User only" },
-	{ id: "labeled-only", label: "Labeled" },
-	{ id: "all", label: "All" },
+	{
+		id: "default",
+		get label() {
+			return t("settings.option.statusLine.preset.default.label");
+		},
+	},
+	{
+		id: "no-tools",
+		get label() {
+			return t("overlays.tree_selector.filter_no_tools");
+		},
+	},
+	{
+		id: "user-only",
+		get label() {
+			return t("overlays.tree_selector.filter_user_only");
+		},
+	},
+	{
+		id: "labeled-only",
+		get label() {
+			return t("overlays.tree_selector.filter_labeled");
+		},
+	},
+	{
+		id: "all",
+		get label() {
+			return t("overlays.tree_selector.filter_all");
+		},
+	},
 ];
 
 class TreeList implements Component {
@@ -279,6 +299,7 @@ class TreeList implements Component {
 	#containsActive: Map<TreeSelectorNode, boolean> = new Map();
 	/** Prepared search text per node; rebuilt when the node's label changes. */
 	#searchTextCache = new WeakMap<TreeSelectorNode, { label: string | undefined; text: FuzzyText }>();
+	#hasTextCache = new WeakMap<TreeSelectorNode, boolean>();
 
 	onSelect?: (entryId: string, options: { summarize: boolean }) => void;
 	onCancel?: () => void;
@@ -292,6 +313,7 @@ class TreeList implements Component {
 				items: readonly NativeNode[];
 				selected: string | undefined;
 				query: string;
+				state: string | undefined;
 				filterMode: FilterMode;
 				focused: boolean;
 				scroll: NativeScroll | undefined;
@@ -324,7 +346,7 @@ class TreeList implements Component {
 		initialSelectedId?: string,
 	) {
 		this.#filterMode = initialFilterMode;
-		this.searchInput.placeholder = "Type to search";
+		this.searchInput.placeholder = t("overlays.tree_selector.search_placeholder");
 		this.#multipleRoots = tree.length > 1;
 		this.#indexSession(tree);
 		this.#tree = new TreeView<TreeSelectorNode, string>({
@@ -365,7 +387,7 @@ class TreeList implements Component {
 	}
 
 	renderSearch(width: number): string {
-		return this.#search.render(width, { muted: text => theme.fg("dim", text) });
+		return this.#search.render(width, { muted: text => theme.fg("dim", text), showRegexError: false });
 	}
 
 	navigationSnapshot(): unknown {
@@ -437,7 +459,7 @@ class TreeList implements Component {
 	}
 
 	toggleExpanded(): void {
-		const selected = this.#tree.selectedItem;
+		const selected = this.getSelectedNode();
 		if (!selected || selected.children.length === 0) return;
 		const id = selected.entry.id;
 		if (!this.#collapsed.delete(id)) this.#collapsed.add(id);
@@ -648,7 +670,11 @@ class TreeList implements Component {
 			// Always show current leaf so active position is visible
 			if (entry.type === "message" && entry.message.role === "assistant" && !isCurrentLeaf) {
 				const msg = entry.message as { stopReason?: string; content?: unknown };
-				const hasText = this.#hasTextContent(msg.content);
+				let hasText = this.#hasTextCache.get(node);
+				if (hasText === undefined) {
+					hasText = this.#hasTextContent(msg.content);
+					this.#hasTextCache.set(node, hasText);
+				}
 				const isErrorOrAborted = msg.stopReason && msg.stopReason !== "stop" && msg.stopReason !== "toolUse";
 				// Only hide if no text AND not an error/aborted message
 				if (!hasText && !isErrorOrAborted) {
@@ -840,7 +866,7 @@ class TreeList implements Component {
 
 	/** Native click on an entry: highlight it, then the same outcome as Enter. */
 	activateEntry(entryId: string): void {
-		if (!this.#tree.rows.some(row => row.key === entryId)) return;
+		if (compileMenuRegex(this.#search.value)?.error || !this.#tree.rows.some(row => row.key === entryId)) return;
 		this.#tree.setSelectedKey(entryId);
 		this.#search.focused = false;
 		this.#keys.reset();
@@ -851,7 +877,8 @@ class TreeList implements Component {
 
 	/** Native row click: highlight the entry without switching. */
 	selectEntry(entryId: string): void {
-		if (this.#tree.rows.some(row => row.key === entryId)) this.#tree.setSelectedKey(entryId);
+		if (compileMenuRegex(this.#search.value)?.error || !this.#tree.rows.some(row => row.key === entryId)) return;
+		this.#tree.setSelectedKey(entryId);
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#viewport.reveal();
@@ -882,18 +909,19 @@ class TreeList implements Component {
 				),
 			};
 		}
-		const rows = this.#tree.rows;
+		const state = this.#listState();
+		const rows = state ? EMPTY_TREE_ROWS : this.#tree.rows;
 		if (this.#pickerOrder?.rows !== rows) this.#pickerOrder = { rows, order: rows.map(row => row.key) };
 		return {
 			items: this.#pickerItems.items,
 			order: this.#pickerOrder.order,
-			selected: this.#tree.selectedKey ?? null,
+			selected: state ? null : (this.#tree.selectedKey ?? null),
 			current: this.currentLeafId === null ? [] : [this.currentLeafId],
 			query: this.#search.value,
 			cursor: this.searchInput.getCursor(),
 			filterMode: this.#filterMode,
 			total: allRows.length,
-			empty: this.#emptyText(),
+			state,
 		};
 	}
 
@@ -929,7 +957,7 @@ class TreeList implements Component {
 	 * the transcript shows it (markdown prose, commands and output as code).
 	 */
 	pickerPreview(): readonly NativeChild[] {
-		const selected = this.#tree.selectedItem;
+		const selected = this.getSelectedNode();
 		const memo = this.#previewMemo;
 		if (memo !== undefined && memo.node === selected && memo.labels === this.#labelVersion) return memo.preview;
 		const preview: NativeChild[] = [];
@@ -970,19 +998,21 @@ class TreeList implements Component {
 	 */
 	describeList(): NativeNode {
 		this.#syncNativeTheme();
-		const rows = this.#tree.rows;
+		const state = this.#listState();
+		const rows = state ? EMPTY_TREE_ROWS : this.#tree.rows;
 		let items = this.#itemsNative;
 		if (items?.rows !== rows) {
 			items = { rows, items: rows.map(row => this.#describeRow(row)) };
 			this.#itemsNative = items;
 		}
-		const selected = this.#tree.selectedKey;
+		const selected = state ? undefined : this.#tree.selectedKey;
 		const query = this.getSearchQuery();
 		const memo = this.#listNative;
 		if (
 			memo?.items === items.items &&
 			memo.selected === selected &&
 			memo.query === query &&
+			memo.state === state?.text &&
 			memo.filterMode === this.#filterMode &&
 			memo.focused === this.#search.focused &&
 			memo.scroll === this.#nativeScroll
@@ -992,7 +1022,12 @@ class TreeList implements Component {
 		const list = {
 			...node(
 				"list",
-				{ selected: selected ?? null, filter: query || undefined, empty: this.#emptyText(), virtual: true },
+				{
+					selected: selected ?? null,
+					filter: state ? undefined : query || undefined,
+					empty: state?.text,
+					virtual: true,
+				},
 				items.items,
 				"list",
 			),
@@ -1002,6 +1037,7 @@ class TreeList implements Component {
 			items: items.items,
 			selected,
 			query,
+			state: state?.text,
 			filterMode: this.#filterMode,
 			focused: this.#search.focused,
 			scroll: this.#nativeScroll,
@@ -1010,22 +1046,29 @@ class TreeList implements Component {
 		return list;
 	}
 
-	/** The empty-state explanation from {@link render}, as spans. */
-	#emptyText(): TspText {
-		const total = this.#tree.allRows.length;
-		if (total === 0) return [span("No entries found", "muted")];
+	#listState(): ListState | undefined {
+		const sourceCount = this.#tree.allRows.length;
+		const visibleCount = this.#tree.rows.length;
 		const query = this.getSearchQuery();
-		if (query.length > 0) {
-			return [span(`No entries match search "${query}". Edit the search to change results.`, "muted")];
-		}
-		const filterLabel = this.#getFilterLabel().trim() || "[default]";
-		return [
-			span(`${total} entries hidden by the current filter ${filterLabel}. Press `, "muted"),
-			span("alt+a", "key"),
-			span(" to show all, ", "muted"),
-			span("alt+d", "key"),
-			span(" for default", "muted"),
-		];
+		const filterError = compileMenuRegex(this.#search.value)?.error;
+		if (visibleCount > 0 && !filterError) return undefined;
+		return resolveListState({
+			sourceCount,
+			visibleCount,
+			filterError,
+			filtered: true,
+			empty: sourceCount === 0 ? t("overlays.tree_selector.no_entries") : undefined,
+			noMatches: query.trim()
+				? t("overlays.tree_selector.search_no_matches_help", { query })
+				: t("overlays.tree_selector.hidden_entries", {
+						totalCount: `${sourceCount}`,
+						filterLabel: this.#getFilterLabel().trim() || "[default]",
+					}),
+			source:
+				sourceCount > 0 && !query.trim() && !filterError && this.#filterMode === "all"
+					? { kind: "unavailable", reason: t("overlays.tree_selector.no_browsable_entries") }
+					: undefined,
+		});
 	}
 
 	/** Drop native items built under another theme. */
@@ -1052,7 +1095,7 @@ class TreeList implements Component {
 	}
 
 	getSelectedNode(): TreeSelectorNode | undefined {
-		return this.#tree.selectedItem;
+		return compileMenuRegex(this.#search.value)?.error ? undefined : this.#tree.selectedItem;
 	}
 
 	updateNodeLabel(entryId: string, label: string | undefined): void {
@@ -1078,45 +1121,18 @@ class TreeList implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		const lines: string[] = [];
-		const totalCount = this.#tree.allRows.length;
-
-		if (this.#tree.rows.length === 0) {
-			// Three empty-state shapes:
-			//  - no rows at all                → no entries at all (truly fresh session).
-			//  - search query rejects everything → tell the user the search is the cause.
-			//  - filter mode rejects everything  → tell the user the filter is the cause and
-			//    how to widen it. Otherwise fresh sessions whose only persisted entries are
-			//    `model_change` + `thinking_level_change` (both hidden by the default filter)
-			//    read as "broken /tree" — see #1909.
-			if (totalCount === 0) {
-				lines.push(truncateToWidth(theme.fg("muted", "No entries found"), width));
-				lines.push(truncateToWidth(theme.fg("muted", `(0/0)${this.#getFilterLabel()}`), width));
-			} else if (this.getSearchQuery().length > 0) {
-				lines.push(truncateToWidth(theme.fg("muted", `No entries match search "${this.getSearchQuery()}"`), width));
-				lines.push(truncateToWidth(theme.fg("muted", "Edit the search to change results."), width));
-				lines.push(truncateToWidth(theme.fg("muted", `(0/${totalCount})${this.#getFilterLabel()}`), width));
-			} else {
-				const filterLabel = this.#getFilterLabel().trim() || "[default]";
-				lines.push(
-					truncateToWidth(
-						theme.fg("muted", `${totalCount} entries hidden by the current filter ${filterLabel}`),
-						width,
-					),
-				);
-				lines.push(
-					truncateToWidth(
-						theme.fg(
-							"muted",
-							`Press ${formatKeyHint("alt+a")} to show all, ${formatKeyHint("alt+d")} for default`,
-						),
-						width,
-					),
-				);
-				lines.push(truncateToWidth(theme.fg("muted", `(0/${totalCount})${this.#getFilterLabel()}`), width));
-			}
+		const state = this.#listState();
+		if (state) {
+			const lines = wrapTextWithAnsi(state.text, width).map(line =>
+				theme.fg(state.kind === "error" ? "error" : "muted", line),
+			);
+			lines.push(
+				truncateToWidth(theme.fg("muted", `(0/${this.#tree.allRows.length})${this.#getFilterLabel()}`), width),
+			);
 			return lines;
 		}
+
+		const lines: string[] = [];
 
 		// TreeView shapes the hierarchy/gutters; the menu owns the independent
 		// logical window. Each session-tree entry renders exactly one line.
@@ -1255,7 +1271,7 @@ class TreeList implements Component {
 					const msgWithContent = msg as { content?: unknown };
 					const content = normalize(this.#extractContent(msgWithContent.content));
 					return [
-						{ t: "user: ", s: "accent", strong: true },
+						{ t: t("overlays.tree_selector.user_role"), s: "accent", strong: true },
 						{ t: content, s: "accent", strong: true },
 					];
 				}
@@ -1263,13 +1279,13 @@ class TreeList implements Component {
 					const msgWithContent = msg as { content?: unknown };
 					const content = normalize(this.#extractContent(msgWithContent.content));
 					return [
-						{ t: "developer: ", s: "dim" },
+						{ t: t("overlays.tree_selector.developer_role"), s: "dim" },
 						{ t: content, s: "muted" },
 					];
 				}
 				if (role === "assistant") {
 					const presentation = resolveAssistantErrorPresentation(msg);
-					const head: EntryPart = { t: "assistant: ", s: assistantLabelColor() };
+					const head: EntryPart = { t: t("overlays.tree_selector.assistant_role"), s: assistantLabelColor() };
 					if (presentation.kind === "compact-recovered") return [head, { t: presentation.text, s: "dim" }];
 					const msgWithContent = msg as { content?: unknown; stopReason?: string; errorMessage?: string };
 					const textContent = normalize(this.#extractContent(msgWithContent.content));
@@ -1278,7 +1294,7 @@ class TreeList implements Component {
 						return [head, { t: normalize(presentation.text).slice(0, 80), s: "error" }];
 					}
 					if (msgWithContent.stopReason === "aborted") return [head, { t: "(aborted)", s: "muted" }];
-					return [head, { t: "(no content)", s: "muted" }];
+					return [head, { t: t("overlays.tree_selector.no_content"), s: "muted" }];
 				}
 				if (role === "toolResult") {
 					const toolMsg = msg as { toolCallId?: string; toolName?: string };
@@ -1295,7 +1311,9 @@ class TreeList implements Component {
 			case "custom_message": {
 				if (entry.customType === "advisor") {
 					const { qualifier, text } = advisorTreeDisplay(entry.details);
-					const label = qualifier ? `advisor (${qualifier}): ` : "advisor: ";
+					const label = qualifier
+						? t("overlays.tree_selector.advisor_qualified", { qualifier: `${qualifier}` })
+						: t("overlays.tree_selector.advisor_role");
 					return [
 						{ t: label, s: "customMessageLabel" },
 						{ t: normalize(text), s: "muted" },
@@ -1309,25 +1327,44 @@ class TreeList implements Component {
 			}
 			case "compaction": {
 				const tokens = Math.round(entry.tokensBefore / 1000);
-				return [{ t: `[compaction: ${tokens}k tokens]`, s: "borderAccent" }];
+				return [{ t: t("overlays.tree_selector.compaction_tokens", { tokens: `${tokens}` }), s: "borderAccent" }];
 			}
 			case "branch_summary":
-				return [{ t: `[branch summary]: `, s: "warning" }, { t: normalize(entry.summary) }];
+				return [{ t: t("overlays.tree_selector.branch_summary"), s: "warning" }, { t: normalize(entry.summary) }];
 			case "model_change":
-				return [{ t: `[model: ${entry.model}]`, s: "dim" }];
+				return [{ t: t("overlays.tree_selector.model_entry", { model: `${entry.model}` }), s: "dim" }];
 			case "model_usage": {
 				const purpose = sanitizeTreeField(entry.purpose);
 				const role = sanitizeTreeField(entry.role ?? "");
 				const provider = sanitizeTreeField(entry.provider);
 				const model = sanitizeTreeField(entry.model);
-				return [{ t: `[model usage: ${purpose} ${role ? `${role} ` : ""}${provider}/${model}]`, s: "dim" }];
+				return [
+					{
+						t: t("overlays.tree_selector.model_usage_entry", {
+							purpose: `${purpose}`,
+							value: `${role ? `${role} ` : ""}`,
+							provider: `${provider}`,
+							model: `${model}`,
+						}),
+						s: "dim",
+					},
+				];
 			}
 			case "thinking_level_change":
-				return [{ t: `[thinking: ${entry.thinkingLevel ?? ThinkingLevel.Off}]`, s: "dim" }];
+				return [
+					{
+						t: t("overlays.tree_selector.thinking_entry", {
+							thinkingLevel: `${entry.thinkingLevel ?? ThinkingLevel.Off}`,
+						}),
+						s: "dim",
+					},
+				];
 			case "custom":
-				return [{ t: `[custom: ${entry.customType}]`, s: "dim" }];
+				return [{ t: t("overlays.tree_selector.custom_entry", { customType: `${entry.customType}` }), s: "dim" }];
 			case "label":
-				return [{ t: `[label: ${entry.label ?? "(cleared)"}]`, s: "dim" }];
+				return [
+					{ t: t("overlays.tree_selector.label_entry", { label: `${entry.label ?? "(cleared)"}` }), s: "dim" },
+				];
 			case "service_tier_change": {
 				// Per-family map, or null when the session went back to the default.
 				const tiers = entry.serviceTier
@@ -1335,14 +1372,18 @@ class TreeList implements Component {
 							.map(([family, tier]) => `${family}:${tier}`)
 							.join(" ")
 					: "(default)";
-				return [{ t: `[service tier: ${tiers}]`, s: "dim" }];
+				return [{ t: t("overlays.tree_selector.service_tier_entry", { tiers: `${tiers}` }), s: "dim" }];
 			}
 			case "title_change":
-				return [{ t: `[title: ${normalize(entry.title)}]`, s: "dim" }];
+				return [
+					{ t: t("overlays.tree_selector.title_entry", { normalize: `${normalize(entry.title)}` }), s: "dim" },
+				];
 			case "mode_change":
-				return [{ t: `[mode: ${entry.mode}]`, s: "dim" }];
+				return [{ t: t("overlays.tree_selector.mode_entry", { mode: `${entry.mode}` }), s: "dim" }];
 			case "credential_pin":
-				return [{ t: `[credential pin: ${entry.provider}]`, s: "dim" }];
+				return [
+					{ t: t("overlays.tree_selector.credential_pin_entry", { provider: `${entry.provider}` }), s: "dim" },
+				];
 			default:
 				// Bookkeeping entries with nothing worth spelling out still get their
 				// type. A row that renders to the empty string is worse than a
@@ -1459,7 +1500,7 @@ class TreeList implements Component {
 
 	/** Enter (`summarize` false) / Shift+Enter: switch to the selected entry. */
 	confirm(summarize: boolean): void {
-		const selected = this.#tree.selectedItem;
+		const selected = this.getSelectedNode();
 		if (selected && this.onSelect) this.onSelect(selected.entry.id, { summarize });
 	}
 
@@ -1489,7 +1530,7 @@ class TreeList implements Component {
 
 	/** e: edit the selected entry's label (L is a Vim right motion). */
 	editLabel(): void {
-		const selected = this.#tree.selectedItem;
+		const selected = this.getSelectedNode();
 		this.#search.focused = false;
 		this.#keys.reset();
 		if (selected && this.onLabelEdit) this.onLabelEdit(selected.entry.id, selected.label);
@@ -1618,11 +1659,14 @@ class LabelInput implements Component {
 	/** Prompt, the label `Input`, and save/cancel hints; the Input describes its own edits. */
 	describe(_cx: DescribeContext): NativeNode {
 		this.#native ??= node("col", { gap: "xs" }, [
-			text([span("Label (empty to remove):", "muted")]),
+			text([span(t("overlays.tree_selector.label_prompt"), "muted")]),
 			this.#input,
 			hintsRow([
-				{ keys: ["enter"], label: "save" },
-				{ keys: [boundKeys("app.interrupt", ["escape"])[0] ?? "escape"], label: "back (keep draft)" },
+				{ keys: ["enter"], label: t("overlays.tree_selector.save") },
+				{
+					keys: [boundKeys("app.navigation.dismiss", ["escape"])[0] ?? "escape"],
+					label: t("overlays.tree_selector.back_keep_draft"),
+				},
 			]),
 		]);
 		return this.#native;
@@ -1631,8 +1675,8 @@ class LabelInput implements Component {
 	/** The picker preview while editing: the prompt and the label `Input` (save/cancel sit in the action bar). */
 	get preview(): readonly NativeChild[] {
 		this.#preview ??= [
-			text("Label", { role: "omp.picker.title" }),
-			text([span("Empty to remove", "muted")]),
+			text(t("overlays.tree_selector.label_title"), { role: "omp.picker.title" }),
+			text([span(t("overlays.tree_selector.empty_to_remove"), "muted")]),
 			this.#input,
 		];
 		return this.#preview;
@@ -1646,11 +1690,20 @@ class LabelInput implements Component {
 
 	render(width: number): readonly string[] {
 		const lines: string[] = [];
-		lines.push(truncateToWidth(theme.fg("muted", "Label (empty to remove):"), width));
+		lines.push(truncateToWidth(theme.fg("muted", t("overlays.tree_selector.label_prompt")), width));
 		lines.push(...this.#input.render(width));
-		const cancel = interruptKey();
+		const cancel = dismissKey();
 		lines.push(
-			truncateToWidth(theme.fg("dim", `${formatKeyHint("enter")}: save  ${cancel}: back (keep draft)`), width),
+			truncateToWidth(
+				theme.fg(
+					"dim",
+					t("overlays.tree_selector.label_input_hints", {
+						value: `${formatKeyHint("enter")}`,
+						cancel: `${cancel}`,
+					}),
+				),
+				width,
+			),
 		);
 		return lines;
 	}
@@ -1658,7 +1711,7 @@ class LabelInput implements Component {
 	handleInput(keyData: string): void {
 		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
 			this.submit();
-		} else if (matchesAppInterrupt(keyData)) {
+		} else if (matchesAppDismiss(keyData)) {
 			this.onCancel?.();
 		} else {
 			this.#input.handleInput(keyData);
@@ -1671,15 +1724,15 @@ class LabelInput implements Component {
  */
 export class TreeSelectorComponent extends OverlayPanel {
 	#treeList: TreeList;
-	readonly #help = new MenuHelp(undefined, "h collapses a branch or selects its parent; l expands it.");
+	readonly #help = new MenuHelp(undefined, () => t("overlays.tree_selector.tree_navigation_help"));
 	#labelInput: LabelInput | null = null;
 	#labelInputContainer: Container;
 	#treeContainer: Container;
 	readonly #labelDrafts = new Map<string, unknown>();
-	#emptyTimer: NodeJS.Timeout | undefined;
 	onNavigationVisit?: (page: string, previousSnapshot: unknown) => void;
 	#nativeMemo:
 		| {
+				locale: Locale;
 				content: NativeChild;
 				query: string;
 				cursor: number;
@@ -1689,6 +1742,7 @@ export class TreeSelectorComponent extends OverlayPanel {
 		| undefined;
 	#pickerMemo:
 		| {
+				locale: Locale;
 				view: TreePickerView;
 				preview: readonly NativeChild[];
 				label: LabelInput | null;
@@ -1708,7 +1762,7 @@ export class TreeSelectorComponent extends OverlayPanel {
 		/** The picker's subtitle. */
 		private readonly sessionName?: string,
 	) {
-		super("Session Tree");
+		super(t("overlays.tree_selector.session_tree_title"));
 		// The outer panel has eight fixed rows around the tree list: top/bottom
 		// borders, the two spacers, help, search, and section divider.
 		const PANEL_CHROME_ROWS = 8;
@@ -1734,17 +1788,24 @@ export class TreeSelectorComponent extends OverlayPanel {
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new MenuHints(
-				[
-					`${formatKeyHint("enter")} switch`,
-					`${formatKeyHints(["alt+up", "alt+down"])} previous/next turn`,
-					...(branchKeys ? [`${branchKeys} previous/next branch`] : []),
-					"← collapse/parent · → expand · Space toggle",
-					`${formatKeyHint("shift+enter")} summarize & switch`,
-					`${formatKeyHint("e")} label`,
-					"Tab/Shift-Tab or Ctrl-n/p filter mode",
-					`${formatKeyHints(["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"])} filter`,
-					"/ search · Esc field/list/close · ? help",
-				].join(" · "),
+				() =>
+					[
+						...(this.#treeList.getSelectedNode()
+							? [
+									t("overlays.tree_selector.switch_hint", { value: formatKeyHint("enter") }),
+									t("overlays.tree_selector.turn_hint", { items: formatKeyHints(["alt+up", "alt+down"]) }),
+									...(branchKeys ? [t("overlays.tree_selector.branch_hint", { branchKeys })] : []),
+									t("overlays.tree_selector.tree_controls_hint"),
+									t("overlays.tree_selector.summarize_switch_hint", { value: formatKeyHint("shift+enter") }),
+									t("overlays.tree_selector.label_hint", { value: formatKeyHint("e") }),
+								]
+							: []),
+						t("overlays.tree_selector.filter_mode_shortcuts"),
+						t("overlays.tree_selector.filter_hint", {
+							items: formatKeyHints(["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"]),
+						}),
+						t("overlays.tree_selector.search_close_help_hint"),
+					].join(" · "),
 				text => theme.fg("muted", text),
 			),
 		);
@@ -1754,13 +1815,6 @@ export class TreeSelectorComponent extends OverlayPanel {
 		this.addChild(this.#treeContainer);
 		this.addChild(this.#labelInputContainer);
 		this.addChild(new Spacer(1));
-
-		if (tree.length === 0) {
-			this.#emptyTimer = setTimeout(() => {
-				this.#emptyTimer = undefined;
-				onCancel();
-			}, 100);
-		}
 	}
 
 	get filterFocused(): boolean {
@@ -1792,8 +1846,6 @@ export class TreeSelectorComponent extends OverlayPanel {
 	}
 
 	leaveMenu(): void {
-		clearTimeout(this.#emptyTimer);
-		this.#emptyTimer = undefined;
 		this.#treeList.leaveMenu();
 	}
 
@@ -1817,10 +1869,12 @@ export class TreeSelectorComponent extends OverlayPanel {
 		const view = this.#treeList.pickerView();
 		const label = this.#labelInput;
 		const preview = label ? label.preview : this.#treeList.pickerPreview();
+		const locale = getLocale();
 		const memo = this.#pickerMemo;
 		if (
 			memo?.label === label &&
 			memo.preview === preview &&
+			memo.locale === locale &&
 			memo.view.items === view.items &&
 			memo.view.order === view.order &&
 			memo.view.selected === view.selected &&
@@ -1832,15 +1886,15 @@ export class TreeSelectorComponent extends OverlayPanel {
 			return memo.node;
 		}
 		const props: TspPickerProps = {
-			title: "Session tree",
-			subtitle: compileMenuRegex(view.query)?.error ?? this.sessionName ?? undefined,
+			title: t("overlays.tree_selector.session_tree_title_2"),
+			subtitle: this.sessionName,
 			icon: "git-branch",
 			noun: "entries",
 			size: "lg",
 			layout: "tree",
 			preview: "side",
 			...pickerQuery(this.#treeList.searchInput),
-			placeholder: "Search entries…",
+			placeholder: t("overlays.tree_selector.search_entries"),
 			tabs: FILTER_TABS,
 			tab: view.filterMode,
 			items: view.items,
@@ -1848,24 +1902,31 @@ export class TreeSelectorComponent extends OverlayPanel {
 			selected: view.selected,
 			current: view.current,
 			total: view.total,
-			empty: view.empty,
+			...pickerListState(view.state),
 			focus: label ? "preview" : "list",
 			actions: label
 				? [
-						pickerAction("label-save", "Save label", "enter", { primary: true }),
-						{ ...CLOSE_ACTION, label: "Back (keep draft)" },
+						pickerAction("label-save", t("overlays.tree_selector.save_label"), "enter", { primary: true }),
+						{ ...CLOSE_ACTION, label: t("overlays.tree_selector.back_keep_draft_title") },
 					]
 				: [
-						pickerAction("switch", "Switch", "enter", { primary: true }),
-						pickerAction("summarize", "Summarize & switch", "shift+enter"),
-						pickerAction("label", "Label", "e"),
-						pickerAction("expand", "Expand/collapse", "space"),
-						pickerAction("filter", "Next filter", "tab"),
-						{ ...CLOSE_ACTION, label: this.#treeList.filterFocused ? "Back to list" : "Close" },
+						...(view.selected === null
+							? []
+							: [
+									pickerAction("switch", t("overlays.tree_selector.switch"), "enter", { primary: true }),
+									pickerAction("summarize", t("overlays.tree_selector.summarize_switch"), "shift+enter"),
+									pickerAction("label", t("overlays.tree_selector.label_action"), "e"),
+									pickerAction("expand", t("overlays.tree_selector.expand_collapse_action"), "space"),
+								]),
+						pickerAction("filter", t("overlays.tree_selector.next_filter"), "tab"),
+						{
+							...CLOSE_ACTION,
+							label: this.#treeList.filterFocused ? t("tui.picker.back_to_list") : t("tui.picker.close"),
+						},
 					],
 		};
 		const result = col([keyed(picker(props, preview), "picker")]);
-		this.#pickerMemo = { view, preview, label, focused: this.filterFocused, node: result };
+		this.#pickerMemo = { view, preview, label, locale, focused: this.filterFocused, node: result };
 		return result;
 	}
 
@@ -1924,9 +1985,11 @@ export class TreeSelectorComponent extends OverlayPanel {
 		const query = search.getValue();
 		const cursor = search.getCursor();
 		const filterMode = this.#treeList.getFilterMode();
+		const locale = getLocale();
 		const memo = this.#nativeMemo;
 		if (
-			memo?.content === content &&
+			memo?.locale === locale &&
+			memo.content === content &&
 			memo.query === query &&
 			memo.cursor === cursor &&
 			memo.filterMode === filterMode
@@ -1936,24 +1999,30 @@ export class TreeSelectorComponent extends OverlayPanel {
 		const children: NativeChild[] = [
 			node("tabs", { items: FILTER_TABS, active: filterMode }, undefined, "filter"),
 			search,
-			...(compileMenuRegex(query)?.error ? [text([span(compileMenuRegex(query)!.error!, "error")])] : []),
 			content,
 			hintsRow([
-				{ keys: ["enter"], label: "switch" },
-				{ keys: ["alt+up", "alt+down"], label: "previous/next turn" },
-				actionHint(["app.tree.previousBranch", "app.tree.nextBranch"], "previous/next branch"),
-				actionHint(["tui.select.pageUp", "tui.select.pageDown"], "page"),
-				{ keys: ["home", "end"], label: "first/last" },
-				{ keys: ["shift+enter"], label: "summarize & switch" },
-				{ keys: ["e"], label: "label" },
-				{ keys: ["left", "right"], label: "collapse/parent · expand" },
-				{ keys: ["space"], label: "toggle expansion" },
-				{ keys: ["tab", "shift+tab"], label: "filter mode" },
-				{ keys: ["/"], label: "search" },
+				...(this.#treeList.getSelectedNode()
+					? ([
+							{ keys: ["enter"], label: t("overlays.native_hint.switch") },
+							{ keys: ["alt+up", "alt+down"], label: t("overlays.tree_selector.previous_next_turn") },
+							actionHint(
+								["app.tree.previousBranch", "app.tree.nextBranch"],
+								t("overlays.tree_selector.previous_next_branch"),
+							),
+							actionHint(["tui.select.pageUp", "tui.select.pageDown"], t("overlays.native_hint.page")),
+							{ keys: ["home", "end"], label: t("overlays.native_hint.first_last") },
+							{ keys: ["shift+enter"], label: t("overlays.tree_selector.summarize_switch_lower") },
+							{ keys: ["e"], label: t("overlays.tree_selector.label_key_hint") },
+							{ keys: ["left", "right"], label: t("overlays.tree_selector.collapse_expand") },
+							{ keys: ["space"], label: t("overlays.tree_selector.toggle_expansion") },
+						] as const)
+					: []),
+				{ keys: ["tab", "shift+tab"], label: t("overlays.tree_selector.filter_mode") },
+				{ keys: ["/"], label: t("overlays.tree_selector.search") },
 			]),
 		];
-		const result = overlayCard("omp.overlay.tree", "Session Tree", children);
-		this.#nativeMemo = { content, query, cursor, filterMode, node: result };
+		const result = overlayCard("omp.overlay.tree", t("overlays.tree_selector.session_tree_title"), children);
+		this.#nativeMemo = { locale, content, query, cursor, filterMode, node: result };
 		return result;
 	}
 

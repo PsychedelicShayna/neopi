@@ -1,4 +1,4 @@
-import { agentAdvisorDeliveryOverrides } from "./agent-advisor";
+import { agentAdvisorDeliveryOverrides, ROLE_SELECTED_ADVISOR } from "./agent-advisor";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -21,7 +21,15 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	holdTranscript,
+	inTranscriptScope,
+	MAIN_AGENT_ID,
+	registeredSessionDefinitionsRoot,
+} from "../registry/agent-registry";
+import { resolveRootSessionFile } from "../registry/persisted-agents";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -30,6 +38,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import {
 	extractSessionInit,
@@ -37,6 +46,7 @@ import {
 	PendingSessionManager,
 	type PersistedSessionInit,
 	SessionManager,
+	artifactsDirectoryFor,
 } from "../session/session-manager";
 import type { EventBus } from "../utils/event-bus";
 import {
@@ -45,12 +55,20 @@ import {
 	createSubagentSettings,
 	followMCPTools,
 	restoredSubagentThinkingOptions,
+	revivedSubagentActiveRole,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
+	subagentLspWritethroughSettings,
 	subagentRetryFallbackRole,
+	usesYield,
 } from "./executor";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { discoverAgents, getAgent } from "./discovery";
+import {
+	fixedSessionDefinitionsRoot,
+	pinSessionDefinitionsRoot,
+	type SessionDefinitionsRoot,
+} from "./session-definitions";
 import {
 	assertPerCallModelApproved,
 	parentModelGrantPattern,
@@ -59,8 +77,6 @@ import {
 	type PerCallModelGrants,
 } from "./model-approval";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
-import { type RestoredSeanceSession, restoreSeanceSession } from "./seance";
-import { seanceIsolationOptions } from "./seance-policy";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -98,15 +114,18 @@ export interface PersistedReviveSpec {
 	readonly sessionFile: string;
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
-	/** The consulted source of a persisted seance session. */
-	readonly restoredSeance: RestoredSeanceSession | undefined;
 	/** The live top-level session revived agents join (cwd, extension roots, parent grants). */
 	readonly root: AgentSessionHandle;
+	/**
+	 * Session definitions of the ref's owning root conversation, resolved on main and read live on
+	 * every call (synchronously across a worker link), so relocations after revival are followed.
+	 */
+	readonly sessionDefinitionsRoot: () => SessionDefinitionsRoot;
 	/** Registry id of {@link root}. */
 	readonly rootAgentId: string;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
-	/** The root's artifact manager at revive time; a revived non-seance agent adopts it. */
+	/** The root's artifact manager at revive time; a revived agent adopts it. */
 	readonly artifactManager: ArtifactManagerApi | undefined;
 	readonly preparedExtensions: readonly PreparedExtension[] | undefined;
 	readonly authStorage: AuthStorage;
@@ -145,6 +164,7 @@ export function persistedAgentDefinition(displayName: string, init: PersistedSes
 		name: displayName,
 		description: "",
 		systemPrompt: init.systemPrompt.join("\n\n"),
+		inherit: init.inherit,
 		source: "user",
 	};
 }
@@ -177,23 +197,6 @@ export function createPersistedSubagentReviverFactory(
 		// is gone (isolated/merged worktree, moved dir): leave it transcript-only
 		// (history://) rather than resurrect a wrong or broken session.
 		if (!peek?.init) return undefined;
-		let restoredSeance: RestoredSeanceSession | undefined;
-		if (peek.seanceSource !== undefined) {
-			try {
-				restoredSeance = await restoreSeanceSession({
-					init: peek.init,
-					cwd: peek.cwd,
-					modelRegistry: ctx.modelRegistry,
-				});
-			} catch (error) {
-				logger.warn("Unable to restore persisted seance session", {
-					sessionFile,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return undefined;
-			}
-			if (!restoredSeance) return undefined;
-		}
 		// Isolated runs are never resumable: their worktree is merged + cleaned,
 		// and the parent was told messaging is impossible. A retained workspace
 		// (capture/persist failure) still exists on disk and would pass the cwd
@@ -202,7 +205,7 @@ export function createPersistedSubagentReviverFactory(
 		// parent cwd, contradicting the delivery notice.
 		if (peek.init.isolated) return undefined;
 		try {
-			await fs.stat(restoredSeance?.cwd ?? peek.cwd);
+			await fs.stat(peek.cwd);
 		} catch {
 			return undefined;
 		}
@@ -218,20 +221,36 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
+		// Resolve the owning root conversation on main, before any worker placement. A recorded owner
+		// wins, including one without a transcript (no Session authority). Only a ref with no recorded
+		// owner infers one from its transcript's location, and never treats its own transcript as root.
+		const unowned = ref.ownerSessionId === undefined && ref.ownerSessionFile === undefined;
+		const inferredRoot = unowned ? await resolveRootSessionFile(registry, sessionFile) : undefined;
+		const ownerSessionFile =
+			ref.ownerSessionFile ??
+			(inferredRoot && path.resolve(inferredRoot) !== path.resolve(sessionFile) ? inferredRoot : undefined);
+		const ownerSessionId = ref.ownerSessionId ?? ownerSessionFile ?? `${ref.id}:unowned`;
+		const registeredRoot = registeredSessionDefinitionsRoot(ref);
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
+			const definitionsRoot =
+				registeredRoot ?? reviveSessionDefinitionsRoot(ctx.session, ownerSessionId, ownerSessionFile);
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
 				parentId: ref.parentId,
 				sessionFile,
 				taskDepth,
-				restoredSeance,
 				root: ctx.session,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
+				// A worker reads main's record on every call instead of a copy taken at placement.
+				sessionDefinitionsRoot: rpcSync(() => {
+					const { owner, dir } = definitionsRoot();
+					return { owner, dir };
+				}),
 				preparedExtensions: ctx.session.preparedExtensions,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
@@ -250,14 +269,44 @@ export function createPersistedSubagentReviverFactory(
 }
 
 /**
+ * Session definitions for a revived child no live root registered in this process: its owning
+ * conversation, followed live while that conversation is still the root's foreground, else fixed
+ * at the transcript recorded at registration. Runs on main, where the root's tracker lives.
+ */
+function reviveSessionDefinitionsRoot(
+	root: AgentSession,
+	ownerSessionId: string,
+	ownerSessionFile: string | undefined,
+): () => SessionDefinitionsRoot {
+	const live = (root as Partial<Pick<AgentSession, "getSessionDefinitionsRoot">>).getSessionDefinitionsRoot;
+	if (live) {
+		const current = live.call(root);
+		if (
+			current.owner === ownerSessionId ||
+			(current.dir !== null && current.dir === artifactsDirectoryFor(ownerSessionFile))
+		) {
+			return pinSessionDefinitionsRoot(() => live.call(root))!;
+		}
+	}
+	return fixedSessionDefinitionsRoot(ownerSessionId, ownerSessionFile);
+}
+
+/**
  * Rebuild the persisted subagent of `spec` on the calling thread (main, or the pooled
  * worker that will home it) and claim `expectedRef` for it.
  */
 export async function revivePersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
+	return inTranscriptScope(() => openPersistedSubagent(spec, expectedRef));
+}
+
+async function openPersistedSubagent(spec: PersistedReviveSpec, expectedRef: AgentRef): Promise<AgentSession> {
 	const ref = { id: spec.id, displayName: spec.displayName, parentId: spec.parentId };
-	const { sessionFile, taskDepth, restoredSeance } = spec;
-	const seanceOptions = restoredSeance ? seanceIsolationOptions(restoredSeance.cwd) : {};
+	const { taskDepth } = spec;
 	const registry = AgentRegistry.global();
+	const held = await registry.reserveSubagentTranscript(spec.id, expectedRef.sessionFile ?? spec.sessionFile);
+	using transcript = new DisposableStack();
+	holdTranscript(transcript, held);
+	const sessionFile = held.parentFile;
 	// Re-open fresh on every revive: park closes the writer, so this takes
 	// the single-writer lock cleanly and restores the full message history.
 	const reopened = await SessionManager.open(sessionFile, undefined, undefined, {
@@ -278,8 +327,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
 	}
-	using pendingManager = new PendingSessionManager(reopened);
+	await using pendingManager = new PendingSessionManager(reopened);
 	const thinkingOptions = restoredSubagentThinkingOptions(reopened);
+	const definitionsRoot = spec.sessionDefinitionsRoot;
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
@@ -298,8 +348,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 			);
 		}
-		// File definitions follow the live parent's discovery scope; a missing parent
-		// can use current root file discovery, never unrelated root-local pseudonyms.
+		// File definitions follow the owning root conversation's Session scope, as at spawn.
 		const discoverySession = parentSession ?? spec.root;
 		const configuredAgent = init.agent
 			? getAgent(
@@ -309,6 +358,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 								discoverySession.sessionManager.getCwd(),
 								undefined,
 								discoverySession.effectiveExtensionRoots,
+								{ sessionDir: definitionsRoot().dir ?? undefined },
 							)
 						).agents,
 						...(parentSession?.getSessionAgents() ?? []),
@@ -372,11 +422,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// in files written before that. Absent = unadvised (the
 	// createSubagentSettings default).
 	const subagentSettings = createSubagentSettings(spec.settings, {
+		...subagentLspWritethroughSettings(spec.settings),
 		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
 		...(init.advisor
 			? {
 					"advisor.enabled": true,
-					...(init.advisor !== "on"
+					...(init.advisor !== "on" && init.advisor !== ROLE_SELECTED_ADVISOR
 						? {
 								modelRoles: {
 									...spec.settings.getModelRoles(),
@@ -400,15 +451,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(spec.settings));
 	const oauthAccountPools =
 		init.agent && Object.hasOwn(agentAccountPools, init.agent) ? agentAccountPools[init.agent] : undefined;
-	const spawnModelPattern = restoredSeance
-		? restoredSeance.modelPattern
-		: init.modelRole && init.modelRole !== "default"
+	const spawnModelPattern =
+		init.modelRole && init.modelRole !== "default"
 			? [formatModelRoleAlias(init.modelRole), ...(init.resolvedModel ? [init.resolvedModel] : [])]
 			: init.resolvedModel;
 	// A session-local switch since spawn (a prewalk handoff) is the model the agent
-	// was working on; the spawn selection only backs it up when it is unavailable. A
-	// seance fork's selections belong to its source run, never to the consult.
-	const sessionLocalModel = restoredSeance ? undefined : reopened.getSessionLocalModelChange()?.model;
+	// was working on; the spawn selection only backs it up when it is unavailable.
+	const sessionLocalModel = reopened.getSessionLocalModelChange()?.model;
 	// A per-call worker revives only onto its exact saved model: no role alias, no auth fallback.
 	const persistedModelPattern = init.perCallModel
 		? undefined
@@ -418,18 +467,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// Older session files persisted the synthetic xd:// write transport in the
 	// enabled set. A read-only agent definition could never grant full write,
 	// so remove that transport name before replaying tools as explicit grants.
-	const revivedToolNames = restoredSeance
-		? restoredSeance.toolNames
-		: init.readOnly === true && init.tools.includes("write")
-			? init.tools.filter(name => name !== "write")
-			: init.tools;
+	const revivedToolNames =
+		init.readOnly === true && init.tools.includes("write") ? init.tools.filter(name => name !== "write") : init.tools;
 	const artifactManager = spec.artifactManager;
-	if (artifactManager && !restoredSeance) reopened.adoptArtifactManager(artifactManager);
+	if (artifactManager) reopened.adoptArtifactManager(artifactManager);
 	// A restricted persisted contract must not consult process-global MCP
 	// state: same-name MCP tools are untrusted capability sources.
-	const restrictToolNames = restoredSeance !== undefined || init.restrictToolNames === true;
-	// The spawn's result contract: a session persisted without `yield` returned its final message.
-	const structured = revivedToolNames.includes("yield");
+	const restrictToolNames = init.restrictToolNames === true;
 	const mcpManager = restrictToolNames ? undefined : MCPManager.instance();
 	// Subscribe before minting proxies so a manager change during startup is replayed on bind.
 	// The revived session reopens its own view, keeping the tools its earlier requests rendered.
@@ -439,7 +483,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		({ session } = await createAgentSession({
-			cwd: restoredSeance?.cwd ?? spec.root.sessionManager.getCwd(),
+			cwd: spec.root.sessionManager.getCwd(),
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
@@ -449,15 +493,20 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...thinkingOptions,
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
-			modelPatternAuthFallback: restoredSeance || init.perCallModel ? undefined : init.resolvedModel,
+			modelPatternParentFallback: init.perCallModel ? undefined : init.resolvedModel,
 			settings: subagentSettings,
 			sessionManager: reopened,
 			advisorConfigs: init.advisorConfigs,
+			advisorRoleSelectedOnly: init.advisor === ROLE_SELECTED_ADVISOR,
+			activeRole: revivedSubagentActiveRole(reopened, init.startRole, init.handoffRole),
+			contextCap: init.contextCap,
+			prewalkContextCap: init.prewalkContextCap,
 			agentId: ref.id,
 			agentDisplayName: ref.displayName,
 			// `agents` rule scoping keys on the durable definition name (see `persistedAgentName`).
 			agentName: persistedAgentName(ref.displayName, init),
 			parentTaskPrefix: ref.id,
+			sessionDefinitionsRoot: definitionsRoot,
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
 			oauthAccountPools,
@@ -483,12 +532,16 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			toolNames: revivedToolNames,
 			// `revivedToolNames` is the enabled set, devices included: keep those devices,
 			// or they come back as top-level tools and change the replayed tool list.
-			mountedToolNames: restoredSeance ? undefined : init.mountedTools,
+			mountedToolNames: init.mountedTools,
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
-			requireYieldTool: structured,
+			requireYieldTool: usesYield(init.outputSchema),
+			// Preserve the provider-facing blocks (signed reasoning binds to them). The
+			// inheritance policy still controls discovery for the revived session and its advisors.
 			systemPrompt: () => [...init.systemPrompt],
+			agentInheritance: init.inherit,
+			noContextFiles: init.noContextFiles,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: () => spec.root.effectiveExtensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,
@@ -499,7 +552,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			enableLsp: restrictToolNames ? false : spec.enableLsp,
 			...(restrictToolNames
 				? {
-						enableIrc: false,
+						// Restricted sessions still deny legacy IRC; replay a dedicated tool grant.
+						enableIrc: revivedToolNames.includes("irc"),
 						enableMCP: false,
 						preloadedExtensionPaths: [],
 						preloadedCustomToolPaths: [],
@@ -510,8 +564,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
 					}),
-			...seanceOptions,
 		}));
+		pendingManager.handOff();
+		transcript.dispose();
 	} catch (error) {
 		mcpFollower?.dispose();
 		throw error;
@@ -535,9 +590,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		// Clamp the active set to the persisted list: createAgentSession's
 		// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
 		// the original run didn't carry. Unknown/missing names are ignored.
-		await session.setActiveToolsByName(
-			restoredSeance ? revivedToolNames : [...revivedToolNames, ...session.getMountedXdevToolNames()],
-		);
+		await session.setActiveToolsByName([...revivedToolNames, ...session.getMountedXdevToolNames()]);
 		// The yield tool's schema carries the last batch's items; the replayed prefix must match it.
 		if (init.workPoolYieldItems) await session.setWorkPoolYieldItems(init.workPoolYieldItems);
 		// Wire the extension runtime exactly as the live executor does. Without
@@ -552,6 +605,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
 		});
 		await replayRevivedAgentStart(session);
+		// Cold revives must drive registry status themselves — createAgentSession
+		// doesn't wire this generically (the live path does it in the executor).
 		// The internal run-state signal precedes deferrable public `agent_end`,
 		// keeping idle-TTL ownership synchronized even while prompts unwind.
 		registry.syncSessionStatus(ref.id, session);
@@ -564,16 +619,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			eventBus: spec.eventBus,
 			subagentEventBus: spec.subagentEventBus,
 			sessionFile,
-			structured,
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
-			// Artifacts belong to the revived ref's own tree, not the live root's.
+			// Anchor artifacts to the revived ref's own dir (its parent's children
+			// dir), not the live root session's, matching the spawn callers (#11563).
 			artifactsDir: path.dirname(sessionFile),
 		});
-		pendingManager.handOff();
 		return session;
 	} catch (error) {
 		mcpFollower?.dispose();
+		const location = await registry.reserveSubagentTranscript(ref.id, reopened.getSessionFile() ?? sessionFile);
+		using cleanup = new DisposableStack();
+		holdTranscript(cleanup, location);
 		// Leave the exact parked generation retriable after any partial initialization failure.
 		if (registry.get(ref.id) === expectedRef && expectedRef.session === session) {
 			registry.detachSession(ref.id, session);

@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import type { AuthBrokerServerHandle } from "@oh-my-pi/pi-ai/auth-broker";
 import {
+	AuthGatewayDrainMeter,
+	type AuthGatewayDrainRecorder,
+	type AuthGatewayDrainReport,
 	buildGatewayApiKeyResolver,
 	hashAuthGatewayToken,
 	resolveGatewayApiKey,
@@ -13,6 +16,7 @@ import type { AuthGatewayAccount, AuthGatewayServerHandle } from "@oh-my-pi/pi-a
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl, Model, Api } from "@oh-my-pi/pi-ai/types";
+import { parseClaudeRateLimitHeaders } from "@oh-my-pi/pi-ai/usage/claude";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { completionsChunks } from "./helpers/factory-droid";
 
@@ -76,7 +80,13 @@ interface Fixture {
 	close(): Promise<void>;
 }
 
-async function boot(bearerTokens = [GATEWAY_TOKEN]): Promise<Fixture> {
+async function boot(
+	bearerTokens = [GATEWAY_TOKEN],
+	measurement?: {
+		drain: AuthGatewayDrainRecorder;
+		report: () => AuthGatewayDrainReport;
+	},
+): Promise<Fixture> {
 	const refreshes: number[] = [];
 	const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 	const brokerStorage = new AuthStorage(store, {
@@ -98,6 +108,7 @@ async function boot(bearerTokens = [GATEWAY_TOKEN]): Promise<Fixture> {
 	]);
 	brokerStorage.usage.setProvider("anthropic", {
 		id: "anthropic",
+		parseRateLimitHeaders: parseClaudeRateLimitHeaders,
 		fetchUsage: async ({ credential }) => ({
 			provider: "anthropic",
 			fetchedAt: Date.now(),
@@ -164,6 +175,20 @@ async function boot(bearerTokens = [GATEWAY_TOKEN]): Promise<Fixture> {
 				: undefined,
 		version: "test",
 		fetch: transport,
+		drain: measurement?.drain,
+		admin: measurement && {
+			drainReport: measurement.report,
+			listKeys: async () => [],
+			createKey: () => {
+				throw new Error("unexpected key edit");
+			},
+			updateKey: () => {
+				throw new Error("unexpected key edit");
+			},
+			revokeKey: () => {
+				throw new Error("unexpected key edit");
+			},
+		},
 		resolveModel: id => models.find(model => id === `${model.provider}/${model.id}`),
 		listModels: () => [...models, chat],
 		excludeProviders: new Set(["devin"]),
@@ -233,7 +258,7 @@ describe("NeoProxy authenticated account source", () => {
 
 	test("inventory requires the gateway bearer even when legacy unauthenticated mode is enabled", async () => {
 		fixture = await boot();
-		for (const headers of [{}, { authorization: "Bearer wrong" }]) {
+		for (const headers of [{}, { authorization: "Bearer wrong" }] as Record<string, string>[]) {
 			const response = await fetch(`${fixture.gateway.url}/v1/neoproxy/accounts`, { headers });
 			expect(response.status).toBe(401);
 			expect(await response.text()).not.toContain("private-key");
@@ -554,6 +579,92 @@ describe("NeoProxy authenticated account source", () => {
 		expect(fixture.attempts.map(attempt => attempt.headers.get("authorization"))).toEqual([
 			"Bearer sk-ant-oat01-initial-oauth-a",
 			`Bearer sk-ant-oat01-renewed-${id}`,
+		]);
+	});
+
+	test("attributes each retried response to its wire bearer and rejects a replacement during flight", async () => {
+		const meter = new AuthGatewayDrainMeter({ sample: async () => null });
+		const twoHeaders = Promise.withResolvers<void>();
+		const rejectedHeader = Promise.withResolvers<void>();
+		let seen = 0;
+		fixture = await boot(undefined, {
+			report: () => meter.report(),
+			drain: {
+				record: usage => meter.record(usage),
+				observe: observation => {
+					meter.observe(observation);
+					if (++seen === 2) twoHeaders.resolve();
+					if (!observation.report) rejectedHeader.resolve();
+				},
+			},
+		});
+		const active = fixture;
+		const [first, second] = await active.addOAuth();
+		const a = oauth("oauth-a");
+		const b = oauth("oauth-b");
+		const keyResolution = spyOn(active.storage.keys, "getWithCredential")
+			.mockResolvedValueOnce({ apiKey: a.access, oauthAccess: a.access, credentialId: first })
+			.mockResolvedValueOnce({ apiKey: b.access, oauthAccess: b.access, credentialId: second });
+		const meterHeaders = (value: string) => ({
+			"anthropic-ratelimit-unified-7d-utilization": value,
+			"set-cookie": "private-upstream-cookie",
+		});
+		const success = (value: string) => {
+			const response = completed();
+			return new Response(response.body, {
+				headers: { ...Object.fromEntries(response.headers), ...meterHeaders(value) },
+			});
+		};
+		active.respond = attempt =>
+			attempt.headers.get("authorization") === `Bearer ${a.access}`
+				? Response.json({ error: { message: "invalid API key" } }, { status: 401, headers: meterHeaders("0.21") })
+				: success("0.73");
+		try {
+			const response = await inference(active, "/v1/chat/completions", undefined, "anthropic/oauth-chat");
+			expect(response.status).toBe(200);
+			await response.text();
+		} finally {
+			keyResolution.mockRestore();
+		}
+		await twoHeaders.promise;
+		expect(active.attempts.map(attempt => attempt.headers.get("authorization"))).toEqual([
+			`Bearer ${a.access}`,
+			`Bearer ${b.access}`,
+		]);
+
+		active.respond = async attempt => {
+			expect(attempt.headers.get("authorization")).toBe(`Bearer ${b.access}`);
+			await active.brokerStorage.credentials.upsert("anthropic", { ...b, access: "replacement-private-bearer" });
+			expect(
+				active.brokerStorage.credentials.list("anthropic").find(row => row.id === second)?.credential,
+			).toMatchObject({ access: "replacement-private-bearer" });
+			return success("0.99");
+		};
+		const replaced = await inference(active, "/v1/pi/stream", String(second), "anthropic/oauth-chat");
+		expect(replaced.status).toBe(200);
+		await replaced.text();
+		await rejectedHeader.promise;
+
+		const url = `${active.gateway.url}/admin/api/drain`;
+		expect((await fetch(url)).status).toBe(401);
+		expect((await fetch(url, { headers: { authorization: "Bearer scoped-source-token" } })).status).toBe(403);
+		const owner = await fetch(url, { headers: HEADERS });
+		expect(owner.status).toBe(200);
+		expect(owner.headers.get("cache-control")).toBe("no-store");
+		const text = await owner.text();
+		expect(text).not.toMatch(
+			/private-upstream-cookie|fingerprint|sk-ant-oat|replacement-private-bearer|example\.test/,
+		);
+		const { report } = JSON.parse(text) as { report: AuthGatewayDrainReport };
+		expect(report.measureOnly).toBe(true);
+		expect(
+			report.accounts.find(account => account.credentialIds[0] === first)?.windows[0].observations,
+		).toMatchObject([{ state: "fresh", source: "headers", usedPct: 21 }]);
+		expect(
+			report.accounts.find(account => account.credentialIds[0] === second)?.windows[0].observations,
+		).toMatchObject([
+			{ state: "fresh", source: "headers", usedPct: 73 },
+			{ state: "stale", reason: "binding" },
 		]);
 	});
 

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { AuthGatewayError } from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { completeSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai/types";
 
 /**
@@ -90,6 +93,42 @@ describe("retryTransientCompletion", () => {
 
 		expect(calls).toBe(2);
 		expect(final.stopReason).toBe("stop");
+	});
+
+	it.each([
+		["Retry-After", "60"],
+		["x-ratelimit-reset-ms", "60000"],
+	])("does not replay a non-JSON native 503 with a long %s hint", async (header, value) => {
+		const model = {
+			...createMockModel({ provider: "proxy", id: "other/chat", baseUrl: "https://proxy.invalid/v1" }),
+			gatewayModelId: "other/chat",
+			transport: "pi-native" as const,
+		};
+		let calls = 0;
+		const failure = await retryTransientCompletion(
+			() =>
+				completeSimple(
+					model,
+					{ messages: [] },
+					{
+						apiKey: "test-native-bearer",
+						fetch: async () => {
+							calls++;
+							return new Response("Intermediary response details", {
+								status: 503,
+								headers: { [header]: value, "x-untrusted": "Intermediary header details" },
+							});
+						},
+					},
+				),
+			fast,
+		).catch((error: unknown) => error);
+		expect(calls).toBe(1);
+		expect(failure).toBeInstanceOf(AuthGatewayError);
+		if (!(failure instanceof AuthGatewayError)) throw new Error("Expected an HTTP gateway refusal");
+		expect(failure.message).toBe("auth-gateway 503");
+		expect(failure.status).toBe(503);
+		expect([...(failure.headers ?? [])]).toEqual([["retry-after-ms", "60000"]]);
 	});
 
 	it("returns the failing message unchanged once attempts are exhausted, so caller fallbacks still apply", async () => {

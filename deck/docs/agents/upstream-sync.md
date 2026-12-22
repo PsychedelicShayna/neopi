@@ -7,7 +7,7 @@ credits are historical provenance, not a release source. The deck is NeoPi's
 Syncs land on `sync/deck-<date>` through a PR into NeoPi's `nightly`, under NeoPi's
 [repository policy](../../../docs/agents/policy.md); promotion into `neopi` is
 separate. The fetched remote branch is the source of truth, not a local
-checkout or another feature worktree.
+checkout or another feature branch.
 
 ## 1. Preserve and establish the baseline
 
@@ -28,17 +28,14 @@ Inspect tag versions and verify any tag signature. An invalid signature is a
 blocker to trusting that release source; record an unsigned tag explicitly.
 Preserve recovery refs through integration and the nightly launch check.
 
-## 2. Create a fresh integration worktree
+## 2. Create an integration checkout
 
-Fetch the selected tag explicitly from `https://github.com/Shreyans13/omp-deck.git`,
-record its exact commit, and create the worktree from freshly fetched
-`origin/nightly`:
+Fetch the selected tag explicitly from `https://github.com/Shreyans13/omp-deck.git`
+and record its exact commit. Follow NeoPi's
+[topic checkout policy](../../../docs/agents/policy.md#branches-and-topic-checkouts)
+with checkout name `deck-sync-<date>` and branch `sync/deck-<date>`.
 
-```sh
-git worktree add ../neopi-wt-deck-sync-<date> -b sync/deck-<date> origin/nightly
-```
-
-In that new worktree, create `backup/deck-pre-upstream-<date>` at the pinned
+In the topic checkout, create `backup/deck-pre-upstream-<date>` at the pinned
 baseline. Record the source commit, tag commit, recovery ref, and open PR
 heads in `deck/docs/updates/<date>-upstream-<tag>.md`.
 

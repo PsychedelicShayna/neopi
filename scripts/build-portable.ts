@@ -32,7 +32,7 @@ export function resolvePortableNativeBuild(which: (name: string) => string | nul
 }
 
 export function assertBaselineNativeFiles(names: readonly string[]): void {
-	const candidates = names.filter(name => /^pi_natives\.linux-x64-(modern|baseline)\.node$/.test(name));
+	const candidates = names.filter(name => /^pi_natives\..+\.node$/.test(name));
 	if (candidates.length !== 1 || candidates[0] !== baselineNativeName) {
 		throw new Error(
 			`Portable build requires exactly one baseline native (found: ${candidates.join(", ") || "none"})`,

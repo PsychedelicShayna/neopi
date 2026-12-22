@@ -1,4 +1,5 @@
-import { uiProvenanceSuffix } from "../theme/provenance";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { uiProvenance } from "../theme/provenance";
 import { type ComposerStyle, registerComposerStyle } from "../index";
 import type { SubmenuOption } from "./settings-defs";
 
@@ -9,43 +10,71 @@ export type ComposerShape = string;
 export const BUILTIN_COMPOSER_SHAPES = [
 	{
 		value: "band",
-		label: "Status Band (Default)",
-		description: "Flush soft-capped status band above a curved prompt, no frame",
+		get label() {
+			return t("overlays.composer_shape_registry.band_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.band_description");
+		},
 	},
 	{
 		value: "box",
-		label: "Rounded Box",
-		description: "Status line embedded in top border, compact 2-line prompt",
+		get label() {
+			return t("overlays.composer_shape_registry.box_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.box_description");
+		},
 	},
 	{
 		value: "claude",
 		label: "Claude Code",
-		description: "Full-width horizontal rules above and below, status line at bottom",
+		get description() {
+			return t("overlays.composer_shape_registry.claude_description");
+		},
 	},
 	{
 		value: "pi",
 		label: "Pi",
-		description: "Framed horizontal rules with status line at bottom",
+		get description() {
+			return t("overlays.composer_shape_registry.pi_description");
+		},
 	},
 	{
 		value: "borderless",
-		label: "Borderless",
-		description: "Clean prompt glyph with status line at bottom, no box borders",
+		get label() {
+			return t("overlays.composer_shape_registry.borderless_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.borderless_description");
+		},
 	},
 	{
 		value: "rule",
-		label: "Top Rule Dock",
-		description: "Single top rule with status docked onto it and below",
+		get label() {
+			return t("overlays.composer_shape_registry.rule_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.rule_description");
+		},
 	},
 	{
 		value: "field",
-		label: "Compact Field",
-		description: "Filled one-row field with accent end caps",
+		get label() {
+			return t("overlays.composer_shape_registry.field_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.field_description");
+		},
 	},
 	{
 		value: "rail",
-		label: "Accent Rail",
-		description: "Filled one-row field anchored by a single accent rail",
+		get label() {
+			return t("overlays.composer_shape_registry.rail_label");
+		},
+		get description() {
+			return t("overlays.composer_shape_registry.rail_description");
+		},
 	},
 ] as const;
 
@@ -77,13 +106,17 @@ export function installExtensionComposerShape(definition: ComposerShapeDefinitio
 	};
 }
 
+/** The choice for a shape, with its literal value and plain label intact. */
+export function getComposerShapeOption(value: ComposerShape): SubmenuOption | undefined {
+	const builtin = BUILTIN_COMPOSER_SHAPES.find(shape => shape.value === value);
+	return builtin ? builtinOption(builtin) : extensionComposerShapes.get(value);
+}
+
+function builtinOption(shape: (typeof BUILTIN_COMPOSER_SHAPES)[number]): SubmenuOption {
+	return { ...shape, provenance: uiProvenance("composerShapes", shape.value) };
+}
+
 /** Available built-in and extension composer choices in selector order. */
 export function getComposerShapeOptions(): readonly SubmenuOption[] {
-	return [
-		...BUILTIN_COMPOSER_SHAPES.map(shape => ({
-			...shape,
-			label: shape.label + uiProvenanceSuffix("composerShapes", shape.value),
-		})),
-		...extensionComposerShapes.values(),
-	];
+	return [...BUILTIN_COMPOSER_SHAPES.map(builtinOption), ...extensionComposerShapes.values()];
 }

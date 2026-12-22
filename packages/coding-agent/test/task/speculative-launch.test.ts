@@ -12,7 +12,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import {
+	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	AsyncJobManager,
+	type AsyncJobReapResult,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -166,7 +170,8 @@ describe("task speculative launch", () => {
 				"abort",
 				() => {
 					events.aborted.resolve();
-					events.release.resolve();
+					// A shutdown-cancelled run keeps tearing down until the test releases it.
+					if (options.signal?.reason !== ASYNC_JOB_MANAGER_SHUTDOWN_REASON) events.release.resolve();
 				},
 				{ once: true },
 			);
@@ -206,6 +211,32 @@ describe("task speculative launch", () => {
 		await manager.getJob("Beta")!.promise;
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 		expect(manager.getJob("Beta")!.status).toBe("completed");
+	});
+
+	it("root shutdown landing at adoption waits for the adopted run to finish tearing down", async () => {
+		const { tool, manager, session } = await openSession();
+		session.update(toolCall, alphaClosed);
+		await spawn("Alpha").started.promise;
+		session.finalize({ toolCall, args });
+		await spawn("Beta").started.promise;
+		// Cancel the root as Alpha's job registers, before its body observes the started run.
+		let reap: Promise<AsyncJobReapResult> | undefined;
+		const unsubscribe = manager.subscribe(event => {
+			if (event.type === "register" && event.job.id === "Alpha" && !reap) {
+				queueMicrotask(() => {
+					reap = manager.cancelAndReapJobs(undefined, Date.now() + 50, ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+				});
+			}
+		});
+		await tool.execute(toolCall.id, args);
+		unsubscribe();
+		const result = await reap!;
+		expect(result.settled).toBe(false);
+		expect(result.pendingJobIds).toContain("Alpha");
+		spawn("Alpha").release.resolve();
+		spawn("Beta").release.resolve();
+		await result.completion;
+		expect(manager.getJob("Alpha")!.status).toBe("cancelled");
 	});
 
 	it("adopts an empty model placeholder without changing the submitted arguments", async () => {

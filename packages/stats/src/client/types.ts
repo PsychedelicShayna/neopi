@@ -19,6 +19,7 @@ import type {
 	ModelPerformancePoint,
 	ModelStats,
 	ModelTimeSeriesPoint,
+	SideChannelStats,
 	TimeSeriesPoint,
 } from "../shared-types";
 
@@ -68,6 +69,7 @@ export type TimeRange = "1h" | "24h" | "7d" | "30d" | "90d" | "all";
 export interface OverviewStats {
 	overall: AggregatedStats;
 	byAgentType: AgentTypeStats[];
+	bySideChannel: SideChannelStats[];
 	timeSeries: TimeSeriesPoint[];
 }
 
@@ -80,3 +82,7 @@ export interface ModelDashboardStats {
 export interface CostDashboardStats {
 	costSeries: CostTimeSeriesPoint[];
 }
+
+export type Locale = "en" | "es";
+
+export type Translation = (key: string, english: string, values?: Readonly<Record<string, string | number>>) => string;

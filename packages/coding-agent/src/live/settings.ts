@@ -3,11 +3,13 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
+import { type LivePersonaState, validateLivePersonaState } from "./personas";
 import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
-import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS, LIVE_VOICE_VALUES } from "./voices";
+import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
 
 export const cfgLiveModel = register({
 	id: "live.model",
+	modelSelectors: "value",
 	type: "string",
 	default: DEFAULT_LIVE_MODEL,
 	validate: value => {
@@ -27,15 +29,41 @@ export const cfgLiveModel = register({
 
 export const cfgLiveVoice = register({
 	id: "live.voice",
-	type: "enum",
-	values: LIVE_VOICE_VALUES,
+	type: "string",
 	default: DEFAULT_LIVE_VOICE,
 	ui: {
 		tab: "providers",
 		group: "Services",
 		label: "Live Voice",
-		description: "Voice used by Codex-backed realtime voice sessions",
+		description: "Voice of realtime voice sessions; a custom live endpoint may take other names (set in config)",
 		options: LIVE_VOICE_OPTIONS,
+	},
+});
+
+/** Each scope owns its definitions; consumers resolve whole definitions by name, not by field. */
+export const cfgLivePersonaDefinitions = register({
+	id: "live.personaDefinitions",
+	type: "record",
+	default: { personas: {} } as LivePersonaState,
+	validate(value) {
+		if (value !== undefined) validateLivePersonaState(value);
+	},
+});
+
+/** Selected live persona by name, independent of definition ownership. */
+export const cfgLivePersona = register({
+	id: "live.persona",
+	type: "string",
+	default: "default",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Persona",
+		description: "Persona that drives the next /live call; edit personas in /live configure",
+		options: [
+			{ value: "default", label: "Default", description: "Built-in live voice instructions" },
+			{ value: "Codex", label: "Codex", description: "Optional built-in persona with its own model and voice" },
+		],
 	},
 });
 
@@ -60,10 +88,11 @@ export const cfgLiveDelegationDelivery = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Handoff Delivery",
-		description: "How vocal handoffs reach the main agent; applies to the next handoff without restarting live mode",
+		description:
+			"While the main agent works, steer without cancelling, wait for it to yield, or interrupt and restart. If it’s idle, the handoff can start a new turn.",
 		options: [
 			{ value: "steer", label: "Steer without cancelling (default)" },
-			{ value: "followUp", label: "Queue for next yield" },
+			{ value: "followUp", label: "Queue as follow-up" },
 			{ value: "interrupt", label: "Interrupt and restart" },
 		],
 	},
@@ -78,7 +107,7 @@ export const cfgLiveSuppressDelegateKeyword = register({
 		group: "Services",
 		label: "Live Direct-Address Keyword",
 		description:
-			"Leading address that rejects handoffs to the main agent; case/punctuation insensitive (empty disables)",
+			"Begin with this phrase to skip automatic handoff. The main agent can still get transcript text or a direct send. Case and punctuation do not matter; blank disables.",
 	},
 });
 
@@ -91,7 +120,7 @@ export const cfgLiveForceUtteranceKeyword = register({
 		group: "Services",
 		label: "Live Force-Utterance Keyword",
 		description:
-			"Phrase anywhere in finalized speech that requires a canonical main-agent handoff; direct address wins (empty disables)",
+			"Say this anywhere to delegate once speech is final. Direct address and block phrases take priority. Hold and quiet still apply. Leave blank to disable it.",
 	},
 });
 
@@ -103,7 +132,8 @@ export const cfgLiveHoldMode = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Hold Mode",
-		description: "Hold unsent speech until submit or force-delegate; an admitted voice reply keeps playing",
+		description:
+			"Hold automatic replies and handoffs until submission. This does not mute the mic, block direct sends to the main agent, or cut off a reply already authorized.",
 	},
 });
 
@@ -118,7 +148,8 @@ export const cfgLiveQuietFloorMs = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Quiet Floor (ms)",
-		description: "Minimum quiet after microphone speech or composer writes before a new reply or handoff; 0 disables",
+		description:
+			"Wait this many ms after speech or edits before automatic replies or handoff delivery. Authorized replies can play, and Interrupt and restart may abort sooner. 0 removes this delay.",
 		options: [
 			{ value: "0", label: "Disabled (default)" },
 			{ value: "2000", label: "2000 ms" },
@@ -136,7 +167,7 @@ export const cfgLiveForceDelegateKeyword = register({
 		group: "Services",
 		label: "Live Force-Delegate Keyword",
 		description:
-			"Phrase at the end of composer text that force-delegates after the configured silence (empty disables)",
+			"End the composer text or live transcript with this phrase to force a handoff after the required silence. Voice-only speech stays out. Leave blank to disable it.",
 	},
 });
 
@@ -148,7 +179,8 @@ export const cfgLiveBlockDelegateKeyword = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Block-Delegate Keyword",
-		description: "Finalized speech containing this phrase stays with the voice agent (empty disables)",
+		description:
+			"Keep matching finalized speech out of automatic live handoffs. This does not redact the live transcript or block direct sends to the main agent. Restart live voice to change it.",
 	},
 });
 
@@ -161,7 +193,7 @@ export const cfgLiveSubmitKeyword = register({
 		group: "Services",
 		label: "Live Submit Keyword",
 		description:
-			"Trailing phrase releases a complete request for the voice agent to answer or delegate after silence (empty disables)",
+			"End a request with this phrase to release replies and handoffs after silence, even with Hold Mode off. The mic stays live; the voice agent may answer or delegate.",
 	},
 });
 
@@ -177,9 +209,9 @@ export const cfgLiveSubmitSilenceMs = register({
 		group: "Services",
 		label: "Live Submit Silence (ms)",
 		description:
-			"Quiet after microphone speech and composer writes before a trailing keyword runs; speech must be finalized",
+			"Milliseconds of silence before a trailing submit or force-delegate phrase runs. Speech must be final, and the quiet floor still applies if it is longer.",
 		options: [
-			{ value: "0", label: "Immediately" },
+			{ value: "0", label: "No extra delay" },
 			{ value: "500", label: "500 ms" },
 			{ value: "1000", label: "1000 ms" },
 			{ value: "2000", label: "2000 ms (default)" },
@@ -190,7 +222,47 @@ export const cfgLiveSubmitSilenceMs = register({
 	},
 });
 
+function validateLiveEndpoint(raw: unknown): void {
+	if (typeof raw !== "string" || !raw.trim()) return;
+	let protocol: string;
+	try {
+		protocol = new URL(raw.trim()).protocol;
+	} catch {
+		throw new Error(`live.endpoint must be an http(s) URL, got ${JSON.stringify(raw)}`);
+	}
+	if (protocol !== "http:" && protocol !== "https:") {
+		throw new Error(`live.endpoint must be an http(s) URL, got ${JSON.stringify(raw)}`);
+	}
+}
+
+export const cfgLiveEndpoint = register({
+	id: "live.endpoint",
+	type: "string",
+	default: undefined,
+	validate: validateLiveEndpoint,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Endpoint",
+		description:
+			"Overrides automatic live voice routing with an OpenAI Realtime WebRTC-compatible server; empty prefers Codex, then an eligible NeoProxy login",
+	},
+});
+
+export const cfgLiveApiKey = register({
+	id: "live.apiKey",
+	type: "string",
+	default: undefined,
+	credential: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Endpoint API Key",
+		description: "Bearer key sent only to the live endpoint: a literal, an environment variable name, or !command",
+	},
+});
+
 /** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
 export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
-	return voice?.trim() || cfgLiveVoice.get(scope) || DEFAULT_LIVE_VOICE;
+	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;
 }

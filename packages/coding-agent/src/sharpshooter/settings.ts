@@ -6,13 +6,15 @@ import { register } from "../config/registry";
 
 export const cfgSharpshooterModel = register({
 	id: "sharpshooter.model",
+	modelSelectors: "value",
 	type: "string",
 	default: undefined,
 	ui: {
 		tab: "memory",
 		group: "Sharpshooter",
 		label: "Sharpshooter Model",
-		description: "Model selector for extraction/consolidation, empty = smol role",
+		description:
+			"Choose a model for project decisions. Extraction sends prompt context; consolidation can send project docs. An unset or unknown model falls back to smol if available.",
 	},
 });
 

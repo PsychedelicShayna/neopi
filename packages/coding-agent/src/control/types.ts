@@ -8,6 +8,7 @@
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { SettingsScope } from "../config/settings";
 import type {
 	RpcCommand,
 	RpcHostToolDefinition,
@@ -193,7 +194,7 @@ export interface ControlSnapshot {
 export const CONTROL_EXEMPTIONS: readonly string[] = [
 	"app.suspend: OS job control; a stopped process cannot serve its socket (exempt_job_control)",
 	"app.editor.external, /todo edit, dialog external-editor shortcuts: external $EDITOR/child programs (exempt_external_program); twins draft_get/draft_set, set_todos, dialog_answer",
-	"app.clear double-press shutdown (exempt_double_press); use /exit",
+	"app.agent.menu can force process exit during teardown (exempt_process_exit); close from the pane itself",
 	"tool approvals from control connections only under control.approvals",
 ];
 
@@ -208,6 +209,8 @@ interface ControlBase {
 	if?: RevisionExpectation;
 }
 
+type SettingsWriteScope = SettingsScope | "persist" | "runtime";
+
 export type ControlOnlyCommand =
 	| (ControlBase & {
 			type: "hello";
@@ -221,12 +224,13 @@ export type ControlOnlyCommand =
 			};
 			override?: { allowSelf?: boolean; allowNested?: boolean };
 			protocolVersion?: number;
-			/** Read-only probe used by `list`: only `get_status`/`bye` are served. */
+			/** Read-only connection for status, lease inspection, and `bye`. */
 			probe?: boolean;
 	  })
 	| (ControlBase & { type: "bye" })
 	| (ControlBase & { type: "get_status"; target?: "root" | "view" })
 	| (ControlBase & { type: "state"; target?: "root" | "view" })
+	| (ControlBase & { type: "get_session_file_lease"; sessionFile: string })
 	| (ControlBase & {
 			type: "subscribe";
 			events?: "all" | "lifecycle" | "none";
@@ -288,11 +292,11 @@ export type ControlOnlyCommand =
 			path: string;
 			value: unknown;
 			member?: string;
-			scope?: "persist" | "runtime";
+			scope?: SettingsWriteScope;
 			layer?: "user" | "project";
 	  })
-	| (ControlBase & { type: "settings_unset"; path: string; member?: string; scope?: "persist" | "runtime" })
-	| (ControlBase & { type: "reload_settings"; scope: "global" | "project"; projectDir?: string })
+	| (ControlBase & { type: "settings_unset"; path: string; member?: string; scope?: SettingsWriteScope })
+	| (ControlBase & { type: "reload_settings"; scope: "global" | "project" | "session"; projectDir?: string })
 	| (ControlBase & { type: "keybindings_get"; actionId?: string })
 	| (ControlBase & { type: "keybindings_set"; actionId: string; keys: string[] })
 	| (ControlBase & { type: "keybindings_reload" })

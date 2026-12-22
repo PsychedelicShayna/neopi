@@ -60,6 +60,7 @@
  * passed in so the planner itself stays deterministic.
  */
 import type {
+	StoredAuthCredential,
 	OAuthAccountIdentity,
 	ResetCreditAccountStatus,
 	ResetCreditTarget,
@@ -67,6 +68,9 @@ import type {
 	UsageReport,
 	UsageResetCreditDetail,
 } from "@oh-my-pi/pi-ai";
+import type { GatewayResetPlan } from "@oh-my-pi/pi-ai/auth/rank";
+import { isFreshGatewayQuota } from "@oh-my-pi/pi-ai/auth/usage-report";
+import { quotaTierFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import type { ResetAutoRedeemMode, ResetWindow, ResetWindowModes } from "./settings";
 import { reportMatchesActiveAccount } from "../slash-commands/helpers/active-oauth-account";
 
@@ -643,6 +647,73 @@ export function planCodexResetRedemptions(input: CodexResetPlanInput): CodexRese
 
 	const actions = restore ? [restore, ...salvages] : salvages;
 	return { actions, skipped };
+}
+
+/** Apply the existing salvage planner to one eligible gateway candidate with a trustworthy natural clock. */
+export function planGatewayCodexReset(
+	modelId: string,
+	row: StoredAuthCredential,
+	report: UsageReport,
+	now: number,
+): GatewayResetPlan | undefined {
+	const { credential, provider } = row;
+	if (
+		provider !== "openai-codex" ||
+		report.provider !== provider ||
+		credential.type !== "oauth" ||
+		!credential.accountId ||
+		!isFreshGatewayQuota(report, now) ||
+		quotaTierFor(provider, modelId) === "spark" ||
+		(report.metadata?.accountId !== undefined && report.metadata.accountId !== credential.accountId) ||
+		(report.metadata?.orgId !== undefined && report.metadata.orgId !== credential.orgId)
+	)
+		return undefined;
+	const window = fullestCodexChatWindow(report);
+	const natural = window?.resetsAt;
+	if (
+		!window ||
+		natural === undefined ||
+		!Number.isFinite(natural) ||
+		natural <= now ||
+		natural - now > window.plausibleMs
+	)
+		return undefined;
+	const action = planCodexResetRedemptions({
+		nowMs: now,
+		trigger: "sweep",
+		provider,
+		modelId,
+		settings: {
+			modes: { "5h": "unset", weekly: "unset" },
+			minBlockedMinutes: 0,
+			keepCredits: 0,
+			salvageHorizonMs: natural - now,
+		},
+		identity: undefined,
+		reports: [
+			{
+				...report,
+				resetCredits: report.resetCredits && {
+					...report.resetCredits,
+					credits: report.resetCredits.credits?.map(credit => ({ ...credit, id: credit.offerFingerprint })),
+				},
+				metadata: {
+					...report.metadata,
+					accountId: credential.accountId,
+					orgId: credential.orgId,
+					resetCreditCredentialId: row.id,
+				},
+			},
+		],
+		attemptedKeys: new Set(),
+		deferredUntilByKey: new Map(),
+		lastAttemptAtByAccount: new Map(),
+	}).actions[0];
+	if (!action || action.expiresInMs === undefined || window.usedFraction === undefined || window.usedFraction <= 0)
+		return undefined;
+	const expiresAt = now + action.expiresInMs;
+	if (expiresAt >= natural) return undefined;
+	return { offerFingerprint: action.creditId, expiresAt, naturalResetAt: natural, window: window.window };
 }
 
 /**

@@ -62,7 +62,6 @@ import {
 	isOsc66Line,
 	normalizeTerminalOutput,
 	osc66MaxScale,
-	sliceByColumn,
 	truncateToWidth,
 	visibleWidth,
 } from "./utils";
@@ -335,6 +334,14 @@ export interface Component {
 	 * Default is false - release events are filtered out.
 	 */
 	wantsKeyRelease?: boolean;
+
+	/**
+	 * Pure preflight: true when this component, as the effective input owner, may read `data`
+	 * as half of a timed double press (Esc Esc, Ctrl+C Ctrl+C). The TUI then holds the ordinary
+	 * repaint for one grace frame so a queued second press is handled before a slow frame can
+	 * consume the window. Without it, only Ctrl+C gets that grace.
+	 */
+	readsDoublePress?(data: string): boolean;
 
 	/**
 	 * Optional hook to invalidate any cached rendering state.
@@ -955,6 +962,7 @@ export class TUI extends Container {
 	#previousWidth = 0;
 	#previousHeight = 0;
 	#focusedComponent: Component | null = null;
+	#focusGeneration = 0;
 	#debugServer: TuiDebugServer | undefined;
 	#debugPaint:
 		| {
@@ -976,6 +984,8 @@ export class TUI extends Container {
 	onDebug?: () => void;
 	#renderRequested = false;
 	#renderTimer: RenderTimer | undefined;
+	#outputDrainWait: { unsubscribe?: () => void } | undefined;
+	#renderSession = 0;
 	#renderScheduler: RenderScheduler;
 	#lastRenderAt = 0;
 	/**
@@ -988,12 +998,16 @@ export class TUI extends Container {
 	 */
 	#lastFrameCostMs = 0;
 	/**
-	 * Cadence of frames a keystroke is waiting on. Pinned at the historical 30 fps regardless of
-	 * the `tui.maxFps` ceiling (see {@link minFrameIntervalMs}): the ceiling exists to quiet panes
-	 * nobody is typing in, and the one being typed in must echo within a frame.
+	 * Cadence of frames a keystroke is waiting on: 60 fps regardless of the `tui.maxFps` ceiling
+	 * (see {@link minFrameIntervalMs}). The ceiling exists to quiet panes nobody is typing in; the
+	 * one being typed in, or navigated by key repeat, must echo within a frame.
 	 */
-	static readonly #INPUT_FRAME_INTERVAL_MS = 1000 / 30;
-	static readonly #INPUT_RENDER_GRACE_MS = TUI.#INPUT_FRAME_INTERVAL_MS;
+	static readonly #INPUT_FRAME_INTERVAL_MS = 1000 / 60;
+	/**
+	 * Hold on the repaint after the first half of a double press, independent of the input cadence:
+	 * one historical 30 fps frame for a queued second press to be handled first.
+	 */
+	static readonly #INPUT_RENDER_GRACE_MS = 1000 / 30;
 	/**
 	 * Set when the pending render was requested by terminal input, so `#scheduleRender` paces it
 	 * at `#INPUT_FRAME_INTERVAL_MS` instead of the ceiling; cleared when that frame paints.
@@ -1010,7 +1024,7 @@ export class TUI extends Container {
 	 * many bytes, composing another frame would only queue a stale paint
 	 * behind the backlog — and once the kernel PTY buffer is full, handing the
 	 * runtime more bytes degrades into thread-blocking writes. Defer the
-	 * render (keeping its forced/clear-scrollback intent) and retry shortly;
+	 * render (keeping its forced/clear-scrollback intent) until notified of drain;
 	 * the eventual frame composes the latest component state, so a slow
 	 * terminal receives only fresh frames instead of every intermediate one.
 	 *
@@ -1019,8 +1033,6 @@ export class TUI extends Container {
 	 * watchdog armed across exactly the range where frames are deferred (#10434).
 	 */
 	static readonly #MAX_PENDING_OUTPUT_BYTES = STDOUT_BACKLOG_CLEAR_BYTES;
-	/** Retry cadence while the output backlog gate is holding renders back. */
-	static readonly #OUTPUT_BACKLOG_RETRY_MS = 10;
 	/** Quiet window before restoring the normal buffer after resize. */
 	static readonly #RESIZE_VIEWPORT_SETTLE_MS = 120;
 	/** Longest wait for a CPR reply before the settled repaint falls back. */
@@ -1302,6 +1314,14 @@ export class TUI extends Container {
 		return this.#lastFrameCostMs;
 	}
 
+	/**
+	 * Bumped whenever keyboard focus moves to a different component, so a multi-key gesture can
+	 * tell that the context its first key was pressed in is gone.
+	 */
+	get focusGeneration(): number {
+		return this.#focusGeneration;
+	}
+
 	setFocus(component: Component | null): void {
 		const holder = this.#getKeyHolderOverlay();
 		if (holder && !isOverlayFocusTarget(holder.component, component)) {
@@ -1317,7 +1337,10 @@ export class TUI extends Container {
 		}
 
 		const previousFocusedComponent = this.#focusedComponent;
-		if (previousFocusedComponent !== component) this.onFocusChange?.();
+		if (previousFocusedComponent !== component) {
+			this.#focusGeneration++;
+			this.onFocusChange?.();
+		}
 		// Clear focused flag on old component
 		if (isFocusable(previousFocusedComponent)) {
 			previousFocusedComponent.focused = false;
@@ -1598,6 +1621,10 @@ export class TUI extends Container {
 	}
 
 	start(options?: TUIStartOptions): void {
+		this.#renderSession++;
+		this.#outputDrainWait?.unsubscribe?.();
+		this.#outputDrainWait = undefined;
+		this.#renderRequested = false;
 		this.#stopped = false;
 		this.#appearanceReportUnsubscribe?.();
 		let backgroundRgb: number | undefined;
@@ -1759,7 +1786,9 @@ export class TUI extends Container {
 		backgroundRgb = TERMINAL.imageProtocol === ImageProtocol.Sixel ? getTerminalBackgroundColor() : undefined;
 		if (this.#stopped) return;
 		this.#cancelPostmortemRestore?.();
-		this.#cancelPostmortemRestore = postmortem.register("tui-restore", () => this.stop());
+		this.#cancelPostmortemRestore = postmortem.register("tui-restore", reason => {
+			if (reason !== postmortem.Reason.MANUAL || !this.terminal.hasExitInputCapture) this.stop();
+		});
 		for (const listener of this.#startListeners) this.#runStartListener(listener);
 		this.#started = !this.#stopped;
 		this.terminal.hideCursor();
@@ -2232,6 +2261,9 @@ export class TUI extends Container {
 		}
 		this.#noteAltBufferToggle();
 		this.terminal.write(this.#takePendingAltEnter() + exitSequence);
+		// The restore put the normal buffer's own cursor back; the tracked state
+		// still describes the borrowed buffer's last frame.
+		this.#forgetHardwareCursorState();
 		setAltScreenActive(false);
 		this.#beginResizeAnchorProbe();
 	}
@@ -2750,6 +2782,10 @@ export class TUI extends Container {
 	}
 
 	stop(): void {
+		this.#renderSession++;
+		this.#outputDrainWait?.unsubscribe?.();
+		this.#outputDrainWait = undefined;
+		this.#renderRequested = false;
 		this.#appearanceReportUnsubscribe?.();
 		this.#appearanceReportUnsubscribe = undefined;
 		this.#cancelPostmortemRestore?.();
@@ -2874,11 +2910,13 @@ export class TUI extends Container {
 	}
 
 	requestRender(force = false, options?: RenderRequestOptions): void {
+		if (this.#stopped) return;
 		if (force) {
 			this.#prepareForcedRender(options?.clearScrollback === true);
 			this.#renderRequested = true;
+			const session = this.#renderSession;
 			this.#renderScheduler.scheduleImmediate(() => {
-				if (this.#stopped || !this.#renderRequested) {
+				if (session !== this.#renderSession || this.#stopped || !this.#renderRequested) {
 					return;
 				}
 				this.#renderRequested = false;
@@ -2915,11 +2953,7 @@ export class TUI extends Container {
 		if (this.#stopped) return;
 		this.#prepareForcedRender(options?.clearScrollback === true);
 		this.#renderRequested = false;
-		const start = this.#renderScheduler.now();
-		this.#lastRenderAt = start;
-		this.#doRender();
-		this.#lastFrameCostMs = this.#renderScheduler.now() - start;
-		this.onPaint?.();
+		this.#executeRender();
 	}
 
 	/**
@@ -2937,7 +2971,10 @@ export class TUI extends Container {
 	#requestOrdinaryRender(): void {
 		if (this.#renderRequested) return;
 		this.#renderRequested = true;
-		this.#renderScheduler.scheduleImmediate(() => this.#scheduleRender());
+		const session = this.#renderSession;
+		this.#renderScheduler.scheduleImmediate(() => {
+			if (session === this.#renderSession) this.#scheduleRender();
+		});
 	}
 
 	#maybeDeferGhosttyInitialImagePaint(): boolean {
@@ -2996,7 +3033,7 @@ export class TUI extends Container {
 	};
 
 	#scheduleRender(): void {
-		if (this.#stopped || this.#renderTimer || !this.#renderRequested) {
+		if (this.#stopped || this.#outputDrainWait || this.#renderTimer || !this.#renderRequested) {
 			return;
 		}
 		const now = this.#renderScheduler.now();
@@ -3038,18 +3075,35 @@ export class TUI extends Container {
 	}
 	/**
 	 * True when the frame was deferred because the terminal's output backlog
-	 * exceeds {@link TUI.#MAX_PENDING_OUTPUT_BYTES}. Re-arms a retry render;
+	 * exceeds {@link TUI.#MAX_PENDING_OUTPUT_BYTES}. Waits for a drain event;
 	 * one-shot paint intents (`#clearScrollbackOnNextRender`,
 	 * `#forceViewportRepaintOnNextRender`) survive untouched for it.
 	 */
 	#deferRenderForOutputBacklog(): boolean {
+		if (this.#outputDrainWait) {
+			this.#renderRequested = true;
+			return true;
+		}
 		const pending = this.terminal.pendingOutputBytes;
 		if (pending === undefined || pending <= TUI.#MAX_PENDING_OUTPUT_BYTES) return false;
+		if (!this.terminal.onOutputDrain) {
+			throw new Error("Terminals reporting output backpressure must implement onOutputDrain");
+		}
 		this.#renderRequested = true;
-		this.#renderTimer ??= this.#renderScheduler.scheduleRender(
-			this.#runScheduledRender,
-			TUI.#OUTPUT_BACKLOG_RETRY_MS,
-		);
+		const wait: { unsubscribe?: () => void } = {};
+		this.#outputDrainWait = wait;
+		const resume = () => {
+			if (this.#stopped || this.#outputDrainWait !== wait) return;
+			if ((this.terminal.pendingOutputBytes ?? 0) > TUI.#MAX_PENDING_OUTPUT_BYTES) return;
+			this.#outputDrainWait = undefined;
+			wait.unsubscribe?.();
+			this.#scheduleRender();
+		};
+		wait.unsubscribe = this.terminal.onOutputDrain(resume);
+		// A synchronous notification may already have retired this subscription.
+		if (this.#outputDrainWait !== wait) wait.unsubscribe();
+		// Close the check/subscribe race even if the terminal emits no initial event.
+		else resume();
 		return true;
 	}
 
@@ -3103,7 +3157,7 @@ export class TUI extends Container {
 		// Every keystroke arms the input latch before any consumer runs, so whichever consumer
 		// requests the paint — an input listener or the focused component — it is paced at the input
 		// cadence, not the ceiling. Input that triggers no render leaves the latch for the next frame
-		// to consume at the 30 fps floor once; harmless.
+		// to consume at the input cadence once; harmless.
 		this.#inputRenderPending = true;
 		if (this.inputOrigin === "keyboard") this.onHumanInput?.();
 
@@ -3130,16 +3184,17 @@ export class TUI extends Container {
 				this.setFocus(focusedOverlay.preFocus);
 			}
 		}
-		// Ctrl+C/Esc use app-level double-press windows. Give those gestures one
-		// frame to drain queued input before an ordinary repaint; delaying every
-		// key would make idle navigation pay a full frame of latency.
-		if (matchesKey(data, "ctrl+c") || matchesKey(data, "escape")) {
-			this.#inputRenderGraceUntilMs = this.#renderScheduler.now() + TUI.#INPUT_RENDER_GRACE_MS;
-		}
-
 		// The effective input owner can reserve its gesture before TUI-wide listeners
 		// and debug shortcuts see the key, then handle the raw event exactly once.
 		const focusedForCapture = this.#inputTarget();
+		// A double press (Esc Esc, Ctrl+C Ctrl+C) holds the ordinary repaint for one grace frame
+		// so a queued second press is handled before a slow frame consumes the window. Other keys,
+		// including an Escape that only closes a menu, paint at the input cadence. Checked on the
+		// raw key here, and again at dispatch if a listener rewrote it or moved focus.
+		const rawData = data;
+		if (this.#readsDoublePress(focusedForCapture, data)) {
+			this.#inputRenderGraceUntilMs = this.#renderScheduler.now() + TUI.#INPUT_RENDER_GRACE_MS;
+		}
 		if (
 			focusedForCapture?.handleInput &&
 			(!isKeyRelease(data) || focusedForCapture.wantsKeyRelease) &&
@@ -3179,6 +3234,9 @@ export class TUI extends Container {
 		}
 
 		const target = this.#inputTarget();
+		if ((target !== focusedForCapture || data !== rawData) && this.#readsDoublePress(target, data)) {
+			this.#inputRenderGraceUntilMs = this.#renderScheduler.now() + TUI.#INPUT_RENDER_GRACE_MS;
+		}
 		if (target?.handleInput) {
 			// Filter out key release events unless component opts in
 			if (isKeyRelease(data) && !target.wantsKeyRelease) {
@@ -3198,6 +3256,16 @@ export class TUI extends Container {
 		if (focused?.handleInput) return focused;
 		const holder = this.#getKeyHolderOverlay();
 		return holder?.component === focused ? holder.preFocus : null;
+	}
+
+	/**
+	 * Whether the effective input owner may read `data` as half of a timed double press. Owners
+	 * declare it with {@link Component.readsDoublePress}; without a declaration only Ctrl+C, the
+	 * conventional double interrupt, qualifies.
+	 */
+	#readsDoublePress(target: Component | null, data: string): boolean {
+		if (target?.readsDoublePress) return target.readsDoublePress(data);
+		return matchesKey(data, "ctrl+c");
 	}
 
 	/**
@@ -3425,9 +3493,7 @@ export class TUI extends Container {
 			for (let i = 0; i < overlayLines.length; i++) {
 				const idx = row + i;
 				if (idx < 0 || idx >= result.length) continue;
-				const truncatedOverlayLine =
-					visibleWidth(overlayLines[i]) > width ? sliceByColumn(overlayLines[i], 0, width, true) : overlayLines[i];
-				result[idx] = compositeLineAt(result[idx], truncatedOverlayLine, col, width, termWidth);
+				result[idx] = compositeLineAt(result[idx], overlayLines[i], col, width, termWidth);
 			}
 		}
 		return result;
@@ -4113,13 +4179,26 @@ export class TUI extends Container {
 			marker !== undefined && rows > 0
 				? this.#targetHardwareCursorState({ row: newTop + Math.min(marker.row, rows - 1), col: marker.col }, height)
 				: null;
+		// Park the hidden cursor on the viewport's top row: terminals keep the
+		// cursor attached to its logical line through resize reflow, so the
+		// post-resize anchor probe can recover where the viewport landed.
+		const cursor: HardwareCursorState = target ?? { row: mutableTop, col: 0, visible: false };
+		const previousCursor = this.#hardwareCursorState;
+		// Nothing to write: no history batch, no row, image or buffer sequence
+		// after the paint prologue, and the cursor already sits in this frame's
+		// state. Bookkeeping below still runs; only the write and its observers
+		// are skipped, since the terminal already shows this frame.
+		const unchanged =
+			history === undefined &&
+			buffer === this.#paintBeginSequence &&
+			previousCursor !== null &&
+			previousCursor.row === cursor.row &&
+			previousCursor.col === cursor.col &&
+			previousCursor.visible === cursor.visible;
 		if (target) {
 			buffer += `\x1b[${target.row + 1};${target.col + 1}H${target.visible ? "\x1b[?25h" : "\x1b[?25l"}`;
 			this.#parkedViewportOffset = Math.max(0, target.row - mutableTop);
 		} else {
-			// Park the hidden cursor on the viewport's top row: terminals keep the
-			// cursor attached to its logical line through resize reflow, so the
-			// post-resize anchor probe can recover where the viewport landed.
 			buffer += `\x1b[?25l\x1b[${mutableTop + 1};1H`;
 			this.#parkedViewportOffset = 0;
 		}
@@ -4132,7 +4211,7 @@ export class TUI extends Container {
 		) {
 			this.terminal.write(this.#rebuildNoticeSequence(width, height));
 		}
-		this.terminal.write(buffer);
+		if (!unchanged) this.terminal.write(buffer);
 		// Native history leaves provider plans after acknowledgement but remains
 		// visible above the mutable window until later appends scroll it away.
 		if (!geometryStable || destructiveReset) this.#visibleScreenRows = Array.from({ length: height }, () => "");
@@ -4145,7 +4224,7 @@ export class TUI extends Container {
 		}
 		for (let index = 0; index < rows; index++) visibleRows[newTop + index] = prepared.lines[index]!;
 		visibleRows.fill("", newTop + rows, height);
-		this.#notifyFrameWrite(buffer);
+		if (!unchanged) this.#notifyFrameWrite(buffer);
 		this.#debugPaint = {
 			lines: prepared.lines,
 			windowTop: this.#debugNextWindowTop,
@@ -4158,8 +4237,7 @@ export class TUI extends Container {
 			this.#resizeAltExitFused = false;
 			setAltScreenActive(false);
 		}
-		if (target) this.#recordHardwareCursorState(target);
-		else this.#recordHardwareCursorHidden();
+		this.#recordHardwareCursorState(cursor);
 		this.#providerWindow = mutablePreparedLines;
 		this.#providerPreparedRows = mutablePreparedRows;
 		this.#providerViewportTop = mutableTop;
@@ -4180,14 +4258,16 @@ export class TUI extends Container {
 		this.#resizeReplaySize = undefined;
 		// Replay-split rows in `prepared.lines` now occupy the physical viewport;
 		// only `preparedHistory.lines` crossed above it into native scrollback.
-		this.#notifyPaint({
-			history: preparedHistory.lines,
-			viewport: prepared.lines,
-			reset: destructiveReset || history?.kind === "replay",
-			alt: false,
-			columns: width,
-			rows: height,
-		});
+		if (!unchanged) {
+			this.#notifyPaint({
+				history: preparedHistory.lines,
+				viewport: prepared.lines,
+				reset: destructiveReset || history?.kind === "replay",
+				alt: false,
+				columns: width,
+				rows: height,
+			});
+		}
 		if (history !== undefined) {
 			this.#acceptedHistoryBatchId = history.id;
 			provider?.acknowledgeHistory(history.id);

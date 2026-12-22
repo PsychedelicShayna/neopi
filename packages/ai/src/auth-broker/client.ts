@@ -8,11 +8,14 @@
 
 import { type } from "@oh-my-pi/omptype";
 import { readSseEvents } from "@oh-my-pi/pi-utils";
+import { type MeterObservation, pickMeterHeaders } from "../auth/meter-observation";
+import type { CredentialBinding } from "../auth/types";
 import type {
 	AuthCredential,
 	CredentialUpsertOptions,
 	DisabledCredentialSummary,
 	OAuthRefreshReason,
+	PausedCredentialSummary,
 } from "../auth-storage";
 import type {
 	ClientUsageReportRequest,
@@ -48,9 +51,15 @@ import {
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
+	METER_HEADERS_CAPTURE_TIME_HEADER,
+	meterHeadersRequestSchema,
+	meterHeadersResponseSchema,
+	METER_REPORT_SERVER_TIME_HEADER,
+	parseMeterTimestamp,
 	snapshotResponseSchema,
 	snapshotStreamEventSchema,
 	usageHistoryResponseSchema,
+	usageMeterObservationsSchema,
 	usageResponseSchema,
 	usageStaleResponseSchema,
 } from "./wire-schemas";
@@ -66,6 +75,7 @@ const RESPONSE_SCHEMAS = {
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
 	healthzResponseSchema,
+	meterHeadersResponseSchema,
 	usageHistoryResponseSchema,
 	usageResponseSchema,
 	usageStaleResponseSchema,
@@ -84,6 +94,8 @@ export interface AuthBrokerClientOptions {
 	maxRetries?: number;
 	/** Override fetch (used in tests). Default global `fetch`. */
 	fetchImpl?: typeof fetch;
+	/** Gateway wall clock in milliseconds. Defaults to Date.now. */
+	now?: () => number;
 }
 
 export class AuthBrokerError extends Error {
@@ -109,6 +121,19 @@ export class AuthBrokerStreamUnsupportedError extends AuthBrokerError {
 	}
 }
 
+/**
+ * Read a response body. A connection that drops mid-body is a transport
+ * failure like a refused connection, so it carries no HTTP status (callers
+ * retry those) even though the status line arrived.
+ */
+async function readResponseBody(response: Response): Promise<string> {
+	try {
+		return await response.text();
+	} catch (cause) {
+		throw new AuthBrokerError("Auth broker response body was cut off", { cause });
+	}
+}
+
 export interface FetchSnapshotOptions {
 	ifGenerationGt?: number;
 	waitMs?: number;
@@ -128,6 +153,7 @@ export class AuthBrokerClient {
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
+	readonly #now: () => number;
 
 	constructor(opts: AuthBrokerClientOptions) {
 		this.#baseUrl = opts.url.replace(/\/+$/, "");
@@ -135,6 +161,7 @@ export class AuthBrokerClient {
 		this.#timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.#maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
 		this.#fetch = opts.fetchImpl ?? fetch;
+		this.#now = opts.now ?? Date.now;
 	}
 
 	healthz(signal?: AbortSignal): Promise<HealthzResponse> {
@@ -168,7 +195,7 @@ export class AuthBrokerClient {
 		if (response.status === 304) {
 			return { status: 304, generation: etagGeneration ?? opts.ifGenerationGt ?? 0 };
 		}
-		const text = await response.text();
+		const text = await readResponseBody(response);
 		const raw = this.#parseJson(text, response.status);
 		const validated = snapshotResponseSchema(raw);
 		if (validated instanceof type.errors) {
@@ -268,8 +295,14 @@ export class AuthBrokerClient {
 	 * Fetch broker usage, optionally for one provider, with a timeout sized
 	 * for serialized same-provider account probes.
 	 */
-	fetchUsage(
-		options: { signal?: AbortSignal; maxAccountsPerProvider?: number; provider?: string } = {},
+	async fetchUsage(
+		options: {
+			signal?: AbortSignal;
+			maxAccountsPerProvider?: number;
+			provider?: string;
+			includeMeter?: boolean;
+			includeResetOffers?: boolean;
+		} = {},
 	): Promise<UsageResponse> {
 		const requestedAccountCount = options.maxAccountsPerProvider;
 		const accountCount =
@@ -278,12 +311,77 @@ export class AuthBrokerClient {
 				: 1;
 		const perAccountTimeoutMs = Math.max(DEFAULT_TIMEOUT_MS, this.#timeoutMs);
 		const timeoutMs = perAccountTimeoutMs * (accountCount + 1);
-		const query = options.provider !== undefined ? `?${new URLSearchParams({ provider: options.provider })}` : "";
-		return this.#request<UsageResponse>("GET", `/v1/usage${query}`, {
+		const params = new URLSearchParams();
+		if (options.provider !== undefined) params.set("provider", options.provider);
+		if (options.includeMeter) params.set("meter", "1");
+		if (options.includeResetOffers) params.set("resetOffers", "1");
+		const query = params.size > 0 ? `?${params}` : "";
+		const startedAt = options.includeMeter ? this.#now() : 0;
+		let receivedAt = startedAt;
+		let serverTime: number | undefined;
+		const { meterObservations: sidecar, ...response } = await this.#request<
+			Omit<UsageResponse, "meterObservations"> & { meterObservations?: unknown }
+		>("GET", `/v1/usage${query}`, {
 			schema: "usageResponseSchema",
 			signal: options.signal,
 			timeoutMs,
+			onResponse: options.includeMeter
+				? response => {
+						receivedAt = this.#now();
+						serverTime = parseMeterTimestamp(response.headers.get(METER_REPORT_SERVER_TIME_HEADER));
+					}
+				: undefined,
 		});
+		if (!options.includeMeter || sidecar === undefined) return response;
+		const observations = usageMeterObservationsSchema(sidecar);
+		if (observations instanceof type.errors) return response;
+		return {
+			...response,
+			meterObservations: alignMeterObservations(observations, startedAt, receivedAt, serverTime),
+		};
+	}
+
+	async observeMeterHeaders(
+		{ provider, credentialId, fingerprint }: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+		capturedAt = this.#now(),
+	): Promise<MeterObservation | undefined> {
+		if (!Number.isSafeInteger(capturedAt) || capturedAt <= 0 || capturedAt > this.#now()) return undefined;
+		const selected = pickMeterHeaders(headers);
+		if (!selected) return undefined;
+		const body = meterHeadersRequestSchema({
+			binding: { provider, credentialId, fingerprint },
+			headers: selected,
+			responseStatus,
+		});
+		// The allowlist bounds the header count and value lengths; the schema
+		// bounds the remaining wire fields, well below the broker's body cap.
+		if (body instanceof type.errors) return undefined;
+		try {
+			const captureHeader = String(capturedAt);
+			let confirmed = false;
+			const response = await this.#request<{ observation?: MeterObservation }>("POST", "/v1/usage/meter-headers", {
+				body,
+				headers: { [METER_HEADERS_CAPTURE_TIME_HEADER]: captureHeader },
+				schema: "meterHeadersResponseSchema",
+				onResponse: response => {
+					confirmed = response.headers.get(METER_HEADERS_CAPTURE_TIME_HEADER) === captureHeader;
+				},
+			});
+			// An older broker did not honor gateway capture time. Never use its receipt timestamp.
+			const observation = response.observation;
+			return confirmed &&
+				observation?.at === capturedAt &&
+				(!observation.report || observation.report.fetchedAt === capturedAt)
+				? observation
+				: undefined;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && (error.status === 404 || error.status === 501)) return undefined;
+			throw new AuthBrokerError("Auth broker meter headers failed", {
+				status: error instanceof AuthBrokerError ? error.status : undefined,
+			});
+		}
 	}
 
 	/** Recorded usage-limit snapshots from the broker host, oldest first. */
@@ -358,17 +456,29 @@ export class AuthBrokerClient {
 	 * /v1/credentials/disabled` (404).
 	 */
 	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
+		return (await this.#credentialInventory(provider, false, signal)).disabled;
+	}
+
+	async listPausedCredentials(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {
+		return (await this.#credentialInventory(provider, true, signal)).paused ?? [];
+	}
+
+	async #credentialInventory(
+		provider: string | undefined,
+		includePaused: boolean,
+		signal?: AbortSignal,
+	): Promise<DisabledCredentialsResponse> {
 		const params = new URLSearchParams();
 		if (provider) params.set("provider", provider);
+		if (includePaused) params.set("includePaused", "1");
 		const path = `/v1/credentials/disabled${params.size > 0 ? `?${params.toString()}` : ""}`;
 		try {
-			const response = await this.#request<DisabledCredentialsResponse>("GET", path, {
+			return await this.#request<DisabledCredentialsResponse>("GET", path, {
 				schema: "disabledCredentialsResponseSchema",
 				signal,
 			});
-			return response.disabled;
 		} catch (error) {
-			if (error instanceof AuthBrokerError && error.status === 404) return [];
+			if (error instanceof AuthBrokerError && error.status === 404) return { generatedAt: Date.now(), disabled: [] };
 			throw error;
 		}
 	}
@@ -427,11 +537,14 @@ export class AuthBrokerClient {
 			auth?: boolean;
 			body?: unknown;
 			signal?: AbortSignal;
+			headers?: Record<string, string>;
 			timeoutMs?: number;
+			onResponse?: (response: Response) => void;
 		},
 	): Promise<t> {
 		const response = await this.#fetchRaw(method, path, opts);
-		const text = await response.text();
+		opts.onResponse?.(response);
+		const text = await readResponseBody(response);
 		const raw = this.#parseJson(text, response.status);
 		const validated = RESPONSE_SCHEMAS[opts.schema](raw);
 		if (validated instanceof type.errors) {
@@ -527,4 +640,42 @@ export class AuthBrokerClient {
 			cause: lastError,
 		});
 	}
+}
+
+function alignMeterObservations(
+	observations: MeterObservation[],
+	startedAt: number,
+	receivedAt: number,
+	serverTime: number | undefined,
+): MeterObservation[] {
+	for (const observation of observations) {
+		const { at, report } = observation;
+		const age = report === undefined ? 0 : at - report.fetchedAt;
+		const serverAge = serverTime === undefined ? Infinity : serverTime - at;
+		const aligned =
+			Number.isFinite(serverAge) &&
+			serverAge >= 0 &&
+			at > 0 &&
+			age >= 0 &&
+			(report === undefined || report.fetchedAt > 0) &&
+			receivedAt >= startedAt;
+		// The server stamped the reply somewhere inside the local round trip.
+		// Without an anchor, keep the relative age but forbid attribution.
+		const roundTripMs = receivedAt - startedAt;
+		const timeUncertaintyMs = aligned ? Math.ceil(roundTripMs / 2) + 1 : Infinity;
+		const gatewayAt = aligned ? startedAt + roundTripMs / 2 - serverAge : receivedAt;
+		if (report) {
+			report.fetchedAt = gatewayAt - (Number.isFinite(age) ? Math.max(0, age) : 0);
+			// Claude supplies absolute reset epochs. Other readers (e.g. Codex)
+			// can derive them from broker time and a relative countdown.
+			if (report.provider !== "anthropic" && (!aligned || Math.abs(gatewayAt - at) + timeUncertaintyMs > 1_000)) {
+				for (const { window } of report.limits) {
+					if (window) delete window.resetsAt;
+				}
+			}
+		}
+		observation.at = gatewayAt;
+		observation.timeUncertaintyMs = timeUncertaintyMs;
+	}
+	return observations;
 }

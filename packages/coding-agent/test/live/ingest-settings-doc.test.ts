@@ -1,21 +1,15 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { __resetDirsFromEnvForTests, logger } from "@oh-my-pi/pi-utils";
+import { describe, expect, test } from "bun:test";
 import {
 	LIVE_INGEST_DEFAULTS,
 	LiveIngestSettingsSource,
 	normalizeLiveIngestSettings,
 	resolveLiveIngestSettings,
 } from "@oh-my-pi/pi-coding-agent/live/ingest-settings";
-import {
-	createLivePersonaFeature,
-	LivePersonaStore,
-	onLivePersonaStateChanged,
-} from "@oh-my-pi/pi-coding-agent/live/personas";
+import { createLivePersonaFeature, livePersonaLayer } from "@oh-my-pi/pi-coding-agent/live/personas";
 import { loadPersonaConfigDoc, savePersonaConfigDoc } from "@oh-my-pi/pi-coding-agent/neopi/persona-config";
 import type { PersonaHost } from "@oh-my-pi/pi-coding-agent/neopi/persona";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgLivePersona, cfgLivePersonaDefinitions } from "@oh-my-pi/pi-coding-agent/live/settings";
 
 const FIELD_KEYS = [
 	"ircPrimary",
@@ -43,45 +37,27 @@ const FIELD_KEYS = [
 	"seedHistoryTokens",
 ];
 
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-let dir: string;
-let statePath: string;
-
-beforeEach(async () => {
-	dir = await fs.mkdtemp(path.join(os.tmpdir(), "live-ingest-settings-"));
-	statePath = path.join(dir, "neopi-live-personas.json");
-	process.env.PI_CODING_AGENT_DIR = dir;
-	__resetDirsFromEnvForTests();
-});
-
-afterEach(async () => {
-	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-	__resetDirsFromEnvForTests();
-	await fs.rm(dir, { recursive: true, force: true });
-});
-
 function changed(overrides: Record<string, unknown>) {
 	return normalizeLiveIngestSettings({ ...LIVE_INGEST_DEFAULTS, ...overrides });
 }
 
 describe("live ingest persona documents", () => {
 	test("loads every live entry with ordered, resolved source fields", async () => {
-		await Bun.write(
-			statePath,
-			JSON.stringify({
-				schemaVersion: 1,
+		const settings = Settings.isolated();
+		settings.writeScopeValue(
+			cfgLivePersonaDefinitions,
+			{
 				defaultIngest: changed({ relayProgress: false }),
 				personas: {
 					short: { instructions: "short", ingest: changed({ voicedSlotsByDepth: [8], subagentMaxDepth: 4 }) },
 					long: { instructions: "long", ingest: changed({ voicedSlotsByDepth: [8, 4, 2, 1, 32] }) },
 					legacy: { instructions: "legacy" },
 				},
-				active: "short",
-			}),
+			},
+			"session",
 		);
-
-		const doc = await loadPersonaConfigDoc("live", "unused");
+		settings.writeScopeValue(cfgLivePersona, "short", "session");
+		const doc = await loadPersonaConfigDoc("live", "unused", { settings, scope: "session" });
 		const builtin = doc.entries.find(entry => entry.builtin);
 		const short = doc.entries.find(entry => entry.name === "short");
 		const long = doc.entries.find(entry => entry.name === "long");
@@ -103,19 +79,21 @@ describe("live ingest persona documents", () => {
 	test("saves only edited fields while retaining depth tails and built-in settings", async () => {
 		const alpha = changed({ voicedSlotsByDepth: [8, 4, 2, 1, 32], relayProgress: false });
 		const beta = changed({ voicedSlotsByDepth: [8] });
-		await Bun.write(
-			statePath,
-			JSON.stringify({
-				schemaVersion: 1,
+		const settings = Settings.isolated();
+		const target = { settings, scope: "project" } as const;
+		settings.writeScopeValue(
+			cfgLivePersonaDefinitions,
+			{
 				defaultIngest: changed({ advisorThinking: true }),
 				personas: {
 					alpha: { instructions: "alpha", ingest: alpha },
 					beta: { instructions: "beta", ingest: beta },
 				},
-				active: "alpha",
-			}),
+			},
+			target.scope,
 		);
-		const doc = await loadPersonaConfigDoc("live", "unused");
+		settings.writeScopeValue(cfgLivePersona, "alpha", target.scope);
+		const doc = await loadPersonaConfigDoc("live", "unused", target);
 		const alphaEntry = doc.entries.find(entry => entry.name === "alpha");
 		const builtin = doc.entries.find(entry => entry.builtin);
 		const irc = alphaEntry?.sources?.find(field => field.key === "ircPeers");
@@ -132,9 +110,9 @@ describe("live ingest persona documents", () => {
 		irc.value = false;
 		depth2.value = "16";
 		defaultRelay.value = false;
-		await savePersonaConfigDoc("live", doc, {} as PersonaHost);
+		await savePersonaConfigDoc("live", doc, {} as PersonaHost, target);
 
-		const state = await new LivePersonaStore(statePath).read();
+		const state = livePersonaLayer(settings, target.scope);
 		expect(state.personas.alpha?.ingest).toEqual({
 			...alpha,
 			ircPeers: false,
@@ -157,55 +135,114 @@ describe("live ingest persona documents", () => {
 });
 
 describe("live ingest settings resolution and notifications", () => {
-	test("resolves active, built-in, and corrupt stores", async () => {
-		const custom = changed({ relayReasoning: false });
-		await Bun.write(
-			statePath,
-			JSON.stringify({
-				schemaVersion: 1,
-				personas: { iris: { instructions: "iris", ingest: custom } },
-				active: "iris",
-			}),
-		);
-		expect(await resolveLiveIngestSettings(statePath)).toEqual(custom);
-		await Bun.write(statePath, JSON.stringify({ schemaVersion: 1, personas: {} }));
-		expect(await resolveLiveIngestSettings(statePath)).toEqual(LIVE_INGEST_DEFAULTS);
-		const warning = spyOn(logger, "warn").mockImplementation(() => {});
-		await Bun.write(statePath, "{ corrupt");
-		expect(await resolveLiveIngestSettings(statePath)).toEqual(LIVE_INGEST_DEFAULTS);
-		expect(warning).toHaveBeenCalledTimes(1);
-		warning.mockRestore();
+	test("permits an explicit narrower override of the selected live persona", async () => {
+		const settings = Settings.isolated();
+		const target = { settings, scope: "project" } as const;
+		const feature = createLivePersonaFeature(settings);
+		await feature.saveAll("global", { personas: { iris: { instructions: "User" } } });
+		await feature.use("iris");
+		const doc = await loadPersonaConfigDoc("live", "unused", target);
+		doc.entries.push({
+			name: "iris",
+			content: "Project",
+			mode: "replace",
+			sourceKind: "inline",
+			path: "",
+			literal: "",
+			inheritToTasks: false,
+		});
+		await savePersonaConfigDoc("live", doc, {} as PersonaHost, target);
+		expect(livePersonaLayer(settings, "project").personas.iris?.instructions).toBe("Project");
 	});
 
-	test("emits one state notification per successful mutation", async () => {
-		const feature = createLivePersonaFeature(new LivePersonaStore(statePath));
-		await feature.clone("default", "alpha");
-		let calls = 0;
-		const unsubscribe = onLivePersonaStateChanged(() => calls++);
-		await feature.use("alpha");
-		expect(calls).toBe(1);
-		await feature.edit("alpha", "changed");
-		expect(calls).toBe(2);
-		await feature.clone("alpha", "beta");
-		expect(calls).toBe(3);
-		await feature.delete("beta");
-		expect(calls).toBe(4);
-		await feature.saveAll({ alpha: { instructions: "saved", ingest: changed({ relayProgress: false }) } }, "alpha");
-		expect(calls).toBe(5);
-		unsubscribe();
+	test("does not pin inherited built-ins, custom definitions, or selection when saving an unrelated edit", async () => {
+		const settings = Settings.isolated();
+		const target = { settings, scope: "session" } as const;
+		const feature = createLivePersonaFeature(settings);
+		await feature.saveAll("global", {
+			personas: { iris: { instructions: "User Iris" } },
+			codex: { instructions: "User Codex", voice: "breeze" },
+			defaultIngest: changed({ seedHistory: true }),
+		});
+		await feature.use("iris");
+		await feature.saveAll("session", { personas: { local: { instructions: "old" } } });
+		const doc = await loadPersonaConfigDoc("live", "unused", target);
+		expect(doc.active).toBe("iris");
+		expect(doc.entries.map(item => item.name)).toEqual(["default", "Codex", "local"]);
+		expect(doc.entries[1]?.content).toBe("User Codex");
+		doc.entries[2]!.content = "edited";
+		await savePersonaConfigDoc("live", doc, {} as PersonaHost, target);
+		const layer = livePersonaLayer(settings, "session");
+		expect(Object.keys(layer.personas)).toEqual(["local"]);
+		expect(layer.personas.local?.instructions).toBe("edited");
+		expect(layer.codex).toBeUndefined();
+		expect(layer.defaultIngest).toBeUndefined();
+		expect(settings.readScopeValue(cfgLivePersona, "session")).toBeUndefined();
+		await feature.edit("Codex", "Project Codex", "project");
+		expect((await feature.data("session")).items[1]?.instructions).toBe("Project Codex");
+	});
+
+	test("rejects a stale live draft instead of erasing a newer definition", async () => {
+		const target = { settings: Settings.isolated(), scope: "session" } as const;
+		const doc = await loadPersonaConfigDoc("live", "unused", target);
+		await createLivePersonaFeature(target.settings).clone("default", "fresh", "session");
+		await expect(savePersonaConfigDoc("live", doc, {} as PersonaHost, target)).rejects.toThrow(/definitions changed/);
+		expect(livePersonaLayer(target.settings, "session").personas.fresh).toBeDefined();
+	});
+
+	test("an attached source tracks scoped definition changes without changing the selected name", async () => {
+		const settings = Settings.isolated();
+		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), settings);
+		const changedTo = Promise.withResolvers<boolean>();
+		source.listen(next => changedTo.resolve(next.seedHistory));
+		const detach = source.attach();
+		try {
+			settings.writeScopeValue(
+				cfgLivePersonaDefinitions,
+				{ personas: {}, defaultIngest: changed({ seedHistory: true }) },
+				"session",
+			);
+			expect(await changedTo.promise).toBe(true);
+			expect((await resolveLiveIngestSettings(settings)).seedHistory).toBe(true);
+		} finally {
+			detach();
+		}
 	});
 
 	test("settings source listeners run only when the resolved record changes", async () => {
-		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), statePath);
+		const settings = Settings.isolated();
+		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), settings);
 		let calls = 0;
 		source.listen(() => calls++);
 		await source.refresh();
 		expect(calls).toBe(0);
-		const feature = createLivePersonaFeature(new LivePersonaStore(statePath));
-		await feature.saveAll({ iris: { instructions: "iris", ingest: changed({ includeVoiceNote: false }) } }, "iris");
+		const feature = createLivePersonaFeature(settings);
+		await feature.saveAll("global", {
+			personas: { iris: { instructions: "iris", ingest: changed({ includeVoiceNote: false }) } },
+		});
+		await source.refresh();
+		expect(calls).toBe(0);
+		await feature.use("iris", "session");
 		await source.refresh();
 		expect(calls).toBe(1);
 		await source.refresh();
 		expect(calls).toBe(1);
+	});
+	test("an attached source refreshes when the live.persona setting changes", async () => {
+		const settings = Settings.isolated();
+		const feature = createLivePersonaFeature(settings);
+		await feature.saveAll("global", {
+			personas: { iris: { instructions: "iris", ingest: changed({ relayProgress: false }) } },
+		});
+		const source = new LiveIngestSettingsSource(normalizeLiveIngestSettings(undefined), settings);
+		const changedTo = Promise.withResolvers<boolean>();
+		source.listen(next => changedTo.resolve(next.relayProgress));
+		const detach = source.attach();
+		try {
+			settings.writeScopeValue(cfgLivePersona, "iris", "project");
+			expect(await changedTo.promise).toBe(false);
+		} finally {
+			detach();
+		}
 	});
 });

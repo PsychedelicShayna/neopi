@@ -1,11 +1,12 @@
 /**
  * The Mixture of Agents engine. `streamMixture` is model-shaped: invoked like a
  * provider, `(model, context, options) → AssistantMessageEventStream`, and
- * inside one call it walks the graph. Each hop is a fresh, stateless call to a
- * member model with `[role prompt] + [envelope(x)]`; continuity between hops is
- * only the declared transit context. The outer message carries only what a
- * caller may replay (the terminal member's text); the trace is a side channel
- * of `MixtureEvent`s. Nothing here knows about the TUI.
+ * inside one call it walks the graph. A model member's hop is a fresh, stateless
+ * call with `[role prompt] + [envelope(x)]`; an agent member's hop puts the
+ * exchanges that agent already had in this conversation before the envelope.
+ * Between members, continuity is only the declared transit context. The outer
+ * message carries only what a caller may replay (the terminal member's text);
+ * the trace is a side channel of `MixtureEvent`s. Nothing here knows about the TUI.
  *
  * This build implements the M1 slice: linear graphs, tools off, no conditions,
  * no back-edges. Phases and checkpoints follow the full design so later
@@ -47,8 +48,15 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { JudgeKind } from "../judgment";
 import { thinkingFromContent } from "../session/messages";
 import { clampProviderContextImages, dropUnreadableContextImages } from "../session/provider-image-budget";
-import { fitHopRequest, type HopParts, truncateToTokens } from "./budget";
-import { decisionState, describeOutcome, failedChoice, routeQuestion, terminateQuestion } from "./decisions";
+import { fitHopRequest, fittingHistoryStart, type HopParts, truncateToTokens } from "./budget";
+import {
+	DEFAULT_TERMINATE_THRESHOLD,
+	decisionState,
+	describeOutcome,
+	failedChoice,
+	routeQuestion,
+	terminateQuestion,
+} from "./decisions";
 import {
 	DEFAULT_EDGE_ENVELOPE,
 	ENTRY_ENVELOPE,
@@ -73,7 +81,7 @@ import {
 	isRepeatRequest,
 	textHash,
 } from "./request";
-import type { MixtureRunEntry, MixtureRunLease } from "./run-store";
+import type { AgentContext, MixtureRunEntry, MixtureRunLease } from "./run-store";
 import {
 	cfgMoaBudgetUsd,
 	cfgMoaConversationBudgetTokens,
@@ -188,7 +196,11 @@ export function serializeRun(run: MixtureRun): SerializedMixtureRun {
 	const { resolved, ...rest } = run;
 	return {
 		...structuredClone(rest),
-		resolved: { revision: resolved.revision, definition: structuredClone(resolved.definition) },
+		resolved: {
+			revision: resolved.revision,
+			definition: structuredClone(resolved.definition),
+			sourcePath: resolved.sourcePath,
+		},
 	};
 }
 
@@ -465,10 +477,16 @@ class MixtureCall {
 			toolRequirement: requirement.kind === "any" || requirement.kind === "named" ? requirement : undefined,
 			seq: 0,
 		};
+		if (this.#entry.run?.resolved.sourcePath !== resolved.sourcePath) this.#entry.agentContexts.clear();
 		this.#host.runs.install(this.#entry, run);
 		this.#entry.topicImages = images;
 		this.#entry.providerState = new Map();
 		this.#entry.conversation = conversation;
+		// An agent's context continues across runs; one the definition no longer has is forgotten.
+		for (const id of this.#entry.agentContexts.keys()) {
+			const member = resolved.members[id];
+			if (member?.kind !== "model" || !member.agent) this.#entry.agentContexts.delete(id);
+		}
 		this.#emit({
 			type: "run_start",
 			run,
@@ -548,6 +566,9 @@ class MixtureCall {
 		}
 
 		const envelopeContext = this.#envelopeContext(run, member, edge, source);
+		// The operator-facing history reaches an agent once: afterwards it holds its own.
+		const retained = member.agent ? this.#agentContext(member.id) : undefined;
+		if (retained && retained.messages.length > 0) envelopeContext.conversation = "";
 		if (edgeInId === "limit") {
 			envelopeContext.limit = run.limitHop;
 			if (source) {
@@ -631,8 +652,6 @@ class MixtureCall {
 			assemble,
 			parts: { ...partsOf(envelopeContext.x), conversation: envelopeContext.conversation },
 			attachments: transcript.blocks,
-			// The entry blocks join the envelope after fitting. Count them now
-			// without counting the envelope's text twice.
 			hopMessages: entryContext?.messages ?? [],
 			partBudgetTokens: cfgMoaPartBudgetTokens.get(settings),
 		});
@@ -642,6 +661,14 @@ class MixtureCall {
 				message: `${ERROR_PREFIX.contextExceeded}: member ${member.id}'s hop needs ${fitted.neededTokens} tokens but ${fitted.availableTokens} fit; lower max_traversals or narrow the tool allow-list`,
 			});
 		}
+		// Freeze the history-free handoff and retain the longest contiguous suffix
+		// whose additive message counts fit the remaining allowance.
+		const messages = retained?.messages ?? [];
+		const start = messages.length
+			? fittingHistoryStart(messages, fitted.remainingTokens, new Tokenizer(member.model))
+			: 0;
+		const dropped = start / 2;
+		const history = start ? messages.slice(start) : messages;
 		const input = fitted.envelope;
 
 		const hop: HopRecord = {
@@ -673,14 +700,23 @@ class MixtureCall {
 		};
 		const memberContext: Context = {
 			systemPrompt,
-			messages: [envelopeMessage, ...hop.messages],
+			messages: [...history, envelopeMessage, ...hop.messages],
 		};
 		const prepared = await this.#host.prepareContext(memberContext, member.model);
 		// A caller abort finalized the request meanwhile: start no member call.
 		if (this.#finalized) return;
 		const outcome = await this.#generate(run, hop, member, prepared);
 		if (this.#finalized) return;
-		this.#afterGenerate(run, hop, member, outcome);
+		this.#afterGenerate(run, hop, member, outcome, retained && { retained, dropped, request: envelopeMessage });
+	}
+
+	#agentContext(memberId: string): AgentContext {
+		let context = this.#entry.agentContexts.get(memberId);
+		if (!context) {
+			context = { messages: [], dropped: 0 };
+			this.#entry.agentContexts.set(memberId, context);
+		}
+		return context;
 	}
 
 	#edgeTemplate(resolved: ResolvedMixture, edge: MixtureEdge): string | undefined {
@@ -971,7 +1007,13 @@ class MixtureCall {
 		return { kind: "done", message: final, truncated: final.stopReason === "length" };
 	}
 
-	#afterGenerate(run: MixtureRun, hop: HopRecord, member: ResolvedModelMember, outcome: MemberOutcome): void {
+	#afterGenerate(
+		run: MixtureRun,
+		hop: HopRecord,
+		member: ResolvedModelMember,
+		outcome: MemberOutcome,
+		turn?: { retained: AgentContext; dropped: number; request: UserMessage },
+	): void {
 		hop.elapsedMs = Date.now() - hop.startedAt;
 		if (outcome.kind === "deadline") {
 			hop.status = "aborted";
@@ -1000,6 +1042,14 @@ class MixtureCall {
 			logger.warn("mixture member stopped at its length limit", { mixture: run.key.mixture, member: member.id });
 		}
 		hop.status = "done";
+		// Only a completed exchange is remembered: a failed, aborted or forbidden hop left above.
+		if (turn) {
+			if (turn.dropped) {
+				turn.retained.messages.splice(0, turn.dropped * 2);
+				turn.retained.dropped += turn.dropped;
+			}
+			turn.retained.messages.push(turn.request, message);
+		}
 		run.phase = { kind: "decision_pending", hop: hop.index };
 		this.#checkpoint(run, "hop");
 	}
@@ -1256,7 +1306,7 @@ class MixtureCall {
 		let terminationJudged = false;
 		if (definitionMember?.kind !== "verdict" && definitionMember?.terminate) {
 			const terminate = definitionMember.terminate;
-			const threshold = terminate.threshold ?? 0.5;
+			const threshold = terminate.threshold ?? DEFAULT_TERMINATE_THRESHOLD;
 			let judged: { result: JudgmentResult; kind: JudgeKind };
 			try {
 				judged = await this.#judge(run, hop, {

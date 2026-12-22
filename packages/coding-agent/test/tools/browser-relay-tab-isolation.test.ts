@@ -28,7 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
+import { getPuppeteerDir, TempDir } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
@@ -137,7 +137,7 @@ async function launchRelayFixture(
 					: route === "/second"
 						? "<title>Second</title><button>Second</button>"
 						: route === "/login"
-							? `<title>Login ${url.searchParams.get("who")}</title><input id="pw" type="password">`
+							? `<title>Login ${url.searchParams.get("who")}</title><form onsubmit="event.preventDefault(); document.title = 'Signed in'"><input id="pw" type="password"><button id="go">Log in</button></form>`
 							: route === "/download"
 								? `<title>Download</title><a id="report" href="/report.csv">Report</a><a id="held" href="/held.csv">Held</a>`
 								: route === "/framed"
@@ -152,7 +152,7 @@ async function launchRelayFixture(
 		// A failed test may leave a held download open; end it so the browser and server can stop.
 		for (const release of held) release.resolve();
 		try {
-			await Promise.all(browsers.map(browser => closeLaunchedBrowser(browser)));
+			await Promise.all(browsers.map(browser => closeLaunchedBrowser({ browser })));
 		} finally {
 			server.stop();
 			pages.stop(true);
@@ -173,10 +173,13 @@ async function launchRelayFixture(
 			headless: true,
 			pipe: true,
 			userDataDir,
-			enableExtensions: [extensionDir, ...extensions],
+			enableExtensions: true,
 			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", ...RENDERER_PRIORITY_ARGS],
 		});
 		browsers.push(browser);
+		// Puppeteer's `enableExtensions` list does not wait for its installs, so a page could load before a stand-in
+		// vault's content script is registered.
+		for (const extension of [extensionDir, ...extensions]) await browser.installExtension(extension);
 		const extensionId = await unpackedExtensionId(extensionDir);
 		if (!extensionId) throw new Error("Missing relay extension directory");
 		// A service worker is transient: it may start and stop before Puppeteer observes its target.
@@ -385,7 +388,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const surviving = await runInTab(names[1]!, { code: "return await tab.title();", timeoutMs: 10_000, session });
 			expect(surviving.returnValue).toBe("Second");
 
-			// `app.target` borrows the user's page; closing releases it without closing it.
+			// `target` borrows the user's page; closing releases it without closing it.
 			const borrowed = await acquireTab(names[2]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
 			expect(borrowed.tab.targetId).not.toBe(first.tab.targetId);
 			await releaseTab(names[2]!);
@@ -543,7 +546,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	it("leaves password-manager menus intact and retries the same tab after the user closes its menu", async () => {
 		// A stand-in password manager: a focused password field opens its inline menu, a chrome-extension:// frame in
 		// a closed shadow root, the way 1Password draws it.
-		const vaultDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-vault-"));
+		using vault = TempDir.createSync("@omp-relay-vault-");
+		const vaultDir = vault.path();
 		await fs.writeFile(
 			path.join(vaultDir, "manifest.json"),
 			JSON.stringify({
@@ -570,6 +574,7 @@ document.addEventListener("keydown", event => {
 });`,
 		);
 		const fixture = await launchRelayFixture(undefined, [vaultDir]);
+		await using _fixtureCleanup = { [Symbol.asyncDispose]: fixture.close };
 		const menuOpen = (page: Page) => page.frames().some(frame => frame.url().startsWith("chrome-extension://"));
 		const driven = await fixture.browser.newPage();
 		await driven.goto(`${fixture.origin}/login?who=driven`);
@@ -604,10 +609,9 @@ document.addEventListener("keydown", event => {
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
-			await fixture.close();
-			await fs.rm(vaultDir, { recursive: true, force: true });
 		}
 	}, 60_000);
+
 	it("closes an owned relay tab whose debugger the user dismissed", async () => {
 		const detached = Promise.withResolvers<void>();
 		let ownedTabId = 0;

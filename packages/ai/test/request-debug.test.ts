@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { AuthGatewayError } from "@oh-my-pi/pi-ai/error";
 import type { AssistantMessage, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createRequestDebugSession } from "@oh-my-pi/pi-ai/utils/request-debug";
@@ -164,6 +165,100 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 		expect(log.headers).toContain("content-type: text/plain");
 		expect(log.headers).toContain("x-request-id: resp-1");
 		expect(log.body).toEqual(responseBody);
+	});
+
+	it("does not leak an echoed native gateway bearer through errors or debug response dumps", async () => {
+		Bun.env.PI_REQ_DEBUG = "1";
+		const key = "gateway-test-secret";
+		const model = {
+			...debugModel(),
+			provider: "proxy",
+			transport: "pi-native" as const,
+			gatewayModelId: "other/chat",
+		};
+		const failure = streamSimple(
+			model,
+			{ messages: [] },
+			{
+				apiKey: key,
+				fetch: async () =>
+					Response.json(
+						{ error: { type: "invalid_token", message: `invalid bearer: ${key}` } },
+						{ status: 400, headers: { "x-echoed-token": key } },
+					),
+			},
+		)
+			.result()
+			.catch((error: unknown) => error);
+		const error = await failure;
+		expect(error).toBeInstanceOf(AuthGatewayError);
+		if (!(error instanceof AuthGatewayError)) throw new Error("Expected an HTTP gateway refusal");
+		expect(error.message).toBe("invalid bearer: [redacted]");
+		expect(error.status).toBe(400);
+		expect(error.headers?.get("x-echoed-token")).toBe("[redacted]");
+		const files = await fs.readdir(tempDir!);
+		expect(files.some(file => file.endsWith(".res.log"))).toBe(false);
+		const requestFile = files.find(file => file.endsWith(".json"));
+		expect(requestFile).toBeDefined();
+		expect(await fs.readFile(path.join(tempDir!, requestFile!), "utf8")).not.toContain(key);
+	});
+
+	it("returns only the status for unrecognized authenticated gateway errors", async () => {
+		const key = "gateway-test\\escaped";
+		const model = {
+			...debugModel(),
+			provider: "proxy",
+			transport: "pi-native" as const,
+			gatewayModelId: "other/chat",
+		};
+		const sent: Array<string | null> = [];
+		const failure = await streamSimple(
+			model,
+			{ messages: [] },
+			{
+				apiKey: key,
+				fetch: async (_input, init) => {
+					sent.push(new Headers(init?.headers).get("authorization"));
+					return Response.json({ reverseProxy: { reflected: key } }, { status: 400 });
+				},
+			},
+		)
+			.result()
+			.catch((error: unknown) => error);
+		expect(sent).toEqual([`Bearer ${key}`]);
+		expect(failure).toBeInstanceOf(AuthGatewayError);
+		if (!(failure instanceof AuthGatewayError)) throw new Error("Expected an HTTP gateway refusal");
+		expect(failure.status).toBe(400);
+		expect(failure.message === "auth-gateway 400").toBe(true);
+		expect(failure.headers).toBeUndefined();
+	});
+
+	it("redacts authenticated native stream errors and response metadata", async () => {
+		const key = "gateway-test-secret";
+		const model = {
+			...debugModel(),
+			provider: "proxy",
+			transport: "pi-native" as const,
+			gatewayModelId: "other/chat",
+		};
+		const headers: Array<Record<string, string>> = [];
+		const errorFrame = { type: "error", reason: "error", errorMessage: `stream rejected ${key}` };
+		const result = await streamSimple(
+			model,
+			{ messages: [] },
+			{
+				apiKey: key,
+				onResponse: async response => {
+					headers.push(response.headers);
+				},
+				fetch: async () =>
+					new Response(`data: ${JSON.stringify(errorFrame)}\n\n`, {
+						headers: { "content-type": "text/event-stream", "x-request-id": `req-${key}` },
+					}),
+			},
+		).result();
+		expect(result.errorMessage).toBe("stream rejected [redacted]");
+		expect(headers[0]?.["x-request-id"]).toBe("req-[redacted]");
 	});
 
 	it("redacts credential headers in the request dump and the response log", async () => {

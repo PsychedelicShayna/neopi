@@ -5,12 +5,12 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyCodexResidencyHeader,
 	CODEX_BASE_URL,
-	CODEX_CLIENT_VERSION,
 	codexRoutingHint,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
+import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import {
 	$env,
 	$flag,
@@ -59,6 +59,7 @@ import {
 	sanitizeOpenAIResponsesAssistantFallbackItemsForReplay,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
+	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
@@ -88,6 +89,7 @@ import {
 	resolveCodexResponsesLite,
 	sanitizeCodexCallId,
 	transformRequestBody,
+	withCodexRoutingFieldsFirst,
 } from "./openai-codex/request-transformer";
 import { applyCodexAccessPrograms, dropRejectedCodexAccessPrograms } from "./openai-codex/access-programs";
 import {
@@ -146,6 +148,7 @@ import {
 	escapeReplayedControlTokens,
 	finalizeCustomToolCallInputDone,
 	finalizeMessageText,
+	captureMessageRefusalParts,
 	finalizePendingResponsesToolCalls,
 	isOpenAIResponsesStalePreviousResponseError,
 	finalizeReasoningThinking,
@@ -156,6 +159,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
+	parseAssistantMessagePhase,
 	promoteResponsesToolUseStopReason,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
@@ -1157,8 +1161,9 @@ function getCodexServiceTierCostMultiplier(
 ): number {
 	// The subscription route draws on included plan usage, so its cost is the
 	// usage-equivalent: each tier's multiplier comes from the catalog table, which
-	// uses OpenAI's included-usage rates (Astra: Fast 2.5x, Ultrafast 8x). A tier
-	// with no entry stays at 1x rather than an invented multiplier.
+	// uses OpenAI's included-usage rates (GPT-6 Astra: Fast 2.5x, Ultrafast 8x;
+	// GPT-6.2: Fast 2x, Ultrafast 6x). A tier with no entry stays at 1x rather
+	// than an invented multiplier.
 	if (serviceTier !== "flex" && serviceTier !== "priority" && serviceTier !== "ultrafast") return 1;
 	return model.serviceTierCost?.[serviceTier] ?? 1;
 }
@@ -1264,7 +1269,7 @@ function createCodexRequestContext(
 	const url = resolveCodexResponsesUrl(baseUrl);
 
 	const transportSessionId = normalizeOpenAIPromptCacheKey(options?.sessionId);
-	const codexClientVersion = CODEX_CLIENT_VERSION;
+	const codexClientVersion = getCodexClientVersion();
 	const requestHeaders = { ...model.headers, ...options?.headers };
 	const rawRequestDump: RawHttpRequestDump = {
 		provider: model.provider,
@@ -1385,7 +1390,7 @@ export async function buildTransformedCodexRequestBody(
 ): Promise<RequestBody> {
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 		input: inputPrefix?.length ? [...inputPrefix, ...input] : input,
 		stream: true,
 		prompt_cache_key: promptCacheKey,
@@ -1842,7 +1847,7 @@ async function openCodexWebSocketTransport(
 				retryBudget: CODEX_WEBSOCKET_RETRY_BUDGET,
 			});
 		const eventStream = websocketConnection.streamRequest(
-			{ send: websocketRequest },
+			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -1953,7 +1958,7 @@ function createOutputBlockForItem(item: CodexEventItem): CodexOutputBlock | null
 		return { type: "thinking", thinking: "" };
 	}
 	if (item.type === "message") {
-		const phase = item.phase === "commentary" || item.phase === "final_answer" ? item.phase : undefined;
+		const phase = parseAssistantMessagePhase(item.phase);
 		return { type: "text", text: "", textSignature: encodeTextSignatureV1(item.id, phase) };
 	}
 	if (item.type === "function_call") {
@@ -2492,7 +2497,11 @@ class CodexStreamProcessor {
 
 		if (item.type === "message" && block?.type === "text") {
 			block.text = finalizeMessageText(item, block.text);
-			const phase = item.phase === "commentary" || item.phase === "final_answer" ? item.phase : undefined;
+			captureMessageRefusalParts(
+				item.content?.length ? item : entry?.item.type === "message" ? entry.item : item,
+				block,
+			);
+			const phase = parseAssistantMessagePhase(item.phase);
 			block.textSignature = encodeTextSignatureV1(item.id, phase);
 			stream.push({
 				type: "text_end",
@@ -2626,7 +2635,7 @@ class CodexStreamProcessor {
 				const nativeOutputItems = runtime.finalizeNativeOutputItems();
 				const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
 					cloneJsonTree(nativeOutputItems),
-					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal },
+					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
 				);
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
@@ -2654,7 +2663,14 @@ class CodexStreamProcessor {
 			serviceTier,
 			runtime.requestBodyForState.service_tier,
 		);
+		if (usage) this.stream.reportProviderUsage(output);
 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
+		if (status === "incomplete" && incompleteReason === "content_filter") {
+			output.stopReason = "error";
+			output.stopDetails = { type: "content_filter" };
+			output.errorMessage = "incomplete: content_filter";
+			return;
+		}
 		promoteResponsesToolUseStopReason(
 			output,
 			endTurn === true ? true : endTurn === false ? false : undefined,
@@ -3213,6 +3229,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		let requestContext: CodexRequestContext | undefined;
 
 		try {
+			context =
+				options?.prepareReplayContext?.(context, model, {
+					kind: "responses",
+					endpoint: resolveCodexResponsesUrl(model.baseUrl),
+					wireModel: codexWireModel(model),
+				}) ?? context;
 			requestContext = await buildCodexRequestContext(model, context, options);
 			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
@@ -3252,7 +3274,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						baseUrl: model.baseUrl || CODEX_BASE_URL,
 						url: "",
 						requestHeaders: {},
-						codexClientVersion: CODEX_CLIENT_VERSION,
+						codexClientVersion: getCodexClientVersion(),
 						turnState: {},
 						responsesLite: options?.responsesLite === true,
 						transformedBody: { model: model.id },
@@ -3322,11 +3344,11 @@ export async function prewarmOpenAICodexResponses(
 	if (!shouldUseCodexWebSocket(model, state, options?.preferWebsockets)) return;
 	const metadataSession = getOrCreateCodexMetadataSessionState(transportSessionId, providerSessionState);
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
-	const codexClientVersion = CODEX_CLIENT_VERSION;
+	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
 	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
-		model: model.requestModelId ?? model.id,
+		model: codexWireModel(model),
 	};
 	applyOpenAIServiceTier(routedRequest, options?.serviceTier, model);
 	const headers = logger.time(
@@ -4123,7 +4145,7 @@ async function openCodexSseEventStream(
 		response = await fetchWithRetry(url, {
 			method: "POST",
 			headers,
-			body: JSON.stringify(body),
+			body: JSON.stringify(withCodexRoutingFieldsFirst(body)),
 			signal,
 			prepareInit: () => {
 				// A retried non-2xx attempt leaves its guard armed for the retry-status
@@ -4295,6 +4317,10 @@ function redactHeaders(headers: Headers): Record<string, string> {
 	return redacted;
 }
 
+function codexWireModel(model: Model<"openai-codex-responses">): string {
+	return model.requestModelId ?? model.id;
+}
+
 /** Resolve a Codex Responses endpoint exactly as the chat and compaction transports do. */
 export function resolveCodexResponsesUrl(baseUrl: string | undefined): string {
 	const raw = baseUrl && baseUrl.trim().length > 0 ? baseUrl : CODEX_BASE_URL;
@@ -4339,7 +4365,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				| undefined;
 			if (historyItems) {
 				const redactedHistoryItems = redactSensitiveInObject(historyItems).result as Array<ResponseInput[number]>;
-				const sanitizedHistoryItems = dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems);
+				const sanitizedHistoryItems = stripOpenAIResponsesOutputOnlyStatusesForReplay(
+					dropMalformedOpenAIResponsesToolCalls(redactedHistoryItems),
+					{ keepItemStatus: true },
+				);
 				const clampedHistoryItems = clampOpenAIResponsesImageDetailForReplay(
 					sanitizedHistoryItems,
 					model.compat.supportsImageDetailOriginal,
@@ -4381,8 +4410,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
+				// Calls and messages keep their output `status`, as codex-rs replays them: GPT-6.2 drops every
+				// reasoning item after a call replayed without it (`prefix_mismatch`).
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+					keepItemStatus: true,
 				});
 				if (sanitizedHistoryItems) {
 					const rawReplayItems =

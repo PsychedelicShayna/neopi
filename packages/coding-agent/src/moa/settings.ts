@@ -13,7 +13,8 @@ export const cfgMoaMaxHops = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Max Hops",
-		description: "Default hop limit per mixture run when a definition sets no limits.max_hops",
+		description:
+			"Choose the default number of member steps per mixture run window before its normal limit action. An individual mixture can set its own limits.max_hops.",
 	},
 });
 
@@ -25,7 +26,8 @@ export const cfgMoaHardMaxHops = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Hard Hop Cap",
-		description: "Lifetime hop cap per mixture run; always stops the run",
+		description:
+			"Cap total member steps across resumes. Once reached, no further member step can start, even for the limit action. The current step’s routing decision can still run.",
 	},
 });
 
@@ -37,7 +39,8 @@ export const cfgMoaShowTraceCards = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Show Mixture Trace Cards",
-		description: "Render a collapsible card per mixture hop above the answer",
+		description:
+			"Show expandable trace cards above the mixture answer. Off hides the cards; it does not change the run or stop saving its trace.",
 	},
 });
 
@@ -49,7 +52,8 @@ export const cfgMoaPartBudgetTokens = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Transit Part Budget",
-		description: "Token cap per transit part (output, input, reasoning) a member hands to the next",
+		description:
+			"Limit the tokens each part of a handoff can carry to the next mixture member. Lower values trim more text and save room in the next model’s prompt.",
 	},
 });
 
@@ -61,7 +65,8 @@ export const cfgMoaConversationBudgetTokens = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Conversation Budget",
-		description: "Token budget for the earlier conversation shown to the entry member",
+		description:
+			"Cap earlier conversation available to mixture prompts, including the first step. Templates decide whether to include it. Lower values leave members less context.",
 	},
 });
 
@@ -73,7 +78,8 @@ export const cfgMoaBudgetUsd = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Budget (USD)",
-		description: "Default spend limit per run window; zero disables this limit",
+		description:
+			"Default USD threshold for the limit action in each run window. A mixture can override it; a call can exceed it. 0 turns it off, not the lifetime cap.",
 	},
 });
 
@@ -85,7 +91,8 @@ export const cfgMoaHardBudgetUsd = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Hard Budget (USD)",
-		description: "Lifetime spend cap; zero disables this cap",
+		description:
+			"Stop the mixture once recorded lifetime spending reaches this amount in USD, including across resumes. 0 disables this cap. It is checked between steps, so a running call can exceed it.",
 	},
 });
 
@@ -97,7 +104,8 @@ export const cfgMoaWallClockMinutes = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Time Limit",
-		description: "Default wall-clock minutes per run window",
+		description:
+			"Default minutes per run window before the limit action. A mixture can override it. The deadline can interrupt regular calls, but not the final limit-action call.",
 	},
 });
 
@@ -110,7 +118,8 @@ export const cfgMoaOnLimit = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Limit Action",
-		description: "Stop, pause, or ask a final member when a soft limit is reached",
+		description:
+			"Default action at a normal limit; mixtures can override it. Judge calls a configured final member unless absent or last to run. Hard caps stop.",
 	},
 });
 
@@ -122,7 +131,8 @@ export const cfgMoaJudgeMinConfidence = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Route Confidence Floor",
-		description: "Default minimum confidence for a native route judgment",
+		description:
+			"Choose the minimum confidence for accepting a native judge’s route choice. A higher value uses the mixture’s fallback more often; a route can override it. Other judge types do not use this threshold.",
 	},
 });
 
@@ -134,7 +144,8 @@ export const cfgMoaDecisionStateTokens = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Decision State Budget",
-		description: "Token cap per state part supplied to a route, termination, or verdict judgment",
+		description:
+			"Limit tokens per state part supplied to a judge when it chooses a route, decides whether to stop, or returns a verdict. Smaller values save prompt space but may remove evidence.",
 	},
 });
 
@@ -146,18 +157,21 @@ export const cfgMoaTranscriptBudgetTokens = register({
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Transcript Budget",
-		description: "Default token budget for transcript transit",
+		description:
+			"Default budget for prior mixture output. A handoff can override it. Older steps may be dropped or summarized; the two newest remain until separate prompt limits apply.",
 	},
 });
 
 export const cfgMoaSummaryModel = register({
 	id: "moa.summary_model",
+	modelSelectors: "value",
 	type: "string",
 	default: "@smol",
 	ui: {
 		tab: "model",
 		group: "Mixture of Agents",
 		label: "Mixture Summary Model",
-		description: "Model role used when compacting transit transcripts",
+		description:
+			"Choose a permitted non-mixture model or role for text summaries in compact handoffs or when snapcompact needs text. It receives earlier step output and may add cost.",
 	},
 });

@@ -25,7 +25,13 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { canReviveAgent, isAgentTranscriptReadOnly } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import type { AgentSessionEvent } from "../session/agent-session";
-import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { toWireEvent } from "../session/loop-end-wire";
+import {
+	liveFieldMatchesJson,
+	stripImagesFromMessage,
+	stripImagesFromMessageCopy,
+	USER_INTERRUPT_LABEL,
+} from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { readTranscriptSlice } from "../session/transcript-slice";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
@@ -70,6 +76,7 @@ import {
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
 	agent_start: true,
+	agent_pause: true,
 	agent_end: true,
 	message_end: true,
 	tool_execution_end: true,
@@ -124,6 +131,78 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
 	return entry.type in WIRE_SESSION_ENTRY_TYPES;
 }
+
+/** `value`'s JSON and its UTF-8 size, or `null` when it does not serialize. */
+function measureJson(value: unknown): { json: string; bytes: number } | null {
+	try {
+		const json = JSON.stringify(value);
+		// A top-level `toJSON` may yield `undefined`.
+		return json === undefined ? null : { json, bytes: Buffer.byteLength(json, "utf8") };
+	} catch {
+		return null;
+	}
+}
+
+/** A welcome snapshot entry; `json: null` still needs {@link serializeReplicatedEntry}. */
+interface SnapshotEntryText {
+	source: ReplicatedEntry;
+	json: string | null;
+	bytes: number;
+	removed: number;
+}
+
+/**
+ * Strip images from one welcome snapshot entry, never mutating the live entry.
+ * `json` is pass 1's serialization: `null` when the entry threw, `undefined`
+ * when pass 1 stopped before reaching it.
+ *
+ * An entry pass 1 never reached, whose carriers read as their JSON would, is
+ * stripped through shallow copies and serialized once, sparing the
+ * serialize-parse round trip of a multi-MB image entry. A measured entry
+ * strips a parsed copy of the JSON pass 1 already captured, as does any entry
+ * whose carriers differ from their JSON; an entry that does not serialize
+ * strips a depth-bounded copy.
+ */
+function stripSnapshotEntryImages(
+	entry: ReplicatedEntry,
+	json: string | null | undefined,
+	bytes: number,
+): SnapshotEntryText {
+	if (entry.type !== "message") return { source: entry, json: json ?? null, bytes, removed: 0 };
+	if (json === undefined && liveFieldMatchesJson(entry, "type") && liveFieldMatchesJson(entry, "message")) {
+		const live = stripImagesFromMessageCopy(entry.message);
+		if (live) {
+			// Serialize the copy even when nothing was removed: copying already
+			// read its getters, and reading them again could ship another value.
+			const source: ReplicatedEntry = { ...entry, message: live.message };
+			if (live.removed === 0) return { source, json: null, bytes: 0, removed: 0 };
+			const measured = measureJson(source);
+			if (measured === null) return stripSnapshotEntryImages(entry, null, 0);
+			if (measured.bytes <= MAX_REPLICATED_PAYLOAD_BYTES) {
+				return { source, json: measured.json, bytes: measured.bytes, removed: live.removed };
+			}
+			// The shrink passes clip the JSON form, exactly as for a parsed copy.
+			return { source: JSON.parse(measured.json), json: null, bytes: measured.bytes, removed: live.removed };
+		}
+	}
+	let text = json;
+	let textBytes = bytes;
+	if (text === undefined) {
+		const measured = measureJson(entry);
+		text = measured?.json ?? null;
+		textBytes = measured?.bytes ?? 0;
+	}
+	// `"image` covers every image carrier the stripper handles: `image`
+	// content blocks, `images` arrays, and file-mention `image` fields.
+	if (text !== null && !text.includes('"image')) return { source: entry, json: text, bytes: textBytes, removed: 0 };
+	// The JSON round-trip is exactly what a guest would receive; an entry
+	// that does not serialize goes through the depth-bounded walk instead.
+	const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
+	const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
+	if (removed === 0) return { source: entry, json: text, bytes: textBytes, removed: 0 };
+	return { source: copy, json: null, bytes: 0, removed };
+}
+
 const CONNECT_TIMEOUT_MS = 15_000;
 /** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
 export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
@@ -536,7 +615,9 @@ export class CollabHost {
 		// peer); a joining guest's welcome snapshot covers everything before that.
 		// The local registry work below is independent of this.
 		this.#unsubscribe = this.#ctx.session.subscribe(event => {
-			if (isWireAgentEvent(event)) this.#broadcastEvent(event);
+			// Guests speak the per-loop `agent_end` wire shape (see loop-end-wire.ts).
+			const wireEvent = toWireEvent(event);
+			if (isWireAgentEvent(wireEvent)) this.#broadcastEvent(wireEvent);
 			this.#onEventForState(event);
 		});
 		// Subagent frames publish on the session tree's observability bus at
@@ -967,55 +1048,49 @@ export class CollabHost {
 	 * an entry that does not serialize as-is (a non-JSON leaf such as `BigInt`,
 	 * a throwing `toJSON`, nesting past the engine limit) — images are stripped
 	 * from private copies of the message entries first, so the chunker falls
-	 * back to clipping or placeholders only for what is still too large.
+	 * back to clipping or placeholders only for what is still too large. Pass 1
+	 * stops measuring once stripping is certain, so the entries after it are
+	 * serialized only in their final, stripped form.
 	 */
 	#serializeSnapshotEntries(entries: ReplicatedEntry[]): { json: string[]; bytes: number[] } {
+		// Pass 1 JSON per entry, `null` when it threw; shorter than `entries`
+		// when pass 1 stopped early.
 		const raw: (string | null)[] = [];
 		const bytes: number[] = [];
 		let total = 0;
 		let unserializable = false;
 		for (const entry of entries) {
-			let json: string | null = null;
-			let entryBytes = 0;
-			try {
-				// `byteLength` throws on the `undefined` a top-level `toJSON` may yield.
-				const text = JSON.stringify(entry);
-				entryBytes = Buffer.byteLength(text, "utf8");
-				json = text;
-			} catch {
-				unserializable = true;
-			}
-			raw.push(json);
-			bytes.push(entryBytes);
-			total += entryBytes;
+			const measured = measureJson(entry);
+			raw.push(measured?.json ?? null);
+			bytes.push(measured?.bytes ?? 0);
+			if (measured === null) unserializable = true;
+			else total += measured.bytes;
+			if (unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD) break;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
 		let stripped = 0;
 		const json: string[] = [];
-		for (const [i, entry] of entries.entries()) {
-			let text = raw[i] ?? null;
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
+			let text = i < raw.length ? raw[i] : undefined;
+			let entryBytes = bytes[i] ?? 0;
 			let source = entry;
-			// `"image` covers every image carrier the stripper handles: `image`
-			// content blocks, `images` arrays, and file-mention `image` fields.
-			if (stripImages && entry.type === "message" && (text === null || text.includes('"image'))) {
-				// The JSON round-trip is exactly what a guest would receive; an entry
-				// that does not serialize goes through the depth-bounded walk instead.
-				const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-				const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
-				if (removed > 0) {
-					stripped += removed;
-					source = copy;
-					text = null;
-				}
+			if (stripImages && entry.type === "message" && (typeof text !== "string" || text.includes('"image'))) {
+				const result = stripSnapshotEntryImages(entry, text, entryBytes);
+				stripped += result.removed;
+				source = result.source;
+				text = result.json;
+				entryBytes = result.bytes;
 			}
-			if (text === null || (bytes[i] ?? 0) > MAX_REPLICATED_PAYLOAD_BYTES) {
+			if (typeof text !== "string" || entryBytes > MAX_REPLICATED_PAYLOAD_BYTES) {
 				// Never throws, and always returns a bounded payload: a throw here
 				// would end the train without its `final: true` terminator, and the
 				// guest would time out its join while the host lists it as joined.
 				text = serializeReplicatedEntry(source).json;
-				bytes[i] = Buffer.byteLength(text, "utf8");
+				entryBytes = Buffer.byteLength(text, "utf8");
 			}
 			json.push(text);
+			bytes[i] = entryBytes;
 		}
 		if (stripImages) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
 		return { json, bytes };

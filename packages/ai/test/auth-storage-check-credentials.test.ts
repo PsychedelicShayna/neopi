@@ -525,14 +525,14 @@ describe("AuthStorage.health.check", () => {
 		}
 	});
 
-	it("probes reference-stored API keys with the resolved secret", async () => {
-		// Keys stored as references (env var name, "!command") must reach the
-		// usage probe as the resolved secret — probing with the literal
-		// reference string would 401 and flag a working credential as bad.
+	it.each([
+		["unbound", undefined, "sk-resolved-secret"],
+		["origin-bound", "https://fixture.invalid", "ref:opencode"],
+	])("probes %s API keys with the correct literal or resolved bytes", async (_kind, requestOrigin, expectedKey) => {
 		const apiKeyRow: StoredAuthCredential = {
 			id: 21,
 			provider: "opencode-go",
-			credential: { type: "api_key", key: "ref:opencode" },
+			credential: { type: "api_key", key: "ref:opencode", requestOrigin },
 			disabledCause: null,
 		};
 		const seenKeys: Array<string | undefined> = [];
@@ -552,7 +552,7 @@ describe("AuthStorage.health.check", () => {
 
 		try {
 			const [result] = await storage.health.check();
-			expect(seenKeys).toEqual(["sk-resolved-secret"]);
+			expect(seenKeys).toEqual([expectedKey]);
 			expect(result.ok).toBe(true);
 		} finally {
 			storage.close();

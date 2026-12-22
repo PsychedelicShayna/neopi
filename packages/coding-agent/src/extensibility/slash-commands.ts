@@ -1,4 +1,4 @@
-import { parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
+import { FrontmatterSidecarError, parseFrontmatter, parseFrontmatterFile, prompt } from "@oh-my-pi/pi-utils";
 import { slashCommandCapability } from "../capability/slash-command";
 import { slashCommandFrontmatterDisplay } from "@oh-my-pi/pi-tui/overlays/extensions/inspector-model";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -6,6 +6,7 @@ import { appendInlineArgsFallback, templateUsesInlineArgPlaceholders } from "../
 import type { SlashCommand } from "../discovery";
 import { loadCapability } from "../discovery";
 import { getEmbeddedCommandTemplates } from "../task/commands";
+import { readSlashCommandTags } from "../slash-commands/helpers/parse";
 import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
@@ -28,8 +29,11 @@ export type { BuiltinSlashCommand, SubcommandDef } from "../slash-commands/types
 export interface FileSlashCommand {
 	name: string;
 	description: string;
+	tags?: readonly string[];
 	/** Argument hint from `argument-hint`/`argumentHint` frontmatter, shown as inline ghost text. */
 	argumentHint?: string;
+	/** Explicit `argument-completions` frontmatter; independent of the display hint. */
+	argumentCompletions?: "deck-active-tasks";
 	content: string;
 	/**
 	 * `side: true` frontmatter: the interactive TUI answers the expanded command as a `/btw`
@@ -41,11 +45,23 @@ export interface FileSlashCommand {
 	_source?: { providerName: string; level: "user" | "project" | "native" };
 }
 
+interface ParsedCommandTemplate {
+	description: string;
+	tags?: readonly string[];
+	body: string;
+	argumentHint?: string;
+	argumentCompletions?: FileSlashCommand["argumentCompletions"];
+	side: boolean;
+}
+
 function parseCommandTemplate(
 	content: string,
-	options: { source: string; level?: "off" | "warn" | "fatal" },
-): { description: string; body: string; argumentHint?: string; side: boolean } {
-	const { frontmatter, body } = parseFrontmatter(content, options);
+	options: { source: string; level?: "off" | "warn" | "fatal"; filePath?: string },
+): ParsedCommandTemplate {
+	const { filePath, ...parseOptions } = options;
+	const { frontmatter, body } = filePath
+		? parseFrontmatterFile(filePath, content, parseOptions)
+		: parseFrontmatter(content, parseOptions);
 	const { description: frontmatterDesc, argumentHint } = slashCommandFrontmatterDisplay(frontmatter);
 
 	// Get description from frontmatter or first non-empty line
@@ -58,7 +74,16 @@ function parseCommandTemplate(
 		}
 	}
 
-	return { description, body, argumentHint, side: frontmatter.side === true };
+	const argumentCompletions =
+		frontmatter.argumentCompletions === "deck-active-tasks" ? "deck-active-tasks" : undefined;
+	return {
+		description,
+		tags: readSlashCommandTags(frontmatter),
+		body,
+		argumentHint,
+		argumentCompletions,
+		side: frontmatter.side === true,
+	};
 }
 
 export interface LoadSlashCommandsOptions {
@@ -78,40 +103,55 @@ export async function loadSlashCommands(options: LoadSlashCommandsOptions = {}):
 		extensionRoots: options.extensionRoots,
 	});
 
-	const fileCommands: FileSlashCommand[] = result.items.map(cmd => {
-		const { description, body, argumentHint, side } = parseCommandTemplate(cmd.content, {
-			source: cmd.path ?? `slash-command:${cmd.name}`,
-			level: cmd.level === "native" ? "fatal" : "warn",
-		});
+	const fileCommands: FileSlashCommand[] = [];
+	for (const cmd of result.items) {
+		const level = cmd.level === "native" ? "fatal" : "warn";
+		let parsed: ParsedCommandTemplate;
+		try {
+			parsed = parseCommandTemplate(cmd.content, {
+				source: cmd.path ?? `slash-command:${cmd.name}`,
+				level,
+				filePath: cmd.path,
+			});
+		} catch (error) {
+			// An unusable TOML sidecar skips its command (already logged); it never falls back to YAML.
+			if (error instanceof FrontmatterSidecarError && level !== "fatal") continue;
+			throw error;
+		}
+		const { description, tags, body, argumentHint, argumentCompletions, side } = parsed;
 
 		// Format source label: "via ProviderName Level"
 		const capitalizedLevel = cmd.level.charAt(0).toUpperCase() + cmd.level.slice(1);
 		const sourceStr = `via ${cmd._source.providerName} ${capitalizedLevel}`;
 
-		return {
+		fileCommands.push({
 			name: cmd.name,
 			description,
+			tags,
 			argumentHint: cmd.argumentHint ?? argumentHint,
+			...(argumentCompletions ? { argumentCompletions } : {}),
 			content: body,
 			source: sourceStr,
 			...(side || cmd.side === true ? { side: true } : {}),
 			_source: { providerName: cmd._source.providerName, level: cmd.level },
-		};
-	});
+		});
+	}
 
 	const seenNames = new Set(fileCommands.map(cmd => cmd.name));
 	for (const cmd of getEmbeddedCommandTemplates(options.cwd)) {
 		const name = cmd.name.replace(/\.md$/, "");
 		if (seenNames.has(name)) continue;
 
-		const { description, body, argumentHint, side } = parseCommandTemplate(cmd.content, {
+		const { description, tags, body, argumentHint, argumentCompletions, side } = parseCommandTemplate(cmd.content, {
 			source: `embedded:${cmd.name}`,
 			level: "fatal",
 		});
 		fileCommands.push({
 			name,
 			description,
+			tags,
 			argumentHint,
+			...(argumentCompletions ? { argumentCompletions } : {}),
 			content: body,
 			...(side ? { side } : {}),
 			source: "bundled",

@@ -1,36 +1,42 @@
 /**
  * Compact session-model picker (alt+p / `/switch`): a bottom-anchored
- * floating overlay hosting just a {@link ModelBrowser} — no provider sidebar.
- * Model entries switch the current session only; a search beginning with `@`
- * exposes the configured ctrl+p quick roles.
+ * floating overlay hosting a {@link ModelBrowser}, filtered by a provider
+ * scope (Tab), with a thinking-level slider (alt+←/→) for the pick. Natively
+ * it is a drop-up sheet rising from the composer with an icon-only provider
+ * rail. Model entries switch the current session only; a search beginning
+ * with `@` exposes the configured ctrl+p quick roles.
  */
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getLocale, t } from "@oh-my-pi/pi-utils/i18n";
 import { addKeyAliases, canonicalKeyId } from "../keybindings";
-import { type KeyId, parseKey } from "../keys";
+import { type KeyId, matchesKey, parseKey } from "../keys";
 import { MenuKeyReader } from "../components/menu-navigation";
-import type { ModelBrowserNavigation } from "./model-browser";
+import type { ListSourceState } from "../components/list-state";
 import type { Component, TUI } from "../tui";
 import { type ThemeColor, theme } from "../theme/theme";
 import {
 	buildSessionModelScope,
-	MODEL_PICKER_COLUMNS,
 	ModelBrowser,
 	type ModelBrowserItem,
 	type ModelPickerCatalogue,
+	providerMark,
 } from "./model-browser";
-import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
-import type { ConfiguredThinkingLevel } from "../thinking";
+import type { ModelBrowserNavigation, ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
+import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../thinking";
 import type { ScopedModelItem } from "./model-hub";
 import { bottomBorder, row, topBorder } from "../chrome/overlay-box";
 import { resolveSegmentPalette } from "../chrome/segment-track";
 import { formatKeyHint } from "../app-keybindings";
 import { editorKey } from "../chrome/keybinding-hints";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
-import { card, compact, span, text } from "../native/describe";
-import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
+import { card, span, text } from "../native/describe";
+import type { DescribeContext, NativeNode, NativeUiEvent } from "../native/node";
 import { CLOSE_ACTION, picker, pickerAction, pickerEvent } from "../native/picker";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import { actionHint, hintsRow, type NativeHint } from "../native/overlay";
+import { plainLine } from "../native/spans";
 
 /** Configured role resolved to a concrete model. */
 export interface ResolvedRoleModel {
@@ -40,19 +46,23 @@ export interface ResolvedRoleModel {
 	explicitThinkingLevel: boolean;
 }
 
-/** Catalog refresh capability used by the session picker. */
+/** Live catalog snapshots used by the session picker. */
 export interface ModelPickerRegistry extends ModelBrowserRegistry {
-	/** Bring the catalog up to date without rebuilding a current one; `true` when the picker must re-read it. */
-	refreshIfStale(): Promise<boolean>;
+	subscribeCatalogChanges?(listener: () => void): () => void;
 }
 
 export interface ModelPickerCallbacks {
 	/**
 	 * A model was chosen for a session-only switch. `selector` is `provider/id`.
 	 * `overContext` is true when the session transcript exceeds the model's
-	 * context window — the host must compact before switching.
+	 * context window — the host must compact before switching. `thinkingLevel`
+	 * is the slider's level clamped to `model`, absent when it was not moved.
 	 */
-	onPick: (model: Model, selector: string, meta: { overContext: boolean }) => void;
+	onPick: (
+		model: Model,
+		selector: string,
+		meta: { overContext: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+	) => void;
 	/** A configured ctrl+p quick role was chosen. */
 	onPickRole?: (entry: ResolvedRoleModel) => void;
 	/**
@@ -60,6 +70,11 @@ export interface ModelPickerCallbacks {
 	 * picker shortcut again). Session-only: the host applies a runtime override.
 	 */
 	onPickTask?: (model: Model, selector: string) => void;
+	/**
+	 * The picker is closing on the current model's row with the slider moved: keep `level`
+	 * (clamped to that model) as the session's thinking level. {@link onCancel} follows.
+	 */
+	onKeepThinking?: (level: ConfiguredThinkingLevel) => void;
 	/** The picker was dismissed. */
 	onCancel: () => void;
 }
@@ -79,8 +94,13 @@ export interface ModelPickerOptions {
 	taskModeKeys?: readonly KeyId[];
 	/** `provider/id` highlighted and preselected in task mode (current Task subagent model). */
 	taskSelector?: string;
-	/** Present selection-only chrome; consumers handle the chosen selector without mutating a session. */
-	selectOnly?: boolean;
+	/**
+	 * Level the untouched slider shows for `model` (clamped to its ladder): the
+	 * session's current level. An untouched pick carries the session's own
+	 * selection over instead. Enables the session-mode thinking slider; absent,
+	 * the picker shows none.
+	 */
+	thinkingLevelFor?: (model: Model) => ConfiguredThinkingLevel | undefined;
 }
 
 /** Fixed chrome rows: top border, status row, footer, bottom border. */
@@ -92,25 +112,85 @@ const MIN_VISIBLE = 5;
 /** Fraction of the terminal height the floating overlay occupies. */
 const HEIGHT_FRACTION = 0.4;
 
-const STATUS_HINT = "Session-only switch — role models stay unchanged";
-const QUICK_ROLE_STATUS_HINT = "Quick role switch — applies its model and thinking for this session";
-const TASK_STATUS_HINT = "Task subagent switch — spawned task agents use this model (session-only)";
-const SELECT_ONLY_STATUS_HINT = "Selection only — does not change the session model";
+function statusHint(mode: PickerMode): string {
+	return t(`overlaysModel.modelPicker.status.${mode}`);
+}
+
+type PickerMode = "session" | "role" | "task";
+
+/** The scope listing every model. */
+const ALL_SCOPE = "all";
+/** Prefix of a provider scope id (`provider:anthropic`). */
+const PROVIDER_SCOPE = "provider:";
+
+/** Slider step labels are independent of their protocol values. */
+function thinkingStepLabel(level: ConfiguredThinkingLevel): string {
+	return level === ThinkingLevel.Inherit ? level : t(`overlaysModel.modelPicker.level.${level}`);
+}
+/** The frozen slider's steps for a model without an effort to pick. */
+const FROZEN_THINKING_STEPS: readonly ConfiguredThinkingLevel[] = [
+	ThinkingLevel.Off,
+	ThinkingLevel.Minimal,
+	ThinkingLevel.Low,
+	ThinkingLevel.Medium,
+	ThinkingLevel.High,
+];
+/** Keycaps of the slider's step keys (←/→). */
+const THINKING_KEYS = ["left", "right"];
+
+/** The thinking slider for one model: its steps low to high, the shown step, and why it is frozen. */
+interface ThinkingSlider {
+	steps: readonly ConfiguredThinkingLevel[];
+	value: ConfiguredThinkingLevel;
+	disabled?: string;
+}
+
+/** `model`'s slider steps (auto, off, its efforts), frozen when it has no effort to pick. */
+function thinkingSteps(model: Model): { steps: readonly ConfiguredThinkingLevel[]; disabled?: string } {
+	const efforts = getSupportedEfforts(model);
+	if (efforts.length > 0) return { steps: [AUTO_THINKING, ThinkingLevel.Off, ...efforts] };
+	return {
+		steps: FROZEN_THINKING_STEPS,
+		disabled: t(
+			model.reasoning ? "overlaysModel.modelPicker.level.automatic" : "overlaysModel.modelPicker.level.unsupported",
+			{ model: model.name },
+		),
+	};
+}
+
+/** `level` as one of `model`'s live `steps`: unset or inherit as the model's default, an effort clamped to its ladder. */
+function thinkingStep(
+	model: Model,
+	steps: readonly ConfiguredThinkingLevel[],
+	level: ConfiguredThinkingLevel | undefined,
+): ConfiguredThinkingLevel {
+	const wanted =
+		level === undefined || level === ThinkingLevel.Inherit
+			? (model.thinking?.defaultLevel ?? ThinkingLevel.Off)
+			: level;
+	if (steps.includes(wanted)) return wanted;
+	if (wanted === AUTO_THINKING || wanted === ThinkingLevel.Off) return ThinkingLevel.Off;
+	return clampThinkingLevelForModel(model, wanted) ?? ThinkingLevel.Off;
+}
 
 /** Footer hint for the active mode; keys resolve at render time so theme/keybinding changes apply. */
-function footerHint(mode: "session" | "role" | "task" | "selection"): string {
-	const navigation = "/ search · ? help";
+function footerHint(mode: PickerMode, thinking: boolean): string {
 	const enter = formatKeyHint("enter");
-	const close = `${editorKey("tui.select.cancel")} close`;
+	const close = editorKey("tui.select.cancel");
 	switch (mode) {
 		case "role":
-			return `${navigation} · ${enter}/Space apply role model · ${close}`;
+			return t("overlaysModel.modelPicker.footer.role", { enter, close });
 		case "task":
-			return `${navigation} · ${enter}/Space use for Task subagents · ${close}`;
-		case "selection":
-			return `${navigation} · ${enter}/Space select model · ${close}`;
-		default:
-			return `${navigation} · ${enter}/Space use for this session · @ via search · ${close}`;
+			return t("overlaysModel.modelPicker.footer.task", { enter, close, tab: formatKeyHint("tab") });
+		default: {
+			const level = thinking
+				? t("overlaysModel.modelPicker.footer.level", {
+						left: formatKeyHint("left"),
+						right: formatKeyHint("right"),
+					})
+				: "";
+			return t("overlaysModel.modelPicker.footer.session", { enter, close, tab: formatKeyHint("tab"), level });
+		}
 	}
 }
 
@@ -124,29 +204,40 @@ export class ModelPickerComponent implements Component {
 	#settings: ModelBrowserSource;
 	#registry: ModelPickerRegistry;
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
+	#unsubscribeCatalogChanges?: () => void;
 	#browser: ModelBrowser;
 	#configError: string | undefined;
+	#hasChatCatalog = false;
 	#currentSelector: string | undefined;
 	#currentQuickRoleSelector: string | undefined;
 	#modelItems: ModelBrowserItem[] = [];
 	#quickRoleItems: ModelBrowserItem[] = [];
+	#hasConfiguredQuickRoles: boolean;
 	#quickRoles = new Map<string, ResolvedRoleModel>();
 	#roleMode = false;
 	#taskMode = false;
-	#hasTaskTarget = false;
 	#taskMatchKeys = new Set<string>();
 	#taskModeKey: KeyId | undefined;
 	#taskSelector: string | undefined;
+	#hasTaskTarget = false;
 	#keys = new MenuKeyReader();
 	readonly #help = new MenuHelp("jk gg/G C-u d e y");
-	#selectOnly: boolean;
+	#thinkingLevelFor: ((model: Model) => ConfiguredThinkingLevel | undefined) | undefined;
+	/** The slider's pending level; undefined while untouched (each model shows the session's current level). */
+	#thinking: ConfiguredThinkingLevel | undefined;
+	/** Active scope: {@link ALL_SCOPE} or `provider:<id>`. */
+	#scope = ALL_SCOPE;
+	#scopeItems: { source: ModelBrowserItem[]; scope: string; items: ModelBrowserItem[] } | undefined;
+	#scopes: { source: ModelBrowserItem[]; missingScope?: string; value: TspPickerScope[] } | undefined;
+	#level: { key: string; value: TspPickerLevel } | undefined;
 	#nativeRoot: { memo: string; node: NativeNode } | undefined;
 	#pickerRoot:
 		| {
 				memo: string;
 				catalogue: ModelPickerCatalogue;
 				order: object;
-				preview: readonly NativeChild[];
+				scopes: readonly TspPickerScope[] | undefined;
+				level: TspPickerLevel | null;
 				node: NativeNode;
 		  }
 		| undefined;
@@ -163,15 +254,16 @@ export class ModelPickerComponent implements Component {
 		this.#settings = settings;
 		this.#registry = registry;
 		this.#scopedModels = scopedModels;
-		this.#selectOnly = options.selectOnly ?? false;
 		this.#currentSelector = options.currentSelector;
 		this.#currentQuickRoleSelector = options.currentQuickRole ? `@${options.currentQuickRole}` : undefined;
 		this.#taskSelector = options.taskSelector;
-		this.#hasTaskTarget = !this.#selectOnly && callbacks.onPickTask !== undefined;
+		this.#thinkingLevelFor = options.thinkingLevelFor;
+		this.#hasTaskTarget = callbacks.onPickTask !== undefined;
 		if (this.#hasTaskTarget) {
 			this.#taskModeKey = options.taskModeKeys?.[0];
 			for (const key of options.taskModeKeys ?? []) addKeyAliases(this.#taskMatchKeys, key);
 		}
+		this.#hasConfiguredQuickRoles = (options.quickRoleOrder?.length ?? 0) > 0;
 		this.#quickRoleItems = this.#buildQuickRoleItems(
 			options.quickRoles ?? [],
 			options.quickRoleOrder ?? options.quickRoles?.map(entry => entry.role) ?? [],
@@ -179,12 +271,18 @@ export class ModelPickerComponent implements Component {
 
 		this.#browser = new ModelBrowser(settings, {
 			currentContextTokens: options.currentContextTokens,
-			markOverContext: !this.#selectOnly,
+			markOverContext: true,
 			emptyText: () =>
 				this.#roleMode
-					? `  No quick roles in the ${editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p")} cycle`
-					: undefined,
+					? t("overlaysModel.modelPicker.empty.roles", {
+							key: editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p"),
+						})
+					: t("overlaysModel.modelPicker.empty.models"),
+			listSource: () => this.#listSource(),
+			noMatchesText: () => (this.#roleMode ? t("overlaysModel.modelPicker.empty.rolesNoMatch") : undefined),
 		});
+		// The rail's logos name each row's provider: the rows show the model id alone.
+		this.#browser.setPickerProvider(false);
 		this.#browser.onActivate = item => {
 			const quickRole = this.#quickRoles.get(item.selector);
 			if (quickRole) {
@@ -195,33 +293,42 @@ export class ModelPickerComponent implements Component {
 				callbacks.onPickTask?.(item.model, item.selector);
 				return;
 			}
-			callbacks.onPick(item.model, item.selector, { overContext: this.#browser.isOverContext(item) });
+			const overContext = this.#browser.isOverContext(item);
+			const thinkingLevel = this.#pendingThinking(item.model);
+			callbacks.onPick(
+				item.model,
+				item.selector,
+				thinkingLevel === undefined ? { overContext } : { overContext, thinkingLevel },
+			);
 		};
-		this.#browser.onCancel = () => callbacks.onCancel();
+		this.#browser.onCancel = () => {
+			const selected = this.#browser.getSelected();
+			const kept =
+				selected && selected.selector === this.#currentSelector ? this.#pendingThinking(selected.model) : undefined;
+			if (kept !== undefined) callbacks.onKeepThinking?.(kept);
+			callbacks.onCancel();
+		};
 		this.#browser.onQueryChange = query => this.#syncItemsForQuery(query);
 
-		// Hydrate synchronously from the current registry snapshot so the first
-		// Enter after opening acts on cached models instead of being dropped
-		// while the offline refresh promise is still pending.
+		// Hydrate from the cached snapshot so Enter can act immediately.
 		this.#syncFromRegistryState();
 		if (options.currentSelector) {
 			this.#browser.selectSelector(options.currentSelector);
 		}
 
-		// Re-read only if the catalog moves (startup discovery landing, a
-		// models.yml edit): rebuilding a current catalog on every open blocks
-		// the first paint for seconds. A --models scope is registry-independent.
+		// Observe background discovery without performing any refresh on open.
+		// A --models scope is registry-independent.
 		if (this.#scopedModels.length === 0) {
-			this.#registry
-				.refreshIfStale()
-				.then(changed => {
-					if (changed) this.#syncFromRegistryState();
-				})
-				.catch(error => {
-					this.#configError = error instanceof Error ? error.message : String(error);
-				})
-				.finally(() => this.#tui.requestRender());
+			this.#unsubscribeCatalogChanges = this.#registry.subscribeCatalogChanges?.(() => {
+				this.#syncFromRegistryState();
+				this.#tui.requestRender();
+			});
 		}
+	}
+
+	dispose(): void {
+		this.#unsubscribeCatalogChanges?.();
+		this.#unsubscribeCatalogChanges = undefined;
 	}
 
 	invalidate(): void {}
@@ -250,11 +357,40 @@ export class ModelPickerComponent implements Component {
 			this.#scopedModels.map(s => s.model),
 		);
 		this.#configError = scope.error;
+		this.#hasChatCatalog = scope.hasChatCatalog;
 		this.#modelItems = scope.items;
 		this.#browser.setRoles(scope.roles);
 		this.#browser.setMruOrder(scope.mruOrder);
 		this.#browser.setPerfStats(this.#settings.modelPerf);
 		this.#syncItemsForQuery(this.#browser.query, true);
+	}
+
+	#listSource(): ListSourceState | undefined {
+		if (this.#roleMode) {
+			return this.#hasConfiguredQuickRoles
+				? { kind: "unavailable", reason: t("overlaysModel.modelPicker.empty.rolesUnavailable") }
+				: undefined;
+		}
+		if (this.#configError && this.#modelItems.length === 0) {
+			return { kind: "error", reason: t("overlaysModel.browser.error.catalog", { error: this.#configError }) };
+		}
+		if (this.#scope !== ALL_SCOPE) {
+			return {
+				kind: "unavailable",
+				reason: t("overlaysModel.modelPicker.empty.provider", {
+					provider: this.#scope.slice(PROVIDER_SCOPE.length),
+					key: formatKeyHint("tab"),
+				}),
+			};
+		}
+		if (this.#hasChatCatalog)
+			return { kind: "unavailable", reason: t("overlaysModel.modelPicker.empty.unavailable") };
+	}
+
+	#statusError(): string | undefined {
+		return !this.#roleMode && this.#modelItems.length > 0 && this.#configError
+			? plainLine(this.#configError)
+			: undefined;
 	}
 
 	/** Build virtual `@role` rows, colored by their ctrl+p segment position. */
@@ -280,13 +416,14 @@ export class ModelPickerComponent implements Component {
 
 	/** Switch browser content only when a leading `@` changes the search mode. */
 	#syncItemsForQuery(query: string, refresh = false): void {
-		const roleMode = !this.#selectOnly && query.startsWith("@") && !this.#taskMode;
+		const roleMode = query.startsWith("@") && !this.#taskMode;
 		const modeChanged = roleMode !== this.#roleMode;
 		if (!modeChanged && !refresh) return;
 
 		this.#roleMode = roleMode;
+		if (roleMode) this.#scope = ALL_SCOPE;
 		this.#browser.setShowProvider(!roleMode);
-		this.#browser.setMarkOverContext(!this.#selectOnly && !roleMode && !this.#taskMode);
+		this.#browser.setMarkOverContext(!roleMode && !this.#taskMode);
 		this.#browser.setPreserveQueryOrder(roleMode);
 		const currentSelector = roleMode
 			? this.#currentQuickRoleSelector
@@ -294,10 +431,109 @@ export class ModelPickerComponent implements Component {
 				? this.#taskSelector
 				: this.#currentSelector;
 		this.#browser.setCurrentSelector(currentSelector);
-		this.#browser.setItems(roleMode ? this.#quickRoleItems : this.#modelItems);
+		this.#browser.setItems(roleMode ? this.#quickRoleItems : this.#scopedModelItems());
 		if (modeChanged && currentSelector) {
 			this.#browser.selectSelector(currentSelector);
 		}
+	}
+
+	#mode(): PickerMode {
+		return this.#taskMode ? "task" : this.#roleMode ? "role" : "session";
+	}
+
+	/** Keep a provider scope selected when its last usable model disappears. */
+	#scopedModelItems(): ModelBrowserItem[] {
+		const source = this.#modelItems;
+		if (this.#scope === ALL_SCOPE) return source;
+		const memo = this.#scopeItems;
+		if (memo?.source === source && memo.scope === this.#scope) return memo.items;
+		const provider = this.#scope.slice(PROVIDER_SCOPE.length);
+		const items = source.filter(item => item.provider === provider);
+		this.#scopeItems = { source, scope: this.#scope, items };
+		return items;
+	}
+
+	/** One scope per provider with models, plus the selected provider if it has lost its models. */
+	#pickerScopes(): TspPickerScope[] {
+		const source = this.#modelItems;
+		const missingScope = this.#scope !== ALL_SCOPE && this.#scopedModelItems().length === 0 ? this.#scope : undefined;
+		if (this.#scopes?.source === source && this.#scopes.missingScope === missingScope) return this.#scopes.value;
+		const counts = new Map<string, number>();
+		for (const item of source) counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
+		if (missingScope) counts.set(missingScope.slice(PROVIDER_SCOPE.length), 0);
+		const value: TspPickerScope[] = [...counts.keys()]
+			.sort((a, b) => a.localeCompare(b))
+			.map(provider => ({
+				id: `${PROVIDER_SCOPE}${provider}`,
+				label: provider,
+				mark: providerMark(provider),
+				count: counts.get(provider),
+			}));
+		this.#scopes = { source, missingScope, value };
+		return value;
+	}
+
+	/**
+	 * Show scope `id` ({@link ALL_SCOPE}, or a provider's; the active provider again goes back to all); the highlight
+	 * stays on its model when the scope lists it, else falls back to the current model.
+	 */
+	#setScope(picked: string): void {
+		const id = picked === this.#scope ? ALL_SCOPE : picked;
+		if (this.#roleMode || id === this.#scope) return;
+		if (id !== ALL_SCOPE && !this.#pickerScopes().some(scope => scope.id === id)) return;
+		const before = this.#browser.pickerSelected;
+		this.#scope = id;
+		this.#syncItemsForQuery(this.#browser.query, true);
+		const target = this.#taskMode ? this.#taskSelector : this.#currentSelector;
+		if (this.#browser.pickerSelected !== before && target) this.#browser.selectSelector(target);
+		this.#tui.requestRender();
+	}
+
+	/** Step through all models, then each provider, wrapping. */
+	#cycleScope(delta: -1 | 1): void {
+		const ids = [ALL_SCOPE, ...this.#pickerScopes().map(scope => scope.id)];
+		const index = ids.indexOf(this.#scope);
+		const next = ids[(index + delta + ids.length) % ids.length];
+		if (next) this.#setScope(next);
+	}
+
+	/** The thinking slider for the highlighted model; session mode only. */
+	#slider(): ThinkingSlider | undefined {
+		const levelFor = this.#thinkingLevelFor;
+		if (!levelFor || this.#mode() !== "session" || this.#browser.pickerSelected === null) return undefined;
+		const model = this.#browser.getSelected()?.model;
+		if (!model) return undefined;
+		const { steps, disabled } = thinkingSteps(model);
+		if (disabled) return { steps, value: ThinkingLevel.Off, disabled };
+		return { steps, value: thinkingStep(model, steps, this.#thinking ?? levelFor(model)) };
+	}
+
+	/** The pending level as picking `model` applies it; undefined when untouched or the model has no effort. */
+	#pendingThinking(model: Model): ConfiguredThinkingLevel | undefined {
+		if (this.#thinking === undefined || this.#mode() !== "session") return undefined;
+		const { steps, disabled } = thinkingSteps(model);
+		return disabled ? undefined : thinkingStep(model, steps, this.#thinking);
+	}
+
+	/** Move the pending level one step along the highlighted model's slider, stopping at its ends. */
+	#stepThinking(delta: -1 | 1): void {
+		const slider = this.#slider();
+		if (!slider || slider.disabled) return;
+		const index = slider.steps.indexOf(slider.value);
+		const next = slider.steps[Math.max(0, Math.min(slider.steps.length - 1, index + delta))];
+		if (next === undefined || next === slider.value) return;
+		this.#thinking = next;
+		this.#tui.requestRender();
+	}
+
+	/** A slider press: `value` must be a step of the highlighted model's live slider. */
+	#setThinking(value: string | undefined): void {
+		const slider = this.#slider();
+		if (!slider || slider.disabled) return;
+		const step = slider.steps.find(level => level === value);
+		if (step === undefined) return;
+		this.#thinking = step;
+		this.#tui.requestRender();
 	}
 
 	handleInput(data: string): void {
@@ -317,6 +553,28 @@ export class ModelPickerComponent implements Component {
 			const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
 			if (canonical !== undefined && this.#taskMatchKeys.has(canonical)) {
 				this.#toggleTaskMode();
+				return;
+			}
+		}
+		if (!this.#roleMode) {
+			if (matchesKey(data, "tab")) {
+				this.#cycleScope(1);
+				return;
+			}
+			if (matchesKey(data, "shift+tab")) {
+				this.#cycleScope(-1);
+				return;
+			}
+		}
+		// ←/→ step the thinking slider; the search keeps ⌥←/→ and ⌃←/→ to
+		// move its caret by words.
+		if (this.#thinkingLevelFor && this.#mode() === "session") {
+			if (matchesKey(data, "left")) {
+				this.#stepThinking(-1);
+				return;
+			}
+			if (matchesKey(data, "right")) {
+				this.#stepThinking(1);
 				return;
 			}
 		}
@@ -343,33 +601,36 @@ export class ModelPickerComponent implements Component {
 		this.#browser.setMaxVisible(Math.max(MIN_VISIBLE, listBudget));
 
 		const inner = Math.max(1, width - 4);
-		const selectionOnly = this.#selectOnly;
-		const status = this.#configError
-			? theme.fg("error", ` ${this.#configError}`)
-			: this.#taskMode
-				? theme.fg("error", ` ${TASK_STATUS_HINT}`)
-				: theme.fg(
-						"muted",
-						` ${selectionOnly ? SELECT_ONLY_STATUS_HINT : this.#roleMode ? QUICK_ROLE_STATUS_HINT : STATUS_HINT}`,
-					);
+		const failure = this.#statusError();
+		let status = failure
+			? theme.fg("error", ` ${failure}`)
+			: theme.fg(this.#taskMode ? "error" : "muted", ` ${statusHint(this.#mode())}`);
+		const slider = this.#slider();
+		if (slider) {
+			status += slider.disabled
+				? theme.fg("dim", t("overlaysModel.modelPicker.status.noThinking"))
+				: `${theme.fg("muted", t("overlaysModel.modelPicker.status.thinking"))}${theme.getThinkingBorderColor(slider.value)(thinkingStepLabel(slider.value))}`;
+		}
 
 		const borderColor: ThemeColor | undefined = this.#taskMode ? "error" : undefined;
-		let footer = footerHint(
-			this.#taskMode ? "task" : this.#roleMode ? "role" : selectionOnly ? "selection" : "session",
-		);
-		if (this.#browser.filterFocused) footer = "Search · Enter confirm · Esc clear";
-		if (this.#hasTaskTarget && !this.#roleMode && !this.#browser.filterFocused) footer += " · Tab target";
+		let footer = this.#browser.filterFocused
+			? t("overlaysModel.modelPicker.footer.search")
+			: this.#browser.pickerSelected
+				? footerHint(this.#mode(), slider !== undefined && !slider.disabled)
+				: t("overlaysModel.modelPicker.footer.noTarget", { close: editorKey("tui.select.cancel") });
+		if (!this.#browser.filterFocused && !this.#roleMode && !this.#browser.pickerSelected) {
+			if (this.#pickerScopes().length > 0)
+				footer += t("overlaysModel.modelPicker.footer.provider", { tab: formatKeyHint("tab") });
+			if (!this.#taskMode) footer += t("overlaysModel.modelPicker.footer.quickRoles");
+		}
 		if (this.#taskModeKey !== undefined && !this.#roleMode && !this.#browser.filterFocused) {
-			footer += ` · ${formatKeyHint(this.#taskModeKey)} ${this.#taskMode ? "session model" : "task model"}`;
+			const target = t(`overlaysModel.modelPicker.target.${this.#taskMode ? "session" : "task"}`);
+			footer += ` · ${formatKeyHint(this.#taskModeKey)} ${target}`;
 		}
 
 		const out: string[] = [];
 		out.push(
-			topBorder(
-				width,
-				this.#taskMode ? "Switch Task Model" : selectionOnly ? "Select Model" : "Switch Model",
-				borderColor,
-			),
+			topBorder(width, t(`overlaysModel.modelPicker.title.${this.#taskMode ? "task" : "session"}`), borderColor),
 		);
 		out.push(row(status, width, borderColor));
 		for (const line of this.#browser.render(inner)) {
@@ -420,13 +681,14 @@ export class ModelPickerComponent implements Component {
 				this.#browser.setQuery("");
 				this.#syncItemsForQuery("", true);
 				return;
-			case "use": {
-				const selected = this.#browser.pickerSelected;
-				if (selected) this.#browser.routePickerItem(selected, true);
-				return;
-			}
 			case "task":
 				if (this.#taskModeKey !== undefined && !this.#roleMode) this.#toggleTaskMode();
+				return;
+			case "scope":
+				if (picked.value !== undefined) this.#setScope(picked.value);
+				return;
+			case "level":
+				this.#setThinking(picked.value);
 				return;
 		}
 	}
@@ -438,12 +700,16 @@ export class ModelPickerComponent implements Component {
 	}
 
 	#describePicker(): NativeNode {
-		const mode = this.#selectOnly ? "selection" : this.#taskMode ? "task" : this.#roleMode ? "role" : "session";
+		const mode = this.#mode();
 		const query = this.#browser.query;
-		const value = this.#browser.value;
 		const view = this.#browser.pickerOrder({
 			providers: false,
-			rest: mode === "role" ? null : query.trim() ? "Matches" : "All",
+			rest:
+				mode === "role"
+					? null
+					: !query.trim() && this.#scope !== ALL_SCOPE
+						? t("overlaysModel.browser.models")
+						: t(`overlaysModel.modelPicker.group.${query.trim() ? "matches" : "all"}`),
 		});
 		const catalogue = this.#browser.pickerItems(this.#roleMode ? this.#quickRoleItems : this.#modelItems);
 		const current =
@@ -452,120 +718,112 @@ export class ModelPickerComponent implements Component {
 				: mode === "task"
 					? this.#taskSelector
 					: this.#currentSelector;
-		const preview = this.#browser.pickerPreview("compact", current);
+		const scopes = mode === "role" ? undefined : this.#pickerScopes();
+		const level = this.#levelProps();
 		const selected = this.#browser.pickerSelected;
 		const cursor = this.#browser.cursor;
-		const memo = `${mode}\0${this.#configError ?? ""}\0${value}\0${cursor}\0${selected ?? ""}\0${this.#browser.filterFocused}`;
+		const state = this.#browser.listState;
+		const failure = this.#statusError();
+		const memo = `${getLocale()}\0${mode}\0${state?.kind ?? ""}\0${state?.text ?? ""}\0${failure ?? ""}\0${this.#browser.value}\0${cursor}\0${selected ?? ""}\0${this.#scope}\0${this.#browser.filterFocused}`;
 		const cached = this.#pickerRoot;
 		if (
 			cached !== undefined &&
 			cached.memo === memo &&
 			cached.catalogue === catalogue &&
 			cached.order === view &&
-			cached.preview === preview
+			cached.scopes === scopes &&
+			cached.level === level
 		) {
 			return cached.node;
 		}
-		const subtitle: TspPickerProps["subtitle"] = this.#configError
-			? [span(this.#configError, "error")]
-			: `${mode === "task" ? TASK_STATUS_HINT : mode === "selection" ? SELECT_ONLY_STATUS_HINT : mode === "role" ? QUICK_ROLE_STATUS_HINT : STATUS_HINT} · ${this.#browser.filterFocused ? "Enter confirm · Esc clear" : `/ search · ↑/↓ rows · PgUp/PgDn page${this.#hasTaskTarget && !this.#roleMode ? " · Tab target" : ""}`}`;
-		const cycleKey = editorKey("app.model.cycleForward") || formatKeyHint("ctrl+p");
-		const node = picker(
-			{
-				title: mode === "task" ? "Switch task model" : mode === "selection" ? "Select model" : "Switch model",
-				subtitle,
-				icon: "cpu",
-				noun: mode === "role" ? "roles" : "models",
-				size: "md",
-				layout: "rows",
-				preview: "below",
-				query: value,
-				cursor,
-				placeholder:
-					mode === "task" || mode === "selection" ? "Search models…" : "Search models, @ for quick roles…",
-				columns: MODEL_PICKER_COLUMNS,
-				...catalogue,
-				order: view.order,
-				...(view.hits ? { hits: view.hits } : {}),
-				selected,
-				...(current ? { current: [current] } : {}),
-				total: this.#browser.baseCount,
-				empty: mode === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available",
-				actions: compact([
-					this.#browser.filterFocused
-						? pickerAction("searchConfirm", "Search", "enter", { primary: true })
-						: pickerAction(
-								"use",
-								mode === "role"
-									? "Apply role"
-									: mode === "task"
-										? "Use for Task subagents"
-										: mode === "selection"
-											? "Select model"
-											: "Use for session",
-								"enter",
-								{ primary: true },
-							),
-					!this.#browser.filterFocused &&
-					this.#taskModeKey !== undefined &&
-					mode !== "role" &&
-					mode !== "selection"
-						? pickerAction("task", "Task model", this.#taskModeKey, { on: mode === "task" })
-						: undefined,
-					!this.#browser.filterFocused && query.length > 0 ? pickerAction("clear", "Clear search") : undefined,
-					{ ...CLOSE_ACTION, label: this.#browser.filterFocused ? "Clear search" : "Close" },
-				]),
-			},
-			preview,
-		);
-		this.#pickerRoot = { memo, catalogue, order: view, preview, node };
+		const node = picker({
+			icon: "cpu",
+			noun: t(`overlaysModel.modelPicker.noun.${mode === "role" ? "roles" : "models"}`),
+			size: "md",
+			anchor: "composer",
+			search: "list",
+			density: "snug",
+			layout: "rows",
+			preview: "none",
+			placeholder: t(`overlaysModel.modelPicker.placeholder.${mode === "task" ? "task" : "session"}`),
+			...(scopes ? { scopes, scope: this.#scope, scopeStyle: "rail" as const } : {}),
+			...this.#browser.pickerRows(catalogue, view, current),
+			level,
+			...(failure ? { subtitle: [span(failure, "error")] } : {}),
+			// No action bar: click/Enter pick, Esc and the head's esc keycap close; the
+			// Task-subagent toggle sits in the head. An open `/` search shows only its
+			// Enter confirm (menu navigation: confirming never picks a row).
+			actions: this.#browser.filterFocused
+				? [pickerAction("searchConfirm", t("overlaysModel.modelPicker.action.search"), "enter", { primary: true })]
+				: this.#taskModeKey !== undefined && mode !== "role"
+					? [
+							pickerAction("task", t("overlaysModel.modelPicker.action.task"), this.#taskModeKey, {
+								on: mode === "task",
+								head: true,
+								icon: "users",
+							}),
+						]
+					: [],
+		});
+		this.#pickerRoot = { memo, catalogue, order: view, scopes, level, node };
 		return node;
+	}
+
+	/** The thinking slider's props for the highlighted model, the same object while its steps and value hold. */
+	#levelProps(): TspPickerLevel | null {
+		const slider = this.#slider();
+		if (!slider) return null;
+		// The rows leave their provider out: the chip names the highlighted one's.
+		const provider = this.#browser.getSelected()?.model.provider ?? "";
+		const key = `${getLocale()}\0${slider.steps.join(",")}\0${slider.value}\0${slider.disabled ?? ""}\0${provider}`;
+		if (this.#level?.key === key) return this.#level.value;
+		const value: TspPickerLevel = {
+			label: t("overlaysModel.modelPicker.level.title"),
+			steps: slider.steps.map(id => ({ id, label: thinkingStepLabel(id) })),
+			value: slider.value,
+			...(provider ? { detail: provider } : {}),
+			icon: "brain",
+			keys: THINKING_KEYS,
+			...(slider.disabled ? { disabled: slider.disabled } : {}),
+		};
+		this.#level = { key, value };
+		return value;
 	}
 
 	/** Root card over the status line, the embedded browser, and the mode's key hints. */
 	#describeCard(): NativeNode {
-		const mode = this.#selectOnly ? "selection" : this.#taskMode ? "task" : this.#roleMode ? "role" : "session";
-		const memo = `${mode}\0${this.#configError ?? ""}\0${this.#taskModeKey ?? ""}`;
+		const mode = this.#mode();
+		const hasTarget = this.#browser.pickerSelected !== null;
+		const failure = this.#statusError();
+		const state = this.#browser.listState;
+		const memo = `${getLocale()}\0${mode}\0${hasTarget}\0${state?.kind ?? ""}\0${state?.text ?? ""}\0${failure ?? ""}\0${this.#taskModeKey ?? ""}`;
 		if (this.#nativeRoot?.memo === memo) return this.#nativeRoot.node;
 
-		const status = this.#configError
-			? span(this.#configError, "error")
-			: this.#taskMode
-				? span(TASK_STATUS_HINT, "error")
-				: span(
-						mode === "selection"
-							? SELECT_ONLY_STATUS_HINT
-							: this.#roleMode
-								? QUICK_ROLE_STATUS_HINT
-								: STATUS_HINT,
-						"muted",
-					);
+		const status = failure ? span(failure, "error") : span(statusHint(mode), this.#taskMode ? "error" : "muted");
 		const hints: (NativeHint | undefined)[] = [
-			actionHint(["tui.select.up", "tui.select.down"], mode === "role" ? "roles" : "models"),
-			{
-				keys: ["enter"],
-				label:
-					mode === "role"
-						? "apply role model"
-						: mode === "task"
-							? "use for Task subagents"
-							: mode === "selection"
-								? "select model"
-								: "use for this session",
-			},
-			{ keys: ["/"], label: "search (@ for quick roles)" },
+			...(hasTarget
+				? [
+						actionHint(
+							["tui.select.up", "tui.select.down"],
+							t(`overlaysModel.modelPicker.noun.${mode === "role" ? "roles" : "models"}`),
+						),
+						{ keys: ["enter"] as const, label: t(`overlaysModel.modelPicker.hint.${mode}`) },
+					]
+				: []),
+			{ keys: ["/"], label: t("overlaysModel.modelPicker.hint.search") },
 		];
-		hints.push(actionHint("tui.select.cancel", "close"));
-		if (this.#hasTaskTarget && !this.#roleMode && mode !== "selection")
-			hints.push(actionHint("tui.select.nextContext", "session/Task target"));
-		if (this.#taskModeKey !== undefined && !this.#roleMode && mode !== "selection") {
-			hints.push({ keys: [this.#taskModeKey], label: this.#taskMode ? "session model" : "task model" });
+		hints.push(actionHint("tui.select.cancel", t("overlaysModel.modelPicker.hint.close")));
+		if (this.#taskModeKey !== undefined && !this.#roleMode) {
+			hints.push({
+				keys: [this.#taskModeKey],
+				label: t(`overlaysModel.modelPicker.target.${this.#taskMode ? "session" : "task"}`),
+			});
 		}
 		// `card` directly: the task-mode tone is a common prop `overlayCard` doesn't take.
 		const node = card(
 			{
 				role: "omp.overlay.model-picker",
-				head: mode === "task" ? "Switch Task Model" : mode === "selection" ? "Select Model" : "Switch Model",
+				head: t(`overlaysModel.modelPicker.title.${this.#taskMode ? "task" : "session"}`),
 				tone: this.#taskMode ? "error" : undefined,
 			},
 			[text([status], { wrap: "word" }), this.#browser, hintsRow(hints)],

@@ -9,14 +9,18 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { bindMeterCredential, type MeterObservation } from "../auth/meter-observation";
+import { resolveCredentialIdentityKey } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
 	type AuthCredentialSnapshotEntry,
+	type CredentialBinding,
 	type CredentialUpsertOptions,
 	type DisabledCredentialSummary,
 	type OAuthCredential,
 	type OAuthRefreshReason,
+	type PausedCredentialSummary,
 	REMOTE_REFRESH_SENTINEL,
 	type RemoteOAuthCredential,
 	type StoredAuthCredential,
@@ -35,6 +39,7 @@ import type {
 	SnapshotEntry,
 	SnapshotResponse,
 	SnapshotStreamEvent,
+	UsageResponse,
 } from "./types";
 
 // Bound both the number of distinct session pins and the size of caller-supplied
@@ -89,7 +94,7 @@ function providerPoolRule(
 }
 
 function isCredentialInAccountPool(
-	entry: Pick<SnapshotEntry, "provider" | "credential" | "identityKey">,
+	entry: Pick<SnapshotEntry, "provider" | "identityKey"> & { credential: { type: AuthCredential["type"] } },
 	accountPool: ReadonlyMap<string, ResolvedProviderPool> | undefined,
 ): boolean {
 	const rule = providerPoolRule(accountPool, entry.provider);
@@ -207,7 +212,7 @@ interface UsageCacheEntry {
 	 * for this cycle"), and the same 15s TTL applies so transient broker
 	 * outages don't turn every ranking pass into a broker retry storm.
 	 */
-	reports: UsageReport[] | null;
+	response: UsageResponse | null;
 	fetchedAt: number;
 }
 
@@ -291,6 +296,8 @@ export interface RemoteAuthCredentialStoreOptions {
 	 * authorization.
 	 */
 	accountPool?: AuthBrokerAccountPool;
+	/** Broker-backed gateway only: keep opaque reset-offer identities in its private usage cache. */
+	includeResetOffers?: true;
 	/** Flush cadence for batched observed-usage reports. Default 10s. */
 	observedUsageFlushMs?: number;
 	/**
@@ -305,6 +312,7 @@ export interface RemoteAuthCredentialStoreOptions {
 
 export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	readonly #client: AuthBrokerClient;
+	readonly #includeResetOffers: boolean;
 	readonly #streamSnapshots: boolean;
 	readonly #onSnapshot?: (snapshot: SnapshotResponse, generation: number) => void;
 	readonly #accountPool?: ReadonlyMap<string, ResolvedProviderPool>;
@@ -339,7 +347,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#cacheCharacters = 0;
 	/** `undefined` is the aggregate scope; provider scopes never stand in for it. */
 	#usageCache = new Map<Provider | undefined, UsageCacheEntry>();
-	#usageInflight = new Map<Provider | undefined, Promise<UsageReport[] | null>>();
+	#usageInflight = new Map<Provider | undefined, Promise<UsageResponse | null>>();
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	/** Exact deleted rows suppressed until their old deadline, including snapshots racing the DELETE acknowledgement. */
 	#deletedCredentialBlocks: Map<string, CredentialBlockSnapshot> = new Map();
@@ -350,7 +358,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#brokerUsageProviderByCredentialId = new Map<number, Provider>();
 	#brokerUsageAccountCounts = new Map<Provider, number>();
 	/** Per-snapshot lookup of oauth credentials by provider; rebuilt when `#snapshot` is replaced. */
-	#usageFilterLookup?: { snapshot: SnapshotResponse; byProvider: Map<Provider, OAuthCredential[]> };
+	#usageFilterLookup?: {
+		snapshot: SnapshotResponse;
+		byProvider: Map<Provider, OAuthCredential[]>;
+		visibleRowsById: Map<number, SnapshotResponse["credentials"][number]>;
+	};
 	/** Memoized `#filterUsageReports` output, keyed on (input identity, lookup identity). */
 	#usageFilterResult?: { input: UsageReport[]; byProvider: Map<Provider, OAuthCredential[]>; output: UsageReport[] };
 	#closed = false;
@@ -376,6 +388,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	constructor(opts: RemoteAuthCredentialStoreOptions) {
 		this.#client = opts.client;
+		this.#includeResetOffers = opts.includeResetOffers === true;
 		this.#streamSnapshots = opts.streamSnapshots ?? true;
 		this.#observedUsageFlushMs = opts.observedUsageFlushMs ?? 10_000;
 		this.#backgroundIdleMs = opts.backgroundIdleMs ?? BACKGROUND_IDLE_MS;
@@ -752,9 +765,45 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/** Broker-backed disabled tombstones; empty against brokers predating the endpoint. */
-	listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
+	async listDisabledCredentials(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		this.#noteActivity();
-		return this.#client.listDisabledCredentials(provider, signal);
+		const rows = await this.#client.listDisabledCredentials(provider, signal);
+		if (!this.#accountPool) return rows;
+		return rows.filter(row =>
+			isCredentialInAccountPool(
+				{
+					provider: row.provider,
+					identityKey:
+						row.identityKey !== undefined
+							? row.identityKey
+							: resolveCredentialIdentityKey(row.provider, {
+									type: "oauth",
+									access: "",
+									refresh: "",
+									expires: 0,
+									accountId: row.accountId,
+									email: row.email,
+									orgId: row.orgId,
+								}),
+					credential: { type: row.type },
+				},
+				this.#accountPool,
+			),
+		);
+	}
+
+	async listPausedCredentials(provider?: string, signal?: AbortSignal): Promise<PausedCredentialSummary[]> {
+		const rows = await this.#client.listPausedCredentials(provider, signal);
+		return rows.filter(row =>
+			isCredentialInAccountPool(
+				{
+					provider: row.provider,
+					identityKey: row.identityKey,
+					credential: { type: row.type },
+				},
+				this.#accountPool,
+			),
+		);
 	}
 
 	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {
@@ -1293,7 +1342,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		// connection's cooldown. Keep the flight too: its completion will queue
 		// one current-generation successor instead of overlapping broker calls.
 		for (const [provider, cached] of this.#usageCache) {
-			if (cached.reports !== null) this.#usageCache.delete(provider);
+			if (cached.response !== null) this.#usageCache.delete(provider);
 		}
 		this.#usageCacheEpoch += 1;
 	}
@@ -1368,12 +1417,66 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	 * to the broker's `/v1/usage` endpoint. Shared per-credential caches and
 	 * cooldowns keep separate clients from multiplying provider probes.
 	 */
-	async fetchUsageReports(signal?: AbortSignal, provider?: Provider): Promise<UsageReport[] | null> {
+	async fetchUsageReports(
+		signal?: AbortSignal,
+		provider?: Provider,
+		onMeterObservations?: (observations: MeterObservation[]) => void,
+	): Promise<UsageReport[] | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
-		if (!reports) return null;
-		const visible = this.#filterUsageReports(this.#applyUsageOverlays(reports));
+		const response = await raceSignal(
+			this.#loadUsageReports(provider, onMeterObservations !== undefined),
+			signal,
+			"auth-broker request aborted",
+		);
+		if (!response) return null;
+		if (onMeterObservations && response.meterObservations) {
+			onMeterObservations(
+				response.meterObservations.filter(
+					({ binding, source, report }) =>
+						source === "report" &&
+						(provider === undefined || binding.provider === provider) &&
+						report?.provider === binding.provider &&
+						this.#hasVisibleMeterBinding(binding),
+				),
+			);
+		}
+		const visible = this.#filterUsageReports(this.#applyUsageOverlays(response.reports));
 		return provider === undefined ? visible : visible.filter(report => report.provider === provider);
+	}
+
+	async observeMeterHeaders(
+		binding: CredentialBinding,
+		headers: Record<string, string>,
+		responseStatus: number,
+		capturedAt = Date.now(),
+	): Promise<MeterObservation | undefined> {
+		this.#noteActivity();
+		if (!this.#hasVisibleMeterBinding(binding)) return { binding, source: "headers", at: capturedAt };
+		const observation = await this.#client.observeMeterHeaders(binding, headers, responseStatus, capturedAt);
+		if (!observation) return undefined;
+		if (
+			observation.source !== "headers" ||
+			observation.binding.provider !== binding.provider ||
+			observation.binding.credentialId !== binding.credentialId ||
+			observation.binding.fingerprint !== binding.fingerprint ||
+			(observation.report && observation.report.provider !== binding.provider) ||
+			!this.#hasVisibleMeterBinding(binding)
+		) {
+			return { binding, source: "headers", at: capturedAt };
+		}
+		return observation;
+	}
+
+	#hasVisibleMeterBinding(binding: CredentialBinding): boolean {
+		const entry = this.#snapshot.credentials.find(row => row.id === binding.credentialId);
+		if (!entry || entry.provider !== binding.provider) return false;
+		const current = bindMeterCredential({
+			id: entry.id,
+			provider: entry.provider,
+			credential: entry.credential as AuthCredential,
+			disabledCause: null,
+		});
+		return current?.fingerprint === binding.fingerprint;
 	}
 
 	/**
@@ -1389,11 +1492,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		provider: Provider,
 		credential: OAuthCredential,
 		signal?: AbortSignal,
+		options?: { gatewayPool: true },
 	): Promise<UsageReport | null> {
 		this.#noteActivity();
-		const reports = await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted");
+		const reports = (await raceSignal(this.#loadUsageReports(provider), signal, "auth-broker request aborted"))
+			?.reports;
 		const visibleReports = reports ? this.#filterUsageReports(reports) : null;
 		const matched = visibleReports ? matchUsageReport(visibleReports, provider, credential) : null;
+		// A sole unattributed report or a locally overlaid clock is not evidence
+		// for a gateway seat. Preserve the looser display/native-session behavior.
+		if (options?.gatewayPool) return matched && usageReportMatchesCredential(matched, credential) ? matched : null;
 		const overlay = this.#getActiveUsageOverlay(provider, credential);
 		if (matched && overlay) return mergeUsageReports(matched, overlay);
 		return overlay ?? matched;
@@ -1412,24 +1520,32 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		let lookup = this.#usageFilterLookup;
 		if (!lookup || lookup.snapshot !== this.#snapshot) {
 			const byProvider = new Map<Provider, OAuthCredential[]>();
+			const visibleRowsById = new Map<number, SnapshotResponse["credentials"][number]>();
 			for (const entry of this.#snapshot.credentials) {
+				if (!isCredentialInAccountPool(entry, accountPool)) continue;
+				if (entry.provider === "nanogpt" && entry.credential.type === "api_key") {
+					visibleRowsById.set(entry.id, entry);
+				}
 				if (entry.credential.type !== "oauth") continue;
 				const list = byProvider.get(entry.provider);
 				if (list) list.push(entry.credential);
 				else byProvider.set(entry.provider, [entry.credential]);
 			}
-			lookup = { snapshot: this.#snapshot, byProvider };
+			lookup = { snapshot: this.#snapshot, byProvider, visibleRowsById };
 			this.#usageFilterLookup = lookup;
 		}
 		const memo = this.#usageFilterResult;
 		if (memo && memo.input === reports && memo.byProvider === lookup.byProvider) return memo.output;
 		const byProvider = lookup.byProvider;
+		const visibleRowsById = lookup.visibleRowsById;
 		const output = reports.filter(report => {
-			// Unrestricted for this provider: every report stays. Otherwise a
-			// report must belong to a visible OAuth credential, so reports from
-			// hidden accounts or API keys fail closed.
+			// Restricted pools require affirmative attribution to a visible row.
 			const rule = providerPoolRule(accountPool, report.provider);
 			if (!rule || (rule.accounts === undefined && rule.apiKeys)) return true;
+			if (report.provider === "nanogpt") {
+				const id = report.metadata?.credentialId;
+				return typeof id === "number" && visibleRowsById.has(id);
+			}
 			const credentials = byProvider.get(report.provider);
 			if (!credentials) return false;
 			return credentials.some(credential => usageReportMatchesCredential(report, credential));
@@ -1510,9 +1626,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return maximum;
 	}
 
-	#loadUsageReports(provider?: Provider): Promise<UsageReport[] | null> {
+	#loadUsageReports(provider?: Provider, includeMeter = false): Promise<UsageResponse | null> {
 		// An existing aggregate result covers a provider lookup too. The reverse
 		// is not true: a partial cache must never hide other providers from /usage.
+		// A routing-only cache hit or flight is still sufficient for routing:
+		// never issue another broker read just to fill a missing sidecar.
 		const now = Date.now();
 		let cached = this.#usageCache.get(provider);
 		if (cached && now - cached.fetchedAt >= USAGE_CACHE_TTL_MS) cached = undefined;
@@ -1522,33 +1640,40 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			aggregate &&
 			now - aggregate.fetchedAt < USAGE_CACHE_TTL_MS &&
 			(!cached ||
-				(aggregate.reports !== null && (cached.reports === null || aggregate.fetchedAt >= cached.fetchedAt)))
+				(aggregate.response !== null && (cached.response === null || aggregate.fetchedAt >= cached.fetchedAt)))
 		) {
 			cached = aggregate;
 		}
-		if (cached) return Promise.resolve(cached.reports);
+		if (cached) return Promise.resolve(cached.response);
 		const existing = this.#usageInflight.get(provider) ?? this.#usageInflight.get(undefined);
 		if (existing) return existing;
 		const epoch = this.#usageCacheEpoch;
 		const inflight = this.#client
-			.fetchUsage({ provider, maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider) })
+			.fetchUsage({
+				provider,
+				maxAccountsPerProvider: this.#maxBrokerUsageAccounts(provider),
+				...(includeMeter && { includeMeter }),
+				...(this.#includeResetOffers && { includeResetOffers: true }),
+			})
 			.then(body => {
 				if (epoch !== this.#usageCacheEpoch) {
 					if (this.#usageInflight.get(provider) === inflight) this.#usageInflight.delete(provider);
-					return this.#loadUsageReports(provider);
+					return this.#loadUsageReports(provider, includeMeter);
 				}
 				// Older brokers ignore the query and still return an aggregate.
 				// Keep it scoped locally; a scoped response is never an aggregate cache.
-				const reports =
-					provider === undefined ? body.reports : body.reports.filter(report => report.provider === provider);
-				this.#usageCache.set(provider, { reports, fetchedAt: Date.now() });
-				return reports;
+				const response =
+					provider === undefined
+						? body
+						: { ...body, reports: body.reports.filter(report => report.provider === provider) };
+				this.#usageCache.set(provider, { response, fetchedAt: Date.now() });
+				return response;
 			})
 			.catch(error => {
 				logger.warn("auth-broker usage fetch failed", { error: String(error) });
 				// Documented 15s TTL fallback, isolated to the requested scope.
 				// Invalidation preserves this cooldown, as it does for aggregate polls.
-				this.#usageCache.set(provider, { reports: null, fetchedAt: Date.now() });
+				this.#usageCache.set(provider, { response: null, fetchedAt: Date.now() });
 				return null;
 			})
 			.finally(() => {

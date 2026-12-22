@@ -34,6 +34,7 @@ class ComposerSceneController implements SetupSceneController {
 			value: choice.value,
 			label: `${index + 1}  ${choice.label}`,
 			description: choice.description,
+			provenance: choice.provenance,
 		}));
 		const configuredShape = host.ctx.composerShape ?? "band";
 		const initialShape = this.#shapes.includes(configuredShape) ? configuredShape : "band";

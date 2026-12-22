@@ -5,7 +5,8 @@ import { getPromptAsset } from "../prompts/catalog";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "./builtin-names";
 import { editDistance } from "../utils/edit-distance";
 import type { Tool, ToolSession } from "./index";
-import { cfgToolsIntentTracing } from "./settings";
+import { intentTracingActive } from "./settings";
+import type { ToolUnavailableReason } from "./tool-availability";
 import { toolSummary } from "./xdev";
 
 export type ToolCatalogSession = Pick<
@@ -37,6 +38,59 @@ export function listEnabledTools(session: ToolCatalogSession): Tool[] {
 			? enabled.has(tool.name)
 			: session.isToolActive?.(tool.name) === true || session.xdev?.mountedNames.has(tool.name) === true,
 	);
+}
+
+/** Allowlisted, path-free metadata captured when the session adopts a tool. */
+export interface ToolInventoryRegistration {
+	origin: "builtin" | "mcp" | "extension" | "sdk" | "registered";
+	wireName?: "apply_patch";
+	pending?: boolean;
+	settingsManaged?: boolean;
+}
+
+export interface ToolCatalogEntry extends ToolInventoryRegistration {
+	name: string;
+	route?: "direct" | "xd" | "eval" | "device-write";
+	unavailableReason?: ToolUnavailableReason;
+	registered: boolean;
+}
+
+interface InventoryState {
+	mountedNames: ReadonlySet<string>;
+	evalNames: ReadonlySet<string>;
+	deviceOnlyWrite: boolean;
+	registration(tool: Tool): ToolInventoryRegistration | undefined;
+	unavailableReasons: ReadonlyMap<string, ToolUnavailableReason>;
+}
+
+const INVENTORY_BUILTINS = [...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES];
+
+/** The current session's inventory, including known tools that were not installed or enabled. */
+export function listToolInventory(session: ToolCatalogSession, state: InventoryState): ToolCatalogEntry[] {
+	const registry = session.toolRegistry ?? session.xdev?.tools;
+	const enabled = new Set(listEnabledTools(session).map(tool => tool.name));
+	const names = new Set([...INVENTORY_BUILTINS, ...(registry?.keys() ?? [])]);
+	return Array.from(names, name => {
+		const tool = registry?.get(name);
+		const registration = tool && state.registration(tool);
+		const origin = registration?.origin ?? (tool ? "registered" : "builtin");
+		let route: ToolCatalogEntry["route"];
+		if (!registration?.pending && enabled.has(name)) {
+			if (state.evalNames.has(name)) route = "eval";
+			else if (state.mountedNames.has(name)) route = "xd";
+			else if (name === "write" && origin === "builtin" && state.deviceOnlyWrite) route = "device-write";
+			else route = "direct";
+		}
+		return {
+			...registration,
+			name,
+			origin,
+			unavailableReason:
+				!route && !registration?.pending && origin === "builtin" ? state.unavailableReasons.get(name) : undefined,
+			route,
+			registered: tool !== undefined,
+		};
+	});
 }
 
 export function toolCatalogListing(session: ToolCatalogSession): string {
@@ -82,8 +136,9 @@ export function toolCatalogDocs(
 	// Only top-level tools get harness intent injection. Mounted/Code Mode tools
 	// retain their own schema, exactly as their existing dispatch paths expect.
 	const wireTool = session.isToolActive?.(name)
-		? (normalizeTools([tool], { injectIntent: cfgToolsIntentTracing.get(session.settings) })?.[0] ?? tool)
+		? (normalizeTools([tool], { injectIntent: intentTracingActive(session.settings) })?.[0] ?? tool)
 		: tool;
+	const examples = wireTool.examples ?? tool.examples;
 	const approval = tool.approval;
 	const approvalDescription =
 		typeof approval === "function"
@@ -113,9 +168,7 @@ export function toolCatalogDocs(
 			: []),
 		"",
 		"## Examples",
-		...(tool.examples?.length
-			? ["```json", JSON.stringify(tool.examples, null, 2), "```"]
-			: ["No examples declared."]),
+		...(examples?.length ? ["```json", JSON.stringify(examples, null, 2), "```"] : ["No examples declared."]),
 		"",
 		"## Restrictions",
 		`Load mode: ${tool.loadMode ?? "essential"}.`,

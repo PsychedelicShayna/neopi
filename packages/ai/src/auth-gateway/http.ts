@@ -10,6 +10,7 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getInstallId } from "@oh-my-pi/pi-utils";
 import type { Api, Model, ServiceTier } from "../types";
 import type { ClientUsageIdentity } from "../usage";
+import type { AuthGatewayPriceDisposition } from "./clients";
 
 const JSON_HEADERS = {
 	"Content-Type": "application/json",
@@ -27,6 +28,27 @@ const NO_STORE_JSON_HEADERS = {
 	"Content-Type": "application/json; charset=utf-8",
 	"Cache-Control": "no-store",
 } as const;
+
+export function privateJson(status: number, body: unknown): Response {
+	return json(status, body, NO_STORE_JSON_HEADERS);
+}
+
+/** Also applied to gateway refusals, which have no provider-format success headers. */
+export function setGatewayActivityHeaders(
+	headers: Headers,
+	requestId: string,
+	priceDisposition: AuthGatewayPriceDisposition,
+	billedUsd: number | null,
+): void {
+	headers.set("x-request-id", requestId);
+	headers.set("request-id", requestId);
+	headers.set("x-neopi-price-disposition", priceDisposition);
+	const cost = headers.get("x-litellm-response-cost");
+	if (cost === null) return;
+	if (billedUsd !== null) headers.set("x-litellm-response-cost", billedUsd.toString());
+	// Without a catalog price a zero is invented; a nonzero provider-reported cost is real.
+	else if (priceDisposition === "unknown" && Number(cost) === 0) headers.delete("x-litellm-response-cost");
+}
 
 /** Error body of the media routes (embeddings, images, rerank, speech, transcriptions, video): `{ error: { code, type, message } }`. */
 export function codedErrorResponse(status: number, type: string, message: string): Response {
@@ -164,9 +186,9 @@ export function isAuthorized(req: Request, tokens: ReadonlySet<string>): boolean
 }
 
 /**
- * Allow-list of inbound request headers that the gateway captures and forwards
- * to the underlying parsers (which decide whether to surface them to the
- * provider). Case-insensitive; `x-stainless-` is a prefix match.
+ * Allow-list of inbound request headers that the gateway forwards to the
+ * provider for gateway-token requests (`applyCallerTrust`; scoped clients'
+ * are dropped). Case-insensitive; `x-stainless-` is a prefix match.
  */
 const PASSTHROUGH_HEADER_NAMES: Record<string, true> = {
 	"anthropic-beta": true,
@@ -193,8 +215,8 @@ const PASSTHROUGH_HEADER_NAMES: Record<string, true> = {
 
 /**
  * Extract allow-listed passthrough headers from an inbound request. Keys are
- * lowercased; empty values are dropped. Called once per request in
- * `handleFormatEndpoint`; parsers then read `options.headers`.
+ * lowercased; empty values are dropped. Used by `applyCallerTrust` and by the
+ * Anthropic parser, whose stream encoder reads the caller's `anthropic-beta`.
  */
 export function captureRequestHeaders(headers: Headers): Record<string, string> {
 	const out: Record<string, string> = {};
@@ -309,7 +331,7 @@ const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Headers":
 		"authorization, content-type, anthropic-version, anthropic-beta, anthropic-user-profile-id, openai-organization, openai-project, x-stainless-*, x-api-key, x-neopi-credential-id",
 	"Access-Control-Expose-Headers":
-		"x-request-id, request-id, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
+		"x-request-id, request-id, x-neopi-price-disposition, x-litellm-model-id, x-litellm-model-api-base, x-litellm-response-cost, x-litellm-response-duration-ms, openai-processing-ms",
 	"Access-Control-Max-Age": "86400",
 };
 

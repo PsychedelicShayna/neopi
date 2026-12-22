@@ -11,6 +11,43 @@ import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme"
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 describe("renderUsageReports content", () => {
+	it("shows the reported image ceiling alongside the current count and reset", () => {
+		const now = Date.now();
+		const output = stripVTControlCharacters(
+			renderUsageReports(
+				[
+					{
+						provider: "nanogpt",
+						fetchedAt: now,
+						limits: [],
+						metadata: { subscriptionActive: false },
+					},
+					{
+						provider: "nanogpt",
+						fetchedAt: now,
+						limits: [
+							{
+								id: "daily-images",
+								label: "Daily Images",
+								scope: { provider: "nanogpt", windowId: "1d" },
+								amount: { used: 2, limit: 10, unit: "images" },
+								status: "ok",
+								window: { id: "1d", label: "Daily", resetsAt: now + 3_600_000 },
+							},
+						],
+					},
+				],
+				theme,
+				now,
+				100,
+			),
+		);
+		expect(output).toContain("2 / 10 images");
+		expect(output).toContain("account 2: 2 / 10 images");
+		expect(output).toContain("account 1: Subscription inactive");
+		expect(output).toContain("resets");
+	});
+
 	beforeAll(async () => {
 		const darkTheme = await getThemeByName("dark");
 		if (!darkTheme) throw new Error("Expected dark theme");

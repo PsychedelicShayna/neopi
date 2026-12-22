@@ -4,8 +4,9 @@ import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { discoverAdvisorConfigs, type DiscoveredAdvisors } from "./config";
 import { configCandidatePaths } from "./watchdog";
 
-const ROSTER_FILES = ["WATCHDOG.yml", "WATCHDOG.yaml"];
+const ROSTER_FILES = ["WATCHDOG.toml", "WATCHDOG.yml", "WATCHDOG.yaml"];
 const RELOAD_DELAY_MS = 100;
+const RENAME_PROBE_DELAY_MS = 50;
 
 /** Watch candidate directories so creation, deletion and atomic replacement all trigger discovery. */
 export function watchAdvisorConfigs(
@@ -44,8 +45,24 @@ export function watchAdvisorConfigs(
 	};
 	candidatesChanged();
 	let timer: NodeJS.Timeout | undefined;
+	let renameProbeTimer: NodeJS.Timeout | undefined;
 	let revision = 0;
 	let disposed = false;
+
+	// Untracked renames (build output, checkouts) arrive in bursts; one deferred
+	// signature probe covers the whole burst instead of statting every candidate per event.
+	const probeRenames = (): void => {
+		clearTimeout(renameProbeTimer);
+		renameProbeTimer = undefined;
+		if (disposed || !candidatesChanged()) return;
+		refresh();
+		schedule();
+	};
+	const scheduleRenameProbe = (): void => {
+		if (renameProbeTimer) return;
+		renameProbeTimer = setTimeout(probeRenames, RENAME_PROBE_DELAY_MS);
+		renameProbeTimer.unref();
+	};
 
 	const schedule = (): void => {
 		revision++;
@@ -56,6 +73,10 @@ export function watchAdvisorConfigs(
 			void discoverAdvisorConfigs(cwd, agentDir, getSessionDir?.())
 				.then(discovered => {
 					if (disposed || requested !== revision || discovered.unsafeToReconcile) return;
+					// A pending rename may be an atomic replacement this discovery predates:
+					// probe it now, and let the rediscovery it schedules apply instead.
+					if (renameProbeTimer) probeRenames();
+					if (requested !== revision) return;
 					apply(discovered);
 				})
 				.catch(error => logger.warn("Failed to reload advisor roster", { error: String(error) }));
@@ -77,8 +98,11 @@ export function watchAdvisorConfigs(
 						const watcher = fs.watch(directory, { persistent: false }, (_event, name) => {
 							if (disposed) return;
 							const tracked = name && filenames.get(directory)?.has(String(name));
-							if (!tracked && (_event !== "rename" || !candidatesChanged())) return;
-							if (tracked) candidatesChanged();
+							if (!tracked) {
+								if (_event === "rename") scheduleRenameProbe();
+								return;
+							}
+							candidatesChanged();
 							refresh();
 							schedule();
 						});
@@ -121,6 +145,7 @@ export function watchAdvisorConfigs(
 		disposed = true;
 		revision++;
 		if (timer) clearTimeout(timer);
+		clearTimeout(renameProbeTimer);
 		for (const watcher of watchers.values()) watcher.close();
 		watchers.clear();
 	};

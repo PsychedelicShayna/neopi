@@ -49,7 +49,11 @@ function toolCall(name: string, args: Record<string, unknown>): ToolCall {
 	return { type: "toolCall", id: `call-${name}-${Bun.nanoseconds()}`, name, arguments: args };
 }
 
-/** Roots answer plain text; subagents optionally spawn one nested `Research`, then yield. */
+/**
+ * Roots answer plain text; subagents optionally spawn one nested `Research`, then yield. Spawns carry a
+ * permissive `outputSchema: {}`: under the schema-only yield contract only schema-bound children get
+ * the `yield` tool this scripted model uses to tell a subagent from a root.
+ */
 function reply(context: Context): AssistantMessage {
 	const yieldTool = (context.tools ?? []).find(tool => tool.name === "yield");
 	const message = createAssistantMessage(yieldTool ? "" : "ack");
@@ -65,7 +69,7 @@ function reply(context: Context): AssistantMessage {
 	const keySchema = (yieldTool.parameters as { properties?: { key?: { enum?: number[] } } }).properties?.key;
 	message.content = [
 		assignment.includes(NEST) && !spawned
-			? toolCall("task", { name: "Research", agent: "task", task: "LEAF work" })
+			? toolCall("task", { name: "Research", agent: "task", task: "LEAF work", outputSchema: {} })
 			: toolCall(
 					"yield",
 					keySchema?.enum ? { key: keySchema.enum[0], data: { report: "pooled" } } : { data: { report: "done" } },
@@ -213,7 +217,7 @@ describe("two simultaneous top-level roots (issue #121)", () => {
 	async function spawn(root: Root, task: string): Promise<string> {
 		const result = await root.session
 			.getToolByName("task")!
-			.execute(`call-${Bun.nanoseconds()}`, { name: "Research", agent: "task", task });
+			.execute(`call-${Bun.nanoseconds()}`, { name: "Research", agent: "task", task, outputSchema: {} });
 		const jobId = (result.details as { async?: { jobId?: string } } | undefined)?.async?.jobId;
 		if (!jobId) throw new Error(`task did not start async: ${JSON.stringify(result.content)}`);
 		return jobId;
@@ -757,6 +761,66 @@ describe("two simultaneous top-level roots (issue #121)", () => {
 		await a.session.asyncJobManager!.waitForAll();
 		for (let i = 0; i < 200 && registry.get("DeckA.Late-2"); i++) await Bun.sleep(10);
 		expect(registry.get("DeckA.Late-2")).toBeUndefined();
+	}, 60000);
+
+	/** Hold child construction after its ref registers (running, no session) until `release`. */
+	async function holdConstruction(root: Root): Promise<{ jobId: string; agentId: string; release: () => void }> {
+		const entered = Promise.withResolvers<void>();
+		const gateOpen = Promise.withResolvers<void>();
+		const original = modelRegistry.refreshRuntimeProviders.bind(modelRegistry);
+		modelRegistry.refreshRuntimeProviders = async strategy => {
+			entered.resolve();
+			await gateOpen.promise;
+			return original(strategy);
+		};
+		const jobId = await spawn(root, `${HOLD}never`);
+		await entered.promise;
+		const agentId = root.session.asyncJobManager!.getJob(jobId)!.agentId ?? jobId;
+		expect(AgentRegistry.global().get(agentId)).toMatchObject({ status: "running", session: null });
+		return {
+			jobId,
+			agentId,
+			release: () => {
+				modelRegistry.refreshRuntimeProviders = original;
+				gateOpen.resolve();
+			},
+		};
+	}
+
+	it("cancelRootWork stays unsettled while a cancelled child is still constructing (#1076)", async () => {
+		const a = await createRoot("DeckA");
+		const held = await holdConstruction(a);
+		try {
+			expect(await a.session.cancelRootWork({ timeoutMs: 100 })).toEqual({
+				settled: false,
+				pendingJobIds: [held.jobId],
+			});
+			expect(AgentRegistry.global().get(held.agentId)).toBeDefined();
+		} finally {
+			held.release();
+		}
+		await a.session.asyncJobManager!.getJob(held.jobId)!.promise;
+		expect(AgentRegistry.global().get(held.agentId)).toBeUndefined();
+	}, 60000);
+
+	it("cancelRootWork settles only after a cancelled construction unregisters its ref (#1076)", async () => {
+		const a = await createRoot("DeckA");
+		const held = await holdConstruction(a);
+		const manager = a.session.asyncJobManager!;
+		const cancelled = Promise.withResolvers<void>();
+		const unsubscribe = manager.subscribe(event => {
+			if (event.type === "cancelled" && event.job.id === held.jobId) cancelled.resolve();
+		});
+		const cancellation = a.session.cancelRootWork({ timeoutMs: 5_000 });
+		await cancelled.promise;
+		unsubscribe();
+		held.release();
+		expect(await cancellation).toEqual({ settled: true, pendingJobIds: [] });
+		expect(
+			AgentRegistry.global()
+				.list()
+				.filter(ref => ref.id.startsWith("DeckA.")),
+		).toEqual([]);
 	}, 60000);
 
 	it("7: drains and disposes both roots without leaking processes, jobs, refs, or overwriting artifacts", async () => {

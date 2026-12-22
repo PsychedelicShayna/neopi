@@ -283,7 +283,7 @@ describe("runSubprocess soft request budget", () => {
 		registerRunning(id, handle.session);
 		const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
 
-		const result = await runSubprocess({ ...baseOptions(id), sessionFile: parentSessionFile });
+		const result = await runSubprocess({ ...baseOptions(id), sessionFile: parentSessionFile, outputSchema: {} });
 
 		// The budget stop aborted the free-running turn exactly once before the
 		// wrap-up reminder; the second abort (after the terminal yield) is the
@@ -352,8 +352,9 @@ describe("runSubprocess soft request budget", () => {
 			}
 		});
 		const advisorActive = vi.spyOn(handle.session, "isAdvisorActive");
+		const sessionFile = path.join(tempDir.path(), `${id}.jsonl`);
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		registerRunning(id, handle.session, sessionFile);
 
 		const result = await runSubprocess({
 			...baseOptions(id, eventBus),
@@ -396,7 +397,7 @@ describe("runSubprocess soft request budget", () => {
 
 		await AgentLifecycleManager.global().park(id);
 		expect(AgentRegistry.global().get(id)?.status).toBe("parked");
-		const parked = await SessionManager.open(`${tempDir.path()}/${id}.jsonl`);
+		const parked = await SessionManager.open(sessionFile);
 		parked.appendMessage({
 			role: "user",
 			content: "inventory the api surface",
@@ -417,6 +418,7 @@ describe("runSubprocess soft request budget", () => {
 
 	it("fails an irc wake when the parked transcript has no message history", async () => {
 		const id = "BlankScout";
+		const sessionFile = path.join(tempDir.path(), `${id}.jsonl`);
 		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
 			if (promptIndex !== 1) return;
 			// Never yields: budget 2 → stop at 3, grace exhausted at 8.
@@ -427,12 +429,17 @@ describe("runSubprocess soft request budget", () => {
 			}
 		});
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
+		registerRunning(id, handle.session, sessionFile);
 
 		const result = await runSubprocess(baseOptions(id));
 		expect(result.aborted).toBe(true);
 		await AgentLifecycleManager.global().park(id);
 		expect(AgentRegistry.global().get(id)?.status).toBe("parked");
+		// Persist a truncated transcript, not a missing transcript.
+		const parked = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+		parked.appendSessionInit({ systemPrompt: ["test"], task: "inventory the api surface", tools: ["read"] });
+		await parked.ensureOnDisk();
+		await parked.close();
 
 		const receipt = await new IrcBus().send({ from: "Main", to: id, body: "resume your inventory" });
 		expect(receipt.outcome).toBe("failed");
@@ -702,6 +709,7 @@ describe("runSubprocess soft request budget", () => {
 		attachIrcWakeTurnMonitor(handle.session, {
 			id,
 			agent: baseAgent,
+			outputSchema: {},
 			softRequestBudget: 2,
 			softRequestBudgetNotice: true,
 			eventBus,

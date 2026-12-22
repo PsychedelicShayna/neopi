@@ -4,13 +4,16 @@ import * as path from "node:path";
 // addon (file-lock), and key-hint formatting runs on addon-free CLI paths
 // (`omp --version`, help) through cli/command-help.ts.
 import { getActiveProfile, getAgentDir, getProfileRootDir } from "@oh-my-pi/pi-utils/dirs";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { parseSettingsToml, patchSettingsToml, tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
 import { JSONC, YAML } from "bun";
 import { formatKeyHints } from "./key-hint-format";
 import {
+	type BindingKey,
 	canonicalKeyId,
+	isKeySequence,
 	type Keybinding,
 	type KeybindingDefinitions,
 	type KeybindingsConfig,
@@ -26,8 +29,8 @@ import {
  */
 interface AppKeybindings {
 	"app.interrupt": true;
-	"app.clear": true;
-	"app.exit": true;
+	"app.navigation.dismiss": true;
+	"app.agent.menu": true;
 	"app.suspend": true;
 	"app.display.reset": true;
 	"app.thinking.cycle": true;
@@ -36,9 +39,12 @@ interface AppKeybindings {
 	"app.model.cycleBackward": true;
 	"app.model.select": true;
 	"app.model.selectTemporary": true;
+	"app.settings.open": true;
 	"app.tools.expand": true;
 	"app.tools.toggleVisibility": true;
 	"app.ask.hide": true;
+	"app.chain.skipStep": true;
+	"app.ask.cancel": true;
 	"app.ask.note": true;
 	"app.approval.approve": true;
 	"app.editor.external": true;
@@ -56,6 +62,8 @@ interface AppKeybindings {
 	"app.clipboard.copyPrompt": true;
 	"app.agents.hub": true;
 	"app.irc.viewer": true;
+	"app.irc.traffic": true;
+	"app.irc.quickReply": true;
 	"app.session.new": true;
 	"app.session.tree": true;
 	"app.session.fork": true;
@@ -75,6 +83,7 @@ interface AppKeybindings {
 	"app.navigation.back": true;
 	"app.navigation.forward": true;
 	"app.links.hint": true;
+	"app.transcript.copyMode": true;
 	"app.stt.toggle": true;
 	"app.dictation.toggle": true;
 	"app.live.toggle": true;
@@ -107,16 +116,16 @@ export function getDefaultPasteImageKeys(platform: NodeJS.Platform = process.pla
 export const KEYBINDINGS = {
 	...TUI_KEYBINDINGS,
 	"app.interrupt": {
-		defaultKeys: "escape",
-		description: "Interrupt current operation",
-	},
-	"app.clear": {
 		defaultKeys: "ctrl+c",
-		description: "Clear screen or cancel",
+		description: "Cancel active work",
 	},
-	"app.exit": {
+	"app.navigation.dismiss": {
+		defaultKeys: "escape",
+		description: "Leave the current view",
+	},
+	"app.agent.menu": {
 		defaultKeys: "ctrl+d",
-		description: "Exit application",
+		description: "Open the agent menu from the main composer (force exit during teardown)",
 	},
 	"app.suspend": {
 		defaultKeys: "ctrl+z",
@@ -150,6 +159,10 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+p",
 		description: "Select temporary model for current session",
 	},
+	"app.settings.open": {
+		defaultKeys: "alt+s",
+		description: "Open Settings without changing the draft",
+	},
 	"app.tools.expand": {
 		// Ctrl+O is menu-history back (app.navigation.back), Vim's jumplist key.
 		defaultKeys: "alt+e",
@@ -162,6 +175,14 @@ export const KEYBINDINGS = {
 	"app.ask.hide": {
 		defaultKeys: "alt+h",
 		description: "Hide or show a pending ask dialog",
+	},
+	"app.ask.cancel": {
+		defaultKeys: "alt+x",
+		description: "Cancel a pending ask dialog",
+	},
+	"app.chain.skipStep": {
+		defaultKeys: "ctrl+alt+s",
+		description: "Skip the current preprocessing step",
 	},
 	"app.ask.note": {
 		// Dropdowns keep printable keys for type-ahead, so they take the first non-printable key.
@@ -192,11 +213,10 @@ export const KEYBINDINGS = {
 	"app.message.chain": {
 		// Not an Enter chord: legacy terminals and tmux send Alt+Enter as ESC CR,
 		// the same bytes many terminals map Shift+Enter (newline) to.
-		defaultKeys: "alt+c",
+		defaultKeys: "ctrl+alt+c",
 		description: "Send through the active post-processing chain",
 	},
 	"app.repl.toggle": {
-		// Alt+R is app.retry; the shifted chord keeps REPL on the same letter.
 		defaultKeys: "alt+shift+r",
 		description: "Toggle REPL mode between the agent and the last kernel",
 	},
@@ -208,10 +228,7 @@ export const KEYBINDINGS = {
 		description: "Run the composer in the REPL kernel (REPL mode only)",
 	},
 	"app.retry": {
-		// F5 leads: it is delivered verbatim by every terminal, unlike modified
-		// Enter chords (Ctrl/Alt/Cmd+Enter), which various terminals swallow or
-		// fold into plain Enter. The idle "F5 to Retry" status row advertises it.
-		defaultKeys: ["f5", "alt+r"],
+		defaultKeys: "ctrl+alt+r",
 		description: "Retry last failed assistant turn",
 	},
 	"app.message.dequeue": {
@@ -262,7 +279,15 @@ export const KEYBINDINGS = {
 	},
 	"app.irc.viewer": {
 		defaultKeys: "alt+i",
-		description: "Open the IRC communications viewer",
+		description: "Open or close the IRC client",
+	},
+	"app.irc.traffic": {
+		defaultKeys: "alt+shift+i",
+		description: "Open IRC Traffic at the newest message",
+	},
+	"app.irc.quickReply": {
+		defaultKeys: "alt+r",
+		description: "Quick reply to an IRC message",
 	},
 	"app.session.observe": {
 		defaultKeys: "ctrl+s",
@@ -309,7 +334,7 @@ export const KEYBINDINGS = {
 		description: "Toggle plan mode",
 	},
 	"app.history.search": {
-		defaultKeys: "ctrl+r",
+		defaultKeys: "ctrl+h",
 		description: "Search history",
 	},
 	"app.navigation.back": {
@@ -319,6 +344,12 @@ export const KEYBINDINGS = {
 	"app.links.hint": {
 		defaultKeys: [],
 		description: "Pick an extension link on screen by its hint tag",
+	},
+	"app.transcript.copyMode": {
+		// Neovim's terminal escape, pressed in the composer's Vim Normal mode: an ordered sequence,
+		// so neither key alone does anything. Ctrl+B is Tern's tmux prefix; Alt+C chains.
+		defaultKeys: "ctrl+\\ ctrl+n",
+		description: "Open copy mode over the whole transcript (composer in Vim Normal mode)",
 	},
 	"app.navigation.forward": {
 		// Ctrl+I is distinct from Tab only under the Kitty keyboard protocol or
@@ -358,7 +389,7 @@ export const KEYBINDINGS = {
 	},
 	"app.sidebar.toggle": {
 		defaultKeys: "alt+t",
-		description: "Side panel views: then t todo, a agents, i IRC (the shown view's key hides it)",
+		description: "Open the side panel, or move focus between it and the transcript",
 	},
 	"app.sidebar.scrollUp": {
 		defaultKeys: "alt+shift+up",
@@ -380,9 +411,9 @@ export const RESERVED_KEYS = {
 	"ctrl+space": "app.stt.toggle",
 } as const satisfies Record<string, Keybinding>;
 
-/** Whether `key` (in any spelling `canonicalKeyId` accepts) is a system-reserved key. */
-export function isReservedKey(key: KeyId): boolean {
-	return Object.hasOwn(RESERVED_KEYS, canonicalKeyId(key));
+/** Whether `key` (in any spelling `canonicalKeyId` accepts) is a system-reserved key; a sequence never is. */
+export function isReservedKey(key: BindingKey): boolean {
+	return !isKeySequence(key) && Object.hasOwn(RESERVED_KEYS, canonicalKeyId(key));
 }
 
 const RESERVED_KEY_OWNERS: ReadonlySet<string> = new Set(Object.values(RESERVED_KEYS));
@@ -415,8 +446,6 @@ function enforceReservedKeys(config: KeybindingsConfig): KeybindingsConfig {
 const KEYBINDING_NAME_MIGRATIONS = {
 	// App-specific (old names)
 	interrupt: "app.interrupt",
-	clear: "app.clear",
-	exit: "app.exit",
 	suspend: "app.suspend",
 	displayReset: "app.display.reset",
 	cycleThinkingLevel: "app.thinking.cycle",
@@ -568,11 +597,15 @@ export interface KeybindingsCreateOptions {
 
 /**
  * Load raw config from a file synchronously.
- * Returns parsed JSON/YAML or null if file doesn't exist or is invalid.
+ * Returns parsed TOML, YAML, or JSON, or null if the file is missing or invalid.
  */
 function loadRawConfig(filePath: string): unknown {
+	const isToml = filePath.endsWith(".toml");
 	try {
 		const content = fs.readFileSync(filePath, "utf-8");
+		if (isToml) {
+			return parseSettingsToml(content, filePath);
+		}
 		if (filePath.endsWith(".json")) {
 			return JSONC.parse(content);
 		}
@@ -581,7 +614,7 @@ function loadRawConfig(filePath: string): unknown {
 		}
 		throw new Error(`Unsupported keybindings config extension: ${filePath}`);
 	} catch (error) {
-		if (isEnoent(error)) {
+		if (!isToml && isEnoent(error)) {
 			return null;
 		}
 		logger.warn("Failed to parse keybindings config", { path: filePath, error: String(error) });
@@ -589,9 +622,19 @@ function loadRawConfig(filePath: string): unknown {
 	}
 }
 
-export function writeKeybindingsConfig(filePath: string, config: KeybindingsConfig): boolean {
+export function writeKeybindingsConfig(
+	filePath: string,
+	config: KeybindingsConfig,
+	tomlMode: "replace" | "merge" = "replace",
+): boolean {
 	try {
-		fs.writeFileSync(filePath, stringifyYamlConfig(config), "utf-8");
+		if (filePath.endsWith(".toml")) {
+			const source = fs.readFileSync(filePath, "utf-8");
+			const next = tomlMode === "merge" ? { ...parseSettingsToml(source, filePath), ...config } : config;
+			fs.writeFileSync(filePath, patchSettingsToml(source, next), "utf-8");
+		} else {
+			fs.writeFileSync(filePath, stringifyYamlConfig(config), "utf-8");
+		}
 		logger.debug("Migrated keybindings config", { path: filePath });
 		return true;
 	} catch (error) {
@@ -602,6 +645,19 @@ export function writeKeybindingsConfig(filePath: string, config: KeybindingsConf
 
 function resolveKeybindingsConfigPaths(agentDir: string): KeybindingsConfigPaths {
 	const ymlPath = path.join(agentDir, KEYBINDINGS_YML);
+	const tomlPath = tomlSiblingPath(ymlPath);
+	try {
+		// Check the entry itself so an unreadable target (including a broken symlink)
+		// cannot silently reactivate YAML bindings.
+		if (fs.lstatSync(tomlPath, { throwIfNoEntry: false })) {
+			return { readPath: tomlPath, writeBackPath: tomlPath };
+		}
+	} catch (error) {
+		if (!isEnoent(error) && !isEnotdir(error)) {
+			return { readPath: tomlPath, writeBackPath: tomlPath };
+		}
+	}
+
 	if (fs.existsSync(ymlPath)) {
 		return { readPath: ymlPath, writeBackPath: ymlPath };
 	}
@@ -704,7 +760,7 @@ function getFallbackKey(keybinding: Keybinding): KeyId | undefined {
 	if (keybinding === DEQUEUE_KEYBINDING) return MACOS_DEQUEUE_FALLBACK_KEY;
 	return undefined;
 }
-function keyListIncludes(keys: KeyId | KeyId[] | undefined, target: KeyId): boolean {
+function keyListIncludes(keys: BindingKey | BindingKey[] | undefined, target: KeyId): boolean {
 	if (keys === undefined) return false;
 	const keyList = Array.isArray(keys) ? keys : [keys];
 	for (const key of keyList) {
@@ -752,8 +808,8 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 	}
 
 	/**
-	 * Create from config files at agentDir/keybindings.yml and the default profile.
-	 * Legacy keybindings.json is migrated to keybindings.yml on load.
+	 * Create from config files in the profile and default agent directories.
+	 * A TOML sibling replaces YAML and legacy JSON at its location.
 	 */
 	static create(agentDir: string = getAgentDir(), options: KeybindingsCreateOptions = {}): KeybindingsManager {
 		const { config: userBindings, profilePath, inheritedPath } = loadMergedKeybindingsConfig(agentDir, options);
@@ -785,8 +841,13 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 	/** Write one action's chords into the profile file and reload. */
 	setPersisted(actionId: string, keys: string[]): boolean {
 		if (!this.#configPath) return false;
-		const next = { ...this.#userBindings, [actionId]: keys } as KeybindingsConfig;
-		if (!writeKeybindingsConfig(this.#configPath, next)) return false;
+		if (this.#configPath.endsWith(".toml")) {
+			if (!writeKeybindingsConfig(this.#configPath, { [actionId]: keys } as KeybindingsConfig, "merge"))
+				return false;
+		} else {
+			const next = { ...this.#userBindings, [actionId]: keys } as KeybindingsConfig;
+			if (!writeKeybindingsConfig(this.#configPath, next)) return false;
+		}
 		this.reload();
 		return true;
 	}
@@ -818,9 +879,9 @@ export class KeybindingsManager extends TuiKeybindingsManager {
 		return this.getResolvedBindings();
 	}
 
-	/** Display string for a keybinding's keys (see {@link formatKeyHints}); empty when unbound. */
+	/** Display string for a keybinding's keys, sequences included (see {@link formatKeyHints}); empty when unbound. */
 	getDisplayString(keybinding: Keybinding): string {
-		return formatKeyHints(this.getKeys(keybinding));
+		return formatKeyHints([...this.getKeys(keybinding), ...this.getBindingKeys(keybinding).filter(isKeySequence)]);
 	}
 
 	/**

@@ -2,7 +2,6 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { register } from "../config/registry";
 
 // LSP
@@ -40,7 +39,8 @@ export const cfgLspShared = register({
 		tab: "files",
 		group: "LSP",
 		label: "Shared Language Servers",
-		description: `Start language servers through the per-project daemon broker. Each connection gets its own server. While another ${APP_NAME} instance in the project is running, a released server stays warm and the next connection reuses it instead of cold-starting (falls back to private servers when unavailable)`,
+		description:
+			"At client startup, reuse an idle matching server for the project, one client per server. Skip the broker with lspmux; broker failures use normal startup.",
 	},
 });
 
@@ -101,7 +101,7 @@ export const cfgLspRequestTimeout = register({
 		group: "LSP",
 		label: "Request Timeout",
 		description:
-			"Seconds to wait for a language server's diagnostics, hover and other answers when the agent sets no timeout; late post-edit diagnostics wait at least this long. Raise it for servers that are slow on a cold start. The lsp tool's timeout argument can still raise or lower it per call",
+			"Default wait in seconds for project-aware diagnostics. It can extend lsp calls and late diagnostics after edit/write; each lsp call can set its own timeout.",
 		options: [
 			{ value: "10", label: "10 seconds", description: "Default" },
 			{ value: "20", label: "20 seconds" },

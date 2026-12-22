@@ -1,3 +1,4 @@
+import { providerSendScope, providerTransportAttemptScope } from "../utils/request-receipt";
 import * as fs from "node:fs/promises";
 import http2 from "node:http2";
 import { cursorModelParameters } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -472,8 +473,6 @@ interface CursorRetryContext {
 	blobStore: Map<string, Uint8Array>;
 	turnRecords: CursorTurnRecordState;
 	firstTokenTime?: number;
-	/** Output tokens a relayed run's earlier responses reported (`CursorRelayState.reportedOutput`). */
-	relayReportedOutput?: number;
 }
 
 /** What one turn's server records stand for, as the turn sent it, across its retries. */
@@ -546,10 +545,6 @@ interface CursorRelayState {
 	handedOff: PromiseWithResolvers<"handedOff">;
 	/** Frames that arrived while parked, for the response that resumes the run. */
 	backlog: AgentServerMessage[] | undefined;
-	/** Output tokens the run's earlier responses already reported. */
-	reportedOutput: number;
-	/** The run's `TurnEndedUpdate` counted its output tokens, which span every response. */
-	turnOutputReported: boolean;
 }
 
 interface CursorStreamTiming {
@@ -797,6 +792,7 @@ interface CursorMessageWriter {
 }
 
 interface CursorRunTransport extends CursorMessageWriter {
+	write(frame: Uint8Array, onAccepted?: () => void): void;
 	readonly closed: boolean;
 	close(): void;
 	/**
@@ -818,8 +814,16 @@ function wrapHttp2RunTransport(request: http2.ClientHttp2Stream): CursorRunTrans
 		get closed() {
 			return request.closed;
 		},
-		write(frame) {
-			if (!request.writableEnded) request.write(frame);
+		write(frame, onAccepted) {
+			if (request.writableEnded) return;
+			if (onAccepted) {
+				// A write queued before HTTP/2 negotiation can still fail without dispatching.
+				request.write(frame, error => {
+					if (!error) onAccepted();
+				});
+			} else {
+				request.write(frame);
+			}
 		},
 		close() {
 			request.close();
@@ -881,6 +885,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 	const signal = options.signal ? AbortSignal.any([options.signal, abortController.signal]) : abortController.signal;
 	const fetchImpl = wrapFetchForProxy(globalThis.fetch, "cursor");
 	const requestId = create(BidiRequestIdSchema, { requestId: options.requestId });
+	const receipt = providerSendScope.getStore();
 	const pendingAppends: CursorPendingAppend[] = [];
 	let appendSeqno = 0n;
 	let activeAppends = 0;
@@ -911,12 +916,14 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 		const timeoutMs =
 			CURSOR_HTTP1_APPEND_BASE_TIMEOUT_MS +
 			Math.ceil(append.data.byteLength / CURSOR_HTTP1_APPEND_BYTES_PER_SECOND) * 1_000;
-		const response = await fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
+		const responsePromise = fetchImpl(new URL(CURSOR_BIDI_APPEND_PATH, options.baseUrl), {
 			method: "POST",
 			headers: { ...options.headers, "content-type": "application/proto" },
 			body: toBinary(BidiAppendRequestSchema, body),
 			signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
 		});
+		if (receipt && !signal.aborted) receipt.sent = true;
+		const response = await responsePromise;
 		if (response.ok) {
 			await response.body?.cancel();
 			return;
@@ -943,12 +950,14 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 
 	const run = async (): Promise<void> => {
 		try {
-			const response = await fetchImpl(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
+			const responsePromise = fetchImpl(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
 				method: "POST",
 				headers: options.headers,
 				body: frameConnectMessage(toBinary(BidiRequestIdSchema, requestId)),
 				signal,
 			});
+			if (!signal.aborted) providerTransportAttemptScope.getStore()?.();
+			const response = await responsePromise;
 			const responseHeaders: http2.IncomingHttpHeaders = { ":status": String(response.status) };
 			response.headers.forEach((value, name) => {
 				responseHeaders[name] = value;
@@ -1392,8 +1401,6 @@ function streamCursorWithWireMode(
 						quietTimer: undefined,
 						handedOff: Promise.withResolvers(),
 						backlog: undefined,
-						reportedOutput: retryContext?.relayReportedOutput ?? 0,
-						turnOutputReported: false,
 					}
 				: undefined;
 		// A step is listed once its calls have streamed. Cursor can also run a
@@ -1640,9 +1647,11 @@ function streamCursorWithWireMode(
 					) {
 						relay.served++;
 						handOffWhenListed();
-					} else if (interaction.message.case === "turnEnded") {
-						relay.turnOutputReported = (interaction.message.value.outputTokens ?? 0n) > 0n;
-					} else if (interaction.message.case !== "heartbeat" && relay.quietTimer !== undefined) {
+					} else if (
+						interaction.message.case !== "heartbeat" &&
+						interaction.message.case !== "turnEnded" &&
+						relay.quietTimer !== undefined
+					) {
 						// Cursor is still streaming the step: not waiting on the held calls yet.
 						handOffWhenListed();
 					}
@@ -1664,6 +1673,10 @@ function streamCursorWithWireMode(
 				).catch(error => {
 					log("error", "handleServerMessage", { error: String(error) });
 				});
+				// Usage updates above are synchronous even though exec dispatch can await tools.
+				if (interaction?.message.case === "tokenDelta" || interaction?.message.case === "turnEnded") {
+					calculateCost(model, output.usage, output.timestamp);
+				}
 				inFlightDispatches.add(dispatch);
 				void dispatch.finally(() => inFlightDispatches.delete(dispatch));
 			};
@@ -1803,7 +1816,14 @@ function streamCursorWithWireMode(
 			onTransportAbort = abortTransport;
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
-			runTransport.write(frameConnectMessage(requestBytes));
+			const onRunAttempt =
+				transportMode === "http2" && !options?.signal?.aborted
+					? providerTransportAttemptScope.getStore()
+					: undefined;
+			runTransport.write(frameConnectMessage(requestBytes), onRunAttempt);
+			const receipt = providerSendScope.getStore();
+			if (receipt && transportMode === "http2" && !runTransport.closed && !options?.signal?.aborted)
+				receipt.sent = true;
 			heartbeatTimer = setInterval(sendHeartbeat, 5000);
 			if (relay) {
 				const transportSettled = h2Completion.promise.then(
@@ -1830,9 +1850,8 @@ function streamCursorWithWireMode(
 					);
 					output.content = output.content.filter(block => !carried.some(call => call === block));
 					turnRecords.relayed = true;
-					relay.reportedOutput += output.usage.output;
+					usageState!.settledOutput = (usageState!.settledOutput ?? 0) + output.usage.output;
 					output.stopReason = "toolUse";
-					calculateCost(model, output.usage, output.timestamp);
 					output.duration = performance.now() - startTime;
 					if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 					// The run outlives this request: its end, the client dropping the
@@ -1998,15 +2017,6 @@ function streamCursorWithWireMode(
 						})
 					: undefined;
 
-			// The turn-end counters cover every response a relayed run streamed
-			// into, and the earlier ones already reported their output.
-			if (relay?.turnOutputReported && relay.reportedOutput > 0) {
-				const usage = output.usage;
-				usage.output = Math.max(usage.output - relay.reportedOutput, 0);
-				usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-			}
-			calculateCost(model, output.usage, output.timestamp);
-
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({
@@ -2058,6 +2068,7 @@ function streamCursorWithWireMode(
 					},
 				});
 				stream.forwardLocalWorkFrom(http1Stream);
+				stream.forwardProviderUsageFrom(http1Stream);
 				try {
 					for await (const event of http1Stream) {
 						if (event.type === "start") continue;
@@ -2097,6 +2108,7 @@ function streamCursorWithWireMode(
 				// that busy state so a local tool on the retry turn is not aborted as
 				// a stalled provider stream (#4593 protection must survive the retry).
 				stream.forwardLocalWorkFrom(fallbackStream);
+				stream.forwardProviderUsageFrom(fallbackStream);
 				try {
 					for await (const event of fallbackStream) {
 						if (event.type === "start") continue;
@@ -2194,10 +2206,10 @@ function streamCursorWithWireMode(
 							blobStore: retryBlobStore,
 							turnRecords,
 							firstTokenTime,
-							relayReportedOutput: relay?.reportedOutput,
 						},
 					});
 					stream.forwardLocalWorkFrom(retryStream);
+					stream.forwardProviderUsageFrom(retryStream);
 					try {
 						for await (const event of retryStream) {
 							if (event.type === "start") continue;
@@ -2349,8 +2361,10 @@ function resumeParkedCursorRun(
 }
 
 /** Streams a Cursor Agent turn, retrying a discovered effort id when its normalized wire id is unavailable. */
-export const streamCursor: StreamFunction<"cursor-agent"> = (model, context, options) =>
-	resumeParkedCursorRun(model, context, options) ?? streamCursorWithWireMode(model, context, options, "normalized");
+export const streamCursor: StreamFunction<"cursor-agent"> = (model, context, options) => {
+	const turn = withPromptLast(context);
+	return resumeParkedCursorRun(model, turn, options) ?? streamCursorWithWireMode(model, turn, options, "normalized");
+};
 
 export type ToolCallState = ToolCall & {
 	[kStreamingBlockIndex]: number;
@@ -2449,6 +2463,8 @@ function markCursorExecResolved(block: CursorExecResolvedCarrier): void {
 
 export interface UsageState {
 	sawTokenDelta: boolean;
+	/** Output tokens already settled by earlier responses of this relayed run. */
+	settledOutput?: number;
 }
 
 /** Exported for tests: drives one Cursor server message through the stream (exec waits mark the stream busy). */
@@ -2503,7 +2519,7 @@ export async function handleServerMessage(
 		// permission prompt).
 		handleInteractionQuery(msg.message.value, runTransport);
 	} else if (msgCase === "conversationCheckpointUpdate") {
-		handleConversationCheckpointUpdate(msg.message.value, output, onConversationCheckpoint);
+		handleConversationCheckpointUpdate(msg.message.value, output, stream, onConversationCheckpoint);
 	}
 }
 
@@ -6180,7 +6196,9 @@ export function processInteractionUpdate(
 		}
 	} else if (updateCase === "turnEnded") {
 		output.stopReason = "stop";
-		applyTurnEndedUsage(output.usage, update.message.value);
+		if (applyTurnEndedUsage(output.usage, update.message.value, usageState.settledOutput ?? 0)) {
+			stream.reportProviderUsage(output);
+		}
 		if (
 			classifyModel("cursor", output.model).family === "k3" &&
 			!output.content.some(item => item.type === "thinking" && item.thinking.length > 0)
@@ -6195,6 +6213,7 @@ export function processInteractionUpdate(
 		usageState.sawTokenDelta = true;
 		output.usage.output += tokenDelta.tokens || 0;
 		output.usage.totalTokens = output.usage.input + output.usage.output;
+		if (tokenDelta.tokens) stream.reportProviderUsage(output);
 	}
 }
 
@@ -6209,19 +6228,21 @@ export function processInteractionUpdate(
  * whole prompt, cache hits and writes included, so fresh input is what remains
  * after both are taken out.
  */
-function applyTurnEndedUsage(usage: Usage, update: TurnEndedUpdate): void {
+function applyTurnEndedUsage(usage: Usage, update: TurnEndedUpdate, settledOutput: number): boolean {
 	const input = Number(update.inputTokens ?? 0n);
 	const output = Number(update.outputTokens ?? 0n);
 	const cacheRead = Number(update.cacheReadTokens ?? 0n);
 	const cacheWrite = Number(update.cacheWriteTokens ?? 0n);
 	const reasoning = Number(update.reasoningTokens ?? 0n);
-	if (input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) return;
+	if (input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) return false;
 	if (input > 0) usage.input = Math.max(input - cacheRead - cacheWrite, 0);
-	if (output > 0) usage.output = output;
+	// The wire counter covers the whole run, not just this response.
+	if (output > 0) usage.output = Math.max(output - settledOutput, 0);
 	if (cacheRead > 0) usage.cacheRead = cacheRead;
 	if (cacheWrite > 0) usage.cacheWrite = cacheWrite;
 	if (reasoning > 0) usage.reasoningTokens = reasoning;
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+	return true;
 }
 
 /**
@@ -6234,6 +6255,7 @@ function applyTurnEndedUsage(usage: Usage, update: TurnEndedUpdate): void {
 function handleConversationCheckpointUpdate(
 	checkpoint: ConversationStateStructure,
 	output: AssistantMessage,
+	stream: AssistantMessageEventStream,
 	onConversationCheckpoint?: (checkpoint: ConversationStateStructure) => void,
 ): void {
 	onConversationCheckpoint?.(checkpoint);
@@ -6242,6 +6264,7 @@ function handleConversationCheckpointUpdate(
 		return;
 	}
 	output.usage.contextTokens = usedTokens;
+	stream.reportProviderUsage(output);
 }
 
 function createBlobId(data: Uint8Array): Uint8Array {
@@ -6401,10 +6424,20 @@ function resolveCursorRecordReplays(
 ): Map<number, CursorRecordReplay> {
 	const historyEnd = activeUserMessageIndex >= 0 ? activeUserMessageIndex : messages.length;
 	const replays = new Map<number, CursorRecordReplay>();
+	// The message a turn was recorded against, chosen as `withPromptLast` chooses
+	// it: a user prompt outranks developer context sent beside it.
 	let userMessage: Message | undefined;
+	let promptInBlock = false;
 	for (let index = 0; index < historyEnd; index++) {
 		const msg = messages[index];
-		if (msg.role === "user" || msg.role === "developer") userMessage = msg;
+		if (msg.role === "user") {
+			userMessage = msg;
+			promptInBlock = true;
+		} else if (msg.role === "developer") {
+			if (!promptInBlock) userMessage = msg;
+		} else {
+			promptInBlock = false;
+		}
 		if (msg.role !== "assistant" || msg.providerPayload?.type !== "cursorHistory") continue;
 		if (msg.api !== "cursor-agent" || msg.provider !== provider || msg.model !== modelId) continue;
 		if (msg.providerPayload.wireRoute !== wireRoute) continue;
@@ -6707,6 +6740,20 @@ function findLastUserMessageIndex(messages: Message[]): number {
 		}
 	}
 	return -1;
+}
+
+/**
+ * Puts the turn's user prompt last. Hosts append context after the prompt
+ * (developer messages from `context` hooks), and Cursor sends the last message
+ * as the run's user message: trailing context would stand in for the prompt,
+ * and the prompt would ride in history. The context moves ahead of the prompt.
+ */
+function withPromptLast(context: Context): Context {
+	const { messages } = context;
+	let index = messages.length - 1;
+	while (index >= 0 && messages[index].role === "developer") index--;
+	if (index === messages.length - 1 || messages[index]?.role !== "user") return context;
+	return { ...context, messages: [...messages.slice(0, index), ...messages.slice(index + 1), messages[index]] };
 }
 
 /**
@@ -7558,7 +7605,7 @@ export async function buildGrpcRequest(
 	options: CursorOptions | undefined,
 	state: CursorRequestState,
 ): Promise<CursorGrpcRequest> {
-	return buildGrpcRequestForWireMode(model, context, options, state, "normalized");
+	return buildGrpcRequestForWireMode(model, withPromptLast(context), options, state, "normalized");
 }
 
 function hasImages(content: (TextContent | ImageContent)[]): boolean {

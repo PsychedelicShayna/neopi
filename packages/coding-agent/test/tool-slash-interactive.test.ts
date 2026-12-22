@@ -150,7 +150,7 @@ describe("live /tool: command reports and completion", () => {
 		await terminal.waitForRender(() => mode.editor.getText() === "next draft");
 	});
 
-	it("Esc cancels a human call and leaves the composer usable", async () => {
+	it("Ctrl+C cancels a human call and leaves the composer usable", async () => {
 		const started = Promise.withResolvers<void>();
 		const tool = session.getToolCatalogTool("mission")!;
 		vi.spyOn(tool, "execute").mockImplementation(async (_id, _args, signal) => {
@@ -175,7 +175,7 @@ describe("live /tool: command reports and completion", () => {
 		await terminal.waitForRender(() => mode.editor.getText() === "/tool:mission {}");
 		terminal.sendInput("\r");
 		await started.promise;
-		terminal.sendInput("\x1b");
+		terminal.sendInput("\x03");
 		await submitted.promise;
 		expect(session.isStreaming).toBe(false);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", isError: true });

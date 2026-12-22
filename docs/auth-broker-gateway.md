@@ -10,6 +10,420 @@ Transport security between operator, broker, and gateway is delegated to the ope
 
 Source: `packages/ai/src/auth-broker/`, `packages/ai/src/auth-gateway/`, `packages/ai/src/auth/`, `packages/coding-agent/src/cli/auth-broker-cli.ts`, `packages/coding-agent/src/cli/auth-gateway-cli.ts`, `packages/coding-agent/src/cli/auth-gateway-stdio.ts`, `packages/coding-agent/src/session/auth-broker-config.ts`.
 
+## Operate two proxies and cut over
+
+### Keep credentials on their own host
+
+| Host | Server profile | Broker | Who uses it |
+| --- | --- | --- | --- |
+| Home | `home` | Local vault with personal credentials only | Personal tailnet identities |
+| Utopia | `office` | A different local vault with company Codex and Claude credentials only | Authorized office identities, including Shayna on her own member key |
+
+On each host, use the same named server profile for `auth-broker login`,
+`auth-broker serve`, and `proxy start`. Start from a trusted, non-project
+directory. Set the gateway's `OMP_AUTH_BROKER_URL` to that host's loopback broker
+and let NeoPi read the profile's `auth-broker.token` file. Connection environment
+variables override user configuration: remove a shared `OMP_AUTH_BROKER_TOKEN`
+from the service environment and check the profile's `.env` and settings for
+overrides. Never point both gateways at a central broker. Sign in on the host
+that owns the subscription; don't copy `agent.db`, migrate or sync OAuth rows,
+reuse a refresh token held by NeoProxy, or share a token, state directory,
+symlink, or network mount between instances.
+
+Record the host, `npi --profile NAME config path`, and the proxy's
+`profilePath` from `npi --profile NAME proxy status --json`. The normal broker
+database is `agent.db` under the agent directory; an XDG data layout can
+relocate it. On Linux, check the broker process's actual `agent.db` file
+descriptor as shown below, then compare the two hosts' storage locations
+and provisioning records. Each must resolve to its own local vault. The
+profile root holds `auth-broker.token`, `auth-gateway.token`, scoped key
+configuration, spend, activity, meter state, and the private runtime record.
+Compare each gateway's local owner health account rows with the locally
+provisioned roster. Matching providers, paths on different hosts, or numeric
+credential IDs do not establish that accounts are the same or distinct; verify
+which accounts you authenticated at provisioning, not by exporting snapshots.
+
+`proxy status --json` identifies the profile root with `profilePath`, the actual
+bind by `listener.hostname` and `listener.port`, and bearer mode by
+`listener.auth`. `broker.ready` checks the running gateway's configured broker
+with its authenticated snapshot; `credentialCount` counts snapshot rows, not
+healthy accounts. `catalogSize` counts the live unscoped catalog, not the
+caller's grants; zero means no listed models and `null` means the size is
+unavailable (for example, no running listener or an older daemon). `ready` can
+be true with an empty catalog. None of these checks runs inference.
+
+### Publish and grant only what the pilot needs
+
+Keep the gateway, broker and private lifecycle listener on loopback. On each
+host enable MagicDNS and HTTPS, then use [Tailscale Serve][serve], **not Funnel**.
+Allow only the intended tailnet identities to reach the selected HTTPS port in
+the tailnet ACLs or grants. These are independent access checks: Serve provides
+TLS and tailnet reachability; NeoPi still authenticates inference, catalog and
+owner API requests with bearer keys. An unauthenticated `/healthz` on the
+tailnet is expected. Serve forwards the gateway port, which also serves
+`/admin`; opening that page is not owner access. Keep the broker and private
+control port out of Serve. If NeoProxy already occupies the default HTTPS
+mapping, choose an unused port (the checklist uses `8443`) rather than replace it.
+
+Keep the owner bearer (`auth-gateway.token`) on the server. It is unscoped and
+can manage keys, query account data, and run billable probes. Never hand it or the
+broker bearer to an inference user or put either in a URL. Give each member
+their own scoped key. `proxy key create NAME` starts with no grants; use exact
+`provider/id` grants, add models gradually with `proxy key set NAME --models=…`
+(the new list replaces the old one), and set a deliberate dollar cap. A cap
+change replaces the whole cap. Share the HTTPS origin and key separately over
+trusted channels. `proxy key set NAME --rotate` issues a new bearer once
+without resetting the cap, and `proxy key revoke NAME` removes access.
+
+For account pools, [declare comparable capacity classes](#account-selection)
+only where the plan sizes are known. Classes affect ordering, not per-person
+quota. Leave `auth.proxy.redeemCodexResetCredits` off during the pilot. Only
+the operator's user/profile settings can authorize redemption; project
+settings, `PI_CONFIG_FILES` and `--config` overlays, and session or runtime
+overrides cannot opt in. Meter collection and forecasting do not spend
+credits or enforce per-person drain shares. Configured dollar caps are
+enforced separately.
+
+### Migrate or roll back one caller at a time
+
+On a workstation, keep one native `proxy` origin per client profile. For
+example, use `npi --profile personal login proxy --url "$HOME_ORIGIN"` for
+Home and `npi --profile company login proxy --url "$OFFICE_ORIGIN"` for Utopia
+with its own member bearer. Use `npi --profile company --model proxy/PROVIDER/ID`
+for company work and keep the existing home invocation for personal work.
+Confirm the exact TLS origin and certificate details in the login flow before
+entering the assigned key at the hidden prompt. Keep each client's local store
+separate; no workstation needs a broker connection or company upstream logins.
+
+The `neoproxy` and `proxy` providers can coexist in a profile with independent
+endpoints, trust and keys. Save each caller's old invocation, profile, model
+or role, and endpoint setting before switching. Ask the pilot to replay a
+text turn and a tool turn, check `/v1/me`, and compare the outcomes with owner
+activity. Move the next caller only after the current one passes; leave existing
+NeoProxy configs, automation and traffic alone until their own turn. Roll back
+by selecting the original `neoproxy/...` model or restoring the original
+client base URL and assigned key reference. Don't repoint a native `proxy`
+connection at NeoProxy or move upstream credentials.
+
+Retire NeoProxy only after every user and unattended client has switched or
+explicitly opted out, the protocols and model grants they use have passed
+live checks, old traffic has stopped through an agreed observation window,
+and rollback has been rehearsed with the owner. Keep old endpoint and key
+references recoverable under the usual secret-handling policy until then.
+Record provider-specific cache behavior, credit/reset behavior, and any
+transport differences as unknown until separately verified. In particular,
+HTTP/SSE success does not prove Codex WebSocket support or cache retention on
+account switch.
+
+### Read the evidence
+
+| View | What it tells you |
+| --- | --- |
+| Member `GET /v1/me` | This bearer alone: grants, known spend, caps, and recent outcomes. Estimated API-equivalent cost is not a provider bill. A null estimate or bill means no evidence, not zero. |
+| Owner `GET /admin/api/activity?key=NAME` | Recent outcomes and safe reasons, including refusals and stream aborts. Match a member's `requestId` to the owner record; the initial HTTP 200 of a stream is not its terminal outcome. |
+| Owner `GET /admin/api/health` and `POST /admin/api/probe` | Health is passive and `unknown` can mean untested. A pinned probe actually sends inference and can consume upstream quota, but does not charge a member key's cap. Read `ok` and `failedStage`, not just the HTTP status. |
+| Owner `GET /admin/api/drain` | Observed counter readings come from upstream; any per-model attribution is calibrated from intervals, not per-request provider billing. A forecast predicts the range before the next scheduled reset; stale or insufficient evidence yields `unknown`. Coupled windows overlap and must not be added. This is measurement only, not a user share limit or a routing input. |
+| Owner `GET /v1/selection?model=PROVIDER%2FID` or `?requestId=ID` | A preview shows what policy would consider now, without sending inference or redeeming credits. A receipt explains what was actually attempted, including retries when verified. An unconfigured pool uses native policy. Scoped receipts are limited to the member's own request. |
+
+See [member spend and owner activity](#member-spend-and-owner-activity),
+[owner diagnostics](#owner-diagnostics), and [account selection](#account-selection)
+for the underlying contracts.
+
+### Live acceptance checklist
+
+Run these Bash blocks yourself on the named machines using a build that includes
+`npi proxy`. You need `curl`, `jq`, and (on each Linux server) `ss`. Run sections
+in order; stop on a failure rather than moving a caller. Turn off shell tracing
+before handling keys (`set +x`). Use new pilot names or an unused port if the
+examples collide. No command below changes NeoProxy.
+
+**Before cutover, on the workstation:** from the original NeoProxy client's
+launch directory and environment, record its effective profile, settings path,
+qualified invocation selector, resolved model ID, and nonsecret origin. Use
+the model ID NeoPi reports for the NeoProxy model (for example the `model`
+field of an assistant `message_end` event from `--mode json`). Record it
+separately: `neoproxy/office-cheap:high` is an invocation selector, but the
+event reports `office-cheap`. If a wrapper exports profile variables, use its
+effective environment for this check. An explicit
+`--profile` wins, then `OMP_PROFILE` (including an explicitly empty value),
+then `PI_PROFILE`; do not assume that omitting the flag means `default`.
+
+```bash
+read -rp 'Original explicit --profile (blank if not supplied): ' LEGACY_EXPLICIT
+LEGACY_ARGS=()
+[[ -z "$LEGACY_EXPLICIT" ]] || LEGACY_ARGS=(--profile "$LEGACY_EXPLICIT")
+LEGACY_PROFILE=${LEGACY_EXPLICIT:-${OMP_PROFILE-${PI_PROFILE-}}}
+LEGACY_PROFILE=${LEGACY_PROFILE:-default}
+LEGACY_DIR=$(npi "${LEGACY_ARGS[@]}" config path)
+printf 'Legacy profile: %s\nLegacy settings directory: %s\n' "$LEGACY_PROFILE" "$LEGACY_DIR"
+npi --profile "$LEGACY_PROFILE" config path
+read -rp 'Original NeoProxy model selector (neoproxy/…): ' LEGACY_MODEL
+read -rp 'Resolved NeoProxy model ID (e.g. office-cheap): ' LEGACY_MODEL_ID
+read -rp 'Original NeoProxy origin (URL only, no credentials): ' LEGACY_ORIGIN
+```
+
+**Pass:** both paths agree and you recognize the profile, model and origin as
+the original connection. Keep these values in the workstation shell for
+rollback. **Stop:** unresolved profile, mismatched paths or uncertain origin.
+
+**Before starting either listener, on Utopia and Home:** pick the gateway and
+broker ports on that host. Run the preflight and the following server steps in
+the same shell. For browser callbacks from the workstation, open that shell
+on Utopia with `ssh -t -o ExitOnForwardFailure=yes -L 1455:127.0.0.1:1455 -L 54545:127.0.0.1:54545 USER@UTOPIA`,
+substituting your SSH destination. Inspect all public ingress, not just the
+proposed Serve listener. On Linux, review existing listeners, Tailscale
+mappings and forwarding rules using the commands below. If you use legacy
+iptables rather than nftables, inspect `sudo iptables-save` and
+`sudo ip6tables-save` instead.
+Also inspect the active configuration of any public reverse proxy (including
+indirect upstream groups), public tunnels, and router/cloud port forwards or
+load balancers. Host socket output cannot rule out those mappings.
+
+```bash
+BROKER_PORT=8765
+GATEWAY_PORT=4000
+SERVE_PORT=8443
+inspect_ingress() {
+  tailscale funnel status
+  tailscale serve status
+  ss -ltnp "( sport = :$BROKER_PORT or sport = :$GATEWAY_PORT or sport = :$SERVE_PORT )"
+}
+inspect_ingress
+sudo nft list ruleset
+```
+
+**Pass:** the backend ports are unused and no Funnel, public reverse proxy,
+tunnel or forwarding rule targets either port, directly or indirectly. The
+proposed Serve HTTPS port is also unused. If a mapping exists, choose different
+unused backend ports and rerun the checks; do not disturb NeoProxy's mappings.
+**Stop:** you cannot inspect a public ingress layer or rule out its route to
+either backend. Do not start the listeners until this check passes.
+
+1. **Utopia: start and verify the isolated server.** On a fresh `office` profile,
+   run the two sign-ins with the **company** accounts only; skip sign-in for
+   already provisioned rows you have verified.
+
+   ```bash
+   set +x
+   umask 077
+   cd "$HOME"
+   unset OMP_AUTH_BROKER_TOKEN OMP_AUTH_BROKER_URL
+   npi --profile office auth-broker login openai-codex
+   npi --profile office auth-broker login anthropic
+   npi --profile office auth-broker serve --bind="127.0.0.1:$BROKER_PORT" &
+   BROKER_PID=$!
+   # Keep this shell open for the pilot. Check readiness before starting the gateway.
+   export OMP_AUTH_BROKER_URL="http://127.0.0.1:$BROKER_PORT"
+   curl -q --noproxy '*' -fsS --retry 8 --retry-connrefused --retry-delay 1 \
+     "$OMP_AUTH_BROKER_URL/v1/healthz" &&
+     kill -0 "$BROKER_PID" &&
+     npi --profile office proxy start --bind="127.0.0.1:$GATEWAY_PORT"
+   STATUS=$(npi --profile office proxy status --json)
+   printf '%s\n' "$STATUS" | jq -e --argjson port "$GATEWAY_PORT" '
+     .running and .ready and .broker.ready and (.broker.credentialCount >= 2) and
+     (.catalogSize > 0) and (.listener.hostname == "127.0.0.1") and
+     (.listener.port == $port) and (.listener.auth == "token")'
+   ROOT=$(jq -er '.profilePath' <<<"$STATUS")
+   LOCAL=$(jq -er '.listener.url' <<<"$STATUS")
+   GATEWAY_PID=$(jq -er '.listener.pid' <<<"$STATUS")
+   npi --profile office config path
+   readlink /proc/"$BROKER_PID"/fd/* | grep '/agent\.db$'
+   ss -ltnp | grep -E "pid=($BROKER_PID|$GATEWAY_PID),"
+   owner_api() {
+     printf 'Authorization: Bearer %s\n' "$(<"$ROOT/auth-gateway.token")" |
+       curl -q --noproxy '*' --fail-with-body -sS -H @- "$@"
+   }
+   owner_api "$LOCAL/admin/api/health" | jq '.accounts'
+   owner_api "$LOCAL/v1/models" |
+     jq -r '.data[].id | select(startswith("openai-codex/") or startswith("anthropic/"))'
+   ```
+
+   **Pass:** status predicate is true, the actual DB and profile root are local,
+   the broker and all gateway sockets are loopback (including its extra control
+   port), and the account roster matches the company sign-ins. On Home verify the
+   same checks using `home` and the Home host's broker PID, profile and personal
+   roster in place of the office values. Adjust the expected credential count
+   and provider selectors to match the Home roster.
+   **Stop:** any wildcard, LAN or tailnet bind on those processes, foreign
+   account, shared store, missing expected provider/model, or readiness failure.
+   If a login or required provider is
+   paused or blocked, resolve that policy before the pilot; do not copy a token.
+
+2. **Utopia: publish privately without replacing NeoProxy.** Authorize the pilot
+   identity to reach this host on `$SERVE_PORT` in the tailnet policy.
+
+   ```bash
+   tailscale serve --bg --https="$SERVE_PORT" "http://127.0.0.1:$GATEWAY_PORT"
+   inspect_ingress
+   ss -ltnp | grep -E "pid=($BROKER_PID|$GATEWAY_PID),"
+   sudo nft list ruleset
+   ```
+
+   **Pass:** Serve reports a tailnet-only `https://…ts.net` origin on
+   `$SERVE_PORT` forwarding only to `127.0.0.1:$GATEWAY_PORT`. Repeat the
+   external proxy, tunnel, firewall and forwarding review for **both** backend
+   ports: no public mapping, and no mapping at all to the broker. Recheck that
+   both processes' sockets are on loopback. On the approved workstation, the
+   following prints `401` with normal TLS verification. Repeat the curl from a
+   disallowed tailnet client and an off-tailnet client: both must fail to connect
+   (`000` or a curl error, not an HTTP reply). Apply the same reachability checks
+   to Home with its approved personal identity. **Stop:** a public mapping,
+   wrong backend, certificate error on the approved client, unauthenticated
+   200, or any HTTP reply from a disallowed client. Withdraw the pilot mapping;
+   if a public route reached either backend, stop that listener until the route
+   is gone. Never use `-k` to make this check pass.
+
+   ```bash
+   read -rp 'Utopia HTTPS origin from Serve, including its port: ' OFFICE_ORIGIN
+   curl -q --noproxy '*' --max-time 8 -sS -o /dev/null -w '%{http_code}\n' "$OFFICE_ORIGIN/v1/models"
+   ```
+
+3. **Utopia: mint Shayna's pilot key.** Use the exact Claude and Codex IDs
+   verified in step 1. Redirect the bearer to an owner-only temporary file.
+   Never display the file in the terminal. Import it through the approved secret
+   handoff, confirm receipt, then delete it with `rm -f -- "$KEY_FILE"` before
+   proceeding. Delete the file even if the handoff is cancelled.
+
+   ```bash
+   CLAUDE_ID=anthropic/claude-opus-5-5
+   CODEX_ID=openai-codex/gpt-6.1-sol
+   set +x
+   umask 077
+   if KEY_FILE=$(mktemp) &&
+       npi --profile office proxy key create shayna-company \
+         --models="$CLAUDE_ID,$CODEX_ID" --cap-usd=10 >"$KEY_FILE" &&
+       test -s "$KEY_FILE"; then
+     printf 'Private transfer file: %s\n' "$KEY_FILE"
+   else
+     [[ -z "${KEY_FILE:-}" ]] || rm -f -- "$KEY_FILE"
+     printf 'Key mint failed; stop and check the pilot key roster.\n' >&2
+   fi
+   npi --profile office proxy key list
+   ```
+
+   **Pass:** one `shayna-company` bearer with just the two intended grants.
+   **Stop:** duplicate name, missing model on the owner catalog, extra grant,
+   or missing key file. Don't hand over the broker or owner bearer instead.
+
+4. **Workstation: log in and prove both turns.** Use the `OFFICE_ORIGIN` set
+   in step 2. If you selected different IDs, set the same values below.
+   Use a separate local `company` profile with no broker settings or broker
+   overrides in its `.env`. Don't reuse the Home or legacy profile.
+
+   ```bash
+   CLAUDE_ID=anthropic/claude-opus-5-5
+   CODEX_ID=openai-codex/gpt-6.1-sol
+   PILOT_DIR=$(mktemp -d)
+   (
+     set -e
+     unset OMP_AUTH_BROKER_TOKEN OMP_AUTH_BROKER_URL
+     cd "$PILOT_DIR"
+     npi --profile company login proxy --url "$OFFICE_ORIGIN"
+     npi --profile company models refresh proxy
+     npi --profile company -p --no-session --no-extensions --no-tools \
+       --model "proxy/$CLAUDE_ID" 'Reply exactly: OFFICE_TEXT_OK'
+     printf 'OFFICE_TOOL_%s\n' "$(date +%s)" > acceptance.txt
+     npi --profile company -p --mode json --no-session --no-extensions --tools read \
+       --model "proxy/$CODEX_ID" \
+       'Use the read tool to open acceptance.txt. Reply with the exact line you read.' > tool.jsonl
+     jq -c 'select(.type == "tool_execution_end" or
+       (.type == "message_end" and .message.role == "assistant"))' tool.jsonl
+     cat acceptance.txt
+   )
+   ```
+
+   **Pass:** the HTTPS trust prompt names the right origin, the scoped key
+   validates, the text turn says `OFFICE_TEXT_OK`, and the JSON shows a
+   successful `read` followed by an assistant reply containing the generated
+   line. **Stop:** wrong origin, unexpected grant, missing tool execution, or
+   failed turn. A plausible reply without a tool execution is not a pass.
+
+5. **Workstation: verify member visibility.** Enter the same key at a hidden
+   prompt. The header is passed to curl on stdin, not as a process argument.
+
+   ```bash
+   set +x
+   read -rsp 'Office member key: ' MEMBER_KEY; printf '\n'
+   member_api() {
+     printf 'Authorization: Bearer %s\n' "$MEMBER_KEY" |
+       curl -q --noproxy '*' --max-time 15 -sS -H @- "$@"
+   }
+   member_api --fail-with-body "$OFFICE_ORIGIN/v1/models" | jq -r '.data[].id'
+   member_api --fail-with-body "$OFFICE_ORIGIN/v1/me" |
+     jq '{modelGrants, spend, activity: [.activity[] | {requestId, model, status}]}'
+   member_api -o /dev/null -w '%{http_code}\n' "$OFFICE_ORIGIN/admin/api/health"
+   unset MEMBER_KEY
+   ```
+
+   **Pass:** the two grants, the correct cap, succeeded activity on the selected
+   models, and `403` on owner health. **Stop:** other keys' data, an unexpected
+   model, no activity after completed turns, or any owner access with the member
+   bearer.
+
+6. **Utopia: run one pinned owner probe.** From the office server shell, use the
+   verified Claude credential row from step 1, not an account from Home. This
+   sends a real request.
+
+   ```bash
+   owner_api "$LOCAL/admin/api/activity?key=shayna-company" | jq '.activity'
+   owner_api "$LOCAL/admin/api/health" | jq '.accounts[] | select(.provider == "anthropic")'
+   read -rp 'Office Claude credential row ID: ' CREDENTIAL_ID
+   PROBE=$(jq -n --argjson row "$CREDENTIAL_ID" --arg model "$CLAUDE_ID" '{
+     endpoint: "/v1/messages", credentialId: $row, model: $model,
+     payload: {max_tokens: 32, messages: [{role: "user", content: "Reply OK."}]}}')
+   owner_api "$LOCAL/admin/api/probe" \
+     -H 'Content-Type: application/json' --data-binary "$PROBE" |
+     jq -e 'if .ok and (.upstreamStatus >= 200 and .upstreamStatus < 300)
+       then . else halt_error(1) end'
+   owner_api "$LOCAL/admin/api/drain" | jq .
+   owner_api --get --data-urlencode "model=$CLAUDE_ID" "$LOCAL/v1/selection" | jq .
+   ```
+
+   **Pass:** owner activity matches the member request IDs, the probe reports
+   `ok: true`, the expected row and a 2xx upstream status. Unknown forecasts
+   or native account policy are valid observations. **Stop:** wrong account,
+   unexpected attempt or missing diagnosis. Inspect `failedStage` and
+   `stages` on failure even if the HTTP envelope is 200.
+
+7. **Workstation: roll back to the untouched NeoProxy connection.** From the
+   original launch directory and environment, use the exact profile and model
+   recorded before cutover. If a project role or external client was changed,
+   restore its recorded endpoint/model and key reference too. The rehearsal's
+   temporary overlay disables retry model fallback without modifying the profile.
+
+   ```bash
+   (
+     set -e
+     test "$(npi --profile "$LEGACY_PROFILE" config path)" = "$LEGACY_DIR"
+     ROLLBACK_DIR=$(mktemp -d)
+     trap 'rm -f -- "$ROLLBACK_DIR/no-fallback.yml" "$ROLLBACK_DIR/turn.jsonl"; rmdir -- "$ROLLBACK_DIR"' EXIT
+     printf 'retry:\n  modelFallback: false\n' > "$ROLLBACK_DIR/no-fallback.yml"
+     npi --profile "$LEGACY_PROFILE" --config "$ROLLBACK_DIR/no-fallback.yml" \
+       -p --mode json --no-session --no-extensions --no-tools --model "$LEGACY_MODEL" \
+       'Reply exactly: LEGACY_ROLLBACK_OK' > "$ROLLBACK_DIR/turn.jsonl"
+     jq -es --arg model "$LEGACY_MODEL_ID" '
+       map(select(.type == "message_end" and .message.role == "assistant"))
+       | last | .message
+       | select(.provider == "neoproxy" and .model == $model and .stopReason == "stop")
+       | select([.content[] | select(.type == "text") | .text] | join("") | test("^\\s*LEGACY_ROLLBACK_OK\\s*$"))
+       | {provider, model, stopReason}' "$ROLLBACK_DIR/turn.jsonl"
+   )
+   ```
+
+   **Pass:** the command confirms a successful terminal turn on the recorded
+   NeoProxy model. Where available, corroborate it in NeoProxy activity at
+   `$LEGACY_ORIGIN` using the original key's identity, model and timestamp. The
+   office proxy's member activity must not gain a receipt for that legacy request.
+   **Stop:** the old provider is unavailable, the app still uses the native
+   origin, or rollback requires copying credentials. Don't retire NeoProxy
+   until rollback works. To end a failed or completed pilot, optionally run
+   `npi --profile office proxy key revoke shayna-company`. To withdraw the
+   whole dedicated pilot endpoint, use `tailscale serve --https="$SERVE_PORT" off`
+   followed by `npi --profile office proxy stop` only if nobody else depends on it.
+   Leave all NeoProxy and other Serve mappings untouched.
+
+[serve]: https://tailscale.com/docs/reference/tailscale-cli/serve
+
 ## Data flow
 
 ```
@@ -58,6 +472,7 @@ omp auth-broker status    [--json]
 ```
 
 - `serve` opens the local SQLite store at `getAgentDbPath()` and binds an HTTP listener (default `127.0.0.1:8765`). On startup a token is ensured at `<config-dir>/auth-broker.token` (mode `0600`, newly created parent directory `0700`). The background refresher runs immediately and then every `refreshIntervalMs` (default 60 s), targeting OAuth credentials whose expiry is within `refreshSkewMs` (default 5 min).
+- On SIGTERM or SIGINT `serve` stops listening, then exits 0 once a refresh still in flight has saved its rotated token, waiting up to 125 s. Give a process supervisor a stop timeout above that wait (systemd `TimeoutStopSec=130` or more); a kill during the wait leaves the store with a spent refresh token.
 - Logs attribute requests to the socket peer address. Behind a trusted reverse proxy, pass `--trust-proxy-headers` to use `X-Forwarded-For` / `X-Real-IP` for authenticated requests; unauthorized requests are always logged with the socket peer, and paths outside the broker's routes are logged as `<unrouted>`.
 - `token` prints the stored bearer or generates a new one. `--regenerate` replaces the token file; restart a running broker to load the replacement into its in-memory allow-list.
 - `login [<provider>]` runs the registered sign-in flow locally (OAuth or a provider's API-key login). With no provider it shows an interactive numbered picker. With `--via=user@host` it runs `ssh -L <callback-port>:127.0.0.1:<callback-port> -o ExitOnForwardFailure=yes user@host omp auth-broker login <provider>`; the credential is written on the remote host (`--via` requires `<provider>`, and `--dry-run` applies only to this remote path). Ports are derived from the auth registry: `anthropic:54545`, `openai-codex:1455`, `google-gemini-cli:8085`, `google-antigravity:51121`, `gitlab-duo:8080`, `devin:59653`, `openrouter:54549`, `stencil:54547`. `gitlab-duo-agent` and `zai-coding-plan` use non-loopback/manual callbacks rather than the old `8080`/`9999` listeners; run those flows on the host directly. Login is driven in-process through `AuthStorage.oauth.login()`.
@@ -81,7 +496,8 @@ omp auth-broker status    [--json]
 | `POST`   | `/v1/credential/:id/block`   | bearer | Upsert a provider/scope rate-limit block                           |
 | `DELETE` | `/v1/credential/:id/block`   | bearer | Delete one block named by body `providerKey` and `blockScope`      |
 | `DELETE` | `/v1/credential/:id/blocks`  | bearer | Delete all rate-limit blocks for a credential                      |
-| `GET`    | `/v1/usage`                  | bearer | Current `UsageReport[]`; optional `provider` query filter           |
+| `GET`    | `/v1/usage`                  | bearer | Current reports; `provider` filters, `meter=1` adds a sanitized credential-bound projection from the same read |
+| `POST`   | `/v1/usage/meter-headers`    | bearer | Validate an attempt's binding and normalize its rate-limit values |
 | `GET`    | `/v1/usage/history`          | bearer | Persisted usage history; optional `sinceMs` and `provider` filters |
 | `POST`   | `/v1/usage/observed`         | bearer | Record usage observed by a broker client                           |
 | `GET`    | `/v1/usage/clients`          | bearer | Summarize client-observed usage since optional `sinceMs`           |
@@ -241,6 +657,7 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 - `accounts` maps a provider to the OAuth identity keys (the `identityKey` values of [account pools](#client-account-pools-routing-not-authorization), which `omp usage accounts` lists) its requests to that provider may use. Selection, refresh, usage-limit blocking and auth-recovery rotation stay inside the list, stored, runtime and environment API keys are never used, and a request fails rather than borrow another account. An empty list allows no account. When `accounts` is present it is also a provider allow-list: a provider it omits is refused like a model outside `models`, so a binding cannot be sidestepped through another provider. A `models` grant for a provider `accounts` omits rejects the file, as does a provider id with surrounding whitespace. Without `accounts`, every provider resolves credentials as for the gateway token.
 - A client's conversations share one account pin per listed provider: with several accounts listed, the client's traffic stays on one of them until usage-limit blocking or auth recovery moves it, rather than spreading conversations across them. They never share retained provider state (learned fallbacks, Codex transport sessions) with another client's or with gateway-token traffic.
 - `/v1/usage` and `/v1/credentials/check` cover every account the gateway holds, so client tokens get `403` there.
+- Chat routes keep what a client token asks of the model (sampling, output limits, reasoning, tool choice, prompt-cache identity) and drop what says who the request is from, who pays, or how the gateway reaches the provider: request headers, both pi-native `options.headers` and the headers the gateway token passes through (`anthropic-beta`, `anthropic-user-profile-id`, OpenAI organization and project, `chatgpt-account-id`, `x-stainless-*`, …), plus `userProfileId`, `initiatorOverride`, `metadata`, `requestMetadata`, `serviceTier`, `cacheRetention`, retry and stream timeouts, and the rest of the `gateway` tier in `packages/ai/src/auth-gateway/caller-options.ts`. A provider request carries only the headers its provider client sets for the bound account. Responses still follow the client's request: its `anthropic-beta` still selects the `/v1/messages` stream fields it asked for.
 - The gateway token stays valid and unscoped. `--clients` cannot be combined with `--no-auth`.
 - An unknown field or malformed entry rejects the whole file; `serve` fails to start on it. While serving, the file is re-read every 10 s: a removed or changed token is refused from its next request, while a request already in flight finishes, retries included, on the model and accounts it was admitted with. A changed entry starts a new account pin. A file that cannot be read or parsed refuses every client token until it is fixed, and every client starts a new account pin once it is; replace the file atomically (write a temporary file, then rename it over the original) so a reload never reads it half-written.
 
@@ -266,6 +683,9 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | ------ | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET`  | `/healthz`                 | none   | Liveness + version                                                                                                                               |
 | `GET`  | `/v1/usage`                | bearer | Aggregate `UsageReport[]` (proxied through `AuthStorage`)                                                                                        |
+| `GET`  | `/v1/me`                   | scoped bearer | This key's granted models, cap and spend details, and recent outcomes                                                                       |
+| `GET`  | `/admin/api/activity`      | gateway bearer | Recent sanitized outcomes, optionally filtered by `requestId`, `model` or `key`                                                             |
+| `GET`  | `/admin/api/drain`         | gateway bearer | Account meter observations, per-model drain and pre-reset forecasts (measurement only) |
 | `GET`  | `/v1/models`               | bearer | Registry catalog filtered to providers with credentials                                                                                          |
 | `GET`  | `/v1/credentials/check`    | bearer | Per-credential auth health probe                                                                                                                 |
 | `GET`  | `/v1/neoproxy/accounts`    | gateway bearer | Secret-free per-credential NeoProxy account catalogue and native usage windows |
@@ -276,13 +696,45 @@ neopi-gateway://192.168.1.31:4000?token=Zq3…x8&name=blackswan
 | `POST` | `/v1/systemone`            | bearer | TypeSafe System One judgments (`judge` models, e.g. `typesafe/jev-latest`); `/alpha/decisions` is the OpenRouter Decisions alias                 |
 | `POST` | `/v1/images/generations`   | bearer | Image generation, OpenAI Images JSON wire; `/v1/images` is the OpenRouter alias (`image` models)                                                 |
 | `POST` | `/v1/images/edits`         | bearer | Image edits: OpenAI multipart or OpenRouter JSON input images                                                                                    |
-| `POST` | `/v1/audio/speech`         | bearer | Text-to-speech, OpenAI/OpenRouter JSON wire; answers raw audio bytes (`tts` models: `xai-tts`, `openai-speech`)                                  |
-| `POST` | `/v1/audio/transcriptions` | bearer | Speech-to-text, OpenAI multipart `file` or OpenRouter JSON `input_audio` base64 (`stt` models on `openai-transcriptions`; 25 MiB cap)            |
+| `POST` | `/v1/audio/speech`         | bearer | Text-to-speech, OpenAI/OpenRouter JSON wire; answers raw audio bytes (`tts` models: `xai-tts`, `openai-speech`, `assemblyai-tts`, `elevenlabs-tts`, `soniox-tts`) |
+| `POST` | `/v1/audio/transcriptions` | bearer | Speech-to-text, OpenAI multipart `file` or OpenRouter JSON `input_audio` base64 (`stt` models on `openai-transcriptions`, `assemblyai-stt`, `elevenlabs-stt`, `soniox-stt`; 25 MiB cap). The last three return plain text only and refuse `verbose_json` and `timestamp_granularities` with `400`; AssemblyAI and Soniox jobs run to completion and are charged even if the client disconnects after upload |
 | `POST` | `/v1/embeddings`           | bearer | Embeddings, OpenAI wire (`embedding` models on `openai-embeddings`; OpenAI + OpenRouter; 8 MiB cap)                                              |
 | `POST` | `/v1/rerank`               | bearer | Rerank, OpenRouter wire (`rerank` models on `openrouter-rerank`)                                                                                 |
 | `POST` | `/v1/videos`               | bearer | Submit a video generation job, OpenRouter wire (`video` models on `openrouter-video`); answers `202` with gateway-rewritten polling/content URLs |
-| `GET`  | `/v1/videos/:id`           | bearer | Poll a video job. `:id` is gateway-issued and stateless: it encodes provider, model, and upstream job id                                         |
+| `GET`  | `/v1/videos/:id`           | issuing bearer | Poll a video job using its opaque gateway reference, valid for 24 hours                                                                  |
 | `GET`  | `/v1/videos/:id/content`   | bearer | Stream the finished video bytes with the upstream content type                                                                                   |
+
+`/admin/api/drain` extends the existing owner report without changing the admin
+page. Each window distinguishes fresh observations, stale observations,
+calibration intervals, and inferred outside usage. It labels scheduled resets
+separately from early partial resets and coupled model-family resets. Ambiguous
+drops are not treated as a new quota cycle. `forecast` gives a range for usage
+immediately before the scheduled reset, or `unknown` when evidence is stale
+or insufficient. Coupled windows overlap; do not add their drain percentages.
+
+Chat usage is correlated on the exact credential generation across all four
+ingress codecs. Claude and Codex HTTP rate-limit headers are captured from the
+actual upstream exchange without replacing its transport. The broker validates
+the binding; the gateway orders header readings by when it received them and
+uses a clock uncertainty bound for broker reports. Uncertain timing, unsettled
+work, or a sent attempt that ends before reporting usage leaves the interval
+incomplete. A missing usage report does not create a charge.
+Quota values carried forward or inferred by an adapter for routing and display
+are not meter observations; for example, Muse Code's idle response preserves the
+last reported weekly counter in ordinary usage without recording a new reading.
+
+The current view uses the gateway's visible credential snapshot. Replaced or
+removed credentials appear only in history without a current forecast, and no
+credential material or binding fingerprint is returned. Media stays unbound
+from dispatch through completion, or through settlement for asynchronous video
+jobs, including those that end without a bill. A recovered job's coverage begins
+at its persisted submission time, so a cached reading from before restart does
+not misclassify that work as external.
+
+The normal periodic quota refresh warms routing data and reconciles credential
+blocks. It also supplies generation-bound meter observations from the same
+upstream reads; there is no second meter probe. Scoped keys receive no account
+meter data through `/v1/me`. Measurement never changes routing or enforces a quota.
 
 For `POST /v1/systemone`, TypeSafe models accept TypeSafe's inline `assets` form (`data_base64` only; multipart `part` assets are rejected), and every asset must be referenced in `state`, `instructions`, or `criteria`; other native APIs reject that form with `422`. The existing `images` field remains available for compatible backends and accepts inline data only, for example `images: [{type:'image',data:'<base64>',mimeType:'image/png',detail:'high'}]`; file paths are not supported. Image data must be non-empty standard base64 with valid padding and canonical trailing bits; padding may be omitted. Optional `detail` must be `auto`, `low`, `high`, or `original`. Invalid image fields, or images sent to a judge model without image input, return `422` before provider credential lookup or any upstream request; images are never silently dropped.
 
@@ -301,6 +753,212 @@ Inference routes record observed usage against `x-omp-install-id`, `x-omp-hostna
 TypeSafe clients using the default base-URL resolver can set `TYPESAFE_BASE_URL=http://gateway:4000` with `TYPESAFE_API_KEY=<gateway token>`. omp's catalog-backed `judge` role passes the model's explicit `baseUrl`, which takes precedence over that environment fallback; configure the TypeSafe provider's `baseUrl` and `apiKey` in `models.yml` to use the gateway. OpenAI-SDK-style clients use `http://gateway:4000/v1`.
 
 There is no raw provider passthrough path. All supported routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
+
+#### Member spend and owner activity
+
+Send a scoped key as `Authorization: Bearer …` to `GET /v1/me`. `modelGrants`
+contains its configured selectors (`null` means no explicit model allow-list);
+`models` is the granted, account-filtered catalog. `spend.caps` lists each
+configured limit and the settled spend from this bearer against that side.
+`spend.windows` reports known dollar amounts by calendar window for capped
+and uncapped keys. Reservations affect admission, not settled spend.
+Combined and side caps use billed dollars where available, otherwise the
+catalog estimate; the amount reported as billed is never the estimate.
+
+The gateway bearer can query `GET /admin/api/activity?requestId=…&model=…&key=…`.
+Filters are optional exact matches, combined with AND. `model` is a qualified
+catalog ID; `key` is the name authenticated at admission, not a token or an
+install header. `/v1/me` keeps the newest 50 outcomes for each live bearer
+independently. The owner API returns up to 50 from the newest 4,096 outcomes
+across the profile. Each outcome carries the gateway
+request ID, start time, resolved model and provider where known, terminal
+status, safe reason, observed transport attempts, and any reported tokens,
+estimated dollars, or billed dollars. Unverified model selectors are not
+stored verbatim. An SSE outcome can be an error or abort even when its
+initial HTTP response was `200`. `null` means no evidence, not zero.
+
+The catalog's `price_disposition` and inference header
+`x-neopi-price-disposition` distinguish `priced`, explicitly `free`, and
+`unknown`. Capped keys cannot use `unknown` models: a missing dollar rate
+cannot be used to enforce a cap. Uncapped requests can proceed with a visible
+`unknown` disposition, and the outcome explains why no estimate exists. An
+upstream-reported charge, including zero, is shown separately where available.
+
+Rotation starts a new member-visible usage history; it does not reset the
+existing named key's cap. A retired generation's private spend is removed
+when its pending jobs settle. A temporarily unreadable or invalid clients
+file disables scoped admission without retiring the last valid roster. The
+owner can still query earlier outcomes by key name. Install attribution
+headers never select a member's data. The
+`auth-gateway.activity.sqlite` journal and the spend file live beside each
+profile's key configuration and should remain owner-only.
+
+Video references are opaque and bound to the issuing scoped or owner bearer
+and the original upstream credential. Anonymous jobs have a separate
+namespace, and a reference stops working after 24 hours. On orderly shutdown,
+the gateway waits up to two seconds for dispatched video acknowledgments
+before proceeding without an unresponsive transport. Accepted
+jobs are collected using the recorded transport even after a disconnect,
+rotation, or catalog change. A known pending debit blocks stale cap admission
+until the debit and receipt are saved together and synced to disk. The gateway
+can replay an interrupted debit after restart without charging again.
+A bill included in a completed submit response appears under the original
+POST request ID. If writing the outcome fails, settlement replay restores
+that same outcome without creating another billed entry.
+
+The owner activity response includes `unreconciledVideo`: submissions whose
+acknowledgment was ambiguous and jobs whose original credential or transport
+is unavailable. The list uses the same filters and contains no upstream job
+IDs, URLs, credentials, or raw errors. OpenRouter does not document
+submission idempotency or a job-listing endpoint, so the gateway does not
+automatically resubmit an ambiguous POST. It waits a minute after an
+unsuccessful poll and retries acknowledged jobs for up to seven days from
+submission, even after their references expire. The worker makes one final
+poll at the cutoff. If staging a bill from that poll fails, the job remains
+eligible for settlement rather than moving to the archive. The private archive
+keeps up to 4,096 records and retains any known upstream job ID, original
+transport, and credential binding. Archived jobs do not consume admission
+slots; known debits awaiting persistence stay eligible for replay.
+
+#### Account selection
+
+The HTTP proxy uses layered selection only when a permitted account has an
+operator-declared capacity class. Unconfigured pools keep the native account
+selector and retry behavior. Within a configured pool, the proxy checks model
+entitlement and active quota/auth blocks before comparing capacity. Set classes
+in the operator's `config.toml`:
+
+```toml
+[[auth.accountPolicies]]
+provider = "openai-codex"
+account = { accountId = "account-id-from-the-broker" }
+capacityClass = 5
+```
+
+Classes are positive integers meaningful only within one provider's pool.
+An explicit class overrides a provider tier. The proxy recognizes Claude's
+current Max 5x and 20x profile tiers as classes 5 and 20; other unverified tiers
+are unknown. Set all classes on the same scale if overriding those defaults.
+Unknown capacity sorts after known capacity; subscription dollar prices are
+not used as capacity. A configured class also takes effect for native session
+ranking; native sessions without classes keep their existing selection.
+
+At equal capacity the proxy considers quota health and reserves, expiring reset
+credits only when redemption is authorized, then observed headroom divided by
+time to reset. Stale observations, last-good quota after a failed poll, elapsed
+resets, and clockless windows cannot create urgency. Account-specific thread
+affinity breaks ties where switching can lose cache; Claude OAuth need
+not stay on one account. Fable/Mythos requests check the scoped and shared
+weekly counters; their percentages are not added together. Meter forecasts
+are diagnostic only.
+
+`GET /v1/selection?model=<provider/id>` previews a configured pool using the
+gateway bearer and a listed model. It can read usage but never sends inference
+or redeems a reset. Unconfigured previews report that native policy applies
+without changing pins or rotating accounts. `GET /v1/selection?requestId=<x-request-id>`
+shows decisions attached to actual upstream sends, including owner-pinned
+requests and retries. A video submission reports how its account was chosen,
+not the internal pin that keeps the job on that account. Unverified attempts
+are not attributed to an account.
+Oversized owner detail may be omitted without affecting the member receipt.
+Scoped bearers see only their own request outcome and the last upstream
+attempt's plan class, if verified, without comparisons or other accounts.
+Owner and member receipts have separate in-memory retention limits.
+
+By default an eligible, expiring Codex credit is explained but not spent.
+To authorize salvage (a useful credit that expires before the observed natural
+reset), set `redeemCodexResetCredits = true` under `[auth.proxy]` in the
+operator's profile `config.toml`. Project, explicit config overlay, session,
+and runtime settings cannot authorize spending.
+The proxy revalidates the exact account and live offer under the same
+cross-process account fence as `npi usage reset`. It spends once per request
+and keeps the redeemed account if it can still serve. It never schedules or
+assumes a future free reset.
+
+#### Owner diagnostics
+
+These APIs require the gateway bearer in `Authorization`; scoped keys and
+anonymous callers cannot use them. The existing admin page is unchanged.
+
+- `GET /admin/api/health` shows admitted keys and each key's latest safe outcome
+  from its current bearer generation. It shows stored account row IDs, OAuth
+  expiry, disabled/paused state, and known account-wide or scoped rate-limit
+  blocks with deadlines. `auth` and `account-policy` blocks apply to the whole
+  account; a model-scoped quota block does not. Provider-paused rows are
+  listed but never selected. Health does not refresh OAuth or send inference.
+  Probe evidence is retained in memory for five minutes; `unknown` means no
+  current evidence, not a broken credential. Revoked keys are no longer listed.
+- `POST /admin/api/would-allow` with `{ "key": "ci", "model": "openai/gpt-5" }`
+  previews Chat Completions admission (spend, grants, route kind and price).
+  `allowed: true` means policy permits the model now, not that a credential
+  or the upstream is usable. Both are marked `not_checked`. Nothing is reserved
+  or sent.
+- `POST /admin/api/probe` runs the real chat route and can consume upstream
+  quota. For example:
+
+  ```json
+  {
+    "endpoint": "/v1/chat/completions",
+    "credentialId": 42,
+    "model": "openai/gpt-5",
+    "payload": { "messages": [{ "role": "user", "content": "Say hello." }] }
+  }
+  ```
+
+  Choose `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, or
+  `/v1/pi/stream`; provide that route's JSON body without its model field.
+  A qualified `provider/id` may refer to an unlisted model. The upstream
+  adapter allowlist is `openai` (Chat Completions and Responses),
+  `openai-codex` (Codex Responses over HTTP), `azure` (Azure Responses),
+  and `anthropic` (Messages or OpenAI Chat Completions).
+  Only a plain token from the pinned row is accepted. Custom headers and
+  header resolvers, ambient Anthropic relay authentication and Foundry,
+  credential envelopes, delegated/derived bearers (including Copilot and
+  GitLab Duo) and non-HTTP transports return `unsupported_adapter`.
+  The gateway may refresh the selected row but never tries a sibling.
+  Probes replace caller session/cache IDs, verify the final outbound token
+  and account selectors, and omit raw requests and responses from logs.
+  The result contains the gateway request ID, row ID, stages, attempt count
+  and last observed upstream HTTP status, even when a later retry never
+  receives a response. It never contains bodies or headers. Completed runs
+  use HTTP `200` for the diagnostic envelope, even when the trace reports a
+  failure. Unlisted selectors are not copied into diagnostics or telemetry.
+  Usage reaches owner activity and bound account drain as `owner_probe`,
+  never a scoped key's cap. Unlisted models use a fixed label and match quota
+  scopes by digest. Their private window IDs are opaque, not provider strings.
+- `PUT /admin/api/probe-presets` takes the same probe object plus a `name`
+  and saves it without doing inference. `GET /admin/api/probe-presets?model=…`
+  lists its metadata; `POST /admin/api/probe-presets/replay` with
+  `{ "model": "openai/gpt-5", "name": "hello" }` runs the saved recipe.
+  `DELETE /admin/api/probe-presets?model=…&name=…` removes it. A preset binds
+  to the saved credential generation: replacing it with another account or
+  API key does not silently retarget the recipe. The owner-only
+  `auth-gateway.probes.sqlite` database stores up to 64 recipes of at most
+  64 KiB each after serialization. Presets accept self-contained text,
+  local function definitions and tool choices, and ordinary inference
+  options. They reject headers, credentials, and session and replay fields.
+  Known bearer material is rejected in literal, base64,
+  base64url, URL-encoded, and hex forms. Arbitrary free text cannot be
+  guaranteed secret-free: use test prompts, not private transcripts.
+
+#### Protocol fidelity and limits
+
+Send `Authorization: Bearer <gateway token>` on all four chat routes. For Anthropic SDKs, configure a bearer auth token (for example `authToken` in the TypeScript SDK) and a base URL without `/v1`; an SDK-supplied `x-api-key` alone does not authenticate to the gateway.
+
+| Ingress | Round trips and limits |
+|---|---|
+| Messages | Signed and redacted thinking can be replayed with its corresponding tool use/results when the gateway verifies its provenance. Server-side fallback markers are not bridged, so only the first reasoning segment is returned. Structured output (`output_config.format` / `output_format`) is rejected. `disable_parallel_tool_use` is forwarded for Anthropic upstreams when tools are available. |
+| Chat Completions | Text, compatible `reasoning_content`, and the Gemini tool signature extension can round-trip. That reasoning field cannot replay Claude's opaque signatures/redacted blocks or OpenAI encrypted reasoning items. Audio/file/refusal content parts outside the assistant output channel are not supported; non-data image URLs are rendered as text instead of fetched. Logprobs and request controls `seed`, `logit_bias`, `user`, and `response_format` are not applied. |
+| Responses | Send full context, including encrypted reasoning items and typed tool items when present. `store: true` and `previous_response_id` are rejected; this doesn't prevent the provider adapter's own internal chaining. Image file references in tool results require a Responses upstream. Output annotations, output images and Claude redacted thinking are not bridged; tool-result refusal parts replay as text. |
+| Pi-native | Canonical signed/replay data and safe terminal diagnostics are retained. Credential row IDs, internal error classification text, and fallback-credit handles are not returned. A recognized provider safety stop has an assistant message even in non-streaming mode; transport errors still return classified HTTP errors. A thrown stream without a terminal message gets a synthesized error. |
+
+The gateway only replays Claude signed/redacted thinking and opaque Responses reasoning it observed on the same gateway, account, and resolved upstream route. It checks the adapter's actual endpoint and wire model or deployment, including OpenRouter's Responses routing, on every credential attempt. On official Anthropic endpoints a bundled public alias can match its known dated snapshot; matching a model family alone is not sufficient. Unverified history is removed before dynamic wrappers such as Factory Droid select an inner adapter. The gateway stores bounded in-memory receipt digests, not transcripts or credentials. Missing receipts, restarts, eviction, and route or account changes drop opaque history. Ordinary text, Responses summaries, and tool history remain available.
+
+Google adapters keep their existing same-model thought-signature replay only for native Gemini wire IDs declared in the bundled catalog, including known effort variants. Antigravity Claude and unknown wire IDs drop unverified signatures even when they use the same Cloud Code Assist protocol.
+
+Messages returns native `stop_reason`/`stop_sequence`/`stop_details`. Chat Completions returns `refusal` plus `finish_reason: content_filter` for refusals; Responses returns refusal items and distinguishes `incomplete_details.reason: content_filter` from `max_output_tokens`. Chat choices and Responses terminal envelopes include `stop_details` and the matched `stop_sequence` when known as NeoPi extensions. `stop_details` never includes fallback credit tokens or frozen requests. A provider that does not report the matched delimiter cannot supply it through the gateway.
+
+The resolved provider still owns its request capabilities. Parallel-tool controls are currently only applied by the Anthropic Messages adapter; the OpenAI ingress spelling maps to the same control when routing to that adapter. Effort is fitted to the target model, unsupported sampling parameters may be stripped, and Cursor uses the external tool executor. Scoped caller options cannot set provider headers, identity, billing tier, cache retention or WebSocket preference. Pi-native cannot enable server-owned callbacks, live steering, or fallback redemption; unknown fields are ignored. Gateway ingress is HTTP/SSE, not a WebSocket endpoint. Cross-model/provider and known cross-account signature protections still apply; a successful text turn alone does not demonstrate lossless signed replay after account rotation.
 
 ### Sharing individual accounts with NeoProxy
 
@@ -348,7 +1006,7 @@ Session startup calls `authStorage.keys.prefetchUsage(provider, sessionId, optio
 
 Freshness is anchored to `snapshot.generatedAt`, not local write time. Default TTL is 1 h (`OMP_AUTH_BROKER_SNAPSHOT_TTL_MS`); `0` disables cache reads and writes. A fresh cache is used immediately without a blocking revalidation or startup request budget. `RemoteAuthCredentialStore` then synchronizes through SSE/long polling in the background, so one-shot commands are not guaranteed to observe changes made after the cache was written. Revocation of the broker token surfaces through that background path rather than necessarily failing cached startup. Expired OAuth access tokens still require the broker refresh endpoint.
 
-If the broker is down at boot and a fresh cache exists, startup succeeds from the cache. If the cache is missing, expired, corrupt, incompatible, written for another URL, or encrypted with another token, startup requires a live snapshot and fails when that fetch fails; it never silently opens the local credential store instead.
+If the broker is down at boot and a fresh cache exists, startup succeeds from the cache. If the cache is missing, expired, corrupt, incompatible, written for another URL, or encrypted with another token, startup requires a live snapshot. Interactive omp fails at once when that fetch fails. Every other host (CLI and print-mode commands, SDK `discoverAuthStorage` unless `retryUnreachableBroker: false`) retries a connection failure (including one that drops mid-response), timeout, or 5xx/408/429 answer with backoff (0.5 s doubling to 8 s) for up to 30 s, so a broker restart or a short network outage does not fail the run; any other answer, such as a 401 for a revoked token or a malformed snapshot, fails at once. On the first retry the CLI prints `Waiting for auth broker at <url> …` to stderr; SDK hosts get each retry through `onBrokerRetry`. A broker switched mid-session through settings gets no retries: the first failure keeps the current store. Startup never silently opens the local credential store instead.
 
 ## Client account pools
 
@@ -435,9 +1093,9 @@ When a provider has account policies, OMP ranks its accounts whenever it selects
 That ranking picks the account for a **new** session. A running session remembers the account it used last (its pin) and keeps it while the pin is warm, so the provider's prompt cache and signed reasoning stay valid:
 
 - Anthropic pins go cold after an hour without a request; other providers' pins stay warm indefinitely. A cold or blocked pin re-ranks.
-- A warm pin moves only away from a bad account: when the pinned account enters its reserve and another account is measured outside its own reserve, or when its allowance is spent and an unblocked sibling still has allowance.
-- A warm pin does not move back when a higher-priority account recovers. New sessions use the recovered account; running ones stay where they are until one of the cases above applies.
-- An account the user chose explicitly for a session is never moved by ranking or reserve. It is still skipped while blocked, after a failed token refresh, or when it fails a required plan check; the session then falls through to a sibling.
+- A warm automatic pin moves away from a bad account: when the pinned account enters its reserve and another account is measured outside its own reserve, or when its allowance is spent and an unblocked sibling still has allowance.
+- A warm automatic pin moves back to a recovered account only through `reclaimAbovePct`: when the sibling the ranking would pick next has a higher `priority` than the pinned account and has at least its `reclaimAbovePct` left. This is checked on every request, against the quota the provider counts for the requested model (for Anthropic, the shared windows plus that model family's own), from a usage report refreshed about every five minutes; while a usage fetch fails, the last good report stands in. Without `reclaimAbovePct`, new sessions use the recovered account and running ones stay where they are until one of the cases above applies.
+- An account the user chose explicitly for a session is never moved by ranking, reserve or reclaim. It is still skipped while blocked, after a failed token refresh, or when it fails a required plan check; the session then falls through to a sibling.
 - Pins are saved with the session. A resumed session restores its pin with its original last-use time, and subagents start on their parent's pins. When a parked subagent is revived in the same session, its saved pin wins over the parent's automatic affinity; an explicit parent pin still wins, subject to the child's account pool.
 
 ### Token files

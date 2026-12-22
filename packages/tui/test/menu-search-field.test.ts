@@ -195,3 +195,14 @@ describe("transactional Vim menu search", () => {
 		expect(field.render(80, theme)).toContain("Enter confirm");
 	});
 });
+
+it("keeps a focused field's text and cursor when the key hint would crowd them out", () => {
+	const field = new MenuSearchField("", true);
+	for (const ch of "moc") field.handleInput(ch);
+	const narrow = field.render(48, theme);
+	expect(Bun.stripANSI(narrow)).toContain("Search: moc");
+	expect(narrow).toContain("\x1b_pi:c\x07");
+	expect(Bun.stringWidth(narrow)).toBeLessThanOrEqual(48);
+	// With room for both, the hint returns whole.
+	expect(Bun.stripANSI(field.render(120, theme))).toContain("Enter confirm");
+});

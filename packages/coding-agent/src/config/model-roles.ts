@@ -11,6 +11,7 @@ import {
 	type ModelRole,
 } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import { isValidThemeColor } from "@oh-my-pi/pi-tui/theme";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { Settings } from "./settings";
 
 import { cfgCycleOrder, cfgModelTags, type ModelTagsSettings } from "./model-settings";
@@ -53,6 +54,11 @@ function acceptsWeb(model: Model): boolean {
 	return kind === "search" || (kind === "chat" && model.webSearch !== undefined);
 }
 
+function acceptsEffort(model: Model): boolean {
+	const kind = modelKind(model);
+	return kind === "judge" || kind === "chat";
+}
+
 function acceptsJudge(model: Model): boolean {
 	const kind = modelKind(model);
 	return kind === "judge" || kind === "tiny" || kind === "chat";
@@ -87,8 +93,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "chat",
 		accepts: acceptsChat,
 	},
-	classifier: { tag: "CLASSIFY", name: "Classifier", color: "muted", section: "chat", accepts: acceptsChat },
-	effort: { tag: "EFFORT", name: "Effort classifier", color: "accent", section: "chat", accepts: acceptsChat },
+	effort: { tag: "EFFORT", name: "Effort classifier", color: "accent", section: "chat", accepts: acceptsEffort },
 	prose: { tag: "PROSE", name: "Prose", color: "warning", section: "chat", accepts: acceptsChat },
 	issues: { tag: "ISSUES", name: "Issue filing", color: "muted", section: "chat", accepts: acceptsChat },
 	// NeoDeck classifies inbox items and chooses where they go.
@@ -125,7 +130,8 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	slow: "Reasoning model for thorough analysis.",
 	vision: "Reads images when the active model cannot.",
 	plan: "Writes and reviews plans in plan mode.",
-	"agent-author": "Creates agent definitions in the agents hub.",
+	"agent-author":
+		"Writes generated personas, personalities, agents and advisors. Uses its own saved effort; a single run can choose another model and effort.",
 	compaction: "Summarizes session history during soft compaction.",
 	commit: "Writes commit messages.",
 	tiny: "Small model for lightweight background jobs.",
@@ -134,10 +140,9 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	task: "Default model for delegated agent tasks.",
 	advisor: "Reviews the active agent's work and offers a second opinion.",
 	chronicler: "Captures session events for the Chronicler.",
-	"chronicler-summary": "Writes Chronicler summaries in the background.",
+	"chronicler-summary":
+		"Summarizes Chronicler index nodes when an index is requested with /chron index or the chronicle index command; nothing indexes automatically.",
 	"chronicler-recall": "Ranks Chronicler recall results while you wait.",
-	classifier:
-		"Ranks live subagents for spoken updates and checks operator authorization for flagged model-and-effort deployments.",
 	effort: "Chooses reasoning effort for adaptive effort selection.",
 	prose: "Default model for prose chains.",
 	issues: "Drafts and files issues through /issue.",
@@ -147,7 +152,7 @@ const ROLE_DESCRIPTIONS: Record<ModelRole, string> = {
 	web: "Searches the web.",
 	speech: "Reads text aloud.",
 	dictation: "Transcribes speech to text.",
-	judge: "Evaluates answers against criteria.",
+	judge: "Evaluates answers against criteria, ranks live subagents, and checks deployment authorization.",
 };
 
 for (const role of MODEL_ROLE_IDS) MODEL_ROLES[role].description = ROLE_DESCRIPTIONS[role];
@@ -196,7 +201,14 @@ export function getKnownRoleIds(settings: Settings): string[] {
  * Configured metadata overrides built-in defaults when present.
  */
 export function getRoleInfo(role: string, settings: Settings): RoleInfo {
-	const builtIn = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	const stored = isModelRole(role) ? MODEL_ROLES[role] : undefined;
+	// Translated per read so a language change applies without restarting.
+	const builtIn =
+		stored && role === "agent-author"
+			? { ...stored, name: t("overlaysModel.author.role"), description: t("overlaysModel.author.roleDescription") }
+			: stored && role === "judge"
+				? { ...stored, name: t("overlaysModel.judge.role"), description: t("overlaysModel.judge.roleDescription") }
+				: stored;
 	const configuredTags = cfgModelTags.get(settings);
 	const configured = Object.hasOwn(configuredTags, role) ? configuredTags[role] : undefined;
 

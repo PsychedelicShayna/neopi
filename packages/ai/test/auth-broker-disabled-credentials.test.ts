@@ -92,6 +92,34 @@ describe("disabled credential tombstones", () => {
 		const client = new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused", fetchImpl });
 		expect(await client.listDisabledCredentials()).toEqual([]);
 	});
+
+	test("mixed broker inventory derives identity only when the canonical key is absent", async () => {
+		const tombstone = { provider: "openai-codex", type: "oauth", cause: "disabled" };
+		const fetchImpl: typeof fetch = Object.assign(
+			async () =>
+				Response.json({
+					generatedAt: 1,
+					disabled: [
+						{ ...tombstone, id: 1, accountId: "in-pool" },
+						{ ...tombstone, id: 2, accountId: "in-pool", identityKey: null },
+						{ ...tombstone, id: 3, accountId: "outside", identityKey: "account:in-pool" },
+						{ ...tombstone, id: 4, accountId: "outside" },
+						{ ...tombstone, id: 5, accountId: "in-pool", identityKey: "account:outside" },
+					],
+				}),
+			{ preconnect: fetch.preconnect },
+		);
+		const remote = new RemoteAuthCredentialStore({
+			client: new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused", fetchImpl }),
+			streamSnapshots: false,
+			accountPool: new Map([["openai-codex", new Set(["account:in-pool"])]]),
+		});
+		try {
+			expect((await remote.listDisabledCredentials()).map(row => row.id)).toEqual([1, 3]);
+		} finally {
+			remote.close();
+		}
+	});
 });
 
 describe("broker /v1/credentials/disabled round-trip", () => {

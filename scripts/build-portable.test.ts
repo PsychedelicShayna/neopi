@@ -14,6 +14,9 @@ describe("portable native build selection", () => {
 		expect(() => assertBaselineNativeFiles([baseline])).not.toThrow();
 		expect(() => assertBaselineNativeFiles([modern])).toThrow("exactly one baseline native");
 		expect(() => assertBaselineNativeFiles([baseline, modern])).toThrow("exactly one baseline native");
+		expect(() => assertBaselineNativeFiles([baseline, "pi_natives.linux-arm64.node"])).toThrow(
+			"exactly one baseline native",
+		);
 		expect(() => assertBaselineNativeFiles([])).toThrow("exactly one baseline native");
 	});
 });

@@ -16,6 +16,8 @@ export interface OpenDialog {
 	openedBy: DialogSummary["openedBy"];
 	schema?: unknown;
 	openedAt: number;
+	/** Whether a remote answer or cancellation may settle the currently mounted dialog. */
+	canSettle?: () => boolean;
 	/** Apply an answer. Return false if this dialog cannot accept that shape. */
 	answer: (value: unknown) => boolean;
 	cancel: () => void;
@@ -62,12 +64,13 @@ export class DialogRegistry {
 		this.#emit();
 	}
 
-	/** First settle wins. A late answer returns undefined. */
+	/** First accepted settlement wins. A rejected answer leaves the dialog open. */
 	answer(dialogId: string, value: unknown): { settled: boolean; error?: string } {
 		const dialog = this.#open.get(dialogId);
 		if (!dialog) return { settled: false, error: "dialog is not open" };
-		const accepted = value === null || value === undefined ? false : dialog.answer(value);
-		if (!accepted && value !== null) return { settled: false, error: "dialog rejected that answer" };
+		if (dialog.canSettle?.() === false || (value !== null && (value === undefined || !dialog.answer(value)))) {
+			return { settled: false, error: "dialog rejected that answer" };
+		}
 		if (value === null) dialog.cancel();
 		this.close(dialogId);
 		return { settled: true };
@@ -100,6 +103,7 @@ export function trackMountedDialog(input: {
 	kind: string;
 	title: string;
 	schema?: unknown;
+	canSettle?: OpenDialog["canSettle"];
 	answer?: (value: unknown) => boolean;
 	cancel?: () => void;
 }): () => void {
@@ -111,6 +115,7 @@ export function trackMountedDialog(input: {
 		title: input.title,
 		schema: input.schema,
 		openedBy: "keyboard",
+		canSettle: input.canSettle,
 		answer: input.answer ?? (() => false),
 		cancel: input.cancel ?? (() => {}),
 	});

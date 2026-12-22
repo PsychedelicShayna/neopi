@@ -1,5 +1,5 @@
 import { jsonSchemaToTypeScript, toolWireSchema } from "../utils/schema";
-import { renderToolExamplesJsdoc } from "./examples";
+import { placeToolExamples, renderToolExamplesJsdoc } from "./examples";
 import type { InbandTool } from "./types";
 
 /**
@@ -14,14 +14,9 @@ export function renderToolInventory(tools: readonly InbandTool[]): string {
 	const declarations = tools.map(tool => {
 		const params = jsonSchemaToTypeScript(toolWireSchema(tool), { style: "harmony" });
 		const lines: string[] = [];
-		const description = tool.description ?? "";
+		const description = placeToolExamples(tool.name, tool.description ?? "", renderToolExamplesJsdoc(tool));
 		if (description) {
 			for (const line of description.split("\n")) lines.push(`// ${line}`.trimEnd());
-		}
-		const examples = renderToolExamplesJsdoc(tool);
-		if (examples) {
-			if (description) lines.push("//");
-			for (const line of examples.split("\n")) lines.push(`// ${line}`.trimEnd());
 		}
 		lines.push(params === "{}" ? `type ${tool.name} = ();` : `type ${tool.name} = (_: ${params});`);
 		return lines.join("\n");

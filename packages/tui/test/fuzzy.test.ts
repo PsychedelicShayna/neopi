@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { fuzzyFilter, fuzzyMatch } from "@oh-my-pi/pi-tui/fuzzy";
+import { FuzzyQuery, fuzzyFilter, fuzzyLetterMask, fuzzyMatch } from "@oh-my-pi/pi-tui/fuzzy";
 
 describe("fuzzyFilter", () => {
 	it("does not satisfy long tokens by scattering letters across unrelated words", () => {
@@ -41,5 +41,58 @@ describe("fuzzyFilter", () => {
 
 		expect(fuzzyFilter(items, "搜索", item => item)).toEqual(["搜索历史", "文件搜索"]);
 		expect(fuzzyMatch("搜索", "Settings").matches).toBe(false);
+	});
+});
+
+describe("FuzzyQuery.requiredLetters", () => {
+	const texts = [
+		"fix the build pipeline",
+		"Image Provider providers.image openrouter",
+		"getHTTPResponse handler v2fix",
+		"Kelvin \u212A sign and İstanbul",
+		"model-browser navigation (alpha) 4k",
+		"搜索历史 search history",
+	];
+	const queries = [
+		"builds",
+		"buildqq",
+		"buil",
+		"bld",
+		"pipe build",
+		"img prov",
+		"ip",
+		"http response",
+		"httpresp",
+		"2vfix",
+		"vfix2",
+		"kelvin",
+		"k",
+		"istanbul",
+		"model-browser",
+		"(alpha)",
+		"k4",
+		"搜索",
+		"/build.*line",
+		"re:img",
+		"zebra",
+	];
+
+	it("never rejects a text the query matches", () => {
+		// Shortened-word matches carry letters the text lacks ("s", "q").
+		expect(new FuzzyQuery("builds").match(texts[0]!).matches).toBe(true);
+		expect(new FuzzyQuery("buildqq").match(texts[0]!).matches).toBe(true);
+		for (const query of queries) {
+			const prepared = new FuzzyQuery(query);
+			const required = prepared.requiredLetters;
+			for (const text of texts) {
+				if (!prepared.match(text).matches) continue;
+				expect({ query, text, missing: required & ~fuzzyLetterMask(text) }).toEqual({ query, text, missing: 0 });
+			}
+		}
+	});
+
+	it("rejects texts lacking a letter every match needs", () => {
+		const required = new FuzzyQuery("zebra").requiredLetters;
+		expect(fuzzyLetterMask("fix the build pipeline") & required).not.toBe(required);
 	});
 });

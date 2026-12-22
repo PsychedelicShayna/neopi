@@ -274,7 +274,16 @@ export class Reconciler {
 		for (const region of REGION_IDS) {
 			const hoist = region !== "layer";
 			const walk: Walk = { owner: this.#regionOwners[region], inner: null, settled: false, hoist };
-			const entries = this.#entries(regions[region], "", walk.owner, hoist, walk);
+			const regionInput = regions[region];
+			// Containers can replace children in place. Compare against the detached
+			// entries, not the caller's array, even when its length hasn't changed.
+			const previous = prev[region];
+			let unchanged = previous.length === regionInput.length;
+			for (let i = 0; unchanged && i < previous.length; i++) {
+				const comp = previous[i]!.comp;
+				unchanged = comp !== undefined && comp === regionInput[i];
+			}
+			const entries = unchanged ? previous : this.#entries(regionInput, "", walk.owner, hoist, walk);
 			this.#diffChildren(region, prev[region], entries, null, walk);
 			next[region] = entries;
 		}
@@ -525,6 +534,38 @@ export class Reconciler {
 		tailBefore: string | null,
 		walk: Walk,
 	): void {
+		// Fast path for unchanged child lists and append-only growth (the common case
+		// on every keystroke, streaming token, and newly appended transcript block):
+		// avoids Map/Set/sources/anchors allocation and O(N log N) stableMask LIS.
+		const oldCount = oldEntries.length;
+		const newCount = newEntries.length;
+		if (oldCount <= newCount) {
+			let samePrefix = true;
+			if (oldEntries !== newEntries) {
+				for (let i = 0; i < oldCount; i++) {
+					if (oldEntries[i]!.id !== newEntries[i]!.id) {
+						samePrefix = false;
+						break;
+					}
+				}
+			}
+			if (samePrefix) {
+				for (let i = 0; i < oldCount; i++) {
+					const entry = newEntries[i]!;
+					const before = i + 1 < oldCount ? newEntries[i + 1]!.id : tailBefore;
+					const next = i + 1 < newCount ? newEntries[i + 1]!.id : tailBefore;
+					if (entry.comp !== undefined) this.#visitChild(entry.comp, parent, before, next, walk);
+					else this.#diffNode(oldEntries[i] as NodeEntry, entry, parent, before, walk);
+				}
+				for (let i = oldCount; i < newCount; i++) {
+					const entry = newEntries[i]!;
+					const next = i + 1 < newCount ? newEntries[i + 1]!.id : tailBefore;
+					this.#place(entry, parent, tailBefore, next, walk);
+				}
+				return;
+			}
+		}
+
 		const oldIndex = new Map<string, number>();
 		if (oldEntries.length > 0) {
 			const keep = new Set<string>();
@@ -997,6 +1038,9 @@ export class Reconciler {
 			}
 		} else if (state.weak?.deref() === this.#identity(state, next)) {
 			this.#revisitComponent(state, settled);
+			// Already settled and finished for this exact node identity: skip
+			// re-running #finish() (entries, wireProps, propKeys, childIds, WeakRef).
+			return;
 		} else {
 			this.#replaceSettled(state, next, parent, before, settled);
 		}

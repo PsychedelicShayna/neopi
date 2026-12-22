@@ -6,6 +6,7 @@
  * reviver that pins the disposed session leaks one full session graph per
  * spawned subagent.
  */
+import { $ } from "bun";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -27,11 +28,8 @@ import { localSession } from "../helpers/local-session";
 
 const AGENT_ID = "ParkedRelease";
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
-// After earlier files warm the session code, JSC's optimizing-JIT worklist can
-// keep an object referenced by an in-flight compile reachable for a few seconds
-// (observed ~4 s locally, >8 s on loaded CI runners); collection is polled past
-// that window. A healthy release returns on the first poll that sees it collected,
-// so the deadline only bounds how long a real leak takes to fail.
+const synchronousJit = process.env.BUN_JSC_useConcurrentJIT === "0";
+// The GC deadline bounds leak detection, not background compiler completion.
 const COLLECT_DEADLINE_MS = 15_000;
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
@@ -49,6 +47,7 @@ function restoreEnvValue(key: string, value: string | undefined): void {
 }
 
 beforeEach(async () => {
+	if (!synchronousJit) return;
 	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-parked-release-"));
 	const home = path.join(root, "home");
@@ -62,6 +61,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	if (!synchronousJit) return;
 	await AgentLifecycleManager.global().dispose();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
@@ -163,7 +163,27 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 	};
 }
 
-it("releases a parked keep-alive subagent's session while the agent stays revivable", async () => {
+/** In-flight optimizing JIT plans can root otherwise collectible objects after earlier suites warm the code. */
+function retentionTest(name: string, exercise: () => Promise<void>): void {
+	it(
+		name,
+		async () => {
+			if (synchronousJit) return exercise();
+			// Set this before JSC starts, without changing the rest of the singleton bucket.
+			const pattern = `^${RegExp.escape(name)}$`;
+			const result = await $`${process.execPath} test ${import.meta.path} --test-name-pattern ${pattern}`
+				.env({ ...process.env, BUN_JSC_useConcurrentJIT: "0" })
+				.quiet()
+				.nothrow();
+			const stderr = result.stderr.toString();
+			expect(result.exitCode, stderr).toBe(0);
+			expect(stderr).toContain("1 pass");
+		},
+		30_000,
+	);
+}
+
+retentionTest("releases a parked keep-alive subagent's session while the agent stays revivable", async () => {
 	const run = await runKeptAliveSubagent();
 	try {
 		const sessionRef = weakRefToLiveSession(AGENT_ID);
@@ -178,9 +198,9 @@ it("releases a parked keep-alive subagent's session while the agent stays reviva
 	} finally {
 		run.close();
 	}
-}, 30_000);
+});
 
-it("parks without retaining the run's settings overlay and revives with the settings it wrote", async () => {
+retentionTest("parks without retaining the run's settings overlay and revives with the settings it wrote", async () => {
 	const run = await runKeptAliveSubagent();
 	try {
 		// A write the subagent made to its own settings during the run.
@@ -197,4 +217,4 @@ it("parks without retaining the run's settings overlay and revives with the sett
 	} finally {
 		run.close();
 	}
-}, 30_000);
+});

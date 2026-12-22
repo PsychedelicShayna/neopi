@@ -16,6 +16,11 @@ npi ctl %3 rpc set_subagent_thinking_level '{"subagentId":"Worker","level":"high
 npi ctl %3 rpc set_subagent_fast '{"subagentId":"Worker","enabled":true}'
 ```
 
+`npi ctl <target> state` shows the current model as `provider/id`, effort, fast
+mode (`off`, `on (inactive)`, or `active`), session name and transcript file.
+With `--json`, those fields are under `session`. In the [ctl tool](./tools/ctl.md),
+omit the target or pass `self` to read or change your own session.
+
 Read `state` before a write. Pass `if` revisions on draft and surface commands. A stale revision is `conflict` and the pane shows `⌁ <label> backed off`. Retry only after re-reading state. Do not use `tmux send-keys` on npi panes.
 
 `app.suspend`, `app.exit` (which would close the socket before replying), external `$EDITOR`, and `/todo edit` are exempt and return an explicit `exempt_*` error. `app.clear` clears the composer without entering the human Ctrl-C double-press shutdown path. Everything else a human can do from the keyboard is reachable by `input`, `keys`, `action`, or a structured twin (`set_model`, `settings_set`, `dialog_answer`).
@@ -156,6 +161,13 @@ stdio RPC. Request ids and responses pass through unchanged. A blocked stdout
 pauses owner-frame consumption until the consumer drains. A blocked control socket
 pauses stdin consumption, including frames already buffered in the current chunk,
 until the socket drains.
+
+Before opting in to rich Ask or Form on an attachment, check that the terminal
+owner's `ready.capabilities` includes `rich_dialog_provenance_v1`. This confirms
+that the presenter is attached and that preparation and slash commands have
+bounded dialog routing. If the flag is absent, leave both opt-ins disabled.
+An attachment receives its capabilities at authentication; reconnect to
+read them again.
 
 With `session_journal_events`, attachment also relays native journal commits,
 leaf changes, session identity changes and durable message-ID associations.

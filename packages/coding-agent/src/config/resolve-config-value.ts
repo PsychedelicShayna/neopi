@@ -103,8 +103,13 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
  */
 export async function resolveConfigValue(valueConfig: string): Promise<string | undefined> {
 	if (isCommandConfigValue(valueConfig)) return await executeCommand(valueConfig);
-	const envValue = $envExact(valueConfig);
-	return envValue || valueConfig;
+	return peekConfigValue(valueConfig);
+}
+
+/** Read exactly the value the resolver can reuse now, without invoking a command. */
+export function peekConfigValue(valueConfig: string): string | undefined {
+	if (isCommandConfigValue(valueConfig)) return commandResultCache.get(commandKey(valueConfig));
+	return $envExact(valueConfig) || valueConfig;
 }
 
 /**

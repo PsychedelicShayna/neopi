@@ -28,7 +28,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsDirectoryFor, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	findRetryFallbackCandidates,
@@ -38,11 +38,12 @@ import {
 	resolveRetryFallbackChainKey,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { trackSessionDefinitionsRoot } from "@oh-my-pi/pi-coding-agent/task/session-definitions";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -126,7 +127,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
-		sessionManager: { getCwd: () => process.cwd() },
+		sessionManager: { getCwd: () => process.cwd(), getArtifactsDir: () => null },
 		getMountedXdevToolNames: () => [],
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
@@ -236,6 +237,7 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
+			getArtifactsDir: () => null,
 			getArtifactManager: () => undefined,
 		},
 		get sessionFile() {
@@ -451,6 +453,26 @@ describe("persisted subagent revival", () => {
 			expect(revived.getActiveToolNames()).toContain("yield");
 			expect(revived.getEnabledToolNames()).not.toContain("bash");
 			expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
+		} finally {
+			await revived?.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("cold-revives a restricted agent with its dedicated IRC grant and no write tool", async () => {
+		const cwd = makeTempDir("@pi-revive-irc-grant-");
+		const sessionFile = await createPersistedSession(cwd, true, "default", undefined, { tools: ["irc"] });
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const ref = AgentRegistry.global().register(createRef(sessionFile));
+		let revived: AgentSession | undefined;
+		try {
+			const reviver = await createFactory(cwd, undefined, { authStorage, modelRegistry })(ref);
+			if (!reviver) throw new Error("Expected a persisted reviver");
+			revived = localSession(await reviver(ref));
+			expect(revived.getActiveToolNames()).toContain("irc");
+			expect(revived.getEnabledToolNames()).not.toContain("write");
 		} finally {
 			await revived?.dispose();
 			authStorage.close();
@@ -1021,6 +1043,7 @@ describe("persisted subagent revival", () => {
 		});
 		const registry = AgentRegistry.global();
 		const parentId = "persisted-local-mention-parent";
+		const parentArtifacts = path.join(parentCwd, "parent-artifacts");
 		const childId = "persisted-local-mention-child";
 		registry.register({
 			id: parentId,
@@ -1031,7 +1054,7 @@ describe("persisted subagent revival", () => {
 			sessionFile: null,
 			session: {
 				model: parentModel,
-				sessionManager: { getCwd: () => parentCwd },
+				sessionManager: { getCwd: () => parentCwd, getArtifactsDir: () => parentArtifacts },
 				effectiveExtensionRoots: parentRoots,
 				getSessionAgents: () => parentAgents,
 			} as unknown as AgentSession,
@@ -1052,7 +1075,10 @@ describe("persisted subagent revival", () => {
 		);
 		try {
 			expect((await lifecycle.ensureLive(childId)).model).toBe(target);
-			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots);
+			// File definitions use the parent's cwd and roots, but Session definitions belong to the
+			// owning root conversation: this unowned ref has none, and never borrows the parent's artifacts.
+			expect(discover).toHaveBeenCalledWith(parentCwd, undefined, parentRoots, { sessionDir: undefined });
+			expect(options?.sessionDefinitionsRoot?.()).toMatchObject({ dir: null });
 			expect(options?.assertDispatchModel).toBeDefined();
 			expect(options!.assertDispatchModel!(target)).toBeUndefined();
 			expect(() => options!.assertDispatchModel!(rootMentionModel)).toThrow(/not approved/);
@@ -1060,6 +1086,59 @@ describe("persisted subagent revival", () => {
 			await lifecycle.dispose();
 			registry.unregister(childId);
 			registry.unregister(parentId);
+		}
+	});
+
+	it("cold-revives a child and its nested child into the conversation they were spawned in after the root moves and starts /new", async () => {
+		const cwd = makeTempDir("@pi-revive-relocated-root-");
+		const rootManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await rootManager.ensureOnDisk();
+		const tracker = trackSessionDefinitionsRoot(rootManager);
+		const conversation = rootManager.getSessionId();
+		const registry = AgentRegistry.global();
+		const childId = "persisted-relocated-child";
+		const nestedId = "persisted-relocated-nested";
+		const created: CreateAgentSessionOptions[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (options) created.push(options);
+			return {
+				session: Object.assign(createRevivedSession([]).session, {
+					dispose: async () => options?.sessionManager?.close(),
+				}),
+			} as CreateAgentSessionResult;
+		});
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			status: "idle",
+			session: {
+				sessionManager: rootManager,
+				getSessionDefinitionsRoot: tracker.root,
+			} as unknown as AgentSession,
+		});
+		registry.register({ ...createRef(await createPersistedSession(cwd)), id: childId, parentId: "Main" });
+		registry.register({ ...createRef(await createPersistedSession(cwd)), id: nestedId, parentId: childId });
+		const lifecycle = new AgentLifecycleManager(registry);
+		lifecycle.setPersistedSubagentReviverFactory(createFactory(cwd), () => 0);
+		try {
+			// Nothing reads the record between the move and `/new`.
+			fs.mkdirSync(path.join(cwd, "moved"));
+			await rootManager.moveTo(path.join(cwd, "moved"), path.join(cwd, "sessions-moved"));
+			const moved = { owner: conversation, dir: artifactsDirectoryFor(rootManager.getSessionFile()) };
+			await rootManager.newSession();
+			expect(rootManager.getSessionId()).not.toBe(conversation);
+			await lifecycle.ensureLive(childId);
+			await lifecycle.ensureLive(nestedId);
+			expect(created.map(options => options.sessionDefinitionsRoot?.())).toEqual([moved, moved]);
+			expect(tracker.root().dir).not.toBe(moved.dir);
+		} finally {
+			await lifecycle.dispose();
+			registry.unregister(nestedId);
+			registry.unregister(childId);
+			registry.unregister("Main");
+			tracker.dispose();
+			await rootManager.close();
 		}
 	});
 
@@ -1141,7 +1220,7 @@ describe("persisted subagent revival", () => {
 					sessionFile: null,
 					session: {
 						model: parentModel,
-						sessionManager: { getCwd: () => cwd },
+						sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null },
 						effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 						getSessionAgents: () => agents,
 					} as unknown as AgentSession,
@@ -1267,7 +1346,7 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: { getCwd: () => cwd, getArtifactsDir: () => null, getArtifactManager: () => undefined },
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,
@@ -1292,7 +1371,7 @@ describe("persisted subagent revival", () => {
 			parentId: "Main",
 			session: {
 				model: parentModel,
-				sessionManager: { getCwd: () => "/tmp" },
+				sessionManager: { getCwd: () => "/tmp", getArtifactsDir: () => null },
 				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 				getSessionAgents: () => [],
 			} as unknown as AgentSession,
@@ -1444,7 +1523,7 @@ describe("persisted subagent revival", () => {
 		await reviver(ref);
 
 		expect(capturedOptions?.modelPattern).toEqual(["@review-fast", "anthropic/claude-sonnet-4-5"]);
-		expect(capturedOptions?.modelPatternAuthFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 	});
 
 	it("restores compaction threshold behavior after parent settings change", async () => {
@@ -1492,7 +1571,7 @@ describe("persisted subagent revival", () => {
 		await reviver(ref);
 
 		expect(capturedOptions?.modelPattern).toBe("anthropic/claude-sonnet-4-5");
-		expect(capturedOptions?.modelPatternAuthFallback).toBe("anthropic/claude-sonnet-4-5");
+		expect(capturedOptions?.modelPatternParentFallback).toBe("anthropic/claude-sonnet-4-5");
 	});
 
 	it("reinstalls the spawn's subagent fallback chain so it still routes at a changed effort (#13789)", async () => {
@@ -2469,32 +2548,29 @@ describe("buildWakeRelayBody", () => {
 			expect(await Bun.file(sessionFile).exists()).toBe(false);
 		});
 
-		it("refuses a transcript deleted between open's snapshot read and its adoption", async () => {
+		it("refuses a transcript deleted between open's header probe and its snapshot read", async () => {
 			const cwd = makeTempDir("@pi-revive-stale-read-");
 			const sessionFile = await createPersistedSession(cwd);
 			const ref = createRef(sessionFile);
 			const reviver = await createFactory(cwd)(ref);
 			if (!reviver) throw new Error("Expected a persisted reviver");
-			// Delete the transcript from inside its own snapshot read: open()
-			// has resolved loadSessionFile but has not adopted the snapshot
-			// yet, so the reviver must fail closed on the fresh state instead
-			// of reviving stale history. Single-shot: only the snapshot read
-			// mutates, so the publish-time re-read observes the deletion.
-			const originalReadText = FileSessionStorage.prototype.readText;
-			const readTextSpy = vi.spyOn(FileSessionStorage.prototype, "readText").mockImplementationOnce(async function (
-				this: FileSessionStorage,
-				p: string,
-			) {
-				const text = await originalReadText.call(this, p);
+			// Delete the transcript from inside the header probe open() resolves
+			// the recorded cwd from: the journal read that follows the probe is
+			// the snapshot open() adopts, so the reviver must fail closed on it
+			// instead of reviving history the probe saw.
+			const originalReadSessionHeader = sessionLoader.readSessionHeader;
+			const probeSpy = vi.spyOn(sessionLoader, "readSessionHeader").mockImplementationOnce(async p => {
+				const header = await originalReadSessionHeader(p);
 				await fs.promises.rm(p);
-				return text;
+				return header;
 			});
 			try {
 				await expect(reviver(ref)).rejects.toThrow(/ENOENT/);
+				expect(probeSpy).toHaveBeenCalledTimes(1);
 				// Fail closed without minting: the missing path stays missing.
 				expect(await Bun.file(sessionFile).exists()).toBe(false);
 			} finally {
-				readTextSpy.mockRestore();
+				probeSpy.mockRestore();
 			}
 		});
 

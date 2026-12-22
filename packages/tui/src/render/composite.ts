@@ -12,7 +12,11 @@ export function compositeLineAt(
 	totalWidth: number,
 ): string {
 	// A full-width image row owns its terminal row; the writer must see its exact placement shape.
-	if (startCol === 0 && overlayWidth >= totalWidth && TERMINAL.isImageLine(overlayLine)) return overlayLine;
+	// Only an overwide row (stale Unicode placeholder cells after a shrink) is cut to the terminal
+	// width; a correctly sized placement sequence passes through untouched.
+	if (startCol === 0 && overlayWidth >= totalWidth && TERMINAL.isImageLine(overlayLine)) {
+		return visibleWidth(overlayLine) > totalWidth ? sliceByColumn(overlayLine, 0, totalWidth, true) : overlayLine;
+	}
 	if (TERMINAL.isImageLine(baseLine)) {
 		// Full-width overlays such as /switch are opaque: replace the
 		// Unicode placeholder cells so the image cannot cover the modal.
@@ -20,6 +24,21 @@ export function compositeLineAt(
 		if (startCol !== 0 || overlayWidth < totalWidth) return baseLine;
 		const overlay = sliceWithWidth(overlayLine, 0, totalWidth, true);
 		return SEGMENT_RESET + overlay.text + " ".repeat(Math.max(0, totalWidth - overlay.width));
+	}
+
+	if (baseLine.length === 0 && startCol === 0) {
+		const maxOverlayWidth = Math.min(overlayWidth, totalWidth);
+		const overlay = sliceWithWidth(overlayLine, 0, maxOverlayWidth, true);
+		const overlayPad = Math.max(0, maxOverlayWidth - overlay.width);
+		const actualOverlayWidth = Math.max(maxOverlayWidth, overlay.width);
+		const afterPad = Math.max(0, totalWidth - actualOverlayWidth);
+		const r = SEGMENT_RESET;
+		const result = r + overlay.text + " ".repeat(overlayPad) + r + " ".repeat(afterPad);
+		const resultWidth = overlay.width + overlayPad + afterPad;
+		if (resultWidth <= totalWidth && !overlay.text.includes("\x1b]")) {
+			return result;
+		}
+		return visibleWidth(result) <= totalWidth ? result : sliceByColumn(result, 0, totalWidth, true);
 	}
 
 	// Single pass through baseLine extracts both before and after segments

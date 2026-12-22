@@ -6,10 +6,13 @@ import { getSettingsForTab, SETTING_TABS, TAB_GROUPS } from "@oh-my-pi/pi-tui/ov
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
 import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
+import { getSelectListTheme, initTheme, setTheme } from "@oh-my-pi/pi-tui/theme";
 import { plainText } from "@oh-my-pi/pi-tui/native/spans";
 import { cfgRetryUsageAwareFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
+import { wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
 
 beforeAll(async () => {
 	await initTheme();
@@ -130,6 +133,88 @@ describe("settings layout", () => {
 		const nextRendered = selector.render(80).join("\n");
 		expect(nextRendered).toContain("Claude Code");
 		expect(nextRendered).toContain("Preview:");
+	});
+
+	it.each(["en", "es"] as const)("shows the longest current %s setting descriptions at 80 columns", locale => {
+		const previous = getLocale();
+		const host = createSettingsHost(Settings.isolated(), "global");
+		try {
+			setLocale(locale);
+			const longest = SETTING_TABS.flatMap(tab => getSettingsForTab(host.entries, tab))
+				.filter(def => def.condition?.() !== false)
+				.map(def => ({ def, help: wrapTextWithAnsi(def.description, 72) }))
+				.sort((a, b) => b.help.length - a.help.length)
+				.slice(0, 3);
+			expect(longest[0]!.help.length).toBeGreaterThan(3);
+			const selector = new SettingsSelectorComponent(
+				{
+					settings: host,
+					plugins: createPluginSettingsHost(process.cwd()),
+					availableThinkingLevels: [],
+					thinkingLevel: undefined,
+					availableThemes: ["dark", "light"],
+					providers: [],
+				},
+				{ onChange: () => {}, onCancel: () => {} },
+			);
+			try {
+				for (const { def, help } of longest) {
+					selector.handleNativeEvent({ type: "action", key: "", act: "page", value: def.tab, mods: [] });
+					selector.handleNativeEvent({ type: "select", key: "", item: def.path });
+					const lines = selector.render(80).map(plainText);
+					expect(lines[0]).not.toContain("Ctrl+");
+					for (const line of help) expect(lines.some(rendered => rendered.includes(line.trim()))).toBe(true);
+				}
+			} finally {
+				selector.dispose();
+			}
+		} finally {
+			setLocale(previous);
+		}
+	});
+
+	it.each([14, 40])("keeps the Tool Calling Mode choice visible at 80×14 after starting at 80×%i", initialHeight => {
+		const settings = Settings.isolated();
+		const selector = new SettingsSelectorComponent(
+			{
+				settings: createSettingsHost(settings, "session"),
+				plugins: createPluginSettingsHost(process.cwd()),
+				availableThinkingLevels: [],
+				thinkingLevel: undefined,
+				availableThemes: [],
+				providers: [],
+			},
+			{ onChange: () => {}, onCancel: () => {} },
+		);
+		const original = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		Object.defineProperty(process.stdout, "rows", { configurable: true, value: initialHeight });
+		try {
+			selector.handleNativeEvent({ type: "action", key: "", act: "page", value: "context", mods: [] });
+			selector.handleNativeEvent({ type: "activate", key: "", item: cfgToolsFormat.id });
+			const cursor = getSelectListTheme().symbols?.cursor ?? "❯";
+			for (const option of ["Auto", "Native", "GLM", "Hermes", "Kimi", "XML"]) {
+				const screen = selector.render(80).map(Bun.stripANSI);
+				expect(screen.length).toBeLessThanOrEqual(initialHeight);
+				expect(screen.some(line => line.includes(`${cursor} ${option}`))).toBe(true);
+				if (option !== "XML") selector.handleInput("\x1b[B");
+			}
+			if (initialHeight !== 14) {
+				Object.defineProperty(process.stdout, "rows", { configurable: true, value: 14 });
+				const screen = selector.render(80).map(Bun.stripANSI);
+				expect(screen).toHaveLength(14);
+				expect(screen.some(line => line.includes(`${cursor} XML`))).toBe(true);
+				// Keep the preceding choice when it fits, rather than scrolling
+				// farther than the final compact viewport actually needs.
+				expect(screen.some(line => line.includes("Kimi"))).toBe(true);
+			}
+			expect(cfgToolsFormat.get(settings)).toBe("auto");
+			selector.handleInput("\r");
+			expect(cfgToolsFormat.get(settings)).toBe("xml");
+		} finally {
+			selector.dispose();
+			if (original) Object.defineProperty(process.stdout, "rows", original);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
 	});
 
 	it.each(["/<live>|<voice>", "re:<live>|<voice>"])(

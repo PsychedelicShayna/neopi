@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getKeybindings } from "../keybindings";
 import { extractPrintableText, matchesKey } from "../keys";
 import type { MouseRoutable, SgrMouseEvent } from "../mouse";
@@ -132,6 +133,7 @@ export class FormField implements Component, Focusable, MouseRoutable {
 	#focused = false;
 	#controlLineOffset = 0;
 	#controlLineCount = 0;
+	#availableRows?: number;
 	#memoWidth = -1;
 	#memoBefore: readonly string[] | undefined;
 	#memoControl: readonly string[] | undefined;
@@ -289,11 +291,26 @@ export class FormField implements Component, Focusable, MouseRoutable {
 		}
 	}
 
+	/** Leave room for the form chrome when an enclosing viewport bounds a choice field. */
+	setAvailableRows(rows: number): void {
+		this.#availableRows = rows;
+	}
+
+	/** Measure chrome before choosing a viewport; do not render or scroll the choices. */
+	minimumChoiceRows(width: number): number {
+		return this.control instanceof SelectList
+			? this.#beforeControl.render(width).length + this.control.minimumRows + this.#afterControl.render(width).length
+			: 0;
+	}
+
 	render(width: number): readonly string[] {
 		const renderWidth = Math.max(1, width);
 		const before = this.#beforeControl.render(renderWidth);
-		const control = this.control.render(renderWidth);
 		const after = this.#afterControl.render(renderWidth);
+		if (this.#availableRows !== undefined && this.control instanceof SelectList) {
+			this.control.fitRows(this.#availableRows - before.length - after.length);
+		}
+		const control = this.control.render(renderWidth);
 		this.#controlLineOffset = before.length;
 		this.#controlLineCount = control.length;
 		if (
@@ -406,7 +423,7 @@ export class TextFormField extends FormField {
 				return;
 			}
 			if (empty === "reject") {
-				this.setError(this.#options.emptyError ?? "A value is required.");
+				this.setError(this.#options.emptyError ?? t("overlays.form.value_required"));
 				return;
 			}
 		}
@@ -483,7 +500,7 @@ export class SelectFormField extends FormField {
 		const previewText = options.getPreview ? new StyledText(options.getPreview(), text => text) : undefined;
 		super(selectList, {
 			...options,
-			previewLabel: previewText ? (options.previewLabel ?? "Preview:") : undefined,
+			previewLabel: previewText ? (options.previewLabel ?? t("tui.components.form.preview")) : undefined,
 			preview: previewText,
 		});
 		this.selectList = selectList;
@@ -495,7 +512,7 @@ export class SelectFormField extends FormField {
 		this.#sheet = new SelectListSheet(
 			selectList,
 			options.picker ?? {
-				title: options.label ?? "Select",
+				title: options.label ?? t("tui.components.form.select"),
 				...(options.description ? { subtitle: options.description } : {}),
 				searchable: true,
 			},

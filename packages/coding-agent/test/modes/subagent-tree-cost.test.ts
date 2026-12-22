@@ -96,6 +96,15 @@ describe("sumSubagentTreeCost", () => {
 					sessionFile: path.join(artifacts, "__advisor.jsonl"),
 					cost: 5,
 				}),
+				// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
+				// its own id; the root's own transcript and its advisor stay out of the tree.
+				ref("acp:root", { kind: "main", sessionFile: root, cost: 10 }),
+				ref("acp:root/advisor", {
+					kind: "advisor",
+					parentId: "acp:root",
+					sessionFile: path.join(artifacts, "__advisor.jsonl"),
+					cost: 5,
+				}),
 				// A previous session's agent still in the process-global registry.
 				ref("Old", { sessionFile: path.resolve("sessions", "old", "Old.jsonl"), cost: 7 }),
 				// File-less and not observed by this session.
@@ -108,7 +117,7 @@ describe("sumSubagentTreeCost", () => {
 		expect(cost).toBeCloseTo(0.123, 10);
 	});
 
-	it("prefers live observer progress over persisted history", () => {
+	it("uses tracked progress for file-backed and file-less workers without probing every ref", () => {
 		const observers = new SessionObserverRegistry();
 		const bus = new EventTarget();
 		observers.subscribeToEventBus(
@@ -121,24 +130,38 @@ describe("sumSubagentTreeCost", () => {
 			},
 			{ on: () => () => {} },
 		);
-		bus.dispatchEvent(
-			new CustomEvent("task:subagent:progress", {
-				detail: {
-					index: 0,
-					agent: "task",
-					agentSource: "bundled",
-					task: "t",
-					progress: { id: "A", tokens: 5, requests: 2, toolCount: 1, cost: 0.25, durationMs: 100 },
-				},
-			}),
-		);
+		for (const [id, cost] of [
+			["A", 0.25],
+			["Fileless", 0.5],
+			["Outside", 1],
+		] as const) {
+			bus.dispatchEvent(
+				new CustomEvent("task:subagent:progress", {
+					detail: {
+						index: 0,
+						agent: "task",
+						agentSource: "bundled",
+						task: "t",
+						progress: { id, tokens: 5, requests: 2, toolCount: 1, cost, durationMs: 100 },
+					},
+				}),
+			);
+		}
+		const getSession = spyOn(observers, "getSession");
+		const getSessions = spyOn(observers, "getSessions");
 		const cost = sumSubagentTreeCost({
-			refs: [ref("A", { status: "running", cost: 0.1 })],
+			refs: [
+				ref("A", { status: "running", cost: 0.1 }),
+				ref("Fileless", { sessionFile: null, cost: 0.1 }),
+				ref("Outside", { sessionFile: path.resolve("sessions", "old", "Outside.jsonl") }),
+			],
 			observers,
 			rootSessionFile: root,
 			sessionCosts: new WeakMap(),
 		});
-		expect(cost).toBeCloseTo(0.25);
+		expect(cost).toBeCloseTo(0.75);
+		expect(getSession).not.toHaveBeenCalled();
+		expect(getSessions).not.toHaveBeenCalled();
 	});
 
 	it("keeps cumulative direct billing across changing tails and compaction without scanning session statistics", async () => {

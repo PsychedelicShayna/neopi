@@ -35,10 +35,10 @@ function item(repo: string, node: Node) { return { repo, number: node.number, ti
 export function wheelStage(labels: string[], kind: "issue" | "pull", state: string, review?: string): string | null {
  const names = new Set(labels.map(l => l.toLowerCase()));
  if (["nightly", "state: nightly", "status: nightly"].some(l => names.has(l))) return "nightly";
- if (kind === "pull") return state === "MERGED" ? "merged" : state === "CLOSED" ? null : review || ["review", "review: requested", "review: open (codex)"].some(l => names.has(l)) ? "review" : "pr";
+ if (kind === "pull") return state === "MERGED" ? "merged" : state === "CLOSED" ? null : review || names.has("review") ? "review" : "pr";
  if (state !== "OPEN") return null;
- if (["implementing", "agent: started", "human: started", "state: implementing"].some(l => names.has(l))) return "implementing";
- if (["ready", "agent: pending", "state: ready"].some(l => names.has(l))) return "ready";
+ if (["implementing", "state: implementing"].some(l => names.has(l))) return "implementing";
+ if (["ready", "state: ready"].some(l => names.has(l))) return "ready";
  return null;
 }
 export function buildGithubRouter(opts: { gh?: Gh; home?: string; workspaces?: string[] } = {}) {

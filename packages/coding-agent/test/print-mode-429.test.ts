@@ -120,7 +120,9 @@ describe("print mode provider retry budget (#627)", () => {
 							stdin: "ignore",
 							stdout: "pipe",
 							stderr: "pipe",
-							timeout: 15_000,
+							// This is a liveness bound, not a startup speed assertion. Cold CLI startup
+							// and shutdown under CI load must not obscure the exact HTTP retry budget.
+							timeout: 40_000,
 						},
 					);
 					const [code, stdout, stderr] = await Promise.all([
@@ -152,7 +154,7 @@ describe("print mode provider retry budget (#627)", () => {
 					await root.remove();
 				}
 			},
-			25_000,
+			50_000,
 		);
 	}
 });

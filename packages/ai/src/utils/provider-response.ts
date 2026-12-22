@@ -1,7 +1,7 @@
 import type { Api, Model, ProviderResponseMetadata, StreamOptions } from "../types";
 
 export function normalizeProviderResponse(
-	response: Response,
+	response: Pick<Response, "status" | "headers">,
 	requestId?: string | null,
 	metadata?: Record<string, unknown>,
 ): ProviderResponseMetadata {

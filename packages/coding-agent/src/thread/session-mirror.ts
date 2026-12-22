@@ -44,6 +44,8 @@ import type { SubagentModelSelection, SubagentModelSelectionResult } from "../re
 import type {
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
+	AgentViewTreeOptions,
+	AgentViewTreeResult,
 	AgentViewSession,
 	AgentViewToolSchema,
 	ToolExecutionUpdateEvent,
@@ -58,13 +60,17 @@ import type {
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycleResult,
+	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageEntry, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { TreeNavigationExpected } from "../session/tree-navigation";
+import type { ControlActor } from "../control/actor";
+import type { FocusedAgentCommandResult } from "../slash-commands/focused-agent-command";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RemoteObject, RpcMethod } from "./rpc";
@@ -74,6 +80,7 @@ export interface SessionMirrorState {
 	isStreaming: boolean;
 	runStartedAt: number | undefined;
 	ircWakesPending: boolean;
+	hasPendingWake: boolean;
 	/** Senders with a message still queued for a turn of its own (backs `hasQueuedIrcFrom`). */
 	ircQueuedFrom: string[];
 	isPaused: boolean;
@@ -156,14 +163,6 @@ export interface SessionQueuedEntry {
 	readonly claimed: boolean;
 }
 
-/** Approvals a session holds for the rest of its conversation (backs `hasSessionApproval` / `getApprovalGrants`). */
-export interface SessionApprovalState {
-	/** Approval scope keys the session's extension runner granted. */
-	readonly scopes: readonly string[];
-	/** `always-ask-cached` grant keys of the conversation tier. */
-	readonly grants: readonly string[];
-}
-
 /** View-only data of a worker-homed session, published while main watches it (see the module doc). */
 export interface SessionViewState {
 	/** Bounded home-owned control facts, present after the initial watched snapshot. */
@@ -173,7 +172,7 @@ export interface SessionViewState {
 	/** Provider-facing session id (`AgentSession.sessionId`). */
 	providerSessionId: string;
 	sessionName: string | undefined;
-	seanceSourceArtifactsDir: string | null;
+	additionalDirectories: string[];
 	leafId: string | null;
 	/** Effort applied to the agent loop (`agent.state.thinkingLevel`). */
 	agentEffort: Effort | undefined;
@@ -195,7 +194,6 @@ export interface SessionViewState {
 	compactionSpeculation: "idle" | "running" | "armed";
 	contextUsageRevision: number;
 	contextUsage: ContextUsage | undefined;
-	isGeneratingHandoff: boolean;
 	isRetrying: boolean;
 	retryAttempt: number;
 	isTtsrAbortPending: boolean;
@@ -208,7 +206,6 @@ export interface SessionViewState {
 	todoPhases: TodoPhase[];
 	queuedMessages: SessionQueuedMessages;
 	restorableQueue: SessionRestorableQueue;
-	approvals: SessionApprovalState;
 	ephemeralMaxTokensPreservesRequest: boolean;
 	settings: SessionSettingsSource;
 	/**
@@ -253,9 +250,10 @@ export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
+	dispose: RpcMethod<[options: AgentSessionDisposeOptions | undefined, held: string[]], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	relocateTranscript: RpcMethod<[source: string, destination: string, oldRoot?: string], boolean>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -276,25 +274,25 @@ export type SessionHostProtocol = {
 	popQueuedMessage: RpcMethod<[id: string], void>;
 	setTodoPhases: RpcMethod<[phases: TodoPhase[]], void>;
 	appendCustomEntry: RpcMethod<[customType: string, data: unknown], void>;
-	appendModelUsage: RpcMethod<
-		[
-			usage: Pick<
-				ModelUsageEntry,
-				"purpose" | "role" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage"
-			>,
-			owner: { sessionId: string; parentId: string | null },
-		],
-		void
-	>;
+	commitUserTodoEdit: RpcMethod<[phases: TodoPhase[], reminder: string], void>;
+	appendLabelChange: RpcMethod<[entryId: string, label: string | undefined, expected: TreeNavigationExpected], string>;
+	navigateTree: RpcMethod<[entryId: string, options: AgentViewTreeOptions], AgentViewTreeResult>;
+	abortBranchSummary: RpcMethod<[], void>;
+	resumeAfterAskReanswer: RpcMethod<[request: { expected: TreeNavigationExpected; resumeToken: string }], void>;
+	listCurrentProviderOAuthAccounts: RpcMethod<[], SessionOAuthAccountList | undefined>;
+	pinProviderOAuthAccount: RpcMethod<[provider: string, credentialId: number], boolean>;
+	appendModelUsage: RpcMethod<[usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }], void>;
 	flushSession: RpcMethod<[], void>;
 	ensureOnDisk: RpcMethod<[], void>;
 	getArtifactPath: RpcMethod<[id: string], string | null>;
-	getArtifactContent: RpcMethod<[id: string], string | null>;
 	resume: RpcMethod<[], void>;
 	retry: RpcMethod<[], boolean>;
+	runFocusedAgentCommand: RpcMethod<
+		[text: string, actor?: ControlActor, images?: ImageContent[]],
+		FocusedAgentCommandResult
+	>;
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
-	abortHandoff: RpcMethod<[], void>;
 	setModelTemporary: RpcMethod<
 		[model: Model, thinkingLevel?: ConfiguredThinkingLevel, options?: { ephemeral?: boolean }],
 		void
@@ -345,9 +343,16 @@ export type SessionBridgeProtocol = {
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
-	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
+	dispose: RpcMethod<
+		[session: AgentSessionHandle, options: AgentSessionDisposeOptions | undefined, held: string[]],
+		void
+	>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	relocateTranscript: RpcMethod<
+		[session: AgentSessionHandle, source: string, destination: string, oldRoot?: string],
+		boolean
+	>;
 	setSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle, level: ThinkingLevel], string | undefined>;
 	cycleSubagentThinkingLevel: RpcMethod<[session: AgentSessionHandle], ConfiguredThinkingLevel | undefined>;
 	setSubagentModel: RpcMethod<
@@ -376,6 +381,7 @@ export const SESSION_STATE_READERS: {
 	isStreaming: session => session.isStreaming,
 	runStartedAt: session => session.runStartedAt,
 	ircWakesPending: session => session.ircWakesPending,
+	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],

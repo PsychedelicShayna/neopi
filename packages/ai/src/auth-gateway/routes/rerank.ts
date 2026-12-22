@@ -16,7 +16,7 @@ import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse
 /** OpenRouter-compatible `POST /v1/rerank` gateway handler. */
 export async function handleRerank(bootOpts: AuthGatewayRouteOptions, req: Request, peer: string): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
+	const requestId = bootOpts.activityRequest?.id ?? crypto.randomUUID();
 	const controller = mirrorRequestAbort(req);
 	const aborted = (): Response => codedErrorResponse(499, "request_aborted", "client closed request");
 	if (controller.signal.aborted) return aborted();
@@ -55,13 +55,14 @@ export async function handleRerank(bootOpts: AuthGatewayRouteOptions, req: Reque
 		...gatewayRequestLogFields(bootOpts, apiKey),
 	});
 
+	const releaseMeter = bootOpts.drain?.trackTurn?.(model.provider, "unbound");
 	try {
 		const result = await rerank(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "rerank", peer),
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
+		recordGatewayUsage(bootOpts, model, client, result.usage);
 		return json(
 			200,
 			rerankWire.encodeResponse(
@@ -77,5 +78,7 @@ export async function handleRerank(bootOpts: AuthGatewayRouteOptions, req: Reque
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway rerank failed", { format: "rerank", error: classified.message, peer });
 		return codedErrorResponse(classified.status, classified.type, classified.message);
+	} finally {
+		releaseMeter?.();
 	}
 }

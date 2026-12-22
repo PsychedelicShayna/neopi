@@ -126,6 +126,18 @@ wantsKeyRelease = true;
 
 Then use `isKeyRelease()` / `isKeyRepeat()` if needed.
 
+### Double-press gestures
+
+A component that reads a key as half of a timed double press (Esc Esc, Ctrl+C Ctrl+C) declares it:
+
+```ts
+readsDoublePress(data: string): boolean {
+	return matchesKey(data, "escape");
+}
+```
+
+For a declared key, the TUI waits one 30 fps frame before repainting, so a second press already queued is handled before a slow frame can use up the window. Other keys, such as an Escape that closes a menu, paint at the input cadence. The declaration belongs to the component receiving input, including the editor below a paint-only overlay. Without a declaration, only Ctrl+C gets the wait.
+
 ## Focus, overlays, and cursor
 
 - `TUI.setFocus(component)` routes input to that component.

@@ -10,6 +10,7 @@ import { getNextTimeBasedPricingTransition } from "@oh-my-pi/pi-catalog/models";
 import type { Model, ModelCost } from "@oh-my-pi/pi-catalog/types";
 import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import {
 	type Component,
 	type ComposerStyle,
@@ -44,7 +45,7 @@ import { canReuseCachedPr, createPrCacheContext, isSamePrCacheContext, type PrCa
 import { summarizeUsageResetCredits } from "../overlays/usage-display";
 import { getPreset } from "./presets";
 import { describeSegment, renderSegment, type SegmentContext } from "./segments";
-import { parseUsageBarSegmentId } from "./schema";
+import { isIrcUnreadSegmentId, parseUsageBarSegmentId } from "./schema";
 import { promptCacheBrief } from "./prompt-cache";
 import type { TspMeterMark, TspProps } from "@oh-my-pi/pi-wire";
 import type { NativeNode, NativeUiEvent } from "../native/node";
@@ -60,6 +61,8 @@ import type {
 	ComposerFacts,
 	ComposerFactsSource,
 	EffectiveStatusLineSettings,
+	IrcUnreadSource,
+	IrcUnreadStatus,
 	SegmentView,
 	SeparatorDef,
 	StatusLineSegmentId,
@@ -135,6 +138,7 @@ interface NativeFactsMemo {
 	renderRevision: number;
 	inputRevision: number;
 	clockTick: number;
+	locale: Locale;
 	externalInputs: StatusLineExternalInputs;
 }
 
@@ -501,7 +505,20 @@ interface CachedStatusLine {
 	renderRevision: number;
 	inputRevision: number;
 	previewTitle: string | undefined;
+	locale: Locale;
 	externalInputs: StatusLineExternalInputs;
+	/** `#statusLineClock` tick the content was drawn on. */
+	clockTick: number;
+	/** Wall-clock second of the last full build: every segment but the brand spinner changes only across seconds. */
+	builtSecond: number;
+	/** The animating `pi` segment as drawn into `content` at `start`, when it appears there once and whole. */
+	brand: { ctx: SegmentContext; part: string; start: number } | undefined;
+}
+
+/** The `pi` segment's context and rendered part, captured while a full build draws it. */
+interface BrandCapture {
+	ctx?: SegmentContext;
+	part?: string;
 }
 
 /** Dot separator of the plain (borderless) layouts; carries no caps. */
@@ -658,7 +675,6 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		"plain-right": undefined,
 	};
 	#statusLineInputRevision = 0;
-	#statusLineClockTick = 0;
 	/**
 	 * Earliest wall-clock ms at which a TTL-throttled VCS cache the render path
 	 * served goes stale (git/jj status, watcher-less branch poll, repository
@@ -742,6 +758,17 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#subagentCount: number = 0;
 	#runningSubagentIds = new Set<string>();
 	#subagentTreeCost = 0;
+	#ircUnreadSource: IrcUnreadSource | undefined;
+	/** An `irc_unread*` segment is in the effective layout, and the source was told so. */
+	#ircUnreadTracked = false;
+	/** The effective layout is an unapplied preview, so it must not stop applied tracking. */
+	#ircUnreadPreviewing = false;
+	/** A save is publishing provisional settings; tracking follows the applied layout until it settles. */
+	#ircUnreadTrackingHeld = false;
+	/** The applied (non-preview) layout shows an `irc_unread*` segment. */
+	#ircUnreadAppliedShows = false;
+	/** What the last segment context or change probe read; undefined before either. */
+	#ircUnreadShown: IrcUnreadStatus | null | undefined;
 	#pinnedSessionIds = new Set<string>();
 	/**
 	 * Active-processing accounting for the `time_spent` segment, keyed per
@@ -777,7 +804,9 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#collabStatus: CollabStatus | null = null;
 	#streamStatus: { viewers: number } | null = null;
 	#recording = false;
+	#awaitingAnswer = false;
 	#liveStatus: SegmentContext["live"] = null;
+	#liveLevels: SegmentContext["liveLevels"];
 	#focusedAgentId: string | undefined;
 	#activeRepoCache: ActiveRepoCache | undefined;
 
@@ -993,9 +1022,16 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		meter.dropWindow();
 	}
 
-	updateSettings(settings: StatusLineSettings): void {
+	updateSettings(settings: StatusLineSettings, preview = false): void {
+		if (preview && !this.#ircUnreadPreviewing) {
+			const { leftSegments, rightSegments } = this.#resolveSettings();
+			this.#ircUnreadAppliedShows =
+				leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		}
+		this.#ircUnreadPreviewing = preview;
 		this.#settings = settings;
 		this.#effectiveSettings = undefined;
+		this.#syncIrcUnreadTracking();
 		this.#invalidateStatusLineRenderCache();
 		if (this.#onBranchChange) this.#setupGitWatcher();
 		this.#syncPricingTimer();
@@ -1038,6 +1074,67 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#subagentTreeCost = next;
 		this.#invalidateStatusLineRenderCache();
 		return true;
+	}
+
+	/** The host counter behind the `irc_unread*` segments; it counts only while one of them is configured. */
+	setIrcUnreadSource(source: IrcUnreadSource | undefined): void {
+		this.#ircUnreadSource = source;
+		this.#ircUnreadShown = undefined;
+		this.#ircUnreadTracked = false;
+		this.#syncIrcUnreadTracking();
+		this.#invalidateStatusLineRenderCache();
+	}
+
+	/**
+	 * Hold IRC unread tracking at the applied layout while a save publishes
+	 * provisional settings through live listeners. The returned release
+	 * re-syncs against whatever layout is then in effect (the saved layout
+	 * on success, the rolled-back layout on failure), so a failed save
+	 * never tells the source to discard its count or fresh flag.
+	 */
+	holdIrcUnreadTracking(): () => void {
+		if (!this.#ircUnreadPreviewing && !this.#ircUnreadTrackingHeld) {
+			const { leftSegments, rightSegments } = this.#resolveSettings();
+			this.#ircUnreadAppliedShows =
+				leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		}
+		this.#ircUnreadTrackingHeld = true;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#ircUnreadTrackingHeld = false;
+			this.#syncIrcUnreadTracking();
+			this.#invalidateStatusLineRenderCache();
+		};
+	}
+
+	/** The host's IRC traffic or read state moved. True when a configured segment now shows something else. */
+	ircUnreadChanged(): boolean {
+		if (!this.#ircUnreadTracked) return false;
+		const next = this.#ircUnreadSource?.read() ?? null;
+		const shown = this.#ircUnreadShown;
+		if (shown !== undefined && next?.count === shown?.count && next?.fresh === shown?.fresh) return false;
+		this.#ircUnreadShown = next;
+		this.#invalidateStatusLineRenderCache();
+		return true;
+	}
+
+	/**
+	 * Tell the source when showing the count starts or stops. A preview may
+	 * start it, but only the applied layout may stop it: stopping discards
+	 * the count and fresh flag, which cancelling a preview cannot restore.
+	 */
+	#syncIrcUnreadTracking(): void {
+		const { leftSegments, rightSegments } = this.#resolveSettings();
+		const shows = leftSegments.some(isIrcUnreadSegmentId) || rightSegments.some(isIrcUnreadSegmentId);
+		const provisional = this.#ircUnreadPreviewing || this.#ircUnreadTrackingHeld;
+		if (!provisional) this.#ircUnreadAppliedShows = shows;
+		const tracked = provisional ? this.#ircUnreadAppliedShows || shows : shows;
+		if (tracked === this.#ircUnreadTracked) return;
+		this.#ircUnreadTracked = tracked;
+		this.#ircUnreadShown = undefined;
+		this.#ircUnreadSource?.track(tracked);
 	}
 
 	/**
@@ -1228,6 +1325,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.#invalidateStatusLineRenderCache();
 	}
 
+	/** Whether the turn waits on an ask the user hasn't answered: the brand's spinner turns into a question mark. */
+	setAwaitingAnswer(awaiting: boolean): void {
+		if (this.#awaitingAnswer === awaiting) return;
+		this.#awaitingAnswer = awaiting;
+		this.#invalidateStatusLineRenderCache();
+	}
+
 	/** Toggle the `● REC` badge shown while `/record` captures the screen. */
 	setRecording(recording: boolean): void {
 		if (this.#recording === recording) return;
@@ -1239,7 +1343,24 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	setLiveStatus(status: SegmentContext["live"]): void {
 		if (this.#liveStatus?.phase === status?.phase && this.#liveStatus?.destination === status?.destination) return;
 		this.#liveStatus = status;
+		if (!status || status.phase === "disconnected") this.#liveLevels = undefined;
 		this.#invalidateStatusLineRenderCache();
+	}
+
+	/** Update only when a visible meter cell changes. */
+	setLiveLevels(input: number, output: number): boolean {
+		if (!this.#liveStatus || this.#liveStatus.phase === "disconnected") return false;
+		// RMS is linear and ordinary microphone speech peaks well below 1.
+		const cells = (level: number) => {
+			if (!Number.isFinite(level) || level <= 0) return 0;
+			const normalized = (20 * Math.log10(level) + 48) / 42;
+			return Math.round(Math.max(0, Math.min(1, normalized)) * 6);
+		};
+		const next = { mic: cells(input), output: cells(output) };
+		if (next.mic === this.#liveLevels?.mic && next.output === this.#liveLevels?.output) return false;
+		this.#liveLevels = next;
+		this.#invalidateStatusLineRenderCache();
+		return true;
 	}
 
 	/** Mark one session pinned or unpinned; `session_name` shows the pin for the viewed session. */
@@ -2100,6 +2221,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			identity?.email ?? "",
 			identity?.projectId ?? "",
 			identity?.orgId ?? "",
+			// Credential-scoped identities (API-key accounts) invalidate by row
+			// id: rotation to a sibling account must drop the old account's
+			// cached usage instead of showing it for the rest of the TTL.
+			identity?.credentialId ?? "",
 		].join("\0");
 	}
 
@@ -2743,6 +2868,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			stream: this.#streamStatus,
 			recording: this.#recording,
 			live: this.#liveStatus,
+			liveLevels: this.#liveLevels,
 			usageStats,
 			contextPercent,
 			contextTokens,
@@ -2756,6 +2882,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			subagentTreeCost: this.#focusedAgentId ? 0 : this.#subagentTreeCost,
 			activeMs: this.getActiveMs(),
 			turnElapsedMs,
+			awaitingAnswer: this.#awaitingAnswer,
 			now: new Date(nowMs),
 			brandFgAnsi: this.#brandFgAnsi(turnElapsedMs !== null, sessionAccentEnabled, brandVisible),
 			git: {
@@ -2771,6 +2898,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				return !identity || this.host.limitMatchesActiveAccount(report, limit, identity);
 			},
 			promptCache,
+			ircUnread: this.#ircUnreadTracked ? (this.#ircUnreadShown = this.#ircUnreadSource?.read() ?? null) : undefined,
 		};
 	}
 
@@ -3048,10 +3176,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const nowMs = Date.now();
 		this.#expireStaleVcsRender(nowMs);
 		const clockTick = this.#statusLineClock(nowMs, effectiveSettings);
-		if (clockTick !== this.#statusLineClockTick) {
-			this.#statusLineClockTick = clockTick;
-			this.#invalidateStatusLineRenderCache();
-		}
+		const locale = getLocale();
 
 		const cached = this.#statusLineRenderCache[layout];
 		if (
@@ -3060,14 +3185,22 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			cached.renderRevision === this.#renderRevision &&
 			cached.inputRevision === this.#statusLineInputRevision &&
 			cached.previewTitle === previewTitle &&
+			cached.locale === locale &&
 			this.#sameStatusLineExternalInputs(cached.externalInputs, externalInputs)
 		) {
-			return cached;
+			if (cached.clockTick === clockTick) return cached;
+			const followed = this.#followBrandSpinner(cached, clockTick, nowMs);
+			if (followed) {
+				this.#statusLineRenderCache[layout] = followed;
+				return followed;
+			}
 		}
 
 		// The probe now belongs to the new cache entry; later probes need their own buffer.
 		this.#externalInputsProbe = new StatusLineExternalInputs();
-		const content = this.#renderStatusLine(width, layout, previewTitle, nowMs);
+		const brand: BrandCapture = {};
+		const content = this.#renderStatusLine(width, layout, previewTitle, nowMs, brand);
+		const start = brand.part ? content.indexOf(brand.part) : -1;
 		const result = {
 			content,
 			dimmedContent: this.#dimWhileFocusProxied(content),
@@ -3076,10 +3209,46 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			renderRevision: this.#renderRevision,
 			inputRevision: this.#statusLineInputRevision,
 			previewTitle,
+			locale,
 			externalInputs,
+			clockTick,
+			builtSecond: Math.floor(nowMs / 1_000),
+			brand:
+				brand.ctx && brand.part && start >= 0 && content.indexOf(brand.part, start + 1) < 0
+					? { ctx: brand.ctx, part: brand.part, start }
+					: undefined,
 		};
 		this.#statusLineRenderCache[layout] = result;
 		return result;
+	}
+
+	/**
+	 * Follow a spinner-rate clock tick by redrawing only the brand segment.
+	 * Within one wall-clock second the spinner glyph is the only thing on the
+	 * line that moves (time readouts change across seconds, a brand fade
+	 * recolors every frame), so a brand part of unchanged width drops into
+	 * the cached line at the same place: the layout around it cannot move.
+	 * Returns undefined when that does not hold; the caller rebuilds then.
+	 */
+	#followBrandSpinner(cached: CachedStatusLine, clockTick: number, nowMs: number): CachedStatusLine | undefined {
+		const brand = cached.brand;
+		if (!brand || this.#brandFade !== null || Math.floor(nowMs / 1_000) !== cached.builtSecond) return undefined;
+		const turnElapsedMs = this.getTurnElapsedMs();
+		if (turnElapsedMs === null) return undefined;
+		const ctx: SegmentContext = { ...brand.ctx, now: new Date(nowMs), turnElapsedMs };
+		const rendered = renderSegment("pi", ctx);
+		if (!rendered.visible || visibleWidth(rendered.content) !== visibleWidth(brand.part)) return undefined;
+		const content =
+			cached.content.slice(0, brand.start) +
+			rendered.content +
+			cached.content.slice(brand.start + brand.part.length);
+		return {
+			...cached,
+			content,
+			dimmedContent: this.#dimWhileFocusProxied(content),
+			clockTick,
+			brand: { ctx: brand.ctx, part: rendered.content, start: brand.start },
+		};
 	}
 
 	/**
@@ -3124,7 +3293,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	 * `previewTitle` is a stand-in session title for composer previews; the
 	 * `session_name` segment renders it when the session is unnamed.
 	 */
-	#renderStatusLine(width: number, layout: StatusLineLayout, previewTitle: string | undefined, nowMs: number): string {
+	#renderStatusLine(
+		width: number,
+		layout: StatusLineLayout,
+		previewTitle: string | undefined,
+		nowMs: number,
+		brand: BrandCapture,
+	): string {
 		const effectiveSettings = this.#resolveSettings();
 		this.#syncPricingTimer();
 		const plain = layout !== "box" && layout !== "band";
@@ -3185,6 +3360,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			if (rendered.visible && rendered.content) {
 				leftParts.push(rendered.content);
 				leftSegIds.push(segId);
+				if (segId === "pi") {
+					brand.ctx = ctx;
+					brand.part = rendered.content;
+				}
 			}
 		}
 
@@ -3206,6 +3385,10 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			if (rendered.visible && rendered.content) {
 				rightParts.push(rendered.content);
 				rightSegIds.push(segId);
+				if (segId === "pi") {
+					brand.ctx = ctx;
+					brand.part = rendered.content;
+				}
 			}
 		}
 
@@ -3775,12 +3958,14 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const nowMs = Date.now();
 		this.#expireStaleVcsRender(nowMs);
 		const clockTick = this.#nativeClock(nowMs, effectiveSettings);
+		const locale = getLocale();
 		const memo = this.#nativeMemo;
 		if (
 			memo &&
 			memo.renderRevision === this.#renderRevision &&
 			memo.inputRevision === this.#statusLineInputRevision &&
 			memo.clockTick === clockTick &&
+			memo.locale === locale &&
 			this.#sameStatusLineExternalInputs(memo.externalInputs, probe)
 		) {
 			return memo.facts;
@@ -3794,6 +3979,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			renderRevision: this.#renderRevision,
 			inputRevision: this.#statusLineInputRevision,
 			clockTick,
+			locale,
 			externalInputs: probe,
 		};
 		return this.#nativeMemo.facts;
@@ -3882,13 +4068,16 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const window = ctx.contextWindow;
 		const boundaries = ctx.autoCompactEnabled ? this.#compactionBoundaries(window) : null;
 		const lines = [
-			pct === null ? "Context usage unknown" : `Context ${Math.round(pct)}% used`,
-			window > 0 ? `${formatNumber(ctx.contextTokens)} of ${formatNumber(window)} tokens` : "No context window",
+			pct === null ? t("status.context.unknown") : t("status.context.used", { percent: Math.round(pct) }),
+			window > 0
+				? t("status.context.tokens", { used: formatNumber(ctx.contextTokens), total: formatNumber(window) })
+				: t("status.context.no_window"),
 		];
-		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
+		if (boundaries)
+			lines.push(t("status.context.auto_compact", { percent: Math.round(boundaries.thresholdPercent) }));
 		const speculation = ctx.compactionSpeculation;
-		if (speculation === "running") lines.push("Compaction summary in progress");
-		else if (speculation === "armed") lines.push("Compaction summary ready");
+		if (speculation === "running") lines.push(t("status.context.summary_in_progress"));
+		else if (speculation === "armed") lines.push(t("status.context.summary_ready"));
 		// The line spans the whole window: omp's boundary symbols sit where speculation
 		// starts and compaction fires, and the share past the speculation point is accent.
 		const used = pct === null ? null : Math.min(1, pct / 100);
@@ -3900,7 +4089,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				const start: TspMeterMark = {
 					at: speculationAt,
 					icon: "context.speculation",
-					title: `Compaction summary starts at ${Math.round(speculationAt * 100)}%`,
+					title: t("status.context.summary_starts", { percent: Math.round(speculationAt * 100) }),
 				};
 				// Lit while a background summary runs or waits armed.
 				if (speculation !== "idle") start.tone = "accent";
@@ -3909,7 +4098,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			marks.push({
 				at: Math.min(1, boundaries.thresholdPercent / 100),
 				icon: "context.compaction",
-				title: `Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`,
+				title: t("status.context.auto_compact", { percent: Math.round(boundaries.thresholdPercent) }),
 			});
 		}
 		const context = node(
@@ -3943,7 +4132,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				role: "omp.composer.usage",
 				text: cost,
 				wrap: "none",
-				...(cost ? { title: `Session cost ${cost}` } : {}),
+				...(cost ? { title: t("status.cost.session", { cost }) } : {}),
 				actions: { click: "status.cost" },
 			},
 			undefined,

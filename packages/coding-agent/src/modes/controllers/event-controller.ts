@@ -1,3 +1,4 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -47,6 +48,7 @@ import { cfgMoaShowTraceCards } from "../../moa/settings";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { WakeSources } from "../../session/agent-session-events";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -56,21 +58,13 @@ import {
 	isUserInterruptAbort,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
-import {
-	approvalRestrictions,
-	formatApprovalPrompt,
-	resolveApproval,
-	sessionApprovalScope,
-} from "../../tools/approval";
-import { recoverAskQuestions } from "../../tools/ask";
 import { previewLine, PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { writeDeviceDispatch } from "../../tools/resolve";
 import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
-import { type RunStatus, setRunStatus } from "../../utils/run-status";
-import { setTerminalTitleState } from "../../utils/title-generator";
+import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
 import {
 	assistantMessageLinkTargets,
 	createAssistantMessageComponent,
@@ -81,6 +75,7 @@ import {
 	assistantUsageIsBilled,
 	splitAssistantMessageToolTimeline,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
+import { isOperatorIrcNotice } from "@oh-my-pi/pi-tui/chat/irc-message";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { StreamingRevealController } from "./streaming-reveal";
@@ -97,24 +92,38 @@ import {
 	cfgTerminalShowImages,
 	cfgTerminalShowProgress,
 } from "../settings";
-import { cfgReadToolResultPreview, cfgToolsApproval, cfgToolsApprovalMode } from "../../tools/settings";
+import { cfgReadToolResultPreview } from "../../tools/settings";
 import { cfgSpeechEnabled, cfgSpeechMode } from "../../tts/settings";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
-const IRC_MESSAGE_VISIBLE_TTL_MS = 10_000;
+/** How long a notification card for a message addressed to the operator stays in the transcript. */
+const OPERATOR_IRC_NOTICE_TTL_MS = 10_000;
 /**
- * Concurrent IRC cards allowed in the transcript's live region. Cards land
- * below a still-live block (a running task), where they cannot commit to
- * native scrollback (commits are prefix-only) — every visible card inflates
- * the live region and pushes the live block's uncommitted rows above the
- * window top, where they are neither on screen nor in history. A swarm burst
- * (several agents coordinating at once) must therefore stay bounded: the
- * oldest live-region card retires as soon as a new one would exceed the cap.
+ * Notification cards allowed at once. They sit below a still-running block,
+ * where rows cannot commit to scrollback, so each one inflates the live region:
+ * the oldest retires as soon as a new one would exceed the cap.
  */
-const MAX_LIVE_IRC_CARDS = 4;
+const MAX_OPERATOR_IRC_NOTICES = 4;
 
 const RAW_PARTIAL_JSON_RENDERERS: Record<string, true> = { bash: true, edit: true, apply_patch: true };
+
+function customMessageSignature(message: {
+	role: string;
+	customType: string;
+	timestamp: number;
+	details?: unknown;
+}): string {
+	const { role, customType, timestamp, details } = message;
+	const id = isRecord(details)
+		? customType === "irc:incoming"
+			? details.id
+			: customType === "irc:relay"
+				? details.messageId
+				: undefined
+		: undefined;
+	return `${role}:${customType}:${typeof id === "string" ? `id:${id}` : timestamp}`;
+}
 
 function hasCommittedTodo(events: unknown): boolean {
 	return (
@@ -148,11 +157,11 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const details = message.details as AsyncResultJob & { jobs?: AsyncResultJob[] };
 	const jobs = details.jobs && details.jobs.length > 0 ? details.jobs : [details];
 	if (!jobs.every(job => job.type === "task")) return;
-	if (jobs.length > 1) return `${jobs.length} background tasks completed`;
+	if (jobs.length > 1) return t("overlays.event_controller.background_tasks_completed", { length: `${jobs.length}` });
 	const job = jobs[0]!;
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
-	return `Background task ${name} completed${took}`;
+	return t("overlays.event_controller.background_task_completed", { name: `${name}`, took: `${took}` });
 }
 
 function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
@@ -187,16 +196,31 @@ function normalizeIntent(intent: unknown): string | undefined {
 	);
 }
 
-/** Job ids the async-wait working row lists before collapsing the rest to `+N`. */
-const ASYNC_WAIT_LISTED_JOBS = 3;
+/** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
+const ASYNC_WAIT_LISTED_IDS = 3;
 
-/** Working-row text while the run only waits on background jobs; short enough for a narrow terminal. */
-function formatAsyncWaitLabel(jobIds: readonly string[]): string {
-	if (jobIds.length === 0) return "Waiting for background work";
-	if (jobIds.length === 1) return `Waiting for background job ${jobIds[0]}`;
-	const listed = jobIds.slice(0, ASYNC_WAIT_LISTED_JOBS).join(", ");
-	const more = jobIds.length > ASYNC_WAIT_LISTED_JOBS ? ` +${jobIds.length - ASYNC_WAIT_LISTED_JOBS}` : "";
-	return `Waiting for ${jobIds.length} background jobs: ${listed}${more}`;
+function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
+	if (ids.length === 0) return undefined;
+	if (ids.length === 1) return `${noun} ${ids[0]}`;
+	const listed = ids.slice(0, ASYNC_WAIT_LISTED_IDS).join(", ");
+	const more = ids.length > ASYNC_WAIT_LISTED_IDS ? ` +${ids.length - ASYNC_WAIT_LISTED_IDS}` : "";
+	return `${ids.length} ${noun}s: ${listed}${more}`;
+}
+
+/**
+ * Working-row text while a paused run waits only on outside sources (background
+ * jobs, child agents, queued results or peer messages); short enough for a
+ * narrow terminal.
+ */
+function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
+	const parts = [
+		describeWaitedIds(sources?.jobs ?? [], "background job"),
+		describeWaitedIds(sources?.agents ?? [], "agent"),
+	].filter(part => part !== undefined);
+	if (parts.length > 0) return t("overlays.event_controller.waiting_for", { join: `${parts.join("; ")}` });
+	return sources?.queued
+		? t("overlays.event_controller.delivering_queued_results")
+		: t("overlays.event_controller.waiting_background");
 }
 
 /** Render args for a live card: the harness strips `i` from executed args, but the stored block keeps it. */
@@ -221,6 +245,13 @@ export class EventController {
 	// reads collapses into one group even across completion boundaries.
 	#lastVisibleBlockCount = 0;
 	#renderedCustomMessages = new Set<string>();
+	/**
+	 * Fan-outs (a group send, an `all` broadcast) already shown, by fan-out id. One
+	 * send reaches this UI once per recipient it observes; it shows once. The
+	 * value is the block of an observed leg, which the leg delivered to this
+	 * session replaces when it arrives: that leg is the one the transcript keeps.
+	 */
+	#shownIrcFanouts = new Map<string, Component | undefined>();
 	#lastIntent: string | undefined = undefined;
 	/** Returned calls parked for their background job's frames ({@link parksAsBackground}). */
 	#backgroundCallIds = new Set<string>();
@@ -230,10 +261,6 @@ export class EventController {
 	 * the call's `tool_execution_end` carries its `running` start result.
 	 */
 	#settledBeforeReturn = new Map<string, Extract<AgentSessionEvent, { type: "tool_execution_update" }>>();
-	/** Tool calls waiting on the user (an approval prompt or `ask`), with the
-	 *  `blocked` status each reports; cleared at their tool_execution_end so the
-	 *  run returns to `working` once none is left. */
-	#blockingPrompts = new Map<string, RunStatus>();
 	#approvalPreviewGates = new Map<string, ApprovalPreviewGate>();
 	#pendingStreamPreviews = new Map<string, unknown>();
 	#detachToolApprovalPreviewWaiter: (() => void) | undefined;
@@ -303,10 +330,9 @@ export class EventController {
 	#retryPending = false;
 	/** Next-message prediction offered as composer ghost text after a completed turn. */
 	readonly composerPrediction: ComposerPredictionController;
-	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
-	// Insertion-ordered IRC cards not yet retired; values are the transcript
-	// components each card contributed (see #retireIrcCard for the guard).
-	#liveIrcCards = new Map<string, Component[]>();
+	#ircNoticeTimers = new Map<string, NodeJS.Timeout>();
+	/** Notification cards not yet retired, oldest first, with the transcript components each one added. */
+	#liveIrcNotices = new Map<string, Component[]>();
 	// Most recent `wait` tool block whose result still had every watched job
 	// running. Kept un-finalized (live) so the next `wait` call displaces it —
 	// one persistent poll instead of a stack of "waiting on N jobs" frames —
@@ -331,16 +357,17 @@ export class EventController {
 	 * reads progress as busy state) never sees the agent stop mid-run.
 	 */
 	#compactionOwnsProgress = false;
-	/** Bumped at every `agent_start`; a settle watch stands down once a new run begins. */
-	#runEpoch = 0;
-	/** Epoch of the in-flight {@link #finishWhenRunSettles} watch, if any. */
-	#settleWatchEpoch: number | undefined = undefined;
 	/**
-	 * The settle that handed control back to background work only
-	 * (`awaitingAsyncWork`), until a new run starts or the run is torn down.
-	 * While set, the working row names the jobs instead of the last intent.
+	 * The working row names what a paused run awaits instead of the last intent,
+	 * until the next loop starts or the run ends.
 	 */
-	#asyncWaitEnd: Extract<AgentSessionEvent, { type: "agent_end" }> | undefined = undefined;
+	#showingAsyncWait = false;
+	/**
+	 * The user ended a wait on outside work ({@link stopAwaitingAsyncWork}): the
+	 * run's next `agent_end` is a user interrupt, though its messages are the
+	 * last loop's normal yield.
+	 */
+	#stoppedWaiting = false;
 	// Composer activity: a host run or idle maintenance (auto-compaction) owns
 	// turn-scoped chrome, so the post-run chrome floor must not settle on it.
 	#runActive = false;
@@ -379,6 +406,15 @@ export class EventController {
 		this.#detachToolApprovalPreviewWaiter = session?.extensionRunner?.setToolApprovalPreviewWaiter(toolCallId =>
 			this.#waitForToolApprovalPreview(toolCallId),
 		);
+		vocalizer.setModelSource(
+			session?.modelRegistry && session.settings
+				? {
+						settings: session.settings,
+						registry: session.modelRegistry,
+						getSessionProvider: () => session.model?.provider,
+					}
+				: null,
+		);
 		vocalizer.setEnhancer(
 			session?.modelRegistry && session.agent && session.settings
 				? new SpeechEnhancer({
@@ -386,6 +422,8 @@ export class EventController {
 						registry: session.modelRegistry,
 						sessionId: session.sessionId,
 						metadataResolver: provider => session.agent.metadataForProvider(provider),
+						getSessionProvider: () => session.model?.provider,
+						usageLedger: session.sessionManager,
 					})
 				: null,
 		);
@@ -408,6 +446,7 @@ export class EventController {
 		this.composerPrediction = new ComposerPredictionController(ctx);
 		this.#handlers = {
 			agent_start: e => this.#handleAgentStart(e),
+			agent_pause: e => this.#handleAgentPause(e),
 			agent_end: e => this.#handleAgentEnd(e),
 			turn_start: async () => {
 				vocalizer.beginTurn();
@@ -462,6 +501,7 @@ export class EventController {
 				this.ctx.ui.requestRender();
 			},
 			model_changed: async () => {
+				vocalizer.enforceProviderPolicy();
 				this.ctx.statusLine.invalidate();
 				this.ctx.ui.requestRender();
 			},
@@ -550,17 +590,21 @@ export class EventController {
 		this.#toolArgsReveal.stop();
 		this.composerPrediction.cancel();
 		this.#setTerminalProgress(false);
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-		this.#liveIrcCards.clear();
+		this.#clearIrcNotices();
 	}
 
 	#resetReadGroup(): void {
 		this.#lastReadGroup?.finalize();
 		this.#lastReadGroup = undefined;
 	}
+
+	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
+	reconcileReadGroupAfterRebuild(): void {
+		if (this.#lastReadGroup && !this.ctx.chatContainer.children.includes(this.#lastReadGroup)) {
+			this.#resetReadGroup();
+		}
+	}
+
 	/** Freeze foreground tool cards once no live agent turn can complete them. */
 	#sealAbandonedForegroundTools(): void {
 		const background = new Set<ToolExecutionHandle>();
@@ -1102,6 +1146,7 @@ export class EventController {
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
+		this.#shownIrcFanouts.clear();
 		this.#lastIntent = undefined;
 		this.#toolTimelineComponents.clear();
 		this.#streamedToolCallIdByIndex.clear();
@@ -1114,7 +1159,6 @@ export class EventController {
 		this.#toolReplyBlocks.clear();
 		this.#backgroundCallIds.clear();
 		this.#settledBeforeReturn.clear();
-		this.#blockingPrompts.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -1126,11 +1170,7 @@ export class EventController {
 		this.#restorePinnedErrorInline = true;
 		this.#retryPending = this.ctx.viewSession.isRetrying;
 		this.composerPrediction.cancel();
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-		this.#liveIrcCards.clear();
+		this.#clearIrcNotices();
 		this.#displaceablePollComponent = undefined;
 		this.#displaceableTodoComponent = undefined;
 		this.#lastTtsrNotification = undefined;
@@ -1236,7 +1276,9 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
-		this.#runEpoch += 1;
+		// A loop started before the interrupt landed; that abort ends this loop
+		// as a plain user interrupt.
+		this.#stoppedWaiting = false;
 		// A run with no user prompt in it (synthetic-only: `/goal` kickoff,
 		// approved-plan execution) must not measure prompt→yield from an unrelated
 		// earlier prompt. Normal user turns reseed via message_start before
@@ -1265,10 +1307,10 @@ export class EventController {
 		this.#postToolAssistantComponents.clear();
 		this.#toolReplyBlocks.clear();
 		this.#lastIntent = undefined;
-		// A background result woke the run: the row stops naming the wait and
-		// follows this run's intents again.
-		if (this.#asyncWaitEnd) {
-			this.#asyncWaitEnd = undefined;
+		// Something outside woke the run: the row stops naming the wait and
+		// follows this loop's intents again.
+		if (this.#showingAsyncWait) {
+			this.#showingAsyncWait = false;
 			this.ctx.setWorkingMessage();
 		}
 		this.#readToolCallArgs.clear();
@@ -1316,7 +1358,7 @@ export class EventController {
 				// Streaming is excluded so live-turn rendering is unchanged.
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			const signature = customMessageSignature(event.message);
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -1462,39 +1504,68 @@ export class EventController {
 		this.ctx.ui.requestRender();
 	}
 
+	/**
+	 * A peer's message stays in the transcript whole: nothing retires or caps it.
+	 * A message addressed to the operator is the exception. It is a notification
+	 * that she reads in the IRC viewer, so it shows as a short card that retires
+	 * (see {@link #scheduleIrcNoticeExpiry}).
+	 */
 	async #handleIrcMessage(event: Extract<AgentSessionEvent, { type: "irc_message" }>): Promise<void> {
 		if (!event.message.display) return;
-		const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+		const operatorId = this.ctx.ircOperatorId;
+		const operatorCopy = operatorId !== undefined && isOperatorIrcNotice(event.message, operatorId);
+		if (operatorCopy && !this.ctx.ircClient?.relayNotifies(event.message.details)) return;
+		const details: unknown = event.message.details;
+		const signature = customMessageSignature(event.message);
 		if (this.#renderedCustomMessages.has(signature)) {
 			return;
 		}
 		this.#renderedCustomMessages.add(signature);
+		const fanoutId = isRecord(details) && typeof details.fanoutId === "string" ? details.fanoutId : undefined;
+		// The leg delivered to this session is the one its transcript stores; legs
+		// observed on their way to others are display-only copies of the same send.
+		const delivered = event.message.customType === "irc:incoming";
+		if (fanoutId !== undefined && this.#shownIrcFanouts.has(fanoutId)) {
+			const observed = this.#shownIrcFanouts.get(fanoutId);
+			// Shown already. Only the delivered leg takes the place of an observed
+			// copy, and only while that copy can still leave the transcript.
+			if (!delivered || observed === undefined || !this.ctx.chatContainer.canRemoveBlock(observed)) return;
+			this.ctx.chatContainer.removeChild(observed);
+			this.#forgetIrcNotice(observed);
+		}
 		this.#resetReadGroup();
 		const components = this.ctx.addMessageToChat(event.message);
-		this.#scheduleIrcExpiry(signature, components);
-		this.#enforceIrcCardCap(signature);
+		const [block] = components;
+		if (fanoutId !== undefined) this.#shownIrcFanouts.set(fanoutId, delivered ? undefined : block);
+		if (operatorCopy) {
+			// Left under any running block: there its rows cannot reach scrollback,
+			// so the card can still be taken away when it retires.
+			this.#scheduleIrcNoticeExpiry(signature, components);
+			this.#enforceIrcNoticeCap(signature);
+		} else if (block) {
+			this.#fileAboveRunningBlocks(block);
+		}
 		this.ctx.ui.requestRender();
 	}
 
-	#scheduleIrcExpiry(signature: string, components: Component[]): void {
-		if (components.length === 0 || this.#ircExpiryTimers.has(signature)) return;
+	#scheduleIrcNoticeExpiry(signature: string, components: Component[]): void {
+		if (components.length === 0 || this.#ircNoticeTimers.has(signature)) return;
 		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(signature);
-			this.#retireIrcCard(signature);
-		}, IRC_MESSAGE_VISIBLE_TTL_MS);
+			this.#ircNoticeTimers.delete(signature);
+			this.#retireIrcNotice(signature);
+		}, OPERATOR_IRC_NOTICE_TTL_MS);
 		timer.unref?.();
-		this.#ircExpiryTimers.set(signature, timer);
-		this.#liveIrcCards.set(signature, components);
+		this.#ircNoticeTimers.set(signature, timer);
+		this.#liveIrcNotices.set(signature, components);
 	}
 
 	/**
-	 * Remove an expired/evicted IRC card only while its transcript entry remains
-	 * active. Pending or committed entries already belong to an immutable
-	 * ordered history batch and remain as final history.
+	 * Remove an expired or evicted notification card only while its transcript
+	 * entry can still leave. Rows already in scrollback stay as history.
 	 */
-	#retireIrcCard(signature: string): void {
-		const components = this.#liveIrcCards.get(signature);
-		this.#liveIrcCards.delete(signature);
+	#retireIrcNotice(signature: string): void {
+		const components = this.#liveIrcNotices.get(signature);
+		this.#liveIrcNotices.delete(signature);
 		if (!components) return;
 		let removed = false;
 		for (const component of components) {
@@ -1505,18 +1576,63 @@ export class EventController {
 		if (removed) this.ctx.ui.requestRender();
 	}
 
-	/** Evict oldest live-region cards beyond {@link MAX_LIVE_IRC_CARDS}. */
-	#enforceIrcCardCap(latestSignature: string): void {
-		while (this.#liveIrcCards.size > MAX_LIVE_IRC_CARDS) {
-			const oldest = this.#liveIrcCards.keys().next().value;
+	/** Evict the oldest notification cards beyond {@link MAX_OPERATOR_IRC_NOTICES}. */
+	#enforceIrcNoticeCap(latestSignature: string): void {
+		while (this.#liveIrcNotices.size > MAX_OPERATOR_IRC_NOTICES) {
+			const oldest = this.#liveIrcNotices.keys().next().value;
 			if (oldest === undefined || oldest === latestSignature) return;
-			const timer = this.#ircExpiryTimers.get(oldest);
-			if (timer) {
-				clearTimeout(timer);
-				this.#ircExpiryTimers.delete(oldest);
-			}
-			this.#retireIrcCard(oldest);
+			this.#clearIrcNoticeTimer(oldest);
+			this.#retireIrcNotice(oldest);
 		}
+	}
+
+	/** Stop tracking a notification card that something else already removed. */
+	#forgetIrcNotice(component: Component): void {
+		for (const [signature, components] of this.#liveIrcNotices) {
+			if (!components.includes(component)) continue;
+			this.#clearIrcNoticeTimer(signature);
+			this.#liveIrcNotices.delete(signature);
+			return;
+		}
+	}
+
+	#clearIrcNoticeTimer(signature: string): void {
+		clearTimeout(this.#ircNoticeTimers.get(signature));
+		this.#ircNoticeTimers.delete(signature);
+	}
+
+	#clearIrcNotices(): void {
+		for (const timer of this.#ircNoticeTimers.values()) clearTimeout(timer);
+		this.#ircNoticeTimers.clear();
+		this.#liveIrcNotices.clear();
+	}
+
+	/**
+	 * Move the just-appended `block` above the running blocks it landed under (a
+	 * task, a `wait`, a long command). The live region commits to scrollback only
+	 * from its top, so everything under a running block stays live: crew traffic
+	 * piling up there squeezes each message to a row or two and keeps all of it
+	 * out of scrollback until that block ends. Above it a message is finished
+	 * history and scrolls away whole, as any message does. A streaming reply is
+	 * left alone: it commits its own finished rows, and nothing can go above rows
+	 * already in scrollback.
+	 */
+	#fileAboveRunningBlocks(block: Component): void {
+		const container = this.ctx.chatContainer;
+		const children = container.children;
+		let first = children.length - 1;
+		if (children[first] !== block) return;
+		while (first > 0) {
+			const above: Component & { isTranscriptBlockFinalized?(): boolean; transcriptBlockMode?: string } =
+				children[first - 1]!;
+			if (above.isTranscriptBlockFinalized?.() !== false || above.transcriptBlockMode === "appendOnly") break;
+			if (!container.canRemoveBlock(above)) break;
+			first--;
+		}
+		const anchor = children[first];
+		if (!anchor || anchor === block || !container.canRemoveBlock(block)) return;
+		container.removeChild(block);
+		container.insertBefore(block, anchor);
 	}
 
 	/**
@@ -2118,11 +2234,6 @@ export class EventController {
 		this.#updateWorkingMessageFromIntent(event.intent);
 		const tool = this.ctx.viewSession.getToolByName(event.toolName);
 		const renderToolName = toolRenderName(event.toolName, tool);
-		const blocked = this.#blockingPrompt(renderToolName, event.args);
-		if (blocked) {
-			this.#blockingPrompts.set(event.toolCallId, blocked);
-			setRunStatus(blocked);
-		}
 		this.#resolveDisplaceablePoll(renderToolName);
 		if (!this.ctx.pendingTools.has(event.toolCallId) && !this.#toolTimelineComponents.has(event.toolCallId)) {
 			const stale = this.#priorTurnToolComponents.get(event.toolCallId);
@@ -2201,45 +2312,6 @@ export class EventController {
 		this.#startToolApprovalPreview(event.toolCallId);
 	}
 
-	/**
-	 * The `blocked` status of a tool call that waits on the user before it
-	 * completes: an `ask` question, or an approval prompt. The extension wrapper
-	 * waits on `uiContext.select(...)` after emitting `tool_execution_start`, so
-	 * an approval-mode / per-tool `prompt` policy is user-blocking — the run
-	 * reads `blocked`, not `working`. Mirrors the wrapper's `resolveApproval`
-	 * inputs (approvalMode + tools.approval, grants, restrictions) and prompt
-	 * text, all read from the viewed session — a focused subagent runs under its
-	 * own settings, conversation, and session approvals; uses `resolveApproval`
-	 * rather than `requiresApproval` so a `deny` policy does not throw in the
-	 * render path.
-	 */
-	#blockingPrompt(toolName: string, args: unknown): RunStatus | undefined {
-		if (toolName === "ask") {
-			const questions = recoverAskQuestions(args)?.map(question => question.question);
-			return { state: "blocked", kind: "question", msg: questions?.join(" ") };
-		}
-		const session = this.ctx.viewSession;
-		const tool = session.getToolByName(toolName);
-		if (!tool) return undefined;
-		const sessionSettings = session.settings;
-		const mode = cfgToolsApprovalMode.get(sessionSettings);
-		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(sessionSettings);
-		const grants = mode === "always-ask-cached" ? session.getApprovalGrants() : undefined;
-		const approval = resolveApproval(
-			tool,
-			args,
-			mode,
-			userPolicies,
-			grants,
-			approvalRestrictions(sessionSettings, session.sessionManager.getCwd()),
-		);
-		if (approval.policy !== "prompt") return undefined;
-		// Approved for this session: the wrapper runs it without asking.
-		const scope = sessionApprovalScope(approval, tool.name);
-		if (scope && session.hasSessionApproval(scope.key)) return undefined;
-		return { state: "blocked", kind: "permission", msg: formatApprovalPrompt(tool, args, approval.reason) };
-	}
-
 	async #handleToolExecutionUpdate(
 		event: Extract<AgentSessionEvent, { type: "tool_execution_update" }>,
 	): Promise<void> {
@@ -2253,8 +2325,8 @@ export class EventController {
 			// While the call is still executing — a mixed blocking+async task
 			// call whose jobs settle before its blocking subset — treat it as a
 			// partial frame: `tool_execution_end` still owns the terminal result.
-			const isTerminal = isFinalAsyncState && this.#backgroundCallIds.has(event.toolCallId);
-			if (isTerminal) {
+			const isParkedFinal = isFinalAsyncState && this.#backgroundCallIds.has(event.toolCallId);
+			if (isParkedFinal) {
 				settleWithJobFrame(component, event.partialResult, event.toolCallId);
 				this.ctx.pendingTools.delete(event.toolCallId);
 				this.#backgroundCallIds.delete(event.toolCallId);
@@ -2362,15 +2434,6 @@ export class EventController {
 		// which only fire `tool_execution_end`, never `_update` — do not leave
 		// the UI looking idle while the session keeps streaming (#3857).
 		this.#ensureWorkingLoaderWhileStreaming();
-		// Return to `working` only when the LAST outstanding user-blocking prompt
-		// resolves: with queued approval prompts (always-ask/write), the first tool
-		// to finish must not clear the blocked signal while another prompt still
-		// waits — the run reports that prompt instead. `ask` ids are in the map too
-		// (added at tool_execution_start), so the delete also covers them without
-		// leaking ids until turn end.
-		if (this.#blockingPrompts.delete(event.toolCallId)) {
-			setRunStatus(this.#blockingPrompts.values().next().value ?? { state: "working" });
-		}
 		if (event.toolName === "read") {
 			if (this.#inlineReadToolImages(event.toolCallId, event.result)) {
 				const component = this.ctx.pendingTools.get(event.toolCallId);
@@ -2460,7 +2523,9 @@ export class EventController {
 			// error stays full-fidelity for the transcript and for replays.
 			const detail = textContent ? previewLine(sanitizeText(textContent), TRUNCATE_LENGTHS.LINE) : "";
 			this.ctx.showWarning(
-				`Todo update failed${detail ? `: ${detail}` : ". Progress may be stale until todo succeeds."}`,
+				t("overlays.event_controller.todo_update_failed", {
+					value: `${detail ? `: ${detail}` : t("overlays.event_controller.todo_stale_progress")}`,
+				}),
 				{ hideWithToolActivity: true },
 			);
 		}
@@ -2506,175 +2571,103 @@ export class EventController {
 			}
 		}
 	}
+	/**
+	 * A model loop stopped and the run goes on. Nothing is torn down and the
+	 * program status stays `working`: the session's own continuation follows
+	 * (`yielded: false`), or queued input, a peer message, a background job or a
+	 * child agent resumes it (`yielded: true`), or the run's `agent_end` closes it.
+	 */
+	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
+		if (event.yielded) this.showAsyncWait();
+		// The plan-mode reconciler queues a model switch to apply once the current
+		// stream ends; the continuation must not run on the old model.
+		await this.ctx.flushPendingModelSwitch();
+		// Nothing streams now, so a command issued from here mounts immediately;
+		// earlier queued panels would otherwise render out of order much later.
+		this.ctx.flushPendingCommandOutput();
+	}
+
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
-		// A superseded agent_end: the agent is already streaming a fresh turn, so
-		// this event belongs to a turn that has already been replaced. The session
-		// dispatches to listeners fire-and-forget across an async extension-emit hop
-		// (#emitSessionEvent), so an interrupted turn's agent_end can land AFTER the
-		// resumed turn's agent_start (e.g. any post-turn agent.continue()). Running
-		// the turn-end teardown now would stop the loader the live turn just created,
-		// leaving "Working…" gone while the agent keeps running. The live turn owns
-		// the loader and finalizes it at its own agent_end (isStreaming === false by
-		// then). Mirrors the collab guest's !isStreaming loader reconciler.
-		if (this.ctx.session.isStreaming) {
-			// A focused worker can end while the main session streams; its run is
-			// over even though main's is not. Tear down only what the viewed worker
-			// owns (its loader); main-owned work waits for main's own settle.
-			const view = this.ctx.viewSession;
-			if (view !== this.ctx.session && !view.isStreaming && this.ctx.loadingAnimation) {
+		const stoppedWaiting = this.#stoppedWaiting;
+		this.#stoppedWaiting = false;
+		const view = this.ctx.viewSession;
+		// A run is open again by the time this event reaches the serialized
+		// dispatch chain: a superseded end, or a subscriber that started the next
+		// run while this one waited. That ended run still owns its teardown, but
+		// it must not report `done`/`idle` now — that tells OSC 7501 receivers
+		// such as Rex the agent finished while it is still working (#17307).
+		const runActive = this.ctx.session.isRunActive;
+		if (view !== this.ctx.session && runActive) {
+			// A focused worker's run ended while main's run goes on: tear down
+			// only what the viewed worker owns (its loader); main's status stays
+			// `working` until main's own `agent_end`.
+			if (this.ctx.loadingAnimation) {
 				this.ctx.loadingAnimation.stop();
 				this.ctx.loadingAnimation = undefined;
 				this.ctx.statusContainer.disposeChildren();
 			}
-			this.#runActive = view.isStreaming;
+			this.#runActive = false;
 			this.#syncComposerActivity();
 			return;
 		}
-		// A non-terminal settle (`isTerminal: false`) is a scheduling pause, not the
-		// end of the run: the agent's own continuation (reminder, retry, queued
-		// steer/follow-up, IRC wake) follows, or background work may re-wake it.
-		// Skip the idle title/loader teardown; the continuation's terminal
-		// `agent_end` performs it, or the settle watch does when that continuation
-		// never starts (an abort cancels it, background work ends without a wake).
-		// Still flush a deferred model switch — the plan-mode reconciler queues it
-		// to apply once the current stream ends, and `#finishAgentEnd` is otherwise
-		// its only flush site, so the automatic continuation would otherwise run
-		// on the old model/thinking level until the terminal settle.
-		if (event.isTerminal === false) {
-			// `awaitingAsyncWork`: the model handed control back and only a
-			// background-job result can resume it. The title tracks the model, so it
-			// goes idle now — before any await, so a wake landing mid-flush keeps the
-			// `working` its `agent_start` sets. The OSC 7501 record stays `working`:
-			// the run is not over, it resumes or settles without the user.
-			if (event.awaitingAsyncWork === true) {
-				setTerminalTitleState("idle");
-				this.#showAsyncWait(event);
+		if (stoppedWaiting) {
+			if (!runActive) setRunStatus({ state: "idle" });
+			await this.#finishAgentEnd(event, { interrupted: true });
+			const running = this.ctx.session.getAsyncJobSnapshot()?.running.length ?? 0;
+			if (running > 0) {
+				this.ctx.showStatus(
+					t("overlays.event_controller.stopped_waiting", {
+						running: `${running}`,
+						value: `${running === 1 ? "job" : t("overlays.event_controller.jobs_plural")}`,
+					}),
+				);
 			}
-			void this.#finishWhenRunSettles(event);
-			await this.ctx.flushPendingModelSwitch();
-			// Reaching here means the first guard passed, so `isStreaming` is already
-			// false: a command issued from now on mounts immediately. Leaving earlier
-			// panels queued would render them out of order, minutes later, after the
-			// user was told they were only waiting for the turn. The transcript is
-			// quiescent at a settle, which is the condition #4806 wanted.
-			this.ctx.flushPendingCommandOutput();
-			return;
+		} else {
+			if (!runActive) setRunStatus(this.#settledRunStatus(event));
+			await this.#finishAgentEnd(event);
 		}
-		setRunStatus(this.#settledRunStatus(event));
-
-		await this.#finishAgentEnd(event);
-		// This settle may belong to an extension-started turn while the main
-		// input loop remains asleep. Do not await session-idle from its own event.
+		// This run may be extension-started while the main input loop remains
+		// asleep. Do not await session-idle from its own event.
 		if (this.ctx.shutdownRequested) this.ctx.requestShutdown();
 	}
 
 	/**
-	 * Terminal teardown for a non-terminal settle whose continuation never
-	 * starts. Its terminal `agent_end` is not guaranteed: an abort cancels a
-	 * scheduled retry or compaction continuation before its `agent_start`, and a
-	 * cancelled background job enqueues no wake (acknowledged/watched ones are
-	 * suppressed). Mirrors `RpcSessionSettleWatcher`: wait out retries, scheduled
-	 * continuations, and owner-scoped background work, then — if no new run
-	 * started and the session is quiet — run the same teardown a terminal
-	 * `agent_end` would. A continuation that does start bumps the epoch and its
-	 * own `agent_end` finalizes the run instead; {@link stopAwaitingAsyncWork}
-	 * retires the watch and tears down itself.
+	 * When the main session's run is paused waiting only on outside sources, the
+	 * working row says so and names the jobs and child agents, instead of
+	 * repeating the last tool call's intent. The label is live, so a job
+	 * cancelled without a wake (`/jobs kill`) leaves the row at once. A user
+	 * prompt's own completion may have torn its loader down, so mount one for
+	 * the wait; the next loop or the run's `agent_end` takes it over.
 	 */
-	async #finishWhenRunSettles(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
-		const epoch = this.#runEpoch;
-		if (this.#settleWatchEpoch === epoch) return;
-		this.#settleWatchEpoch = epoch;
+	showAsyncWait(): void {
 		const session = this.ctx.session;
-		// No `hasAdmittedSubmission` gate: this very settle is emitted while the
-		// prompt that produced it is still admitted, and a new submission starts a
-		// run whose `agent_start` bumps the epoch anyway.
-		const superseded = () =>
-			this.#runEpoch !== epoch ||
-			this.#settleWatchEpoch !== epoch ||
-			this.ctx.session !== session ||
-			session.isStreaming;
-		try {
-			while (!superseded()) {
-				await session.waitForIdle();
-				if (superseded() || !session.hasPendingAsyncWork()) break;
-				await session.settleAsyncWork();
-			}
-			await this.#runSerialized(async () => {
-				if (
-					superseded() ||
-					session.hasPendingAsyncWork() ||
-					session.hasPostPromptWork ||
-					session.queuedMessageCount > 0
-				) {
-					return;
-				}
-				setRunStatus(this.#settledRunStatus(event));
-				await this.#finishAgentEnd(event);
-				if (this.ctx.shutdownRequested) this.ctx.requestShutdown();
-			});
-		} catch (error) {
-			logger.warn("Non-terminal settle teardown failed", { error: String(error) });
-		} finally {
-			if (this.#settleWatchEpoch === epoch) this.#settleWatchEpoch = undefined;
-		}
-	}
-
-	/**
-	 * The run handed control back and only background work can resume it: the
-	 * working row says so and names the jobs, instead of repeating the last tool
-	 * call's intent. The label is live, so a job cancelled without a wake
-	 * (`/jobs kill`) leaves the row at once. A user prompt's own completion
-	 * tears its loader down, so mount one for the wait; the settle watch or the
-	 * next run takes it over.
-	 */
-	#showAsyncWait(event: Extract<AgentSessionEvent, { type: "agent_end" }>): void {
-		const session = this.ctx.session;
-		if (this.ctx.viewSession !== session || !session.hasPendingAsyncWork()) return;
-		this.#asyncWaitEnd = event;
+		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
+		this.#showingAsyncWait = true;
 		this.ctx.ensureLoadingAnimation();
-		this.ctx.setWorkingMessage(() =>
-			formatAsyncWaitLabel(session.getAsyncJobSnapshot()?.running.map(job => job.id) ?? []),
-		);
+		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
 		this.ctx.ui.requestRender();
 	}
 
-	/** The run only waits on background work, and the interrupt key would end that wait. */
+	/** The main run is paused waiting only on outside sources, and the interrupt key would end that wait. */
 	isAwaitingAsyncWork(): boolean {
 		const session = this.ctx.session;
-		return this.#asyncWaitEnd !== undefined && !session.isStreaming && session.hasPendingAsyncWork();
+		return session.isRunActive && !session.isStreaming && session.wakeSources !== undefined;
 	}
 
 	/**
-	 * End a wait on background work (Esc while {@link isAwaitingAsyncWork}). A
-	 * user interrupt keeps a later job result from starting a turn — it lands in
-	 * context for the next prompt — and the jobs keep running. Nothing the
-	 * settle watch waits for can resume this run any more, so tear it down now
-	 * instead of when the last job finishes, and say what is still running.
+	 * End a wait on outside work (Esc while {@link isAwaitingAsyncWork}). The
+	 * user interrupt ends the paused run with `agent_end` right away; background
+	 * results then land in context for the next prompt and the jobs keep running.
+	 * That `agent_end` is torn down as user-interrupted and says what still runs.
 	 */
 	async stopAwaitingAsyncWork(): Promise<void> {
-		const event = this.#asyncWaitEnd;
-		if (!event) return;
-		this.#asyncWaitEnd = undefined;
-		this.#settleWatchEpoch = undefined;
-		const session = this.ctx.session;
+		if (!this.isAwaitingAsyncWork()) return;
+		this.#stoppedWaiting = true;
 		try {
-			// Ending this wait means "stay quiet until I prompt"; latch before awaiting the
-			// abort so a job finishing in between cannot start a turn.
-			session.suppressAutoResumeUntilPrompt();
-			await session.abort({ reason: USER_INTERRUPT_LABEL });
-			await this.#runSerialized(async () => {
-				if (this.ctx.session !== session || session.isStreaming) return;
-				setRunStatus({ state: "idle" });
-				await this.#finishAgentEnd(event, { interrupted: true });
-				const running = session.getAsyncJobSnapshot()?.running.length ?? 0;
-				if (running > 0) {
-					this.ctx.showStatus(
-						`Stopped waiting · ${running} background ${running === 1 ? "job" : "jobs"} still running (/jobs)`,
-					);
-				}
-			});
+			await this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
 		} catch (error) {
-			logger.warn("Ending the background-job wait failed", { error: String(error) });
+			this.#stoppedWaiting = false;
+			logger.warn("Ending the background-work wait failed", { error: String(error) });
 		}
 	}
 
@@ -2685,7 +2678,7 @@ export class EventController {
 	 * retry leaves the user at the prompt). Reads the turn's own `agent_end`
 	 * messages for the reason `sendErrorNotification` does.
 	 */
-	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>): RunStatus {
+	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>): RunFlowStatus {
 		if (this.#retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
@@ -2697,7 +2690,7 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean },
 	): Promise<void> {
-		this.#asyncWaitEnd = undefined;
+		this.#showingAsyncWait = false;
 		this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();
@@ -2708,13 +2701,10 @@ export class EventController {
 			this.ctx.loadingAnimation = undefined;
 			this.ctx.statusContainer.disposeChildren();
 		}
-		// A stale end landing after the viewed session started a new turn must
-		// not mark that live turn idle.
-		this.#runActive = this.ctx.viewSession.isStreaming;
+		this.#runActive = false;
 		this.#syncComposerActivity();
 		await this.ctx.flushPendingModelSwitch();
 		this.#sealAbandonedForegroundTools();
-		this.#blockingPrompts.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#priorTurnToolComponents = new Map(this.#toolTimelineComponents);
@@ -2735,7 +2725,7 @@ export class EventController {
 		this.ctx.flushPendingCommandOutput();
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
-		// torn-down "Working…" row with the "F5 to Retry" affordance.
+		// torn-down "Working…" row with the retry affordance.
 		this.ctx.syncRetryHintRow();
 		this.ctx.ui.requestRender();
 		// The run yielded: a `/compact` queued behind it runs now. A run the user stopped (Esc, including
@@ -2743,8 +2733,7 @@ export class EventController {
 		if (this.ctx.yieldCompaction) {
 			const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 			const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
-			if (userStopped)
-				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
+			if (userStopped) this.ctx.restoreCompactionQueueToEditor(t("overlays.event_controller.compaction_returned"));
 			else this.ctx.runYieldCompaction();
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
@@ -2789,7 +2778,9 @@ export class EventController {
 	 * label carries no dangling whitespace.
 	 */
 	#maintenanceEscHint(): string {
-		return this.ctx.focusedAgentId ? "" : ` (${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`;
+		return this.ctx.focusedAgentId
+			? ""
+			: t("overlays.event_controller.cancel_hint", { appKey: `${appKey(this.ctx.keybindings, "app.interrupt")}` });
 	}
 
 	async #handleAutoCompactionStart(
@@ -2804,22 +2795,22 @@ export class EventController {
 		this.ctx.statusContainer.disposeChildren();
 		const reasonText =
 			event.reason === "overflow"
-				? "Context overflow detected, "
+				? t("overlays.event_controller.context_overflow")
 				: event.reason === "incomplete"
-					? "Response incomplete, "
+					? t("overlays.event_controller.response_incomplete")
 					: event.reason === "idle"
-						? "Idle "
+						? t("overlays.event_controller.idle_prefix")
 						: "";
 		const actionLabel =
 			event.action === "remote"
-				? "Auto server compaction"
+				? t("overlays.event_controller.auto_server_compaction")
 				: event.action === "handoff"
-					? "Auto-handoff"
+					? t("overlays.event_controller.auto_handoff")
 					: event.action === "shake"
-						? "Auto-shake"
+						? t("overlays.event_controller.auto_shake")
 						: event.action === "snapcompact"
-							? "Auto-snapcompact"
-							: "Auto context-full maintenance";
+							? t("overlays.event_controller.auto_snapcompact")
+							: t("overlays.event_controller.auto_context_maintenance");
 		this.ctx.autoCompactionLoader = new Loader(
 			this.ctx.ui,
 			spinner => theme.fg("accent", spinner),
@@ -2862,14 +2853,14 @@ export class EventController {
 		if (event.aborted) {
 			this.ctx.showStatus(
 				isHandoffAction
-					? "Auto-handoff cancelled"
+					? t("overlays.event_controller.handoff_cancelled")
 					: isRemoteAction
-						? "Auto server compaction cancelled"
+						? t("overlays.event_controller.server_compaction_cancelled")
 						: isShakeAction
-							? "Auto-shake cancelled"
+							? t("overlays.event_controller.shake_cancelled")
 							: isSnapcompactAction
-								? "Auto-snapcompact cancelled"
-								: "Auto context-full maintenance cancelled",
+								? t("overlays.event_controller.snapcompact_cancelled")
+								: t("overlays.event_controller.context_maintenance_cancelled"),
 			);
 		} else if (isShakeAction) {
 			// Shake produces no CompactionResult; rebuild on success, suppress benign skips.
@@ -2888,7 +2879,7 @@ export class EventController {
 				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.invalidate();
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
-				this.ctx.showStatus("Auto-shake completed");
+				this.ctx.showStatus(t("overlays.event_controller.shake_completed"));
 			}
 		} else if (event.result) {
 			this.ctx.lastAssistantUsage = undefined;
@@ -2913,16 +2904,16 @@ export class EventController {
 			this.ctx.statusLine.invalidate();
 			await this.ctx.reloadTodos();
 			this.ctx.ui.requestRender(true, { clearScrollback: true });
-			this.ctx.showStatus("Auto-handoff completed");
+			this.ctx.showStatus(t("overlays.event_controller.handoff_completed"));
 		} else if (event.skipped) {
 			// Benign skip: no model selected, no candidate models available, or nothing
 			// to compact yet. Not a failure — suppress the warning.
 		} else if (isSnapcompactAction) {
-			this.ctx.showWarning("Auto-snapcompact maintenance failed; continuing without maintenance");
+			this.ctx.showWarning(t("overlays.event_controller.snapcompact_failed"));
 		} else if (isRemoteAction) {
-			this.ctx.showWarning("Auto server compaction failed; continuing without maintenance");
+			this.ctx.showWarning(t("overlays.event_controller.server_compaction_failed"));
 		} else {
-			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
+			this.ctx.showWarning(t("overlays.event_controller.context_maintenance_failed"));
 		}
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
 		this.#ensureWorkingLoaderWhileStreaming();
@@ -2955,20 +2946,30 @@ export class EventController {
 			this.ctx.clearPinnedError();
 		}
 		const retryStartMs = Date.now();
-		const retryLabel = `Retrying (${event.attempt}/${event.maxAttempts})`;
+		const retryLabel = t("overlays.event_controller.retrying", {
+			attempt: `${event.attempt}`,
+			maxAttempts: `${event.maxAttempts}`,
+		});
 		this.ctx.retryLoader = new Loader(
 			this.ctx.ui,
 			spinner => theme.fg("warning", spinner),
 			text => theme.fg("muted", text),
 			() => {
 				const remaining = Math.max(0, event.delayMs - (Date.now() - retryStartMs));
-				return `${retryLabel} in ${formatDuration(remaining)}…${this.#maintenanceEscHint()}`;
+				return t("overlays.event_controller.retry_delay", {
+					retryLabel: `${retryLabel}`,
+					remaining: `${formatDuration(remaining)}`,
+					maintenanceEscHint: `${this.#maintenanceEscHint()}`,
+				});
 			},
 			getSymbolTheme().spinnerFrames,
 		);
 		this.ctx.retryLoader.setWorkingRow(
 			() => ({
-				label: `Retrying · attempt ${event.attempt} of ${event.maxAttempts}`,
+				label: t("overlays.event_controller.retry_attempt", {
+					attempt: `${event.attempt}`,
+					maxAttempts: `${event.maxAttempts}`,
+				}),
 				startedAt: retryStartMs,
 				variant: { kind: "retry", attempt: event.attempt, max: event.maxAttempts, delayMs: event.delayMs },
 				interruptKey: this.ctx.maintenanceInterruptKey(),
@@ -3024,12 +3025,20 @@ export class EventController {
 		if (!event.success) {
 			if (terminalFailurePinned) {
 				const terminalError = this.#restorePinnedErrorInline
-					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
+					? t("overlays.event_controller.retry_failed_inline", {
+							attempt: `${event.attempt}`,
+							value: `${event.finalError || pinnedError || t("tools.common.unknown_error")}`,
+						})
 					: (pinnedError ?? event.finalError);
 				if (terminalError) this.ctx.showPinnedError(terminalError);
 				this.#restorePinnedErrorInline = true;
 			} else {
-				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
+				this.ctx.showError(
+					t("overlays.event_controller.retry_failed", {
+						attempt: `${event.attempt}`,
+						value: `${event.finalError || t("tools.common.unknown_error")}`,
+					}),
+				);
 			}
 		}
 		this.#ensureWorkingLoaderWhileStreaming();
@@ -3042,13 +3051,15 @@ export class EventController {
 		const reason = event.reason
 			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
 			: "";
-		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
+		this.ctx.showWarning(
+			t("overlays.event_controller.fallback", { from: `${event.from}`, to: `${event.to}`, reason: `${reason}` }),
+		);
 	}
 
 	async #handleRetryFallbackSucceeded(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
 	): Promise<void> {
-		this.ctx.showStatus(`Fallback succeeded on ${event.model}`);
+		this.ctx.showStatus(t("overlays.event_controller.fallback_succeeded", { model: `${event.model}` }));
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {
@@ -3098,12 +3109,6 @@ export class EventController {
 	}
 
 	sendErrorNotification(event: Extract<AgentSessionEvent, { type: "agent_end" }>): void {
-		// A running async job or queued delivery will wake the session again, so
-		// its current agent_end is a scheduling pause rather than a user-visible
-		// terminal failure. AgentSession marks that stable outcome before
-		// dispatching the deferred event; do not infer it from mutable job state.
-		if (event.isTerminal === false) return;
-
 		// `AgentSession` defers and coalesces the wire-level `agent_end` while a
 		// prompt is still in flight (see `#emitSessionEvent` in agent-session.ts):
 		// every mid-retry attempt's own settle is superseded, so this method often
@@ -3135,7 +3140,7 @@ export class EventController {
 		const sessionName = this.ctx.sessionManager.getSessionName();
 		TERMINAL.sendNotification({
 			title: sessionName || PRODUCT_NAME,
-			body: "Stopped with error",
+			body: t("tools.notification.stopped_with_error"),
 			type: "error",
 			actions: "focus",
 		});
@@ -3160,7 +3165,7 @@ export class EventController {
 		const sessionName = this.ctx.sessionManager.getSessionName();
 		TERMINAL.sendNotification({
 			title: sessionName || PRODUCT_NAME,
-			body: "Complete",
+			body: t("tools.notification.complete"),
 			type: "completion",
 			actions: "focus",
 		});

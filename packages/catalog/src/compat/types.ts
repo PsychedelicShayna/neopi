@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelCost, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -332,6 +332,8 @@ export interface CompiledPricingPeer {
 /** Provider timezone assumption for offset-less absolute retry-reset timestamps. */
 export interface CompiledRetryResetTimezone {
 	provider: string;
+	/** Exact upstream endpoint whose custom provider IDs inherit this offset. */
+	baseUrl?: string;
 	offset: string;
 }
 
@@ -400,6 +402,8 @@ export type CompiledAuthValidation =
 			url: string;
 			/** Env var holding an alternate base URL; `baseUrlPath` is appended to it. */
 			baseUrlEnv?: string;
+			/** Path segment ensured on the `baseUrlEnv` value (appended when absent) before `baseUrlPath` is applied — e.g. `/v1` for bases that may be bare origins. */
+			baseUrlAppend?: string;
 			/** Path appended to the `baseUrlEnv` value (default `/models`), for bases that exclude the API version. */
 			baseUrlPath?: string;
 			/** Hook returning extra request headers (may throw a configuration error). */
@@ -642,7 +646,7 @@ export interface CompiledSeedModel {
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;
-	cost: TokenCost;
+	cost: TokenCost & Pick<ModelCost, "speech">;
 	contextWindow: number | null;
 	maxTokens: number | null;
 	thinking?: Record<string, unknown>;

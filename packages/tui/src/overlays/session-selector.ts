@@ -1,6 +1,9 @@
+import { getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import {
 	type Component,
 	Container,
+	FuzzyQuery,
+	fuzzyLetterMask,
 	FuzzyText,
 	matchesKey,
 	padding,
@@ -14,8 +17,8 @@ import {
 } from "../index";
 import * as path from "node:path";
 import { formatBytes, getProjectDir } from "@oh-my-pi/pi-utils";
-import type { TspPickerGroup, TspPickerItem, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
-import { compact, kv, md, node, span, text } from "../native/describe";
+import type { TspPickerGroup, TspPickerItem, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { compact, kv, md, node, span } from "../native/describe";
 import {
 	bindingKeys,
 	picker,
@@ -32,7 +35,7 @@ import { plainText } from "../native/spans";
 import { compileMenuRegex } from "../menu-search";
 import { theme } from "../theme/theme";
 import { contentRowWidth, renderScrollableList } from "../chrome/selector-helpers";
-import { matchesAppInterrupt } from "../keybinding-matchers";
+import { matchesAppDismiss } from "../keybinding-matchers";
 import {
 	applyMenuMotion,
 	MenuKeyReader,
@@ -42,6 +45,7 @@ import {
 	type MenuViewportPosition,
 } from "../components/menu-navigation";
 import { MenuHelp, menuHintLines } from "../components/menu-hints";
+import { type ListSourceState, type ListState, pickerListState, resolveListState } from "../components/list-state";
 /** Session lifecycle status presented by the picker. */
 export type SessionSelectorStatus = "complete" | "interrupted" | "aborted" | "error" | "pending" | "unknown";
 
@@ -61,15 +65,20 @@ export interface SessionSelectorEntry {
 	parentSessionPath?: string;
 }
 
+export interface SessionListingResult<T extends SessionSelectorEntry = SessionSelectorEntry> {
+	sessions: T[];
+	/** A read failed; the rows that were successfully read are still valid. */
+	readError?: string;
+}
+
 /**
  * One picker scope's rows, possibly in two passes: `sessions` show at once
  * (e.g. rows built from a title index), and `complete` settles with the full
  * listing that replaces them, keeping the query, the selected session, and
  * deletes/renames made meanwhile.
  */
-export interface SessionListing<T extends SessionSelectorEntry = SessionSelectorEntry> {
-	sessions: T[];
-	complete?: Promise<T[]>;
+export interface SessionListing<T extends SessionSelectorEntry = SessionSelectorEntry> extends SessionListingResult<T> {
+	complete?: Promise<SessionListingResult<T>>;
 }
 import { shortenPath } from "../render/render-utils";
 import { formTheme } from "../chrome/form-theme";
@@ -78,7 +87,7 @@ import { bottomBorder, OverlayPanel, row, topBorder } from "../chrome/overlay-bo
 import { TextFormField } from "../components/form";
 import { MenuSelection } from "../components/menu-selection";
 import { formatKeyHint } from "../app-keybindings";
-import { boundKeys, interruptKey } from "../chrome/keybinding-hints";
+import { boundKeys, dismissKey } from "../chrome/keybinding-hints";
 import { getKeybindings } from "../keybindings";
 
 /**
@@ -90,15 +99,27 @@ import { getKeybindings } from "../keybindings";
 function formatSessionStatus(status: SessionSelectorStatus | undefined): string | undefined {
 	switch (status) {
 		case "complete":
-			return theme.fg("success", `${theme.status.success} done`);
+			return theme.fg(
+				"success",
+				t("overlays.session_selector.status_done_icon", { success: `${theme.status.success}` }),
+			);
 		case "interrupted":
-			return theme.fg("warning", `${theme.status.warning} interrupted`);
+			return theme.fg(
+				"warning",
+				t("overlays.session_selector.status_interrupted_icon", { warning: `${theme.status.warning}` }),
+			);
 		case "aborted":
-			return theme.fg("muted", `${theme.status.aborted} aborted`);
+			return theme.fg(
+				"muted",
+				t("overlays.session_selector.status_aborted_icon", { aborted: `${theme.status.aborted}` }),
+			);
 		case "error":
-			return theme.fg("error", `${theme.status.error} error`);
+			return theme.fg("error", t("overlays.session_selector.status_error_icon", { error: `${theme.status.error}` }));
 		case "pending":
-			return theme.fg("accent", `${theme.status.pending} pending`);
+			return theme.fg(
+				"accent",
+				t("overlays.session_selector.status_pending_icon", { pending: `${theme.status.pending}` }),
+			);
 		default:
 			return undefined;
 	}
@@ -108,7 +129,7 @@ function formatSessionStatus(status: SessionSelectorStatus | undefined): string 
 function sessionStatusSpan(status: SessionSelectorStatus | undefined): TspSpan | undefined {
 	switch (status) {
 		case "complete":
-			return span("done", "success");
+			return span(t("overlays.session_selector.status_done"), "success");
 		case "interrupted":
 			return span("interrupted", "warning");
 		case "aborted":
@@ -116,7 +137,7 @@ function sessionStatusSpan(status: SessionSelectorStatus | undefined): TspSpan |
 		case "error":
 			return span("error", "error");
 		case "pending":
-			return span("pending", "accent");
+			return span(t("overlays.session_selector.status_pending"), "accent");
 		default:
 			return undefined;
 	}
@@ -150,15 +171,20 @@ const PREVIEW_EXCERPT_CHARS = 1200;
 /** The preview follows the selection once it rests this long (holding ↓ doesn't flood the wire). */
 const PREVIEW_SETTLE_MS = 60;
 const DAY_MS = 86_400_000;
-const PINNED_GROUP = { id: "pinned", label: "Pinned" };
+const PINNED_GROUP = {
+	id: "pinned",
+	get label() {
+		return t("overlays.session_selector.pinned_group");
+	},
+};
 
 /** Day group of a session's last modification, relative to local midnight today. */
 function sessionDayGroup(modified: Date, startOfToday: number): { id: string; label: string } {
 	const at = modified.getTime();
-	if (at >= startOfToday) return { id: "today", label: "Today" };
-	if (at >= startOfToday - DAY_MS) return { id: "yesterday", label: "Yesterday" };
-	if (at >= startOfToday - 6 * DAY_MS) return { id: "week", label: "This week" };
-	return { id: "earlier", label: "Earlier" };
+	if (at >= startOfToday) return { id: "today", label: t("overlays.session_selector.today") };
+	if (at >= startOfToday - DAY_MS) return { id: "yesterday", label: t("overlays.session_selector.yesterday") };
+	if (at >= startOfToday - 6 * DAY_MS) return { id: "week", label: t("overlays.session_selector.this_week") };
+	return { id: "earlier", label: t("overlays.session_selector.earlier") };
 }
 
 /** A cwd as dim-prefix / strong-tail path spans. */
@@ -192,16 +218,30 @@ function sessionPreview(session: SessionSelectorEntry, forkedFrom: string | unde
 	return compact([
 		node("text", { text: sessionLabel(session), role: "omp.picker.title" }),
 		kv([
-			["Folder", session.cwd ? cwdSpans(session.cwd) : undefined],
-			["Created", created && pickerDate(created)],
-			["Modified", pickerDate(session.modified)],
-			["Size", formatBytes(session.size)],
-			["Status", status && [status]],
-			["Forked from", forkedFrom],
+			[t("overlays.session_selector.folder"), session.cwd ? cwdSpans(session.cwd) : undefined],
+			[t("overlays.session_selector.created"), created && pickerDate(created)],
+			[t("overlays.session_selector.modified"), pickerDate(session.modified)],
+			[t("overlays.session_selector.size"), formatBytes(session.size)],
+			[t("overlays.session_selector.status"), status && [status]],
+			[t("overlays.session_selector.forked_from"), forkedFrom],
 		]),
-		conversation.length > 0 && node("section", { head: "Conversation" }, conversation),
+		conversation.length > 0 && node("section", { head: t("overlays.session_selector.conversation") }, conversation),
 	]);
 }
+
+/** BCP 47 tag from the POSIX locale variables (`LC_ALL`, then `LC_TIME`, then `LANG`), or `undefined` to use the runtime default. */
+export function systemDateLocale(env: Readonly<Record<string, string | undefined>>): string | undefined {
+	const raw = env.LC_ALL || env.LC_TIME || env.LANG;
+	const tag = raw?.replace(/[.@].*$/, "").replace(/_/g, "-");
+	if (!tag || tag === "C" || tag === "POSIX") return undefined;
+	try {
+		return Intl.DateTimeFormat.supportedLocalesOf(tag)[0];
+	} catch {
+		return undefined;
+	}
+}
+
+const dateLocale = systemDateLocale(process.env);
 
 /** Absolute dates of week-old sessions; `toLocaleDateString` goes through Intl on every call. */
 const localeDateCache = new WeakMap<Date, { time: number; text: string }>();
@@ -214,15 +254,23 @@ function formatSessionDate(date: Date): string {
 	const diffHours = Math.floor(diffMs / 3600000);
 	const diffDays = Math.floor(diffMs / 86400000);
 
-	if (diffMins < 1) return "just now";
-	if (diffMins < 60) return `${diffMins} minute${diffMins !== 1 ? "s" : ""} ago`;
-	if (diffHours < 24) return `${diffHours} hour${diffHours !== 1 ? "s" : ""} ago`;
-	if (diffDays === 1) return "1 day ago";
-	if (diffDays < 7) return `${diffDays} days ago`;
+	if (diffMins < 1) return t("overlays.session_selector.just_now");
+	if (diffMins < 60)
+		return t("overlays.session_selector.minutes_ago", {
+			diffMins: `${diffMins}`,
+			plural: `${diffMins !== 1 ? "s" : ""}`,
+		});
+	if (diffHours < 24)
+		return t("overlays.session_selector.hours_ago", {
+			diffHours: `${diffHours}`,
+			plural: `${diffHours !== 1 ? "s" : ""}`,
+		});
+	if (diffDays === 1) return t("overlays.session_selector.one_day_ago");
+	if (diffDays < 7) return t("overlays.session_selector.days_ago", { diffDays: `${diffDays}` });
 
 	const cached = localeDateCache.get(date);
 	if (cached?.time === time) return cached.text;
-	const text = date.toLocaleDateString();
+	const text = date.toLocaleDateString(dateLocale);
 	localeDateCache.set(date, { time, text });
 	return text;
 }
@@ -276,15 +324,27 @@ interface DeleteChoice<T extends SessionSelectorEntry> {
 	cancel(): void;
 }
 
-/** Transient status line above the list: scope loading or an error. */
+type SessionScope = "folder" | "all";
+
+/** Transient error from a row operation, not a failure to list its scope. */
 interface SessionPickerMessage {
-	kind: "loading" | "error";
+	kind: "error";
 	text: string;
 }
 
 const SCOPE_TABS: readonly { id: "folder" | "all"; label: string }[] = [
-	{ id: "folder", label: "Current folder" },
-	{ id: "all", label: "All projects" },
+	{
+		id: "folder",
+		get label() {
+			return t("overlays.session_selector.current_folder_tab");
+		},
+	},
+	{
+		id: "all",
+		get label() {
+			return t("overlays.session_selector.all_projects_tab");
+		},
+	},
 ];
 
 /** Returns the IDs of sessions whose recorded prompts match a query, best first. */
@@ -315,10 +375,12 @@ function sessionSearchText(session: SessionSelectorEntry): string {
  */
 const kSearchTextLower = Symbol("session.searchTextLower");
 const kSearchTextRaw = Symbol("session.searchTextRaw");
+const kSearchLetterMask = Symbol("session.searchLetterMask");
 
 interface SearchableSessionInfo extends SessionSelectorEntry {
 	[kSearchTextLower]?: string;
 	[kSearchTextRaw]?: string;
+	[kSearchLetterMask]?: number;
 }
 
 function sessionTextLower(session: SessionSelectorEntry): string {
@@ -329,6 +391,21 @@ function sessionTextLower(session: SessionSelectorEntry): string {
 		tagged[kSearchTextLower] = textLower;
 	}
 	return textLower;
+}
+
+/**
+ * Cached {@link fuzzyLetterMask} of the haystack: checked against
+ * {@link FuzzyQuery.requiredLetters} so sessions that cannot match skip the
+ * transient fuzzy index entirely.
+ */
+function sessionLetterMask(session: SessionSelectorEntry): number {
+	const tagged = session as SearchableSessionInfo;
+	let mask = tagged[kSearchLetterMask];
+	if (mask === undefined) {
+		mask = fuzzyLetterMask(sessionTextLower(session));
+		tagged[kSearchLetterMask] = mask;
+	}
+	return mask;
 }
 
 function sessionTextRaw(session: SessionSelectorEntry): string {
@@ -346,6 +423,7 @@ function retitle(session: SessionSelectorEntry, title: string): void {
 	delete (session as NativeSessionInfo)[kNativeItem];
 	delete (session as SearchableSessionInfo)[kSearchTextLower];
 	delete (session as SearchableSessionInfo)[kSearchTextRaw];
+	delete (session as SearchableSessionInfo)[kSearchLetterMask];
 }
 
 function tokenizeSessionQuery(query: string): string[] {
@@ -389,19 +467,26 @@ function isLiteralMatch(textLower: string, tokens: string[]): boolean {
 function scoreFuzzySession<T extends SessionSelectorEntry>(
 	session: T,
 	index: number,
-	tokens: string[],
+	queries: readonly FuzzyQuery[],
 	fuzzy: FuzzyText,
 ): RankedSessionMatch<T> | undefined {
 	let score = 0;
 	let worstTokenScore = Number.NEGATIVE_INFINITY;
-	for (const token of tokens) {
-		const match = fuzzy.match(token);
+	for (const query of queries) {
+		const match = fuzzy.match(query);
 		if (!match.matches) return undefined;
 		score += match.score;
 		worstTokenScore = Math.max(worstTokenScore, match.score);
 	}
 	if (worstTokenScore >= MIN_PURE_FUZZY_TOKEN_SCORE) return undefined;
 	return { session, score, index };
+}
+
+/** Letters a session must contain to fuzzy-match every token ({@link FuzzyQuery.requiredLetters}). */
+function requiredQueryLetters(queries: readonly FuzzyQuery[]): number {
+	let mask = 0;
+	for (const query of queries) mask |= query.requiredLetters;
+	return mask;
 }
 
 function compareLiteralRank(a: RankedSessionMatch, b: RankedSessionMatch): number {
@@ -453,6 +538,8 @@ export function rankSessionSearchMatches<T extends SessionSelectorEntry>(allSess
 
 	const literal: RankedSessionMatch<T>[] = [];
 	const fuzzyMatches: RankedSessionMatch<T>[] = [];
+	const queries = tokens.map(token => new FuzzyQuery(token));
+	const queryMask = requiredQueryLetters(queries);
 	for (let index = 0; index < allSessions.length; index++) {
 		const session = allSessions[index]!;
 		const textLower = sessionTextLower(session);
@@ -460,7 +547,8 @@ export function rankSessionSearchMatches<T extends SessionSelectorEntry>(allSess
 			literal.push({ session, score: 0, index });
 			continue;
 		}
-		const match = scoreFuzzySession(session, index, tokens, new FuzzyText(textLower));
+		if ((sessionLetterMask(session) & queryMask) !== queryMask) continue;
+		const match = scoreFuzzySession(session, index, queries, new FuzzyText(textLower));
 		if (match) fuzzyMatches.push(match);
 	}
 
@@ -560,6 +648,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	// scroll window. Only consulted while the picker holds the alternate screen
 	// (where the overlay enables mouse tracking and paints from screen row 0).
 	#hitRows: (number | undefined)[] = [];
+	#hitRowsVersion = -1;
 	readonly #searchInput: Input;
 	readonly #search = new MenuSearchField();
 	readonly #keys = new MenuKeyReader();
@@ -568,7 +657,6 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	#restoredSelected: string | undefined;
 	onSelect?: (session: T) => void;
 	onCancel?: () => void;
-	onExit: () => void = () => {};
 	onToggleScope?: () => void;
 	// Snapshot of the live terminal-row getter; the visible window is derived
 	// from it per render so the picker fits the viewport (and adapts to resize).
@@ -689,7 +777,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		this.#restoredSelected = typeof state.selected === "string" ? state.selected : undefined;
 		this.#filterSessions(this.#search.query);
 		if (Array.isArray(state.historyIds)) this.#historyIds = state.historyIds;
-		if (Array.isArray(state.order)) {
+		if (Array.isArray(state.order) && !this.filterError) {
 			const byPath = new Map(this.#allSessions.map(session => [session.path, session]));
 			const ordered: T[] = [];
 			for (const path of state.order) {
@@ -758,7 +846,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		this.#datasetVersion++;
 		this.#allSessions = sessions;
 		this.#showCwd = showCwd;
-		this.#filterSessions(this.#searchInput.getValue());
+		this.#filterSessions(this.#search.query);
 		if (selected !== undefined) this.#menu.setSelectedKey(selected);
 		this.#selectionMoved = moved;
 	}
@@ -836,11 +924,13 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		// Fuzzy pass: building a fuzzy index per session is too expensive to run
 		// across a huge listing inside one keystroke, so scan a bounded slice now
 		// and spill the remainder into async chunks.
+		const queries = tokens.map(token => new FuzzyQuery(token));
+		const queryMask = requiredQueryLetters(queries);
 		const inlineEnd = Math.min(rest.length, FUZZY_SCAN_INLINE_COUNT);
-		this.#scoreFuzzy(tokens, rest, 0, inlineEnd);
+		this.#scoreFuzzy(queries, queryMask, rest, 0, inlineEnd);
 		this.#composeFiltered();
 		if (inlineEnd < rest.length) {
-			this.#scheduleFuzzyScan(this.#scanGeneration, tokens, rest, inlineEnd, this.#fuzzyRanked.length);
+			this.#scheduleFuzzyScan(this.#scanGeneration, queries, queryMask, rest, inlineEnd, this.#fuzzyRanked.length);
 		}
 		// New query rebuilds ranking from scratch. Same-query refilter (delete)
 		// and async compose (fuzzy scan / history merge) only clamp so an
@@ -851,12 +941,13 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	}
 
 	/** Fuzzy-score `rest[start..end)` (indexes into the unfiltered list) into {@link #fuzzyRanked}. */
-	#scoreFuzzy(tokens: string[], rest: number[], start: number, end: number): void {
+	#scoreFuzzy(queries: readonly FuzzyQuery[], queryMask: number, rest: number[], start: number, end: number): void {
 		const all = this.#allSessions;
 		for (let i = start; i < end; i++) {
 			const index = rest[i]!;
 			const session = all[index]!;
-			const match = scoreFuzzySession(session, index, tokens, new FuzzyText(sessionTextLower(session)));
+			if ((sessionLetterMask(session) & queryMask) !== queryMask) continue;
+			const match = scoreFuzzySession(session, index, queries, new FuzzyText(sessionTextLower(session)));
 			if (match) this.#fuzzyRanked.push(match);
 		}
 	}
@@ -869,16 +960,23 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	 * keystroke on a large listing, and the native picker replays its
 	 * row-arrival animation on every reorder. A stale generation aborts silently.
 	 */
-	#scheduleFuzzyScan(generation: number, tokens: string[], rest: number[], start: number, shown: number): void {
+	#scheduleFuzzyScan(
+		generation: number,
+		queries: readonly FuzzyQuery[],
+		queryMask: number,
+		rest: number[],
+		start: number,
+		shown: number,
+	): void {
 		this.#scanTimer = setTimeout(() => {
 			this.#scanTimer = undefined;
 			if (generation !== this.#scanGeneration) return;
 			const end = Math.min(rest.length, start + FUZZY_SCAN_CHUNK_COUNT);
-			this.#scoreFuzzy(tokens, rest, start, end);
+			this.#scoreFuzzy(queries, queryMask, rest, start, end);
 			if (end < rest.length) {
-				this.#scheduleFuzzyScan(generation, tokens, rest, end, shown);
-			} else if (this.#fuzzyRanked.length > shown) {
-				this.#composeFiltered();
+				this.#scheduleFuzzyScan(generation, queries, queryMask, rest, end, shown);
+			} else {
+				if (this.#fuzzyRanked.length > shown) this.#composeFiltered();
 				this.onRequestRender?.();
 			}
 		}, 0);
@@ -939,11 +1037,13 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		this.#historyMergeTimer = setTimeout(() => {
 			this.#historyMergeTimer = undefined;
 			if (this.#search.query !== query) return;
-			if (this.#selectionMoved) return;
-			const historyIds = matcher(compileMenuRegex(query) ? query : trimmed);
-			if (historyIds.length === 0) return;
-			this.#historyIds = historyIds;
-			this.#composeFiltered();
+			if (!this.#selectionMoved) {
+				const historyIds = matcher(compileMenuRegex(query) ? query : trimmed);
+				if (historyIds.length > 0) {
+					this.#historyIds = historyIds;
+					this.#composeFiltered();
+				}
+			}
 			this.onRequestRender?.();
 		}, HISTORY_MERGE_DEBOUNCE_MS);
 	}
@@ -984,12 +1084,12 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		// Selection is path-keyed, so the same-query refilter keeps the cursor
 		// on the renamed session.
 		retitle(entry, title);
-		this.#filterSessions(this.#searchInput.getValue());
+		this.#filterSessions(this.#search.query);
 	}
 
 	/** Resolve a list-local rendered-line index to a filtered-session index. */
 	hitTestSession(line: number): number | undefined {
-		return this.#hitRows[line];
+		return this.#hitRowsVersion === this.#itemsVersion ? this.#hitRows[line] : undefined;
 	}
 
 	/** Wheel notch: move the selection one step (clamped, no wrap). */
@@ -1003,7 +1103,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 
 	/** Mouse click: select the session under the pointer and resume it. */
 	selectAndConfirm(index: number): void {
-		const session = this.#menu.visibleItems[index];
+		const session = this.filterError ? undefined : this.#menu.visibleItems[index];
 		if (!session) return;
 		this.#restoredSelected = undefined;
 		this.#menu.setSelectedIndex(index);
@@ -1021,8 +1121,11 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 
 	/** Native row click: move the selection there, as the arrow keys would. */
 	selectSession(path: string): void {
+		if (this.filterError) return;
+		const index = this.#menu.visibleItems.findIndex(session => session.path === path);
+		if (index < 0) return;
 		this.#restoredSelected = undefined;
-		if (this.#menu.setSelectedKey(path)) this.#selectionMoved = true;
+		if (this.#menu.setSelectedIndex(index)) this.#selectionMoved = true;
 		this.#search.focused = false;
 		this.#keys.reset();
 		this.#viewport.reveal();
@@ -1030,25 +1133,25 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 
 	/** Enter: resume the selected session. */
 	resumeSelected(): void {
-		const selected = this.#menu.selectedItem;
+		const selected = this.selectedSession;
 		if (selected) this.onSelect?.(selected);
 	}
 
-	/** Delete / Backspace on an empty query: ask the parent to confirm deleting the selected session. */
+	/** Delete in the list (or the picker's Delete action): ask the parent to confirm deleting the selected session. */
 	requestDelete(): void {
-		const selected = this.#menu.selectedItem;
+		const selected = this.selectedSession;
 		if (selected) this.onDeleteRequest?.(selected);
 	}
 
 	/** F2: ask the parent to rename the selected session. */
 	requestRename(): void {
-		const selected = this.#menu.selectedItem;
+		const selected = this.selectedSession;
 		if (selected) this.onRenameRequest?.(selected);
 	}
 
 	/** Pin keys: ask the parent to pin or unpin the selected session (default: flip it); no-op when already there. */
 	requestPin(pinned?: boolean): void {
-		const selected = this.#menu.selectedItem;
+		const selected = this.selectedSession;
 		if (!selected) return;
 		const isPinned = this.#pinnedIds.has(selected.id);
 		if (pinned !== isPinned) this.onPinRequest?.(selected, !isPinned);
@@ -1073,7 +1176,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 
 	/** Whether the selected session is pinned (picks the pin action's direction). */
 	get selectedPinned(): boolean {
-		const selected = this.#menu.selectedItem;
+		const selected = this.selectedSession;
 		return selected !== undefined && this.#pinnedIds.has(selected.id);
 	}
 
@@ -1085,12 +1188,60 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 	}
 
 	get selectedSession(): T | undefined {
-		return this.#menu.selectedItem;
+		return this.filterError ? undefined : this.#menu.selectedItem;
+	}
+
+	get filterError(): string | undefined {
+		return compileMenuRegex(this.#search.value)?.error;
+	}
+
+	resolveState(source?: ListSourceState, empty?: string): ListState | undefined {
+		const visibleCount = this.#menu.visibleItems.length;
+		const sourceCount = this.#allSessions.length;
+		const filterError = this.filterError;
+		return resolveListState({
+			sourceCount,
+			visibleCount,
+			filtered: this.#search.value.trim().length > 0,
+			filterError,
+			source:
+				visibleCount > 0
+					? undefined
+					: ((sourceCount > 0 && source?.kind === "error" ? undefined : source) ??
+						(!filterError && sourceCount > 0 && (this.#scanTimer || this.#historyMergeTimer)
+							? { kind: "loading", message: t("overlays.session_selector.searching_sessions") }
+							: undefined)),
+			empty,
+			noMatches: t("overlays.session_selector.no_matching_sessions"),
+		});
+	}
+
+	#sessionsByPathCache: { version: number; sessions: T[]; length: number; map: Map<string, T> } | undefined;
+
+	/** Path index of {@link #allSessions}; the first entry wins, matching a linear `find`. */
+	#sessionsByPath(): Map<string, T> {
+		const cached = this.#sessionsByPathCache;
+		const sessions = this.#allSessions;
+		if (
+			cached?.version === this.#datasetVersion &&
+			cached.sessions === sessions &&
+			cached.length === sessions.length
+		) {
+			return cached.map;
+		}
+		const map = new Map<string, T>();
+		for (const session of sessions) if (!map.has(session.path)) map.set(session.path, session);
+		this.#sessionsByPathCache = { version: this.#datasetVersion, sessions, length: sessions.length, map };
+		return map;
+	}
+
+	hasSession(path: string): boolean {
+		return this.#sessionsByPath().has(path);
 	}
 
 	/** Label of the session at `sessionPath` in this listing, else its file name. */
 	parentLabel(sessionPath: string): string {
-		const parent = this.#allSessions.find(s => s.path === sessionPath);
+		const parent = this.#sessionsByPath().get(sessionPath);
 		return parent ? sessionLabel(parent) : path.basename(sessionPath, ".jsonl");
 	}
 
@@ -1204,7 +1355,12 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		const title = session.title ? plainText(session.title).trim() : "";
 		const badges: { text: string; tone?: TspTone; title?: string }[] = [];
 		if (session.parentSessionPath) {
-			badges.push({ text: "fork", title: `Forked from “${this.parentLabel(session.parentSessionPath)}”` });
+			badges.push({
+				text: "fork",
+				title: t("overlays.session_selector.forked_from_title", {
+					parentLabel: `${this.parentLabel(session.parentSessionPath)}`,
+				}),
+			});
 		}
 		if (session.path === currentPath) badges.push({ text: "current", tone: "accent" });
 		const when = pickerDate(session.modified);
@@ -1251,7 +1407,16 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 			if (!base) continue;
 			add.push(
 				now.has(key)
-					? { ...base, badges: [...(base.badges ?? []), { text: "history", title: "Matched in prompt history" }] }
+					? {
+							...base,
+							badges: [
+								...(base.badges ?? []),
+								{
+									text: t("overlays.session_selector.history_badge"),
+									title: t("overlays.session_selector.history_match"),
+								},
+							],
+						}
 					: base,
 			);
 		}
@@ -1295,13 +1460,10 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 			memo.scroll === this.#nativeScroll
 		)
 			return memo.node;
-		const empty: TspText = this.#showCwd
-			? [span("No sessions found", "muted")]
-			: [span("No sessions in current folder. Press ", "muted"), span("tab", "key"), span(" to view all.", "muted")];
 		const list = {
 			...node(
 				"list",
-				{ selected: selected ?? null, filter: query.trim() || undefined, empty, virtual: true },
+				{ selected: selected ?? null, filter: query.trim() || undefined, virtual: true },
 				items.items,
 				"list",
 			),
@@ -1363,25 +1525,17 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 		// No cached state to invalidate currently
 	}
 
-	render(width: number): readonly string[] {
+	render(width: number, state?: ListState): readonly string[] {
 		const lines: string[] = [];
 		this.#hitRows = [];
+		this.#hitRowsVersion = this.#itemsVersion;
 
-		lines.push(this.#search.render(width, { muted: text => theme.fg("dim", text) }));
+		lines.push(this.#search.render(width, { muted: text => theme.fg("dim", text), showRegexError: false }));
 		lines.push(""); // Blank line after search
 
-		if (this.#menu.visibleItems.length === 0) {
-			if (this.#showCwd) {
-				lines.push(truncateToWidth(theme.fg("muted", "No sessions found"), width));
-			} else {
-				// "Current folder" scope - hint to try "all"
-				lines.push(
-					truncateToWidth(
-						theme.fg("muted", `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`),
-						width,
-					),
-				);
-			}
+		if (state) {
+			const tone = state.kind === "error" ? "error" : "muted";
+			lines.push(...new Text(theme.fg(tone, replaceTabs(state.text)), 0, 0).render(width));
 			return lines;
 		}
 
@@ -1458,7 +1612,7 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 				metadata += ` ${dot} ${status}`;
 			}
 			if (session.parentSessionPath) {
-				metadata += ` ${dot} ${dim(`${theme.icon.branch} fork`)}`;
+				metadata += ` ${dot} ${dim(t("overlays.session_selector.fork_badge", { branch: `${theme.icon.branch}` }))}`;
 			}
 			if (this.#showCwd && session.cwd) {
 				metadata += ` ${dot} ${dim(shortenPath(session.cwd))}`;
@@ -1533,18 +1687,14 @@ class SessionList<T extends SessionSelectorEntry> implements Component {
 			if (isDelete && !this.#search.query && sinceLastErase >= SESSION_DELETE_REARM_MS) this.requestDelete();
 			return;
 		}
-		if (matchesKey(data, "ctrl+c")) {
-			this.onExit();
-			return;
-		}
-		if (matchesAppInterrupt(data)) return this.escape();
+		if (matchesAppDismiss(data)) return this.escape();
 		const action = this.#keys.read(data);
 		if (!action || action === "pending") return;
 		if (action.kind === "search") {
 			this.#search.focused = true;
 			return;
 		}
-		// Session cancellation follows app.interrupt, including explicit remaps.
+		// Leaving the session list follows the app navigation binding.
 		if (action.kind === "cancel") return;
 		if (action.kind === "context") {
 			this.#search.focused = false;
@@ -1592,15 +1742,14 @@ export interface SessionSelectorOptions<T extends SessionSelectorEntry = Session
 	 * Complete folder listing when the constructor's `sessions` are a
 	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
 	 */
-	completeSessions?: Promise<T[]>;
+	completeSessions?: SessionListing<T>["complete"];
+	folderReadError?: string;
 	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
 	loadAllSessions?: () => Promise<SessionListing<T>>;
 	/** Preloaded all-projects listing; cached so the first Tab toggle is instant. */
 	allSessions?: SessionListing<T>;
 	/** Picker heading; defaults to "Resume Session". */
 	title?: string;
-	/** Primary action label; defaults to "Resume" (ANSI footer defaults to "select"). */
-	actionLabel?: string;
 	/** Fixed scope label, or false to omit the scope suffix. */
 	scopeLabel?: string | false;
 	/**
@@ -1669,8 +1818,10 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	#closed = false;
 	/** The shown scope's complete listing landed while closed; {@link unlockInput} shows it. */
 	#refreshPending = false;
-	#scope: "folder" | "all" = "folder";
-	#toggling = false;
+	#scope: SessionScope = "folder";
+	readonly #scopeSources: Partial<Record<SessionScope, ListSourceState>> = {};
+	#unknownScope: ListSourceState | undefined;
+	#loadingAll = false;
 	#scopeGeneration = 0;
 	#inputLocked = false;
 	#deleting = false;
@@ -1687,7 +1838,6 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	#extraFooterRows = 0;
 	readonly #fillHeight: boolean;
 	readonly #title: string;
-	readonly #actionLabel: string;
 	readonly #scopeLabel: string | false | undefined;
 	/** What `#messageContainer` shows, for the native description. */
 	#message: SessionPickerMessage | undefined;
@@ -1699,13 +1849,16 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	/** The open delete confirmation's two answers, for the picker's confirm strip. */
 	#deleteChoice: DeleteChoice<T> | null = null;
 	/** The preview pane's content and the session it shows; follows the selection once it settles. */
-	#preview: { session: T | undefined; nodes: readonly NativeChild[] } | undefined;
+	#preview: { session: T | undefined; version: number; nodes: readonly NativeChild[] } | undefined;
 	#previewPending: T | undefined;
 	#previewSettled: T | undefined;
 	#previewTimer: NodeJS.Timeout | undefined;
 	#pickerMemo:
 		| {
 				view: SessionPickerView;
+				locale: Locale;
+				state: ListState | undefined;
+				partialError: string | undefined;
 				preview: readonly NativeChild[];
 				scope: "folder" | "all";
 				message: SessionPickerMessage | undefined;
@@ -1718,11 +1871,15 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		| undefined;
 	#nativeMemo:
 		| {
+				locale: Locale;
+				state: ListState | undefined;
+				partialError: string | undefined;
 				title: string;
 				scope: "folder" | "all";
 				message: SessionPickerMessage | undefined;
 				dialog: HookSelectorComponent | OverlayPanel | null;
-				list: NativeNode;
+				list: NativeNode | undefined;
+				focused: boolean;
 				node: NativeNode;
 		  }
 		| undefined;
@@ -1731,10 +1888,9 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		sessions: T[],
 		onSelect: (session: T) => void,
 		onCancel: () => void,
-		onExit: () => void,
 		options: SessionSelectorOptions<T> = {},
 	) {
-		super(options.title ?? "Resume Session");
+		super(options.title ?? t("overlays.session_selector.resume_session_title"));
 
 		this.#messageContainer = new Container();
 		this.#onDelete = options.onDelete;
@@ -1746,8 +1902,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		this.#globalSessions = options.allSessions?.sessions ?? null;
 		this.#getTerminalRows = options.getTerminalRows ?? (() => 24);
 		this.#fillHeight = options.fillHeight ?? false;
-		this.#title = options.title ?? "Resume Session";
-		this.#actionLabel = options.actionLabel ?? "Resume";
+		this.#title = options.title ?? t("overlays.session_selector.resume_session_title");
 		this.#pickerTitle = options.title;
 		this.#standalone = options.standalone ?? false;
 		this.#scopeLabel = options.scopeLabel;
@@ -1779,11 +1934,6 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			this.#sessionList.dispose();
 			onCancel();
 		};
-		this.#sessionList.onExit = () => {
-			this.#closed = true;
-			this.#sessionList.dispose();
-			onExit();
-		};
 		this.#sessionList.onRequestRender = () => this.#onRequestRender?.();
 		if (this.#onDelete) {
 			this.#sessionList.onDeleteRequest = (session: T) => {
@@ -1808,8 +1958,45 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		this.#contentSlot = new Container();
 		this.#contentSlot.addChild(this.#sessionList);
 		this.addChild(this.#contentSlot);
-		this.#awaitComplete("folder", { sessions, complete: options.completeSessions });
+		this.#awaitComplete("folder", {
+			sessions,
+			complete: options.completeSessions,
+			readError: options.folderReadError,
+		});
 		if (options.allSessions) this.#awaitComplete("all", options.allSessions);
+	}
+
+	#listState(): ListState | undefined {
+		const list = this.#sessionList;
+		if (list.selectedSession) return undefined;
+		const empty =
+			this.#scopeLabel !== undefined
+				? t("overlays.session_selector.no_sessions_source")
+				: this.#scope === "all"
+					? t("overlays.session_selector.no_sessions_yet")
+					: t("overlays.session_selector.no_sessions_folder_yet");
+		return list.resolveState(this.#unknownScope ?? this.#scopeSources[this.#scope], empty);
+	}
+
+	/** An incomplete scan may fail without invalidating the real rows it returned. */
+	#partialError(state: ListState | undefined): string | undefined {
+		const source = this.#scopeSources[this.#scope];
+		return (!state || state.kind === "noMatches") && source?.kind === "error" ? source.reason : undefined;
+	}
+
+	#scopeError(scope: SessionScope, error: unknown): ListSourceState {
+		const reason = plainText(error instanceof Error ? error.message : String(error));
+		return {
+			kind: "error",
+			reason: t(
+				scope === "all"
+					? "overlays.session_selector.load_all_failed"
+					: this.#scopeLabel !== undefined
+						? "overlays.session_selector.load_source_failed"
+						: "overlays.session_selector.load_folder_failed",
+				{ reason },
+			),
+		};
 	}
 
 	/**
@@ -1824,13 +2011,45 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	/**
 	 * Replace `scope`'s preliminary rows with `listing.complete` once it
-	 * settles. A failed scan keeps the preliminary rows and reports the error.
+	 * settles. A rejected scan keeps the preliminary rows; a completed scan
+	 * replaces them even if it could not read some or all of the transcripts.
 	 */
-	#awaitComplete(scope: "folder" | "all", listing: SessionListing<T>): void {
-		void listing.complete?.then(
-			sessions => {
-				// Settled to the preliminary rows themselves: nothing new to show.
-				if (sessions === listing.sessions) return;
+	#awaitComplete(scope: SessionScope, listing: SessionListing<T>): void {
+		const complete = listing.complete;
+		const updateReadStatus = ({ sessions, readError }: SessionListingResult<T>) => {
+			if (readError === undefined) delete this.#scopeSources[scope];
+			else if (sessions.length === 0) this.#scopeSources[scope] = this.#scopeError(scope, readError);
+			else {
+				this.#scopeSources[scope] = {
+					kind: "error",
+					reason: t("overlays.session_selector.partial_list_warning", { reason: plainText(readError) }),
+				};
+			}
+		};
+		if (!complete) {
+			updateReadStatus(listing);
+			return;
+		}
+		this.#scopeSources[scope] = {
+			kind: "loading",
+			message:
+				scope === "all"
+					? t("overlays.session_selector.loading_projects")
+					: this.#scopeLabel === undefined
+						? t("overlays.session_selector.loading_folder")
+						: undefined,
+		};
+		const redraw = () => {
+			if (!this.#closed && scope === this.#scope) this.#onRequestRender?.();
+		};
+		void complete.then(
+			result => {
+				const { sessions } = result;
+				updateReadStatus(result);
+				if (sessions === listing.sessions) {
+					redraw();
+					return;
+				}
 				const next = this.#withEdits(sessions);
 				if (scope === "folder") this.#folderSessions = next;
 				else this.#globalSessions = next;
@@ -1839,17 +2058,22 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 				else this.#refreshShownScope();
 			},
 			(err: unknown) => {
-				if (this.#closed) return;
-				this.#showError(err instanceof Error ? err.message : String(err));
-				this.#onRequestRender?.();
+				this.#scopeSources[scope] = this.#scopeError(scope, err);
+				redraw();
 			},
 		);
 	}
 
 	#refreshShownScope(): void {
 		this.#refreshPending = false;
+		if (this.#unknownScope) return;
 		if (this.#scope === "folder") this.#sessionList.refreshSessions(this.#folderSessions, this.#folderShowCwd());
 		else if (this.#globalSessions) this.#sessionList.refreshSessions(this.#globalSessions, true);
+		const choice = this.#deleteChoice;
+		if (choice && !this.#sessionList.hasSession(choice.session.path)) {
+			choice.cancel();
+			return;
+		}
 		this.#onRequestRender?.();
 	}
 
@@ -1874,7 +2098,8 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	navigationSnapshot(): unknown {
 		return {
-			scope: this.#scope,
+			// Leaving during a read-only scope request restores the prior folder.
+			scope: this.#loadingAll ? "folder" : this.#scope,
 			allSessions: this.#globalSessions,
 			list: this.#sessionList.navigationSnapshot(),
 			message: this.#message?.kind === "error" ? this.#message : undefined,
@@ -1891,10 +2116,23 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 				void this.#toggleScope();
 			};
 		}
-		this.#scope = state.scope === "all" && this.#globalSessions ? "all" : "folder";
+		this.#unknownScope = undefined;
+		this.#scope = state.scope === "all" ? "all" : "folder";
+		if (state.scope !== undefined && state.scope !== "all" && state.scope !== "folder") {
+			this.#unknownScope = { kind: "unavailable", reason: t("overlays.session_selector.unknown_scope") };
+		} else if (this.#scope === "all" && !this.#globalSessions && this.#scopeSources.all?.kind !== "error") {
+			this.#unknownScope = {
+				kind: "unavailable",
+				reason: t(
+					this.#sessionList.onToggleScope
+						? "overlays.session_selector.unsaved_scope"
+						: "overlays.session_selector.unavailable_scope",
+				),
+			};
+		}
 		this.#closed = false;
 		this.#sessionList.setSessions(
-			this.#scope === "all" ? this.#globalSessions! : this.#folderSessions,
+			this.#unknownScope ? [] : this.#scope === "all" ? (this.#globalSessions ?? []) : this.#folderSessions,
 			this.#scope === "all" || this.#folderShowCwd(),
 		);
 		// setSessions applied the latest listing, including any completion while hidden.
@@ -1910,10 +2148,12 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	leaveMenu(): void {
 		this.#closed = true;
 		this.#scopeGeneration++;
-		this.#toggling = false;
-		if (this.#message?.kind === "loading") {
-			this.#message = undefined;
-			this.#messageContainer.clear();
+		if (this.#loadingAll) {
+			this.#loadingAll = false;
+			delete this.#scopeSources.all;
+			this.#scope = "folder";
+			this.#sessionList.setSessions(this.#folderSessions, this.#folderShowCwd());
+			this.title = this.#headerLabel();
 		}
 		this.#sessionList.dispose();
 		clearTimeout(this.#previewTimer);
@@ -1926,7 +2166,11 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	#headerLabel(): string {
 		if (this.#scopeLabel === false) return this.#title;
-		const scopeLabel = this.#scopeLabel ?? (this.#scope === "all" ? "all projects" : "current folder");
+		const scopeLabel =
+			this.#scopeLabel ??
+			(this.#scope === "all"
+				? t("overlays.session_selector.all_projects_scope")
+				: t("overlays.session_selector.current_folder_scope"));
 		return `${this.#title} (${scopeLabel})`;
 	}
 
@@ -1936,40 +2180,36 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	 * never pays for the cross-project scan.
 	 */
 	async #toggleScope(): Promise<void> {
-		if (this.#toggling || this.#confirmationDialog || this.#renameDialog) return;
+		if (!this.#sessionList.onToggleScope || this.#confirmationDialog || this.#renameDialog) return;
 		const generation = ++this.#scopeGeneration;
-		if (this.#scope === "folder") {
-			let global = this.#globalSessions;
-			if (!global) {
-				if (!this.#loadAllSessions) return;
-				this.#toggling = true;
-				this.#messageContainer.clear();
-				this.#messageContainer.addChild(new Text(theme.fg("muted", "Loading all projects…"), 0, 0));
-				this.#message = { kind: "loading", text: "Loading all projects…" };
-				this.#onRequestRender?.();
-				let listing: SessionListing<T>;
-				try {
-					listing = await this.#loadAllSessions();
-					if (generation !== this.#scopeGeneration) return;
-				} catch (err) {
-					if (generation !== this.#scopeGeneration) return;
-					this.#showError(err instanceof Error ? err.message : String(err));
-					this.#toggling = false;
-					this.#onRequestRender?.();
-					return;
-				}
-				global = this.#withEdits(listing.sessions);
-				this.#globalSessions = global;
-				this.#awaitComplete("all", listing);
-				this.#messageContainer.clear();
-				this.#message = undefined;
-				this.#toggling = false;
-			}
-			this.#scope = "all";
-			this.#sessionList.setSessions(global, true);
-		} else {
+		this.#clearError();
+		this.#unknownScope = undefined;
+		if (this.#scope === "all") {
+			if (this.#loadingAll) delete this.#scopeSources.all;
+			this.#loadingAll = false;
 			this.#scope = "folder";
 			this.#sessionList.setSessions(this.#folderSessions, this.#folderShowCwd());
+		} else {
+			this.#scope = "all";
+			this.#sessionList.setSessions(this.#globalSessions ?? [], true);
+			if (!this.#globalSessions && this.#loadAllSessions) {
+				this.#loadingAll = true;
+				this.#scopeSources.all = { kind: "loading", message: t("overlays.session_selector.loading_projects") };
+				this.title = this.#headerLabel();
+				this.#onRequestRender?.();
+				try {
+					const listing = await this.#loadAllSessions();
+					if (generation !== this.#scopeGeneration) return;
+					this.#globalSessions = this.#withEdits(listing.sessions);
+					delete this.#scopeSources.all;
+					this.#awaitComplete("all", listing);
+					this.#sessionList.setSessions(this.#globalSessions, true);
+				} catch (err) {
+					if (generation !== this.#scopeGeneration) return;
+					this.#scopeSources.all = this.#scopeError("all", err);
+				}
+				this.#loadingAll = false;
+			}
 		}
 		this.title = this.#headerLabel();
 		this.#onRequestRender?.();
@@ -2006,9 +2246,21 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	#showError(message: string): void {
 		this.#messageContainer.clear();
-		this.#message = { kind: "error", text: `Error: ${plainText(message)}` };
+		this.#message = {
+			kind: "error",
+			text: t("overlays.session_selector.error_message", { plainText: `${plainText(message)}` }),
+		};
 		this.#pickerErrorOpen = true;
-		this.#messageContainer.addChild(new Text(theme.fg("error", `Error: ${replaceTabs(message)}`), 0, 0));
+		this.#messageContainer.addChild(
+			new Text(
+				theme.fg(
+					"error",
+					t("overlays.session_selector.error_message_2", { replaceTabs: `${replaceTabs(message)}` }),
+				),
+				0,
+				0,
+			),
+		);
 		this.#messageContainer.addChild(new Spacer(1));
 	}
 
@@ -2024,9 +2276,10 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			this.#contentSlot.addChild(this.#sessionList);
 			this.#onRequestRender?.();
 		};
-		const answer = async (option: string) => {
+		const yes = t("overlays.confirm.yes");
+		const answer = async (confirmed: boolean) => {
 			if (this.#deleting) return;
-			if (option === "Yes" && this.#onDelete) {
+			if (confirmed && this.#onDelete && this.#sessionList.hasSession(session.path)) {
 				this.#clearError();
 				this.#deleting = true;
 				try {
@@ -2048,9 +2301,9 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			closeDialog();
 		};
 		this.#confirmationDialog = new HookSelectorComponent(
-			`Delete session?\n${displayName}`,
-			["Yes", "No"],
-			answer,
+			t("overlays.session_selector.delete_session_prompt", { displayName: `${displayName}` }),
+			[yes, t("overlays.confirm.no")],
+			option => answer(option === yes),
 			closeDialog,
 		);
 		this.#deleteChoice = {
@@ -2058,7 +2311,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			confirm: () => {
 				// The strip goes at once; the dialog stays until the delete settles, as after Enter on "Yes".
 				this.#deleteChoice = null;
-				void answer("Yes");
+				void answer(true);
 			},
 			cancel: closeDialog,
 		};
@@ -2100,13 +2353,13 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	}
 
 	#showRenameDialog(session: T): void {
-		if (!this.#onRename || this.#confirmationDialog || this.#renameDialog || this.#toggling) return;
+		if (!this.#onRename || this.#confirmationDialog || this.#renameDialog) return;
 		// One submit at a time: a second Enter while the rename is still
 		// awaiting disk I/O would queue a second write for the same session.
 		let pending = false;
 		// This editor's own identity: a submit that settles after the user
 		// opened another editor must not close it.
-		const owner = new OverlayPanel("Rename Session");
+		const owner = new OverlayPanel(t("overlays.session_selector.rename_session_title"));
 		const submit = async (value: string) => {
 			if (pending) return;
 			const title = value.trim();
@@ -2132,7 +2385,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 					this.#syncScopeTitles(session.path, stored);
 					if (this.#preview?.session === session) this.#preview = undefined;
 				} else {
-					this.#showError("Failed to rename session.");
+					this.#showError(t("overlays.session_selector.rename_failed"));
 				}
 			} catch (err) {
 				this.#showError(err instanceof Error ? err.message : String(err));
@@ -2143,7 +2396,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		};
 		const field = new TextFormField({
 			theme: formTheme,
-			label: "Rename session",
+			label: t("overlays.session_selector.rename_session"),
 			initialValue: session.title ?? "",
 			empty: "cancel",
 			onSubmit: value => {
@@ -2177,15 +2430,29 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	 */
 	override render(width: number): readonly string[] {
 		const innerWidth = Math.max(1, width - 4);
+		const dialog = this.#confirmationDialog ?? this.#renameDialog;
+		const state = dialog ? undefined : this.#listState();
+		const partialError = this.#partialError(state);
+		const partialLines =
+			partialError && !this.#message
+				? new Text(theme.fg("error", replaceTabs(partialError)), 0, 0).render(innerWidth)
+				: [];
 		const footer = this.#footerLines(width);
 		// The list budget includes the usual four footer rows; wrapped hints need more.
-		this.#extraFooterRows = Math.max(0, footer.length - 4);
+		this.#extraFooterRows = Math.max(0, footer.length - 4) + partialLines.length;
 		const lines: string[] = [topBorder(width, this.title)];
 		let topSpacerLine: number | undefined;
 		for (const child of this.children) {
-			const childLines = child.render(innerWidth);
+			if (child === this.#messageContainer && state) continue;
 			if (child === this.#topSpacer) topSpacerLine = lines.length;
-			if (child === this.#contentSlot) this.#listLineOffset = lines.length;
+			if (child === this.#contentSlot) {
+				for (const line of partialLines) lines.push(row(line, width));
+				this.#listLineOffset = lines.length;
+			}
+			const childLines =
+				child === this.#contentSlot && !dialog
+					? this.#sessionList.render(innerWidth, state)
+					: child.render(innerWidth);
 			for (const line of childLines) lines.push(row(line, width));
 		}
 		if (
@@ -2222,20 +2489,44 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 
 	/** The pin action that applies to the selected session: unpin when it is pinned, else pin. */
 	#pinAction(): { binding: "app.session.pin" | "app.session.unpin"; label: string } | undefined {
-		if (!this.#onSetPinned) return undefined;
+		if (!this.#onSetPinned || !this.#hasTarget()) return undefined;
 		return this.#sessionList.selectedPinned
 			? { binding: "app.session.unpin", label: "unpin" }
 			: { binding: "app.session.pin", label: "pin" };
 	}
 
+	#hasTarget(): boolean {
+		return !this.#confirmationDialog && !this.#renameDialog && this.#sessionList.selectedSession !== undefined;
+	}
+
+	#showDeleteHint(): boolean {
+		// The Delete key edits search and requires a fresh press in the unfiltered list.
+		return !!this.#onDelete && this.#hasTarget() && !this.filterFocused && !this.#sessionList.searchInput.getValue();
+	}
+
 	/** Blank · keybinding hint · bottom border. Rendered by {@link render}. */
 	#footerLines(width: number): string[] {
-		const scopeHint = this.#scope === "all" ? "current folder" : "all projects";
+		const scopeHint =
+			this.#scope === "all"
+				? t("overlays.session_selector.current_folder_scope")
+				: t("overlays.session_selector.all_projects_scope");
 		// Backspace only edits the filter; Delete requests session deletion.
-		const cancel = interruptKey();
+		const cancel = dismissKey();
 		const pin = this.#pinAction();
 		const pinKey = pin && getKeybindings().getKeys(pin.binding)[0];
-		const hint = `/ search · ${this.#onDelete ? `${formatKeyHint("delete")} delete (list) · ` : ""}${this.#onRename ? `${formatKeyHint("f2")} rename · ` : ""}${pinKey ? `${formatKeyHint(pinKey)} ${pin.label} · ` : ""}Enter/Space select · ${formatKeyHint("tab")} ${scopeHint} · ${cancel} list/close · ? help`;
+		const hint = t("overlays.session_selector.footer_hint", {
+			value: this.#showDeleteHint()
+				? t("overlays.session_selector.delete_hint", { value: formatKeyHint("delete") })
+				: "",
+			value2:
+				this.#onRename && this.#hasTarget()
+					? t("overlays.session_selector.rename_hint", { value: formatKeyHint("f2") })
+					: "",
+			value3: pinKey ? `${formatKeyHint(pinKey)} ${pin.label} · ` : "",
+			select: this.#hasTarget() ? t("overlays.session_selector.select_hint") : "",
+			scope: this.#sessionList.onToggleScope ? `${formatKeyHint("tab")} ${scopeHint} · ` : "",
+			cancel: `${cancel}`,
+		});
 		return [
 			row("", width),
 			...menuHintLines(hint, Math.max(1, width - 4), "jk gg/G C-u d e y").map(line =>
@@ -2272,14 +2563,23 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		// editor is open, describe the card path instead (the same fallback
 		// the hook selector uses for its slider and countdown).
 		if (cx.supports("picker") && !this.#renameDialog) return this.#describePicker();
-		const list = this.#sessionList.describeList();
+		const sessionList = this.#sessionList;
 		const dialog = this.#confirmationDialog ?? this.#renameDialog;
+		const state = dialog ? undefined : this.#listState();
+		const list = dialog || state ? undefined : sessionList.describeList();
+		const partialError = this.#partialError(state);
+		const locale = getLocale();
 		const memo = this.#nativeMemo;
 		if (
-			memo?.title === this.title &&
+			memo?.locale === locale &&
+			memo.title === this.title &&
 			memo.scope === this.#scope &&
 			memo.message === this.#message &&
+			memo.state?.kind === state?.kind &&
+			memo.state?.text === state?.text &&
+			memo.partialError === partialError &&
 			memo.dialog === dialog &&
+			memo.focused === this.filterFocused &&
 			memo.list === list
 		) {
 			return memo.node;
@@ -2288,39 +2588,60 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		const children: NativeChild[] = [];
 		if (tabs) children.push(node("tabs", { items: SCOPE_TABS, active: this.#scope }, undefined, "scope"));
 		const message = this.#message;
-		if (message?.kind === "loading") {
-			children.push(node("spinner", { label: [span(message.text, "muted")] }, undefined, "message"));
-		} else if (message) {
-			children.push(node("text", { spans: [span(message.text, "error")] }, undefined, "message"));
+		const warning = message?.text ?? partialError;
+		if (warning && (!state || warning === partialError)) {
+			children.push(node("text", { spans: [span(warning, "error")] }, undefined, "message"));
 		}
 		if (dialog) {
 			children.push(dialog);
 		} else {
-			const queryError = compileMenuRegex(this.#sessionList.searchInput.getValue())?.error;
-			children.push(this.#sessionList.searchInput, ...(queryError ? [text([span(queryError, "error")])] : []), list);
+			children.push(sessionList.searchInput);
+			if (state?.kind === "loading") {
+				children.push(node("spinner", { label: [span(state.text, "muted")] }, undefined, "list-state"));
+			} else if (state) {
+				children.push(
+					node(
+						"text",
+						{ spans: [span(state.text, state.kind === "error" ? "error" : "muted")] },
+						undefined,
+						"list-state",
+					),
+				);
+			} else if (list) children.push(list);
 		}
 		const hints: (NativeHint | undefined)[] = [];
-		if (this.#onDelete) hints.push({ keys: ["delete"], label: "delete (list)" });
-		if (this.#onRename) hints.push({ keys: ["f2"], label: "rename" });
+		if (this.#showDeleteHint()) hints.push({ keys: ["delete"], label: t("overlays.session_selector.delete_list") });
+		if (this.#onRename && this.#hasTarget()) hints.push({ keys: ["f2"], label: t("overlays.native_hint.rename") });
 		const pin = this.#pinAction();
 		if (pin) hints.push(actionHint(pin.binding, pin.label));
-		hints.push({ keys: ["enter"], label: "select" }, { keys: ["/"], label: "search" });
+		if (this.#hasTarget()) hints.push({ keys: ["enter"], label: t("tui.ask.hint.select") });
+		hints.push({ keys: ["/"], label: t("overlays.session_selector.search") });
 		if (this.#sessionList.onToggleScope) {
-			hints.push({ keys: ["tab"], label: this.#scope === "all" ? "current folder" : "all projects" });
+			hints.push({
+				keys: ["tab"],
+				label:
+					this.#scope === "all"
+						? t("overlays.session_selector.current_folder_scope")
+						: t("overlays.session_selector.all_projects_scope"),
+			});
 		}
 		hints.push({
-			keys: [boundKeys("app.interrupt", ["escape"])[0] ?? "escape"],
-			label: this.filterFocused ? "back to list" : "close",
+			keys: [boundKeys("app.navigation.dismiss", ["escape"])[0] ?? "escape"],
+			label: this.filterFocused ? t("overlays.session_selector.back_to_list_hint") : t("settings.selector.close"),
 		});
 		const result = overlayCard("omp.overlay.sessions", tabs ? this.#title : this.title, [
 			...children,
 			hintsRow(hints),
 		]);
 		this.#nativeMemo = {
+			locale,
 			title: this.title,
 			scope: this.#scope,
 			message,
+			state,
+			partialError,
 			dialog,
+			focused: this.filterFocused,
 			list,
 			node: result,
 		};
@@ -2330,7 +2651,7 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	/**
 	 * `lg` cards sheet (`screen` for the standalone app): sessions grouped by
 	 * day (ranked flat while searching), the selected session's preview, the
-	 * delete confirm strip, and the actions of the keys Enter, Delete/Backspace,
+	 * delete confirm strip, and the actions of the keys Enter, Delete,
 	 * F2 (rename), the pin keys (Pin / Unpin, whichever applies to the selected
 	 * session), Tab (the scope toggle, labelled with the scope it switches
 	 * to) and Esc. Untitled unless the caller named it; the placeholder says the scope.
@@ -2338,14 +2659,22 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	#describePicker(): NativeNode {
 		const list = this.#sessionList;
 		const view = list.pickerView();
-		const preview = this.#previewFor(list.selectedSession);
+		const locale = getLocale();
+		const state = this.#listState();
+		const partialError = this.#partialError(state);
+		const target = list.selectedSession;
+		const preview = this.#previewFor(target, view.version);
 		const message = this.#message;
-		const errorOpen = this.#pickerErrorOpen && message?.kind === "error";
+		const errorOpen = !state && this.#pickerErrorOpen && message !== undefined;
 		const choice = this.#deleteChoice;
 		const rename = this.#renameDialog;
 		const memo = this.#pickerMemo;
 		if (
 			memo?.view === view &&
+			memo.locale === locale &&
+			memo.state?.kind === state?.kind &&
+			memo.state?.text === state?.text &&
+			memo.partialError === partialError &&
 			memo.preview === preview &&
 			memo.scope === this.#scope &&
 			memo.message === message &&
@@ -2356,36 +2685,56 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		) {
 			return memo.node;
 		}
-		const loading = message?.kind === "loading";
 		const toggle = list.onToggleScope !== undefined;
-		const actions = [pickerAction("resume", this.#actionLabel, "enter", { primary: true })];
-		if (this.#onDelete) actions.push(pickerAction("delete", "Delete", "delete"));
-		if (this.#onRename) actions.push(pickerAction("rename", "Rename", "f2"));
+		const actions = [];
+		if (this.#hasTarget()) {
+			actions.push(pickerAction("resume", t("overlays.session_selector.resume"), "enter", { primary: true }));
+			if (this.#onDelete) actions.push(pickerAction("delete", t("overlays.session_selector.delete"), "delete"));
+			if (this.#onRename) actions.push(pickerAction("rename", t("overlays.session_selector.rename"), "f2"));
+		}
+		if (state?.kind === "noMatches" || list.filterError) {
+			actions.push(pickerAction("clear", t("overlays.session_selector.clear_search"), []));
+		}
 		const pin = this.#pinAction();
-		if (pin) actions.push(pickerAction("pin", pin.label === "pin" ? "Pin" : "Unpin", bindingKeys(pin.binding)));
+		if (pin)
+			actions.push(
+				pickerAction(
+					"pin",
+					pin.label === "pin" ? t("overlays.session_selector.pin") : t("overlays.session_selector.unpin"),
+					bindingKeys(pin.binding),
+				),
+			);
 		if (toggle) {
-			actions.push(pickerAction("scope", this.#scope === "all" ? "This folder" : "All projects", "tab"));
+			actions.push(
+				pickerAction(
+					"scope",
+					this.#scope === "all"
+						? t("overlays.session_selector.this_folder")
+						: t("overlays.session_selector.all_projects_tab"),
+					"tab",
+				),
+			);
 		}
 		actions.push(
 			pickerAction(
 				"close",
-				list.filterFocused ? "Back to list" : "Close",
-				boundKeys("app.interrupt", ["escape"])[0] ?? "escape",
+				list.filterFocused ? t("tui.picker.back_to_list") : t("tui.picker.close"),
+				boundKeys("app.navigation.dismiss", ["escape"])[0] ?? "escape",
 				{ end: true },
 			),
 		);
 		const folder = this.#scopeLabel === false ? undefined : (this.#scopeLabel ?? path.basename(getProjectDir()));
 		const title = this.#pickerTitle;
 		const placeholder =
-			loading || this.#scope === "all"
-				? "Search all sessions…"
+			this.#scope === "all"
+				? t("overlays.session_selector.search_all_sessions")
 				: folder && !title
-					? `Search sessions in ${folder}…`
-					: "Search sessions…";
+					? t("overlays.session_selector.search_folder_sessions", { folder: `${folder}` })
+					: t("overlays.session_selector.search_sessions");
 		const result = picker(
 			{
-				...(title ? { title, ...(folder ? { subtitle: folder } : {}) } : {}),
-				subtitle: compileMenuRegex(view.query)?.error ?? (title ? folder : undefined),
+				...(title ? { title } : {}),
+				subtitle: partialError ?? (title ? folder : undefined),
 				icon: "history",
 				noun: "sessions",
 				size: this.#standalone ? "screen" : "lg",
@@ -2400,20 +2749,22 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 				],
 				items: view.items,
 				...(view.itemsAdd ? { itemsAdd: view.itemsAdd } : {}),
-				order: view.order,
-				...(view.hits ? { hits: view.hits } : {}),
-				selected: view.selected,
-				current: view.current,
+				order: state ? [] : view.order,
+				...(!state && view.hits ? { hits: view.hits } : {}),
+				selected: state ? null : view.selected,
+				current: state ? [] : view.current,
 				total: view.total,
 				actions,
-				state: loading ? "loading" : errorOpen ? "error" : "ready",
-				...(loading || errorOpen ? { message: message!.text } : {}),
-				empty: this.#scope === "all" || !toggle ? "No sessions yet" : "No sessions in this folder yet",
+				state: "ready",
+				...pickerListState(state),
+				...(errorOpen ? { state: "error", message: message.text } : {}),
 				confirm: choice
 					? {
-							text: `Delete “${sessionLabel(choice.session)}”? This removes the session file.`,
+							text: t("overlays.session_selector.delete_session_confirm", {
+								sessionLabel: `${sessionLabel(choice.session)}`,
+							}),
 							act: "delete-confirm",
-							label: "Delete",
+							label: t("overlays.session_selector.delete"),
 						}
 					: null,
 			},
@@ -2421,6 +2772,9 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		);
 		this.#pickerMemo = {
 			view,
+			locale,
+			state,
+			partialError,
 			preview,
 			scope: this.#scope,
 			message,
@@ -2438,10 +2792,10 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 	 * selection, then only after the selection has rested
 	 * {@link PREVIEW_SETTLE_MS} (the old preview stays meanwhile).
 	 */
-	#previewFor(target: T | undefined): readonly NativeChild[] {
+	#previewFor(target: T | undefined, version: number): readonly NativeChild[] {
 		const shown = this.#preview;
-		if (shown && shown.session === target) return shown.nodes;
-		if (shown && target !== this.#previewSettled) {
+		if (shown?.version === version && shown.session === target) return shown.nodes;
+		if (target && shown?.version === version && shown.session && target !== this.#previewSettled) {
 			if (this.#previewPending !== target || this.#previewTimer === undefined) {
 				clearTimeout(this.#previewTimer);
 				this.#previewPending = target;
@@ -2453,13 +2807,17 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 			}
 			return shown.nodes;
 		}
+		clearTimeout(this.#previewTimer);
+		this.#previewTimer = undefined;
+		this.#previewPending = undefined;
+		this.#previewSettled = undefined;
 		const nodes = target
 			? sessionPreview(
 					target,
 					target.parentSessionPath ? this.#sessionList.parentLabel(target.parentSessionPath) : undefined,
 				)
 			: [];
-		this.#preview = { session: target, nodes };
+		this.#preview = { session: target, version, nodes };
 		return nodes;
 	}
 
@@ -2513,7 +2871,8 @@ export class SessionSelectorComponent<T extends SessionSelectorEntry = SessionSe
 		}
 		if (event.type !== "select" && event.type !== "activate") return;
 		if (event.key === "scope") {
-			if (event.type === "select" && event.item !== this.#scope) void this.#toggleScope();
+			if (event.type === "select" && (event.item === "folder" || event.item === "all") && event.item !== this.#scope)
+				void this.#toggleScope();
 			return;
 		}
 		if (event.key === "list" && !this.#confirmationDialog && !this.#renameDialog)

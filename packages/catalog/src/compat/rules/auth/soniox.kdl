@@ -1,0 +1,10 @@
+auth "soniox" {
+	name "Soniox"
+	env "SONIOX_API_KEY"
+	login "api-key" {
+		auth-url "https://console.soniox.com"
+		instructions "Create a project API key in the Soniox Console. For transcription, enable write access to Async Speech-to-Text and Files. For synthesis, enable Real-time Text-to-Speech."
+		prompt "Paste your Soniox API key" placeholder="Your Soniox API key"
+		validate "models-endpoint" url="https://api.soniox.com/v1/models" optional=#true trust-forbidden=#true
+	}
+}

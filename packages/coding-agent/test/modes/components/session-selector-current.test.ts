@@ -1,13 +1,21 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { SESSION_DELETE_REARM_MS, SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
+import { SESSION_DELETE_REARM_MS } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 
+const previousKeybindings = getKeybindings();
+
 beforeAll(async () => {
 	await initTheme();
+	// The app installs its keymap before any picker opens; `getKeybindings()` alone knows only `tui.*` actions.
+	setKeybindings(KeybindingsManager.inMemory());
 });
 
 afterAll(async () => {
+	setKeybindings(previousKeybindings);
 	await initTheme();
 });
 
@@ -29,7 +37,6 @@ function createSession(id: string, title: string, modified: string): SessionInfo
 function renderPlain(sessions: SessionInfo[], currentSessionPath?: string): string {
 	const selector = new SessionSelectorComponent(
 		sessions,
-		() => {},
 		() => {},
 		() => {},
 		{
@@ -82,7 +89,6 @@ describe("SessionSelectorComponent current session marker", () => {
 			[work, live, other],
 			() => {},
 			() => {},
-			() => {},
 			{
 				getTerminalRows: () => 100,
 				currentSessionPath: live.path,
@@ -102,7 +108,6 @@ describe("SessionSelectorComponent current session marker", () => {
 		const live = createSession("live", "Charlie live", "2024-01-01T00:00:00Z");
 		const selector = new SessionSelectorComponent(
 			[alpha, bravo, live],
-			() => {},
 			() => {},
 			() => {},
 			{
@@ -128,7 +133,6 @@ describe("SessionSelectorComponent current session marker", () => {
 			[alpha, bravo, charlie, live],
 			() => {},
 			() => {},
-			() => {},
 			{
 				getTerminalRows: () => 100,
 				currentSessionPath: live.path,
@@ -148,7 +152,6 @@ describe("SessionSelectorComponent current session marker", () => {
 	it("restores live-session focus when the search query is cleared", () => {
 		const selector = new SessionSelectorComponent(
 			[newer, older],
-			() => {},
 			() => {},
 			() => {},
 			{
@@ -172,7 +175,6 @@ describe("SessionSelectorComponent current session marker", () => {
 		let currentPath: string | undefined = live.path;
 		const selector = new SessionSelectorComponent(
 			[alpha, live],
-			() => {},
 			() => {},
 			() => {},
 			{
@@ -216,7 +218,6 @@ describe("SessionSelectorComponent delete keys", () => {
 	function makeSelector() {
 		const selector = new SessionSelectorComponent(
 			[alpha, bravo],
-			() => {},
 			() => {},
 			() => {},
 			{ getTerminalRows: () => 100, onDelete: async () => true },

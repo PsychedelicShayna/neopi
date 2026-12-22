@@ -144,7 +144,7 @@ provider "opencode-zen" {
 			supports-tools #false
 		}
 	}
-	models "jev-1.13" "jev-1.13-free" {
+	models "jev-*" {
 		kind "judge"
 	}
 }

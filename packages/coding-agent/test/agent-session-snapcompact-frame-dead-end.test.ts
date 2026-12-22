@@ -43,7 +43,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		authStorage.keys.setRuntime("deepseek", "test-key");
+		authStorage.keys.setRuntime("fireworks", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -662,6 +662,40 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(noProgress[0].level).toBe("warning");
 	});
 
+	it("writes post-rescue tokensAfter and the dead-end warning in one journal rewrite", async () => {
+		// A committed compaction at the minimum frame count cannot be rebuilt, so the
+		// rescue dead-ends on the saved entry itself: both its re-projected size and
+		// the warning land on it, and the journal must be rewritten once, not twice.
+		await createSession({ frameCount: 0, hookArchiveFrames: 1 });
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+		const latestCompaction = () =>
+			sessionManager.getBranch().findLast((entry): entry is CompactionEntry => entry.type === "compaction");
+		let committedTokensAfter: number | undefined;
+		vi.spyOn(session, "shake").mockImplementation(async () => {
+			committedTokensAfter = latestCompaction()?.tokensAfter;
+			// The rescue changes fixed context, so the post-rescue projection differs.
+			session.agent.setSystemPrompt(["fixed instructions ".repeat(2_000)]);
+			return { mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+		});
+		const rewrites: Array<{ tokensAfter: number | undefined; warning: string | undefined }> = [];
+		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			const latest = latestCompaction();
+			rewrites.push({ tokensAfter: latest?.tokensAfter, warning: latest?.warning });
+			await rewriteEntries();
+		});
+
+		await triggerMaintenance({ appendAssistant: true });
+
+		expect(latestCompaction()).toBeDefined();
+		expect(committedTokensAfter).toBeDefined();
+		expect(rewrites).toHaveLength(1);
+		expect(rewrites[0].tokensAfter).not.toBe(committedTokensAfter);
+		expect(rewrites[0].warning).toContain(NO_PROGRESS_FRAGMENT);
+	});
+
 	it("skips the frame rescue when the active model is not vision-capable", async () => {
 		await createSession({ frameCount: SEEDED_FRAME_COUNT, visionModel: false });
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
@@ -685,7 +719,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 
 	it("skips the frame rescue when the active model's wire strips image input", async () => {
 		// Declares image input, so only the wire predicate tells it apart from a vision model.
-		await createSession({ frameCount: SEEDED_FRAME_COUNT, model: getBundledModel("deepseek", "deepseek-v4-flash") });
+		await createSession({ frameCount: SEEDED_FRAME_COUNT, model: getBundledModel("fireworks", "deepseek-v4-flash") });
 		vi.spyOn(session.agent, "prompt").mockResolvedValue();
 		vi.spyOn(session.agent, "continue").mockResolvedValue();
 		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });

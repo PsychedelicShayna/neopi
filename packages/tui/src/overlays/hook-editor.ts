@@ -7,9 +7,11 @@
  *   (Ctrl+Q / Ctrl+Enter) submits, bordered popup
  * - Prompt-style (ask): Enter submits, Shift+Enter inserts newline, legacy ask chrome
  */
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { compactImageMarkers, formatVisionMarker, PLACEHOLDER_REGEX } from "../prompt/composer-attachments";
-import { extractImagePastePathsFromText } from "../prompt/custom-editor";
+import { compactImageAttachments, formatVisionMarker, PLACEHOLDER_REGEX } from "../prompt/composer-attachments";
+import { classifyImagePaste } from "../prompt/custom-editor";
+import { OrderedPastes } from "../prompt/ordered-pastes";
 import {
 	Editor,
 	Ellipsis,
@@ -23,6 +25,7 @@ import {
 	wrapTextWithAnsi,
 } from "../index";
 import { BracketedPasteHandler } from "../bracketed-paste";
+import { getMenuSearchVimMode } from "../components/menu-navigation";
 import { getEditorTheme, theme } from "../theme/theme";
 import { matchesAppExternalEditor, matchesAppFollowUp, matchesAppInterrupt } from "../keybinding-matchers";
 import { formTheme } from "../chrome/form-theme";
@@ -103,6 +106,12 @@ export interface HookEditorOptions {
 	maxHeight?: number;
 	/** Only registered configuration pages may preserve this safe text draft in menu history. */
 	menuHistory?: boolean;
+	/** Label Escape as Back when this editor is nested in another menu. */
+	escapeBack?: boolean;
+	/** Save on Escape in a prompt, after Vim has had a chance to consume it. */
+	saveOnEscape?: boolean;
+	/** Keep the editor open when submission is empty or whitespace-only. */
+	requireText?: boolean;
 }
 
 /** Interactive multiline dialog used by hooks and the ask tool's Other response. */
@@ -119,10 +128,16 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	#onPasteImage: HookEditorOptions["onPasteImage"];
 	#onPasteImagePath: HookEditorOptions["onPasteImagePath"];
 	#pasteHandler = new BracketedPasteHandler();
-	#pendingPastes: { settled: boolean; text: string | undefined }[] = [];
-	#submitQueued = false;
+	#pastes = new OrderedPastes({
+		deliver: text => this.#editor.pasteText(text),
+		run: () => this.#submitCurrentText(true),
+		live: () => !this.#disposed,
+	});
 	#disposed = false;
 	readonly #menuHistory: boolean;
+	readonly #escapeBack: boolean;
+	readonly #saveOnEscape: boolean;
+	readonly #requireText: boolean;
 	#editingExternal = false;
 	/** Head, field and action bar; every part but the editor (which describes itself) is fixed, so it is built once. */
 	#nativeRoot: NativeNode;
@@ -154,11 +169,15 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		this.#images = this.#acceptImages ? [...(options?.images ?? [])] : [];
 		this.#externalEditor = options?.externalEditor;
 		this.#menuHistory = options?.menuHistory === true;
+		this.#escapeBack = options?.escapeBack === true;
+		this.#saveOnEscape = this.#promptStyle && options?.saveOnEscape === true;
+		this.#requireText = options?.requireText === true;
 		this.#onPasteImage = options?.onPasteImage;
 		this.#onPasteImagePath = options?.onPasteImagePath;
 
 		// Editor
 		this.#editor = new Editor(getEditorTheme());
+		this.#editor.setVimMode(getMenuSearchVimMode());
 		if (this.#promptStyle) {
 			this.#editor.setBorderVisible(false);
 			this.#editor.setPromptGutter("> ");
@@ -179,8 +198,18 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		const [primaryFollowUpKey = "ctrl+q"] = followUpKeys;
 		const externalEditorKey = editorKey("app.editor.external") || formatKeyHint("ctrl+g");
 		const hint = this.#promptStyle
-			? `${formatKeyHint("enter")} or ${formatKeyHint(primaryFollowUpKey)} submit  ${formatKeyHint("escape")} cancel  ${externalEditorKey} external editor`
-			: `${formatKeyHints(followUpKeys)} submit  ${interruptKey()} cancel  ${externalEditorKey} external editor`;
+			? t("overlays.hook_editor.hook_editor_prompt_controls", {
+					value: `${formatKeyHint("enter")}`,
+					primaryFollowUpKey: `${formatKeyHint(primaryFollowUpKey)}`,
+					value2: `${formatKeyHint("escape")}`,
+					value3: `${this.#saveOnEscape ? t("overlays.hook_editor.hook_editor_save_cancel", { interruptKey: `${interruptKey()}` }) : t("tui.ask.hint.cancel")}`,
+					externalEditorKey: `${externalEditorKey}`,
+				})
+			: t("overlays.hook_editor.hook_editor_controls", {
+					followUpKeys: `${formatKeyHints(followUpKeys)}`,
+					value: `${this.#escapeBack ? t("overlays.hook_editor.hook_editor_back_hint", { value: `${formatKeyHint("escape")}` }) : t("overlays.hook_editor.hook_editor_cancel_hint", { interruptKey: `${interruptKey()}` })}`,
+					externalEditorKey: `${externalEditorKey}`,
+				});
 		this.#field = new FormField(this.#editor, {
 			theme: formTheme,
 			details:
@@ -195,7 +224,13 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		// Native: the field drops its terminal frame for the sheet's, and says what to type while empty.
 		const fieldRole = this.#promptStyle ? `${PART}.line` : `${PART}.field`;
 		this.#editor.describeLayout = input => ({ role: fieldRole, children: [input], caret: "input" });
-		const placeholder = [span(this.#promptStyle ? "Type your answer" : "Type here")];
+		const placeholder = [
+			span(
+				this.#promptStyle
+					? t("overlays.hook_editor.hook_editor_answer_placeholder")
+					: t("overlays.hook_editor.hook_editor_placeholder"),
+			),
+		];
 		this.#editor.describePlaceholder = () => placeholder;
 
 		const head: NativeChild[] = [];
@@ -243,26 +278,41 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 			clauses.map(([label, key]) => (key ? `${label}  ${formatTooltipKey(key)}` : label)).join(" · ");
 		const submitKey: KeyName = this.#promptStyle ? "enter" : primaryFollowUpKey;
 		const newlineKey: KeyName = this.#promptStyle ? "shift+enter" : "enter";
-		const cancelKey = this.#promptStyle ? "escape" : (boundKeys("app.interrupt", ["escape"])[0] ?? "escape");
+		const cancelKey =
+			(this.#promptStyle && !this.#saveOnEscape) || this.#escapeBack
+				? "escape"
+				: (boundKeys("app.interrupt", ["ctrl+c"])[0] ?? "ctrl+c");
 		const buttons: (NativeNode | null)[] = [];
 		if (this.#externalEditor) {
 			const [externalKey] = boundKeys("app.editor.external", ["ctrl+g"]);
 			buttons.push(
-				actionButton("Open in editor", "external", {
+				actionButton(t("overlays.hook_editor.hook_editor_open_editor"), "external", {
 					...(externalKey ? { keys: externalKey } : {}),
-					title: tip([["Edit in your external editor", externalKey]]),
+					title: tip([[t("overlays.hook_editor.hook_editor_external_tip"), externalKey]]),
 				}),
 			);
 		}
 		buttons.push(
 			null,
-			actionButton("Cancel", "cancel", { keys: cancelKey, title: tip([["Cancel", cancelKey]]) }),
-			actionButton("Submit", "submit", {
+			actionButton(
+				this.#escapeBack ? t("overlays.hook_editor.hook_editor_back") : t("tui.components.loader.cancel"),
+				"cancel",
+				{
+					keys: cancelKey,
+					title: tip([
+						[
+							this.#escapeBack ? t("overlays.hook_editor.hook_editor_back") : t("tui.components.loader.cancel"),
+							cancelKey,
+						],
+					]),
+				},
+			),
+			actionButton(t("tui.ask.submit"), "submit", {
 				keys: submitKey,
 				tone: "accent",
 				title: tip([
-					["Submit", submitKey],
-					["New line", newlineKey],
+					[t("tui.ask.submit"), submitKey],
+					[t("overlays.hook_editor.hook_editor_new_line"), newlineKey],
 				]),
 			}),
 		);
@@ -303,33 +353,37 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 	handleInput(keyData: string): void {
 		if (this.#disposed) return;
+		this.#editor.setVimMode(getMenuSearchVimMode());
 		const paste = this.#pasteHandler.process(keyData);
 		if (paste.handled) {
 			if (paste.pasteContent === undefined) return;
 			// Hosts reserve ordered delivery synchronously inside these callbacks, so input
 			// that followed the paste in this chunk (e.g. Enter) still waits for the image.
 			const content = paste.pasteContent;
-			const acceptsImages = this.acceptsImages;
-			if (acceptsImages && content.length === 0 && this.#onPasteImage) {
+			const image = this.acceptsImages ? classifyImagePaste(content) : undefined;
+			if (image?.kind === "clipboard" && this.#onPasteImage) {
 				void this.#onPasteImage();
+			} else if (image?.kind === "paths" && this.#onPasteImagePath) {
+				for (const path of image.paths) void this.#onPasteImagePath(path);
 			} else {
-				const imagePaths = acceptsImages ? extractImagePastePathsFromText(content) : undefined;
-				if (imagePaths && this.#onPasteImagePath) {
-					for (const path of imagePaths) void this.#onPasteImagePath(path);
-				} else {
-					this.pasteText(content);
-				}
+				this.pasteText(content);
 			}
 			if (paste.remaining.length > 0) this.handleInput(paste.remaining);
 			return;
 		}
-		if (this.#editor.isJumpPending) {
+		const text = extractPrintableText(keyData);
+		const escape = matchesKey(keyData, "escape");
+		if (text === undefined && !(escape && this.#saveOnEscape) && matchesAppInterrupt(keyData)) {
+			this.#cancel();
+			return;
+		}
+		if (this.#editor.isJumpPending || (escape && this.#editor.vimConsumesEscape())) {
 			this.#editor.handleInput(keyData);
 			return;
 		}
-		const text = extractPrintableText(keyData);
 		if (text !== undefined) {
-			this.#editor.typeCharacter(text);
+			if (this.#editor.vimEnabled) this.#editor.handleInput(keyData);
+			else this.#editor.typeCharacter(text);
 			return;
 		}
 		if (this.#promptStyle) {
@@ -341,12 +395,9 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 	#submitCurrentText(requireText = false): void {
 		if (this.#disposed) return;
-		if (this.#pendingPastes.length > 0) {
-			this.#submitQueued = true;
-			return;
-		}
+		if (this.#pastes.holdAction()) return;
 		const { text, images } = this.#currentValue();
-		if (requireText && text.trim().length === 0) return;
+		if ((requireText || this.#requireText) && text.trim().length === 0) return;
 		this.dispose();
 		if (images?.length) this.#onSubmitCallback(text, images);
 		else this.#onSubmitCallback(text);
@@ -356,9 +407,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	#currentValue(): { text: string; images: ImageContent[] | undefined } {
 		const text = this.#editor.getExpandedText();
 		if (this.#images.length === 0) return { text, images: undefined };
-		const compacted = compactImageMarkers(text, this.#images.length, { byAppearance: true });
-		if (!compacted) return { text, images: this.#images };
-		return { text: compacted.text, images: compacted.keep.map(index => this.#images[index]) };
+		return compactImageAttachments(text, this.#images);
 	}
 
 	/** Whether this prompt opted into clipboard image attachments. */
@@ -376,34 +425,13 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	/** Reserve ordered clipboard delivery. Completion accepts nonempty text once, or releases on undefined. */
 	beginPaste(): (text: string | undefined) => boolean {
 		if (this.#disposed) return () => false;
-		const pending: { settled: boolean; text: string | undefined } = { settled: false, text: undefined };
-		this.#pendingPastes.push(pending);
-		return text => {
-			if (this.#disposed || pending.settled) return false;
-			pending.settled = true;
-			pending.text = text;
-			// A failed/empty read releases the wait, but must not submit an answer.
-			if (!text) this.#submitQueued = false;
-			let delivered = 0;
-			for (const paste of this.#pendingPastes) {
-				if (!paste.settled) break;
-				if (paste.text) this.#editor.pasteText(paste.text);
-				delivered++;
-			}
-			if (delivered > 0) this.#pendingPastes.splice(0, delivered);
-			if (this.#pendingPastes.length === 0 && this.#submitQueued) {
-				this.#submitQueued = false;
-				this.#submitCurrentText(true);
-			}
-			return !!text;
-		};
+		return this.#pastes.begin();
 	}
 
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
-		this.#submitQueued = false;
-		this.#pendingPastes.length = 0;
+		this.#pastes.clear();
 		super.dispose();
 	}
 
@@ -420,11 +448,10 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	 *  dialog (#2127 routing contract). */
 	pasteText(text: string): void {
 		if (this.#disposed) return;
-		if (this.#pendingPastes.length > 0) this.beginPaste()(text);
-		else this.#editor.pasteText(text);
+		this.#pastes.paste(text);
 	}
 
-	/** Replace the draft, as Ctrl+R history search does for the main composer. */
+	/** Replace the draft, as prompt history search does for the main composer. */
 	setText(text: string): void {
 		if (this.#disposed) return;
 		this.#editor.setText(text);
@@ -445,9 +472,9 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 			return;
 		}
 
-		// Prompt-style keeps Escape as an explicit cancel key and also honors app.interrupt remaps.
-		if (matchesKey(keyData, "escape") || matchesKey(keyData, "esc") || matchesAppInterrupt(keyData)) {
-			this.#cancel();
+		if (matchesKey(keyData, "escape")) {
+			if (this.#saveOnEscape) this.#submitCurrentText();
+			else this.#cancel();
 			return;
 		}
 
@@ -458,7 +485,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		}
 
 		// Submit on any plain Enter encoding, including terminals that report unmodified Enter as LF.
-		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return")) {
+		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
 			this.#submitCurrentText();
 			return;
 		}
@@ -483,8 +510,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 			return;
 		}
 
-		// Escape to cancel
-		if (matchesAppInterrupt(keyData)) {
+		if (matchesKey(keyData, "escape")) {
 			this.#cancel();
 			return;
 		}
@@ -500,7 +526,7 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	}
 
 	get blocksMenuHistory(): boolean {
-		return !this.#menuHistory || this.#editingExternal || this.#pendingPastes.length > 0;
+		return !this.#menuHistory || this.#editingExternal || this.#pastes.pending;
 	}
 
 	navigationSnapshot(): EditorNavigationState | undefined {

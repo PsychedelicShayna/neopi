@@ -28,7 +28,7 @@
  * {@link MAX_REPLICATED_PAYLOAD_BYTES}, and preserves the entry's
  * `id`/`parentId` so the guest's branch chain stays connected.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -54,6 +54,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { installTestCollabHome, uninstallTestCollabHome } from "./helpers/in-memory-relay";
 
 interface RelayData {
 	role: "host" | "guest";
@@ -317,8 +318,12 @@ const BIG_PAYLOAD_BYTES = 5 * 1024 * 1024;
 const RELAY_MAX_PAYLOAD = 8 * 1024 * 1024;
 
 const cleanups: (() => void | Promise<void>)[] = [];
+beforeEach(() => {
+	installTestCollabHome();
+});
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	uninstallTestCollabHome();
 });
 
 describe("collab replication shrinking (#3739)", () => {
@@ -684,6 +689,121 @@ describe("collab welcome image strip over a real SessionManager", () => {
 		const live = manager.getEntry("image-1");
 		if (live?.type !== "message" || live.message.role !== "user") throw new Error("expected the live image message");
 		expect(live.message.content).toEqual([{ type: "text", text: "look" }, image]);
+	});
+
+	it("strips what each entry's JSON carries, sharing nothing with the live entries", async () => {
+		const relay = startTestRelay(RELAY_MAX_PAYLOAD);
+		cleanups.push(() => relay.stop());
+
+		// The filler crosses the threshold first, so every later entry is
+		// serialized only after stripping, from the live object.
+		const manager = SessionManager.inMemory();
+		manager.ingestReplicatedEntry(
+			userMessage("filler-1", null, "2026-09-13T00:00:00Z", "x".repeat(25 * 1024 * 1024)),
+		);
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
+		const message = (id: string, parentId: string, body: Record<string, unknown>) =>
+			({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2026-09-13T00:00:01Z",
+				message: { timestamp: 0, ...body },
+			}) as unknown as ReplicatedEntry;
+		// Tool details that serialize through `toJSON` carry images only in their JSON.
+		const projected = { toJSON: () => ({ images: [image], label: "kept" }) };
+		manager.ingestReplicatedEntry(
+			message("projected-1", "filler-1", {
+				role: "toolResult",
+				toolCallId: "tc1",
+				toolName: "render",
+				content: [{ type: "text", text: "ok" }],
+				details: projected,
+			}),
+		);
+		// Metadata nested past the copy depth bound still serializes whole.
+		const deep = nest(1_500);
+		manager.ingestReplicatedEntry(
+			message("deep-1", "projected-1", { role: "user", content: [{ type: "text", text: "a" }, image], blob: deep }),
+		);
+		// An inherited discriminant is not in the JSON: the part is not an image there.
+		const inheritedPart = Object.assign(Object.create({ type: "image" }), { note: "metadata" });
+		manager.ingestReplicatedEntry(
+			message("inherited-1", "deep-1", { role: "user", content: [{ type: "text", text: "b" }, inheritedPart] }),
+		);
+		// JSON drops an array's named field, so the stripper never reaches it.
+		const arrayDetails = Object.assign([1, 2], { images: [image] });
+		manager.ingestReplicatedEntry(
+			message("array-1", "inherited-1", {
+				role: "toolResult",
+				toolCallId: "tc2",
+				toolName: "render",
+				content: [{ type: "text", text: "ok" }],
+				details: arrayDetails,
+			}),
+		);
+		// An image-free message reads its metadata getter once.
+		let reads = 0;
+		const plain = { role: "user", content: "plain", timestamp: 0 };
+		Object.defineProperty(plain, "meta", { enumerable: true, get: () => `read-${++reads}` });
+		manager.ingestReplicatedEntry({
+			type: "message",
+			id: "getter-1",
+			parentId: "array-1",
+			timestamp: "2026-09-13T00:00:02Z",
+			message: plain,
+		} as unknown as ReplicatedEntry);
+		// JSON never reads a non-enumerable details getter, even when stripping
+		// the tool's image after the welcome threshold has been crossed.
+		const hidden = message("hidden-1", "getter-1", {
+			role: "toolResult",
+			toolCallId: "tc3",
+			toolName: "render",
+			content: [{ type: "text", text: "visible" }, image],
+		});
+		manager.ingestReplicatedEntry(hidden);
+		if (hidden.type !== "message") throw new Error("expected a tool message");
+		Object.defineProperty(hidden.message, "details", {
+			get() {
+				throw new Error("non-enumerable tool details");
+			},
+		});
+
+		const harness = makeHostHarness(manager);
+		const host = new CollabHost(harness.ctx);
+		await host.start(relay.url);
+		cleanups.push(() => host.stop("test done"));
+
+		reads = 0;
+		const { frames, closes } = await collectSnapshotTrain(host);
+		expect(closes).toEqual([]);
+		const shipped = new Map<string, Record<string, unknown>>();
+		for (const f of frames) {
+			if (f.t !== "snapshot-chunk") continue;
+			for (const entry of f.entries) {
+				if (entry.type === "message") shipped.set(entry.id, entry.message as unknown as Record<string, unknown>);
+			}
+		}
+		expect([...shipped.keys()]).toEqual([
+			"filler-1",
+			"projected-1",
+			"deep-1",
+			"inherited-1",
+			"array-1",
+			"getter-1",
+			"hidden-1",
+		]);
+
+		expect(shipped.get("projected-1")?.details).toEqual({ images: [], label: "kept" });
+		expect(shipped.get("deep-1")?.content).toEqual([{ type: "text", text: "a" }]);
+		expect(JSON.stringify(shipped.get("deep-1")?.blob)).toBe(JSON.stringify(deep));
+		expect(shipped.get("inherited-1")?.content).toEqual([{ type: "text", text: "b" }, { note: "metadata" }]);
+		expect(shipped.get("array-1")?.details).toEqual([1, 2]);
+		expect(arrayDetails.images).toEqual([image]);
+		expect(shipped.get("getter-1")?.meta).toBe("read-1");
+		expect(reads).toBe(1);
+		expect(shipped.get("hidden-1")?.content).toEqual([{ type: "text", text: "visible" }]);
+		expect(shipped.get("hidden-1")).not.toHaveProperty("details");
 	});
 });
 

@@ -6,11 +6,11 @@
 
 - Entry and mode registration: `packages/coding-agent/src/edit/index.ts`
 - Mode schemas: `packages/coding-agent/src/edit/schemas.ts`
-- Model-facing prompts: `crates/pi-edit/prompts/`; compact hashline variant: `packages/coding-agent/src/edit/hashline-compact.md`
-- Constrained-decoding grammars: `crates/pi-edit/grammars/`
-- Native bridge: `crates/pi-natives/src/edit.rs` — `EditSession`, `EditStore`, inspection, prompt/grammar exports
-- Hashline parser/application: `crates/pi-edit/src/modes/hashline/`
-- Snapshot/register state: `crates/pi-edit/src/store.rs`; staging, streaming previews, and result shaping: `crates/pi-edit/src/session.rs`
+- Model-facing prompts: `crates/edit/prompts/`; compact hashline variant: `packages/coding-agent/src/edit/hashline-compact.md`
+- Constrained-decoding grammars: `crates/edit/grammars/`
+- Native bridge: `crates/natives/src/edit.rs` — `EditSession`, `EditStore`, inspection, prompt/grammar exports
+- Hashline parser/application: `crates/edit/src/modes/hashline/`
+- Snapshot/register state: `crates/edit/src/store.rs`; staging, streaming previews, and result shaping: `crates/edit/src/session.rs`
 - Host writes, LSP integration, and parse-regression handling: `packages/coding-agent/src/edit/index.ts`
 - Mode selection/settings: `packages/coding-agent/src/utils/edit-mode.ts`, `packages/coding-agent/src/edit/settings.ts`
 
@@ -23,9 +23,9 @@
 3. `edit.mode`;
 4. default `hashline`.
 
-Supported modes are `hashline`, `apply_patch`, `patch`, `replace`, and `sloppy`. `edit.mode: none` (or `PI_EDIT_VARIANT=none`) instead unregisters `edit`, wins over `edit.modelVariants`, turns off hashline anchors, and keeps `bash` registered regardless of `bash.enabled`; explicit tool lists still get `bash` only when they name it. `edit.modelVariants` uses the first case-insensitive substring match against the active model string. `PI_EDIT_VARIANT` pins the mode exactly; for settings-derived `hashline`, `PI_STRICT_EDIT_MODE` disables the model-family fallback to `replace` (Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash).
+Supported modes are `hashline`, `apply_patch`, `patch`, `replace`, and `sloppy`. `edit.mode: none` (or `PI_EDIT_VARIANT=none`) instead unregisters `edit`, wins over `edit.modelVariants`, turns off hashline anchors, and keeps `bash` registered regardless of `bash.enabled`; explicit tool lists still get `bash` only when they name it. `edit.modelVariants` uses the longest case-insensitive substring match against the active model string; equal-length matches keep config order. `PI_EDIT_VARIANT` pins the mode exactly; for settings-derived `hashline`, `PI_STRICT_EDIT_MODE` disables the model-family fallback to `replace` (Kimi, MiMo, MiniMax, DeepSeek, StepFun, Codex Spark, and GLM 5.3 Flash).
 
-This page primarily documents hashline. The schema, prompt, examples, renderer, and optional Lark format switch with the mode. Models with `editPromptVariant: "compact"` receive the compact hashline prompt. In `apply_patch` custom-tool mode the wire name is `apply_patch`; dispatch still reaches the same internal tool. The tool is strict, essential, and uses exclusive concurrency.
+This page primarily documents hashline. The schema, prompt, examples, renderer, and optional Lark format switch with the mode. Models with `editPromptVariant: "compact"` receive the compact hashline prompt. In `apply_patch` custom-tool mode the wire name is `apply_patch`; dispatch, including `xd://apply_patch`, still reaches the same internal tool. The tool is strict, essential, and uses exclusive concurrency.
 
 ## Input
 
@@ -69,7 +69,7 @@ Only body-bearing `PUT ...:` headers take body rows. Every body row is `+TEXT`; 
 
 Block forms resolve from the opening line through the tree-sitter node's end. Anchor the construct opener, never a closing delimiter, last visible line, blank line, or inner statement. A single-line node is rejected with guidance to use the corresponding explicit-line operation. `PUT >N*:` lowers to ordinary `PUT >N:` with a warning when no block resolves; replace/cut block forms fail instead of guessing.
 
-Leading decorators, attributes, and doc-comments may be separate syntax nodes. Anchor the first decorator when the parser groups it with the declaration; otherwise use an explicit range. Standalone line comments are not swept automatically. In Markdown, a heading's block includes its body and deeper subsections through the next heading of equal or higher level.
+Leading decorators, attributes, and doc-comments may be separate syntax nodes. Anchor the first decorator when the parser groups it with the declaration. In Rust, the first outer attribute (`#[...]`) or outer doc comment (`///`, `/** */`) of an item also resolves through the item, past any further attributes and comments. A later attribute or doc comment of the same item, or one with no item after it, is rejected like a single-line node, however many lines it spans. Otherwise use an explicit range. Standalone line comments are not swept automatically. In Markdown, a heading's block includes its body and deeper subsections through the next heading of equal or higher level.
 
 Use tight ranges and separate non-adjacent changes. Do not use `edit` merely to reformat or restyle code; run the project's formatter after the substantive edit.
 
@@ -131,7 +131,7 @@ MV lib/welcome.py
 
 `sloppy` uses existing-text anchors, not snapshot tags. Find must identify one match unless the file header ends in ` all`; bare `*** Edit File:` continues the current target. Bodies are raw text, without diff prefixes or closing markers. `…` in Find captures omitted text; Replace re-emits those captures in order. Insert keeps the anchor and treats `…` literally. Every pair addresses the original file; matching/validation failures occur before writes.
 
-The mode prompts in `crates/pi-edit/prompts/` define the full syntax.
+The mode prompts in `crates/edit/prompts/` define the full syntax.
 
 `apply_patch` matches complete old/context lines in this order: exact, trailing
 whitespace trimmed, both ends trimmed, then Unicode punctuation normalized.
@@ -167,6 +167,7 @@ For multi-section calls, every section is parsed and prepared before writes begi
 - Snapshot tags are four uppercase hexadecimal characters derived from normalized file content and recorded in the session snapshot store.
 - A section with a placeholder tag (`#AUTO`, `#????`, a bare `#`) or no tag, and input that is only a header with no ops, are rejected without writing. Like an unknown-tag mismatch, the reply carries the file's current tag, plus anchored context when the section has anchors.
 - `read`/`grep` exposure matters: with `edit.enforceSeenLines=true` (default), edits targeting lines outside recorded visible ranges are rejected. Re-read elided or undisplayed ranges before editing them. When the store holds no read of the tagged content (new process, evicted snapshot), only anchors on lines longer than the narrowest display column cap (grep's 512 bytes, or a lower `tools.outputMaxColumns`) are rejected, since only those can have been shown cut.
+- An `unseen_lines` reply leads with the repair. If all missing rows are shown in the reply, check them before retrying under the indicated header. Otherwise read the exact selector first, including `:raw` for cut lines. Raw reads have no header; use the current numbered view or the live header and remapped numbers supplied in the rejection. The `demo.txt` patch illustrates syntax only.
 - Ranges are inclusive, must be ordered, and are bounded by a parser amplification limit of 100,000 expanded lines before the target file's actual bounds are checked.
 - Conflicting overlapping ranges are rejected. Exact repeated replacement ranges can coalesce to the later body with a warning; author one final-content hunk per range.
 - The rows a mismatch reply prints count as seen for a resend under the tag it hands back: content no retained snapshot holds starts from them, and a retained read's seen set gains them. A resend anchored elsewhere gets the seen-line rejection and reveal. Content recorded with no or an empty seen set (as `write` records) stays unrestricted.

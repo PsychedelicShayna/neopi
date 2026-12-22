@@ -113,7 +113,9 @@ try {
 	if (mode === "queued") {
 		if (!gate) throw new Error("Missing queued request gate");
 		const compressor = createSkillDescriptionCompressor(registry, settings, { getCostGate: () => gate });
-		const compression = compressor.compress("attribution", "Plan migrations.", "Compress this.").then(
+		const model = compressor.select();
+		if (!model) throw new Error("No compression model selected");
+		const compression = model.compress("attribution", "Plan migrations.", "Compress this.").then(
 			() => false,
 			error => error instanceof CostCapError,
 		);
@@ -137,7 +139,7 @@ try {
 			enableMCP: false,
 			enableLsp: false,
 			skipPythonPreflight: true,
-			cacheWarming: false,
+			cacheWarming: "off",
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],

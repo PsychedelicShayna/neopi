@@ -2,138 +2,67 @@
 
 Use this procedure for intake and at-least-daily reconciliation of open issues
 and PRs in `PsychedelicShayna/neopi`. Read [policy.md](policy.md) before changing
-tracker records and [triage-labels.md](triage-labels.md) for the vocabulary.
-This manual defines the process; no scheduler or webhook is installed by it.
+tracker records and [issue-labels.md](issue-labels.md) for the vocabulary.
 
 ## Intake and two passes
 
-1. Begin intake with `needs-triage`. Issue templates apply it automatically;
-   blank/API submissions may arrive unlabeled, so the intake actor adds it when
-   discovered, including during daily reconciliation. Blank filing stays enabled;
-   automatic labeling outside templates is an open automation item. Read the
-   whole body, comments, acceptance criteria, current labels and linked work.
-   Reconcile existing
-   claims before assigning another implementer. Replace `needs-triage` with
-   `triage: started` while assessment is in progress; this spelling is an
-   iteration-1 proposal, not a promise that classification is complete.
-2. First pass: record provisional labels in a persistent working file outside
-   the tracked source tree. Include each record URL, observed `updatedAt`,
-   current labels, proposed additions/removals, rationale, missing information,
-   estimator and original time unit. Read every intake candidate before the
-   relationship pass. Keep uncertainty explicit rather than guessing readiness.
-3. Second pass: compare the candidates with **all open local issues**, including
+1. Read the whole body, comments, acceptance criteria, labels and linked work.
+   Route ideas through grilling before assessing them; on rejection close as not
+   planned, on pass send the concrete proposal to triage. Bugs skip grilling.
+   Reconcile existing PR claims before assigning another implementer.
+2. First pass: record provisional labels outside the tracked tree. Include the
+   URL, observed `updatedAt`, labels, proposed additions/removals, rationale
+   and missing information. Read every intake candidate before the next pass.
+3. Second pass: compare candidates with **all open local issues**, including
    already-triaged ones, for duplicates, dependencies and incompatible choices.
-   Read relevant linked PRs and compare with the `can1357/oh-my-pi` issue tracker
-   and related upstream PRs. Record matching URLs or the searches made; upstream
-   involvement includes compatibility, divergence and foreseeable conflicts,
-   not only release synchronization.
-4. Re-read any record changed since the proposal's observed `updatedAt` before
-   applying its state. Apply supported additions/removals as a delta to the live
-   labels, preserving unrelated facts. Remove `triage: started` when both passes
-   and their dispositions are recorded. Restore `needs-triage` if assessment is
-   unfinished; use `needs-info` when the missing information is named.
+   Read relevant linked PRs and compare with `can1357/oh-my-pi` issues and PRs.
+   Record matching URLs or searches made; upstream involvement includes
+   compatibility, divergence and foreseeable conflicts, not just release sync.
+4. Re-read records changed since the observed `updatedAt`. Apply verified
+   deltas to the live labels, preserving unrelated facts. A concrete issue
+   whose relationships still need mapping stays `needs triage`; use `ready`
+   only when it can actually be picked up. Use `blocked` for an issue dependency,
+   `needs decision` for a real design choice and `needs me` when progress needs
+   the owner's input. Spell out the dependency, choice or missing input.
 
-Completion means the entire candidate set has both passes, relationships and
-estimate provenance recorded, and each issue has an evidence-backed disposition.
-A sparse report needs its comments read, not a classification from its title.
+Intake is complete when both passes have covered the candidate set and every
+issue has an evidence-backed disposition. Read the comments on a sparse report
+rather than classifying from the title. Leave unfinished assessment visible.
 
 ## Duplicates and incompatible alternatives
 
-For a duplicate, compare both requests and select the canonical issue by its
-scope and useful existing discussion, not title similarity alone. Append an
-attributed update to the canonical issue preserving useful new evidence and
-variation from the duplicate. Identify the contributor and source issue, link
-both records, then label the duplicate `duplicate` and close it with the
-canonical link. Preserve the original request and its authorship.
+For a duplicate, compare both requests and select the canonical issue by scope
+and useful discussion, not just title similarity. Preserve useful new evidence
+and variation in an attributed update to that issue. Link both records and
+close the duplicate with the canonical link.
 
-Use `entangled` for alternatives that cannot coexist, even when they are not
-duplicates. Add reciprocal links to every member, state the incompatible choice,
-and present concise differences and pros/cons so the owner can choose A/B/C.
-`duplicate` and `entangled` can coexist. Await the owner's choice; then retain
-the selected issue, remove its entanglement once resolved, and close the rejected
-alternatives with the decision and cross-links. Ordinary dependencies remain
-linked dependencies, not entanglement.
-
-## Classification and estimates
-
-Compose kind, relationships, priority, difficulty, frame and specification
-presence. `idea` preserves an undecided possibility; `spec` identifies an
-implementation specification. Neither alone authorizes implementation.
-Documentation covers user- and agent-facing docs, README and changelog; reconcile
-those surfaces with the behavior they describe. `experiment` permits work only
-on an `experimental/` branch; merging to `nightly` or `neopi` requires a separate
-owner decision.
-
-Use one applicable `priority: p0`–`p3`, one grounded difficulty band and one time
-frame. Difficulty is independent of elapsed time; justify it from the required
-work and dependencies. If an estimate is not yet grounded, record what is
-missing rather than inventing one.
-
-For an **agent-authored fresh estimate**, lower the unit exactly once:
-
-| Original unit | Applied frame |
-| --- | --- |
-| years | `frame: months` |
-| months | `frame: weeks` |
-| weeks | `frame: days` |
-| days | `frame: hours` |
-| hours | `frame: hours` |
-
-Record estimator identity, original unit, applied unit and normalization status
-in the issue's attributed triage note or linked ledger. A later pass reuses that
-provenance and never lowers an already-normalized estimate again. Human-authored
-estimates remain unchanged, including `frame: years`.
-
-## Participation and claims
-
-- OTL means out-of-the-loop work: `agent: pending` → `agent: started` →
-  `agent: finished`. Pending requires a sufficient contract and authorization
-  for unattended pickup. Replace pending with started when an agent claims it.
-- ITL means a human participates in the session, not that the human writes the
-  code: `human: pending` → `human: started` → `human: finished`. Started records
-  the human's claim. Finished records completion of the required participation.
-- Keep only one state per actor. Different actors' states may coexist when
-  they describe distinct parts. Started is a claim, not continuous activity or
-  a heartbeat; another actor checks the claim before duplicating work.
-- Finished means that actor's part is done, not that the whole issue is accepted.
-  CI and review are information, not nightly merge gates.
-- `entangled` and `needs-info` issues are not pending work for either actor.
-  Record the blocker and existing claim, remove pending labels, and reassess
-  eligibility once the choice or information arrives.
-
-## Optional review
-
-Review bots are optional double-checkers, not nightly gates. Assign `review: codex`
-only when choosing the single optional round for a large-blast-radius change
-that could make the harness unusable. [pr-review-bots.md](pr-review-bots.md) owns
-bot mapping and descriptive states. The owner may commission bug hunts against
-`nightly`; they do not gate merges. Actor completion and review labels are
-distinct from the integrator's confidence decision.
+Keep incompatible designs in one `needs decision` issue. If they arrived as
+separate issues, link their sources from one decision record, preserving the
+alternatives and their reasoning. Present the trade-offs to the owner. After
+her choice, record it, advance the selected work and close rejected alternatives
+as not planned with the decision link. Use native issue dependencies where both
+requests can coexist but must be ordered.
 
 ## Closure and daily reconciliation
 
-Verify the full acceptance contract against implementation and verification
-evidence before closing completed work. Distinguish merged PRs from closed
-unmerged PRs, partial implementation from whole acceptance, and claims from
-observed behavior. A nightly merge does not automatically close its issue:
+Verify the full acceptance contract against observed behavior before closing.
+Distinguish merged PRs from closed unmerged PRs and partial implementation from
+whole acceptance. A nightly merge does not automatically close its issue:
 GitHub's closing keywords take effect on `neopi`. When acceptance does not
-require promotion, a complete nightly implementation may be closed manually
-with evidence; an issue requiring the shipped `npi` channel remains open until
-promotion into `neopi`. `stale: identical` marks verified equivalent
-implementation; `stale: similar` keeps remaining differences explicit and open.
-
-Use `invalid` as a closure reason for the wrong repository, missing required
-information/format, or policy violations; state the concrete defect. Use
-`needs-info` instead when the report can progress after named information arrives.
-The exact boundary remains open for refinement. `wontfix` records a decision not
-to work on a request; close with the decision and reason. Automatic repair or
-reopening of malformed reports is not part of this process.
+require promotion, close complete nightly work manually with evidence. An issue
+requiring the shipped `npi` channel remains open until promotion into `neopi`.
+When existing behavior meets only part of a request, record the remainder and
+leave the issue open. For a declined or out-of-scope request, explain why and
+close as not planned.
 
 At least daily, reconcile all open issues and PRs, not only new intake. Read
 bodies, review bodies, inline threads and comments; check linked merged work,
-remaining acceptance, claims, estimate provenance, review receipts on the actual
-head and merge criteria. Apply supported deltas; preserve unresolved choices.
-Daily, after `git fetch --prune origin`, list orphan topic branches from `git branch -r --no-merged origin/nightly`, excluding remote HEAD/default/integration refs and branches with an open PR (match the paginated open-PR inventory by head repository and branch).
-Use the runtime `commit` role for a bounded triage assignment until a dedicated
-triage role is configured. [issue-tracker.md](issue-tracker.md) has CLI mechanics;
-[issue-funnel.md](issue-funnel.md) governs the publication seat.
+remaining acceptance, claims and the applicable merge criteria. Apply supported
+deltas; preserve unresolved choices.
+
+After `git fetch --prune origin`, verify orphan topic branches from
+`git branch -r --no-merged origin/nightly` against the paginated open-PR
+inventory by head repository and branch; exclude remote HEAD, default and
+integration refs. Use the runtime `commit` role for bounded triage until a
+dedicated role is configured. [issue-tracker.md](issue-tracker.md) covers CLI
+mechanics; [issue-funnel.md](issue-funnel.md) governs the publication seat.

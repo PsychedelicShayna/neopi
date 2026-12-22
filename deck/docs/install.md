@@ -3,15 +3,16 @@
 npi-deck is the web cockpit for NeoPi, a fork of
 [`oh-my-pi`](https://github.com/can1357/oh-my-pi) (`omp`).
 
-NeoDeck lives in the NeoPi repository under `deck/`. One root workspace and
-`bun.lock` supply both applications. The backend picker and launcher still
-support configured NeoPi source trees. Nothing switches an existing installation
-or changes its state until you choose to run the new checkout.
+NeoDeck lives in the NeoPi repository under `deck/` but has its own Bun
+workspace and lockfile. The backend picker and launcher still support configured
+NeoPi source trees. Nothing switches an existing installation or changes its
+state until you choose to run the new checkout.
 
 From a NeoPi checkout:
 
 ```sh
 bun install --frozen-lockfile
+bun --cwd=deck install --frozen-lockfile
 # Reuse an addon from a checkout with matching native inputs:
 bun deck/scripts/native-addon.ts --native-dir /path/to/matching-neopi-checkout
 # Or after ./build.sh: bun deck/scripts/native-addon.ts --built
@@ -50,10 +51,11 @@ You do **not** need Node.js — Bun runs everything.
 
 ## NeoPi backend tree
 
-The server and Telegram bridge typecheck directly against NeoPi's workspace
-packages. `deck/tsconfig.base.json` extends the repository's base configuration,
-including its ambient asset types. There is no generated TypeScript configuration
-or separate backend worktree to prepare.
+The server and Telegram bridge pick up the `@oh-my-pi/*` SDK types from the
+ancestor NeoPi install, using the packages' normal exports. The shared base
+configuration also provides NeoPi's ambient asset types. At runtime, Deck
+loads SDK values by absolute path from the selected backend tree, not from
+Deck's dependencies.
 
 Run `bun deck/scripts/native-addon.ts --native-dir <matching-checkout>` from
 the repository root to stage a reusable addon. Repeat `--native-dir` to search
@@ -167,8 +169,8 @@ What it does:
   record) exit with status 78 (`EX_CONFIG`) and one message naming the fix. The
   launcher's unit sets `RestartPreventExitStatus=78`, so systemd stops instead
   of looping; a hand-written unit needs the same line. Dependencies are checked
-  by resolving them from `apps/server`, so the hoisted root `node_modules` of a
-  NeoPi checkout is enough and `deck/node_modules` is not required.
+  by resolving them from `apps/server`. Install Deck's dependencies from
+  `deck/bun.lock`; installing NeoPi alone no longer installs them.
 - The native addon record (`node_modules/.npi-deck/native-addon.json`) is an
   attestation the launcher never writes. `./build.sh` writes it after it builds
   or verifies the addon, and

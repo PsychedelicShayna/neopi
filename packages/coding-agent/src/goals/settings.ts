@@ -34,6 +34,7 @@ export const cfgGoalContinuationModes = register({
 		tab: "tasks",
 		group: "Modes",
 		label: "Goal Continuation Modes",
-		description: 'Run modes where active goals may auto-continue between turns ("interactive", "rpc")',
+		description:
+			"Allow automatic goal turns in interactive sessions, RPC, or both. By default, only interactive sessions qualify. An empty list stops auto-continuation, not Goal Mode.",
 	},
 });

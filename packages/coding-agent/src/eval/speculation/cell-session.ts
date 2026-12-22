@@ -5,6 +5,7 @@ import type {
 	SpeculativeOperationSink,
 	ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
+import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
 import { namespaceSessionId as namespaceJavaScriptSessionId } from "../js";
 import { shadowPlanIfPresent, snapshotVmContext } from "../js/context-manager";
@@ -83,6 +84,8 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 	/** Exact source the stream finalize verified; reconcile must see the same bytes. */
 	#finalizedCode: string | undefined;
 	#snapshotToken: { language: string; revision: number; digest: string } | undefined;
+	/** Identifies this streamed cell to the retained runtime, which reuses its first snapshot for later prefixes. */
+	readonly #streamKey = `eval-shadow-${Snowflake.next()}`;
 	#closed = false;
 	#updates = Promise.resolve();
 	#pendingPlan: { codePrefix: string; language: string } | undefined;
@@ -322,6 +325,8 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 
 	async #project(code: string, language: string): Promise<ShadowPlan | null> {
 		let plan: ShadowPlan | null = null;
+		let token: { language: string; revision: number; digest: string } | undefined;
+		let values: Readonly<Record<string, ShadowValue | unknown>> | undefined;
 		if (language === "js") {
 			const projected = await shadowPlanIfPresent({
 				sessionKey: namespaceJavaScriptSessionId(this.#options.sessionId),
@@ -329,10 +334,11 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				cwd: this.#options.cwd,
 				sessionId: namespaceJavaScriptSessionId(this.#options.sessionId),
 				code,
+				streamKey: this.#streamKey,
 			});
 			if (projected) {
-				this.#snapshot ??= projected.snapshot.values;
-				this.#snapshotToken ??= { language, revision: projected.snapshot.revision, digest: projected.digest };
+				token = { language, revision: projected.snapshot.revision, digest: projected.digest };
+				values = projected.snapshot.values;
 				plan = projected.plan;
 			}
 		} else if (language === "py") {
@@ -341,16 +347,28 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				sessionId: namespacePythonSessionId(this.#options.sessionId),
 				kernelOwnerId: this.#options.kernelOwnerId,
 				code,
+				streamKey: this.#streamKey,
+				includeValues: this.#snapshot === undefined,
 			});
 			if (projected) {
-				this.#snapshot ??= projected.snapshot.values;
+				token = { language, revision: projected.snapshot.revision, digest: projected.snapshot.digest };
+				values = projected.snapshot.values;
 				plan = projected;
-				this.#snapshotToken ??= {
-					language,
-					revision: projected.snapshot.revision,
-					digest: projected.snapshot.digest,
-				};
 			}
+		}
+		if (token && values) {
+			const pinned = this.#snapshotToken;
+			if (
+				pinned &&
+				(pinned.language !== token.language || pinned.revision !== token.revision || pinned.digest !== token.digest)
+			) {
+				// Operations are evaluated against the first prefix's values: a plan
+				// projected from a different namespace would no longer describe them.
+				await this.discard("retained eval namespace changed while the cell streamed");
+				return null;
+			}
+			this.#snapshot ??= values;
+			this.#snapshotToken ??= token;
 		}
 		this.#lastPlan = { code, language, plan };
 		return plan;

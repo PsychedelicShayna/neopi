@@ -1,11 +1,23 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { rankSessionSearchMatches, SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import {
+	rankSessionSearchMatches,
+	type SessionListingResult,
+	SessionSelectorComponent,
+} from "@oh-my-pi/pi-tui/overlays/session-selector";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 
+const previousKeybindings = getKeybindings();
+
 beforeAll(async () => {
 	await initTheme();
+	// The app installs its keymap before any picker opens; `getKeybindings()` alone knows only `tui.*` actions.
+	setKeybindings(KeybindingsManager.inMemory());
 });
+
+afterAll(() => setKeybindings(previousKeybindings));
 
 function createSession(id: string, title: string | undefined, modified: string): SessionInfo {
 	return {
@@ -34,23 +46,24 @@ describe("SessionSelectorComponent complete listing", () => {
 	it("swaps in the complete listing without moving the cursor off the selected session", async () => {
 		const alpha = createSession("alpha", "Alpha", "2024-01-03T00:00:00Z");
 		const beta = createSession("beta", "Beta", "2024-01-02T00:00:00Z");
-		const complete = Promise.withResolvers<SessionInfo[]>();
+		const complete = Promise.withResolvers<SessionListingResult<SessionInfo>>();
 		const selected: SessionInfo[] = [];
 		const selector = new SessionSelectorComponent(
 			[alpha, beta],
 			session => selected.push(session),
-			() => {},
 			() => {},
 			{ completeSessions: complete.promise },
 		);
 		selector.handleInput(DOWN);
 
 		// The full scan adds an untitled session above the cursor.
-		complete.resolve([
-			createSession("fresh", undefined, "2024-01-04T00:00:00Z"),
-			createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
-			createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
-		]);
+		complete.resolve({
+			sessions: [
+				createSession("fresh", undefined, "2024-01-04T00:00:00Z"),
+				createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
+				createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
+			],
+		});
 		// The picker subscribed first, so its swap has run once this await resumes.
 		await complete.promise;
 
@@ -60,13 +73,12 @@ describe("SessionSelectorComponent complete listing", () => {
 	});
 
 	it("keeps a session deleted before the complete listing landed out of it", async () => {
-		const complete = Promise.withResolvers<SessionInfo[]>();
+		const complete = Promise.withResolvers<SessionListingResult<SessionInfo>>();
 		const selector = new SessionSelectorComponent(
 			[
 				createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
 				createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
 			],
-			() => {},
 			() => {},
 			() => {},
 			{ completeSessions: complete.promise, onDelete: async () => true },
@@ -77,10 +89,12 @@ describe("SessionSelectorComponent complete listing", () => {
 		await Bun.sleep(0);
 
 		// Scanned before the delete, so the listing still holds the session.
-		complete.resolve([
-			createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
-			createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
-		]);
+		complete.resolve({
+			sessions: [
+				createSession("alpha", "Alpha", "2024-01-03T00:00:00Z"),
+				createSession("beta", "Beta", "2024-01-02T00:00:00Z"),
+			],
+		});
 		await complete.promise;
 
 		const rendered = selector.render(120).join("\n");
@@ -92,12 +106,11 @@ describe("SessionSelectorComponent complete listing", () => {
 		const alpha = createSession("alpha", "Old title", "2024-01-03T00:00:00Z");
 		const scanned = createSession("alpha", "Old title", "2024-01-03T00:00:00Z");
 		rankSessionSearchMatches([scanned], "/Old title/");
-		const complete = Promise.withResolvers<SessionInfo[]>();
+		const complete = Promise.withResolvers<SessionListingResult<SessionInfo>>();
 		const selected: SessionInfo[] = [];
 		const selector = new SessionSelectorComponent(
 			[alpha],
 			session => selected.push(session),
-			() => {},
 			() => {},
 			{ completeSessions: complete.promise, onRename: async () => "New title" },
 		);
@@ -114,7 +127,7 @@ describe("SessionSelectorComponent complete listing", () => {
 			selector.getSessionList().clearSearch();
 			expect(JSON.stringify(selector.getSessionList().describeList())).not.toContain("Old title");
 
-			complete.resolve([scanned]);
+			complete.resolve({ sessions: [scanned] });
 			await complete.promise;
 			expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain("New title");
 			selector.handleInput("/");

@@ -153,7 +153,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 		}
 		if (this.#saving) return;
 		if (applyMenuMotion(action, this.#menu, this.#viewport).handled) return;
-		if (action.kind === "confirm" || action.kind === "toggle" || action.kind === "search") {
+		if (action.kind === "confirm" || action.kind === "toggle") {
 			this.#menu.selectedItem?.activate();
 		}
 	}
@@ -197,7 +197,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 			}
 			for (const line of this.#previewLines()) put(line);
 			if (this.#saveError) put(theme.fg("error", this.#saveError));
-			put(this.#saving ? "Saving... · Esc close" : "↑/↓ move · Enter or / edit · Esc close without saving");
+			put(this.#saving ? "Saving... · Esc close" : "↑/↓ move · Enter activate · Esc close without saving");
 		}
 		lines.push(bottomBorder(width));
 		return lines;

@@ -80,7 +80,7 @@ test("model picker previews without activation, cancels drafts, and shares regex
 	expect(picked).toEqual([]);
 });
 
-test("command-style SelectList uses live preview, Enter commit, invalid-regex retention and empty exit", () => {
+test("command-style SelectList uses live preview, Enter commit, retains invalid drafts and exits an empty search", () => {
 	const menu = new SelectList(
 		["alpha", "beta", "gamma"].map(value => ({ value, label: value })),
 		5,
@@ -96,10 +96,15 @@ test("command-style SelectList uses live preview, Enter commit, invalid-regex re
 	expect(menu.navigationState().filterDraft).toBe("/^(alpha|beta)");
 	expect(menu.getSelectedItem()?.value).toBe("alpha");
 	menu.handleInput("[");
-	expect(menu.getSelectedItem()?.value).toBe("alpha");
+	expect(menu.navigationState().filterDraft).toBe("/^(alpha|beta)[");
+	expect(menu.listState()?.kind).toBe("error");
+	expect(menu.getSelectedItem()).toBeNull();
 	menu.handleInput("\x7f");
+	expect(menu.listState()).toBeUndefined();
+	expect(menu.getSelectedItem()?.value).toBe("alpha");
 	menu.handleInput("\r");
 	expect(menu.filterFocused).toBe(false);
+	expect(menu.navigationState().filter).toBe("/^(alpha|beta)");
 	expect(picked).toEqual([]);
 	menu.handleInput("/");
 	for (const key of ["\x1b", "d", "d"]) menu.handleInput(key);

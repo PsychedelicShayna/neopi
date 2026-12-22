@@ -17,12 +17,14 @@ import type {
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth";
+import type { FormSection } from "@oh-my-pi/pi-tui/html-form/parse";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ChatModeSetting, ChatModeState } from "../../chat/chat-mode";
 import type { ChroniclerHealth } from "../../chronicler/session-chronicler";
-import type { ContextUsage } from "../../extensibility/extensions/types";
+import type { ContextUsage, ExtensionFormDialogResult } from "../../extensibility/extensions/types";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
@@ -107,6 +109,7 @@ export type RpcCommand =
 			token_budget?: number;
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
+	| { id?: string; type: "set_form_dialog"; enabled: boolean }
 	| { id?: string; type: "get_available_commands" }
 	| { id?: string; type: "get_command_completions"; command: string; prefix: string }
 	| { id?: string; type: "get_entries"; since?: string }
@@ -128,6 +131,7 @@ export type RpcCommand =
 	| { id?: string; type: "steer_subagent"; subagentId: string; message: string }
 	| { id?: string; type: "set_subagent_thinking_level"; subagentId: string; level: ThinkingLevel }
 	| { id?: string; type: "set_subagent_fast"; subagentId: string; enabled: boolean }
+	| { id?: string; type: "set_subagent_priority_tier"; subagentId: string; tier: "fast" | "ultra" | "off" }
 	| { id?: string; type: "get_jobs"; recentLimit?: number }
 	| { id?: string; type: "get_job_output"; jobId: string; fromByte?: number; revision?: string }
 	| { id?: string; type: "cancel_job"; jobId: string }
@@ -284,7 +288,7 @@ export interface RpcSessionState {
 	activeTimeMs: number;
 	/** Running background jobs outside the subagents count, as the TUI jobs pill counts them. */
 	runningJobCount: number;
-	/** Background jobs or deliveries can still inject a follow-up and wake the session. */
+	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork: boolean;
 	/** Same predicate as `session_settled`: idle with nothing queued or pending. */
 	isSettled: boolean;
@@ -767,6 +771,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "set_slow_mode"; success: true; data: { enabled: boolean } }
 	| { id?: string; type: "response"; command: "goal"; success: true; data: RpcGoalResult }
 	| { id?: string; type: "response"; command: "set_ask_dialog"; success: true; data: { enabled: boolean } }
+	| { id?: string; type: "response"; command: "set_form_dialog"; success: true; data: { enabled: boolean } }
 	| {
 			id?: string;
 			type: "response";
@@ -853,6 +858,7 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
 	| { id?: string; type: "response"; command: "set_subagent_thinking_level"; success: true }
+	| { id?: string; type: "response"; command: "set_subagent_priority_tier"; success: true }
 	| {
 			id?: string;
 			type: "response";
@@ -1190,9 +1196,7 @@ export type RpcJournalEventFrame =
 	| RpcMessageSnapshotFrame;
 
 /** Session event as written to stdout by default: message lifecycle events carry a `messageId`. */
-export type RpcAgentSessionEventFrame =
-	| Exclude<AgentSessionEvent, { type: RpcMessageEventType }>
-	| RpcMessageEventFrame;
+export type RpcAgentSessionEventFrame = Exclude<WireSessionEvent, { type: RpcMessageEventType }> | RpcMessageEventFrame;
 
 /** Every session event shape RPC mode can write, including the opt-in `messageUpdates: "delta"` projection. */
 export type RpcProjectedSessionEventFrame =
@@ -1230,6 +1234,14 @@ export type RpcExtensionUIRequest =
 			title: string;
 			options: string[];
 			optionDetails?: RpcExtensionUISelectOptionDetail[];
+			/** Index into `options` to focus first. */
+			initialIndex?: number;
+			/** Marker style for the first `markableCount` options. */
+			selectionMarker?: "radio" | "checkbox";
+			/** For `checkbox`: indices into `options` currently checked. */
+			checkedIndices?: number[];
+			/** Leading options that get a marker; trailing ones are actions. */
+			markableCount?: number;
 			timeout?: number;
 	  }
 	| {
@@ -1266,6 +1278,16 @@ export type RpcExtensionUIRequest =
 			method: "ask";
 			questions: RpcAskDialogQuestion[];
 			timeout?: number;
+	  }
+	/** Emitted only after the host opts in with `set_form_dialog`. */
+	| {
+			type: "extension_ui_request";
+			id: string;
+			method: "form";
+			sections: FormSection[];
+			hidden: { name: string; value: string }[];
+			timeout?: number;
+			acceptImages?: boolean;
 	  }
 	| { type: "extension_ui_request"; id: string; method: "cancel"; targetId: string; loginId?: string }
 	| {
@@ -1473,7 +1495,8 @@ export type RpcExtensionUIResponse =
 			type: "extension_ui_response";
 			id: string;
 			answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }>;
-	  };
+	  }
+	| ({ type: "extension_ui_response"; id: string } & ExtensionFormDialogResult);
 
 // ============================================================================
 // Helper type for extracting command types

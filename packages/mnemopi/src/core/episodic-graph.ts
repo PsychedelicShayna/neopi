@@ -105,6 +105,7 @@ interface MemoryLivenessRow {
 
 const EXTRACT_FACTS_MAX_CONTENT_LEN = 4096;
 const MAX_FACTS_PER_MEMORY = 5;
+const FACT_LOOKUP_BATCH_SIZE = 500;
 const DEFAULT_LINK_THRESHOLD = 0.35;
 const LIVE_MEMORY_SQL = "superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)";
 
@@ -141,13 +142,6 @@ const WORKS_AT_FACT = new RegExp(
 
 function nowIso(): string {
 	return new Date().toISOString();
-}
-
-function partitionByLiveness(rows: readonly MemoryLivenessRow[], live: Set<string>, retired: Set<string>): void {
-	for (const row of rows) {
-		if (row.live === 1) live.add(row.id);
-		else retired.add(row.id);
-	}
 }
 
 function unique(values: Iterable<string>, limit = Number.MAX_SAFE_INTEGER): string[] {
@@ -549,7 +543,7 @@ export class EpisodicGraph {
 			const edges: GraphEdge[] = [];
 			const timestamp = nowIso();
 
-			const previousMemoryIds = linkExisting ? this.knownMemoryIds(memoryId) : [];
+			const candidates = linkExisting ? this.#linkCandidates(memoryId, contentTokenSet(content), timestamp) : null;
 			this.storeGist(gist, memoryId);
 			const gistEdge = { source: memoryId, target: gist.id, edgeType: "ctx", weight: 1, timestamp };
 			this.addEdge(gistEdge);
@@ -568,11 +562,9 @@ export class EpisodicGraph {
 				edges.push(edge);
 			}
 
-			if (linkExisting) {
-				const sourceTokens = contentTokenSet(content);
-				for (const otherId of previousMemoryIds) {
-					const otherContent = this.memoryContent(otherId, timestamp);
-					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
+			if (candidates !== null && candidates.size > 0) {
+				const entityScores = this.#entityOverlapScores(memoryId, candidates);
+				for (const [otherId, lexicalScore] of candidates) {
 					let wroteCtxEdge = false;
 					if (lexicalScore >= minLinkScore) {
 						const edge = {
@@ -595,7 +587,7 @@ export class EpisodicGraph {
 						edges.push(ctxEdge);
 						wroteCtxEdge = true;
 					}
-					const entityScore = this.entityOverlapScore(memoryId, otherId);
+					const entityScore = entityScores.get(otherId) ?? 0;
 					if (entityScore > 0) {
 						const edge = {
 							source: memoryId,
@@ -692,73 +684,96 @@ export class EpisodicGraph {
 		return content.slice(0, 100).trim();
 	}
 
-	private knownMemoryIds(exclude: string): string[] {
-		const now = nowIso();
+	/**
+	 * Live memories other than `exclude`, in link order (gist owners first, then live Beam
+	 * rows), each mapped to its rounded lexical Jaccard score against `sourceTokens`. The
+	 * scored text is the live working row, else the live episodic row, else the first gist.
+	 * Rows stream through three queries and only scores are retained, never the corpus.
+	 */
+	#linkCandidates(exclude: string, sourceTokens: Set<string>, now: string): Map<string, number> {
+		const score = (text: string): number => Math.round(jaccard(sourceTokens, contentTokenSet(text)) * 1000) / 1000;
 		const ids = new Set<string>();
 		const live = new Set<string>();
 		const retired = new Set<string>();
+		const gistScores = new Map<string, number>();
+		const liveScores = new Map<string, number>();
 		const gistRows = this.db
-			.query("SELECT DISTINCT memory_id FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
-			.all(exclude) as { memory_id: string }[];
-		for (const row of gistRows) ids.add(row.memory_id);
-		try {
-			const workingRows = this.db
-				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM working_memory WHERE id != ?`)
-				.all(now, exclude) as MemoryLivenessRow[];
-			partitionByLiveness(workingRows, live, retired);
-		} catch {
-			// Standalone graph stores do not have Beam memory tables.
+			.query("SELECT memory_id, text FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
+			.iterate(exclude) as IterableIterator<{ memory_id: string; text: string }>;
+		for (const row of gistRows) {
+			ids.add(row.memory_id);
+			if (!gistScores.has(row.memory_id)) gistScores.set(row.memory_id, score(row.text));
 		}
-		try {
-			const episodicRows = this.db
-				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM episodic_memory WHERE id != ?`)
-				.all(now, exclude) as MemoryLivenessRow[];
-			partitionByLiveness(episodicRows, live, retired);
-		} catch {
-			// Standalone graph stores do not have Beam memory tables.
+		for (const table of ["working_memory", "episodic_memory"] as const) {
+			try {
+				// Retired rows only report liveness; their content is never materialized.
+				const rows = this.db
+					.query(
+						`SELECT id, ${LIVE_MEMORY_SQL} AS live, CASE WHEN ${LIVE_MEMORY_SQL} THEN content END AS content FROM ${table} WHERE id != ?`,
+					)
+					.iterate(now, now, exclude) as IterableIterator<MemoryLivenessRow & { content: string | null }>;
+				for (const row of rows) {
+					if (row.live !== 1) {
+						retired.add(row.id);
+						continue;
+					}
+					live.add(row.id);
+					if (!liveScores.has(row.id)) liveScores.set(row.id, score(row.content ?? ""));
+				}
+			} catch {
+				// Standalone graph stores do not have Beam memory tables.
+			}
 		}
 		for (const id of live) ids.add(id);
 		for (const id of retired) if (!live.has(id)) ids.delete(id);
-		return [...ids];
+		const candidates = new Map<string, number>();
+		for (const id of ids) candidates.set(id, liveScores.get(id) ?? gistScores.get(id) ?? 0);
+		return candidates;
 	}
 
-	private memoryContent(memoryId: string, now: string): string {
-		try {
-			const working = this.db
-				.query(`SELECT content FROM working_memory WHERE id = ? AND ${LIVE_MEMORY_SQL}`)
-				.get(memoryId, now) as {
-				content: string;
-			} | null;
-			if (working !== null) return working.content;
-		} catch {
-			// Standalone EpisodicGraph users may not have Beam tables.
-		}
-		try {
-			const episodic = this.db
-				.query(`SELECT content FROM episodic_memory WHERE id = ? AND ${LIVE_MEMORY_SQL}`)
-				.get(memoryId, now) as {
-				content: string;
-			} | null;
-			if (episodic !== null) return episodic.content;
-		} catch {
-			// Fall through to graph-local gist text.
-		}
-		const gist = this.db.query("SELECT text FROM gists WHERE memory_id = ?").get(memoryId) as {
-			text: string;
-		} | null;
-		return gist?.text ?? "";
-	}
-
-	private entityOverlapScore(sourceMemoryId: string, targetMemoryId: string): number {
+	/**
+	 * Rounded entity-overlap score of each candidate sharing an entity with `sourceMemoryId`.
+	 * Probe the source_msg_id index in bounded batches so retired and unrelated facts
+	 * never cross into JS. Grouping by memory keeps just one candidate's entities at a time.
+	 */
+	#entityOverlapScores(sourceMemoryId: string, candidates: ReadonlyMap<string, number>): Map<string, number> {
+		const scores = new Map<string, number>();
 		const leftRows = this.db
 			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
 			.all(sourceMemoryId) as FactRow[];
-		const rightRows = this.db
-			.query("SELECT subject, object FROM facts WHERE source_msg_id = ?")
-			.all(targetMemoryId) as FactRow[];
 		const left = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
-		const right = lowerSet(rightRows.flatMap(row => [row.subject, row.object]));
-		return Math.round(overlapScore(left, right) * 1000) / 1000;
+		if (left.size === 0) return scores;
+		let groupId: string | null = null;
+		const group: string[] = [];
+		const flush = (): void => {
+			if (groupId === null) return;
+			const entityScore = Math.round(overlapScore(left, lowerSet(group)) * 1000) / 1000;
+			if (entityScore > 0) scores.set(groupId, entityScore);
+		};
+		const ids: string[] = [];
+		let remaining = candidates.size;
+		for (const id of candidates.keys()) {
+			ids.push(id);
+			if (--remaining > 0 && ids.length < FACT_LOOKUP_BATCH_SIZE) continue;
+			const placeholders = "?,".repeat(ids.length - 1) + "?";
+			const rows = this.db
+				.query<{ source_msg_id: string; subject: string; object: string }, string[]>(
+					`SELECT source_msg_id, subject, object FROM facts
+					 WHERE source_msg_id IN (${placeholders}) ORDER BY source_msg_id`,
+				)
+				.iterate(...ids);
+			for (const row of rows) {
+				if (row.source_msg_id !== groupId) {
+					flush();
+					groupId = row.source_msg_id;
+					group.length = 0;
+				}
+				group.push(row.subject, row.object);
+			}
+			ids.length = 0;
+		}
+		flush();
+		return scores;
 	}
 
 	private memoryFeatures(memoryId: string): Set<string> {

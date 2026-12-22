@@ -70,6 +70,7 @@ test("committed intake uses the real native runner and only original tickets wri
 		}
 	}
 	expect(recorded.posts()).toBe(1); expect(recorded.payloads[0]!.title).toBe("Original ticket"); expect(recorded.payloads[0]!.body).toContain("Exact body\n\n**kept**"); expect(recorded.payloads[0]!.body).toContain("> NeoDeck on behalf of PsychedelicShayna");
+	expect(recorded.payloads[0]!.labels).toEqual(["needs triage"]);
 });
 
 test("preview uses the installed graph without cards, receipts, provider access or consumed keys", async () => {

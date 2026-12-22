@@ -316,7 +316,7 @@ interface ServiceFixture {
 
 function serviceFixture(ensureLive: (id: string) => Promise<AgentSession>): ServiceFixture {
 	const registry = new AgentRegistry();
-	const owner = { sessionName: "owner", sessionManager: { getCwd: () => "/tmp" } } as unknown as AgentSession;
+	const owner = { sessionName: "owner", sessionManager: SessionManager.inMemory("/tmp") } as AgentSession;
 	const root = registry.register({ id: "owner", displayName: "owner", kind: "main", session: owner });
 	const sub = registry.register({
 		id: "owner/sub",

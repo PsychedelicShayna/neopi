@@ -32,6 +32,11 @@ export type CapturedHttpErrorResponse = {
  */
 const SENSITIVE_HEADER_PATTERN = /key|token|secret|auth|credential|cookie/i;
 
+/** Fail closed when an adapter would inherit an untrusted credential-bearing header. */
+export function hasSensitiveHttpHeaders(headers: Record<string, string> | undefined): boolean {
+	return headers !== undefined && Object.keys(headers).some(name => SENSITIVE_HEADER_PATTERN.test(name));
+}
+
 /**
  * Build the JSON persisted for a rejected request. Request fields stay at the
  * top level (so existing dump parsers still read `body`); the provider's error
@@ -85,7 +90,7 @@ export async function appendRawHttpRequestDumpFor400(
 	dump: RawHttpRequestDump | undefined,
 ): Promise<string> {
 	// Never persist dumps under the test runner: providers exercise the 400 path
-	if (!dump || isBunTestRuntime() || !shouldDumpRejectedRequest(error)) {
+	if (!dump || logger.diagnosticsSuppressed() || isBunTestRuntime() || !shouldDumpRejectedRequest(error)) {
 		return message;
 	}
 

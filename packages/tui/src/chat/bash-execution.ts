@@ -132,6 +132,7 @@ export class BashExecutionComponent extends Container {
 			showHiddenMarker: false,
 			showExpandHint: false,
 			styleLine: line => this.#styleDisplayLine(line),
+			balancedPlainStyle: true,
 		});
 
 		// Command header

@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Api, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { AuthGatewayClientTable, createAuthGatewayRouter, hashAuthGatewayToken } from "@oh-my-pi/pi-ai/auth-gateway";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
+	createGatewayModelRefresher,
 	createSerializedRebuilder,
 	gatewayRoutableModels,
 	gatewayRoutableProviders,
@@ -163,7 +165,8 @@ describe("resolveGatewayModel", () => {
 			gatewayRoutableProviders(storage, settings),
 		);
 		const base = index.models.find(model => model.provider === "openrouter" && !model.id.includes(":"));
-		const anthropic = index.models.find(model => model.provider === "anthropic");
+		// A priced, sized base, so "not inherited" is observable (the first-listed row may be free).
+		const anthropic = index.models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
 		if (!base || !anthropic) throw new Error("expected bundled openrouter and anthropic models");
 
 		// Previously "Unknown model: openrouter/<id>:floor" — the suffix must survive to the wire id.
@@ -171,9 +174,16 @@ describe("resolveGatewayModel", () => {
 		expect(floor?.provider).toBe("openrouter");
 		expect(floor?.id).toBe(`${base.id}:floor`);
 		expect(floor?.api).toBe(base.api);
-		// Route suffixes are an OpenRouter concept; other providers stay exact-match.
-		expect(resolveGatewayModel(`anthropic/${anthropic.id}:floor`, index)).toBeUndefined();
-		expect(resolveGatewayModel("openrouter/no-such-vendor/no-such-model:floor", index)).toBeUndefined();
+		// A routing suffix on another provider is no variant: it passes through verbatim as an
+		// unlisted model, never a clone of the listed base's metadata.
+		const anthropicFloor = resolveGatewayModel(`anthropic/${anthropic.id}:floor`, index);
+		expect(anthropicFloor?.provider).toBe("anthropic");
+		expect(anthropicFloor?.id).toBe(`${anthropic.id}:floor`);
+		expect(anthropicFloor?.cost).not.toEqual(anthropic.cost);
+		expect(anthropicFloor?.contextWindow).not.toBe(anthropic.contextWindow);
+		const unknownFloor = resolveGatewayModel("openrouter/no-such-vendor/no-such-model:floor", index);
+		expect(unknownFloor?.provider).toBe("openrouter");
+		expect(unknownFloor?.id).toBe("no-such-vendor/no-such-model:floor");
 	});
 
 	/** A served chat model, built through the catalog rules like discovery output. */
@@ -234,6 +244,202 @@ describe("resolveGatewayModel", () => {
 	});
 });
 
+describe("resolveGatewayModel pass-through", () => {
+	/** The gateway's served catalog over bundled rows, for the credentialed providers. */
+	async function servedIndex(credentialed: string[], disabled: string[] = []) {
+		const storage = await createAuthStorage();
+		for (const provider of credentialed) {
+			await storage.credentials.set(provider, { type: "api_key", key: `sk-test-${provider}` });
+		}
+		const settings = Settings.isolated({ disabledProviders: disabled });
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		const index = indexModelsByRequestId(
+			gatewayRoutableModels(registry),
+			gatewayRoutableProviders(storage, settings),
+		);
+		return { storage, index };
+	}
+
+	/** A scoped client's real grant check, as `scopeRouteOptions` hands it to the resolver. */
+	function grants(storage: AuthStorage, models: string[]): (model: Model<Api>) => boolean {
+		const token = `client-${models.join(",")}`;
+		const table = new AuthGatewayClientTable(storage.sessions, []);
+		table.set([{ name: "ci", tokenSha256: hashAuthGatewayToken(token), models }]);
+		const client = table.authenticate(token);
+		if (!client) throw new Error("expected the client to authenticate");
+		return model => client.allows(model);
+	}
+
+	test("an unlisted judge slug of a served provider resolves on that provider's Decisions transport", async () => {
+		const { index } = await servedIndex(["openrouter"]);
+		expect(index.qualified.has("openrouter/typesafe/jev-9.9")).toBe(false);
+
+		const model = resolveGatewayModel("openrouter/typesafe/jev-9.9", index);
+		expect(model).toMatchObject({ provider: "openrouter", id: "typesafe/jev-9.9", api: "openrouter-decisions" });
+		expect(modelKind(model!)).toBe("judge");
+		const decisions = index.models.find(row => row.api === "openrouter-decisions");
+		expect(model?.baseUrl).toBe(decisions?.baseUrl);
+	});
+
+	test("an unlisted chat slug keeps exactly the price and limits the catalog infers, never a sibling's", async () => {
+		const { index } = await servedIndex(["anthropic"]);
+		const model = resolveGatewayModel("anthropic/claude-unreleased-9", index);
+		expect(model).toMatchObject({ provider: "anthropic", id: "claude-unreleased-9", api: "anthropic-messages" });
+		expect(model?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(model?.contextWindow).toBeNull();
+	});
+
+	test("a listed model is never shadowed by pass-through", async () => {
+		const { index } = await servedIndex(["openrouter"]);
+		const listed = index.models.find(row => row.provider === "openrouter" && row.api === "openrouter-decisions");
+		if (!listed) throw new Error("expected a bundled OpenRouter decision model");
+		expect(resolveGatewayModel(`openrouter/${listed.id}`, index)).toBe(listed);
+	});
+
+	test("refuses a provider without credentials, a disabled provider, and bare unlisted ids", async () => {
+		const { index } = await servedIndex(["anthropic", "openrouter"], ["openrouter"]);
+		expect(resolveGatewayModel("openai/gpt-unreleased-9", index)).toBeUndefined();
+		expect(resolveGatewayModel("openrouter/typesafe/jev-9.9", index)).toBeUndefined();
+		expect(resolveGatewayModel("claude-unreleased-9", index)).toBeUndefined();
+		expect(resolveGatewayModel("anthropic/", index)).toBeUndefined();
+		expect(resolveGatewayModel("/claude-unreleased-9", index)).toBeUndefined();
+	});
+
+	test("a scoped client needs an exact or provider-wide grant covering the unlisted slug", async () => {
+		const { storage, index } = await servedIndex(["anthropic", "openrouter"]);
+		const slug = "openrouter/typesafe/jev-9.9";
+		expect(resolveGatewayModel(slug, index, { accepts: grants(storage, ["openrouter/*"]) })?.id).toBe(
+			"typesafe/jev-9.9",
+		);
+		expect(resolveGatewayModel(slug, index, { accepts: grants(storage, [slug]) })?.id).toBe("typesafe/jev-9.9");
+		expect(
+			resolveGatewayModel(slug, index, { accepts: grants(storage, ["openrouter/typesafe/jev-1.14"]) }),
+		).toBeUndefined();
+		expect(resolveGatewayModel(slug, index, { accepts: grants(storage, ["anthropic/*"]) })).toBeUndefined();
+	});
+
+	test("discovered judge and image models of any provider are served and resolve with their kind", async () => {
+		const storage = await createAuthStorage();
+		const registry = new ModelRegistry(storage, undefined, {
+			ignoreLocalModelConfig: true,
+			settings: Settings.isolated({}),
+		});
+		const row = { reasoning: false, input: ["text"] as ("text" | "image")[], contextWindow: 32_000, maxTokens: 0 };
+		const cost = { input: 0.1, output: 0, cacheRead: 0, cacheWrite: 0 };
+		registry.registerProvider("acme", {
+			baseUrl: "https://acme.example/v1",
+			api: "openai-completions",
+			apiKey: "test-key",
+			models: [
+				{ id: "acme-judge-2", name: "Acme Judge", api: "openrouter-decisions", kind: "judge", cost, ...row },
+				{ id: "acme-image-2", name: "Acme Image", api: "openai-images", kind: "image", cost, ...row },
+			],
+		});
+		const index = indexModelsByRequestId(gatewayRoutableModels(registry), new Set(["acme"]));
+
+		expect(modelKind(resolveGatewayModel("acme/acme-judge-2", index)!)).toBe("judge");
+		expect(modelKind(resolveGatewayModel("acme-image-2", index)!)).toBe("image");
+		expect([...index.qualified.keys()]).toEqual(expect.arrayContaining(["acme/acme-judge-2", "acme/acme-image-2"]));
+	});
+});
+
+describe("Decisions through pass-through", () => {
+	const REQUEST = {
+		state: "Help! My payouts have been failing for 3 days.",
+		questions: { urgent: { type: "noul", instructions: { question: "Does this convey urgency?" } } },
+	};
+	const UPSTREAM_ANSWER = {
+		model: "typesafe/jev-9.9",
+		answers: { urgent: { type: "noul", noul: 0.92 } },
+		usage: { input_tokens: 300, output_tokens: 20 },
+	};
+
+	test("a judgment on /alpha/decisions for an unlisted Jev slug reaches OpenRouter's Decisions API", async () => {
+		const storage = await createAuthStorage();
+		await storage.credentials.set("openrouter", { type: "api_key", key: "or-secret" });
+		const settings = Settings.isolated({});
+		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+		const index = indexModelsByRequestId(
+			gatewayRoutableModels(registry),
+			gatewayRoutableProviders(storage, settings),
+		);
+		const upstream: { url: string; body: unknown }[] = [];
+		const router = createAuthGatewayRouter({
+			storage,
+			resolveModel: (id, options) => resolveGatewayModel(id, index, options),
+			fetch: async (input, init) => {
+				upstream.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+				return Response.json(UPSTREAM_ANSWER);
+			},
+		});
+		try {
+			const response = await router.route(
+				new Request("http://gateway.test/alpha/decisions", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ model: "openrouter/typesafe/jev-9.9", ...REQUEST }),
+				}),
+				"test",
+			);
+			expect(response.status).toBe(200);
+			expect(upstream).toHaveLength(1);
+			expect(upstream[0].url).toBe("https://openrouter.ai/api/alpha/decisions");
+			expect(upstream[0].body).toMatchObject({ model: "typesafe/jev-9.9", questions: REQUEST.questions });
+		} finally {
+			router.close();
+		}
+	});
+});
+
+describe("createGatewayModelRefresher", () => {
+	const served = (provider: string, id: string): Model<Api> =>
+		buildModel({
+			id,
+			name: id,
+			api: "openai-completions",
+			provider,
+			baseUrl: "https://example.test",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: null,
+			maxTokens: null,
+		});
+	const catalog = () => ({
+		models: [served("alpha", "a1"), served("alpha", "a2"), served("beta", "b1")],
+		providers: new Set(["alpha", "beta"]),
+	});
+
+	test("concurrent refreshes of one provider share a single forced rebuild", async () => {
+		const calls: (string | undefined)[] = [];
+		const gate = Promise.withResolvers<void>();
+		const refresh = createGatewayModelRefresher(async (_force, provider) => {
+			calls.push(provider);
+			await gate.promise;
+		}, catalog);
+
+		const first = refresh("alpha");
+		const second = refresh("alpha");
+		expect(second).toBe(first);
+		gate.resolve();
+		expect(await first).toEqual({ scope: "provider", provider: "alpha", models: 2 });
+		expect(calls).toEqual(["alpha"]);
+
+		// Once settled, a later call runs its own pass.
+		expect(await refresh()).toEqual({ scope: "all", models: 3 });
+		expect(calls).toEqual(["alpha", undefined]);
+	});
+
+	test("an unserved provider answers nothing without running discovery", async () => {
+		const calls: (string | undefined)[] = [];
+		const refresh = createGatewayModelRefresher(async (_force, provider) => {
+			calls.push(provider);
+		}, catalog);
+		expect(await refresh("gamma")).toBeUndefined();
+		expect(calls).toEqual([]);
+	});
+});
+
 describe("createSerializedRebuilder", () => {
 	// Deferred `run` gate so tests drive completion without wall-clock timers.
 	function makeRun() {
@@ -284,5 +490,53 @@ describe("createSerializedRebuilder", () => {
 		gates[0].resolve();
 		await first;
 		expect(calls).toEqual([false]); // no redundant follow-up
+	});
+});
+
+describe("createSerializedRebuilder per-provider passes", () => {
+	function recorder() {
+		const calls: { force: boolean; providers?: string[] }[] = [];
+		const gates: PromiseWithResolvers<void>[] = [];
+		const run = (force: boolean, providers?: ReadonlySet<string>): Promise<void> => {
+			calls.push(providers ? { force, providers: [...providers].sort() } : { force });
+			const gate = Promise.withResolvers<void>();
+			gates.push(gate);
+			return gate.promise;
+		};
+		return { calls, gates, run };
+	}
+	async function flush(): Promise<void> {
+		for (let i = 0; i < 8; i++) await Promise.resolve();
+	}
+
+	test("providers requested mid-flight run together in one forced follow-up pass", async () => {
+		const { calls, gates, run } = recorder();
+		const rebuild = createSerializedRebuilder(run);
+
+		const first = rebuild(false);
+		void rebuild(true, "beta");
+		void rebuild(true, "alpha");
+		void rebuild(true, "beta");
+		gates[0].resolve();
+		await flush();
+		expect(calls).toEqual([{ force: false }, { force: true, providers: ["alpha", "beta"] }]);
+		gates[1].resolve();
+		await first;
+		expect(calls).toHaveLength(2);
+	});
+
+	test("a forced full pass requested mid-flight replaces queued provider passes", async () => {
+		const { calls, gates, run } = recorder();
+		const rebuild = createSerializedRebuilder(run);
+
+		const first = rebuild(true, "alpha");
+		void rebuild(true, "beta");
+		void rebuild(true);
+		gates[0].resolve();
+		await flush();
+		expect(calls).toEqual([{ force: true, providers: ["alpha"] }, { force: true }]);
+		gates[1].resolve();
+		await first;
+		expect(calls).toHaveLength(2);
 	});
 });

@@ -1,3 +1,5 @@
+import type { AuthStorage } from "../auth-storage";
+import { getProviderDefinition } from "../registry";
 import { providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
@@ -11,12 +13,18 @@ import type {
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
 import type { SessionAffinity } from "./affinity";
-import { credentialBlockScopesForRequest, providerTypeKey } from "./blocks";
+import {
+	ACCOUNT_POLICY_BLOCK_SCOPE,
+	AUTH_BLOCK_SCOPE,
+	credentialBlockScopesForRequest,
+	isModelAccountPolicyBlockScope,
+	providerTypeKey,
+} from "./blocks";
 import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
-import type { OAuthRefresher } from "./refresh";
+import { mergeRefreshedCredential, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
 import type {
 	CheckCredentialsOptions,
@@ -62,7 +70,7 @@ export class CredentialHealth implements HealthApi {
 	 * credential lacks any usable bearer bytes (e.g. an API-key row with an
 	 * empty key, or an OAuth row that never had an `access` token written).
 	 */
-	#buildCompletionProbeCredential(credential: UsageCredential): CompletionProbeCredential | null {
+	#buildCompletionProbeCredential(credential: UsageCredential, apiKey?: string): CompletionProbeCredential | null {
 		if (credential.type === "api_key") {
 			return credential.apiKey ? { type: "api_key", apiKey: credential.apiKey } : null;
 		}
@@ -70,6 +78,7 @@ export class CredentialHealth implements HealthApi {
 		return {
 			type: "oauth",
 			accessToken: credential.accessToken,
+			...(apiKey !== undefined ? { apiKey } : {}),
 			refreshToken: credential.refreshToken,
 			expiresAt: credential.expiresAt,
 			accountId: credential.accountId,
@@ -129,7 +138,7 @@ export class CredentialHealth implements HealthApi {
 		const planGate = strategy?.planGate?.(rankingContext);
 		const planEligibilityByCredential = new Map<number, boolean | undefined>();
 		const blockScope = strategy?.blockScope?.(rankingContext);
-		const blockScopes = credentialBlockScopesForRequest(provider, strategy, rankingContext, blockScope);
+		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const reserveFraction = Number.isFinite(options.reserveFraction)
 			? Math.max(0, Math.min(1, options.reserveFraction))
 			: this.#deps.policies.defaultReservePct / 100;
@@ -304,10 +313,8 @@ export class CredentialHealth implements HealthApi {
 			const cred = row.credential;
 			let initialRequest: UsageRequestDescriptor;
 			if (cred.type === "api_key") {
-				// Stored keys may be references (env var name, "!command") — probe
-				// with the resolved secret, not the reference string, so both the
-				// usage probe and the completion probe exercise the real bytes.
-				const apiKey = await this.#deps.overrides.resolve(cred.key);
+				// Only unbound stored keys can be local env or command references.
+				const apiKey = await this.#deps.overrides.resolveStored(cred);
 				if (!apiKey) {
 					base.reason = "api key reference could not be resolved";
 					results.push(base);
@@ -326,6 +333,8 @@ export class CredentialHealth implements HealthApi {
 				signal: probeSignal,
 			};
 			let refreshError: string | undefined;
+			// The stored OAuth row, refreshed below when expired: a provider `getApiKey` hook builds the probe key from it.
+			let oauthCredential = cred.type === "oauth" ? cred : undefined;
 
 			// Refresh expired OAuth before probing — without this an expired access
 			// token reports as `false` when the credential is actually healthy
@@ -349,6 +358,7 @@ export class CredentialHealth implements HealthApi {
 							probeSignal,
 						);
 						const refreshedCredential = mergeRefreshedUsageCredential(initialRequest.credential, refreshed);
+						oauthCredential = mergeRefreshedCredential(cred, refreshed);
 						this.#deps.usage.persistRefreshedCredential(
 							row.provider as Provider,
 							initialRequest.credential,
@@ -403,30 +413,29 @@ export class CredentialHealth implements HealthApi {
 			}
 
 			if (completionProbe) {
-				const probeCred = this.#buildCompletionProbeCredential(params.credential);
-				if (!probeCred) {
+				const completionTimeoutSignal = AbortSignal.timeout(completionTimeoutMs);
+				const completionSignal = options?.signal
+					? AbortSignal.any([options.signal, completionTimeoutSignal])
+					: completionTimeoutSignal;
+				try {
+					// A provider `getApiKey` hook may reject an incomplete row; that surfaces as a failed probe.
+					const probeCred = this.#buildCompletionProbeCredential(
+						params.credential,
+						oauthCredential && getProviderDefinition(row.provider)?.getApiKey?.(oauthCredential),
+					);
+					base.completion = probeCred
+						? await completionProbe({
+								provider: row.provider as Provider,
+								credentialId: row.id,
+								credential: probeCred,
+								signal: completionSignal,
+							})
+						: { ok: null, reason: `no bearer bytes available for ${row.credential.type} credential` };
+				} catch (error) {
 					base.completion = {
-						ok: null,
-						reason: `no bearer bytes available for ${row.credential.type} credential`,
+						ok: false,
+						reason: error instanceof Error ? error.message : String(error),
 					};
-				} else {
-					const completionTimeoutSignal = AbortSignal.timeout(completionTimeoutMs);
-					const completionSignal = options?.signal
-						? AbortSignal.any([options.signal, completionTimeoutSignal])
-						: completionTimeoutSignal;
-					try {
-						base.completion = await completionProbe({
-							provider: row.provider as Provider,
-							credentialId: row.id,
-							credential: probeCred,
-							signal: completionSignal,
-						});
-					} catch (error) {
-						base.completion = {
-							ok: false,
-							reason: error instanceof Error ? error.message : String(error),
-						};
-					}
 				}
 			}
 
@@ -435,4 +444,114 @@ export class CredentialHealth implements HealthApi {
 
 		return results;
 	}
+}
+
+/** A passive, secret-free view of the rows and persisted blocks currently known to this host. */
+export async function readStoredCredentialHealth(
+	storage: AuthStorage,
+	excludeProviders: ReadonlySet<string> | undefined,
+	signal: AbortSignal,
+) {
+	const disabled = await storage.credentials.listDisabled(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
+	const pausedRows = await storage.credentials.listPaused?.(undefined, signal).catch(error => {
+		if (signal.aborted) throw error;
+		return null;
+	});
+	const stored = storage.credentials.list();
+	const pausedIds = new Set(pausedRows?.map(row => row.id));
+	const now = Date.now();
+	const blocks = new Map<
+		number,
+		{
+			scope: "account" | "model" | "scoped";
+			reason: "auth" | "account_policy" | "model_policy" | "quota";
+			until: number;
+			updatedAt: number | null;
+		}[]
+	>();
+	for (const block of storage.blocks.list(stored.map(row => row.id))) {
+		if (!Number.isFinite(block.blockedUntilMs) || block.blockedUntilMs <= now) continue;
+		const reason =
+			block.blockScope === AUTH_BLOCK_SCOPE
+				? ("auth" as const)
+				: block.blockScope === ACCOUNT_POLICY_BLOCK_SCOPE
+					? ("account_policy" as const)
+					: isModelAccountPolicyBlockScope(block.blockScope)
+						? ("model_policy" as const)
+						: ("quota" as const);
+		const entry = {
+			scope:
+				reason === "model_policy"
+					? ("model" as const)
+					: reason === "quota" && block.blockScope
+						? ("scoped" as const)
+						: ("account" as const),
+			reason,
+			until: block.blockedUntilMs,
+			updatedAt: block.updatedAtMs ?? null,
+		};
+		const existing = blocks.get(block.credentialId);
+		if (existing) existing.push(entry);
+		else blocks.set(block.credentialId, [entry]);
+	}
+	const activeIds = new Set(stored.map(row => row.id));
+	const accounts = stored.map(row => {
+		const expiresAt =
+			row.credential.type === "oauth" && Number.isFinite(row.credential.expires) ? row.credential.expires : null;
+		const blocked = blocks.get(row.id) ?? [];
+		const disabled = row.disabledCause !== null;
+		const paused =
+			pausedIds.has(row.id) ||
+			excludeProviders?.has(row.provider) ||
+			providerPauseReason(row.provider) !== undefined;
+		return {
+			id: row.id,
+			provider: row.provider,
+			type: row.credential.type,
+			expiresAt,
+			disabledAt: null as number | null,
+			disabled,
+			paused: !!paused,
+			expired: expiresAt !== null && expiresAt <= now,
+			blocks: blocked,
+		};
+	});
+	for (const row of pausedRows ?? []) {
+		if (activeIds.has(row.id)) continue;
+		activeIds.add(row.id);
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: row.expiresAt,
+			disabledAt: null,
+			disabled: false,
+			paused: true,
+			expired: row.expiresAt !== null && row.expiresAt <= now,
+			blocks: [],
+		});
+	}
+	for (const row of disabled ?? []) {
+		if (activeIds.has(row.id)) continue;
+		accounts.push({
+			id: row.id,
+			provider: row.provider,
+			type: row.type,
+			expiresAt: null,
+			disabledAt: row.disabledAtMs ?? null,
+			disabled: true,
+			paused: false,
+			expired: false,
+			blocks: [],
+		});
+	}
+	return {
+		at: now,
+		accounts,
+		disabledRows: disabled === null ? "unavailable" : "reported",
+		pausedRows: pausedRows == null ? "unavailable" : "reported",
+	};
 }

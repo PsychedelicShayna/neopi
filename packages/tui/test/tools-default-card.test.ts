@@ -3,6 +3,7 @@ import { getThemeByName } from "../src/theme";
 import type { DefaultToolRenderInput } from "../src/tools/default-renderer";
 import { describeDefaultToolExecution, formatDefaultToolExecution } from "../src/tools/default-renderer";
 import type { RenderResultOptions } from "../src/tools/renderer";
+import { toolRenderers } from "../src/tools";
 
 /** A generic (MCP/custom/extension) tool call that fell through to the fallback card. */
 function mcpResult(output: string, expanded: boolean, json = false): DefaultToolRenderInput {
@@ -15,6 +16,51 @@ function mcpResult(output: string, expanded: boolean, json = false): DefaultTool
 }
 
 describe("generic fallback card", () => {
+	it("keeps ctl stdout structured alongside diagnostics and status", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("theme unavailable");
+		const renderer = toolRenderers.ctl!;
+		const options = { expanded: true, isPartial: false, json: true };
+		const value = { model: "probe" };
+		const result = {
+			content: [JSON.stringify(value), "diagnostic", "ctl: completed"].map(text => ({ type: "text", text })),
+			details: { status: "completed", exitCode: 0 },
+		};
+		const native = renderer.describeResult?.(result, options, { op: "state" });
+		expect(native?.body).toMatchObject([
+			{ k: "json", p: { value } },
+			{ k: "ansi", p: { text: "diagnostic\nctl: completed" } },
+		]);
+		const card = renderer.renderResult(result, options, theme, { op: "state" });
+		const output = Bun.stripANSI(card?.render(100).join("\n") ?? "");
+		expect(output).toContain("probe");
+		expect(output).not.toContain(JSON.stringify(value));
+		expect(output).toContain("diagnostic");
+		expect(output).toContain("ctl: completed");
+	});
+
+	it("keeps stderr-only ctl failures in diagnostics even when the message looks like JSON", async () => {
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("theme unavailable");
+		const renderer = toolRenderers.ctl!;
+		const options = { expanded: true, isPartial: false, json: true };
+		const message = '{"error":"no_caller"}';
+		const result = {
+			isError: true,
+			content: [message, "ctl: failed"].map(text => ({ type: "text", text })),
+			details: { status: "failed", exitCode: 1, diagnosticsOnly: true },
+		};
+		const body = renderer.describeResult?.(result, options, { op: "state" })?.body;
+		expect(body?.at(-1)).toMatchObject({ k: "ansi", p: { text: `${message}\nctl: failed` } });
+		const card = renderer.renderResult(result, options, theme, { op: "state" });
+		expect(
+			card
+				?.render(100)
+				.slice(-2)
+				.map(line => Bun.stripANSI(line).trimEnd()),
+		).toEqual([message, "ctl: failed"]);
+	});
+
 	it("expands past 12 lines — Ctrl+O reveals the whole output", async () => {
 		const theme = await getThemeByName("dark");
 		if (!theme) throw new Error("theme unavailable");

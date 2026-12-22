@@ -3,7 +3,7 @@ import { Settings } from "../../src/config/settings";
 import { DEFAULT_LIVE_MODEL } from "../../src/live/protocol";
 import { cfgLiveModel } from "../../src/live/settings";
 import type { InteractiveModeContext } from "../../src/modes/types";
-import { executeBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
+import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../src/slash-commands/builtin-registry";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -12,14 +12,16 @@ function harness() {
 	const showStatus = vi.fn();
 	const showError = vi.fn();
 	const handleLiveCommand = vi.fn(async () => {});
+	const showPersonaConfigure = vi.fn();
 	const ctx = {
 		settings,
 		editor: { setText: vi.fn() },
 		showStatus,
 		showError,
 		handleLiveCommand,
+		showPersonaConfigure,
 	} as unknown as InteractiveModeContext;
-	return { runtime: { ctx }, settings, showStatus, showError, handleLiveCommand };
+	return { runtime: { ctx }, settings, showStatus, showError, handleLiveCommand, showPersonaConfigure };
 }
 
 describe("/live model", () => {
@@ -53,7 +55,28 @@ describe("/live model", () => {
 		await executeBuiltinSlashCommand("/live", h.runtime);
 		expect(h.handleLiveCommand).toHaveBeenCalledTimes(1);
 		await executeBuiltinSlashCommand("/live invalid", h.runtime);
-		expect(h.showError).toHaveBeenCalledWith("Usage: /live [model [slug]]");
+		expect(h.showError).toHaveBeenCalledWith("Usage: /live [model [slug]|configure]");
 		expect(h.handleLiveCommand).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("/live configure", () => {
+	it("opens the live persona editor without starting a call", async () => {
+		const h = harness();
+		expect(await executeBuiltinSlashCommand("/live configure", h.runtime)).toBe(true);
+		expect(h.showPersonaConfigure).toHaveBeenCalledWith("live");
+		expect(h.handleLiveCommand).not.toHaveBeenCalled();
+	});
+
+	it("rejects extra words instead of opening the editor", async () => {
+		const h = harness();
+		await executeBuiltinSlashCommand("/live configure now", h.runtime);
+		expect(h.showError).toHaveBeenCalledWith("Usage: /live [model [slug]|configure]");
+		expect(h.showPersonaConfigure).not.toHaveBeenCalled();
+	});
+
+	it("replaces the removed live persona entry points", () => {
+		expect(lookupBuiltinSlashCommand("live-persona")).toBeUndefined();
+		expect(lookupBuiltinSlashCommand("live")?.subcommands?.map(sub => sub.name)).toContain("configure");
 	});
 });

@@ -10,6 +10,7 @@ import {
 import type { AgentSession } from "../../session/agent-session";
 import { resolveEffectiveContextWindow } from "../../session/model-compaction-threshold";
 import { createModelBrowserSource } from "../model-browser-source";
+import { sessionModelAvailability } from "../../config/model-availability";
 
 export interface RpcModelSelectorFacts {
 	intelligence: number | null;
@@ -111,7 +112,13 @@ export function queryModelSelector(
 
 export async function getRpcModelSelector(session: AgentSession, query: string): Promise<RpcModelSelectorResult> {
 	await session.modelRegistry.awaitBackgroundRefresh();
-	const source = createModelBrowserSource(session.settings, model => session.effectiveServiceTier(model));
+	const source = createModelBrowserSource(
+		session.settings,
+		model => session.effectiveServiceTier(model),
+		undefined,
+		undefined,
+		sessionModelAvailability(session),
+	);
 	source.effectiveContextWindowFor = model => resolveEffectiveContextWindow(session, model);
 	return queryModelSelector(
 		source,

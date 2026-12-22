@@ -1,6 +1,8 @@
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import { clearSubmittedText } from "./helpers/draft";
-import { Spacer } from "@oh-my-pi/pi-tui";
+import { type AutocompleteItem, Spacer } from "@oh-my-pi/pi-tui";
 import { APP_NAME, formatAge, getAgentDir } from "@oh-my-pi/pi-utils";
+import { getLocale } from "@oh-my-pi/pi-utils/i18n";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { discoverChains } from "../chains/config";
 import { discoverMixtures } from "../moa/config";
@@ -9,6 +11,7 @@ import { formatMixtureReset, formatMixtureStatus } from "../moa/status";
 import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
+import { entryProvenance } from "../config/entry-provenance";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
 import { shareSession } from "../export/share";
@@ -16,16 +19,24 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../modes/types";
 import { sanitizeDisplayLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
 import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "@oh-my-pi/pi-tui/overlays/copy-targets";
-import { restartBrowserForModeChange } from "../tools/browser";
+import { applyBrowserModeChange } from "../tools/browser";
 import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import { openPath } from "../utils/open";
 import { copyToClipboard } from "../utils/clipboard";
+import {
+	argumentValues,
+	buildDirectoryArgumentCompletions,
+	completeArguments,
+	completeCurrentArgument,
+} from "./builtin-completions";
 import { refreshStatusLine } from "./builtin-modes";
 import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
+import { launchMixtureWebEditor } from "./helpers/moa-web";
 import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
 import { formatDumpArchiveReport } from "../session/session-dump-format";
-import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import type { SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import type { AgentSession } from "../session/agent-session";
+import type { LiveAdvisor } from "../session/session-advisors";
 
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
@@ -36,7 +47,72 @@ function advisorEnabledMessage(session: AgentSession): string {
 		.getAdvisorStatusOverview()
 		.advisors.filter(advisor => advisor.status === "running")
 		.map(advisor => sanitizeDisplayLine(advisor.name));
-	return names.length > 0 ? `Advisor enabled: ${names.join(", ")}.` : "Advisor enabled; no advisors running.";
+	return names.length > 0
+		? t("commands.collaboration.advisorsEnabled", { names: names.join(", ") })
+		: t("commands.collaboration.advisorsNoneRunning");
+}
+
+const ADVISOR_ARGS = "[on|off|status|restart [slug|name]|dump [raw]|configure]";
+function advisorUsage() {
+	return t("commands.collaboration.advisorUsage", { arguments: ADVISOR_ARGS });
+}
+
+function resolveAdvisorTarget(advisors: readonly LiveAdvisor[], target: string): LiveAdvisor | "ambiguous" | undefined {
+	let match: LiveAdvisor | undefined;
+	for (const advisor of advisors) {
+		if (advisor.slug.toLowerCase() !== target && advisor.name.toLowerCase() !== target) continue;
+		if (match) return "ambiguous";
+		match = advisor;
+	}
+	return match;
+}
+
+function restartAdvisor(session: AgentSession, target: string): { message: string; restarted: boolean } {
+	const advisors = session.liveAdvisors();
+	if (advisors.length === 0) return { message: t("commands.collaboration.noAdvisorsToRestart"), restarted: false };
+	if (!target && advisors.length > 1) {
+		return { message: t("commands.collaboration.specifyAdvisor"), restarted: false };
+	}
+	const advisor = target ? resolveAdvisorTarget(advisors, target.toLowerCase()) : advisors[0];
+	if (advisor === "ambiguous") {
+		return {
+			message: t("commands.collaboration.ambiguousAdvisor"),
+			restarted: false,
+		};
+	}
+	if (!advisor) return { message: t("commands.collaboration.advisorNotFound"), restarted: false };
+	const name = sanitizeDisplayLine(advisor.name);
+	return session.restartAdvisor(advisor.slug)
+		? { message: t("commands.collaboration.advisorRestarted", { name }), restarted: true }
+		: { message: t("commands.collaboration.advisorRestartFailed", { name }), restarted: false };
+}
+
+function advisorRestartCompletions(prefix: string, session: AgentSession | undefined): AutocompleteItem[] | null {
+	if (!session) return null;
+	const advisors = session.liveAdvisors();
+	const query = prefix.trimStart().toLowerCase();
+	const items: AutocompleteItem[] = [];
+	for (const advisor of advisors) {
+		const slug = advisor.slug.toLowerCase();
+		const name = advisor.name.toLowerCase();
+		if (!slug.startsWith(query) && !name.startsWith(query)) continue;
+		// Prefer the slug unless it would collide with another advisor's display name.
+		const target =
+			slug && resolveAdvisorTarget(advisors, slug) === advisor
+				? advisor.slug
+				: name && resolveAdvisorTarget(advisors, name) === advisor
+					? advisor.name
+					: undefined;
+		if (!target) continue;
+		items.push({
+			value: `${target} `,
+			label: sanitizeDisplayLine(target),
+			description: target !== advisor.name ? sanitizeDisplayLine(advisor.name) : undefined,
+			submitsCommand: true,
+			preserveInputOnSubmit: true,
+		});
+	}
+	return items.length > 0 ? items : null;
 }
 
 /** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
@@ -47,82 +123,157 @@ function collabLinkHint(host: CollabHost, heading: string, view = false): string
 	return [
 		// Keep the URL on the first row: under transcript pressure the status
 		// block is clipped to rendered[0], which used to drop the join link.
-		`${collabBrowserLink(webLink, "Join in browser")}  ${theme.fg("success", heading)}`,
-		` ${bullet} ${theme.fg("muted", view ? "Watch from another terminal:" : "Join from another terminal:")} ${APP_NAME} join "${link}"`,
-		` ${bullet} ${theme.fg("muted", "or any web browser:")} ${collabBrowserLink(webLink)}`,
-		theme.fg(
-			"dim",
-			view
-				? "Anyone with this link can watch the session but cannot prompt the agent."
-				: "Anyone with the link can read the session and prompt the agent. Read-only link: /collab view",
-		),
+		`${collabBrowserLink(webLink, t("commands.collaboration.joinBrowser"))}  ${theme.fg("success", heading)}`,
+		` ${bullet} ${theme.fg("muted", view ? t("commands.collaboration.watchTerminal") : t("commands.collaboration.joinTerminal"))} ${APP_NAME} join "${link}"`,
+		` ${bullet} ${theme.fg("muted", t("commands.collaboration.joinAnyBrowser"))} ${collabBrowserLink(webLink)}`,
+		theme.fg("dim", view ? t("commands.collaboration.viewAccess") : t("commands.collaboration.controlAccess")),
 	].join("\n");
 }
 
 /** One-block summary of chaining mode, the active chain, and every discovered chain. */
-async function formatChainingStatus(cwd: string): Promise<string> {
-	const { chains, warnings } = await discoverChains(cwd, getAgentDir());
+async function formatChainingStatus(cwd: string, sessionDir?: string): Promise<string> {
+	const { chains, warnings } = await discoverChains(cwd, getAgentDir(), sessionDir);
 	const active = cfgChainingActive.get(settings);
 	const lines = [
-		`Chaining: ${cfgChainingAuto.get(settings) ? "on (every prompt)" : "off (Alt+C runs it once)"}`,
-		`Active chain: ${active || "(none; you will be asked)"}`,
+		t("commands.collaboration.chainingState", {
+			state: cfgChainingAuto.get(settings)
+				? t("commands.collaboration.chainingEveryPrompt")
+				: t("commands.collaboration.chainingSinglePrompt"),
+		}),
+		t("commands.collaboration.activeChain", { name: active || t("commands.collaboration.noActiveChain") }),
 	];
 	if (chains.length === 0) {
-		lines.push("No chains defined. Create one with /chain configure.");
+		lines.push(t("commands.collaboration.noChains"));
 	} else {
-		lines.push("Chains:");
+		lines.push(t("commands.collaboration.chains"));
 		for (const chain of chains) {
 			const marker = chain.name === active ? "*" : "-";
-			const steps = chain.steps.map(step => (step.enabled === false ? `${step.name} (off)` : step.name));
+			const steps = chain.steps.map(step =>
+				step.enabled === false ? t("commands.collaboration.chainDisabled", { name: step.name }) : step.name,
+			);
 			lines.push(`  ${marker} ${chain.name}: ${steps.join(" → ")}`);
 		}
 	}
-	for (const warning of warnings) lines.push(`Warning: ${warning}`);
+	for (const warning of warnings) lines.push(t("commands.collaboration.warning", { warning }));
 	return lines.join("\n");
 }
 
 /** Apply a /chain verb that does not need the TUI; returns the message, or undefined for an unknown verb. */
-async function applyChainingVerb(verb: string, rest: string, cwd: string): Promise<string | undefined> {
+async function applyChainingVerb(
+	verb: string,
+	rest: string,
+	cwd: string,
+	sessionDir?: string,
+): Promise<string | undefined> {
 	if (verb === "on") {
-		const { chains } = await discoverChains(cwd, getAgentDir());
-		if (chains.length === 0) return "No chains defined. Create one with /chain configure first.";
+		const { chains } = await discoverChains(cwd, getAgentDir(), sessionDir);
+		if (chains.length === 0) return t("commands.collaboration.noChainsSetup");
 		cfgChainingAuto.set(settings, true);
 		const active = cfgChainingActive.get(settings);
 		return chains.some(chain => chain.name === active)
-			? `Chaining on: every prompt runs through "${active}".`
-			: "Chaining on: you will be asked which chain to use on the next prompt.";
+			? t("commands.collaboration.chainingOn", { name: active })
+			: t("commands.collaboration.chainingChoose");
 	}
 	if (verb === "off") {
 		cfgChainingAuto.set(settings, false);
-		return "Chaining off. Alt+C still runs the active chain for one prompt.";
+		return t("commands.collaboration.chainingOff");
 	}
 	if (verb === "use") {
 		const name = rest.trim();
 		if (!name) {
 			cfgChainingActive.set(settings, "");
-			return "Active chain cleared; the next chained prompt will ask which chain to use.";
+			return t("commands.collaboration.chainCleared");
 		}
-		const { chains } = await discoverChains(cwd, getAgentDir());
+		const { chains } = await discoverChains(cwd, getAgentDir(), sessionDir);
 		if (!chains.some(chain => chain.name === name)) {
-			return `No chain named "${name}". Known: ${chains.map(chain => chain.name).join(", ") || "(none)"}`;
+			return t("commands.collaboration.chainUnknown", {
+				name,
+				known: chains.map(chain => chain.name).join(", ") || "(none)",
+			});
 		}
 		cfgChainingActive.set(settings, name);
-		return `Active chain: ${name}`;
+		return t("commands.collaboration.activeChain", { name });
 	}
-	if (verb === "status") return formatChainingStatus(cwd);
+	if (verb === "status") return formatChainingStatus(cwd, sessionDir);
 	return undefined;
 }
 
-const CHAINING_USAGE = "Usage: /chain [on|off|status|use [name]|configure]";
+function chainUsage() {
+	return t("commands.collaboration.chainUsage");
+}
 
-const MIXTURE_USAGE = "Usage: /moa [configure|list|use <name>|reset|status]";
+function mixtureUsage() {
+	return t("commands.collaboration.moaUsage");
+}
+
+async function chainArgumentValues(tail: string, runtime?: TuiSlashCommandRuntime) {
+	if (!runtime) return null;
+	const { chains } = await discoverChains(
+		runtime.ctx.sessionManager.getCwd(),
+		getAgentDir(),
+		runtime.ctx.session.getSessionDefinitionsDir(),
+	);
+	return (
+		argumentValues(...chains.map(chain => chain.name))(tail)?.map(item => ({
+			...item,
+			preserveInputOnSubmit: !tail,
+		})) ?? null
+	);
+}
+
+async function mixtureArgumentValues(tail: string, runtime: TuiSlashCommandRuntime | undefined, registered: boolean) {
+	if (!runtime) return null;
+	const { session, sessionManager } = runtime.ctx;
+	const { mixtures } = await discoverMixtures(sessionManager.getCwd(), session.getMixtureAgentDir() ?? getAgentDir());
+	const values = mixtures
+		.map(item => item.definition.name)
+		.filter(
+			name => !registered || (session.getRegisteredMixture(name) && session.modelRegistry.find("mixture", name)),
+		);
+	return (
+		argumentValues(...values)(tail)?.map(item => ({
+			...item,
+			preserveInputOnSubmit: !registered && !tail,
+		})) ?? null
+	);
+}
+
+const exportThemeValues = argumentValues("--themes");
+
+function exportArgumentCompletions(prefix: string, runtime?: TuiSlashCommandRuntime) {
+	return completeCurrentArgument(prefix, runtime, async (active, _current, previous) => {
+		const hasPath = previous.some(value => value !== "--themes");
+		const flags = previous.includes("--themes") ? [] : (exportThemeValues(active) ?? []);
+		// Export resolves paths against the process cwd and takes only one
+		// whitespace-free output path. Suggest directories, not files to overwrite.
+		const dirs =
+			hasPath || active.startsWith("-") || active.startsWith("~")
+				? null
+				: await buildDirectoryArgumentCompletions({ cwd: process.cwd() })(active);
+		const matches = [
+			...flags.map(item => ({ ...item, preserveInputOnSubmit: !active })),
+			...(dirs ?? []).filter(item => !/\s/.test(item.value)).map(item => ({ ...item, preserveInputOnSubmit: true })),
+		];
+		return matches.length ? matches : null;
+	});
+}
+
+function optionalArgumentCompletions(...values: string[]) {
+	const provider = argumentValues(...values);
+	return (prefix: string, runtime?: TuiSlashCommandRuntime) =>
+		completeArguments(
+			prefix,
+			runtime,
+			active => provider(active)?.map(item => ({ ...item, preserveInputOnSubmit: !active })) ?? null,
+		);
+}
 
 async function mixtureList(runtime: Pick<SlashCommandRuntime, "session" | "settings" | "cwd">): Promise<string> {
 	const agentDir = runtime.session.getMixtureAgentDir() ?? getAgentDir();
 	const found = await discoverMixtures(runtime.cwd, agentDir);
 	const names = found.mixtures.map(item => item.definition.name);
 	const active = runtime.session.model?.api === "mixture" ? runtime.session.model.id : undefined;
-	const lines = ["Mixtures:"];
+	const lines = [t("commands.collaboration.mixtures")];
 	for (const item of found.mixtures) {
 		const checked = checkMixture(
 			item.definition,
@@ -140,25 +291,26 @@ async function mixtureList(runtime: Pick<SlashCommandRuntime, "session" | "setti
 			`  ${active === item.definition.name ? "*" : "-"} ${sanitizeDisplayLine(item.definition.name)} (${state})`,
 		);
 	}
-	if (found.mixtures.length === 0) lines.push("  (none — open /moa to create one)");
-	for (const warning of found.warnings) lines.push(`Warning: ${sanitizeDisplayLine(warning)}`);
+	if (found.mixtures.length === 0) lines.push(t("commands.collaboration.noMixtures"));
+	for (const warning of found.warnings)
+		lines.push(t("commands.collaboration.warning", { warning: sanitizeDisplayLine(warning) }));
 	return lines.join("\n");
 }
 
 async function useMixture(runtime: Pick<SlashCommandRuntime, "session">, name: string): Promise<string> {
-	if (!name) return MIXTURE_USAGE;
+	if (!name) return mixtureUsage();
 	if (!runtime.session.getRegisteredMixture(name))
-		return `Mixture ${sanitizeDisplayLine(name)} is not registered in this workspace.`;
+		return t("commands.collaboration.mixtureNotRegistered", { name: sanitizeDisplayLine(name) });
 	const model = runtime.session.modelRegistry.find("mixture", name);
-	if (!model) return `Mixture ${sanitizeDisplayLine(name)} is not available for selection.`;
+	if (!model) return t("commands.collaboration.mixtureUnavailable", { name: sanitizeDisplayLine(name) });
 	await runtime.session.setModel(model);
-	return `Using mixture/${sanitizeDisplayLine(name)}`;
+	return t("commands.collaboration.mixtureSelected", { name: sanitizeDisplayLine(name) });
 }
 function showCollabQrCode(ctx: InteractiveModeContext, webLink: string): void {
 	try {
 		ctx.present([new Spacer(1), new CollabQrCodeComponent(webLink)]);
 	} catch (err) {
-		ctx.showError(`Failed to render collab QR code: ${errorMessage(err)}`);
+		ctx.showError(t("commands.collaboration.qrFailed", { error: errorMessage(err) }));
 	}
 }
 
@@ -171,23 +323,65 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "advisor",
 		icon: "advisor",
-		description: "Toggle the advisor (a second model that reviews each turn and injects notes)",
-		acpDescription: "Toggle advisor",
-		acpInputHint: "[on|off|status|dump [raw]|configure]",
+		get description() {
+			return t("commands.collaboration.advisorDescription");
+		},
+		get acpDescription() {
+			return t("commands.collaboration.advisorAcpDescription");
+		},
+		acpInputHint: ADVISOR_ARGS,
 		subcommands: [
-			{ name: "on", description: "Enable the advisor" },
-			{ name: "off", description: "Disable the advisor" },
-			{ name: "status", description: "Show advisor status" },
-			{ name: "dump", description: "Copy the advisor's transcript to clipboard", usage: "[raw]" },
-			{ name: "configure", description: "Open the advisor configuration editor (TUI)" },
+			{
+				name: "on",
+				get description() {
+					return t("commands.collaboration.advisorOnDescription");
+				},
+			},
+			{
+				name: "off",
+				get description() {
+					return t("commands.collaboration.advisorOffDescription");
+				},
+			},
+			{
+				name: "status",
+				get description() {
+					return t("commands.collaboration.advisorStatusDescription");
+				},
+			},
+			{
+				name: "restart",
+				get description() {
+					return t("commands.collaboration.advisorRestartDescription");
+				},
+				provenance: entryProvenance("commands", "advisor restart"),
+				usage: "[slug|name]",
+				getArgumentCompletions: (tail, _runtime, session) => advisorRestartCompletions(tail, session),
+			},
+			{
+				name: "dump",
+				get description() {
+					return t("commands.collaboration.advisorCopyDescription");
+				},
+				usage: "[raw]",
+				getArgumentCompletions: optionalArgumentCompletions("raw"),
+			},
+			{
+				name: "configure",
+				get description() {
+					return t("commands.collaboration.advisorConfigureDescription");
+				},
+			},
 		],
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const stats = runtime.ctx.session.getAdvisorStats();
-			if (stats.active && stats.advisors.length > 1) return `Advisor: on (${stats.advisors.length} advisors)`;
-			if (stats.active && stats.model) return `Advisor: on (${stats.model.provider}/${stats.model.id})`;
-			if (stats.configured) return "Advisor: configured, no model";
-			return "Advisor: off";
+			if (stats.active && stats.advisors.length > 1)
+				return t("commands.collaboration.advisorOnCount", { count: stats.advisors.length });
+			if (stats.active && stats.model)
+				return t("commands.collaboration.advisorOnModel", { provider: stats.model.provider, id: stats.model.id });
+			if (stats.configured) return t("commands.collaboration.advisorConfigured");
+			return t("commands.collaboration.advisorOff");
 		},
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
@@ -197,43 +391,44 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				if (active) {
 					await runtime.output(advisorEnabledMessage(runtime.session));
 				} else if (configured) {
-					await runtime.output("Advisor setting enabled, but no model is assigned to the 'advisor' role.");
+					await runtime.output(t("commands.collaboration.advisorNoModel"));
 				} else {
-					await runtime.output("Advisor disabled.");
+					await runtime.output(t("commands.collaboration.advisorDisabled"));
 				}
 				return commandConsumed();
 			}
 			if (verb === "on") {
 				const active = runtime.session.setAdvisorEnabled(true);
 				await runtime.output(
-					active
-						? advisorEnabledMessage(runtime.session)
-						: "Advisor setting enabled, but no model is assigned to the 'advisor' role.",
+					active ? advisorEnabledMessage(runtime.session) : t("commands.collaboration.advisorNoModel"),
 				);
 				return commandConsumed();
 			}
 			if (verb === "off") {
 				runtime.session.setAdvisorEnabled(false);
-				await runtime.output("Advisor disabled.");
+				await runtime.output(t("commands.collaboration.advisorDisabled"));
 				return commandConsumed();
 			}
 			if (verb === "status") {
 				await runtime.output(runtime.session.formatAdvisorStatus());
 				return commandConsumed();
 			}
+			if (verb === "restart") {
+				const result = restartAdvisor(runtime.session, rest);
+				await runtime.output(result.message);
+				return commandConsumed({ failed: !result.restarted });
+			}
 			if (verb === "dump") {
 				const isRaw = rest.toLowerCase() === "raw";
 				const text = runtime.session.formatAdvisorHistoryAsText({ compact: !isRaw });
-				await runtime.output(text ?? "Advisor is not active for this session.");
+				await runtime.output(text ?? t("commands.collaboration.advisorInactive"));
 				return commandConsumed();
 			}
 			if (verb === "configure") {
-				await runtime.output(
-					"/advisor configure opens an interactive editor and is only available in the interactive TUI.",
-				);
+				await runtime.output(t("commands.collaboration.advisorConfigureTui"));
 				return commandConsumed();
 			}
-			return usage("Usage: /advisor [on|off|status|dump [raw]|configure]", runtime);
+			return usage(advisorUsage(), runtime);
 		},
 		handleTui: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
@@ -243,9 +438,9 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				if (active) {
 					runtime.ctx.showStatus(advisorEnabledMessage(runtime.ctx.session));
 				} else if (configured) {
-					runtime.ctx.showStatus("Advisor setting enabled, but no model is assigned to the 'advisor' role.");
+					runtime.ctx.showStatus(t("commands.collaboration.advisorNoModel"));
 				} else {
-					runtime.ctx.showStatus("Advisor disabled.");
+					runtime.ctx.showStatus(t("commands.collaboration.advisorDisabled"));
 				}
 				refreshStatusLine(runtime.ctx);
 				clearSubmittedText(runtime);
@@ -254,9 +449,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			if (verb === "on") {
 				const active = runtime.ctx.session.setAdvisorEnabled(true);
 				runtime.ctx.showStatus(
-					active
-						? advisorEnabledMessage(runtime.ctx.session)
-						: "Advisor setting enabled, but no model is assigned to the 'advisor' role.",
+					active ? advisorEnabledMessage(runtime.ctx.session) : t("commands.collaboration.advisorNoModel"),
 				);
 				refreshStatusLine(runtime.ctx);
 				clearSubmittedText(runtime);
@@ -264,13 +457,20 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			}
 			if (verb === "off") {
 				runtime.ctx.session.setAdvisorEnabled(false);
-				runtime.ctx.showStatus("Advisor disabled.");
+				runtime.ctx.showStatus(t("commands.collaboration.advisorDisabled"));
 				refreshStatusLine(runtime.ctx);
 				clearSubmittedText(runtime);
 				return;
 			}
 			if (verb === "status") {
 				await runtime.ctx.handleAdvisorStatusCommand();
+				clearSubmittedText(runtime);
+				return;
+			}
+			if (verb === "restart") {
+				const { message, restarted } = restartAdvisor(runtime.ctx.session, rest);
+				runtime.ctx.showStatus(message);
+				if (restarted) refreshStatusLine(runtime.ctx);
 				clearSubmittedText(runtime);
 				return;
 			}
@@ -285,40 +485,76 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				clearSubmittedText(runtime);
 				return;
 			}
-			runtime.ctx.showStatus("Usage: /advisor [on|off|status|dump [raw]|configure]");
+			runtime.ctx.showStatus(advisorUsage());
 			clearSubmittedText(runtime);
 		},
 	},
 	{
 		name: "chain",
 		icon: "advisor",
-		description: "Post-processing chains that rewrite a prompt through ordered model steps before it is sent",
-		acpDescription: "Manage post-processing chains",
+		get description() {
+			return t("commands.collaboration.chainDescription");
+		},
+		get acpDescription() {
+			return t("commands.collaboration.chainAcpDescription");
+		},
 		acpInputHint: "[on|off|status|use [name]|configure]",
 		subcommands: [
-			{ name: "on", description: "Run every prompt through the active chain" },
-			{ name: "off", description: "Stop chaining every prompt (Alt+C still chains one)" },
-			{ name: "status", description: "Show chaining mode, active chain, and chains" },
-			{ name: "use", description: "Set the active chain; no name clears it", usage: "[name]" },
-			{ name: "configure", description: "Open the chain configuration editor (TUI)" },
+			{
+				name: "on",
+				get description() {
+					return t("commands.collaboration.chainOnDescription");
+				},
+			},
+			{
+				name: "off",
+				get description() {
+					return t("commands.collaboration.chainOffDescription");
+				},
+			},
+			{
+				name: "status",
+				get description() {
+					return t("commands.collaboration.chainStatusDescription");
+				},
+			},
+			{
+				name: "use",
+				get description() {
+					return t("commands.collaboration.chainUseDescription");
+				},
+				usage: "[name]",
+				getArgumentCompletions: chainArgumentValues,
+			},
+			{
+				name: "configure",
+				get description() {
+					return t("commands.collaboration.chainConfigureDescription");
+				},
+			},
 		],
 		allowArgs: true,
 		getTuiAutocompleteDescription: () => {
 			const active = cfgChainingActive.get(settings);
-			const mode = cfgChainingAuto.get(settings) ? "on" : "off";
-			return active ? `Chaining: ${mode} (${active})` : `Chaining: ${mode}`;
+			const mode = cfgChainingAuto.get(settings) ? t("commands.modes.stateOn") : t("commands.modes.stateOff");
+			return active
+				? t("commands.collaboration.chainingActiveState", { state: mode, name: active })
+				: t("commands.collaboration.chainingState", { state: mode });
 		},
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "configure") {
-				await runtime.output(
-					"/chain configure opens an interactive editor and is only available in the interactive TUI.",
-				);
+				await runtime.output(t("commands.collaboration.chainConfigureTui"));
 				return commandConsumed();
 			}
-			const message = await applyChainingVerb(verb || "status", rest, runtime.session.sessionManager.getCwd());
+			const message = await applyChainingVerb(
+				verb || "status",
+				rest,
+				runtime.sessionManager.getCwd(),
+				runtime.session.getSessionDefinitionsDir(),
+			);
 			return message === undefined
-				? usage(CHAINING_USAGE, runtime)
+				? usage(chainUsage(), runtime)
 				: (await runtime.output(message), commandConsumed());
 		},
 		handleTui: async (command, runtime) => {
@@ -328,23 +564,70 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				runtime.ctx.showChainConfigure();
 				return;
 			}
-			const message = await applyChainingVerb(verb || "status", rest, runtime.ctx.sessionManager.getCwd());
-			runtime.ctx.showStatus(message ?? CHAINING_USAGE);
+			const message = await applyChainingVerb(
+				verb || "status",
+				rest,
+				runtime.ctx.sessionManager.getCwd(),
+				runtime.ctx.session.getSessionDefinitionsDir(),
+			);
+			runtime.ctx.showStatus(message ?? chainUsage());
 			refreshStatusLine(runtime.ctx);
 		},
 	},
 	{
 		name: "moa",
 		icon: "advisor",
-		description: "Configure, select, reset, and inspect Mixture of Agents models and runs",
-		acpDescription: "Manage Mixture of Agents models and runs",
-		acpInputHint: "[list|use <name>|configure [name]|reset|status]",
+		get description() {
+			return t("commands.collaboration.moaDescription");
+		},
+		get acpDescription() {
+			return t("commands.collaboration.moaAcpDescription");
+		},
+		acpInputHint: "[list|use <name>|configure [name]|web [project|user]|reset|status]",
 		subcommands: [
-			{ name: "configure", description: "Open the fullscreen graph configurator (TUI)", usage: "[name]" },
-			{ name: "list", description: "List discovered mixtures and validation state" },
-			{ name: "use", description: "Select a registered mixture model", usage: "<name>" },
-			{ name: "reset", description: "Drop the current mixture run so the next message starts fresh" },
-			{ name: "status", description: "Show the current mixture run's hop, member, and spend" },
+			{
+				name: "configure",
+				get description() {
+					return t("commands.collaboration.moaConfigureDescription");
+				},
+				usage: "[name]",
+				getArgumentCompletions: (tail, runtime) => mixtureArgumentValues(tail, runtime, false),
+			},
+			{
+				name: "web",
+				get description() {
+					return t("commands.collaboration.moaWebDescription");
+				},
+				provenance: entryProvenance("commands", "moa web"),
+				usage: "[project|user]",
+				arguments: [argumentValues("project", "user")],
+			},
+			{
+				name: "list",
+				get description() {
+					return t("commands.collaboration.moaListDescription");
+				},
+			},
+			{
+				name: "use",
+				get description() {
+					return t("commands.collaboration.moaUseDescription");
+				},
+				usage: "<name>",
+				getArgumentCompletions: (tail, runtime) => mixtureArgumentValues(tail, runtime, true),
+			},
+			{
+				name: "reset",
+				get description() {
+					return t("commands.collaboration.moaResetDescription");
+				},
+			},
+			{
+				name: "status",
+				get description() {
+					return t("commands.collaboration.moaStatusDescription");
+				},
+			},
 		],
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -357,8 +640,8 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				await runtime.output(formatMixtureStatus(runtime.session.mixtureRuns(), runtime.settings));
 				return commandConsumed();
 			}
-			if (verb === "configure") {
-				await runtime.output("/moa configure requires the interactive TUI.");
+			if (verb === "configure" || verb === "web") {
+				await runtime.output(t("commands.collaboration.moaTuiOnly", { subcommand: verb }));
 				return commandConsumed();
 			}
 			const message =
@@ -368,12 +651,25 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 						? await useMixture(runtime, rest.trim())
 						: undefined;
 			return message === undefined
-				? usage(MIXTURE_USAGE, runtime)
+				? usage(mixtureUsage(), runtime)
 				: (await runtime.output(message), commandConsumed());
 		},
 		handleTui: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
 			runtime.ctx.editor.setText("");
+			if (verb === "web") {
+				const scope = rest.trim() || "project";
+				if (scope !== "project" && scope !== "user") {
+					runtime.ctx.showStatus(t("commands.collaboration.moaWebUsage"));
+					return;
+				}
+				try {
+					runtime.ctx.showStatus(await launchMixtureWebEditor(runtime.ctx, scope));
+				} catch (error) {
+					runtime.ctx.showError(t("commands.collaboration.mixtureEditorFailed", { error: errorMessage(error) }));
+				}
+				return;
+			}
 			if (verb === "reset") {
 				runtime.ctx.showStatus(formatMixtureReset(runtime.ctx.session.resetMixtureRuns()));
 				return;
@@ -396,7 +692,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					? await mixtureList(shared)
 					: verb === "use"
 						? await useMixture(shared, rest.trim())
-						: MIXTURE_USAGE;
+						: mixtureUsage();
 			runtime.ctx.showStatus(message);
 			refreshStatusLine(runtime.ctx);
 		},
@@ -404,20 +700,23 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "export",
 		icon: "export",
-		description: "Export session to HTML file",
+		get description() {
+			return t("commands.collaboration.exportDescription");
+		},
 		inlineHint: "[--themes] [path]",
 		allowArgs: true,
+		getTuiArgumentCompletions: exportArgumentCompletions,
 		handle: async (command, runtime) => {
 			try {
 				const { outputPath, useUserThemes } = parseExportArgs(command.args);
 				if (outputPath === "--copy" || outputPath === "clipboard" || outputPath === "copy") {
-					return usage("Use /dump to copy the session to clipboard.", runtime);
+					return usage(t("commands.collaboration.copyDumpHint"), runtime);
 				}
 				const filePath = await runtime.session.exportToHtml(outputPath, useUserThemes);
-				await runtime.output(`Session exported to: ${filePath}`);
+				await runtime.output(t("commands.collaboration.exported", { path: filePath }));
 				return commandConsumed();
 			} catch (err) {
-				return usage(`Failed to export session: ${errorMessage(err)}`, runtime);
+				return usage(t("commands.collaboration.exportFailed", { error: errorMessage(err) }), runtime);
 			}
 		},
 		handleTui: async (command, runtime) => {
@@ -428,11 +727,13 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "trace",
 		icon: "stats",
-		description: "Open this session's trace in the stats dashboard",
+		get description() {
+			return t("commands.collaboration.traceDescription");
+		},
 		handle: async (_command, runtime) => {
 			const sessionFile = runtime.session.sessionFile;
 			if (!sessionFile) {
-				await runtime.output("No session file yet — send a message first.");
+				await runtime.output(t("commands.collaboration.traceNoFile"));
 				return commandConsumed();
 			}
 			try {
@@ -440,11 +741,11 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// matching src/cli/stats-cli.ts, to keep CLI startup fast.
 				const { formatStatsDashboardUrl, startServer } = await import("@oh-my-pi/omp-stats");
 				const { hostname, port } = await startServer();
-				const url = `${formatStatsDashboardUrl(hostname, port)}/#/traces?s=${encodeURIComponent(sessionFile)}`;
+				const url = `${formatStatsDashboardUrl(hostname, port, getLocale())}#/traces?s=${encodeURIComponent(sessionFile)}`;
 				await runtime.output(url);
 				return commandConsumed();
 			} catch (err) {
-				return usage(`Failed to open trace: ${errorMessage(err)}`, runtime);
+				return usage(t("commands.collaboration.traceFailed", { error: errorMessage(err) }), runtime);
 			}
 		},
 		handleTui: async (_command, runtime) => {
@@ -455,17 +756,25 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "dump",
 		icon: "clipboard",
-		description: "Copy session transcript to clipboard (and write LLM request JSON to tmp)",
-		acpDescription: "Return full transcript as plain text, with LLM request JSON path",
+		get description() {
+			return t("commands.collaboration.dumpDescription");
+		},
+		get acpDescription() {
+			return t("commands.collaboration.dumpAcpDescription");
+		},
 		acpInputHint: "[all|anon]",
 		subcommands: [
 			{
 				name: "all",
-				description: "Write a zip with the main transcript, LLM request JSON, and one file per subagent",
+				get description() {
+					return t("commands.collaboration.dumpAllDescription");
+				},
 			},
 			{
 				name: "anon",
-				description: "Write a zip of anonymized session JSONL (contents redacted, metadata kept) plus subagents",
+				get description() {
+					return t("commands.collaboration.dumpAnonDescription");
+				},
 			},
 		],
 		allowArgs: true,
@@ -477,16 +786,16 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 						? await runtime.session.dumpSessionArchiveToTmpDir()
 						: await runtime.session.dumpAnonymizedArchiveToTmpDir();
 				if (!archive) {
-					await runtime.output("No messages to dump yet.");
+					await runtime.output(t("commands.collaboration.noMessagesToDump"));
 					return commandConsumed();
 				}
 				await runtime.output(formatDumpArchiveReport(archive).join("\n"));
 				return commandConsumed();
 			}
-			if (verb) return usage("Usage: /dump [all|anon]", runtime);
+			if (verb) return usage(t("commands.collaboration.dumpUsage"), runtime);
 			const text = runtime.session.formatSessionAsText();
 			if (!text) {
-				await runtime.output("No messages to dump yet.");
+				await runtime.output(t("commands.collaboration.noMessagesToDump"));
 				return commandConsumed();
 			}
 			let sidecarPath: string | undefined;
@@ -499,8 +808,8 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			if (sidecarPath)
 				lines.push(
 					"",
-					`LLM request JSON: ${sidecarPath}`,
-					"This file persists on disk and may contain raw context/secrets — treat accordingly.",
+					t("commands.collaboration.llmRequestJson", { path: sidecarPath }),
+					t("commands.collaboration.dumpSecrets"),
 				);
 			await runtime.output(lines.join("\n"));
 			return commandConsumed();
@@ -509,7 +818,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const { verb } = parseSubcommand(command.args);
 			if (verb === "all") await runtime.ctx.handleDumpAllCommand();
 			else if (verb === "anon") await runtime.ctx.handleDumpAnonCommand();
-			else if (verb) runtime.ctx.showStatus("Usage: /dump [all|anon]");
+			else if (verb) runtime.ctx.showStatus(t("commands.collaboration.dumpUsage"));
 			else await runtime.ctx.handleDumpCommand();
 			clearSubmittedText(runtime);
 		},
@@ -517,7 +826,9 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "share",
 		icon: "share",
-		description: "Share session via an encrypted link (share server or secret gist)",
+		get description() {
+			return t("commands.collaboration.shareDescription");
+		},
 		handle: async (_command, runtime) => {
 			try {
 				const result = await shareSession(runtime.sessionManager, {
@@ -526,13 +837,13 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					state: runtime.session.state,
 					obfuscator: cfgShareRedactSecrets.get(runtime.settings) ? runtime.session.obfuscator : undefined,
 				});
-				const lines = [`Share URL: ${result.url}`];
-				if (result.gistUrl) lines.push(`Gist: ${result.gistUrl}`);
-				if (result.truncated) lines.push("Note: large content was trimmed to fit the share size limit.");
+				const lines = [t("commands.collaboration.shareUrl", { url: result.url })];
+				if (result.gistUrl) lines.push(t("commands.collaboration.gistUrl", { url: result.gistUrl }));
+				if (result.truncated) lines.push(t("commands.collaboration.shareTrimmed"));
 				await runtime.output(lines.join("\n"));
 				return commandConsumed();
 			} catch (err) {
-				return usage(`Failed to share session: ${errorMessage(err)}`, runtime);
+				return usage(t("commands.collaboration.shareFailed", { error: errorMessage(err) }), runtime);
 			}
 		},
 		handleTui: async (_command, runtime) => {
@@ -543,23 +854,52 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 	{
 		name: "collab",
 		icon: "broadcast",
-		description: "Share this session live via a relay",
+		get description() {
+			return t("commands.collaboration.collabDescription");
+		},
 		inlineHint: "[start|view|list|stop|status] [relayUrl]",
 		subcommands: [
-			{ name: "view", description: "Share a read-only link (guests can watch, not prompt)" },
-			{ name: "list", description: `List active local Collab hosts (no links; use \`${APP_NAME} collab link\`)` },
-			{ name: "status", description: "Show link + participants" },
-			{ name: "stop", description: "Stop sharing" },
+			{
+				name: "start",
+				get description() {
+					return t("commands.collaboration.collabStartDescription");
+				},
+				usage: "[relayUrl]",
+			},
+			{
+				name: "view",
+				get description() {
+					return t("commands.collaboration.collabViewDescription");
+				},
+			},
+			{
+				name: "list",
+				get description() {
+					return t("commands.collaboration.collabListDescription", { app: APP_NAME });
+				},
+			},
+			{
+				name: "status",
+				get description() {
+					return t("commands.collaboration.collabStatusDescription");
+				},
+			},
+			{
+				name: "stop",
+				get description() {
+					return t("commands.collaboration.collabStopDescription");
+				},
+			},
 		],
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const host = runtime.ctx.collabController.host;
 			if (host) {
-				return `Collab: hosting (${Math.max(0, host.participants.length - 1)} guests)`;
+				return t("commands.collaboration.collabHosting", { count: Math.max(0, host.participants.length - 1) });
 			}
-			if (runtime.ctx.collabGuest?.readOnly) return "Collab: read-only guest";
-			if (runtime.ctx.collabGuest) return "Collab: guest";
-			return "Collab: off";
+			if (runtime.ctx.collabGuest?.readOnly) return t("commands.collaboration.collabViewGuest");
+			if (runtime.ctx.collabGuest) return t("commands.collaboration.collabGuest");
+			return t("commands.collaboration.collabOff");
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
@@ -568,25 +908,34 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const { verb, rest } = parseSubcommand(args);
 			if (verb === "stop") {
 				await ctx.collabController.stop("host stopped");
-				ctx.showStatus("Collab stopped");
+				ctx.showStatus(t("commands.collaboration.collabStopped"));
 				return;
 			}
 			if (verb === "status") {
 				const host = ctx.collabController.host;
 				if (host) {
 					const names = host.participants.map(p =>
-						p.role === "host" ? `${p.name} (host)` : p.readOnly ? `${p.name} (view-only)` : p.name,
+						p.role === "host"
+							? t("commands.collaboration.participantHost", { name: p.name })
+							: p.readOnly
+								? t("commands.collaboration.participantView", { name: p.name })
+								: p.name,
 					);
 					const link = host.access === "view" ? host.webViewLink : host.webLink;
-					ctx.showStatus(`Collab: ${names.join(", ")} — ${collabBrowserLink(link)}`);
+					ctx.showStatus(
+						t("commands.collaboration.collabStatus", {
+							participants: names.join(", "),
+							url: collabBrowserLink(link),
+						}),
+					);
 				} else if (ctx.collabGuest) {
 					ctx.showStatus(
 						ctx.collabGuest.readOnly
-							? "In a collab session as a read-only guest (/leave to exit)"
-							: "In a collab session as a guest (/leave to exit)",
+							? t("commands.collaboration.collabViewing")
+							: t("commands.collaboration.collabJoined"),
 					);
 				} else {
-					ctx.showStatus("Not in a collab session");
+					ctx.showStatus(t("commands.collaboration.noCollab"));
 				}
 				return;
 			}
@@ -595,7 +944,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// link is a deliberate per-host act (`npi collab link <id> [--view]`),
 				// so a listing can be shown or logged without granting anything.
 				if (rest.trim()) {
-					ctx.showError(`Usage: /collab list — for links or JSON use \`${APP_NAME} collab link|list\``);
+					ctx.showError(t("commands.collaboration.collabListUsage", { app: APP_NAME }));
 					return;
 				}
 				let hosts: CollabHostSnapshot[];
@@ -604,19 +953,21 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				} catch (err) {
 					ctx.showError(
 						truncateToWidth(
-							sanitizeDisplayLine(`Failed to list collab hosts: ${errorMessage(err)}`),
+							sanitizeDisplayLine(t("commands.collaboration.collabListFailed", { error: errorMessage(err) })),
 							TRUNCATE_LENGTHS.LINE,
 						),
 					);
 					return;
 				}
 				if (hosts.length === 0) {
-					ctx.showStatus("No active Collab hosts");
+					ctx.showStatus(t("commands.collaboration.noCollabHosts"));
 					return;
 				}
 				const bullet = theme.fg("accent", theme.format.bullet);
 				const plural = hosts.length === 1 ? "" : "s";
-				const lines = [theme.fg("success", `${hosts.length} active local Collab host${plural}`)];
+				const lines = [
+					theme.fg("success", t("commands.collaboration.collabHosts", { count: hosts.length, plural })),
+				];
 				for (const host of hosts) {
 					// Registry strings come from other processes: strip controls,
 					// collapse newlines, and bound the width before they hit the TUI.
@@ -626,15 +977,19 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 					const guests = host.participants - 1;
 					const room = [
 						`gen ${host.generation}`,
-						host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : "no model",
-						`started ${formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || "just now"}`,
+						host.model
+							? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`)
+							: t("commands.collaboration.noModel"),
+						`started ${formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || t("commands.collaboration.justNow")}`,
 					].join(", ");
 					const detail = [
 						`pid ${host.pid}`,
-						`${guests} guest${guests === 1 ? "" : "s"}`,
+						t("commands.collaboration.guests", { count: guests, plural: guests === 1 ? "" : "s" }),
 						host.access,
-						host.relayConnected ? "relay connected" : "relay reconnecting",
-						...(host.inputRequired ? ["input required"] : []),
+						host.relayConnected
+							? t("commands.collaboration.relayConnected")
+							: t("commands.collaboration.relayReconnecting"),
+						...(host.inputRequired ? [t("commands.collaboration.inputRequired")] : []),
 						...(host.busy === null ? [] : [host.busy ? "working" : "idle"]),
 						truncateToWidth(sanitizeDisplayLine(shortenPath(host.cwd)), TRUNCATE_LENGTHS.TITLE),
 					].join(", ");
@@ -650,7 +1005,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			if (ctx.collabGuest) {
-				ctx.showError("Already in a collab session as a guest (/leave first)");
+				ctx.showError(t("commands.collaboration.collabAlreadyGuest"));
 				return;
 			}
 			const knownStartVerb = verb === "start" || verb === "view";
@@ -661,18 +1016,23 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			try {
 				host = await ctx.collabController.start({ access, relay: knownStartVerb ? rest : args });
 			} catch (err) {
-				ctx.showError(`Failed to start collab session: ${errorMessage(err)}`);
+				ctx.showError(t("commands.collaboration.collabStartFailed", { error: errorMessage(err) }));
 				return;
 			}
-			let heading = existing ? "Collab session restarted with control access" : "Collab session started!";
-			if (host === existing) heading = view ? "Read-only collab session active" : "Collab session active";
+			let heading = existing
+				? t("commands.collaboration.collabRestarted")
+				: t("commands.collaboration.collabStarted");
+			if (host === existing)
+				heading = view ? t("commands.collaboration.collabViewActive") : t("commands.collaboration.collabActive");
 			showCollabLink(ctx, host, heading, view);
 		},
 	},
 	{
 		name: "join",
 		icon: "signIn",
-		description: "Join a shared collab session",
+		get description() {
+			return t("commands.collaboration.joinDescription");
+		},
 		inlineHint: "<link>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
@@ -680,11 +1040,11 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			clearSubmittedText(runtime);
 			const link = command.args.trim();
 			if (!link) {
-				ctx.showError("Usage: /join <link>");
+				ctx.showError(t("commands.collaboration.joinUsage"));
 				return;
 			}
 			if (ctx.collabGuest) {
-				ctx.showError("Already in a collab session (/leave first)");
+				ctx.showError(t("commands.collaboration.alreadyJoined"));
 				return;
 			}
 			try {
@@ -692,23 +1052,25 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				if (!ctx.collabController.host) await ctx.collabController.stop("joining another session");
 				// Recheck after teardown: a concurrent manual start may have won.
 				if (ctx.collabController.host) {
-					ctx.showError("Stop hosting first (/collab stop)");
+					ctx.showError(t("commands.collaboration.stopHosting"));
 					return;
 				}
 				await new CollabGuestLink(ctx).join(link);
 			} catch (err) {
-				ctx.showError(`Failed to join collab session: ${errorMessage(err)}`);
+				ctx.showError(t("commands.collaboration.joinFailed", { error: errorMessage(err) }));
 			}
 		},
 	},
 	{
 		name: "leave",
 		icon: "signOut",
-		description: "Leave the collab session",
+		get description() {
+			return t("commands.collaboration.leaveDescription");
+		},
 		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.collabController.host) return "Leave collab: hosting";
-			if (runtime.ctx.collabGuest) return "Leave collab: guest";
-			return "Leave collab: not in collab";
+			if (runtime.ctx.collabController.host) return t("commands.collaboration.leaveHosting");
+			if (runtime.ctx.collabGuest) return t("commands.collaboration.leaveGuest");
+			return t("commands.collaboration.leaveOutside");
 		},
 		handleTui: async (_command, runtime) => {
 			const ctx = runtime.ctx;
@@ -720,48 +1082,65 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const wasHosting = ctx.collabHost !== undefined;
 			await ctx.collabController.stop("host stopped");
 			if (wasHosting) {
-				ctx.showStatus("Collab stopped");
+				ctx.showStatus(t("commands.collaboration.collabStopped"));
 				return;
 			}
-			ctx.showStatus("Not in a collab session");
+			ctx.showStatus(t("commands.collaboration.noCollab"));
 		},
 	},
 	{
 		name: "browser",
 		icon: "globe",
-		description: "Toggle browser eval-prelude headless vs visible mode",
+		get description() {
+			return t("commands.collaboration.browserDescription");
+		},
 		acpInputHint: "[headless|visible]",
 		subcommands: [
-			{ name: "headless", description: "Switch to headless mode" },
-			{ name: "visible", description: "Switch to visible mode" },
+			{
+				name: "headless",
+				get description() {
+					return t("commands.collaboration.browserHeadlessDescription");
+				},
+			},
+			{
+				name: "visible",
+				get description() {
+					return t("commands.collaboration.browserVisibleDescription");
+				},
+			},
 		],
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
-			if (!cfgBrowserEnabled.get(runtime.ctx.settings)) return "Browser: disabled";
-			return cfgBrowserHeadless.get(runtime.ctx.settings) ? "Browser: headless" : "Browser: visible";
+			if (!cfgBrowserEnabled.get(runtime.ctx.settings)) return t("commands.collaboration.browserDisabled");
+			return cfgBrowserHeadless.get(runtime.ctx.settings)
+				? t("commands.collaboration.browserHeadless")
+				: t("commands.collaboration.browserVisible");
 		},
 		handle: async (command, runtime) => {
 			const arg = command.args.toLowerCase();
 			const enabled = cfgBrowserEnabled.get(runtime.settings);
-			if (!enabled) return usage("Browser capability is disabled (enable in settings).", runtime);
+			if (!enabled) return usage(t("commands.collaboration.browserDisabledInSettings"), runtime);
 			const current = cfgBrowserHeadless.get(runtime.settings);
 			let next = current;
 			if (!arg) next = !current;
 			else if (arg === "headless" || arg === "hidden") next = true;
 			else if (arg === "visible" || arg === "show" || arg === "headful") next = false;
-			else return usage("Usage: /browser [headless|visible]", runtime);
+			else return usage(t("commands.collaboration.browserUsage"), runtime);
 			cfgBrowserHeadless.set(runtime.settings, next);
 			try {
-				await restartBrowserForModeChange();
+				await applyBrowserModeChange(next);
 			} catch (err) {
-				// Setting was already mutated; surface the restart failure so the
+				// Setting was already mutated; surface the failure so the
 				// user knows the browser is in an inconsistent state.
 				await runtime.output(
-					`Browser mode set to ${next ? "headless" : "visible"}, but restart failed: ${errorMessage(err)}`,
+					t("commands.collaboration.browserModeApplyFailed", {
+						mode: next ? "headless" : "visible",
+						error: errorMessage(err),
+					}),
 				);
 				return commandConsumed();
 			}
-			await runtime.output(`Browser mode: ${next ? "headless" : "visible"}`);
+			await runtime.output(t("commands.collaboration.browserMode", { mode: next ? "headless" : "visible" }));
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {
@@ -769,7 +1148,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const current = cfgBrowserHeadless.get(settings);
 			let next = current;
 			if (!cfgBrowserEnabled.get(settings)) {
-				runtime.ctx.showWarning("Browser capability is disabled (enable in settings)");
+				runtime.ctx.showWarning(t("commands.collaboration.browserDisabledInSettingsShort"));
 				clearSubmittedText(runtime);
 				return;
 			}
@@ -780,27 +1159,30 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			} else if (arg === "visible" || arg === "show" || arg === "headful") {
 				next = false;
 			} else {
-				runtime.ctx.showStatus("Usage: /browser [headless|visible]");
+				runtime.ctx.showStatus(t("commands.collaboration.browserUsage"));
 				clearSubmittedText(runtime);
 				return;
 			}
 			cfgBrowserHeadless.set(settings, next);
 			try {
-				await restartBrowserForModeChange();
+				await applyBrowserModeChange(next);
 			} catch (error) {
-				runtime.ctx.showWarning(`Failed to restart browser: ${errorMessage(error)}`);
+				runtime.ctx.showWarning(t("commands.collaboration.browserApplyFailed", { error: errorMessage(error) }));
 				clearSubmittedText(runtime);
 				return;
 			}
-			runtime.ctx.showStatus(`Browser mode: ${next ? "headless" : "visible"}`);
+			runtime.ctx.showStatus(t("commands.collaboration.browserMode", { mode: next ? "headless" : "visible" }));
 			clearSubmittedText(runtime);
 		},
 	},
 	{
 		name: "copy",
 		icon: "copy",
-		description: "Pick text or code from the conversation to copy",
+		get description() {
+			return t("commands.collaboration.copyDescription");
+		},
 		allowArgs: true,
+		getTuiArgumentCompletions: optionalArgumentCompletions("code", "cmd", "command", "link", "url"),
 		handleTui: async (command, runtime) => {
 			const arg = command.args.trim().toLowerCase();
 			if (!arg) {
@@ -809,67 +1191,77 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			if (arg === "code") {
-				const block = extractLastCodeBlock(runtime.ctx.session.messages);
+				const block = extractLastCodeBlock(runtime.ctx.viewSession.messages);
 				if (!block) {
-					runtime.ctx.showStatus("No code block to copy.");
+					runtime.ctx.showStatus(t("commands.collaboration.noCodeToCopy"));
 					clearSubmittedText(runtime);
 					return;
 				}
 				await copyToClipboard(block.code);
-				runtime.ctx.showStatus("Copied code block to clipboard");
+				runtime.ctx.showStatus(t("commands.collaboration.codeCopied"));
 				clearSubmittedText(runtime);
 				return;
 			}
 			if (arg === "cmd" || arg === "command") {
-				const lastCommand = extractLastCommand(runtime.ctx.session.messages);
+				const lastCommand = extractLastCommand(runtime.ctx.viewSession.messages);
 				if (!lastCommand) {
-					runtime.ctx.showStatus("No command to copy.");
+					runtime.ctx.showStatus(t("commands.collaboration.noCommandToCopy"));
 					clearSubmittedText(runtime);
 					return;
 				}
 				await copyToClipboard(lastCommand.code);
-				runtime.ctx.showStatus(`Copied ${lastCommand.kind === "bash" ? "bash command" : "eval code"} to clipboard`);
+				runtime.ctx.showStatus(
+					t("commands.collaboration.commandCopied", {
+						command:
+							lastCommand.kind === "bash"
+								? t("commands.collaboration.bashCommand")
+								: t("commands.collaboration.evalCode"),
+					}),
+				);
 				clearSubmittedText(runtime);
 				return;
 			}
 			if (arg === "link" || arg === "url") {
-				const link = extractLastLink(runtime.ctx.session.messages);
+				const link = extractLastLink(runtime.ctx.viewSession.messages);
 				if (!link) {
-					runtime.ctx.showStatus("No link to copy.");
+					runtime.ctx.showStatus(t("commands.collaboration.noLinkToCopy"));
 					clearSubmittedText(runtime);
 					return;
 				}
 				await copyToClipboard(link.href);
-				runtime.ctx.showStatus("Copied link to clipboard");
+				runtime.ctx.showStatus(t("commands.collaboration.linkCopied"));
 				clearSubmittedText(runtime);
 				return;
 			}
-			runtime.ctx.showStatus("Usage: /copy [code|cmd|link]");
+			runtime.ctx.showStatus(t("commands.collaboration.copyUsage"));
 			clearSubmittedText(runtime);
 		},
 	},
 	{
 		name: "open",
 		icon: "globe",
-		description: "Open the last link from the conversation in your browser (or pick one with /copy)",
+		get description() {
+			return t("commands.collaboration.openDescription");
+		},
 		allowArgs: true,
+		getTuiArgumentCompletions: optionalArgumentCompletions("link", "url"),
 		handleTui: async (command, runtime) => {
 			const arg = command.args.trim().toLowerCase();
 			if (arg && arg !== "link" && arg !== "url") {
 				runtime.ctx.showStatus(
-					`Usage: /open [link]  (pick a specific link: /copy, ${formatKeyHint("right")} blocks, ${formatKeyHint("o")})`,
+					t("commands.collaboration.openUsage", { blocks: formatKeyHint("right"), open: formatKeyHint("o") }),
 				);
 				clearSubmittedText(runtime);
 				return;
 			}
 			const link = extractLastLink(runtime.ctx.session.messages);
 			if (!link) {
-				runtime.ctx.showStatus("No link to open.");
+				runtime.ctx.showStatus(t("commands.collaboration.noLinkToOpen"));
 				clearSubmittedText(runtime);
 				return;
 			}
 			openPath(link.href);
-			runtime.ctx.showStatus(`Opening ${link.href}`);
+			runtime.ctx.showStatus(t("commands.collaboration.openingLink", { url: link.href }));
 			clearSubmittedText(runtime);
 		},
 	},

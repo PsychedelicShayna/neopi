@@ -80,7 +80,7 @@ System-wide decisions live in [`docs/agents/adr/`](docs/agents/adr/README.md).
 
 - [Agent process docs](docs/agents/) (`docs/agents/`): issue tracker, triage
   labels, domain layout, fork maintenance, upstream sync, the Issue Funnel,
-  and [PR review bots](docs/agents/pr-review-bots.md).
+  and [local review](docs/agents/review.md).
 
 ## Relationships
 

@@ -339,10 +339,13 @@ describe("advisor sync backlog picker", () => {
 	});
 
 	it("keeps file warnings visible without the obsolete bottom scope button", () => {
-		const overlay = buildOverlay({
-			advisors: [{ name: "Reviewer" }],
-			warnings: [`${path.join(os.homedir(), ".omp", "WATCHDOG.yml")}: advisor "Bad\tName" dropped`],
-		}, () => {});
+		const overlay = buildOverlay(
+			{
+				advisors: [{ name: "Reviewer" }],
+				warnings: [`${path.join(os.homedir(), ".omp", "WATCHDOG.yml")}: advisor "Bad\tName" dropped`],
+			},
+			() => {},
+		);
 		const frame = overlay.render(100).join("\n");
 		expect(frame).toContain('advisor "Bad   Name" dropped');
 		expect(frame).not.toContain("Scope: project");
@@ -757,6 +760,39 @@ describe("advisor menu navigation and history", () => {
 			}
 		},
 	);
+
+	it("uses the advisor empty copy only until the model search has an invalid regex", () => {
+		const h = make({ advisors: [{ name: "Reviewer" }] });
+		const cx: DescribeContext = {
+			cols: 120,
+			reduceMotion: false,
+			dark: true,
+			supports: () => true,
+			feature: () => true,
+		};
+		try {
+			h.overlay.handleNativeEvent({ type: "action", key: "", act: "field", value: "model", mods: [] });
+			const sheet = () => {
+				const editor = h.overlay.describe(cx).c?.[0] as unknown as { describe(): NativeNode };
+				return editor.describe();
+			};
+			expect(sheet().p).toMatchObject({ empty: expect.stringMatching(/no models/i), selected: null });
+			for (const key of "/re:(") h.overlay.handleInput(key);
+			const picker = sheet();
+			if (picker.k !== "picker") throw new Error("Expected the advisor model picker");
+			expect(picker.p).toMatchObject({
+				state: "error",
+				query: "re:(",
+				message: expect.stringMatching(/invalid regex/i),
+				order: [],
+				selected: null,
+			});
+			expect(picker.p?.empty).toBeUndefined();
+			expect(picker.p?.actions?.map(action => action.id)).toEqual(["close"]);
+		} finally {
+			h.overlay.dispose();
+		}
+	});
 
 	it("clears a confirmed native tools search before applying the selection", () => {
 		const h = make({ advisors: [{ name: "Reviewer" }] });

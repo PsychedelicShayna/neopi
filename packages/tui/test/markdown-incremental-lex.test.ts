@@ -5,6 +5,7 @@ import { TERMINAL } from "@oh-my-pi/pi-tui/terminal-capabilities";
 import * as latexBlock from "@oh-my-pi/pi-tui/latex-block";
 import { Lexer } from "@oh-my-pi/pi-utils/marked";
 import { defaultMarkdownTheme } from "./test-themes.js";
+import { setExtensionLinks } from "@oh-my-pi/pi-tui/render/extension-links";
 
 // E2 contract: the streaming incremental lexer (lex(prefix) ++ lex(tail), reusing
 // frozen blank-line-bounded blocks) must produce BYTE-IDENTICAL output to a fresh
@@ -20,9 +21,9 @@ import { defaultMarkdownTheme } from "./test-themes.js";
 
 const THEME = defaultMarkdownTheme;
 
-function renderCold(text: string, width: number): readonly string[] {
+function renderCold(text: string, width: number, markdownTheme: MarkdownTheme = THEME): readonly string[] {
 	clearRenderCache();
-	const out = new Markdown(text, 0, 0, THEME).render(width);
+	const out = new Markdown(text, 0, 0, markdownTheme).render(width);
 	clearRenderCache();
 	return out;
 }
@@ -38,20 +39,20 @@ function renderColdTransient(text: string, width: number, markdownTheme: Markdow
 
 /** Reveal `full` in `step`-char increments through ONE reused (streaming) instance
  *  and assert each step matches a cold full-lex render of the same prefix. */
-function assertIdenticalGrowth(full: string, width = 60, step = 13): void {
-	const streaming = new Markdown("", 0, 0, THEME);
+function assertIdenticalGrowth(full: string, width = 60, step = 13, markdownTheme: MarkdownTheme = THEME): void {
+	const streaming = new Markdown("", 0, 0, markdownTheme);
 	for (let len = 1; len <= full.length; len += step) {
 		const slice = full.slice(0, len);
 		clearRenderCache();
 		streaming.setText(slice);
 		const streamLines = streaming.render(width);
-		const oracle = renderCold(slice, width);
+		const oracle = renderCold(slice, width, markdownTheme);
 		expect(streamLines).toEqual(oracle);
 	}
 	clearRenderCache();
 	streaming.setText(full);
 	const streamLines = streaming.render(width);
-	expect(streamLines).toEqual(renderCold(full, width));
+	expect(streamLines).toEqual(renderCold(full, width, markdownTheme));
 }
 
 /** Same as {@link assertIdenticalGrowth} but with a TRANSIENT streaming instance,
@@ -514,6 +515,12 @@ describe("Markdown incremental streaming lex (E2)", () => {
 
 	it("transient render-prefix cache: table growing in the tail is byte-identical", () => {
 		assertIdenticalGrowthTransient(TABLE, 60, 7);
+	});
+
+	// A settled stream prefix republished in final mode reuses its frozen rows;
+	// they go to scrollback, so they must match a cold full-fidelity render.
+	it("final-mode growth through a frozen table and highlighted fence is byte-identical", () => {
+		assertIdenticalGrowth(`${TABLE}\n\n${FENCED}`, 60, 7, getMarkdownTheme());
 	});
 
 	it("a width change mid-stream still matches a cold render at the new width", () => {
@@ -1159,6 +1166,65 @@ describe("Locked streaming tables", () => {
 		const locked = new Markdown(full, 0, 0, THEME);
 		locked.tableLocks = locks;
 		expect(locked.render(60)).toEqual(plain);
+	});
+
+	it("waits for a finished body row before locking, so the header alone never sizes the columns", () => {
+		const locks: TableLocks = new Map();
+		const live = new Markdown("", 0, 0, THEME);
+		live.tableLocks = locks;
+		live.transientRenderCache = true;
+		for (const partial of [header, `${header}| a much longer key cell | a`]) {
+			live.setText(partial);
+			live.render(60);
+			expect(live.lockOpenTable()).toBe(false);
+		}
+		const firstRow = `${header}| a much longer key cell | a much longer value cell |\n`;
+		live.setText(`${firstRow}| x`);
+		live.render(60);
+		expect(live.lockOpenTable()).toBe(true);
+		// The lock is filled by the next render, with the first row's widths.
+		live.render(60);
+		clearRenderCache();
+		const firstRowBorder = new Markdown(firstRow, 0, 0, THEME).render(60)[0];
+		// A longer later row would widen the key column of an unlocked render;
+		// the final locked render keeps the widths pinned while streaming.
+		const full = `${firstRow}| a key cell that is longer still | v |\n`;
+		clearRenderCache();
+		expect(new Markdown(full, 0, 0, THEME).render(60)[0]).not.toEqual(firstRowBorder);
+		clearRenderCache();
+		const locked = new Markdown(full, 0, 0, THEME);
+		locked.tableLocks = locks;
+		expect(locked.render(60)[0]).toEqual(firstRowBorder);
+	});
+
+	it("draws a locked table's extension links with the markers of an unlocked render", () => {
+		// A themed header under a proseFg default style is rendered again after the
+		// width measurement; locked widths skip that measurement entirely, so the
+		// link markers must not depend on whether it ran.
+		setExtensionLinks(["demo"]);
+		try {
+			const style = { color: (text: string) => `\x1b[36m${text}\x1b[39m`, proseFg: true };
+			const markdownTheme: MarkdownTheme = { ...THEME, tableHeader: text => `\x1b[1m${text}\x1b[22m` };
+			const table = "| [head](demo:h) | Value |\n|---|---|\n| [cell](demo:c) | d |\n| [more](demo:m) | e |\n";
+			const locks: TableLocks = new Map();
+			const live = new Markdown("", 0, 0, markdownTheme, style);
+			live.tableLocks = locks;
+			live.transientRenderCache = true;
+			live.setText(`${table}| x`);
+			live.render(60);
+			expect(live.lockOpenTable()).toBe(true);
+			live.render(60);
+			clearRenderCache();
+			const unlocked = new Markdown(table, 0, 0, markdownTheme, style).render(60);
+			expect(unlocked.join("\n")).toContain("omp-extension-link");
+			clearRenderCache();
+			const locked = new Markdown(table, 0, 0, markdownTheme, style);
+			locked.tableLocks = locks;
+			expect(locked.render(60)).toEqual(unlocked);
+		} finally {
+			setExtensionLinks([]);
+			clearRenderCache();
+		}
 	});
 
 	it("keeps a row with an unresolved reference label out of the stable text", () => {

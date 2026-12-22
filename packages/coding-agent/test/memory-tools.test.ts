@@ -376,13 +376,15 @@ describe("retain.execute", () => {
 
 		expect(retainBatchSpy).toHaveBeenCalledTimes(2);
 		const requests = retainBatchSpy.mock.calls.map(([, items]) =>
-			items.map(item => ({ content: item.content, tags: item.tags })),
+			items
+				.map(item => ({ content: item.content, tags: item.tags }))
+				.sort((a, b) => a.content.localeCompare(b.content)),
 		);
 		expect(requests).toEqual(
 			expect.arrayContaining([
 				[
-					{ content: "pi uses tabs", tags: ["project:pi"] },
 					{ content: "pi builds with bun", tags: ["project:pi"] },
+					{ content: "pi uses tabs", tags: ["project:pi"] },
 				],
 				[{ content: "the user prefers zsh across projects", tags: undefined }],
 			]),
@@ -402,9 +404,12 @@ describe("retain.execute", () => {
 		await registeredState?.flushRetainQueue();
 
 		expect(retainBatchSpy).toHaveBeenCalledTimes(1);
-		expect(retainBatchSpy.mock.calls[0][1].map(item => ({ content: item.content, tags: item.tags }))).toEqual([
-			{ content: "shared fact", tags: undefined },
+		const items = retainBatchSpy.mock.calls[0][1]
+			.map(item => ({ content: item.content, tags: item.tags }))
+			.sort((a, b) => a.content.localeCompare(b.content));
+		expect(items).toEqual([
 			{ content: "explicitly global fact", tags: undefined },
+			{ content: "shared fact", tags: undefined },
 		]);
 	});
 
@@ -1066,9 +1071,34 @@ describe("Mnemopi backend lifecycle", () => {
 
 		expect(warn).toHaveBeenCalledWith("Mnemopi: lifecycle hook failed", {
 			banks: ["test-bank"],
-			operation: "agent_end retention",
+			operation: "turn-end retention",
 			error: "Cannot use a closed database",
 		});
+	});
+
+	it("auto-retains on a yielded agent_pause but not a non-yielded one", async () => {
+		const listeners = new Set<AgentSessionEventListener>();
+		const entries = [{ type: "message", message: { role: "user", content: "turn one" } }];
+		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 1 }), {
+			entries: () => entries,
+			listeners,
+		});
+		state.attachSessionListeners();
+		const retained = Promise.withResolvers<void>();
+		const retainSpy = vi.spyOn(state, "retainMessages").mockImplementation(async () => retained.resolve());
+		const emit = (yielded: boolean) => {
+			for (const listener of listeners) {
+				listener({ type: "agent_pause", messages: [], yielded, awaiting: yielded } as never);
+			}
+		};
+
+		emit(false);
+		expect(retainSpy).not.toHaveBeenCalled();
+		emit(true);
+		await retained.promise;
+
+		expect(retainSpy).toHaveBeenCalledTimes(1);
+		expect(retainSpy.mock.calls[0][0]).toEqual([{ role: "user", content: "turn one" }]);
 	});
 
 	it("contains failures before agent-start recall reaches its internal bank guard", async () => {
@@ -1998,6 +2028,37 @@ describe("recall.execute (Mnemopi backend)", () => {
 		const tool = MemoryRecallTool.createIf(makeSession(settings))!;
 		const result = await tool.execute("call-mnemopi-partial-failure", { query: "nonexistent query" });
 		expect(result.content[0]).toEqual({ type: "text", text: "No relevant memories found." });
+	});
+
+	it("merges parallel scoped recalls in bank order and keeps a target whose fallback query fails", async () => {
+		const state = registerMnemopiState(
+			makeMnemopiConfig({
+				scoping: "per-project-tagged",
+				bank: "project-bank",
+				globalBank: "global-bank",
+			}),
+		);
+		const targets = state.getScopedRecallTargets();
+		expect(targets).toHaveLength(2);
+		const projectBank = targets[0].bank;
+		const timestamp = "2026-01-01T00:00:00.000Z";
+		const row = (id: string, content: string, score: number) => ({ id, content, source: null, timestamp, score });
+		const { promise: projectGate, resolve: openProject } = Promise.withResolvers<void>();
+		for (const target of targets) {
+			vi.spyOn(target.memory, "recallEnhanced").mockImplementation(async (query, _limit, options) => {
+				if (options?.channelId === projectBank) {
+					// The project bank answers last; its tie must still win as the first bank.
+					await projectGate;
+					return [row("project-copy", "shared espresso note", 0.5)];
+				}
+				openProject();
+				if (query !== "project bank espresso notes") throw new Error("shared fallback failed");
+				return [row("global-copy", "shared espresso note", 0.5), row("global-only", "global espresso tip", 0.4)];
+			});
+		}
+
+		const recalled = await state.collectScopedRecallResults("project bank espresso notes");
+		expect(recalled.map(result => result.id)).toEqual(["project-copy", "global-only"]);
 	});
 
 	it("returns a populated text block when a retained memory exists", async () => {

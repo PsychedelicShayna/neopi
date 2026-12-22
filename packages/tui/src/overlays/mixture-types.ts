@@ -52,7 +52,11 @@ interface MemberBase {
 }
 
 export interface ModelMember extends MemberBase {
-	kind?: "model";
+	/**
+	 * `agent` keeps this member's own exchanges for the conversation and sends them
+	 * again on every later hop; a model (the default) starts each hop empty.
+	 */
+	kind?: "model" | "agent";
 	/** `provider/id[:effort]` or `@role[:effort]`. */
 	model: string;
 	/** Role preset name. */

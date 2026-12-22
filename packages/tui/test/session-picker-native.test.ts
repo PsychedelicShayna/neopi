@@ -1,10 +1,16 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { OverlayPanel } from "../src/chrome/overlay-box";
 import { TextFormField } from "../src/components/form";
 import type { DescribeContext, NativeNode } from "../src/native/node";
 import { type HistorySearchEntry, HistorySearchComponent } from "../src/overlays/history-search";
-import { type SessionSelectorEntry, SessionSelectorComponent } from "../src/overlays/session-selector";
+import {
+	type SessionListingResult,
+	type SessionSelectorEntry,
+	SessionSelectorComponent,
+} from "../src/overlays/session-selector";
 import { initTheme } from "../src/theme";
 
 const withPicker: DescribeContext = {
@@ -16,9 +22,15 @@ const withPicker: DescribeContext = {
 };
 const withoutPicker: DescribeContext = { ...withPicker, supports: kind => kind !== "picker" };
 
+const previousKeybindings = getKeybindings();
+
 beforeAll(async () => {
 	await initTheme(false);
+	// The app installs its keymap before any picker opens; `getKeybindings()` alone knows only `tui.*` actions.
+	setKeybindings(KeybindingsManager.inMemory());
 });
+
+afterAll(() => setKeybindings(previousKeybindings));
 
 const HOUR = 3_600_000;
 
@@ -64,7 +76,6 @@ describe("session selector picker", () => {
 		return new SessionSelectorComponent(
 			[today, todayToo, old],
 			s => opts.resumed?.push(s.id),
-			() => {},
 			() => {},
 			{
 				onDelete: async s => {
@@ -176,6 +187,273 @@ describe("session selector picker", () => {
 	});
 });
 
+describe("session list states", () => {
+	const old = session("a", "Actual session", 0);
+
+	/** In every transport the explanation replaces rows, not the input or a synthetic selection. */
+	function expectState<T extends SessionSelectorEntry>(
+		selector: SessionSelectorComponent<T>,
+		expected: string,
+		state: "ready" | "loading" | "error" = "ready",
+	) {
+		const root = selector.describe(withPicker);
+		const p = props(root);
+		expect(p.state).toBe(state);
+		expect(state === "ready" ? p.empty : p.message).toBe(expected);
+		expect(state === "ready" ? p.message : p.empty).toBeUndefined();
+		expect(p.order).toEqual([]);
+		expect(p.selected).toBeNull();
+		expect(root.c ?? []).toHaveLength(0);
+		expect(p.confirm).toBeNull();
+		expect(p.actions?.map(action => action.id)).not.toContain("delete");
+		expect(p.actions?.map(action => action.id)).not.toContain("resume");
+		expect(p.actions?.map(action => action.id)).not.toContain("rename");
+		expect(p.actions?.map(action => action.id)).not.toContain("pin");
+		const fallback = JSON.stringify(selector.describe(withoutPicker));
+		expect(fallback).toContain(expected);
+		expect(fallback).not.toContain('"k":"list"');
+		expect(fallback).not.toContain("delete (list)");
+		const ansi = Bun.stripANSI(selector.render(150).join("\n"));
+		expect(ansi).toContain(expected);
+		expect(ansi).not.toContain("delete (list)");
+		return p;
+	}
+
+	it("distinguishes genuinely empty folder and all-projects scopes and explains how to save a session", () => {
+		const selector = new SessionSelectorComponent(
+			[],
+			() => {},
+			() => {},
+			{ allSessions: { sessions: [] } },
+		);
+		expectState(selector, "No sessions in current folder. Send a message to save a session here.");
+		expect(Bun.stripANSI(selector.render(80).join("\n"))).toContain("save a session here.");
+		selector.handleInput("\t");
+		expectState(selector, "No saved sessions yet. Start NeoPi and send a message to save one.");
+	});
+
+	it("does not offer a non-existent scope in a custom single-source picker", () => {
+		const selector = new SessionSelectorComponent(
+			[],
+			() => {},
+			() => {},
+			{
+				title: "Import sessions",
+				scopeLabel: false,
+				showCwd: true,
+			},
+		);
+		const p = expectState(
+			selector,
+			"No saved sessions in this source. Save a session in the source app, then reopen this list.",
+		);
+		expect(p.actions?.map(action => action.id)).not.toContain("scope");
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).not.toContain("all projects");
+		expect(JSON.stringify(selector.describe(withoutPicker))).not.toContain('"k":"tabs"');
+	});
+
+	it("shows no matches without first-use copy, clears with Esc or the picker action, and does not activate stale rows", () => {
+		const selected: SessionSelectorEntry[] = [];
+		const removed: SessionSelectorEntry[] = [];
+		const selector = new SessionSelectorComponent(
+			[old],
+			s => selected.push(s),
+			() => {},
+			{
+				onDelete: async s => {
+					removed.push(s);
+					return true;
+				},
+				onRename: async () => "renamed",
+				onSetPinned: async () => {},
+			},
+		);
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+		selector.handleInput("/");
+		type(selector, "re:^zzzz$");
+		selector.handleInput("\r");
+		const p = expectState(selector, "No matching sessions. Press Esc to clear the search.");
+		expect(p.total).toBe(1);
+		expect(p.actions?.find(action => action.id === "clear")?.label).toBe("Clear search");
+		selector.handleInput("\r");
+		selector.handleInput("\x1b[3~"); // Delete
+		selector.handleNativeEvent({ type: "activate", key: "list", item: old.path });
+		selector.handleNativeEvent({ type: "activate", key: "", item: old.path });
+		selector.handleNativeEvent({ type: "action", key: "", act: "delete", mods: [] });
+		selector.handleNativeEvent({ type: "action", key: "", act: "delete-confirm", mods: [] });
+		expect(selected).toEqual([]);
+		expect(removed).toEqual([]);
+		expect(props(selector.describe(withPicker)).confirm).toBeNull();
+		selector.handleInput("\x1b");
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+		selector.handleInput("/");
+		type(selector, "re:^zzzz$");
+		selector.handleNativeEvent({ type: "action", key: "", act: "clear", mods: [] });
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+	});
+
+	it("uses one invalid-regex diagnostic instead of the previous matching rows or their actions", () => {
+		const selected: SessionSelectorEntry[] = [];
+		const removed: SessionSelectorEntry[] = [];
+		const selector = new SessionSelectorComponent(
+			[old],
+			s => selected.push(s),
+			() => {},
+			{
+				onDelete: async s => {
+					removed.push(s);
+					return true;
+				},
+			},
+		);
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+		selector.handleInput("/");
+		type(selector, "re:[");
+		const p = props(selector.describe(withPicker));
+		const message = p.message as string;
+		expect(message).toMatch(/^Invalid regex: .+/);
+		expectState(selector, message, "error");
+		expect(p.subtitle).toBeUndefined();
+		const ansi = Bun.stripANSI(selector.render(150).join("\n"));
+		expect(ansi.match(/Invalid regex:/g)).toHaveLength(1);
+		expect(ansi).not.toContain("Actual session");
+		selector.handleInput("\r");
+		selector.handleNativeEvent({ type: "activate", key: "list", item: old.path });
+		selector.handleNativeEvent({ type: "action", key: "", act: "resume", mods: [] });
+		selector.handleNativeEvent({ type: "action", key: "", act: "delete", mods: [] });
+		expect(selected).toEqual([]);
+		expect(removed).toEqual([]);
+		expect(props(selector.describe(withPicker)).confirm).toBeNull();
+		selector.handleNativeEvent({ type: "action", key: "", act: "clear", mods: [] });
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+	});
+
+	it("shows an unsupported or unknown saved scope without exposing unrelated folder rows", () => {
+		const selector = new SessionSelectorComponent(
+			[old],
+			() => {},
+			() => {},
+			{ scopeLabel: false },
+		);
+		selector.restoreNavigation({ scope: "all" });
+		expectState(
+			selector,
+			"Unavailable: This session source does not offer an all-projects scope. Close and reopen to view its sessions.",
+		);
+		selector.restoreNavigation({ scope: "retired-scope" });
+		expectState(selector, "Unavailable: The saved session scope is unknown. Close and reopen the session list.");
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).not.toContain("Actual session");
+	});
+
+	it("shows actual lazy load and rejection on the requested scope, never on the folder underneath", async () => {
+		const load = Promise.withResolvers<{ sessions: SessionSelectorEntry[] }>();
+		const selector = new SessionSelectorComponent(
+			[old],
+			() => {},
+			() => {},
+			{ loadAllSessions: () => load.promise },
+		);
+		selector.describe(withPicker); // Seed a preview before switching scopes.
+		selector.handleInput("\t");
+		expectState(selector, "Loading all projects…", "loading");
+		const reason = "Storage couldn't be read because a parent directory is inaccessible (EACCES).";
+		load.reject(new Error(reason));
+		await load.promise.catch(() => {});
+		expectState(selector, `Error: Could not list sessions across all projects: ${reason}`, "error");
+		expect(Bun.stripANSI(selector.render(80).join("\n"))).toContain("(EACCES).");
+		selector.handleInput("\t");
+		expect(props(selector.describe(withPicker)).selected).toBe(old.path);
+		expect(props(selector.describe(withPicker)).message).toBeUndefined();
+	});
+
+	it("settles a loading preliminary folder list even when it completes with the same empty array", async () => {
+		const sessions: SessionSelectorEntry[] = [];
+		const complete = Promise.withResolvers<SessionListingResult>();
+		const selector = new SessionSelectorComponent(
+			sessions,
+			() => {},
+			() => {},
+			{ completeSessions: complete.promise },
+		);
+		expectState(selector, "Loading sessions in the current folder…", "loading");
+		complete.resolve({ sessions });
+		await complete.promise;
+		expectState(selector, "No sessions in current folder. Send a message to save a session here.");
+	});
+
+	it("keeps preliminary rows usable and reports a partial failure only in its own scope", async () => {
+		const complete = Promise.withResolvers<SessionListingResult>();
+		const ready = [old];
+		const selector = new SessionSelectorComponent(
+			ready,
+			() => {},
+			() => {},
+			{
+				allSessions: { sessions: ready.slice(), complete: complete.promise },
+				onDelete: async () => false,
+			},
+		);
+		complete.reject(new Error("scan failed"));
+		await complete.promise.catch(() => {});
+		expect(props(selector.describe(withPicker)).subtitle).toBeUndefined();
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).not.toContain("scan failed");
+		selector.handleInput("\t");
+		const p = props(selector.describe(withPicker));
+		expect(p.state).toBe("ready");
+		expect(p.selected).toBe(old.path);
+		expect(p.actions?.find(action => action.id === "delete")).toBeDefined();
+		expect(p.subtitle).toContain("scan failed");
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain("scan failed");
+		expect(JSON.stringify(selector.describe(withoutPicker))).toContain("scan failed");
+	});
+
+	it("keeps healthy folder results and reports read failures alongside a filter miss", () => {
+		const selector = new SessionSelectorComponent(
+			[old],
+			() => {},
+			() => {},
+			{ folderReadError: "unreadable sibling" },
+		);
+		const warning = "Some sessions could not be read: unreadable sibling";
+		expect(props(selector.describe(withPicker))).toMatchObject({ selected: old.path, subtitle: warning });
+		selector.handleInput("/");
+		selector.handleInput("re:^none$");
+		selector.handleInput("\r");
+		expect(props(selector.describe(withPicker))).toMatchObject({
+			state: "ready",
+			empty: expect.stringContaining("No matching sessions"),
+			subtitle: warning,
+			selected: null,
+		});
+		expect(JSON.stringify(selector.describe(withoutPicker))).toContain(warning);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(warning);
+	});
+
+	it("withdraws delete consent when the complete scan drops its preliminary target", async () => {
+		const complete = Promise.withResolvers<SessionListingResult>();
+		const removed: SessionSelectorEntry[] = [];
+		const selector = new SessionSelectorComponent(
+			[old],
+			() => {},
+			() => {},
+			{
+				completeSessions: complete.promise,
+				onDelete: async s => {
+					removed.push(s);
+					return true;
+				},
+			},
+		);
+		selector.handleNativeEvent({ type: "action", key: "", act: "delete", mods: [] });
+		expect(props(selector.describe(withPicker)).confirm?.act).toBe("delete-confirm");
+		complete.resolve({ sessions: [], readError: "transcript inaccessible" });
+		await complete.promise;
+		expectState(selector, "Error: Could not list sessions in the current folder: transcript inaccessible", "error");
+		selector.handleNativeEvent({ type: "action", key: "", act: "delete-confirm", mods: [] });
+		expect(removed).toEqual([]);
+	});
+});
+
 describe("session selector rename", () => {
 	interface RenameCall {
 		id: string;
@@ -187,7 +465,6 @@ describe("session selector rename", () => {
 		const entries = [session("a", "Alpha", 0), session("b", "Beta", 1), session("c", "Gamma", 40 * 24 * HOUR)];
 		const selector = new SessionSelectorComponent(
 			entries,
-			() => {},
 			() => {},
 			() => {},
 			{
@@ -301,12 +578,16 @@ describe("session selector rename", () => {
 describe("history search picker", () => {
 	const now = Math.floor(Date.now() / 1000);
 	const entries: HistorySearchEntry[] = [
-		{ prompt: "deploy the release\nwith notes", created_at: now - 60, cwd: "/work/app" },
-		{ prompt: "routine status", created_at: now - 7200 },
+		{ id: 1, prompt: "deploy the release\nwith notes", created_at: now - 60, cwd: "/work/app" },
+		{ id: 2, prompt: "routine status", created_at: now - 7200 },
 	];
 	const source = {
 		getRecent: (limit: number) => entries.slice(0, limit),
 		search: (query: string) => entries.filter(e => e.prompt.includes(query)),
+		delete: (id: number) => {
+			const index = entries.findIndex(entry => entry.id === id);
+			if (index >= 0) entries.splice(index, 1);
+		},
 	};
 
 	it("hoists a keyed md picker from the dock and inserts on activate", () => {

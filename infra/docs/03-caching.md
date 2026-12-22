@@ -9,8 +9,9 @@ vmon sandboxes share no filesystem: every job forks the same `omp-ci` snapshot a
 | Bazel install base + fetched output base, bazelisk's Bazel | `~/.cache/bazel`, `~/.cache/bazelisk` in the template | template build | vmon jobs |
 | bun package store | `~/.bun/install/cache` in the template; `bun-<os>-<lockhash>` Actions cache entry | template build; main's GitHub-hosted jobs (`bun-cache-warm.yml`, release jobs) | vmon jobs (template); GitHub-hosted jobs (Actions cache) |
 | Cargo registry | `~/.cargo/registry` in the template | template build | `check` (`cargo fetch --locked`, then offline `cargo deny`) |
-| linux-x64 addon pair | Actions cache `natives-linux-x64-v1-<native inputs hash>` | main's `native_addons` | PR `native_addons` |
-| Addons within a run | workflow artifacts `natives-linux-x64`, `native-addons` (1 day) | `native_addons`, `native_addons_cross` | test and release jobs (`.github/actions/native-artifacts`) |
+| Native addons, per target | Actions cache `native-addon-v1-<target>-<native inputs hash>` | nightly/neopi `native_legs_x64`, `native_legs_cross` legs on a miss | the same legs (exact key only); PR `native_addons` (linux-x64 pair, newest entry as fallback) |
+| Bazel repository cache on GitHub-hosted runners | Actions cache `bazel-repo-v1-<target>-<toolchain inputs hash>` | nightly addon legs on a miss, under 400 MiB | addon legs on a miss |
+| Addons within a run | workflow artifacts `native-leg-<group>-<target>`, then `natives-linux-x64`, `native-addons` (1 day) | addon legs, then `native_addons`, `native_addons_cross` | `native_addons`, `native_addons_cross`; test and release jobs (`.github/actions/native-artifacts`) |
 
 Template caches are refreshed by rebuilding `omp-ci` ([02-omp-ci-template.md](02-omp-ci-template.md#2-freshness)).
 

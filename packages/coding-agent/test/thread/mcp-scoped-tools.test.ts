@@ -6,11 +6,9 @@ import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { MCPManager } from "../../src/mcp/manager";
 import { createMCPProxyTools } from "../../src/task/executor";
-import { authService } from "../../src/thread/services/auth";
-import { integrationsThreadService } from "../../src/thread/services/integrations";
-import { settingsThreadService } from "../../src/thread/services/settings";
 import { LOADED_TOOL, LOADER_TOOL } from "../fixtures/lazy-loader-mcp";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
+import { INTEGRATIONS_WORKER_SERVICES } from "../fixtures/integrations-worker-services";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
@@ -31,7 +29,7 @@ beforeEach(async () => {
 	MCPManager.setInstance(manager);
 	fixture = await startServiceWorker<IntegrationsProbe>(
 		new URL("../fixtures/integrations-worker.ts", import.meta.url),
-		[settingsThreadService, authService, integrationsThreadService],
+		INTEGRATIONS_WORKER_SERVICES,
 	);
 });
 
@@ -58,7 +56,7 @@ it("a worker hosting two sessions reads each session's own MCP tool view", async
 it("attributes identical provider call IDs to each worker's own completed call", async () => {
 	const sibling = await startServiceWorker<IntegrationsProbe>(
 		new URL("../fixtures/integrations-worker.ts", import.meta.url),
-		[settingsThreadService, authService, integrationsThreadService],
+		INTEGRATIONS_WORKER_SERVICES,
 	);
 	try {
 		const barrier = new Int32Array(new SharedArrayBuffer(4));

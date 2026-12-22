@@ -73,6 +73,7 @@ describe("hosted export viewer build", () => {
 		it(`reports a missing ${dependency} dependency before mutating the page`, () => {
 			const status = {
 				textContent: "Loading viewer…",
+				dataset: {},
 				remove: () => {
 					throw new Error("Status removed");
 				},
@@ -96,7 +97,7 @@ describe("hosted export viewer build", () => {
 	}
 
 	it("catches synchronous initialization failures and renders them as status text", () => {
-		const status = { textContent: "Loading viewer…" };
+		const status = { textContent: "Loading viewer…", dataset: { errorPrefix: "No se pudo cargar el visor: " } };
 		runInNewContext(bytes.toString("utf8"), {
 			ompMarkdown: { Marked },
 			hljs: { getLanguage() {}, highlight() {}, highlightAuto() {} },
@@ -109,7 +110,7 @@ describe("hosted export viewer build", () => {
 				},
 			},
 		});
-		expect(status.textContent).toContain("Failed to load viewer:");
+		expect(status.textContent.startsWith(status.dataset.errorPrefix)).toBe(true);
 		expect(status.textContent).toContain("<img src=x onerror=alert(1)>");
 	});
 

@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { renderComposerShapePreview } from "../src/overlays/composer-shape-preview";
+import { ComposerShapePreview, renderComposerShapePreview } from "../src/overlays/composer-shape-preview";
 import { getComposerShapeOptions, installExtensionComposerShape } from "../src/overlays/composer-shape-registry";
-import { initTheme, setTheme } from "../src/theme/theme";
+import { initTheme, setTheme, theme } from "../src/theme/theme";
 import { type ComposerStyle, visibleWidth } from "../src/index";
 
 beforeAll(async () => {
@@ -9,6 +9,27 @@ beforeAll(async () => {
 });
 
 describe("composer shape preview", () => {
+	it("keeps the option label plain and styles only the bronze glyph in previews", () => {
+		const band = getComposerShapeOptions().find(option => option.value === "band")!;
+		const mark = theme.symbol("provenance.star");
+		expect(band.provenance).toBe("bronze");
+		expect(band.label).not.toContain(mark);
+		expect(Bun.stripANSI(band.label)).toBe(band.label);
+		const preview = new ComposerShapePreview("band");
+		expect(preview.render(80).join("\n")).toContain(theme.fg("provenanceBronze", mark));
+		expect(preview.describe().c).toContainEqual(
+			expect.objectContaining({
+				k: "text",
+				p: expect.objectContaining({
+					spans: expect.arrayContaining([
+						{ t: band.label, s: "strong" },
+						{ t: ` ${mark}`, s: "provenanceBronze" },
+					]),
+				}),
+			}),
+		);
+	});
+
 	it("resolves transparent composer preview text away from the terminal default", async () => {
 		// The built-in `light` theme leaves `text` empty; a transparent shape must
 		// still emit an explicit contrast foreground instead of ESC[39m, matching

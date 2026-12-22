@@ -57,16 +57,37 @@ async function session(content: string): Promise<string> {
 	return file;
 }
 
-/** Counts bytes read through `Bun.file().bytes()` until `restore()`; `reset()` zeroes the count. */
-function observeReads(file: string): { readonly bytes: number; reset(): void; restore(): void } {
+type HandleRead = (this: fs.FileHandle, ...args: unknown[]) => Promise<{ bytesRead: number }>;
+
+/**
+ * Counts bytes read through `Bun.file().bytes()` and `FileHandle.read()` until `restore()`; `reset()` zeroes the
+ * count.
+ */
+async function observeReads(
+	file: string,
+	afterRead?: (size: number) => Promise<void>,
+): Promise<{ readonly bytes: number; reset(): void; restore(): void }> {
 	const prototype: Bun.BunFile = Object.getPrototypeOf(Bun.file(file));
 	const original = prototype.bytes;
+	const handle = await fs.open(file, "r");
+	const handlePrototype: fs.FileHandle = Object.getPrototypeOf(handle);
+	await handle.close();
+	const originalRead = handlePrototype.read as unknown as HandleRead;
 	let bytes = 0;
 	const observer = spyOn(prototype, "bytes").mockImplementation(async function (this: Bun.BunFile) {
 		const read = await original.call(this);
 		bytes += read.length;
 		return read;
 	});
+	const handleObserver = spyOn(handlePrototype, "read").mockImplementation(async function (
+		this: fs.FileHandle,
+		...args: unknown[]
+	) {
+		const result = await originalRead.apply(this, args);
+		bytes += result.bytesRead;
+		if (afterRead) await afterRead(result.bytesRead);
+		return result;
+	} as unknown as fs.FileHandle["read"]);
 	return {
 		get bytes() {
 			return bytes;
@@ -76,6 +97,7 @@ function observeReads(file: string): { readonly bytes: number; reset(): void; re
 		},
 		restore() {
 			observer.mockRestore();
+			handleObserver.mockRestore();
 		},
 	};
 }
@@ -208,7 +230,7 @@ describe("incremental stats ingestion", () => {
 		closeDb();
 		const tail = assistant("second");
 		await fs.appendFile(file, tail);
-		const reads = observeReads(file);
+		const reads = await observeReads(file);
 		try {
 			await syncAllSessions({ workers: 1 });
 			expect(reads.bytes).toBeLessThan(Buffer.byteLength(tail) + 4096);
@@ -243,7 +265,7 @@ describe("incremental stats ingestion", () => {
 		const file = await session(content);
 		await syncAllSessions({ workers: 1 });
 
-		const reads = observeReads(file);
+		const reads = await observeReads(file);
 		try {
 			await renumberDevice(file);
 			await syncAllSessions({ workers: 1 });
@@ -318,6 +340,30 @@ describe("incremental stats ingestion", () => {
 		await syncAllSessions({ workers: 1 });
 		expect(getOverallStats().totalRequests).toBe(1);
 		expect(getOverallStats().totalPremiumRequests).toBe(1);
+	});
+
+	it("rebuilds when an indexed row changes between its read and the next append", async () => {
+		const original = assistant("first");
+		const file = await session(original);
+		let edited = false;
+		const reads = await observeReads(file, async size => {
+			if (edited || size !== Buffer.byteLength(original)) return;
+			edited = true;
+			// The parser has the original row in memory. Change its usage inside
+			// the cursor window before it can take a second read of those bytes.
+			await fs.writeFile(file, original.replace('"input":10', '"input":99'));
+		});
+		try {
+			await syncAllSessions({ workers: 1 });
+		} finally {
+			reads.restore();
+		}
+		expect(edited).toBe(true);
+		expect(getOverallStats().totalInputTokens).toBe(10);
+
+		await fs.appendFile(file, assistant("second"));
+		await syncAllSessions({ workers: 1 });
+		expect(getOverallStats().totalInputTokens).toBe(109);
 	});
 
 	it("detects a same-inode rewrite that grows past the previous cursor", async () => {

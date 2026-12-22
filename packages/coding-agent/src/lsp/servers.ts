@@ -49,15 +49,18 @@ export interface LspWarmupResult {
 
 /** Options for warming up LSP servers */
 export interface LspWarmupOptions {
+	/** Reuse discovery's snapshot only when warming up immediately at startup. */
+	config?: LspConfig;
 	/** Called when starting to connect to servers */
 	onConnecting?: (serverNames: string[]) => void;
 }
 
+/** Startup probes must not seed the lazy config cache: servers may be installed before first use. */
 export function discoverStartupLspServers(
 	cwd: string,
 	status: LspStartupServerInfo["status"] = "connecting",
+	config: LspConfig = loadConfig(cwd),
 ): LspStartupServerInfo[] {
-	const config = loadConfig(cwd);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
 		status,
@@ -70,11 +73,11 @@ export function discoverStartupLspServers(
  * This should be called at startup to avoid cold-start delays.
  *
  * @param cwd - Working directory to detect and start servers for
- * @param options - Optional callbacks for progress reporting
+ * @param options - Optional startup config and progress callback
  * @returns Status of each server that was started
  */
 export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = loadConfig(cwd);
+	const config = options?.config ?? loadConfig(cwd);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -87,7 +90,13 @@ export async function warmupLspServers(cwd: string, options?: LspWarmupOptions):
 	// Servers that don't respond quickly will be initialized lazily on first use
 	const results = await Promise.allSettled(
 		lspServers.map(async ([name, serverConfig]) => {
-			const client = await getOrCreateClient(serverConfig, cwd, serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS);
+			const client = await getOrCreateClient(
+				serverConfig,
+				cwd,
+				serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS,
+				undefined,
+				config,
+			);
 			return { name, client, fileTypes: serverConfig.fileTypes };
 		}),
 	);

@@ -21,7 +21,8 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 /** Presentation and capability controls for the standalone session picker. */
 export interface SessionPickerOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
 	/** Complete listing replacing the preliminary `sessions` once it settles. */
-	completeSessions?: Promise<T[]>;
+	completeSessions?: SessionListing<T>["complete"];
+	folderReadError?: string;
 	allSessions?: SessionListing<T>;
 	title?: string;
 	scopeLabel?: string | false;
@@ -65,16 +66,13 @@ export async function selectSession<T extends SessionSelectorEntry>(
 				sessions,
 				(session: T) => finish(session),
 				() => finish(null),
-				() => {
-					ui.stop();
-					process.exit(0);
-				},
 				{
 					onDelete: options.allowDelete === false ? undefined : host.deleteSession,
 					onRename: options.onRename ?? host.renameSession,
 					onSetPinned: host.setSessionPinned,
 					historyMatcher,
 					completeSessions: options.completeSessions,
+					folderReadError: options.folderReadError,
 					loadAllSessions: options.allowGlobalScope === false ? undefined : host.loadAllSessions,
 					allSessions: options.allSessions,
 					getTerminalRows: () => ui.terminal.rows,

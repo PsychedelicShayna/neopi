@@ -3,10 +3,18 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as ai from "@oh-my-pi/pi-ai";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as classifier from "../src/auto-thinking/classifier";
+import type { ModelRegistry } from "../src/config/model-registry";
+import { formatModelStringWithRouting } from "../src/config/model-resolver";
 import { Settings, resetSettingsForTest } from "../src/config/settings";
 import { createDefinitionGenerator, type DefinitionGenerator } from "../src/task/definition-generation";
 import { cfgDefinitionGenerationConversationTtlMs } from "../src/task/settings";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const model = buildModel({
 	id: "generator",
@@ -21,6 +29,11 @@ const model = buildModel({
 	maxTokens: 8192,
 });
 const authorModel = buildModel({ ...model, id: "author", name: "Author" });
+const reasoningAuthor: ai.Model = {
+	...buildModel({ ...model, id: "thinker", name: "Thinker", reasoning: true }),
+	reasoning: true,
+	thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+};
 interface Definition {
 	name: string;
 	description: string;
@@ -35,6 +48,58 @@ const schema = {
 	},
 	required: ["name", "description"],
 };
+/** A registry double that serves `available` as both the routable pool and each provider's catalog. */
+function registry(available: ai.Model[], key = "test-key"): ModelRegistry {
+	return {
+		refresh: async () => {},
+		getAvailable: () => available,
+		getProviderModels: (provider: string) => available.filter(candidate => candidate.provider === provider),
+		hasConcreteAuth: () => true,
+		resolver: () => async () => key,
+	} as unknown as ModelRegistry;
+}
+/** One Messages API answer streamed as server-sent events: adaptive thinking, then one submission per argument. */
+function anthropicSubmission(...submissions: Record<string, unknown>[]): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: "msg_definition",
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-4-7",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" } },
+		{ type: "content_block_stop", index: 0 },
+		...submissions.flatMap((fields, offset) => {
+			const index = offset + 1;
+			return [
+				{
+					type: "content_block_start",
+					index,
+					content_block: { type: "tool_use", id: `toolu_${index}`, name: "submit_definition", input: {} },
+				},
+				{
+					type: "content_block_delta",
+					index,
+					delta: { type: "input_json_delta", partial_json: JSON.stringify(fields) },
+				},
+				{ type: "content_block_stop", index },
+			];
+		}),
+		{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
 function response(fields: Record<string, unknown>): ai.AssistantMessage {
 	return {
 		role: "assistant",
@@ -68,11 +133,7 @@ describe("structured definition generation", () => {
 		generator = createDefinitionGenerator<Definition>({
 			settings,
 			cwd: dir,
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [model, authorModel],
-				resolver: () => async () => "test-key",
-			},
+			modelRegistry: registry([model, authorModel, reasoningAuthor]),
 			schema: () => schema,
 			// These stand in for the caller's prompt templates; no provider receives them in tests.
 			systemPrompt: () => "Fixture definition schema",
@@ -215,6 +276,184 @@ describe("structured definition generation", () => {
 		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response({ description: "Generated" }));
 		await generator.generate({ definition: {}, target: "description" });
 		expect(completion.mock.calls[0][0]).toBe(authorModel);
+	});
+
+	test("a one-off author target reaches the wire once; the next run returns to the role", async () => {
+		settings.setModelRole("agent-author", "test/author");
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response({ description: "Generated" }));
+		await generator.generate({
+			definition: {},
+			target: "description",
+			authorTarget: { kind: "once", selector: "test/thinker", effort: Effort.High },
+		});
+		expect(completion.mock.calls[0][0]).toBe(reasoningAuthor);
+		expect(completion.mock.calls[0][2]).toMatchObject({ reasoning: Effort.High, disableReasoning: false });
+		// Forcing the tool would make reasoning transports drop the selected effort.
+		expect(completion.mock.calls[0][2]?.toolChoice).toBeUndefined();
+		await generator.generate({ definition: {}, target: "description" });
+		expect(completion.mock.calls[1][0]).toBe(authorModel);
+	});
+
+	test("the role's saved effort reaches the wire, and an unavailable target makes no request", async () => {
+		settings.setModelRole("agent-author", "test/thinker:low");
+		settings.setRoleEffortSelection("agent-author", { mode: "fixed", level: Effort.High });
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response({ description: "Generated" }));
+		await generator.generate({ definition: {}, target: "description" });
+		expect(completion.mock.calls[0][2]?.reasoning).toBe(Effort.High);
+		await expect(
+			generator.generate({
+				definition: {},
+				target: "description",
+				authorTarget: { kind: "once", selector: "test/thinker", effort: Effort.XHigh },
+			}),
+		).rejects.toThrow();
+		expect(completion).toHaveBeenCalledTimes(1);
+	});
+
+	test("a changed route starts a fresh conversation, keeping the old one until the new run succeeds", async () => {
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response({ description: "Role result" }));
+		const first = await generator.generate({ definition: {}, target: "description" });
+		const override = { kind: "once", selector: "test/thinker", effort: Effort.Low } as const;
+		completion.mockResolvedValueOnce({ ...response({}), stopReason: "error", errorMessage: "Provider denied" });
+		await expect(
+			generator.generate({
+				definition: {},
+				target: "description",
+				conversationId: first.conversationId,
+				authorTarget: override,
+			}),
+		).rejects.toThrow("Provider denied");
+		expect(completion.mock.calls[1][1].messages).toHaveLength(1);
+		const retained = await generator.generate({
+			definition: {},
+			target: "description",
+			conversationId: first.conversationId,
+		});
+		expect(completion.mock.calls[2][1].messages).toHaveLength(4);
+		expect(retained.conversationId).toBe(first.conversationId);
+		const switched = await generator.generate({
+			definition: {},
+			target: "description",
+			conversationId: first.conversationId,
+			authorTarget: override,
+		});
+		expect(completion.mock.calls[3][1].messages).toHaveLength(1);
+		expect(switched.conversationId).not.toBe(first.conversationId);
+		await generator.generate({ definition: {}, target: "description", conversationId: first.conversationId });
+		expect(completion.mock.calls[4][1].messages).toHaveLength(1);
+	});
+
+	test("routing pins on one aggregator model are distinct routes, on the wire and in history", async () => {
+		const router = buildModel({
+			id: "z-ai/glm-4.7",
+			name: "GLM 4.7",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+		});
+		const routed = createDefinitionGenerator<Definition>({
+			settings,
+			cwd: dir,
+			modelRegistry: registry([router]),
+			schema: () => schema,
+			systemPrompt: () => "Fixture definition schema",
+			requestPrompt: request => JSON.stringify(request),
+		});
+		try {
+			const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(response({ description: "Generated" }));
+			const pin = (upstream: string) =>
+				({ kind: "once", selector: `openrouter/z-ai/glm-4.7@${upstream}`, effort: "inherit" }) as const;
+			const first = await routed.generate({ definition: {}, target: "description", authorTarget: pin("cerebras") });
+			const second = await routed.generate({
+				definition: {},
+				target: "description",
+				conversationId: first.conversationId,
+				authorTarget: pin("openai"),
+			});
+			expect(formatModelStringWithRouting(completion.mock.calls[0][0])).toBe("openrouter/z-ai/glm-4.7@cerebras");
+			expect(formatModelStringWithRouting(completion.mock.calls[1][0])).toBe("openrouter/z-ai/glm-4.7@openai");
+			expect(completion.mock.calls[1][1].messages).toHaveLength(1);
+			expect(second.conversationId).not.toBe(first.conversationId);
+		} finally {
+			routed.dispose();
+		}
+	});
+
+	test("an Anthropic author at High sends High on the wire and still takes exactly one submission", async () => {
+		const opus = getBundledModel("anthropic", "claude-opus-4-7");
+		if (!opus) throw new Error("Expected bundled claude-opus-4-7");
+		const previousProxy = Bun.env.PI_PROXY_ANTHROPIC;
+		// A provider proxy moves first-party requests onto `globalThis.fetch`, where the spy answers them.
+		Bun.env.PI_PROXY_ANTHROPIC = "http://proxy.example.test:8080";
+		__resetProxyCache();
+		const bodies: Record<string, unknown>[] = [];
+		let reply = () => anthropicSubmission({ description: "Generated" });
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (!String(input).startsWith("https://api.anthropic.com/v1/messages"))
+					throw new Error(`Unexpected request to ${String(input)}`);
+				bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
+				return reply();
+			}),
+		);
+		const anthropic = createDefinitionGenerator<Definition>({
+			settings,
+			cwd: dir,
+			modelRegistry: registry([opus], "sk-ant-test"),
+			schema: () => schema,
+			systemPrompt: () => "Fixture definition schema",
+			requestPrompt: request => JSON.stringify(request),
+		});
+		try {
+			settings.setModelRole("agent-author", "anthropic/claude-opus-4-7");
+			settings.setRoleEffortSelection("agent-author", { mode: "fixed", level: Effort.High });
+			const result = await anthropic.generate({ definition: {}, target: "description" });
+			expect(result.fields).toEqual({ description: "Generated" });
+			expect(bodies).toHaveLength(1);
+			const body = bodies[0] as {
+				thinking?: { type?: string };
+				output_config?: { effort?: string };
+				tool_choice?: { type?: string };
+				tools?: { name?: string }[];
+			};
+			expect(body.thinking?.type).toBe("adaptive");
+			expect(body.output_config?.effort).toBe("high");
+			expect(body.tool_choice?.type ?? "auto").toBe("auto");
+			expect(body.tools?.map(tool => tool.name)).toContain("submit_definition");
+
+			// Unforced selection still accepts only one submission.
+			reply = () => anthropicSubmission({ description: "First" }, { description: "Second" });
+			await expect(anthropic.generate({ definition: {}, target: "description" })).rejects.toThrow(
+				"structured definition",
+			);
+		} finally {
+			anthropic.dispose();
+			if (previousProxy === undefined) delete Bun.env.PI_PROXY_ANTHROPIC;
+			else Bun.env.PI_PROXY_ANTHROPIC = previousProxy;
+			__resetProxyCache();
+		}
+	});
+
+	test("Auto effort is classified from the brief alone, never the references", async () => {
+		const classify = vi.spyOn(classifier, "classifyDifficulty").mockResolvedValue(Effort.High);
+		const completion = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(response({ name: "mixed", description: "Mixed" }));
+		await generator.generate({
+			definition: {},
+			target: "all",
+			baseDefinitions: [{ name: "secret", description: "SENTINEL reference body" }],
+			comment: "Make it brief",
+			authorTarget: { kind: "once", selector: "test/thinker", effort: "auto" },
+		});
+		expect(classify.mock.calls[0][0]).toEqual({ request: "Make it brief" });
+		expect(completion.mock.calls[0][1].messages[0].content).toContain("SENTINEL reference body");
+		expect(completion.mock.calls[0][2]?.reasoning).toBe(Effort.High);
 	});
 
 	test("rejects invalid, truncated, failed and unstructured output without retaining it", async () => {

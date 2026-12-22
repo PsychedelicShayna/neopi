@@ -43,26 +43,31 @@ class FakeLiveSession implements RpcLiveSession {
 function harness(levelsIntervalMs = 40) {
 	const frames: RpcLiveFrame[] = [];
 	const sessions: FakeLiveSession[] = [];
+	// start() resolves the call profile before it builds the controller: tests await the factory call.
+	const created: Array<PromiseWithResolvers<FakeLiveSession>> = [];
+	const slot = (index: number) => (created[index] ??= Promise.withResolvers<FakeLiveSession>());
 	const agentSession = { settings: Settings.isolated({ "live.voice": "sol" }) } as unknown as AgentSession;
 	const bridge = new RpcLiveBridge(
 		agentSession,
 		frame => frames.push(frame),
 		options => {
 			const fake = new FakeLiveSession(options);
+			slot(sessions.length).resolve(fake);
 			sessions.push(fake);
 			return fake;
 		},
 		levelsIntervalMs,
 	);
-	return { bridge, frames, sessions };
+	return { bridge, frames, sessions, session: (index = 0) => slot(index).promise };
 }
 
 async function startedBridge(levelsIntervalMs?: number) {
 	const h = harness(levelsIntervalMs);
 	const starting = h.bridge.start();
-	h.sessions[0]!.started.resolve();
+	const live = await h.session(0);
+	live.started.resolve();
 	await starting;
-	return { ...h, live: h.sessions[0]! };
+	return { ...h, live };
 }
 
 describe("RpcLiveBridge", () => {
@@ -77,9 +82,9 @@ describe("RpcLiveBridge", () => {
 	});
 
 	test("start forwards options and callbacks as live frames; end is emitted once", async () => {
-		const { bridge, frames, sessions } = harness();
+		const { bridge, frames, session } = harness();
 		const starting = bridge.start({ voice: " cove " });
-		const live = sessions[0]!;
+		const live = await session(0);
 		expect(live.options.voice).toBe("cove");
 		live.started.resolve();
 		expect(await starting).toEqual({ voice: "cove" });
@@ -100,16 +105,16 @@ describe("RpcLiveBridge", () => {
 	});
 
 	test("voice defaults to the live.voice setting", async () => {
-		const { bridge, sessions } = harness();
+		const { bridge, session } = harness();
 		const starting = bridge.start();
-		sessions[0]!.started.resolve();
+		(await session(0)).started.resolve();
 		expect(await starting).toEqual({ voice: "sol" });
 	});
 
 	test("uses the configured model on the next call without changing the active call", async () => {
-		const { bridge, sessions } = harness();
+		const { bridge, session } = harness();
 		const first = bridge.start();
-		const live = sessions[0]!;
+		const live = await session(0);
 		expect(live.options.model).toBe(DEFAULT_LIVE_MODEL);
 		cfgLiveModel.set(live.options.session.settings, "custom-live-model");
 		expect(live.options.model).toBe(DEFAULT_LIVE_MODEL);
@@ -117,41 +122,58 @@ describe("RpcLiveBridge", () => {
 		await first;
 		await bridge.stop();
 		const next = bridge.start();
-		expect(sessions[1]!.options.model).toBe("custom-live-model");
-		sessions[1]!.started.resolve();
+		const second = await session(1);
+		expect(second.options.model).toBe("custom-live-model");
+		second.started.resolve();
 		await next;
 		await bridge.stop();
 	});
 
 	test("a second start fails while connecting, active, or closing", async () => {
-		const { bridge, sessions } = harness();
+		const { bridge, sessions, session } = harness();
 		const first = bridge.start();
 		await expect(bridge.start()).rejects.toThrow("already active");
-		sessions[0]!.started.resolve();
+		(await session(0)).started.resolve();
 		await first;
 		await expect(bridge.start()).rejects.toThrow("already active");
 		const stopping = bridge.stop();
 		await expect(bridge.start()).rejects.toThrow("already active");
 		await stopping;
 		const again = bridge.start();
-		sessions[1]!.started.resolve();
+		(await session(1)).started.resolve();
 		await again;
 		expect(sessions).toHaveLength(2);
 	});
 
-	test("a failed start rejects and releases the slot", async () => {
-		const { bridge, frames, sessions } = harness();
+	test("a stop while the call profile loads cancels the start before any controller exists", async () => {
+		const { bridge, frames, sessions, session } = harness();
 		const starting = bridge.start();
-		sessions[0]!.started.reject(new Error("no auth"));
+		expect(bridge.active).toBe(true);
+		await bridge.stop();
+		await expect(starting).rejects.toThrow("stopped before it started");
+		expect(sessions).toEqual([]);
+		expect(bridge.active).toBe(false);
+		expect(frames).toEqual([]);
+		// The slot is free again: the next start opens a call.
+		const next = bridge.start();
+		(await session(0)).started.resolve();
+		await next;
+		expect(sessions).toHaveLength(1);
+	});
+
+	test("a failed start rejects and releases the slot", async () => {
+		const { bridge, frames, session } = harness();
+		const starting = bridge.start();
+		(await session(0)).started.reject(new Error("no auth"));
 		await expect(starting).rejects.toThrow("no auth");
 		expect(bridge.active).toBe(false);
 		expect(frames.at(-1)).toEqual({ type: "live_end" });
 	});
 
 	test("an sdpOffer session reaches the controller and resolves with its SDP answer", async () => {
-		const { bridge, sessions } = harness();
+		const { bridge, session } = harness();
 		const starting = bridge.start({ sdpOffer: "v=0 offer" });
-		const live = sessions[0]!;
+		const live = await session(0);
 		expect(live.options.sdpOffer).toBe("v=0 offer");
 		live.sdpAnswer = "v=0 answer";
 		live.started.resolve();
@@ -160,9 +182,9 @@ describe("RpcLiveBridge", () => {
 	});
 
 	test("an sdpOffer session that ends before its answer exists rejects and releases the slot", async () => {
-		const { bridge, frames, sessions } = harness();
+		const { bridge, frames, session } = harness();
 		const starting = bridge.start({ sdpOffer: "v=0 offer" });
-		sessions[0]!.started.resolve();
+		(await session(0)).started.resolve();
 		await expect(starting).rejects.toThrow("stopped before its SDP answer");
 		expect(bridge.active).toBe(false);
 		expect(frames.at(-1)).toEqual({ type: "live_end" });

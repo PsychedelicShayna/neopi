@@ -1,5 +1,5 @@
 import type { PlanGate, UsageReport } from "../usage";
-import type { AuthCredential, ApiKeyCredential, OAuthCredential } from "./types";
+import type { AuthCredential, ApiKeyCredential, OAuthCredential, StoredAuthCredential } from "./types";
 
 /** Selected stored credential and its pool index. */
 export type CredentialSelection<T extends AuthCredential> = {
@@ -29,6 +29,7 @@ export type UsageCandidate<T extends AuthCredential> = {
 	accountPriority?: number;
 	/** Present after policy-aware ranking: unblocked and measured at or above its `reclaimAbovePct`. */
 	reclaimReady?: boolean;
+	capacityClass?: number;
 };
 
 /** OAuth credential eligible for usage ranking. */
@@ -100,6 +101,8 @@ function compareUsageRankedCandidatePriority(
 	if (planGated && left.planPriority !== right.planPriority) {
 		return left.planPriority - right.planPriority;
 	}
+	const capacity = (right.capacityClass ?? 0) - (left.capacityClass ?? 0);
+	if (capacity !== 0) return capacity;
 	// Paid overage (Codex credits) never renews, so an account serving past its
 	// allowance yields to any sibling whose renewable allowance is left (#13889).
 	if (left.allowanceSpent !== right.allowanceSpent) return left.allowanceSpent ? 1 : -1;
@@ -159,6 +162,158 @@ export function orderUsageRankedCandidates<T extends AuthCredential>(
 		reserveMeasured: candidate.reserveMeasured,
 		allowanceSpent: candidate.allowanceSpent,
 		accountPriority: candidate.accountPriority,
+		...(candidate.capacityClass !== undefined ? { capacityClass: candidate.capacityClass } : {}),
 		reclaimReady: candidate.reclaimReady,
 	}));
+}
+
+export type GatewayPoolBlock =
+	| "outside_grant"
+	| "not_entitled"
+	| "entitlement_unknown"
+	| "credential_unavailable"
+	| "provider_block"
+	| "quota_exhausted";
+
+export type GatewayPoolReason =
+	| "only_eligible"
+	| "capacity_class"
+	| "renewable_allowance"
+	| "usage_reserve"
+	| "short_window_health"
+	| "fresh_quota"
+	| "expiring_reset_credit"
+	| "reset_urgency"
+	| "thread_affinity"
+	| "configured_priority"
+	| "stable_order"
+	| "keyless"
+	| "no_eligible_account"
+	| "pinned"
+	| "native_policy"
+	| "reset_redeemed";
+
+export interface GatewayPoolWindow {
+	id: string;
+	headroom: number | null;
+	resetAt: number | null;
+	clock: "observed" | "missing" | "elapsed" | "stale";
+	/** A subset, not additional capacity; the provider's separately normalized units are retained. */
+	coupledTo?: string;
+}
+
+export interface GatewayResetPlan {
+	offerFingerprint?: string;
+	expiresAt: number;
+	naturalResetAt: number;
+	window: "5h" | "weekly";
+}
+
+export interface GatewayPoolCandidate {
+	credentialId: number;
+	capacityClass: number | null;
+	capacitySource: "operator" | "provider" | "unknown";
+	quota: "fresh" | "stale" | "missing";
+	observedAt: number | null;
+	windows: GatewayPoolWindow[];
+	block?: GatewayPoolBlock;
+	blockedUntil?: number;
+	comparison?: GatewayPoolReason;
+	reset?: Omit<GatewayResetPlan, "offerFingerprint"> & { disposition: "would_redeem_before_natural_reset" };
+}
+
+/** Single, secret-free explanation from the gateway's actual picker. */
+export interface GatewayPoolDecision {
+	model: string;
+	at: number;
+	selected: GatewayPoolCandidate | null;
+	reason: GatewayPoolReason;
+	eligible: GatewayPoolCandidate[];
+	blocked: GatewayPoolCandidate[];
+}
+
+export interface GatewayPoolOptions {
+	provider: string;
+	modelId: string;
+	/** The actual thread namespace, not the shared account-grant lease. */
+	affinitySessionId?: string;
+	signal: AbortSignal;
+	excludeCredentialId?: number;
+	prioritizeReset?: boolean;
+	accepts(row: StoredAuthCredential): GatewayPoolBlock | undefined;
+	planReset?(row: StoredAuthCredential, report: UsageReport, now: number): GatewayResetPlan | undefined;
+}
+
+export interface GatewayRankedRow {
+	row: StoredAuthCredential;
+	view: GatewayPoolCandidate;
+	allowanceSpent: boolean;
+	inReserve: boolean;
+	primaryHot: boolean;
+	secondaryUrgency: number;
+	primaryUrgency: number;
+	affinity: boolean;
+	priority: number;
+	reset?: GatewayResetPlan;
+}
+
+export interface GatewayPoolRanking {
+	eligible: GatewayRankedRow[];
+	blocked: GatewayPoolCandidate[];
+	at: number;
+}
+
+function compareGatewayRows(left: GatewayRankedRow, right: GatewayRankedRow): [number, GatewayPoolReason] {
+	const capacity = (right.view.capacityClass ?? 0) - (left.view.capacityClass ?? 0);
+	if (capacity) return [capacity, "capacity_class"];
+	if (left.allowanceSpent !== right.allowanceSpent) return [left.allowanceSpent ? 1 : -1, "renewable_allowance"];
+	if (left.inReserve !== right.inReserve) return [left.inReserve ? 1 : -1, "usage_reserve"];
+	if (left.primaryHot !== right.primaryHot) return [left.primaryHot ? 1 : -1, "short_window_health"];
+	const leftFresh = left.view.quota === "fresh";
+	const rightFresh = right.view.quota === "fresh";
+	if (leftFresh !== rightFresh) return [leftFresh ? -1 : 1, "fresh_quota"];
+	const reset = (left.reset?.expiresAt ?? Infinity) - (right.reset?.expiresAt ?? Infinity);
+	if (reset) return [reset, "expiring_reset_credit"];
+	const urgency =
+		compareUsageRankingMetric(right.secondaryUrgency, left.secondaryUrgency) ||
+		compareUsageRankingMetric(right.primaryUrgency, left.primaryUrgency);
+	if (urgency) return [urgency, "reset_urgency"];
+	if (left.affinity !== right.affinity) return [left.affinity ? -1 : 1, "thread_affinity"];
+	if (left.priority !== right.priority) return [right.priority - left.priority, "configured_priority"];
+	return [left.row.id - right.row.id, "stable_order"];
+}
+
+export function orderGatewayPool(ranking: GatewayPoolRanking): GatewayPoolRanking {
+	ranking.eligible.sort((left, right) => compareGatewayRows(left, right)[0]);
+	return ranking;
+}
+
+/** Compare against the account actually resolved for dispatch, not a shadow pick. */
+export function explainGatewayPool(model: string, ranking: GatewayPoolRanking, redeemed?: true): GatewayPoolDecision {
+	const [selected, runnerUp] = ranking.eligible;
+	return {
+		model,
+		at: ranking.at,
+		selected: selected?.view ?? null,
+		reason: redeemed
+			? "reset_redeemed"
+			: selected
+				? runnerUp
+					? compareGatewayRows(selected, runnerUp)[1]
+					: "only_eligible"
+				: "no_eligible_account",
+		eligible: ranking.eligible.map(candidate =>
+			!selected || candidate === selected
+				? candidate.view
+				: {
+						...candidate.view,
+						comparison: redeemed ? "reset_redeemed" : compareGatewayRows(selected, candidate)[1],
+					},
+		),
+		blocked: ranking.blocked,
+	};
+}
+
+export function gatewayPrimaryHot(used: number | null): boolean {
+	return used !== null && used >= PRIMARY_WINDOW_HOT_FRACTION;
 }

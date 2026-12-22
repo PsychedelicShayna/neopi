@@ -5,9 +5,10 @@
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { register } from "../../config/registry";
 
+/** Unset or 0 leaves screenshots at upstream's model-aware size; a positive integer caps them. */
 function validateScreenshotDimension(value: unknown, setting: string): void {
-	if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0)) {
-		throw new Error(`${setting} must be a positive integer`);
+	if (value !== undefined && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)) {
+		throw new Error(`${setting} must be a non-negative integer (0 or unset = no cap)`);
 	}
 }
 
@@ -19,7 +20,7 @@ export const cfgBrowserEnabled = register({
 		tab: "tools",
 		group: "Available Tools",
 		label: "Browser",
-		description: "Enable the browser eval prelude for scripted Chromium automation (Puppeteer)",
+		description: "Enable the browser eval prelude for scripted browser automation",
 	},
 });
 
@@ -32,7 +33,7 @@ export const cfgBrowserCdpUrl = register({
 		group: "Grep & Browser",
 		label: "Browser CDP URL",
 		description:
-			"Default HTTP CDP discovery endpoint (for example http://127.0.0.1:9222) to attach to instead of launching a browser. Explicit app.cdp_url or app.path on the tool call take precedence.",
+			'Default HTTP CDP endpoint, including for subagents. An explicit browser wins. The relay can override this on the main session’s default open; app: "auto" skips the relay.',
 	},
 });
 
@@ -44,7 +45,7 @@ export const cfgBrowserRelay = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Relay",
-		description: `Drive your own Chrome tabs through the ${PRODUCT_NAME} browser relay. Install the extension once (\`${APP_NAME} browser-relay install\`); the relay server auto-starts when the browser prelude needs it. Takes precedence over Browser CDP URL; set PI_BROWSER_RELAY=0 or PI_BROWSER_RELAY=1 to override.`,
+		description: `Drive Chrome tabs, even signed-in ones. Run ${APP_NAME} browser-relay install, then load the extension in Chrome. PI_BROWSER_RELAY overrides this. Subagents need app: "relay".`,
 	},
 });
 
@@ -68,7 +69,8 @@ export const cfgBrowserHeadless = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Headless Browser",
-		description: "Launch browser in headless mode (disable to show browser UI)",
+		description:
+			"Open managed tabs without a window by default. Reused Chromium tabs keep their mode unless the call sets headed. Relay and attached tabs are unaffected.",
 	},
 });
 
@@ -81,7 +83,7 @@ export const cfgBrowserCmux = register({
 		group: "Grep & Browser",
 		label: "cmux Browser",
 		description:
-			"Use cmux WKWebView surfaces for browser automation when a cmux socket is available. Set PI_BROWSER_CMUX=0 or PI_BROWSER_CMUX=1 to override.",
+			"Use cmux WKWebView surfaces for browser automation when a cmux socket is available (not for subagents). Set PI_BROWSER_CMUX=0 or PI_BROWSER_CMUX=1 to override.",
 	},
 });
 
@@ -93,8 +95,32 @@ export const cfgBrowserTern = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Tern Browser",
+		description: `Open tabs beside your ${PRODUCT_NAME} pane in Tern. Only automatic selection has a fallback, not an explicit Tern choice or block. Subagents must opt in.`,
+	},
+});
+
+export const cfgBrowserWebKit = register({
+	id: "browser.webkit",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "WebKit Browser",
 		description:
-			"Inside a Tern pane, open browser tabs as picture-in-pictures over omp's pane (native web view) instead of headless Chromium; falls back to Chromium when no Tern window can host them. Explicit app options, the relay and Browser CDP URL take precedence; app.tern:false opts one open out. Set PI_BROWSER_TERN=0 or PI_BROWSER_TERN=1 to override.",
+			"Prefer WebKit for managed opens. NeoPi can install or update its managed engine. Automatic opens can fall back to Chromium if WebKit cannot host the tab.",
+	},
+});
+
+export const cfgBrowserWebKitPath = register({
+	id: "browser.webkitPath",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "Grep & Browser",
+		label: "Browser WebKit Path",
+		description: `Choose an installed WebKit executable or ABKit folder for ${PRODUCT_NAME}. Blank uses the managed path; PI_BROWSER_WEBKIT_PATH takes precedence.`,
 	},
 });
 
@@ -106,7 +132,7 @@ export const cfgBrowserFreezeOnTurnEnd = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Freeze Browser Tabs On Turn End",
-		description: `Freeze ${PRODUCT_NAME}-owned headless browser tabs when a turn settles so animated pages stop burning CPU/GPU while idle. Tabs unfreeze automatically on next use; pass persist:true on open to opt a tab out.`,
+		description: `After a turn, pause idle Chromium tabs managed by ${PRODUCT_NAME}, including visible ones. They resume on use. Relay and persist:true tabs are excluded.`,
 	},
 });
 
@@ -118,7 +144,7 @@ export const cfgBrowserIdleCloseSec = register({
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Idle Close Timeout",
-		description: `Close ${PRODUCT_NAME}-owned headless browser tabs and Tern browser picture-in-pictures idle longer than this many seconds (0 = never; session dispose still reaps). Never touches relay/CDP/spawned browsers or other sessions' tabs.`,
+		description: `After these seconds, close idle ${PRODUCT_NAME} tabs in Chromium, WebKit and Tern. Skip persist:true and leave adopted blocks open. Never only disables idle cleanup.`,
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "900", label: "15 minutes" },
@@ -131,26 +157,28 @@ export const cfgBrowserIdleCloseSec = register({
 export const cfgBrowserScreenshotMaxWidth = register({
 	id: "browser.screenshotMaxWidth",
 	type: "number",
-	default: 1024,
+	default: undefined,
 	validate: value => validateScreenshotDimension(value, "browser.screenshotMaxWidth"),
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Screenshot Width",
-		description: "Maximum width in pixels for browser screenshots sent to the model",
+		description:
+			"Cap screenshot width in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 
 export const cfgBrowserScreenshotMaxHeight = register({
 	id: "browser.screenshotMaxHeight",
 	type: "number",
-	default: 1024,
+	default: undefined,
 	validate: value => validateScreenshotDimension(value, "browser.screenshotMaxHeight"),
 	ui: {
 		tab: "tools",
 		group: "Grep & Browser",
 		label: "Browser Screenshot Height",
-		description: "Maximum height in pixels for browser screenshots sent to the model",
+		description:
+			"Cap screenshot height in pixels for the model. 0 uses default sizing. Full-size saves stay intact. Diffs use this in Chromium and cmux, not Tern or WebKit.",
 	},
 });
 

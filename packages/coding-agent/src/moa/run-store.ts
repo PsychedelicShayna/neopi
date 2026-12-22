@@ -2,11 +2,19 @@
  * Per-host mixture run state, keyed by the serialized run key. `acquire` is an
  * execution lock: a second call for a key whose run is executing does not wait,
  * it is told the run is busy. Non-serializable per-run state (provider session
- * maps per member, the operator's images for the entry hop) lives on the entry,
- * never in a checkpoint.
+ * maps per member, the operator's images for the entry hop) and the context each
+ * agent member retains lives on the entry, never in a checkpoint.
  */
-import type { ImageContent, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import type { MixtureRun, MixtureRunKey } from "./types";
+
+/** What one agent member remembers: its own completed exchanges, oldest first. */
+export interface AgentContext {
+	/** Alternating request envelope and answer, exactly as the member exchanged them. */
+	messages: Message[];
+	/** Exchanges given up from the front because the context no longer fit the model. */
+	dropped: number;
+}
 
 export interface MixtureRunEntry {
 	/** Written only by {@link MixtureRunStore.install}. */
@@ -17,6 +25,11 @@ export interface MixtureRunEntry {
 	topicImages: ImageContent[];
 	/** `{{conversation}}` of the prompt that started the run: the operator-facing history before it. */
 	conversation: string;
+	/**
+	 * Retained context per agent member id. It outlives a run: every run of this
+	 * mixture in this conversation continues it, and {@link MixtureRunStore.clear} ends it.
+	 */
+	agentContexts: Map<string, AgentContext>;
 }
 
 export interface MixtureRunLease {
@@ -41,7 +54,13 @@ export class MixtureRunStore {
 		this.#executing.add(id);
 		let entry = this.#entries.get(id);
 		if (!entry) {
-			entry = { run: undefined, providerState: new Map(), topicImages: [], conversation: "" };
+			entry = {
+				run: undefined,
+				providerState: new Map(),
+				topicImages: [],
+				conversation: "",
+				agentContexts: new Map(),
+			};
 			this.#entries.set(id, entry);
 		}
 		let released = false;
@@ -59,6 +78,11 @@ export class MixtureRunStore {
 	install(entry: MixtureRunEntry, run: MixtureRun): void {
 		entry.run = run;
 		this.#owners.set(run, entry);
+	}
+
+	/** The entry of a key, without locking it; undefined before its first call. */
+	peek(key: MixtureRunKey): MixtureRunEntry | undefined {
+		return this.#entries.get(serializeKey(key));
 	}
 
 	/** The run that produced an outer response, if this store still holds it. */

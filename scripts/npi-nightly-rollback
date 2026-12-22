@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Restore the previous nightly only when it can read the current definition layout.
+set -euo pipefail
+case "${1-}" in
+ --version) echo 'npi-nightly-rollback (local rollback helper)'; exit 0 ;;
+ -h|--help) echo 'Usage: npi-nightly-rollback'; exit 0 ;;
+esac
+if (( $# )); then echo 'Rollback takes no arguments.' >&2; exit 2; fi
+dir="$HOME/.local/lib/npi-nightly"
+[[ -x $dir/npi.previous ]] || { echo "No previous nightly binary at $dir/npi.previous" >&2; exit 1; }
+[[ ! $dir/npi.previous -ef $dir/npi ]] || { echo 'Already running the previous build.' >&2; exit 1; }
+[[ $("$dir/npi" --rollback-nightly) == restored ]] || {
+ echo 'Rollback refused: could not verify definition layout compatibility.' >&2
+ exit 1
+}
+echo "npi-nightly restored the previous build; the replaced binary is at $dir/npi.rolled-back."

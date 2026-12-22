@@ -86,7 +86,8 @@ describe("open Settings reloads", () => {
 		await reload("light");
 		expect(row("theme.dark").control).toMatchObject({ value: "light" });
 		expect(page().focus).toBe("theme.dark");
-		expect(page().title).toContain("[GLOBAL]");
+		expect(page().title).toBe("Settings");
+		expect(selector.navigationSnapshot()).toMatchObject({ scope: "global" });
 		selector.handleInput("/");
 		for (const char of "dark theme") selector.handleInput(char);
 		const search = { query: page().query, cursor: page().cursor };

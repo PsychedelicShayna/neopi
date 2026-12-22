@@ -1,10 +1,20 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
 import { SelectList, type SelectListTheme } from "@oh-my-pi/pi-tui/components/select-list";
 import { MenuKeyReader } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@oh-my-pi/pi-tui/keybindings";
 import type { SgrMouseEvent } from "@oh-my-pi/pi-tui/mouse";
-import { visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { getHangulCompatibilityJamoWidth, setHangulCompatibilityJamoWidth, visibleWidth } from "@oh-my-pi/pi-tui/utils";
+import { SelectListSheet } from "@oh-my-pi/pi-tui/native/picker";
+
+const nativeContext = {
+	cols: 100,
+	dark: true,
+	reduceMotion: false,
+	supports: () => true,
+	feature: () => true,
+};
 
 const testTheme = {
 	selectedPrefix: (text: string) => text,
@@ -61,6 +71,158 @@ describe("SelectList", () => {
 
 	afterEach(() => {
 		setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS));
+	});
+
+	it("shows the selected row after a controlled list reuses its array", () => {
+		const items = [{ value: "a", label: "Alpha" }];
+		const list = new SelectList(items, 8, testTheme);
+		list.render(60);
+		items.push({ value: "b", label: "Bravo" });
+		list.setItems(items);
+		list.setSelectedValue("b");
+		expect(list.render(60).join("\n")).toContain("Bravo");
+		expect(list.getSelectedItem()?.value).toBe("b");
+	});
+
+	it("remeasures primary and icon columns when the terminal's glyph widths change", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			setHangulCompatibilityJamoWidth(1);
+			const list = new SelectList(
+				[
+					{ value: "a", label: "\u3131\u314f", icon: "\u3131", description: "first" },
+					{ value: "b", label: "B", description: "second" },
+				],
+				4,
+				testTheme,
+				{ minPrimaryColumnWidth: 1, maxPrimaryColumnWidth: 20 },
+			);
+			const narrow = visibleIndexOf(list.render(80)[1]!, "second");
+			setHangulCompatibilityJamoWidth(2);
+			const wide = list.render(80);
+			expect(visibleIndexOf(wide[0]!, "first")).toBe(narrow + 3);
+			expect(visibleIndexOf(wide[1]!, "second")).toBe(narrow + 3);
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
+	});
+
+	it("reveals the selected row when only description wrapping changes with the width profile", () => {
+		const previous = getHangulCompatibilityJamoWidth();
+		try {
+			setHangulCompatibilityJamoWidth(1);
+			const list = new SelectList(
+				[
+					{ value: "a", label: "First", description: "\u3131 ".repeat(10) },
+					{ value: "b", label: "Second" },
+				],
+				2,
+				testTheme,
+				{ wrapDescription: true },
+			);
+			expect(list.render(60).join("\n")).not.toContain("█");
+			setHangulCompatibilityJamoWidth(2);
+			list.setSelectedValue("b");
+			const rendered = list.render(60).join("\n");
+			expect(rendered).toContain("Second");
+			expect(rendered).toContain("█");
+		} finally {
+			setHangulCompatibilityJamoWidth(previous);
+		}
+	});
+
+	it("localizes search feedback without changing selectable values", () => {
+		const previousLocale = getLocale();
+		try {
+			setLocale("es");
+			const list = new SelectList([{ value: "original-id", label: "Original" }], 3, testTheme, { search: "always" });
+			list.handleInput("/");
+			list.handleInput("sin coincidencias");
+			const output = list.render(100).join("\n");
+			expect(output).toContain("Buscar:");
+			expect(output).toContain("No hay elementos coincidentes");
+			list.handleInput("\x1b");
+			list.handleInput("\x1b");
+			expect(list.getSelectedItem()?.value).toBe("original-id");
+		} finally {
+			setLocale(previousLocale);
+		}
+	});
+
+	it("reports the source lifecycle, not a stale result or a synthetic selectable row", () => {
+		const list = new SelectList([], 5, testTheme, {
+			search: "always",
+			emptyText: "Nothing saved yet. Use New to add an item.",
+		});
+		const sheet = new SelectListSheet(list, { title: "Records", confirm: "Remove" }, { docked: false });
+		const removed: string[] = [];
+		list.onSelect = item => removed.push(item.value);
+		const cases = [
+			{ kind: "empty", text: "Nothing saved yet. Use New to add an item." },
+			{ kind: "loading", text: "Loading records…" },
+			{ kind: "error", text: "Error: cannot read the records" },
+			{ kind: "unavailable", text: "Unavailable: enable storage first" },
+			{ kind: "noMatches", text: "No matching items. Press Esc to clear the search." },
+		] as const;
+		for (const { kind, text } of cases) {
+			if (kind === "loading") {
+				list.setItems([{ value: "saved-record", label: "Saved record" }]);
+				list.setSourceState({ kind, message: text });
+			} else if (kind === "error") list.setSourceState({ kind, reason: "cannot read the records" });
+			else if (kind === "unavailable") list.setSourceState({ kind, reason: "enable storage first" });
+			else if (kind === "noMatches") {
+				list.setSourceState(undefined);
+				list.setFilter("zzzzz");
+			}
+			expect(list.render(100).join("\n")).toContain(text);
+			expect(list.describe(nativeContext).c?.[0]).toMatchObject({
+				k: "list",
+				p: { empty: text, selected: null },
+			});
+			expect(sheet.describe()).toMatchObject({
+				k: "picker",
+				p: {
+					...(kind === "error" || kind === "loading" ? { state: kind, message: text } : { empty: text }),
+					items: [],
+					actions: [{ id: "close" }],
+				},
+			});
+			sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+			list.clickItem(0);
+			list.handleInput("\r");
+		}
+		expect(removed).toEqual([]);
+		sheet.handle({ type: "action", key: "", act: "close", mods: [] });
+		sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+		expect(removed).toEqual(["saved-record"]);
+	});
+
+	it("does not let a malformed draft activate the previous result in any renderer", () => {
+		const selected: string[] = [];
+		const list = new SelectList([{ value: "record", label: "Record" }], 5, testTheme, { search: "always" });
+		const sheet = new SelectListSheet(list, { title: "Records" }, { docked: false });
+		list.onSelect = item => selected.push(item.value);
+		list.handleInput("/");
+		list.handleInput("re:[");
+		expect(list.render(120).join("\n")).toContain("Invalid regex:");
+		expect(list.describe(nativeContext).c?.[0]).toMatchObject({ p: { selected: null } });
+		expect(sheet.describe()).toMatchObject({ p: { state: "error", items: [], actions: [{ id: "close" }] } });
+		list.handleInput("\r");
+		list.handleNativeEvent({ type: "activate", key: "list", item: "record" });
+		sheet.handle({ type: "activate", key: "", item: "record" });
+		sheet.handle({ type: "action", key: "", act: "confirm", mods: [] });
+		expect(selected).toEqual([]);
+		sheet.handle({ type: "action", key: "", act: "close", mods: [] });
+		list.handleInput("\r");
+		expect(selected).toEqual(["record"]);
+	});
+
+	it("does not offer a destructive action for a disabled row", () => {
+		const list = new SelectList([{ value: "builtin", label: "Built-in", disabled: true }], 5, testTheme);
+		const sheet = new SelectListSheet(list, { title: "Records", confirm: "Remove" }, { docked: false });
+		expect(sheet.describe()).toMatchObject({
+			p: { items: [{ id: "builtin", disabled: true }], actions: [{ id: "close" }] },
+		});
 	});
 
 	it("lets a parent own gg prefixes while applying decoded list actions", () => {
@@ -472,6 +634,7 @@ describe("SelectList", () => {
 		list.handleInput("\x1b");
 		list.handleInput("\x1b");
 		expect(list.navigationState().filter).toBe("/<live>|<voice>");
+		expect(list.render(120).join("\n")).not.toContain("Revoice");
 		list.handleInput("\x1b");
 		expect(list.navigationState().filter).toBe("");
 		expect(list.render(120).join("\n")).toContain("Revoice");

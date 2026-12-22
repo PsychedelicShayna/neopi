@@ -1,6 +1,10 @@
+import * as nodeFs from "node:fs";
+import * as path from "node:path";
 import { YAML } from "bun";
 import { truncate } from "./format";
+import { isEnoent } from "./fs-error";
 import * as logger from "./logger";
+import { patchSettingsToml, readTomlSiblingSync, type TomlSibling } from "./settings-toml";
 
 function stripLeadingHtmlComments(content: string): string {
 	const leading = /^(?:(?:\s*<!--[\s\S]*?-->)+)/.exec(content);
@@ -210,4 +214,155 @@ export function parseFrontmatter(
 
 		return { frontmatter: finalizeKeys(frontmatter), body };
 	}
+}
+
+/**
+ * A TOML frontmatter sidecar that cannot be used: unreadable, invalid TOML, or
+ * claimed by both `X.md` and `X.mdc`. Always thrown, whatever the caller's
+ * `level`, so a broken sidecar can never fall back to the YAML fence.
+ */
+export class FrontmatterSidecarError extends FrontmatterError {
+	constructor(
+		message: string,
+		readonly sidecarPath: string,
+		cause?: unknown,
+	) {
+		super(cause instanceof Error ? cause : new Error(message), sidecarPath);
+		this.name = "FrontmatterSidecarError";
+		this.message = message;
+	}
+}
+
+/**
+ * Same-name TOML sidecar of a Markdown config file: only the final `.md` or
+ * `.mdc` extension is replaced (`review.prompt.md` → `review.prompt.toml`).
+ * Paths that are not absolute (embedded and virtual sources) and other
+ * extensions have no sidecar.
+ */
+export function frontmatterSidecarPath(filePath: string): string | undefined {
+	if (!path.isAbsolute(filePath)) return undefined;
+	const extension = path.extname(filePath);
+	const lower = extension.toLowerCase();
+	if (lower !== ".md" && lower !== ".mdc") return undefined;
+	return `${filePath.slice(0, -extension.length)}.toml`;
+}
+
+/**
+ * Read the sidecar that replaces a Markdown file's frontmatter. Missing →
+ * undefined. Throws {@link FrontmatterSidecarError} when the sidecar is
+ * unreadable, invalid, or shared by an `.md`/`.mdc` pair.
+ */
+export function readFrontmatterSidecarSync(filePath: string): TomlSibling | undefined {
+	const sidecarPath = frontmatterSidecarPath(filePath);
+	if (!sidecarPath) return undefined;
+	let sidecar: TomlSibling | undefined;
+	try {
+		sidecar = readTomlSiblingSync(sidecarPath);
+	} catch (error) {
+		throw new FrontmatterSidecarError(
+			`Frontmatter sidecar cannot be used: ${error instanceof Error ? error.message : String(error)}`,
+			sidecarPath,
+			error,
+		);
+	}
+	if (!sidecar) return undefined;
+	const stem = sidecarPath.slice(0, -".toml".length);
+	const twin = `${stem}${path.extname(filePath).toLowerCase() === ".md" ? ".mdc" : ".md"}`;
+	if (nodeFs.existsSync(twin)) {
+		throw new FrontmatterSidecarError(
+			`Ambiguous frontmatter sidecar ${sidecarPath}: both ${path.basename(filePath)} and ${path.basename(twin)} exist. Keep one Markdown file per sidecar.`,
+			sidecarPath,
+		);
+	}
+	return sidecar;
+}
+
+/**
+ * Parse a Markdown config file read from `filePath`. When the same-name TOML
+ * sidecar exists its table replaces the whole frontmatter and the body is the
+ * Markdown with its YAML fence stripped; without one this is exactly
+ * {@link parseFrontmatter}. An unusable sidecar always throws
+ * {@link FrontmatterSidecarError}; `level` only decides whether it is logged.
+ */
+export function parseFrontmatterFile(
+	filePath: string,
+	content: string,
+	options?: FrontmatterOptions,
+): { frontmatter: Record<string, unknown>; body: string; sidecarPath?: string } {
+	let sidecar: TomlSibling | undefined;
+	try {
+		sidecar = readFrontmatterSidecarSync(filePath);
+	} catch (error) {
+		if ((options?.level ?? "warn") !== "off") {
+			logger.warn("Failed to load TOML frontmatter sidecar", { err: String(error) });
+		}
+		throw error;
+	}
+	if (!sidecar) return parseFrontmatter(content, { source: filePath, ...options });
+	// The YAML fence is only cut off, never parsed; the body keeps its original bytes.
+	const frontmatter = { ...options?.fallback, ...sidecar.value };
+	return {
+		frontmatter: options?.rawKeys ? frontmatter : normalizeFrontmatterKeys(frontmatter),
+		body: content.slice(frontmatterFenceEnd(content)),
+		sidecarPath: sidecar.filePath,
+	};
+}
+
+/**
+ * Offset just past the closing frontmatter fence line and its line terminator,
+ * or 0 when the content has no frontmatter block. Leading HTML comments before
+ * the opening fence belong to the block, as in {@link parseFrontmatter}.
+ */
+function frontmatterFenceEnd(content: string): number {
+	const leading = /^(?:\s*<!--[\s\S]*?-->)+\s*(?=---)/.exec(content);
+	const start = leading ? leading[0].length : 0;
+	if (!content.startsWith("---", start)) return 0;
+	const close = content.indexOf("\n---", start + 3);
+	if (close === -1) return 0;
+	const lineEnd = content.indexOf("\n", close + 4);
+	return lineEnd === -1 ? content.length : lineEnd + 1;
+}
+
+/**
+ * Replace the body of a Markdown file, keeping every byte through the closing
+ * frontmatter fence and the whitespace around the old body. Returns `content`
+ * itself when the body is unchanged.
+ */
+export function replaceFrontmatterBody(content: string, body: string): string {
+	const fenceEnd = frontmatterFenceEnd(content);
+	const previous = content.slice(fenceEnd);
+	const next = body.trim();
+	if (previous.replace(/\r\n?/g, "\n").trim() === next) return content;
+	const lead = /^\s*/.exec(previous)?.[0] ?? "";
+	const trail = previous.trim() ? (/\s*$/.exec(previous)?.[0] ?? "") : "";
+	const head = content.slice(0, fenceEnd);
+	const separator = head && !head.endsWith("\n") ? "\n" : "";
+	return `${head}${separator}${lead}${next}${trail || "\n"}`;
+}
+
+/**
+ * Save a Markdown config file. Without a sidecar the whole `document` is
+ * written, as before. With one, `frontmatter` patches the sidecar and only the
+ * body of the Markdown file changes; its YAML fence stays byte-identical. A
+ * sidecar is never created here.
+ */
+export async function saveFrontmatterFile(
+	filePath: string,
+	save: { frontmatter: Record<string, unknown>; body: string; document: string },
+): Promise<void> {
+	const sidecar = readFrontmatterSidecarSync(filePath);
+	if (!sidecar) {
+		await Bun.write(filePath, save.document);
+		return;
+	}
+	const patched = patchSettingsToml(sidecar.content, save.frontmatter);
+	let markdown: string | undefined;
+	try {
+		markdown = await Bun.file(filePath).text();
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const nextMarkdown = markdown === undefined ? `${save.body.trim()}\n` : replaceFrontmatterBody(markdown, save.body);
+	if (patched !== sidecar.content) await Bun.write(sidecar.filePath, patched);
+	if (nextMarkdown !== markdown) await Bun.write(filePath, nextMarkdown);
 }

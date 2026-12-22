@@ -6,11 +6,7 @@
 	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
 	"workspaces": {
 		"packages": [
-			"packages/*",
-			"python/robomp/web",
-			"deck/apps/*",
-			"deck/apps/bridges/*",
-			"deck/packages/*"
+			"packages/*"
 		],
 		"catalog": {
 			"@babel/generator": "^7.29.7",
@@ -18,18 +14,18 @@
 			"@babel/traverse": "^7.29.7",
 			"@babel/types": "^7.29.7",
 			"@napi-rs/cli": "3.7.2",
-			"@oh-my-pi/omp-stats": "18.18.8",
-			"@oh-my-pi/omptype": "18.18.8",
-			"@oh-my-pi/pi-agent-core": "18.18.8",
-			"@oh-my-pi/pi-ai": "18.18.8",
-			"@oh-my-pi/pi-catalog": "18.18.8",
-			"@oh-my-pi/pi-coding-agent": "18.18.8",
-			"@oh-my-pi/pi-mnemopi": "18.18.8",
-			"@oh-my-pi/pi-natives": "18.18.8",
-			"@oh-my-pi/pi-tui": "18.18.8",
-			"@oh-my-pi/pi-utils": "18.18.8",
-			"@oh-my-pi/pi-wire": "18.18.8",
-			"@oh-my-pi/snapcompact": "18.18.8",
+			"@oh-my-pi/omp-stats": "19.0.0",
+			"@oh-my-pi/omptype": "19.0.0",
+			"@oh-my-pi/pi-agent-core": "19.0.0",
+			"@oh-my-pi/pi-ai": "19.0.0",
+			"@oh-my-pi/pi-catalog": "19.0.0",
+			"@oh-my-pi/pi-coding-agent": "19.0.0",
+			"@oh-my-pi/pi-mnemopi": "19.0.0",
+			"@oh-my-pi/pi-natives": "19.0.0",
+			"@oh-my-pi/pi-tui": "19.0.0",
+			"@oh-my-pi/pi-utils": "19.0.0",
+			"@oh-my-pi/pi-wire": "19.0.0",
+			"@oh-my-pi/snapcompact": "19.0.0",
 			"@opentelemetry/api": "^1.9.1",
 			"@opentelemetry/api-logs": "^0.220.0",
 			"@opentelemetry/context-async-hooks": "2.9.0",
@@ -160,7 +156,6 @@
 		"gen:stats": "bun --cwd=packages/stats run gen:stats",
 		"gen:stats:reset": "bun --cwd=packages/stats run gen:stats:reset",
 		"gen:changelog": "bun scripts/rewrite-changelog.ts",
-		"gen:nix": "bun scripts/gen-nix-bun.ts",
 		"gen:export-viewer": "bun --cwd=packages/collab-web run gen:export-viewer",
 		"gen:bundle": "bun --cwd=packages/coding-agent run gen:bundle",
 		"gen:rpc": "bun --cwd=packages/coding-agent run gen:rpc",
@@ -196,7 +191,7 @@
 			"oxfmt"
 		]
 	},
-	"packageManager": "bun@>=1.4.4",
+	"packageManager": "bun@1.4.4",
 	"patchedDependencies": {
 		"@ark/schema@0.56.2": "patches/@ark%2Fschema@0.56.2.patch",
 		"puppeteer-core@25.3.0": "patches/puppeteer-core@25.3.0.patch"

@@ -27,20 +27,34 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import {
 	type AuthBrokerClientConfig,
+	type AuthBrokerStartupRetry,
 	type DiscoverAuthStorageOptions,
 	discoverAuthStorage as discoverAuthStorageShared,
 	getAuthBrokerTokenFilePath,
 	openAuthCredentialStore,
 	resolveAuthBrokerConfig as resolveAuthBrokerConfigShared,
 } from "@oh-my-pi/pi-ai/auth-broker/discover";
+import { fingerprintCredential } from "@oh-my-pi/pi-ai/auth/credential-binding";
+import type { AuthGatewaySelectionPolicy } from "@oh-my-pi/pi-ai/auth-gateway";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
-import { APP_NAME, getAgentDir, logger } from "@oh-my-pi/pi-utils";
-import { combine, type ScopeLike } from "../config/registry";
+import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
+import { APP_NAME, getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
+import type { ModelRegistry } from "../config/model-registry";
+import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
 
-import { cfgAuthAccountPolicies, cfgAuthBrokerToken, cfgAuthBrokerUrl } from "../config/model-settings";
+import {
+	cfgAuthAccountPolicies,
+	cfgAuthBrokerToken,
+	cfgAuthBrokerUrl,
+	cfgOperatorAuthAccountPolicies,
+	cfgOperatorUnpausedProviders,
+	cfgProxyRedeemCodexResetCredits,
+} from "../config/model-settings";
+import { planGatewayCodexReset, resetAccountLockKey } from "./codex-auto-reset";
+import { resetLockPath, withResetFence } from "./reset-fence";
 import { cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
@@ -77,13 +91,81 @@ export async function resolveEffectiveSettings({
 
 /** Resolve `auth.accountPolicies` + `retry.usageReservePct` from effective settings (SDK discovery, auth-gateway). */
 export async function loadEffectiveAuthAccountPolicyConfig(
-	scope: EffectiveSettingsScope = {},
+	scope: EffectiveSettingsScope & { operatorOnly?: true } = {},
 ): Promise<AuthAccountPolicyConfig> {
 	const settings = await resolveEffectiveSettings(scope);
 	return loadAuthAccountPolicyConfig({
-		accountPolicies: cfgAuthAccountPolicies.get(settings),
+		accountPolicies: (scope.operatorOnly ? cfgOperatorAuthAccountPolicies : cfgAuthAccountPolicies).get(settings),
 		usageReservePct: cfgRetryUsageReservePct.get(settings),
 	});
+}
+
+/** Compose the gateway's planner with the operator-only, cross-process fenced Codex executor. */
+export function gatewaySelectionPolicy(storage: AuthStorage, settings: Settings): AuthGatewaySelectionPolicy {
+	const policy: AuthGatewaySelectionPolicy = {
+		planReset: (model, row, report, now) => planGatewayCodexReset(model.id, row, report, now),
+	};
+	if (cfgProxyRedeemCodexResetCredits.get(settings) !== true) return policy;
+	const db = getAgentDbPath(settings.getAgentDir());
+	policy.redeemReset = async (model, row, planned, signal) => {
+		if (row.provider !== "openai-codex" || row.credential.type !== "oauth" || !row.credential.accountId)
+			return "not_redeemed";
+		const { accountId, orgId } = row.credential;
+		const key = resetAccountLockKey({ provider: row.provider, accountId, orgId });
+		const fingerprint = fingerprintCredential(row);
+		if (!key || !fingerprint) return "not_redeemed";
+		try {
+			return await withResetFence<"redeemed" | "not_redeemed">(
+				resetLockPath(key, db),
+				async () => "not_redeemed",
+				async redeem => {
+					signal.throwIfAborted();
+					await storage.credentials.revalidate();
+					const current = storage.credentials.list(row.provider).find(candidate => candidate.id === row.id);
+					if (!current || fingerprintCredential(current) !== fingerprint) return "not_redeemed";
+					const report = await storage.usage.report(row.provider, current.credential, {
+						signal,
+						gatewayPool: true,
+					});
+					const confirmed = report && planGatewayCodexReset(model.id, current, report, Date.now());
+					if (
+						!confirmed ||
+						!confirmed.offerFingerprint ||
+						confirmed.offerFingerprint !== planned.offerFingerprint ||
+						confirmed.expiresAt !== planned.expiresAt ||
+						confirmed.naturalResetAt !== planned.naturalResetAt ||
+						confirmed.window !== planned.window
+					)
+						return "not_redeemed";
+					const { offerFingerprint } = confirmed;
+					const { outcome } = await redeem(() =>
+						storage.resets.redeem({
+							target: {
+								provider: row.provider,
+								credentialId: row.id,
+								accountId,
+								orgId,
+							},
+							codexPlan: {
+								fingerprint,
+								offerFingerprint,
+								expiresAt: confirmed.expiresAt,
+								naturalResetAt: confirmed.naturalResetAt,
+							},
+							signal,
+						}),
+					);
+					return outcome.ok ? "redeemed" : "not_redeemed";
+				},
+				{ signal, strictMarker: true },
+			);
+		} catch {
+			signal.throwIfAborted();
+			logger.warn("Proxy Codex saved reset could not be confirmed");
+			return "not_redeemed";
+		}
+	};
+	return policy;
 }
 
 /**
@@ -130,7 +212,21 @@ const cfgAuthStorageSettings = combine({
 	brokerToken: cfgAuthBrokerToken,
 	accountPolicies: cfgAuthAccountPolicies,
 	usageReservePct: cfgRetryUsageReservePct,
+	unpausedProviders: cfgOperatorUnpausedProviders,
 });
+
+/**
+ * Applies the operator's `auth.unpausedProviders` (never a project layer's) to this process.
+ * The pause set is process-wide: while a settings instance drives effects (`bindEffects`), its
+ * effect owns it and other instances leave it alone. Commands that build auth storage from
+ * read-only or resolved settings, with nothing bound, call this themselves, or the providers
+ * stay paused there. Loaded credential pools refilter on their next read, so order does not matter.
+ */
+export function applyUnpausedProviders(settings: Settings): void {
+	const owner = effectsSettings();
+	if (owner !== undefined && owner !== settings) return;
+	setUnpausedProviders(cfgOperatorUnpausedProviders.get(settings));
+}
 
 /** Live link between settings and a long-lived `AuthStorage`; see {@link createAuthStorageSettingsSync}. */
 export interface AuthStorageSettingsSync {
@@ -143,15 +239,22 @@ export interface AuthStorageSettingsSync {
 /**
  * Keeps a long-lived `authStorage` in step with the auth settings of `scope`:
  * - `auth.accountPolicies` / `retry.usageReservePct` re-apply account routing policy.
+ * - `auth.unpausedProviders` (operator layers only) re-applies which paused providers are back
+ *   on — loaded credential pools refilter on their next read — and refreshes `modelRegistry`'s
+ *   catalog for each newly unpaused provider, as a login does.
  * - `auth.broker.url` / `auth.broker.token` flush pending writes, re-resolve the
  *   broker with startup precedence (env → config.yml → token file; project layers
  *   never redirect credentials), and swap the credential store in place when the
  *   effective connection changed — the next credential resolution uses it.
  *
- * Changes apply in order (broker before policies within one change); a failing
+ * Changes apply in order (broker, then policies, then paused providers within one change); a failing
  * change is logged and leaves the current configuration active.
  */
-export function createAuthStorageSettingsSync(scope: ScopeLike, authStorage: AuthStorage): AuthStorageSettingsSync {
+export function createAuthStorageSettingsSync(
+	scope: ScopeLike,
+	authStorage: AuthStorage,
+	modelRegistry?: Pick<ModelRegistry, "refreshProvider">,
+): AuthStorageSettingsSync {
 	const settings = "settings" in scope ? scope.settings : scope;
 	const agentDir = settings.getAgentDir();
 	const resolveOptions = { agentDir, configValueResolver: resolveConfigValue };
@@ -190,14 +293,27 @@ export function createAuthStorageSettingsSync(scope: ScopeLike, authStorage: Aut
 		}
 	};
 
+	const applyUnpaused = async (added: readonly string[]) => {
+		applyUnpausedProviders(settings);
+		if (!modelRegistry) return;
+		try {
+			await Promise.all(added.map(provider => modelRegistry.refreshProvider(provider, "online")));
+		} catch (error) {
+			logger.warn("Model list refresh after unpausing a provider failed", { error: String(error) });
+		}
+	};
+
 	const stop = cfgAuthStorageSettings.listen(scope, (next, previous) => {
 		const brokerChanged = next.brokerUrl !== previous.brokerUrl || next.brokerToken !== previous.brokerToken;
 		const policiesChanged =
 			next.usageReservePct !== previous.usageReservePct ||
 			!Bun.deepEquals(next.accountPolicies, previous.accountPolicies);
+		const unpausedChanged = !Bun.deepEquals(next.unpausedProviders, previous.unpausedProviders);
+		const unpausedAdded = next.unpausedProviders.filter(provider => !previous.unpausedProviders.includes(provider));
 		pending = pending.then(async () => {
 			if (brokerChanged) await applyBroker();
 			if (policiesChanged) await applyPolicies();
+			if (unpausedChanged) await applyUnpaused(unpausedAdded);
 		});
 		return pending;
 	});
@@ -210,17 +326,34 @@ export function createAuthStorageSettingsSync(scope: ScopeLike, authStorage: Aut
  * pi-ai so the CLI, subagents, and the catalog generator all see the same
  * credentials.
  *
- * Default `agentDir` is the current configured agent directory.
+ * Default `agentDir` is the current configured agent directory. Interactive omp
+ * fails at once when the broker is unreachable rather than hold the user for the
+ * startup retry window; every other host retries and says so once on stderr.
  */
 export function discoverAuthStorage(
 	agentDir: string = getAgentDir(),
 	options?: Omit<DiscoverAuthStorageOptions, "agentDir" | "configValueResolver">,
 ): Promise<AuthStorage> {
+	const interactive = isInteractiveHost();
 	return discoverAuthStorageShared({
+		retryUnreachableBroker: !interactive,
+		onBrokerRetry: interactive ? undefined : authBrokerWaitNotice(),
 		...options,
 		agentDir,
 		configValueResolver: resolveConfigValue,
 	});
+}
+
+/** Print the first retry of one startup to stderr; the retry is otherwise only in the log file. */
+function authBrokerWaitNotice(): (retry: AuthBrokerStartupRetry) => void {
+	let shown = false;
+	return ({ url, error, budgetMs }) => {
+		if (shown) return;
+		shown = true;
+		process.stderr.write(
+			`Waiting for auth broker at ${url} (${error.message}); retrying for up to ${budgetMs / 1000}s...\n`,
+		);
+	};
 }
 
 /**

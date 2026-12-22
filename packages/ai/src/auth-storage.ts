@@ -357,6 +357,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			store,
 			pool,
 			policies,
+			gatewayCapacityPolicies:
+				options.gatewayCapacityPolicies && new AccountPolicies(options.gatewayCapacityPolicies, undefined),
 			blocks,
 			affinity,
 			usage,

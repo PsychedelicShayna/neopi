@@ -6,11 +6,14 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { Composer, type ComposerPreferences } from "@oh-my-pi/pi-tui/prompt/composer";
 import * as composerCache from "@oh-my-pi/pi-tui/prompt/composer-cache";
@@ -25,7 +28,7 @@ import {
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -48,6 +51,7 @@ import {
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
 	cfgTuiResizeScrollback,
+	cfgTuiVimMode,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 class CountingTerminal extends VirtualTerminal {
@@ -422,6 +426,62 @@ describe("Composer prepaint", () => {
 		expect(terminal.stops).toBe(1);
 	});
 
+	it("returns composer focus to a pending ask with Tab or a Vim Normal upward motion", async () => {
+		const terminal = new CountingTerminal();
+		const composer = new Composer({ preferences: config, terminal });
+		const testSession = await createTestSession();
+		let extensionUi: ExtensionUIContext | undefined;
+		const mode = new InteractiveMode(
+			testSession.session,
+			"test",
+			ui => {
+				extensionUi = ui;
+			},
+			undefined,
+			undefined,
+			undefined,
+			composer,
+		);
+		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		composer.start();
+		try {
+			await mode.init({ suppressWelcomeIntro: true });
+			if (!extensionUi?.askDialog) throw new Error("Ask dialog unavailable");
+			const pending = extensionUi.askDialog([
+				{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
+			]);
+			const ask = mode.ui.getFocused();
+			expect(ask).not.toBe(mode.editor);
+
+			mode.editor.setVimMode(false);
+			terminal.sendInput("\x1b");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			terminal.sendInput("\t");
+			expect(mode.ui.getFocused()).toBe(ask);
+
+			mode.editor.setVimMode(true);
+			terminal.sendInput("\x1b");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			terminal.sendInput("\x1b");
+			expect(mode.editor.vimMode).toBe("normal");
+			terminal.sendInput("k");
+			expect(mode.ui.getFocused()).toBe(ask);
+
+			terminal.sendInput("\x1b");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			terminal.sendInput("\x1b[A");
+			expect(mode.ui.getFocused()).toBe(ask);
+			expect(mode.cancelAsk()).toBe(true);
+			expect(await pending).toBeUndefined();
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+		} finally {
+			mode.cancelAsk();
+			mode.stop();
+			await testSession.cleanup();
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("adopts the live draft with final theme, keybindings, and submit behavior", async () => {
 		const terminal = new CountingTerminal();
 		const composer = new Composer({ preferences: config, terminal });
@@ -444,7 +504,9 @@ describe("Composer prepaint", () => {
 		try {
 			await initTheme(false, "ascii");
 			cfgComposerShape.set(settings, "box");
-			vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
+			vi.spyOn(KeybindingsManager, "create").mockReturnValue(
+				KeybindingsManager.inMemory({ "app.agent.menu": "ctrl+x" }),
+			);
 			mode = new InteractiveMode(
 				testSession.session,
 				"test",
@@ -470,10 +532,16 @@ describe("Composer prepaint", () => {
 			expect(adoptedEditor.startsWith("+")).toBe(true);
 			expect(adoptedEditor).not.toContain("╭");
 
-			terminal.sendInput("\x03");
-			expect(mode.editor.getExpandedText()).toBe(expectedDraft);
+			terminal.sendInput("\x04");
+			const forwardDeletedDraft = expectedDraft.slice(0, -1); // Deleted the final "a" in "omega".
+			expect(mode.ui.hasOverlay()).toBe(false);
+			expect(mode.editor.getExpandedText()).toBe(forwardDeletedDraft);
 			terminal.sendInput("\x18");
-			expect(mode.editor.getExpandedText()).toBe("");
+			expect(mode.ui.hasOverlay()).toBe(true);
+			expect(mode.editor.getExpandedText()).toBe(forwardDeletedDraft);
+			terminal.sendInput("q");
+			expect(mode.ui.hasOverlay()).toBe(false);
+			mode.editor.setText("");
 			expect(mode.editor.disableSubmit).toBe(false);
 			terminal.sendInput("ready");
 			expect(mode.editor.getExpandedText()).toBe("ready");
@@ -489,6 +557,83 @@ describe("Composer prepaint", () => {
 			await testSession.cleanup();
 			vi.restoreAllMocks();
 			await initTheme();
+		}
+	});
+
+	it("routes Ctrl+D to Vim settings navigation, draft deletion, and the empty composer's Agent Menu", async () => {
+		const previousVimMode = getMenuSearchVimMode();
+		const terminal = new CountingTerminal(120, 24);
+		const composer = new Composer({ preferences: config, terminal });
+		const testSession = await createTestSession({ inMemory: true });
+		cfgTuiVimMode.override(settings, true);
+		const mode = new InteractiveMode(
+			testSession.session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			composer,
+		);
+		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({}));
+		try {
+			composer.start();
+			await mode.init({ suppressWelcomeIntro: true });
+			expect(getMenuSearchVimMode()).toBe(true);
+
+			const opened = Promise.withResolvers<SettingsSelectorComponent>();
+			const setFocus = mode.ui.setFocus.bind(mode.ui);
+			vi.spyOn(mode.ui, "setFocus").mockImplementation(component => {
+				setFocus(component);
+				if (component instanceof SettingsSelectorComponent) opened.resolve(component);
+			});
+			mode.showSettingsSelector();
+			const settingsMenu = await withTimeout(opened.promise, 2000, "/settings did not open");
+			const renderedNavigation = () => {
+				// Selection changes defer viewport reveal until the next frame.
+				settingsMenu.render(120);
+				return settingsMenu.navigationSnapshot();
+			};
+			const initial = renderedNavigation();
+			terminal.sendInput("\x04");
+			expect(mode.ui.getFocused()).toBe(settingsMenu);
+			expect(renderedNavigation()).not.toEqual(initial);
+			terminal.sendInput("\x15");
+			expect(renderedNavigation()).toEqual(initial);
+
+			terminal.sendInput("\x1b");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			mode.editor.setText("keep this draft");
+			mode.editor.moveToLineStart();
+			const chain = { onCancel: vi.fn(), onSkip: vi.fn() };
+			mode.editor.setChainLock(chain);
+			terminal.sendInput("\x04");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			expect(mode.editor.getExpandedText()).toBe("keep this draft");
+			mode.editor.setText("");
+			terminal.sendInput("\x04");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			expect(mode.editor.getExpandedText()).toBe("");
+			expect(chain.onCancel).not.toHaveBeenCalled();
+			expect(chain.onSkip).not.toHaveBeenCalled();
+			mode.editor.setChainLock(undefined);
+
+			mode.editor.setText("keep this draft");
+			mode.editor.moveToLineStart();
+			terminal.sendInput("\x04");
+			expect(mode.ui.getFocused()).toBe(mode.editor);
+			expect(mode.editor.getExpandedText()).toBe("eep this draft");
+			mode.editor.setText("");
+
+			terminal.sendInput("\x04");
+			expect(mode.ui.getFocused()?.render(80).join("\n")).toContain("Agent Menu");
+			expect(mode.editor.getExpandedText()).toBe("");
+		} finally {
+			mode.stop();
+			await testSession.cleanup();
+			setMenuSearchVimMode(previousVimMode);
+			vi.restoreAllMocks();
 		}
 	});
 
@@ -692,39 +837,52 @@ describe("Composer prepaint", () => {
 		}
 	});
 
-	it("restores the terminal before an early double interrupt exits", () => {
-		const terminal = new CountingTerminal();
-		const exit = vi.fn();
-		let now = 1_000;
-		const composer = new Composer({ preferences: config, terminal, exit, now: () => now });
-		composer.start();
-
-		terminal.sendInput("draft");
-		terminal.sendInput("\x03");
-		expect(composer.editor.getExpandedText()).toBe("");
-		now += 100;
-		terminal.sendInput("\x03");
-
-		expect(terminal.stops).toBe(1);
-		expect(exit).toHaveBeenCalledWith(130);
-	});
-
-	it("forward-deletes a startup draft before interactive keybindings load, exiting once it is empty", () => {
+	it("preserves a startup draft on repeated Ctrl+C and restores the terminal on explicit Force Shutdown", () => {
 		const terminal = new CountingTerminal();
 		const exit = vi.fn();
 		const composer = new Composer({ preferences: config, terminal, exit });
 		composer.start();
 
 		terminal.sendInput("draft");
-		terminal.sendInput("\x1b[D"); // Left, so Ctrl+D has a character ahead of the cursor
+		for (let i = 0; i < 3; i++) terminal.sendInput("\x03");
+		expect(composer.editor.getExpandedText()).toBe("draft");
+		expect(terminal.stops).toBe(0);
+		expect(exit).not.toHaveBeenCalled();
+		composer.editor.setText("");
 		terminal.sendInput("\x04");
+		expect(composer.ui.hasOverlay()).toBe(true);
+		terminal.sendInput("\x1b[B");
+		terminal.sendInput("\r");
+		expect(terminal.stops).toBe(1);
+		expect(exit).toHaveBeenCalledWith(130);
+	});
+
+	it("uses Delete and Ctrl+D to edit during startup and opens the Agent Menu on an empty composer", () => {
+		const terminal = new CountingTerminal();
+		const exit = vi.fn();
+		const composer = new Composer({ preferences: config, terminal, exit });
+		composer.start();
+
+		terminal.sendInput("draft");
+		terminal.sendInput("\x1b[D");
+		terminal.sendInput("\x1b[3~"); // Delete
 		expect(composer.editor.getExpandedText()).toBe("draf");
 		expect(exit).not.toHaveBeenCalled();
 		expect(terminal.stops).toBe(0);
 
-		for (let i = 0; i < 4; i++) terminal.sendInput("\x7f"); // Backspace the rest of the draft
-		expect(composer.editor.getExpandedText()).toBe("");
+		expect(composer.ui.getFocused()).toBe(composer.editor);
+		terminal.sendInput("\x1b[D");
 		terminal.sendInput("\x04");
+		expect(composer.ui.getFocused()).toBe(composer.editor);
+		expect(composer.editor.getExpandedText()).toBe("dra");
+
+		composer.editor.setText("");
+		terminal.sendInput("\x04");
+		expect(composer.ui.hasOverlay()).toBe(true);
+		expect(composer.ui.getFocused()?.render(80).join("\n")).toContain("Agent Menu");
+		expect(composer.editor.getExpandedText()).toBe("");
+		expect(exit).not.toHaveBeenCalled();
+		terminal.sendInput("\r");
 
 		expect(exit).toHaveBeenCalledWith(0);
 		expect(terminal.stops).toBe(1);
@@ -738,9 +896,10 @@ describe("Composer prepaint", () => {
 		const lease = new ComposerLease(composer);
 		lease.adopt();
 
-		// InputController.setupKeyHandlers() has not run yet; a stalled startup must
-		// still honor Ctrl+D so a raw-mode user can abort.
+		// A stalled handoff must still expose the explicit menu action.
 		terminal.sendInput("\x04");
+		expect(composer.ui.hasOverlay()).toBe(true);
+		terminal.sendInput("\r");
 
 		expect(exit).toHaveBeenCalledWith(0);
 		expect(terminal.stops).toBe(1);

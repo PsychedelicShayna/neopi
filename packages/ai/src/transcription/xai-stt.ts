@@ -28,11 +28,12 @@ export async function transcribeXai(
 	request: TranscriptionRequest,
 	options: TranscriptionOptions,
 ): Promise<TranscriptionResult> {
+	// xAI ignores option fields that follow `file`, so `file` goes last.
 	const form = new FormData();
 	form.append("model", model.id);
+	if (request.language?.trim()) form.append("language", request.language.trim());
 	const fileName = request.fileName?.trim() || "dictation.wav";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
-	if (request.language?.trim()) form.append("language", request.language.trim());
 
 	const timeoutSignal = AbortSignal.timeout(XAI_STT_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;

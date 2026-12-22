@@ -58,7 +58,6 @@ function makeHarness(sessions: SessionInfo[], historyMatcher?: (query: string) =
 		sessions,
 		() => {},
 		() => {},
-		() => {},
 		historyMatcher ? { historyMatcher } : {},
 	);
 	selector.setOnRequestRender(() => renders++);
@@ -117,6 +116,23 @@ describe("session picker incremental search", () => {
 
 		vi.runAllTimers(); // drain the zero-delay chunk chain
 		expect(ids(harness.filtered())).toEqual(ids(reference));
+	});
+
+	it("keeps sessions whose word is up to two letters shorter than the query token", () => {
+		// "buildq" and "buildqq" match the word "build" although no searched field
+		// has a "q": a letter prefilter may only require letters every accepted
+		// match keeps.
+		const sessions = [
+			makeSession("short-word", { firstMessage: "fix the build pipeline" }),
+			makeSession("unrelated", { firstMessage: "polish the dashboard" }),
+		];
+		for (const query of ["buildq", "buildqq"]) {
+			expect(ids(rankSessionSearchMatches(sessions, query))).toEqual(["short-word"]);
+			const harness = makeHarness(sessions);
+			harness.type(query);
+			vi.runAllTimers();
+			expect(ids(harness.filtered())).toEqual(["short-word"]);
+		}
 	});
 
 	it("publishes a multi-chunk fuzzy scan as one re-render, not one per chunk", () => {

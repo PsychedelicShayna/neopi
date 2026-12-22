@@ -145,6 +145,16 @@ describe("TUI input priority", () => {
 		}
 	});
 
+	it("lets the composer claim Escape's double-press grace only while its host reads Escape", async () => {
+		await initTheme();
+		const editor = new CustomEditor(getEditorTheme());
+		expect(editor.readsDoublePress("\x1b")).toBe(false);
+		expect(editor.readsDoublePress("\x03")).toBe(true);
+		editor.onEscape = () => {};
+		expect(editor.readsDoublePress("\x1b")).toBe(true);
+		expect(editor.readsDoublePress("\x1b[B")).toBe(false);
+	});
+
 	it("gives a foreground listener first refusal over a preexisting Ctrl+O shortcut", async () => {
 		await initTheme();
 		const terminal = new VirtualTerminal(40, 8);

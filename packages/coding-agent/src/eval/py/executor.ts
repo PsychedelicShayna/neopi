@@ -9,6 +9,7 @@ import {
 	buildManagedKernelEnv,
 	buildManagedKernelEnvPatch,
 	createCancelledKernelResult,
+	type DisposeByOwnerOptions,
 	EvalKernelNotRunningError,
 	executeWithKernelBase,
 	getExecutionDeadlineMs,
@@ -266,6 +267,7 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
+		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
 }
 
@@ -576,8 +578,8 @@ export async function disposeAllKernelSessions(): Promise<void> {
 	await sessionRegistry.disposeAll();
 }
 
-export async function disposeKernelSessionsByOwner(ownerId: string): Promise<void> {
-	await sessionRegistry.disposeByOwner(ownerId);
+export async function disposeKernelSessionsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
+	await sessionRegistry.disposeByOwner(ownerId, options);
 }
 
 /** Projects against an already-retained, idle Python session without starting a kernel. */
@@ -587,6 +589,10 @@ export async function shadowPlanPythonIfPresent(options: {
 	kernelOwnerId?: string;
 	code: string;
 	timeoutMs?: number;
+	/** Shared by every prefix of one streamed cell; see {@link PythonKernel.shadowPlan}. */
+	streamKey?: string;
+	/** False once the caller holds the stream's snapshot values. */
+	includeValues?: boolean;
 }): Promise<PythonShadowPlan | null> {
 	const cwd = normalizeKernelSessionCwd(options.cwd);
 	const session = sessionRegistry.getPresentSession(cwd, {
@@ -594,7 +600,10 @@ export async function shadowPlanPythonIfPresent(options: {
 		kernelOwnerId: options.kernelOwnerId,
 	});
 	if (!session?.kernel.isAlive()) return null;
-	return await session.kernel.shadowPlan(options.code, options.timeoutMs);
+	return await session.kernel.shadowPlan(options.code, options.timeoutMs, {
+		streamKey: options.streamKey,
+		includeValues: options.includeValues,
+	});
 }
 
 /** Captures the current retained-namespace token without planning or starting a kernel. */

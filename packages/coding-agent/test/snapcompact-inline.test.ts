@@ -2,7 +2,8 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type {
 	AssistantMessage,
 	Context,
@@ -16,6 +17,7 @@ import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages"
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import toolResultNote from "../src/prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	estimateInlineSavings,
 	planInlineSwaps,
@@ -187,7 +189,7 @@ describe("SnapcompactInlineTransformer", () => {
 	it("is a no-op for models whose wire strips image input", async () => {
 		// Declares image input, but the Chat Completions guard replaces every
 		// image with a placeholder, so imaged tool results would reach it empty.
-		const model = getBundledModel("deepseek", "deepseek-v4-flash");
+		const model = getBundledModel("fireworks", "deepseek-v4-flash");
 		const options = withTestShape({ renderSystemPrompt: "all", renderToolResults: true });
 		const context = makeContext();
 		expect(await new SnapcompactInlineTransformer(options).transform(context, model)).toBe(context);
@@ -988,6 +990,77 @@ describe("SnapcompactInlineTransformer", () => {
 				previous = sent;
 			}
 		}
+	});
+
+	describe("tool-result candidate cache", () => {
+		/** Same length and density as LARGE, different text. */
+		const LARGE_EDIT = LARGE.replaceAll("w", "v");
+		const options = withTestShape({ renderSystemPrompt: "none", renderToolResults: true });
+		const recordingTransformer = (rendered: string[]) =>
+			new SnapcompactInlineTransformer(options, undefined, {
+				async framesFor(text, shape) {
+					rendered.push(text);
+					return Array.from({ length: snapcompact.frames(text, { shape }) }, () => ({
+						type: "image" as const,
+						data: "ZnJhbWU=",
+						mimeType: "image/png",
+					}));
+				},
+			});
+
+		it("reuses an unchanged result's candidate and rebuilds after an invalidated in-place edit", async () => {
+			const rendered: string[] = [];
+			const transformer = recordingTransformer(rendered);
+			const text: TextContent = { type: "text", text: LARGE };
+			const result: ToolResultMessage = { ...toolResult("call_1", LARGE), content: [text] };
+			const context: Context = { systemPrompt: [], messages: [userMessage("go"), result] };
+			const model = makeModel();
+			const countTokens = spyOn(Tokenizer.prototype, "countTokens");
+			try {
+				const first = await transformer.transform(context, model);
+				expect(imageCount(first)).toBeGreaterThan(0);
+				const counted = countTokens.mock.calls.length;
+				expect(counted).toBeGreaterThan(0);
+
+				expect(await transformer.transform(context, model)).toEqual(first);
+				expect(countTokens.mock.calls.length).toBe(counted);
+				expect(rendered).toEqual([LARGE]);
+
+				// An owner rewrites the text under the same content array, then invalidates.
+				text.text = LARGE_EDIT;
+				invalidateMessageCache(result);
+				const edited = await transformer.transform(context, model);
+				expect(countTokens.mock.calls.length).toBeGreaterThan(counted);
+				expect(imageCount(edited)).toBe(imageCount(first));
+				expect(rendered).toEqual([LARGE, LARGE_EDIT]);
+
+				text.text = SMALL;
+				invalidateMessageCache(result);
+				expect(await transformer.transform(context, model)).toBe(context);
+			} finally {
+				countTokens.mockRestore();
+			}
+		});
+
+		it("follows an invalidated session message through convertToLlm", async () => {
+			const rendered: string[] = [];
+			const transformer = recordingTransformer(rendered);
+			const text: TextContent = { type: "text", text: LARGE };
+			const source: AgentMessage = { ...toolResult("call_1", LARGE), content: [text] };
+			const history: AgentMessage[] = [{ role: "user", content: "go", timestamp: 0 }, source];
+			const model = makeModel();
+			const send = () => transformer.transform({ systemPrompt: [], messages: convertToLlm(history) }, model);
+
+			await send();
+			await send();
+			expect(rendered).toEqual([LARGE]);
+
+			text.text = LARGE_EDIT;
+			invalidateMessageCache(source);
+			const edited = await send();
+			expect(rendered).toEqual([LARGE, LARGE_EDIT]);
+			expect(imageCount(edited)).toBeGreaterThan(0);
+		});
 	});
 });
 

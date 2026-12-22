@@ -89,6 +89,8 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	speech?: Record<string, unknown>;
+	billedUsd?: number;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -201,6 +203,7 @@ export interface CustomMessage {
 	timestamp: number;
 	details?: unknown;
 	attribution?: Attribution;
+	excludeFromContext?: boolean;
 }
 
 export interface HookMessage {
@@ -590,7 +593,7 @@ export interface MixtureModelMember {
 	model: string;
 	description?: string;
 	show?: "always" | "never" | "final";
-	kind?: "model";
+	kind?: "model" | "agent";
 	role?: string;
 	systemPrompt?: string;
 	inherit?: boolean;
@@ -720,7 +723,7 @@ export type CacheWarmingMode = "off" | "streaming" | "idle";
 /** `set_event_filter` projection: `delta` replaces the accumulated snapshots with the block a start/end event touches. */
 export type MessageUpdates = "full" | "delta";
 
-export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned" | "blocked";
+export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
 
 export type GoalOp = "get" | "create" | "resume" | "pause" | "drop";
 
@@ -731,15 +734,13 @@ export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | 
 /** Forwarded subagent frames: none, lifecycle and progress, or also raw session events. */
 export type SubagentSubscriptionLevel = "off" | "progress" | "events";
 
-export type AgentSource = "bundled" | "user" | "project";
+export type AgentSource = "bundled" | "user" | "project" | "session";
 
 export type SubagentStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 
 export interface TodoItem {
 	content: string;
 	status: TodoStatus;
-	/** What a `blocked` task is waiting on. */
-	blocker?: string;
 	details?: string;
 	notes?: string[];
 }
@@ -860,7 +861,7 @@ export interface SessionState {
 	activeTimeMs?: number;
 	/** Running background jobs outside the subagents count, as the TUI jobs pill counts them. */
 	runningJobCount?: number;
-	/** Background jobs or deliveries can still inject a follow-up and wake the session. */
+	/** Background jobs, their deliveries, child agents or queued peer messages can still wake the session. */
 	hasPendingAsyncWork?: boolean;
 	/** Idle with nothing queued or pending; same predicate as `session_settled`. */
 	isSettled?: boolean;
@@ -904,6 +905,15 @@ export interface BashResult {
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
+	/** Set when the command overlapped another one on the session's persistent shell and ran in a fork of it. */
+	fork?: ShellForkOutcome;
+}
+
+export interface ShellForkOutcome {
+	/** What the command set carried back into the session's shell; `false`: it stayed in the fork. */
+	carried: boolean;
+	/** It left background jobs running in the fork, where later commands' `jobs`, `wait` and `%N` miss them. */
+	jobs: boolean;
 }
 
 export interface LineRange {
@@ -1086,9 +1096,9 @@ export interface SessionTree {
 	leafId: string | null;
 }
 
-export interface TreeAskOptionNote {
-	option: string;
+export interface TreeAskItemNote {
 	note: string;
+	option?: string;
 }
 
 export interface TreeAskQuestionResult {
@@ -1098,9 +1108,7 @@ export interface TreeAskQuestionResult {
 	multi: boolean;
 	selectedOptions: string[];
 	customInput?: string;
-	note?: string;
-	optionNotes?: TreeAskOptionNote[];
-	noteOption?: string;
+	notes?: TreeAskItemNote[];
 	timedOut?: boolean;
 }
 
@@ -1110,9 +1118,7 @@ export interface TreeAskDetails {
 	multi?: boolean;
 	selectedOptions?: string[];
 	customInput?: string;
-	note?: string;
-	optionNotes?: TreeAskOptionNote[];
-	noteOption?: string;
+	notes?: TreeAskItemNote[];
 	timedOut?: boolean;
 	results?: TreeAskQuestionResult[];
 	chatRedirect?: boolean;
@@ -1360,6 +1366,8 @@ export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomple
 export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
 
 export type CacheWarmingPhase = "streaming" | "idle";
+
+export type CacheWarmingMethod = "prewarm" | "replay";
 
 export type CacheWarmingOutcome = "hit" | "miss" | "error" | "aborted";
 
@@ -1698,7 +1706,7 @@ export interface AutoCompactionEndEvent {
 	skipped?: boolean;
 }
 
-/** A manual compaction (`compact` command, `/compact`, extension `ctx.compact()`) began; the live turn is already aborted. */
+/** A manual compaction began. Handoff mode leaves live turns running and applies between turns or when idle. */
 export interface ManualCompactionStartEvent {
 	type: "manual_compaction_start";
 	/** The `/compact <mode>` subcommand, when one was given. */
@@ -1739,6 +1747,7 @@ export interface AutoRetryEndEvent {
 export interface CacheWarmingStartEvent {
 	type: "cache_warming_start";
 	phase: CacheWarmingPhase;
+	method: CacheWarmingMethod;
 	provider: string;
 	model: string;
 }
@@ -1747,6 +1756,7 @@ export interface CacheWarmingStartEvent {
 export interface CacheWarmingEndEvent {
 	type: "cache_warming_end";
 	phase: CacheWarmingPhase;
+	method: CacheWarmingMethod;
 	provider: string;
 	model: string;
 	outcome: CacheWarmingOutcome;
@@ -2107,6 +2117,14 @@ export interface SelectUiRequest {
 	title: string;
 	options: string[];
 	optionDetails?: SelectOptionDetail[];
+	/** Index into `options` to focus first. */
+	initialIndex?: number;
+	/** Marker style for the first `markableCount` options. */
+	selectionMarker?: "radio" | "checkbox";
+	/** For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option. */
+	checkedIndices?: number[];
+	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
+	markableCount?: number;
 	timeout?: number;
 }
 
@@ -2140,13 +2158,120 @@ export interface EditorUiRequest {
 	promptStyle?: boolean;
 }
 
-/** Every question of one `ask` tool call; sent only after `set_ask_dialog` enables it. */
+/** Every question of one extension `ui.askDialog` call; sent only after `set_ask_dialog` enables it. */
 export interface AskUiRequest {
 	type: "extension_ui_request";
 	id: string;
 	method: "ask";
 	questions: AskQuestion[];
 	timeout?: number;
+}
+
+export interface FormSpan {
+	text: string;
+	style?: "code" | "strong" | "em";
+}
+
+export interface FormChoiceOption {
+	value: string;
+	label: FormSpan[];
+	checked: boolean;
+	disabled: boolean;
+}
+
+export interface FormChoiceField {
+	kind: "choice";
+	name: string;
+	multi: boolean;
+	select: boolean;
+	other: boolean;
+	label: FormSpan[];
+	options: FormChoiceOption[];
+	required: boolean;
+}
+
+export interface FormTextField {
+	kind: "text";
+	name: string;
+	type: string;
+	multiline: boolean;
+	label: FormSpan[];
+	value: string;
+	placeholder: string;
+	required: boolean;
+	rows: number;
+	min?: number;
+	max?: number;
+	pattern?: string;
+	minLength?: number;
+	maxLength?: number;
+}
+
+export type FormField = FormChoiceField | FormTextField;
+
+export interface FormTextBlock {
+	kind: "text";
+	spans: FormSpan[];
+	heading: boolean;
+}
+
+export interface FormListBlock {
+	kind: "list";
+	items: FormSpan[][];
+	ordered: boolean;
+}
+
+export interface FormPreBlock {
+	kind: "pre";
+	text: string;
+}
+
+export interface FormTableBlock {
+	kind: "table";
+	rows: FormSpan[][][];
+	headerRows: number;
+}
+
+export interface FormImageBlock {
+	kind: "image";
+	src: string;
+	alt: string;
+}
+
+export interface FormSvgBlock {
+	kind: "svg";
+	markup: string;
+	alt: string;
+}
+
+export interface FormFieldBlock {
+	kind: "field";
+	field: FormField;
+	optionsEnd?: number;
+}
+
+export type FormBlock = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormFieldBlock;
+
+export interface FormSection {
+	title: FormSpan[];
+	blocks: FormBlock[];
+	fieldset: boolean;
+}
+
+export interface FormHiddenInput {
+	name: string;
+	value: string;
+}
+
+/** One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it. */
+export interface FormUiRequest {
+	type: "extension_ui_request";
+	id: string;
+	method: "form";
+	sections: FormSection[];
+	hidden: FormHiddenInput[];
+	timeout?: number;
+	acceptImages?: boolean;
 }
 
 /** Close the dialog opened by request `targetId`; a later answer to it is ignored. */
@@ -2212,9 +2337,9 @@ export interface OpenUrlUiRequest {
 }
 
 /** Extension UI request, discriminated by `method`. */
-export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
+export type ExtensionUiRequest = SelectUiRequest | ConfirmUiRequest | InputUiRequest | EditorUiRequest | AskUiRequest | FormUiRequest | CancelUiRequest | NotifyUiRequest | SetStatusUiRequest | SetWidgetUiRequest | SetTitleUiRequest | SetEditorTextUiRequest | OpenUrlUiRequest;
 
-/** Answer to one `ask` question: exact option labels, plus optional free text. */
+/** Answer to one `ui.askDialog` question: exact option labels, plus optional free text. */
 export interface AskAnswer {
 	id: string;
 	selectedOptions: string[];
@@ -2235,7 +2360,7 @@ export interface ConfirmUiResponse {
 	confirmed: boolean;
 }
 
-/** Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` then takes its recommended answers). */
+/** Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers). */
 export interface CancelUiResponse {
 	type: "extension_ui_response";
 	id: string;
@@ -2250,8 +2375,34 @@ export interface AnswersUiResponse {
 	answers: AskAnswer[];
 }
 
+export type FormValue = string | number | string[];
+
+export interface FormNoteImage {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+export interface FormOptionNote {
+	name: string;
+	question: string;
+	option: string;
+	value: string;
+	text: string;
+	images?: FormNoteImage[];
+}
+
+/** Submits a form, keyed by field name. The server restores its own hidden input values. */
+export interface FormUiResponse {
+	type: "extension_ui_response";
+	id: string;
+	data: Record<string, FormValue>;
+	notes?: FormOptionNote[];
+	timedOut?: boolean;
+}
+
 /** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
-export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse;
+export type ExtensionUiResponse = ValueUiResponse | ConfirmUiResponse | CancelUiResponse | AnswersUiResponse | FormUiResponse;
 
 export interface HostToolCallRequest {
 	type: "host_tool_call";
@@ -2610,6 +2761,14 @@ export interface SetAskDialogResult {
 	enabled: boolean;
 }
 
+export interface SetFormDialogParams {
+	enabled: boolean;
+}
+
+export interface SetFormDialogResult {
+	enabled: boolean;
+}
+
 export interface GetAvailableCommandsResult {
 	commands: AvailableSlashCommand[];
 }
@@ -2726,6 +2885,11 @@ export interface SetSubagentThinkingLevelParams {
 export interface SetSubagentFastParams {
 	subagentId: string;
 	enabled: boolean;
+}
+
+export interface SetSubagentPriorityTierParams {
+	subagentId: string;
+	tier: "fast" | "ultra" | "off";
 }
 
 export interface GetCommandCompletionsParams {
@@ -3034,6 +3198,7 @@ export interface RpcWireCommands {
 	set_slow_mode: { params: SetSlowModeParams; result: SetSlowModeResult };
 	goal: { params: GoalParams; result: GoalResult };
 	set_ask_dialog: { params: SetAskDialogParams; result: SetAskDialogResult };
+	set_form_dialog: { params: SetFormDialogParams; result: SetFormDialogResult };
 	get_available_commands: { params: undefined; result: GetAvailableCommandsResult };
 	get_entries: { params: GetEntriesParams; result: SessionEntries };
 	snapshot_session_journal: { params: undefined; result: JournalIdentity };
@@ -3053,6 +3218,7 @@ export interface RpcWireCommands {
 	steer_subagent: { params: SteerSubagentParams; result: undefined };
 	set_subagent_thinking_level: { params: SetSubagentThinkingLevelParams; result: undefined };
 	set_subagent_fast: { params: SetSubagentFastParams; result: FastModeResult };
+	set_subagent_priority_tier: { params: SetSubagentPriorityTierParams; result: undefined };
 	get_command_completions: { params: GetCommandCompletionsParams; result: GetCommandCompletionsResult };
 	get_jobs: { params: GetJobsParams; result: JobsResult };
 	get_job_output: { params: GetJobOutputParams; result: JobOutput };

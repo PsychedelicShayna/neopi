@@ -1,6 +1,6 @@
 # Synchronizing an upstream release
 
-Use this procedure for every upstream release integration. Upstream syncs land on the integration branch `nightly` ([repository policy](policy.md) › Branches and worktrees), never directly on the default branch; `nightly` is promoted to `neopi` on its own schedule. Everywhere below, `$DEFAULT` therefore means `nightly`. GitHub's remote branch is the source of truth. A local checkout is a work surface, not a release baseline.
+Use this procedure for every upstream release integration. Upstream syncs land on the integration branch `nightly` ([repository policy](policy.md#branches-and-topic-checkouts)), never directly on the default branch; `nightly` is promoted to `neopi` on its own schedule. Everywhere below, `$DEFAULT` therefore means `nightly`. GitHub's remote branch is the source of truth. A local checkout is a work surface, not a release baseline.
 
 RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` mean `MUST NOT` and `SHOULD NOT`.
 
@@ -25,7 +25,7 @@ git fetch origin --prune
 git fetch upstream --tags --prune
 ```
 
-Before creating the integration worktree:
+Before creating the integration checkout:
 
 1. Inspect the main checkout's tracked, untracked, and ignored-in-scope work.
 2. Put unfinished dirty work on a named local `wip/<topic>` branch and create a signed WIP commit that names exactly what is preserved. Keep that branch local when the work is not ready for review; do not use a stash as durable storage.
@@ -33,9 +33,9 @@ Before creating the integration worktree:
 4. Fetch `origin` again. Confirm each prerequisite PR merge is present in `origin/$DEFAULT`.
 5. Leave WIP branches and recovery refs intact until the integration is merged, installed, and smoke-tested.
 
-A local-ahead default branch is never silently reset or used as the integration base. Its commits must first be preserved on a topic branch. If they are ready, the corresponding PR must be merged before the integration worktree is created; otherwise they remain parked on the WIP branch and are not part of this sync.
+A local-ahead default branch is never silently reset or used as the integration base. Its commits must first be preserved on a topic branch. If they are ready, the corresponding PR must be merged before the integration checkout is created; otherwise they remain parked on the WIP branch and are not part of this sync.
 
-## 2. Select the release and create a fresh worktree
+## 2. Select the release and create a topic checkout
 
 Find the highest release tag from the upstream remote:
 
@@ -48,19 +48,13 @@ TAG=$(git ls-remote --tags upstream 'v*' \
 printf '%s\n' "$TAG"
 ```
 
-Confirm the tag is the intended release and that `origin/$DEFAULT` contains every prerequisite merge. Then create a new branch and worktree directly from the remote-tracking ref:
-
-```sh
-git worktree add -b "sync/upstream-$TAG" \
-  "$HOME/source/github/PsychedelicShayna/neopi-sync-$TAG" \
-  "origin/$DEFAULT"
-```
-
-Never branch this worktree from the main checkout's local default branch, another integration branch, or a directory containing WIP.
+Confirm the tag is the intended release and that `origin/$DEFAULT` contains
+every prerequisite merge. Follow the [topic checkout policy](policy.md#branches-and-topic-checkouts)
+with checkout name `upstream-$TAG` and branch `sync/upstream-$TAG`.
 
 ## 3. Create recovery refs
 
-In the fresh worktree, record immutable recovery points before merging:
+In the topic checkout, record immutable recovery points before merging:
 
 ```sh
 git branch "backup/neopi-pre-upstream-$TAG" "origin/$DEFAULT"
@@ -139,7 +133,7 @@ Record observed commands, results and unavailable checks in the ledger's `## Ver
 
 The built artifact must be `packages/coding-agent/dist/npi`, produced by `./build.sh`. Every upstream version bump invalidates the gitignored native addon in each checkout; `build.sh` detects that and rebuilds it, so never assemble the build from individual `bun run` commands. Source-fork verification and installation never use a remote installer, `bun setup`, a global package install, or a differently named binary.
 
-After the nightly merge or batch, follow [build and install](build-install.md) to install `npi-nightly` and confirm it launches. A temporary-prefix installation may supply additional evidence without replacing the delivery step. Release the [destination-scoped proof hold](policy.md#install-after-merge-batches) promptly and protect the separate default-channel installation and profile.
+After the nightly merge, follow [nightly delivery](policy.md#after-integration). A temporary-prefix installation can supply additional evidence but does not replace delivery. Protect the separate default-channel installation and profile.
 
 ## 6. Publish through a PR
 
@@ -153,7 +147,7 @@ Push the `sync/<date>` topic branch, create a PR targeting `nightly`, and summar
 - checks, focused tests, package suites, build, version, and smoke result;
 - pre-existing failures with base evidence.
 
-Merge into `nightly` at about 80% integrator confidence (lower acceptable), recording confidence and suspected PR-caused check failures in the merge note; CI/tests and optional review do not block integration. Build/install nightly after the merge or batch and check launch under [policy.md](policy.md#nightly-delivery). The owner alone decides promotion into the default branch. Preserve merge commits and never push either protected branch directly.
+Merge into `nightly` under [repository policy](policy.md#nightly-delivery), recording confidence and suspected PR-caused check failures in the merge note. The owner alone decides promotion into the default branch. Preserve merge commits and never push either protected branch directly.
 
 ## 7. Realign the main checkout safely
 
@@ -176,4 +170,4 @@ Run that fast-forward path only after preserving dirty work and confirming the m
 
 Never realign a local default branch merely because a similarly named PR exists. Verify the PR incorporated the commit's intended tree changes first. Never delete or overwrite a WIP branch as cleanup for an upstream sync.
 
-After each nightly merge or batch, use [build and install](build-install.md) for `./build.sh` and the nightly-destination `install.sh` commands, then check that `npi-nightly` launches. Respect the destination-scoped proof hold and release in [policy.md](policy.md#install-after-merge-batches); preserve local configuration and recovery refs. Additional smoke/version checks are information, not integration prerequisites. Updating the separate `npi` default channel belongs to owner-decided promotion.
+Preserve local configuration and recovery refs when delivering the new nightly binary. Updating the separate `npi` default channel belongs to owner-decided promotion.

@@ -1,4 +1,4 @@
-import type { AgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import type { AgentAdvisor, AgentInheritance } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
 export {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
@@ -32,8 +32,6 @@ export const MAX_OUTPUT_BYTES = parseNumber($env.PI_TASK_MAX_OUTPUT_BYTES, 500_0
 /** Maximum output lines per agent */
 export const MAX_OUTPUT_LINES = parseNumber($env.PI_TASK_MAX_OUTPUT_LINES, 5000);
 
-export const MAX_TASK_FILE_BYTES = 4 * 1024 * 1024;
-
 /** EventBus channel for raw subagent events */
 export const TASK_SUBAGENT_EVENT_CHANNEL = "task:subagent:event";
 
@@ -45,81 +43,74 @@ export interface SubagentEventPayload {
 	event: AgentSessionEvent;
 }
 
-// Keep this explicit: ArkType serializes `unknown` as a boolean subschema, which llama.cpp grammars reject.
-const outputSchemaInputSchema = type("object | boolean | string | null");
-const legacyEffortRule = '"lo" | "med" | "hi"' as const;
-const effortRule = '"minimal" | "low" | "medium" | "high" | "xhigh" | "max"' as const;
-
-// Per-spawn fields the schema declares only conditionally: `sourceSession`
-// while seance is advertised, `model` while seance is advertised or per-call
-// model is enabled for task calls. Typed against SeanceTaskSchemaFields so a
-// field added there fails to compile until it is listed here too; a missed key
-// would be dropped on batch items.
-const GATED_ITEM_KEY_SET = { sourceSession: true, model: true } as const satisfies Record<SeanceItemKey, true>;
-const GATED_ITEM_KEYS = Object.keys(GATED_ITEM_KEY_SET);
+const instruction = type(/\S/);
+const contextField = instruction.describe("Nonblank shared goal and constraints for every worker in this batch.");
+const taskField = instruction.describe(
+	"Nonblank, self-contained instructions and acceptance criteria for this worker.",
+);
+const stepsField = instruction
+	.array()
+	.atLeastLength(1)
+	.describe("One or more nonblank instructions, sent in order to the same worker.");
+const agentField = type("string").describe(
+	"Worker selector: registered agent, provider/model or @role, optionally :effort. Omit for the default.",
+);
+const commonFields = {
+	"name?": type("string").describe(
+		"Worker name for addressing and IRC. Unique within the call, ignoring case; generated if omitted.",
+	),
+	"solutionSpace?": type("string").describe(
+		"Optional hint about open causes or designs, not work volume. Auto uses the task text if omitted or blank.",
+	),
+} as const;
+const structuredFields = {
+	// An explicit union avoids a boolean subschema for `unknown`, rejected by llama.cpp grammars.
+	"outputSchema?": type("object | boolean | string | null").describe(
+		"JSON Schema for this worker's result; overrides agent and session schemas.",
+	),
+	"schemaMode?": type('"permissive" | "strict"').describe(
+		"After result validation retries, permissive warns (default); strict fails.",
+	),
+} as const;
+const toolsField = type("string[]").describe("Names of eval tools defined in the parent kernel, where calls run.");
+const isolationField = type("boolean").describe("Run this worker in an isolated workspace and capture its changes.");
+const modelField = type("string").describe(
+	"Override an agent's model with one approved provider/model-id[@upstream][:level]. Omit for direct model selectors.",
+);
+const legacyEffortField = type('"lo" | "med" | "hi"').describe(
+	"Model-relative reasoning hint, capped by task.maxEffort.",
+);
+const effortField = type('"minimal" | "low" | "medium" | "high" | "xhigh" | "max"').describe(
+	"Explicit reasoning level for this worker; unsupported levels fail.",
+);
 
 /**
- * Keep a batch item's gated keys through undeclared-key deletion: argument
- * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` or `tasks[].sourceSession` is deleted before execute()
- * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * Validation re-attaches only root keys. Preserve undeclared item controls
+ * and conflicting work keys for preflight instead of silently dropping them.
+ * Other stale item keys are still deleted.
  */
-function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
+function keepPreflightKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		for (const key of GATED_ITEM_KEYS) {
+		for (const key of ["model", "isolated", "tools", "task", "steps"]) {
 			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
 		}
 		return out;
 	});
 }
 
-export const taskItemSchema = type({
-	"name?": "string",
-	agent: "string = 'task'",
-	task: "string",
-	solutionSpace: "string",
-	"outputSchema?": outputSchemaInputSchema,
-	"schemaMode?": '"permissive" | "strict"',
-	"tools?": "string[]",
+const defaultFields = {
+	...commonFields,
+	agent: agentField.default("task"),
+	task: taskField,
+	...structuredFields,
+	"tools?": toolsField,
 	"+": "delete",
-});
-const taskItemSchemaIsolated = type({
-	"name?": "string",
-	agent: "string = 'task'",
-	task: "string",
-	solutionSpace: "string",
-	"outputSchema?": outputSchemaInputSchema,
-	"schemaMode?": '"permissive" | "strict"',
-	"tools?": "string[]",
-	"isolated?": "boolean",
-	"+": "delete",
-});
+} as const;
+export const taskItemSchema = type(defaultFields);
+export const taskSchema = type({ ...defaultFields, "isolated?": isolationField });
 
-export const taskSchema = type({
-	"name?": "string",
-	agent: "string = 'task'",
-	task: "string",
-	solutionSpace: "string",
-	"outputSchema?": outputSchemaInputSchema,
-	"schemaMode?": '"permissive" | "strict"',
-	"tools?": "string[]",
-	"isolated?": "boolean",
-	"+": "delete",
-});
-const taskSchemaNoIsolation = type({
-	"name?": "string",
-	agent: "string = 'task'",
-	task: "string",
-	solutionSpace: "string",
-	"outputSchema?": outputSchemaInputSchema,
-	"schemaMode?": '"permissive" | "strict"',
-	"tools?": "string[]",
-	"+": "delete",
-});
 function guardBatchAgent(schema: BaseType): BaseType {
 	// Inspect the input before undeclared-key deletion can erase the requested agent.
 	return schema.in
@@ -132,47 +123,28 @@ function guardBatchAgent(schema: BaseType): BaseType {
 		.pipe(schema);
 }
 
-const taskSchemaBatch = guardBatchAgent(
-	type.raw({
-		context: "string",
-		tasks: keepGatedItemKeys(taskItemSchemaIsolated).array(),
-		"+": "delete",
-	}),
-);
-const taskSchemaBatchNoIsolation = guardBatchAgent(
-	type.raw({
-		context: "string",
-		tasks: keepGatedItemKeys(taskItemSchema).array(),
-		"+": "delete",
-	}),
-);
-const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
+function batchSchema<T, I>(item: FluentType<T, I>): BaseType {
+	return guardBatchAgent(
+		type.raw({
+			context: contextField,
+			tasks: keepPreflightKeys(item)
+				.array()
+				.atLeastLength(1)
+				.describe("One object per worker, at least one. Put each selector and all worker options inside its item."),
+			"+": "delete",
+		}),
+	);
+}
+const taskSchemaBatch = batchSchema(taskSchema);
+const taskSchemaBatchNoIsolation = batchSchema(taskItemSchema);
+const ALL_TASK_SCHEMAS = [taskSchema, taskItemSchema, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
 
 type DynamicTaskSchema = (typeof ALL_TASK_SCHEMAS)[number];
 export type TaskSchema = typeof taskSchema;
 /** Active task tool parameter schema for the current isolation / batch flags */
 export type TaskToolSchemaInstance = DynamicTaskSchema | BaseType;
 
-const TASK_AGENT_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const taskSchemaCache = new Map<string, BaseType>();
-
-function taskAgentSchemaRule(defaultAgent: string): string {
-	const trimmed = defaultAgent.trim();
-	if (TASK_AGENT_NAME_PATTERN.test(trimmed)) {
-		return `string = '${trimmed}'`;
-	}
-	return "string";
-}
-
-/** Task fields the seance schema adds or widens; `seanceTaskSchemaFields` in ./seance must match it exactly. */
-export type SeanceTaskSchemaFields = {
-	"sourceSession?"?: FluentType<string>;
-	"model?"?: FluentType<string | string[]>;
-};
-
-type SeanceItemKey = {
-	[K in keyof SeanceTaskSchemaFields]-?: K extends `${infer Name}?` ? Name : never;
-}[keyof SeanceTaskSchemaFields];
 
 function createTaskSchema(options: {
 	isolationEnabled: boolean;
@@ -182,90 +154,24 @@ function createTaskSchema(options: {
 	effortMode: "replacement" | "legacy";
 	evalToolsEnabled: boolean;
 	structured: boolean;
-	file: boolean;
+	steps: boolean;
 	perCallModel: boolean;
-	seanceFields: SeanceTaskSchemaFields;
 }): BaseType {
-	const agent = taskAgentSchemaRule(options.defaultAgent);
-	const taskFields = options.file ? { "task?": "string", "taskFile?": "string" } : { task: "string" };
-	const effortField = options.effortEnabled
-		? { "effort?": options.effortMode === "legacy" ? legacyEffortRule : effortRule }
-		: {};
-	const schemaFields = options.structured
-		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
-		: {};
-	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
-	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls, or seance's selector list. An
-	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepGatedItemKeys) and is refused there.
-	const gatedFields = { ...(options.perCallModel ? { "model?": "string" } : {}), ...options.seanceFields };
-	if (options.batchEnabled) {
-		if (options.isolationEnabled) {
-			const item = type.raw({
-				"name?": "string",
-				agent,
-				...taskFields,
-				solutionSpace: "string",
-				...effortField,
-				...schemaFields,
-				...toolsField,
-				...gatedFields,
-				"isolated?": "boolean",
-				"+": "delete",
-			});
-			return guardBatchAgent(
-				type.raw({
-					context: "string",
-					tasks: keepGatedItemKeys(item).array(),
-					"+": "delete",
-				}),
-			);
-		}
-		const item = type.raw({
-			"name?": "string",
-			agent,
-			...taskFields,
-			solutionSpace: "string",
-			...effortField,
-			...schemaFields,
-			...toolsField,
-			...gatedFields,
-			"+": "delete",
-		});
-		return guardBatchAgent(
-			type.raw({
-				context: "string",
-				tasks: keepGatedItemKeys(item).array(),
-				"+": "delete",
-			}),
-		);
-	}
-	if (options.isolationEnabled) {
-		return type.raw({
-			"name?": "string",
-			agent,
-			...taskFields,
-			solutionSpace: "string",
-			...effortField,
-			...schemaFields,
-			...toolsField,
-			...gatedFields,
-			"isolated?": "boolean",
-			"+": "delete",
-		});
-	}
-	return type.raw({
-		"name?": "string",
-		agent,
-		...taskFields,
-		solutionSpace: "string",
-		...effortField,
-		...schemaFields,
-		...toolsField,
-		...gatedFields,
+	const defaultAgent = options.defaultAgent.trim();
+	const item = type.raw({
+		...commonFields,
+		agent: agentField.default(defaultAgent),
+		...(options.steps ? { steps: stepsField } : { task: taskField }),
+		...(options.effortEnabled
+			? { "effort?": options.effortMode === "legacy" ? legacyEffortField : effortField }
+			: {}),
+		...(options.structured ? structuredFields : {}),
+		...(options.evalToolsEnabled ? { "tools?": toolsField } : {}),
+		...(options.perCallModel ? { "model?": modelField } : {}),
+		...(options.isolationEnabled ? { "isolated?": isolationField } : {}),
 		"+": "delete",
 	});
+	return options.batchEnabled ? batchSchema(item) : item;
 }
 
 /** Build the task wire schema for the current settings and spawn policy. */
@@ -278,47 +184,35 @@ export function getTaskSchema(options: {
 	evalToolsEnabled?: boolean;
 	/** Advertise `outputSchema`/`schemaMode` (`task.structured`); default on. */
 	structured?: boolean;
-	/** Advertise `taskFile` (`task.file`); default off. */
-	file?: boolean;
+	/** Advertise `steps` instead of `task` (`task.steps`); default off. */
+	steps?: boolean;
 	defaultAgent?: string;
 	/** Advertise the per-call `model` field (`task.perCallModel` allows task calls); default off. */
 	perCallModel?: boolean;
-	/** Advertise historical source/model fields for the bundled seance agent. */
-	seanceFields?: SeanceTaskSchemaFields;
 }): TaskToolSchemaInstance {
 	const defaultAgent = options.defaultAgent ?? "task";
 	const effortEnabled = options.effortEnabled ?? false;
 	const effortMode = options.effortMode ?? "replacement";
 	const evalToolsEnabled = options.evalToolsEnabled ?? true;
 	const structured = options.structured ?? true;
-	const file = options.file ?? false;
+	const steps = options.steps ?? false;
 	const perCallModel = options.perCallModel ?? false;
-	const seanceFields = options.seanceFields ?? {};
-	if (
-		defaultAgent === "task" &&
-		!effortEnabled &&
-		evalToolsEnabled &&
-		structured &&
-		!file &&
-		!perCallModel &&
-		!options.seanceFields
-	) {
+	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
-		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
+		return options.isolationEnabled ? taskSchema : taskItemSchema;
 	}
-	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? effortMode : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${file ? "file" : "inline"}:${perCallModel ? "model" : "nomodel"}:${options.seanceFields ? "seance" : "plain"}:${defaultAgent}`;
+	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? effortMode : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);
 	if (cached) return cached;
 	const schema = createTaskSchema({
 		...options,
+		steps,
 		effortEnabled,
 		effortMode,
 		evalToolsEnabled,
 		structured,
-		file,
 		defaultAgent,
 		perCallModel,
-		seanceFields,
 	});
 	taskSchemaCache.set(key, schema);
 	return schema;
@@ -342,17 +236,21 @@ export interface ParentSessionMetadata {
 /** Agent definition (bundled or discovered) */
 export interface AgentDefinition {
 	name: string;
+	/** File-local activation for scoped definitions; task.disabledAgents still applies by name. */
+	scopeEnabled?: boolean;
 	description: string;
 	systemPrompt: string;
 	/** Runtime harness selected for this agent; omitted frontmatter normalizes to `omp`. */
 	harness?: "omp" | "claude" | "codex";
+	/** Prompt inheritance for a spawned NeoPi session. Omitted means `all`. */
+	inherit?: AgentInheritance;
 	tools?: string[];
 	spawns?: string[] | "*";
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
 	output?: unknown;
 	blocking?: boolean;
-	/** `true` = task spawns keep the `yield` tool and this agent's `output` schema even when `task.structured` is off. */
+	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */

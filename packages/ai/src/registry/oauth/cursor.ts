@@ -7,6 +7,7 @@ import type { OAuthController, OAuthCredentials } from "./types";
 const CURSOR_LOGIN_URL = "https://cursor.com/loginDeepControl";
 const CURSOR_POLL_URL = "https://api2.cursor.sh/auth/poll";
 const CURSOR_REFRESH_URL = "https://api2.cursor.sh/oauth/token";
+const CURSOR_SESSION_ENDED = "invalid_grant: Cursor ended this session; run /login cursor again";
 /** OAuth client the Cursor IDE renews its login session with. */
 const CURSOR_CLIENT_ID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
 /**
@@ -124,6 +125,13 @@ export async function loginCursorHook(callbacks: OAuthController): Promise<OAuth
 	return withCursorAccountEmail(credentials, callbacks.fetch ?? fetch, callbacks.signal);
 }
 
+/** Only the locally authored sign-out hint is safe to persist, never an HTTP error body. */
+export function cursorRefreshDisabledCause(error: unknown): string | undefined {
+	return error instanceof AIError.OAuthError && error.provider === "cursor" && error.message === CURSOR_SESSION_ENDED
+		? CURSOR_SESSION_ENDED
+		: undefined;
+}
+
 export async function refreshCursorToken(refreshToken: string, signal?: AbortSignal): Promise<OAuthCredentials> {
 	const response = await fetch(CURSOR_REFRESH_URL, {
 		method: "POST",
@@ -143,7 +151,7 @@ export async function refreshCursorToken(refreshToken: string, signal?: AbortSig
 	const data = (await response.json()) as { access_token?: string; refresh_token?: string; shouldLogout?: boolean };
 	// Cursor answers a session it will not renew with 200, an empty token and `shouldLogout`.
 	if (data.shouldLogout === true) {
-		throw new AIError.OAuthError("invalid_grant: Cursor ended this session; run /login cursor again", {
+		throw new AIError.OAuthError(CURSOR_SESSION_ENDED, {
 			kind: "token-refresh",
 			provider: "cursor",
 		});

@@ -13,7 +13,7 @@ checkout, and only `build.sh` detects and rebuilds it.
 | `npi` | `neopi` | `~/repos/neopi` | `./install.sh` → `~/.local/bin/npi` |
 | `npi-nightly` | `nightly` | `~/repos/neopi-nightly` | `NPI_DEST=~/.local/lib/npi-nightly/npi ./install.sh`; `~/.local/bin/npi-nightly` is a wrapper, `ni` the fish alias |
 
-Install after merge batches that change the shipped binary; proof sessions hold a time-bounded [install lock](policy.md#install-after-merge-batches).
+Follow [nightly delivery](policy.md#after-integration) for when to build and install.
 
 - The compiled artifact is `packages/coding-agent/dist/npi`. Source runs use
   `bun run dev` or `bun --cwd=packages/coding-agent src/cli.ts`.
@@ -28,6 +28,9 @@ Install after merge batches that change the shipped binary; proof sessions hold 
   the owner's offload command.
 
 ## Commands
+
+Run builds, tests and checks directly. Keep independent work moving; resolve
+actual integration conflicts as they arise.
 
 - Never use `tsc`/`npx tsc` — always `bun check`.
 - Use `bun run test:rs` for Rust tests. It runs both `cargo nextest run` and
@@ -44,4 +47,4 @@ Install after merge batches that change the shipped binary; proof sessions hold 
 
 This fork does not publish to npm; `bun run release` is upstream's flow and is never run here. Promotion of `nightly` into `neopi` follows `docs/agents/policy.md` › Promotion and issue completion. Version bumps arrive through upstream syncs.
 
-On Shayna's Linux workstation, use the local `shayna-neopi-machine` skill before running builds, tests, checks, or signed commits. It owns machine-specific paths, locks, and resource limits. On other machines, use their own available configuration.
+On Shayna's Linux workstation, read the local `shayna-neopi-machine` skill for machine-specific paths and signing before building, checking, testing, or committing.

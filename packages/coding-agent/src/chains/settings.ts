@@ -14,7 +14,7 @@ export const cfgChainingAuto = register({
 		group: "Chaining",
 		label: "Chain Every Prompt",
 		description:
-			"Send every composer prompt through the active post-processing chain (/chain on|off). Alt+C runs the chain for one prompt either way.",
+			"Run plain prompts through chain models, which can see chat excerpts and add cost. No chains: keep the draft. None active: choose a chain or send unchanged.",
 	},
 });
 

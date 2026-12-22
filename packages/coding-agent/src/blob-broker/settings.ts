@@ -31,7 +31,7 @@ export const cfgImagesUrlsEnabled = register({
 		group: "Vision",
 		label: "Serve Images as URLs",
 		description:
-			"Publish outgoing images through the configured backend chain and send URL-fetching providers short URLs instead of inline base64. Falls back to inline automatically when every backend or a provider fetch fails",
+			"May upload eligible images or share links. Treat hosted links as public. If a request fails before emitting content, NeoPi may try another route or send the image inline.",
 	},
 });
 
@@ -43,7 +43,8 @@ export const cfgImagesUrlsBackends = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Backends",
-		description: "Ordered destinations tried when publishing images for provider access",
+		description:
+			"Set the order for serving images, uploading them to the model provider, or using other destinations. NeoPi uses the first route that can handle each image.",
 		options: BLOB_BACKEND_CHOICES,
 		ordered: true,
 	},
@@ -71,7 +72,7 @@ export const cfgImagesUrlsCommand = register({
 		group: "Vision",
 		label: "Image Upload Command",
 		description:
-			"Argv template for the command backend; {file} is the image path, {mime}/{ext} optional. The last URL printed on stdout is used (e.g. pasta -b -f {file})",
+			"Default for Uploader command, run without a shell. Use {file} for the path; {mime} and {ext} are optional. NeoPi uses the last URL on stdout.",
 	},
 });
 
@@ -83,7 +84,8 @@ export const cfgImagesUrlsPublicBaseUrl = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Public Base",
-		description: "Externally reachable base URL fronting the blob server (required for ssh, optional for direct)",
+		description:
+			"Default URL the provider can reach. SSH reverse tunnel and Named Cloudflare Tunnel require a URL. Direct public URL can infer a local address. Destinations can override it.",
 	},
 });
 
@@ -96,7 +98,7 @@ export const cfgImagesUrlsTtlHours = register({
 		group: "Vision",
 		label: "Image URL Lifetime (hours)",
 		description:
-			"Serving window for locally hosted image URLs, measured from the last time a conversation sent them; resuming a conversation re-arms the window at the same link. 0 keeps links alive while the broker runs",
+			"Set hours before NeoPi-hosted links expire. Reuse can renew them; 0 removes the time limit. This does not delete remote uploads or copies.",
 	},
 });
 
@@ -108,7 +110,8 @@ export const cfgImagesUrlsBindHost = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL Bind Host",
-		description: "Host the blob server binds to; loopback for tunnels, 0.0.0.0 for direct serving",
+		description:
+			"Default listen address for hosted images. Use loopback with a tunnel. 0.0.0.0 listens on all IPv4 interfaces and may expose images to other machines.",
 	},
 });
 
@@ -132,7 +135,8 @@ export const cfgImagesUrlsSshRemotePort = register({
 		tab: "model",
 		group: "Vision",
 		label: "Image URL SSH Remote Port",
-		description: "Remote listen port of the ssh reverse forward that your web server proxies to",
+		description:
+			"Default listen port on the SSH host for SSH reverse tunnel. A destination can override it. If you use a reverse proxy, point it at that port.",
 	},
 });
 

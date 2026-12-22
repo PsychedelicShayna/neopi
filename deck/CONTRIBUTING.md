@@ -17,12 +17,17 @@ packages/
 docs/              # Markdown documentation site
 ```
 
-Workspaces are wired through Bun's `workspaces` field in the root `package.json`.
+Deck apps and packages belong to the workspace in `deck/package.json` and use
+`deck/bun.lock`. NeoPi's root install supplies the SDK types and the source
+backend, not Deck's dependencies.
 
 ## Dev loop
 
+Run these commands from `deck/`:
+
 ```sh
-bun install
+bun --cwd=.. install --frozen-lockfile
+bun install --frozen-lockfile
 bun run dev          # spawns server (1701) + vite (5173) in parallel
 ```
 
@@ -43,13 +48,13 @@ it also means a single working tree can't host a "production" deck you're
 using and a "dev" deck you're iterating on simultaneously — every edit
 bounces the deck you're chatting in.
 
-The fix is a parallel checkout via `git worktree`, env-isolated:
+Create a separate development checkout under NeoPi's
+[topic checkout policy](../docs/agents/policy.md#branches-and-topic-checkouts).
+In its `deck/` directory, set up a separate environment:
 
 ```sh
-# from the existing NeoPi checkout
-git fetch origin && git worktree add ../neopi-wt-deck-feature -b feat/deck-feature origin/nightly
-cd ../neopi-wt-deck-feature/deck
-bun install
+bun --cwd=.. install --frozen-lockfile
+bun install --frozen-lockfile
 cat > .env <<'EOF'
 NPI_DECK_PORT=8889
 NPI_DECK_WEB_PORT=5273
@@ -64,7 +69,7 @@ state separation (`NPI_DECK_HOME` moves the db, managed `.env`, uploads and
 run state together; `NPI_DECK_BACKEND` points at a prepared backend tree
 because the new home has no `config.toml`):
 
-| Concern                  | prod tree            | dev worktree                     |
+| Concern                  | prod tree            | dev checkout                     |
 | ------------------------ | -------------------- | -------------------------------- |
 | Server port              | `NPI_DECK_PORT=1701` | `NPI_DECK_PORT=8889`             |
 | Web (Vite) port          | `5173`               | `NPI_DECK_WEB_PORT=5273`         |
@@ -76,8 +81,8 @@ Codex on every dev iteration. Set it to a fresh dir only when the change
 under test touches `auth.db` and you need to repeatedly clear the
 no-credentials state.
 
-Open a PR into `nightly`; after it merges, remove the worktree and local branch
-as described in the repository policy. Promotion to `neopi` belongs to the owner.
+Open a PR into `nightly` and follow the [topic checkout policy](../docs/agents/policy.md#branches-and-topic-checkouts)
+for cleanup. Promotion to `neopi` belongs to the owner.
 
 ### What survives vs. dies on restart
 
@@ -88,8 +93,8 @@ Dies on server restart: in-flight WS streams, in-progress agent turns,
 in-memory session caches, half-completed OAuth flows (the SDK's loopback
 listener is the recipient — losing the process loses the listener).
 
-That's exactly why the worktree pattern matters: your "I'm using it right
-now" deck only restarts when **you** decide to merge and bounce it.
+That's exactly why separate checkouts matter: your "I'm using it right now"
+deck only restarts when **you** decide to merge and bounce it.
 
 ## Code quality
 
@@ -164,8 +169,8 @@ look at `apps/web/src/lib/reducer.test.ts` for the pattern.
 
 Follow [commit policy](../docs/agents/policy.md#commits-and-identity): Conventional Commits,
 descriptive prose, actual-model attribution, verified signatures, and one logical
-change per commit. Follow [review mechanics](../docs/agents/pr-review-bots.md) before
-requesting a scoped Code Review or merging.
+change per commit. Follow [review mechanics](../docs/agents/review.md) before
+running PR code or deciding how to review a change.
 
 ## Filing issues
 

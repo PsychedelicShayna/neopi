@@ -163,7 +163,7 @@ export const cfgExtensionHandlersToolCallTimeoutMs = register({
 		tab: "tools",
 		group: "Extensions",
 		label: "Tool Call Handler Timeout (ms)",
-		description: `Positive finite active-work timeout for extension tool_call handlers; invalid values use 30000ms, and time awaiting ${PRODUCT_NAME}-owned dialogs does not count`,
+		description: `A pre-call hook that times out blocks the tool call. Set its budget in ms; time in a ${PRODUCT_NAME} dialog does not count. Invalid values use 30 seconds.`,
 	},
 });
 
@@ -189,7 +189,7 @@ export const cfgExtensionAssistantTextRenderers = register({
 		group: "Extensions",
 		label: "Extension Reply Renderers",
 		description:
-			"Let extensions change how assistant replies are drawn, redraw a reply in place, and receive clicks on their own links; the session, exports and model context keep the reply as written",
+			"Let extensions change how replies look in the transcript and handle clicks on their own links. The saved reply, exports and the model’s context do not change.",
 	},
 });
 

@@ -7,6 +7,7 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
@@ -61,6 +62,32 @@ describe("AgentLifecycleManager", () => {
 	function registerIdleSub(id: string, session: AgentSession | null, sessionFile: string | null = `/tmp/${id}.jsonl`) {
 		return registry.register({ id, displayName: "task", kind: "sub", session, sessionFile, status: "idle" });
 	}
+
+	it("#1052 refuses a move awaited by a disposing reservation holder, then lets an independent move run", async () => {
+		using temp = TempDir.createSync("move-lifecycle-");
+		const manager = SessionManager.create(temp.path(), temp.join("before"));
+		manager.setAgentRegistry(registry);
+		await manager.ensureOnDisk();
+		const child = SessionManager.create(temp.path(), manager.getArtifactsDir()!);
+		await child.ensureOnDisk();
+		let nested: Promise<void> | undefined;
+		const session = makeSessionStub(async () => {
+			nested = manager.moveTo(temp.path(), temp.join("nested"));
+			void nested.catch(() => undefined);
+			await child.close();
+		});
+		const ref = registerIdleSub("Child", session.session, child.getSessionFile());
+		try {
+			await lifecycle.release(ref.id, ref);
+			expect(nested).toBeDefined();
+			await expect(nested!).rejects.toThrow("Cannot move this session");
+			await manager.moveTo(temp.path(), temp.join("after"));
+			expect(path.dirname(manager.getSessionFile()!)).toBe(path.resolve(temp.join("after")));
+		} finally {
+			await Promise.allSettled([nested]);
+			await manager.close();
+		}
+	});
 
 	it("registerIfAvailable never replaces a collision and reuses only the exact expected ref", () => {
 		const parked = registerIdleSub("generation-Sub", null);

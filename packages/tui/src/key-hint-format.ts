@@ -4,7 +4,7 @@
  * help text in cli/command-help.ts) can format keys without loading
  * `@oh-my-pi/pi-natives` through the keybindings registry.
  */
-import type { KeyId } from "./keybindings";
+import type { BindingKey, KeyId } from "./keybindings";
 import type { ModifierName } from "./keys";
 import { activeThemeSymbol } from "./theme/active-symbols";
 import { SYMBOL_PRESETS, type SymbolKey } from "./theme/symbols";
@@ -74,8 +74,8 @@ type KeySymbols = (key: SymbolKey) => string;
 
 const HAS_LETTER = /[A-Za-z0-9]/;
 
-/** A displayable key: a chord, or a bare modifier for "hold ⇧" style hints. */
-export type KeyName = KeyId | ModifierName;
+/** A displayable key: a chord, an ordered two-key sequence, or a bare modifier for "hold ⇧" style hints. */
+export type KeyName = BindingKey | ModifierName;
 
 /**
  * Format one key for display: `"ctrl+shift+c"` → `⌃⇧C` (macOS) / `Ctrl+⇧C`,
@@ -88,6 +88,11 @@ export type KeyName = KeyId | ModifierName;
  * is capitalized. Other keys are capitalized (`f5` → `F5`).
  */
 export function formatKeyHint(key: KeyName): string {
+	// An ordered sequence (`ctrl+\ ctrl+n`) reads as its keys one after the other: `Ctrl+\ Ctrl+N`.
+	if (key.includes(" ")) {
+		const keys = key.split(" ").filter(part => part !== "");
+		return keys.map(part => formatKey(part as KeyId, activeThemeSymbol)).join(" ");
+	}
 	return formatKey(key, activeThemeSymbol);
 }
 

@@ -5,7 +5,7 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
  * Extends the base AgentMessage type with coding-agent specific message types,
  * and provides a transformer to convert them to LLM-compatible messages.
  */
-import { type AgentMessage, isProviderRefusalMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, toProviderReplayMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	isUserInterruptAbort,
 	isCustomMessageContent,
@@ -50,6 +50,7 @@ export {
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
 } from "@oh-my-pi/pi-tui/chat/messages";
+import { calculateContextTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	invalidateMessageCache,
 	registerMessageCacheInvalidator,
@@ -455,6 +456,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				role: message.role,
 				customType: message.customType,
 				content: normalizeProviderReplayValue(message.content),
+				excludeFromContext: message.role === "custom" ? message.excludeFromContext : undefined,
 			};
 		case "branchSummary":
 			return { role: message.role, summary: message.summary };
@@ -703,6 +705,42 @@ export function assistantTurnDelivered(message: Pick<AssistantMessage, "content"
 	return message.content.some(isDeliverableContent);
 }
 
+/**
+ * Occupied context tokens carried by a usage record, using the same accounting
+ * as session compaction ({@link calculateContextTokens}): a provider-reported
+ * `contextTokens` wins; otherwise the billable `totalTokens` (or the bucket
+ * sum when no total is reported) minus provider-side orchestration tokens.
+ * Live `message.usage` payloads and persisted transcript records are loosely
+ * typed, so numeric fields are validated here. Returns 0 when the record
+ * carries no usage signal.
+ */
+export function usageContextTokens(raw: unknown): number {
+	if (!isRecord(raw)) return 0;
+	const field = (record: Record<string, unknown>, key: string): number => {
+		const value = record[key];
+		return typeof value === "number" && Number.isFinite(value) ? value : 0;
+	};
+	const contextTokens = raw.contextTokens;
+	const orchestration = isRecord(raw.orchestration) ? raw.orchestration : undefined;
+	return calculateContextTokens({
+		input: field(raw, "input"),
+		output: field(raw, "output"),
+		cacheRead: field(raw, "cacheRead"),
+		cacheWrite: field(raw, "cacheWrite"),
+		totalTokens: field(raw, "totalTokens"),
+		...(typeof contextTokens === "number" && Number.isFinite(contextTokens) ? { contextTokens } : {}),
+		...(orchestration
+			? {
+					orchestration: {
+						input: field(orchestration, "input"),
+						cacheRead: field(orchestration, "cacheRead"),
+						output: field(orchestration, "output"),
+					},
+				}
+			: {}),
+	});
+}
+
 /** Extract the optional `__queueChipText` field from a CustomMessage's
  *  `details` blob. Safe over `unknown`; returns undefined when the field is
  *  absent or non-string. */
@@ -948,6 +986,96 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 		default:
 			return 0;
 	}
+}
+
+/**
+ * True when reading `key` on the live `value` sees what its JSON form carries:
+ * no `toJSON` re-projects the object, and the field is either absent or an own
+ * enumerable data property (not inherited, hidden, accessor-backed, or a
+ * named field of an array or function, which JSON drops).
+ */
+export function liveFieldMatchesJson(value: unknown, key: string): boolean {
+	if (typeof value === "function") return !(key in value);
+	if (value === null || typeof value !== "object") return true;
+	if ("toJSON" in value && typeof value.toJSON === "function") return false;
+	if (Array.isArray(value)) return !(key in value);
+	const descriptor = Object.getOwnPropertyDescriptor(value, key);
+	if (descriptor === undefined) return !(key in value);
+	return descriptor.enumerable === true && "value" in descriptor;
+}
+
+/** {@link liveFieldMatchesJson} for an array and each item's `key`. */
+function liveItemsMatchJson(items: unknown, key: string): boolean {
+	if (!Array.isArray(items)) return liveFieldMatchesJson(items, key);
+	if ("toJSON" in items && typeof items.toJSON === "function") return false;
+	for (const item of items) {
+		if (!liveFieldMatchesJson(item, key)) return false;
+	}
+	return true;
+}
+
+/** {@link stripImagesFromMessage}'s result on a copy, leaving the input untouched. */
+export interface StrippedMessageCopy<T extends AgentMessage> {
+	message: T;
+	removed: number;
+}
+
+/**
+ * Strip images from `message`'s JSON form as {@link stripImagesFromMessage}
+ * would strip `JSON.parse(JSON.stringify(message))`, without that round trip:
+ * only the containers the stripper rewrites are copied, shallowly, so every
+ * other field stays shared and `message` is never mutated.
+ *
+ * Returns `undefined` when a field the stripper reads is not what JSON would
+ * carry — a `toJSON` projection, or an inherited, hidden or accessor-backed
+ * field. The caller must then strip a parsed copy of the JSON instead.
+ */
+export function stripImagesFromMessageCopy<T extends AgentMessage>(original: T): StrippedMessageCopy<T> | undefined {
+	const message: AgentMessage = original;
+	if (!liveFieldMatchesJson(message, "role")) return undefined;
+	let copy: AgentMessage;
+	switch (message.role) {
+		case "bashExecution":
+			if (!liveFieldMatchesJson(message, "images") || !liveItemsMatchJson(message.images, "type")) return undefined;
+			copy = { ...message };
+			break;
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+			if (!liveFieldMatchesJson(message, "content") || !liveItemsMatchJson(message.content, "type"))
+				return undefined;
+			copy = { ...message };
+			break;
+		case "toolResult": {
+			if (
+				!liveFieldMatchesJson(message, "content") ||
+				!liveItemsMatchJson(message.content, "type") ||
+				!liveFieldMatchesJson(message, "details")
+			) {
+				return undefined;
+			}
+			const details: unknown = message.details;
+			if (!liveFieldMatchesJson(details, "images")) return undefined;
+			if (isRecord(details) && Array.isArray(details.images)) {
+				if (!liveItemsMatchJson(details.images, "type")) return undefined;
+				copy = { ...message, details: { ...details } };
+			} else {
+				copy = { ...message };
+			}
+			break;
+		}
+		case "fileMention":
+			if (!liveFieldMatchesJson(message, "files") || !liveItemsMatchJson(message.files, "image")) return undefined;
+			copy = { ...message, files: message.files.map(file => (isRecord(file) ? { ...file } : file)) };
+			break;
+		default:
+			return { message: original, removed: 0 };
+	}
+	const removed = stripImagesFromMessageContent(copy);
+	// Same shape as `original`: only the image carriers the stripper rewrote differ.
+	const stripped = copy as T;
+	return { message: stripped, removed };
 }
 
 /**
@@ -1215,19 +1343,22 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, cwd: string): Mes
 			return out;
 		}
 		case "custom": {
-			if (!isCustomMessageContent(m.content)) return [];
+			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
 			// Mixture trace cards are display-only: the answer they annotate is in the context already.
 			if (m.customType === MIXTURE_TRACE_MESSAGE_TYPE) return [];
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
 			}
-			if (isUserInvokedSkillPrompt(m)) {
+			// A user-invoked skill is the user's own turn. An agent message is a user turn
+			// authored by that agent: never tool output, never developer or system authority.
+			const ircIncoming = m.customType === "irc:incoming";
+			if (ircIncoming || isUserInvokedSkillPrompt(m)) {
 				return [
 					{
 						role: "user",
 						content: customMessageContentToLlmContent(m.content),
-						attribution: "user",
+						attribution: ircIncoming ? "agent" : "user",
 						timestamp: m.timestamp,
 					},
 				];
@@ -1311,9 +1442,9 @@ export interface ContextViewMessage {
  * and array conversion caches. Steering messages show the envelope
  * {@link wrapSteeringForModel} sends (sharing its wrapper cache); it maps
  * one-to-one, so source indices hold. Mirrors the {@link convertToLlm} loop
- * through {@link convertMessageAt}, then drops API-level provider refusals
- * like the send path's `filterProviderReplayMessages`, since they are never
- * replayed.
+ * through {@link convertMessageAt}, then applies the send path's replay policy
+ * (`toProviderReplayMessage`): provider refusals are dropped and provider-error
+ * tool placeholders lose the provider's error text.
  *
  * Kept separate from `convertToLlm` because the viewer needs source indices:
  * reporting them from `convertToLlm` would add a per-message callback and
@@ -1325,8 +1456,8 @@ export function convertMessagesForContextView(messages: AgentMessage[], cwd = ge
 	const result: ContextViewMessage[] = [];
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
 		for (const message of convertMessageAt(modelMessages, sourceIndex, convertOne, cwd)) {
-			if (message.role === "assistant" && isProviderRefusalMessage(message)) continue;
-			result.push({ message, sourceIndex, convertedIndex: result.length });
+			const replay = toProviderReplayMessage(message);
+			if (replay) result.push({ message: replay, sourceIndex, convertedIndex: result.length });
 		}
 	}
 	return result;

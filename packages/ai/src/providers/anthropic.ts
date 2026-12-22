@@ -79,6 +79,7 @@ import {
 	copyPerCallContextMessage,
 	type ConversationalUserCarrier,
 	isConversationalUser,
+	isDemotedThinking,
 	isPerCallContextMessage,
 	isSyntheticUser,
 	kConversationalUser,
@@ -169,11 +170,14 @@ import {
 	isClaudeCloakingUserId,
 	readAnthropicMetadataAccountId,
 	readAnthropicMetadataString,
+	rebindAnthropicMetadataUserId,
 	resolveAnthropicMetadataUserId,
 	stripClaudeToolPrefix,
 } from "./anthropic-identity";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { buildClaudeCodeTlsFetchOptions, resolveAnthropicBaseUrl } from "./anthropic-http-options";
+import { isFoundryEnabled } from "../utils/foundry";
+import { providerSendScope, providerWirePinScope } from "../utils/request-receipt";
 import {
 	buildBetaHeader,
 	mergeAnthropicBetaHeader,
@@ -947,6 +951,14 @@ function resolveAnthropicCustomHeaders(
 	return resolveAnthropicCustomHeadersForBaseUrl(baseUrl);
 }
 
+/** Probe admission uses the same relay/header resolution as the actual adapter. */
+export function hasAnthropicProbeAmbientAuth(model: Model<"anthropic-messages">): boolean {
+	return (
+		model.compat.firstPartyProvider === true &&
+		(isFoundryEnabled() || resolveAnthropicCustomHeaders(model, resolveAnthropicBaseUrl(model)) !== undefined)
+	);
+}
+
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"message_start",
 	"message_delta",
@@ -1124,6 +1136,61 @@ type AnthropicStreamWithResponseRequest = {
 
 function hasAnthropicStreamWithResponseRequest(request: unknown): request is AnthropicStreamWithResponseRequest {
 	return isRecord(request) && typeof request.withResponse === "function";
+}
+
+type AnthropicMessageWithResponseRequest = {
+	withResponse(): Promise<{ data: unknown; response: Response; request_id: string | null }>;
+};
+
+function hasAnthropicMessageWithResponseRequest(request: unknown): request is AnthropicMessageWithResponseRequest {
+	return isRecord(request) && typeof request.withResponse === "function";
+}
+
+/** Response of a non-streaming Messages request: the decoded `Message` body and its HTTP envelope. */
+async function getAnthropicMessageResponse(
+	request: unknown,
+): Promise<{ message: unknown; response: Response; requestId: string | null }> {
+	if (hasAnthropicRawResponseRequest(request)) {
+		const response = await request.asResponse();
+		const message: unknown = await response.json();
+		return { message, response, requestId: response.headers.get("request-id") };
+	}
+	if (hasAnthropicMessageWithResponseRequest(request)) {
+		const { data, response, request_id } = await request.withResponse();
+		return { message: data, response, requestId: request_id };
+	}
+	throw new AIError.AnthropicStreamEnvelopeError("Anthropic SDK request did not expose a response");
+}
+
+/**
+ * What in `params` the endpoint rejects on a `max_tokens: 0` pre-warm, or
+ * undefined when it can be sent: budget thinking, a forced `tool_choice`, and
+ * structured output are refused, and a wrapping transport speaks only SSE.
+ */
+function anthropicPrewarmRejection(params: MessageCreateParamsStreaming, viaTransport: boolean): string | undefined {
+	if (viaTransport) return "a wrapping transport";
+	if (params.thinking?.type === "enabled") return "budget thinking";
+	const toolChoice = params.tool_choice?.type;
+	if (toolChoice === "any" || toolChoice === "tool") return "a forced tool_choice";
+	if ((params.output_config as AnthropicOutputConfig | undefined)?.format != null) return "structured output";
+	return undefined;
+}
+
+/** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
+function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
+	if (!isRecord(body) || !isRecord(body.usage)) {
+		throw new AIError.AnthropicStreamEnvelopeError("Anthropic pre-warm response carried no usage");
+	}
+	const usage = body.usage as AnthropicWireUsage;
+	applyAnthropicUsageExtras(output.usage, usage);
+	output.usage.input = usage.input_tokens || 0;
+	output.usage.output = usage.output_tokens || 0;
+	output.usage.cacheRead = usage.cache_read_input_tokens || 0;
+	output.usage.cacheWrite = usage.cache_creation_input_tokens || 0;
+	output.usage.totalTokens =
+		output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+	calculateCost(model, output.usage, output.timestamp);
+	if (typeof body.id === "string") output.responseId = body.id;
 }
 
 async function getAnthropicStreamResponse(
@@ -1954,6 +2021,15 @@ const streamAnthropicOnce = (
 				output.usage.premiumRequests = copilotDynamicHeaders.premiumRequests;
 			}
 			const baseUrl = copilotBaseUrl ?? resolveAnthropicBaseUrl(model, apiKey) ?? "https://api.anthropic.com";
+			if (options?.prepareReplayContext) {
+				context = options.prepareReplayContext(
+					context,
+					model,
+					transport || options.client
+						? undefined
+						: { kind: "anthropic", endpoint: baseUrl, wireModel: anthropicWireModel(model, options) },
+				);
+			}
 			const supportsEagerToolInputStreaming = resolveEagerToolInputStreamingSupport(model, baseUrl);
 			// A caller-owned client decides the endpoint itself (its `baseURL`, or an
 			// explicit opt-in); it receives the compaction beta per request. A transport
@@ -2032,6 +2108,8 @@ const streamAnthropicOnce = (
 			// body never builds params.
 			let controlRecords: AnthropicControlRecord[] | undefined;
 			const getControlRecords = () => (controlRecords ??= collectAnthropicControlRecords(context.messages));
+			// Other models' reasoning the last build replayed as text, reported on a refusal.
+			let demotedReasoningBlocks = 0;
 			let prefixMismatchBehavior = transport
 				? transport.prefixMismatchBehavior
 				: model.thinking?.prefixBinding && model.compat.supportsThinkingBindingControls
@@ -2321,6 +2399,10 @@ const streamAnthropicOnce = (
 				if (built.requestControls) output.requestControls = built.requestControls;
 				else delete output.requestControls;
 				replayResponse = built.replayResponse;
+				// Counted by the encoder, before `onPayload`: on the wire a demoted block is
+				// plain text (the Claude dialect renders it unwrapped), so the final body
+				// cannot be recounted. A hook that edits reasoning runs again on the retry.
+				demotedReasoningBlocks = built.demotedReasoningBlocks;
 				if (disableStrictTools) {
 					dropAnthropicStrictTools(nextParams);
 				}
@@ -2378,6 +2460,7 @@ const streamAnthropicOnce = (
 			// expired token must fall back to a fresh request as before.
 			if (frozenRedemption && !forfeitFrozenForKillSwitch && Date.now() <= frozenRedemption.expiresAt) {
 				usingFallbackCredit = true;
+				demotedReasoningBlocks = frozenRedemption.demotedReasoningBlocks ?? 0;
 				const echoed =
 					frozenRedemption.prefillClaim !== false && frozenRedemption.refusedContent
 						? formatEchoedRefusalContent(frozenRedemption.refusedContent)
@@ -2488,6 +2571,14 @@ const streamAnthropicOnce = (
 			const idleTimeoutAbortError = new AIError.StreamTimeoutError(
 				"Anthropic stream stalled while waiting for the next event",
 			);
+			const resetAttemptUsage = (): void => {
+				if (options?.onRetriedUsage) {
+					const report = stream.providerReportedUsage;
+					stream.clearProviderUsage();
+					if (report) options.onRetriedUsage(report.usage, report.timestamp, options.credentialId);
+				}
+				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+			};
 			const resetStreamOutputState = (): void => {
 				providerRetryAttempt = 0;
 				output.content.length = 0;
@@ -2498,7 +2589,7 @@ const streamAnthropicOnce = (
 				output.stopDetails = undefined;
 				output.inputTransformations = undefined;
 				output.providerPayload = undefined;
-				output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+				resetAttemptUsage();
 				output.stopReason = "stop";
 				firstTokenTime = undefined;
 			};
@@ -2696,6 +2787,29 @@ const streamAnthropicOnce = (
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
 				};
+				if (options?.prewarm) {
+					// The body the real request would send, under the same client, auth and
+					// headers, so it lands on the same cache key; only the output cap and
+					// the streaming flag differ.
+					const refusal = anthropicPrewarmRejection(wireParams, transport !== undefined);
+					if (refusal) {
+						throw new AIError.ConfigurationError(
+							`Anthropic prompt-cache pre-warm (max_tokens: 0) cannot be sent with ${refusal}`,
+						);
+					}
+					const prewarmBody = { ...wireParams, max_tokens: 0, stream: false };
+					if (rawRequestDump) rawRequestDump.body = prewarmBody;
+					const prewarmRequest: unknown =
+						isOAuthToken && client.beta
+							? client.beta.messages.create(prewarmBody, requestOptions)
+							: client.messages.create(prewarmBody, requestOptions);
+					const prewarmed = await getAnthropicMessageResponse(prewarmRequest);
+					await notifyProviderResponse(options, prewarmed.response, sourceModel, prewarmed.requestId);
+					applyAnthropicPrewarmResponse(output, prewarmed.message, sourceModel);
+					// Zero output tokens always stop at the cap (`stop_reason: "max_tokens"`).
+					output.stopReason = "length";
+					break;
+				}
 				const anthropicRequest: unknown =
 					isOAuthToken && client.beta
 						? client.beta.messages.create({ ...wireParams, stream: true }, requestOptions)
@@ -2857,6 +2971,7 @@ const streamAnthropicOnce = (
 								) {
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
+								stream.reportProviderUsage(output, "estimated");
 							} else {
 								reportAnthropicEnvelopeAnomaly("message_start missing usage");
 							}
@@ -3155,6 +3270,9 @@ const streamAnthropicOnce = (
 							const rawStopReason = delta?.stop_reason;
 							if (rawStopReason) {
 								output.stopReason = mapStopReason(rawStopReason);
+								if (rawStopReason === "stop_sequence" && typeof delta.stop_sequence === "string") {
+									output.stopSequence = delta.stop_sequence;
+								}
 								sawTerminalEnvelope = true;
 								// On-demand compaction ends with no ordinary assistant content.
 								// A non-compaction stop (e.g. max_tokens) is not a usable summary.
@@ -3165,7 +3283,11 @@ const streamAnthropicOnce = (
 							}
 							if (output.stopReason === "error") {
 								const stopDetails = delta?.stop_details;
-								output.stopDetails = stopDetails ?? (rawStopReason ? { type: rawStopReason } : null);
+								output.stopDetails = stopDetails
+									? { ...stopDetails, type: rawStopReason === "sensitive" ? rawStopReason : stopDetails.type }
+									: rawStopReason
+										? { type: rawStopReason }
+										: null;
 								if (stopDetails?.type === "refusal") {
 									const explanation = stopDetails.explanation?.trim();
 									const category = stopDetails.category;
@@ -3183,7 +3305,11 @@ const streamAnthropicOnce = (
 										betaHeader: sentBetaHeader,
 										expiresAt: Date.now() + FALLBACK_CREDIT_TTL_MS,
 										refusedContent: output.content ? structuredClone(output.content) : undefined,
+										demotedReasoningBlocks,
 									};
+								}
+								if (stopDetails?.type === "refusal" && demotedReasoningBlocks > 0) {
+									output.demotedReasoningBlocks = demotedReasoningBlocks;
 								}
 								if (!output.errorMessage) {
 									// Anthropic flagged an error-class stop (refusal / sensitive) without
@@ -3225,6 +3351,7 @@ const streamAnthropicOnce = (
 								) {
 									calculateCost(sourceModel, output.usage, output.timestamp);
 								}
+								stream.reportProviderUsage(output, "estimated");
 							}
 						} else if (event.type === "message_stop") {
 							sawTerminalEnvelope = true;
@@ -3401,7 +3528,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3430,7 +3557,7 @@ const streamAnthropicOnce = (
 						output.errorMessage = undefined;
 						output.inputTransformations = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3473,7 +3600,7 @@ const streamAnthropicOnce = (
 							output.errorMessage = undefined;
 							output.inputTransformations = undefined;
 							output.providerPayload = undefined;
-							output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+							resetAttemptUsage();
 							output.stopReason = "stop";
 							firstTokenTime = undefined;
 							continue;
@@ -3507,7 +3634,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3549,7 +3676,7 @@ const streamAnthropicOnce = (
 						output.errorMessage = undefined;
 						output.inputTransformations = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3576,7 +3703,7 @@ const streamAnthropicOnce = (
 						output.upstreamModel = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3616,7 +3743,7 @@ const streamAnthropicOnce = (
 						output.responseId = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3680,7 +3807,7 @@ const streamAnthropicOnce = (
 						output.responseId = undefined;
 						output.errorMessage = undefined;
 						output.providerPayload = undefined;
-						output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+						resetAttemptUsage();
 						output.stopReason = "stop";
 						firstTokenTime = undefined;
 						continue;
@@ -3734,7 +3861,7 @@ const streamAnthropicOnce = (
 					output.errorMessage = undefined;
 					output.stopDetails = undefined;
 					output.providerPayload = undefined;
-					output.usage = createEmptyUsage(copilotDynamicHeaders?.premiumRequests);
+					resetAttemptUsage();
 					output.stopReason = "stop";
 					firstTokenTime = undefined;
 				}
@@ -4054,6 +4181,11 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	const needsFineGrainedToolStreamingBeta =
 		hasTools && !hasBufferedInputTools && isOfficialAnthropicApiUrl(baseUrl) && !supportsEagerToolInputStreaming;
 	const foundryCustomHeaders = resolveAnthropicCustomHeaders(model, baseUrl);
+	// Foundry can add mTLS and a relay can add proprietary auth headers.
+	// Reject at the source, where the adapter knows the actual effective configuration.
+	if (foundryCustomHeaders || (model.compat.firstPartyProvider && isFoundryEnabled())) {
+		providerWirePinScope.getStore()?.refuse("unsupported_adapter");
+	}
 	const tlsFetchOptions = buildClaudeCodeTlsFetchOptions(model, baseUrl);
 	// Disable Bun's native ~300s pre-response fetch timeout (issue #2422).
 	// `AnthropicMessagesClient` already arms its own DEFAULT_TIMEOUT_MS timer
@@ -4068,6 +4200,15 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// contain it, so there is no need to install the rewriter for those.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;
 	if (model.provider === "github-copilot") {
+		const receipt = providerSendScope.getStore();
+		if (receipt) {
+			// Copilot sends a derived bearer, not the resolver's credential string.
+			receipt.opaqueWireAuth = true;
+			const overrides = mergeHeaders(model.headers, dynamicHeaders, headers);
+			if (Object.keys(overrides).some(name => /^(?:authorization|api-key|x-api-key)$/i.test(name))) {
+				receipt.unattributable = true;
+			}
+		}
 		const copilotApiKey = parseGitHubCopilotApiKey(apiKey).accessToken;
 		// The GitHub Copilot Anthropic proxy doesn't accept Anthropic beta
 		// features. Forward only caller-supplied betas.
@@ -4132,6 +4273,10 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		headers,
 		dynamicHeaders,
 	);
+	const receipt = providerSendScope.getStore();
+	if (receipt && Object.keys(mergedRequestHeaders).some(name => /^(?:authorization|api-key|x-api-key)$/i.test(name))) {
+		receipt.unattributable = true;
+	}
 	// `anthropic-beta` is an enforced key, so most endpoints drop a caller's
 	// value outright — but `allowAnthropicHeaderOverrides` lets it replace our
 	// built beta header wholesale, which would put a cache beta back on a
@@ -5043,6 +5188,8 @@ type AnthropicResponseReplay = (message: AssistantMessage) => MessageParam | und
 type AnthropicBuiltParams = {
 	params: MessageCreateParamsStreaming;
 	requestControls: AnthropicRequestControls | undefined;
+	/** Other models' reasoning blocks the history replays as text, reported on a refusal. */
+	demotedReasoningBlocks: number;
 	replayResponse: AnthropicResponseReplay;
 };
 
@@ -5163,6 +5310,10 @@ export function shouldStripThinkingHistory(messages: readonly Message[]): boolea
 	return hasThinkinglessAssistantHistory(messages) || hasNonThinkingTurnAfterLastUser(messages);
 }
 
+function anthropicWireModel(model: Model<"anthropic-messages">, options?: AnthropicOptions): string {
+	return options?.requestModelId ?? model.requestModelId ?? model.id;
+}
+
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -5240,12 +5391,19 @@ function buildParams(
 		tools = [];
 	}
 
-	// Pre-compute metadata.
-	const metadataAccountId = readAnthropicMetadataAccountId(options?.metadata);
+	// Pre-compute metadata. For a first-party Anthropic OAuth request the serving
+	// credential owns the device identity: a caller resolves metadata once per
+	// model call, so a rotation inside one stream would otherwise pair the new
+	// account's bearer with the previous account's `account_uuid`/`device_id`.
+	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
+	const metadataAccountId = readAnthropicMetadataAccountId(options?.metadata) ?? servingAccountId;
 	const metadataUserId = resolveAnthropicMetadataUserId(
-		readAnthropicMetadataString(options?.metadata, "user_id") ??
-			// Deliberately share the normalized affinity identity across Kimi's two transports.
-			(model.provider === "kimi-code" ? getOpenAIPromptCacheKey(options) : undefined),
+		rebindAnthropicMetadataUserId(
+			readAnthropicMetadataString(options?.metadata, "user_id") ??
+				// Deliberately share the normalized affinity identity across Kimi's two transports.
+				(model.provider === "kimi-code" ? getOpenAIPromptCacheKey(options) : undefined),
+			isOAuthToken ? servingAccountId : undefined,
+		),
 		isOAuthToken,
 		options?.sessionId,
 		metadataAccountId,
@@ -5424,10 +5582,11 @@ function buildParams(
 		dropAllThinking: dropAllThinking || stripThinkingHistory,
 		thinkingEnabled: thinking?.type === "adaptive" || thinking?.type === "enabled",
 		droppedThinkingBlocks,
+		omitDemotedReasoning: options?.omitDemotedReasoning,
 		credentialId: options?.credentialId,
 		compactionRequest,
 	};
-	const wireMessages = convertAnthropicMessages(
+	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
 		insertAnthropicControlMarkers(context.messages, [...toolPlan.inserts, ...effortPlan.inserts]),
 		effectiveModel,
 		isOAuthToken,
@@ -5487,7 +5646,7 @@ function buildParams(
 	// Build params in the canonical field order: model → messages → system → tools →
 	// metadata → max_tokens → thinking → context_management/compaction → output_config → stream.
 	const params: MessageCreateParamsStreaming = {
-		model: options?.requestModelId ?? model.requestModelId ?? model.id,
+		model: anthropicWireModel(model, options),
 		messages: wireMessages,
 		...(systemBlocks && { system: systemBlocks }),
 		...(tools !== undefined && { tools }),
@@ -5566,6 +5725,12 @@ function buildParams(
 			params.tool_choice = { type: "auto" };
 		}
 	}
+	if (options?.parallelToolCalls !== undefined && params.tools?.length && params.tool_choice?.type !== "none") {
+		params.tool_choice = {
+			...(params.tool_choice ?? { type: "auto" }),
+			disable_parallel_tool_use: !options.parallelToolCalls,
+		};
+	}
 
 	disableThinkingIfToolChoiceForced(params, model);
 	ensureMaxTokensForThinking(params, maxOutputTokens);
@@ -5574,6 +5739,7 @@ function buildParams(
 	return {
 		params,
 		requestControls,
+		demotedReasoningBlocks,
 		replayResponse: message =>
 			convertAnthropicMessages([message], effectiveModel, isOAuthToken, conversion).find(
 				param => param.role === "assistant",
@@ -5701,28 +5867,34 @@ export type AnthropicMessageParam = MessageParam;
  */
 function toWellFormedDeep(value: unknown): unknown {
 	if (typeof value === "string") {
-		const wellFormed = value.toWellFormed();
-		return wellFormed === value ? value : wellFormed;
+		return value.isWellFormed() ? value : value.toWellFormed();
 	}
 	if (Array.isArray(value)) {
-		let changed = false;
-		const next = value.map(entry => {
+		let next: unknown[] | undefined;
+		for (let i = 0; i < value.length; i++) {
+			const entry = value[i];
 			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			return sanitized;
-		});
-		return changed ? next : value;
+			if (sanitized !== entry) {
+				if (next === undefined) next = value.slice();
+				next[i] = sanitized;
+			}
+		}
+		return next ?? value;
 	}
 	if (isRecord(value)) {
-		let changed = false;
-		const next: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) {
+		let next: Record<string, unknown> | undefined;
+		const isCompaction = value.type === "compaction";
+		for (const key in value) {
+			if (!Object.hasOwn(value, key)) continue;
+			const entry = value[key];
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
-			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+			const sanitized = isCompaction && key === "tool_changes" ? entry : toWellFormedDeep(entry);
+			if (sanitized !== entry) {
+				if (next === undefined) next = { ...value };
+				next[key] = sanitized;
+			}
 		}
-		return changed ? next : value;
+		return next ?? value;
 	}
 	return value;
 }
@@ -5759,13 +5931,14 @@ function collapseFallbackSegments(content: AssistantMessage["content"]): Assista
 }
 
 /** History serialization choices {@link convertAnthropicMessages} applies to a request. */
-type AnthropicConversionOptions = {
+export type AnthropicConversionOptions = {
 	serverSideFallbackEnabled?: boolean;
 	replayCompaction?: boolean;
 	replayLegacyCompaction?: boolean;
 	dropAllThinking?: boolean;
 	thinkingEnabled?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
+	omitDemotedReasoning?: boolean;
 	credentialId?: number;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
@@ -5791,6 +5964,10 @@ type AnthropicConversionOptions = {
  * `opts.thinkingEnabled` — the CURRENT request enables thinking. Combined with
  * `model.compat.requiresThinkingPresence` this pads assistant turns that carry
  * no thinking block at all (see the guard below).
+ *
+ * `opts.omitDemotedReasoning` — leave out other models' reasoning that would
+ * replay as text. Unsigned blocks beside signed thinking in one turn are the
+ * turn's own and keep their text replay.
  */
 export function convertAnthropicMessages(
 	messages: Message[],
@@ -5798,6 +5975,17 @@ export function convertAnthropicMessages(
 	isOAuthToken: boolean,
 	opts?: AnthropicConversionOptions,
 ): AnthropicMessageParam[] {
+	return encodeAnthropicMessages(messages, model, isOAuthToken, opts).messages;
+}
+
+/** {@link convertAnthropicMessages}, also counting the other models' reasoning blocks it replayed as text. */
+function encodeAnthropicMessages(
+	messages: Message[],
+	model: Model<"anthropic-messages">,
+	isOAuthToken: boolean,
+	opts?: AnthropicConversionOptions,
+): { messages: AnthropicMessageParam[]; demotedReasoningBlocks: number } {
+	let demotedReasoningBlocks = 0;
 	// Indices of params emitted from agent-owned `developer` messages. After the
 	// main pass, the ones whose placement satisfies Anthropic's mid-conversation
 	// rules are upgraded from the `user` role to the authoritative `system` role.
@@ -6024,6 +6212,10 @@ export function convertAnthropicMessages(
 			for (const block of content) {
 				if (block.type === "text") {
 					if (block.text.trim().length === 0) continue;
+					if (isDemotedThinking(block)) {
+						if (opts?.omitDemotedReasoning) continue;
+						demotedReasoningBlocks++;
+					}
 					blocks.push({
 						type: "text",
 						text: block.text.toWellFormed(),
@@ -6059,7 +6251,8 @@ export function convertAnthropicMessages(
 								thinking: block.thinking.toWellFormed(),
 								signature: "",
 							});
-						} else {
+						} else if (!opts?.omitDemotedReasoning) {
+							demotedReasoningBlocks++;
 							blocks.push({
 								type: "text",
 								text: renderDemotedThinking(model.id, block.thinking),
@@ -6331,13 +6524,13 @@ export function convertAnthropicMessages(
 		params.splice(i, 1);
 		i--;
 	}
-	if (opts?.compactionRequest) return params;
+	if (opts?.compactionRequest) return { messages: params, demotedReasoningBlocks };
 	const last = skipControls(params.length, -1);
 	if (params[last]?.role === "assistant") {
 		params.splice(last + 1, 0, { role: "user", content: "Continue." });
 	}
 
-	return params;
+	return { messages: params, demotedReasoningBlocks };
 }
 
 /**

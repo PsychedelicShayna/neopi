@@ -72,6 +72,22 @@ export function isAgentTranscriptReadOnly(ref: Pick<AgentRecordLike, "kind" | "h
 	return ref.kind === "advisor" || ref.kind === "mailbox" || ref.kind === "operator" || ref.history?.readOnly === true;
 }
 
+/** Whether the Agent Hub lists `ref`: every agent except session roots and the operator viewing it. */
+export function isHubRosterRef(ref: Pick<AgentRecordLike, "id" | "kind">): boolean {
+	return ref.id !== MAIN_AGENT_ID && ref.kind !== "main" && ref.kind !== "operator";
+}
+
+/** The full, unshortened model slug an agent runs on, or "" when unknown. */
+export function agentModelSlug(ref: Pick<AgentRecordLike, "session" | "history"> | undefined): string {
+	const model = ref?.session?.model;
+	return (
+		ref?.session?.servingModel?.selector ??
+		(model ? `${model.provider}/${model.id}` : undefined) ??
+		ref?.history?.resolvedModel ??
+		""
+	);
+}
+
 /** Explicit revival is distinct from opening or messaging a killed transcript. */
 export function canReviveAgent(ref: AgentRecordLike): boolean {
 	return (

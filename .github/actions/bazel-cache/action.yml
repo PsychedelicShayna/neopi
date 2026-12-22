@@ -1,16 +1,22 @@
 name: "Compose bazel cache config"
 description: >
-   Emits a bazelrc fragment wiring the vmon node's Bazel HTTP cache. Every
-   Bazel job runs on a vmon `omp-ci` sandbox (VMON_CI=1), whose template bakes
-   the repository/xwin caches at /opt/bazel-repo-cache, and whose node serves
-   a per-repository Bazel cache at $VMON_CACHE_URL/bazel: written by branch
-   and tag jobs, read-only for pull requests. Elsewhere the fragment carries
-   only --config=ci and the build runs uncached.
+   Emits a bazelrc fragment wiring the vmon node's Bazel HTTP cache. On a vmon
+   `omp-ci` sandbox (VMON_CI=1) the template bakes the repository/xwin caches
+   at /opt/bazel-repo-cache, and the node serves a per-repository Bazel cache
+   at $VMON_CACHE_URL/bazel: written by branch and tag jobs, read-only for
+   pull requests. Elsewhere (GitHub-hosted runners) the fragment carries
+   --config=ci plus a repository cache under $HOME that callers may persist
+   with actions/cache (`repository-cache` output); actions run uncached.
 
 outputs:
    rc:
       description: Path to the generated bazelrc fragment
       value: ${{ steps.compose.outputs.rc }}
+   repository-cache:
+      description: >
+         Repository cache directory for callers to persist, set only on
+         runners without a template-baked one
+      value: ${{ steps.compose.outputs.repository-cache }}
 
 runs:
    using: composite
@@ -24,7 +30,12 @@ runs:
            echo "rc=$rc" >> "$GITHUB_OUTPUT"
            if [ "${VMON_CI:-}" != 1 ]; then
              echo "::notice title=Bazel cache::Not a vmon runner; building uncached."
-             echo "common --config=ci" > "$rc"
+             repo_cache="$HOME/.cache/bazel-repo-cache"
+             {
+               echo "common --config=ci"
+               echo "common --repository_cache=$repo_cache"
+             } > "$rc"
+             echo "repository-cache=$repo_cache" >> "$GITHUB_OUTPUT"
              exit 0
            fi
 

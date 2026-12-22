@@ -1,40 +1,57 @@
 /**
  * `/persona` command surface shared by the TUI and text (ACP/RPC) modes, plus
- * the doc conversion for the fullscreen persona editor.
- *
- * Two scopes share one grammar: `/persona …` edits the session's system-prompt
- * persona, `/persona live …` edits the live voice model's persona.
+ * the doc conversion for the fullscreen persona editor, which also edits live
+ * voice personas for `/live configure`.
  */
 import type { PersonaConfigDoc, PersonaConfigEntry } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { cfgPersonality } from "../session/settings";
+import type { Settings, SettingsScope } from "../config/settings";
+import { liveIngestSettingsFromFields, liveIngestSourceFields } from "../live/ingest-settings";
 import {
-	liveIngestSettingsFromFields,
-	liveIngestSourceFields,
-	type LiveIngestPersonaSettings,
-} from "../live/ingest-settings";
-import { createLivePersonaFeature, DEFAULT_LIVE_PERSONA, defaultLiveInstructions } from "../live/personas";
+	CODEX_LIVE_PERSONA,
+	createLivePersonaFeature,
+	DEFAULT_LIVE_PERSONA,
+	defaultLiveInstructions,
+	type LivePersonaDefinition,
+	livePersonaLayer,
+	type LivePersonaData,
+} from "../live/personas";
+import { cfgLivePersona } from "../live/settings";
 import type { AgentSession } from "../session/agent-session";
 import {
 	type PersonaDefinition,
+	type PersonaDefinitionScope,
 	type PersonaHost,
+	type PersonaLocation,
+	type PersonaScopeOptions,
 	type PersonaUi,
 	parsePersonaDefinition,
 	personaFeature,
+	sessionPersonaLocation,
 } from "./persona";
 
+/** Editor variant: system-prompt personas, or live voice personas (`/live configure`). */
 export type PersonaScope = "persona" | "live";
 
+/** Pinned settings owner for both live definitions and the independent selection. */
+export interface LivePersonaSelectionScope {
+	settings: Settings;
+	scope: SettingsScope;
+}
+
 export const PERSONA_USAGE =
-	"Usage: /persona [live] [set <name>|off|list|show <name>|status|clone <source> <name>|delete <name>]";
+	"Usage: /persona [set <name>|off|list|show <name>|status|clone <source> <name>|delete <name>]";
 
 export const PERSONA_SUBCOMMANDS = [
 	{ name: "set", description: "Switch to a persona", usage: "<name>" },
-	{ name: "off", description: "Stop using a persona (live: back to the default)" },
+	{ name: "off", description: "Stop using a persona" },
 	{ name: "list", description: "List personas; * marks the active one" },
 	{ name: "show", description: "Print a persona's definition", usage: "<name>" },
 	{ name: "status", description: "Show the active persona" },
 	{ name: "clone", description: "Copy a persona under a new name", usage: "<source> <name>" },
 	{ name: "delete", description: "Delete a persona", usage: "<name>" },
-	{ name: "live", description: "Live voice personas: alone opens their editor, or add a subcommand" },
 ] as const;
 
 /** A persona name offered by autocomplete. */
@@ -49,17 +66,9 @@ function firstLine(text: string): string {
 	return line.length > 60 ? `${line.slice(0, 59)}…` : line;
 }
 
-/** Personas of `scope` for completion; `sessionId` marks the session's active persona. */
-export async function personaNameItems(scope: PersonaScope, sessionId: string | undefined): Promise<PersonaNameItem[]> {
-	if (scope === "live") {
-		const data = await liveFeature().data();
-		return data.items.map(item => ({
-			name: item.name,
-			description: item.builtin ? "built-in default" : firstLine(item.instructions),
-			active: item.active,
-		}));
-	}
-	const data = await personaFeature().data(sessionId ?? "");
+/** Effective system-prompt personas for completion; `location` marks the session's active persona. */
+export async function personaNameItems(location: PersonaLocation | undefined): Promise<PersonaNameItem[]> {
+	const data = await personaFeature().data(location?.sessionId ?? "", location);
 	return data.items.map(item => ({
 		name: item.name,
 		description: `${item.definition.mode} · ${item.definition.source.kind === "file" ? item.definition.source.path : firstLine(item.definition.source.content)}`,
@@ -67,20 +76,16 @@ export async function personaNameItems(scope: PersonaScope, sessionId: string | 
 	}));
 }
 
-const liveFeature = () => createLivePersonaFeature();
-
 export interface ParsedPersonaCommand {
-	scope: PersonaScope;
 	verb: string;
 	args: string[];
 }
 
 export function parsePersonaCommand(input: string): ParsedPersonaCommand {
-	const words = input.trim().split(/\s+/).filter(Boolean);
-	const scope: PersonaScope = words[0]?.toLowerCase() === "live" ? "live" : "persona";
-	if (scope === "live") words.shift();
-	const [verb = "", ...args] = words;
-	return { scope, verb: verb.toLowerCase(), args };
+	const [verb = "", ...args] = input.trim().match(/\S+(?: \((?:copy|migrated)\)(?: [0-9]+(?=\s|$))?)*/g) ?? [];
+	// Quoting a numeric clone target distinguishes it from a suffix on the source.
+	if (verb.toLowerCase() === "clone" && args[1]) args[1] = args[1].replace(/^"(\d+)"$/, "$1");
+	return { verb: verb.toLowerCase(), args };
 }
 
 /**
@@ -88,29 +93,8 @@ export function parsePersonaCommand(input: string): ParsedPersonaCommand {
  * `undefined` when the verb/arguments do not form a command (caller shows usage).
  */
 export async function runPersonaCommand(command: ParsedPersonaCommand, host: PersonaHost): Promise<string | undefined> {
-	const { scope, verb, args } = command;
+	const { verb, args } = command;
 	const [first, second] = args;
-	if (scope === "live") {
-		switch (verb) {
-			case "set":
-				return first ? liveFeature().use(first) : undefined;
-			case "off":
-				return liveFeature().use(DEFAULT_LIVE_PERSONA);
-			case "list":
-				return liveFeature().list();
-			case "show":
-				return first ? liveFeature().show(first) : undefined;
-			case "":
-			case "status":
-				return liveFeature().status();
-			case "clone":
-				return first && second ? liveFeature().clone(first, second) : undefined;
-			case "delete":
-				return first ? liveFeature().delete(first) : undefined;
-			default:
-				return undefined;
-		}
-	}
 	const personas = personaFeature();
 	switch (verb) {
 		case "set":
@@ -118,14 +102,14 @@ export async function runPersonaCommand(command: ParsedPersonaCommand, host: Per
 		case "off":
 			return personas.off(host);
 		case "list":
-			return personas.list(host.sessionId);
+			return personas.list(host.sessionId, host);
 		case "show":
-			return first ? personas.show(first) : undefined;
+			return first ? personas.show(first, host) : undefined;
 		case "":
 		case "status":
-			return personas.status(host.sessionId);
+			return personas.status(host.sessionId, host);
 		case "clone":
-			return first && second ? personas.clone(first, second) : undefined;
+			return first && second ? personas.clone(first, second, host) : undefined;
 		case "delete":
 			return first ? personas.delete(first, host) : undefined;
 		default:
@@ -145,24 +129,57 @@ function entry(fields: Partial<PersonaConfigEntry> & { name: string }): PersonaC
 	};
 }
 
-export async function loadPersonaConfigDoc(scope: PersonaScope, sessionId: string): Promise<PersonaConfigDoc> {
+/** Even an unresolved selection can become active when a copy binds its name. */
+export function reservedPersonaSelections(settings: Settings, variant: "live" | "personality"): string[] {
+	const setting = variant === "live" ? cfgLivePersona : cfgPersonality;
+	const names = [setting.get(settings)];
+	for (const scope of SETTINGS_FILE_SCOPES) {
+		const name = settings.readScopeValue(setting, scope);
+		if (typeof name === "string") names.push(name);
+	}
+	return names;
+}
+
+function liveDefinitionSnapshot(data: LivePersonaData) {
+	return data.items.map(({ active: _active, ...definition }) => definition);
+}
+
+/**
+ * Build the editor's doc. System-prompt personas list only `definitions.scope`
+ * (default global); a selection resolving to another scope is previewed with
+ * `inheritSelection`, so saving this scope leaves it alone.
+ */
+export async function loadPersonaConfigDoc(
+	scope: PersonaScope,
+	sessionId: string,
+	selection?: LivePersonaSelectionScope,
+	definitions?: PersonaScopeOptions,
+): Promise<PersonaConfigDoc> {
 	if (scope === "live") {
-		const data = await liveFeature().data();
+		if (!selection) throw new Error("Live persona editor requires a settings scope");
+		const { settings, scope: target } = selection;
+		const data = await createLivePersonaFeature(settings).data(target);
 		return {
 			entries: data.items.map(item =>
 				entry({
 					name: item.name,
 					originalName: item.builtin ? undefined : item.name,
 					builtin: item.builtin || undefined,
+					editableBuiltin: item.editableBuiltin,
+					liveModel: item.model,
+					liveVoice: item.voice,
 					content: item.instructions,
 					sources: liveIngestSourceFields(item.ingest),
 					sourcesRaw: structuredClone(item.ingest),
 				}),
 			),
 			active: data.active === DEFAULT_LIVE_PERSONA ? undefined : data.active,
+			liveDefinitionSnapshot: liveDefinitionSnapshot(data),
+			inheritSelection: settings.readScopeValue(cfgLivePersona, target) === undefined ? true : undefined,
 		};
 	}
-	const data = await personaFeature().data(sessionId);
+	const definitionScope = definitions?.scope ?? "global";
+	const data = await personaFeature().data(sessionId, { ...definitions, scope: definitionScope });
 	return {
 		entries: data.items.map(item => {
 			const { definition } = item;
@@ -177,24 +194,78 @@ export async function loadPersonaConfigDoc(scope: PersonaScope, sessionId: strin
 				inheritToTasks: definition.inheritToTasks === true,
 			});
 		}),
-		active: data.active,
+		active: data.activeScope ? data.active : undefined,
+		reservedSelections: data.reservedSelections,
+		...(data.active && !data.items.some(item => item.active) ? { inheritSelection: true as const } : {}),
+		definitionSnapshot: Object.fromEntries(data.items.map(item => [item.name, item.definition])),
+		storeDestination: data.storeDestination,
 	};
 }
 
+/**
+ * Persist the editor's doc. For live personas, definitions are saved and, with a
+ * `selection`, a changed active entry is written to `live.persona` in that scope;
+ * an unchanged selection writes nothing, so saving never pins an inherited value.
+ * System-prompt personas replace `definitionScope`'s definitions (default
+ * global). The session's selection is kept, following renames and deletions
+ * of its definition, unless the doc marks an explicit selection change.
+ */
 export async function savePersonaConfigDoc(
 	scope: PersonaScope,
 	doc: PersonaConfigDoc,
 	host: PersonaHost,
+	selection?: LivePersonaSelectionScope,
+	beforeSelectionWrite?: () => void,
+	definitionScope: PersonaDefinitionScope = "global",
 ): Promise<string> {
 	if (scope === "live") {
-		const personas: Record<string, { instructions: string; ingest: LiveIngestPersonaSettings }> = {};
-		let defaultIngest: LiveIngestPersonaSettings | undefined;
-		for (const item of doc.entries) {
-			const ingest = liveIngestSettingsFromFields(item.sources, item.sourcesRaw);
-			if (item.builtin) defaultIngest = ingest;
-			else personas[item.name] = { instructions: item.content, ingest };
+		if (!selection) throw new Error("Live persona editor requires a settings scope");
+		const { settings, scope: target } = selection;
+		const live = createLivePersonaFeature(settings);
+		// A selection-only save has no definition write to detect a stale roster.
+		if (target !== "session" && doc.liveDefinitionSnapshot) await settings.recheckSettingsFiles();
+		const current = await live.data(target);
+		beforeSelectionWrite?.();
+		if (doc.liveDefinitionSnapshot && !Bun.deepEquals(doc.liveDefinitionSnapshot, liveDefinitionSnapshot(current))) {
+			throw new Error("Live persona definitions changed; reopen the editor before saving");
 		}
-		return liveFeature().saveAll(personas, doc.active, defaultIngest);
+		const layer = livePersonaLayer(settings, target);
+		const personas: Record<string, LivePersonaDefinition> = {};
+		const originals = new Map(current.items.map(item => [item.name, item]));
+		const selected = reservedPersonaSelections(settings, "live");
+		for (const item of doc.entries) {
+			if ((item.scopedCopy || item.originalName) && !originals.has(item.name) && selected.includes(item.name)) {
+				throw new Error(t("overlaysModel.personaConfig.selectionConflict"));
+			}
+			if (Object.hasOwn(personas, item.name)) throw new Error(`Duplicate live persona: ${item.name}`);
+			const ingest = liveIngestSettingsFromFields(item.sources, item.sourcesRaw);
+			// Keep the raw form of untouched entries. In particular, never pin inherited built-ins.
+			const previous = originals.get(item.name);
+			if (
+				previous &&
+				previous.instructions === item.content &&
+				previous.model === item.liveModel &&
+				previous.voice === item.liveVoice &&
+				Bun.deepEquals(previous.ingest, ingest)
+			) {
+				if (item.builtin) continue;
+				personas[item.name] = layer.personas[item.name]!;
+				continue;
+			}
+			const definition: LivePersonaDefinition = { instructions: item.content, ingest };
+			if (item.liveModel?.trim()) definition.model = item.liveModel.trim();
+			if (item.liveVoice?.trim()) definition.voice = item.liveVoice.trim();
+			if (item.name === CODEX_LIVE_PERSONA && item.editableBuiltin) layer.codex = definition;
+			else if (item.builtin) layer.defaultIngest = ingest;
+			else {
+				personas[item.name] = definition;
+			}
+		}
+		layer.personas = personas;
+		const saved = await live.saveAll(target, layer);
+		beforeSelectionWrite?.();
+		if (!doc.selectionChanged || doc.inheritSelection) return saved;
+		return `${saved} ${await live.use(doc.active ?? DEFAULT_LIVE_PERSONA, target, beforeSelectionWrite)}`;
 	}
 	const personas: Record<string, PersonaDefinition> = {};
 	const renames = new Map<string, string>();
@@ -208,7 +279,16 @@ export async function savePersonaConfigDoc(
 		);
 		if (item.originalName && item.originalName !== item.name) renames.set(item.originalName, item.name);
 	}
-	return personaFeature().saveAll(personas, renames, doc.active, host);
+	const saved = await personaFeature().saveAll(personas, renames, doc.active, host, {
+		scope: definitionScope,
+		keepSelection: doc.selectionChanged !== true,
+		storeDestination: doc.storeDestination,
+		expectedDefinitions: doc.definitionSnapshot,
+		copyNames: new Set(doc.entries.filter(item => item.scopedCopy && !item.originalName).map(item => item.name)),
+		beforeWrite: beforeSelectionWrite,
+	});
+	doc.definitionSnapshot = personas;
+	return saved;
 }
 
 /** Content a new entry starts from in the editor. */
@@ -219,7 +299,7 @@ export function newPersonaContent(scope: PersonaScope): string {
 /** Persona capabilities of a live session; `ui` is present only in the TUI. */
 export function sessionPersonaHost(session: AgentSession, ui?: PersonaUi): PersonaHost {
 	return {
-		sessionId: session.sessionManager.getSessionId(),
+		...sessionPersonaLocation(session.sessionManager),
 		ui,
 		invalidatePromptCache: () => session.invalidatePromptCache(),
 		appendEntry: (customType, data) => {

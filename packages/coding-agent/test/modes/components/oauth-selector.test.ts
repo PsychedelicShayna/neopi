@@ -1,9 +1,18 @@
 import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
 import { afterEach, beforeAll, describe, expect, it, beforeEach } from "bun:test";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
+import {
+	getOAuthProvider,
+	getOAuthProviders,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+} from "@oh-my-pi/pi-ai/oauth";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { registerNativeProxyLogin } from "@oh-my-pi/pi-coding-agent/neopi/neoproxy-connect";
 import { OAuthSelectorComponent } from "@oh-my-pi/pi-tui/overlays/oauth-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -18,6 +27,55 @@ const authStorage = {
 } as unknown as AuthStorage;
 
 describe("OAuthSelectorComponent", () => {
+	it("marks the built-in Proxy login without replacing its picker avatar or provider ID", () => {
+		const id = NATIVE_PROXY_PROVIDER_ID;
+		const original = getOAuthProvider(id);
+		const picked: string[] = [];
+		const makeSelector = () => {
+			const selector = new OAuthSelectorComponent(
+				"login",
+				authStorage,
+				providerId => picked.push(providerId),
+				() => {},
+			);
+			selector.handleInput("/");
+			for (const char of "NeoPi Proxy") selector.handleInput(char);
+			selector.handleInput("\r");
+			return selector;
+		};
+		const cx = { cols: 80, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
+		const moon = provenanceGlyph("nightly");
+		const label = [{ t: "NeoPi Proxy" }, { t: ` ${moon}`, s: "provenancePurple" }];
+		const pickerRow = (selector: OAuthSelectorComponent) => {
+			const picker = selector.describe(cx).c?.[0];
+			if (picker && "k" in picker && picker.k === "picker") return picker.p?.items?.find(item => item.id === id);
+		};
+		try {
+			// Opening the picker doesn't invoke the registered login callback.
+			registerNativeProxyLogin({} as ModelRegistry);
+			const selector = makeSelector();
+			const ansi = selector.render(80).join("\n");
+			expect(Bun.stripANSI(ansi)).toContain(`NeoPi Proxy ${moon}`);
+			expect(ansi).toContain(theme.fg("provenancePurple", moon));
+			expect(pickerRow(selector)).toMatchObject({ id, label, mark: { text: "NP", seed: id } });
+			const card = selector.describe({ ...cx, supports: kind => kind !== "picker" });
+			const list = card.c?.find(child => "k" in child && child.k === "list");
+			const item = list?.c?.find(child => "k" in child && child.key === id);
+			expect(item).toMatchObject({ k: "item", key: id, p: { label } });
+			selector.handleNativeEvent({ type: "activate", key: "^picker", item: id });
+			expect(picked).toEqual([id]);
+
+			// An extension taking over even the same ID and name isn't the built-in login.
+			registerOAuthProvider({ id, name: "NeoPi Proxy", login: async () => "" });
+			const replacement = makeSelector();
+			expect(Bun.stripANSI(replacement.render(80).join("\n"))).not.toContain(`NeoPi Proxy ${moon}`);
+			expect(pickerRow(replacement)).toMatchObject({ id, label: "NeoPi Proxy", mark: { text: "NP", seed: id } });
+		} finally {
+			if (original) registerOAuthProvider(original);
+			else unregisterOAuthProvider(id);
+		}
+	});
+
 	it("navigates and filters overflowing provider lists with modal keys", () => {
 		const providers = getOAuthProviders();
 		expect(providers.length).toBeGreaterThan(10);

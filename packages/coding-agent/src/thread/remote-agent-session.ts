@@ -56,7 +56,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, heldTranscriptPaths, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { SubagentModelSelection, SubagentModelSelectionResult } from "../registry/subagent-controls";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -67,6 +67,8 @@ import {
 	type AgentViewSession,
 	type AgentViewSessionManager,
 	type AgentViewState,
+	type AgentViewTreeOptions,
+	type AgentViewTreeResult,
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
@@ -75,17 +77,20 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	DequeuedMessage,
 	EphemeralTurnOptions,
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
 	ResolvedRoleModel,
-	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
+	SessionOAuthAccountList,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
+import type { ControlActor } from "../control/actor";
+import type { FocusedAgentCommandResult } from "../slash-commands/focused-agent-command";
 import {
 	asyncJobSnapshot,
 	asyncJobTree,
@@ -97,7 +102,7 @@ import {
 import { BlobStore, type BlobPutOptions, type BlobPutResult, lazyImageDataSync } from "../session/blob-store";
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
-import { resolveRoleModelCycle, roleThinkingLevelForModel, serviceTierForModel } from "../session/model-controls";
+import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import {
 	buildSessionContext,
@@ -106,9 +111,9 @@ import {
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
+import type { TreeNavigationExpected } from "../session/tree-navigation";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import { type ApprovalGrantStore, getApprovalGrants } from "../tools/approval-cache";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import { TokenRateMeter } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
@@ -137,6 +142,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		isStreaming: false,
 		runStartedAt: undefined,
 		ircWakesPending: false,
+		hasPendingWake: false,
 		ircQueuedFrom: [],
 		isPaused: false,
 		streamMessage: null,
@@ -194,7 +200,7 @@ function emptyViewState(): SessionViewState {
 		activeTimeMs: 0,
 		providerSessionId: "",
 		sessionName: undefined,
-		seanceSourceArtifactsDir: null,
+		additionalDirectories: [],
 		leafId: null,
 		agentEffort: undefined,
 		tools: [],
@@ -210,7 +216,6 @@ function emptyViewState(): SessionViewState {
 		compactionSpeculation: "idle",
 		contextUsageRevision: 0,
 		contextUsage: undefined,
-		isGeneratingHandoff: false,
 		isRetrying: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
@@ -223,7 +228,6 @@ function emptyViewState(): SessionViewState {
 		todoPhases: [],
 		queuedMessages: { steering: [], followUp: [], liveSteered: 0 },
 		restorableQueue: { steering: [], followUp: [] },
-		approvals: { scopes: [], grants: [] },
 		ephemeralMaxTokensPreservesRequest: false,
 		settings: { base: null, layers: [] },
 		activeToolExecutionUpdates: [],
@@ -352,11 +356,14 @@ export class RemoteAgentSession implements AgentViewSession {
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
 			getSessionName: () => this.#view.sessionName,
+			getAdditionalDirectories: () => this.#view.additionalDirectories,
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
+			getEntry: id => this.#entryIndex.get(id),
+			getTree: () => this.#entryIndex.tree(this.#entries),
+			appendLabelChange: (id, label, expected) => this.#command("appendLabelChange", id, label, expected),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
-			getSeanceSourceArtifactsDir: () => this.#view.seanceSourceArtifactsDir,
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
@@ -364,7 +371,6 @@ export class RemoteAgentSession implements AgentViewSession {
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
-			getArtifactContent: id => this.#command("getArtifactContent", id),
 		};
 	}
 
@@ -397,6 +403,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get ircWakesPending(): boolean {
 		return this.#state.ircWakesPending;
+	}
+
+	get hasPendingWake(): boolean {
+		return this.#state.hasPendingWake;
 	}
 
 	get messages(): AgentMessage[] {
@@ -499,10 +509,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.contextUsageRevision;
 	}
 
-	get isGeneratingHandoff(): boolean {
-		return this.#view.isGeneratingHandoff;
-	}
-
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
 	}
@@ -537,13 +543,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	/**
 	 * Only ever called on the caller's own session, which is homed on the
-	 * caller's thread; draining another thread's queue from a mirror would
-	 * consume records its owner is about to inject.
+	 * caller's thread; a mirror does not track its owner's IRC queue.
 	 */
-	drainPendingIrcInboxMessages(_agentId: string, _opts?: { ifAny?: (msg: IrcMessage) => boolean }): IrcMessage[] {
-		throw new Error(
-			`drainPendingIrcInboxMessages must run on the session's home thread (${this.home}), not on a mirror`,
-		);
+	hasIrcInterrupts(): boolean {
+		throw new Error(`hasIrcInterrupts must run on the session's home thread (${this.home}), not on a mirror`);
 	}
 
 	emitIrcRelayObservation(record: CustomMessage): void {
@@ -636,10 +639,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (!next) return undefined;
 		this.setThinkingLevel(next);
 		return next;
-	}
-
-	resolveTemporaryModelThinkingLevel(model: Model): ConfiguredThinkingLevel | undefined {
-		return roleThinkingLevelForModel(this.settings, this.modelRegistry.getAvailable(), model);
 	}
 
 	setModelTemporary(
@@ -747,6 +746,36 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.setTodoPhases(phases);
 	}
 
+	commitUserTodoEdit(phases: TodoPhase[], reminder: string): Promise<void> {
+		return this.#command("commitUserTodoEdit", phases, reminder);
+	}
+
+	navigateTree(entryId: string, options: AgentViewTreeOptions = {}): Promise<AgentViewTreeResult> {
+		const expected = options.expected ?? {
+			expectedSessionId: this.sessionId,
+			expectedSessionFile: this.sessionFile ?? null,
+			expectedLeafId: this.sessionManager.getLeafId(),
+		};
+		return this.#command("navigateTree", entryId, { ...options, expected });
+	}
+
+	abortBranchSummary(): void {
+		this.#notify("abortBranchSummary");
+	}
+
+	resumeAfterAskReanswer(request?: { expected: TreeNavigationExpected; resumeToken: string }): Promise<void> {
+		if (!request) throw new Error("Worker ask re-answer requires a committed navigation token");
+		return this.#command("resumeAfterAskReanswer", request);
+	}
+
+	listCurrentProviderOAuthAccounts(): Promise<SessionOAuthAccountList | undefined> {
+		return this.#command("listCurrentProviderOAuthAccounts");
+	}
+
+	pinProviderOAuthAccount(provider: string, credentialId: number): Promise<boolean> {
+		return this.#command("pinProviderOAuthAccount", provider, credentialId);
+	}
+
 	/**
 	 * Main-thread renderer source for the child's tool `name`: the nearest
 	 * main-thread ancestor's tool of that name (worker tool copies drop their
@@ -771,14 +800,16 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * delivering any restorable entry, so a message restored here is never
 	 * delivered too.
 	 */
-	popLastQueuedMessage(): RestoredQueuedMessage | undefined {
+	popLastQueuedMessage(): DequeuedMessage | undefined {
 		const queue = this.#view.restorableQueue;
 		const chips = this.#view.queuedMessages;
 		const steering = this.#lastRestorable(queue.steering);
 		const followUp = steering < 0 ? this.#lastRestorable(queue.followUp) : -1;
 		let popped: SessionQueuedEntry;
+		let from: DequeuedMessage["queue"];
 		if (steering >= 0) {
 			popped = queue.steering[steering];
+			from = "steering";
 			// Chips list live-steered messages ahead of the queue: restorable entries align with their tail.
 			const chip = chips.steering.length - (queue.steering.length - steering);
 			this.#view = {
@@ -788,6 +819,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
+			from = "followUp";
 			const chip = chips.followUp.length - (queue.followUp.length - followUp);
 			this.#view = {
 				...this.#view,
@@ -798,7 +830,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			return undefined;
 		}
 		this.#withdraw(popped.id);
-		return popped.message;
+		return { ...popped.message, queue: from };
 	}
 
 	/**
@@ -815,17 +847,6 @@ export class RemoteAgentSession implements AgentViewSession {
 		return restored;
 	}
 
-	hasSessionApproval(key: string): boolean {
-		return this.#view.approvals.scopes.includes(key);
-	}
-
-	/** The child's conversation tier, as mirrored, over the database of its agent directory. */
-	getApprovalGrants(): ApprovalGrantStore {
-		const grants = getApprovalGrants(this.settings.getAgentDir());
-		for (const key of this.#view.approvals.grants) grants.session.record(key);
-		return grants;
-	}
-
 	resume(): Promise<void> {
 		return this.#command("resume");
 	}
@@ -834,16 +855,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("retry");
 	}
 
+	runFocusedAgentCommand(
+		text: string,
+		actor?: ControlActor,
+		images?: ImageContent[],
+	): Promise<FocusedAgentCommandResult> {
+		return this.#command("runFocusedAgentCommand", text, actor, images);
+	}
+
 	abortRetry(): void {
 		this.#notify("abortRetry");
 	}
 
 	abortCompaction(reason?: unknown): void {
 		this.#notify("abortCompaction", toWireData(reason));
-	}
-
-	abortHandoff(): void {
-		this.#notify("abortHandoff");
 	}
 
 	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
@@ -898,6 +923,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForIrcReplies");
 	}
 
+	relocateTranscript(source: string, destination: string, oldRoot?: string): Promise<boolean> {
+		return this.#command("relocateTranscript", source, destination, oldRoot);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
 	}
@@ -919,7 +948,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		if (this.#closed !== undefined) return;
 		try {
-			await this.#command("dispose", options);
+			await this.#command("dispose", options, heldTranscriptPaths());
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
@@ -985,6 +1014,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	applyEvent(event: AgentSessionEvent): void {
 		if (this.#closed !== undefined) return;
 		this.#trackEvent(event);
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
 				listener(event);
@@ -1000,6 +1030,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#runStateListeners]) {
 			try {
 				listener(state);
@@ -1020,7 +1051,13 @@ export class RemoteAgentSession implements AgentViewSession {
 	close(reason: string): void {
 		if (this.#closed !== undefined) return;
 		const wasRunning = this.#state.runStartedAt !== undefined;
-		this.#state = { ...this.#state, isStreaming: false, runStartedAt: undefined, streamMessage: null };
+		this.#state = {
+			...this.#state,
+			isStreaming: false,
+			runStartedAt: undefined,
+			hasPendingWake: false,
+			streamMessage: null,
+		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
 		this.#settledQueued.clear();

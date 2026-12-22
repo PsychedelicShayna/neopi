@@ -2,13 +2,15 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
+import { type AuthGatewayDrainRecorder, startAuthGateway } from "@oh-my-pi/pi-ai/auth-gateway";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
+import { bindMeterCredential } from "@oh-my-pi/pi-ai/auth/meter-observation";
 import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
 import { toDataUrl } from "../src/images/shared";
 import { factoryModel } from "./helpers/factory-droid";
+import { mediaMeterFixture } from "./helpers/media-meter";
 
 const IMAGE_DATA = Buffer.from("gateway-image").toString("base64");
 
@@ -32,7 +34,7 @@ async function withGateway(
 	models: Model<Api>[],
 	fetchImpl: FetchImpl,
 	test: (url: string, storage: AuthStorage) => Promise<void>,
-	options: { seedCredentials?: boolean } = {},
+	options: { seedCredentials?: boolean; drain?: AuthGatewayDrainRecorder } = {},
 ): Promise<void> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gateway-images-"));
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
@@ -47,6 +49,7 @@ async function withGateway(
 			models.find(model => requested === model.id || requested === `${model.provider}/${model.id}`),
 		version: "test",
 		fetch: fetchImpl,
+		drain: options.drain,
 	});
 	try {
 		await test(handle.url, storage);
@@ -75,6 +78,57 @@ function gatewayRequest(
 }
 
 describe("auth gateway images", () => {
+	it("marks a meter poll during a submitted image request as unbound, including tokenless completion", async () => {
+		const model = imageModel("openai", "gpt-image-test", "openai-images");
+		const measurement = mediaMeterFixture();
+		const sent = Promise.withResolvers<void>();
+		const allowCompletion = Promise.withResolvers<void>();
+		await withGateway(
+			[model],
+			async () => {
+				sent.resolve();
+				await allowCompletion.promise;
+				return Response.json({ data: [{ b64_json: IMAGE_DATA }] });
+			},
+			async (url, storage) => {
+				await storage.credentials.set("openai", { type: "api_key", key: "image-meter-test-key" });
+				const binding = bindMeterCredential(storage.credentials.list("openai")[0]);
+				if (!binding) throw new Error("missing fixture credential");
+				measurement.read(binding, 0.1);
+				measurement.tick();
+				const request = gatewayRequest(url, "/v1/images/generations", {
+					model: model.id,
+					prompt: "paint a lighthouse",
+				});
+				try {
+					await Promise.race([
+						sent.promise,
+						request.then(() => {
+							throw new Error("image did not reach transport");
+						}),
+					]);
+					measurement.tick();
+					expect(measurement.read(binding, 0.2)?.observations.at(-1)).toMatchObject({
+						state: "stale",
+						reason: "unbound-traffic",
+					});
+					measurement.tick();
+				} finally {
+					allowCompletion.resolve();
+				}
+				const response = await request;
+				expect(response.status).toBe(200);
+				await response.text();
+				measurement.tick();
+				expect(measurement.read(binding, 0.3)?.observations.at(-1)).toMatchObject({
+					state: "stale",
+					reason: "unbound-traffic",
+				});
+			},
+			{ drain: measurement.meter },
+		);
+	});
+
 	it("serves Factory Droid image models through the Factory Images route", async () => {
 		const model = factoryModel("gpt-image-2.5-flare");
 		const urls: string[] = [];

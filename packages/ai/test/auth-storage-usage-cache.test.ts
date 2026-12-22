@@ -178,6 +178,11 @@ function makeTieredReport(account: string): UsageReport {
 	};
 }
 
+/** Expected shape of a stored-row report after collection: tagged with the probing row's id. */
+function withCredentialId(report: UsageReport, credentialId = 1): UsageReport {
+	return { ...report, metadata: { ...report.metadata, credentialId } };
+}
+
 function usageHeaders(fiveHour: string, sevenDay: string, sevenDayModelScoped?: string): Record<string, string> {
 	return {
 		"anthropic-ratelimit-unified-5h-utilization": fiveHour,
@@ -479,7 +484,7 @@ describe("AuthStorage usage cache: Claude rate limits", () => {
 		let usageRequests = 0;
 		const usageFetch = (async (input: string | URL | Request) => {
 			const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
-			if (url.search === "") usageRequests += 1;
+			if (url.pathname.endsWith("/usage") && url.search === "") usageRequests += 1;
 			if (usageRequests === 1) {
 				return Response.json(
 					{ error: { type: "rate_limit_error", message: "Rate limited. Please try again later." } },
@@ -545,7 +550,7 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			expect(calls).toBe(1);
 
 			expireCachePayloads(store);
-			expect(await storage.usage.reports()).toEqual([recovered]);
+			expect(await storage.usage.reports()).toEqual([withCredentialId(recovered)]);
 			expect(calls).toBe(2);
 		} finally {
 			storage.close();
@@ -631,10 +636,11 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			const peer = storage.usage.reports();
 			release.resolve(stale);
 
-			expect(await Promise.all([initial, refreshed, peer])).toEqual([[fresh], [fresh], [fresh]]);
+			const taggedFresh = withCredentialId(fresh);
+			expect(await Promise.all([initial, refreshed, peer])).toEqual([[taggedFresh], [taggedFresh], [taggedFresh]]);
 			expect(calls).toBe(2);
 			expect(peak).toBe(1);
-			expect(await storage.usage.reports()).toEqual([fresh]);
+			expect(await storage.usage.reports()).toEqual([withCredentialId(fresh)]);
 			expect(calls).toBe(2);
 		} finally {
 			release.resolve(null);
@@ -676,7 +682,7 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 			await storage.usage.invalidate("openai-codex");
 			release.resolve(report);
 
-			expect(await pending).toEqual([report]);
+			expect(await pending).toEqual([withCredentialId(report)]);
 			expect(calls).toBe(1);
 		} finally {
 			release.resolve(null);
@@ -865,6 +871,119 @@ describe("AuthStorage usage cache: explicit invalidation", () => {
 	});
 });
 describe("AuthStorage usage cache: provider failure policy", () => {
+	it("prefers the configured NanoGPT key over the environment when no stored credential exists", async () => {
+		const previous = process.env.NANO_GPT_API_KEY;
+		process.env.NANO_GPT_API_KEY = "fixture-env-key";
+		const headers: Headers[] = [];
+		const storage = new AuthStorage(makeStore([]), {
+			usageFetch: Object.assign(
+				async (_input: string | URL | Request, init?: RequestInit) => {
+					headers.push(new Headers(init?.headers));
+					return Response.json({ active: false, state: "inactive", limits: {} });
+				},
+				{ preconnect: () => {} },
+			),
+		});
+		try {
+			storage.keys.setConfig("nanogpt", "fixture-config-key");
+			expect(await storage.usage.reports({ provider: "nanogpt" })).toHaveLength(1);
+			expect(headers.map(header => header.get("authorization"))).toEqual(["Bearer fixture-config-key"]);
+			expect(
+				await storage.usage.reports({ provider: "nanogpt", baseUrlResolver: () => "https://gateway.example/v1" }),
+			).toEqual([]);
+			expect(headers).toHaveLength(1);
+		} finally {
+			if (previous === undefined) delete process.env.NANO_GPT_API_KEY;
+			else process.env.NANO_GPT_API_KEY = previous;
+			storage.close();
+		}
+	});
+
+	it("probes the active NanoGPT override alongside stored rows without duplicating shared material", async () => {
+		const probe = async (runtimeKey: string): Promise<(string | null)[]> => {
+			const headers: Headers[] = [];
+			const storage = new AuthStorage(
+				makeStore([
+					{
+						id: 1,
+						provider: "nanogpt",
+						credential: { type: "api_key", key: "fixture-stored-key" },
+						disabledCause: null,
+					},
+				]),
+				{
+					usageFetch: Object.assign(
+						async (_input: string | URL | Request, init?: RequestInit) => {
+							headers.push(new Headers(init?.headers));
+							return Response.json({ active: false, state: "inactive", limits: {} });
+						},
+						{ preconnect: () => {} },
+					),
+				},
+			);
+			try {
+				await storage.credentials.reload();
+				storage.keys.setRuntime("nanogpt", runtimeKey);
+				await storage.usage.reports({ provider: "nanogpt" });
+				return headers.map(header => header.get("authorization")).sort();
+			} finally {
+				storage.close();
+			}
+		};
+		expect(await probe("fixture-runtime-key")).toEqual(["Bearer fixture-runtime-key", "Bearer fixture-stored-key"]);
+		expect(await probe("fixture-stored-key")).toEqual(["Bearer fixture-stored-key"]);
+	});
+
+	it("does not replay expired NanoGPT quotas or key policy during a failed refresh cooldown", async () => {
+		const store = makeStore([
+			{ id: 1, provider: "nanogpt", credential: { type: "api_key", key: "fixture-key" }, disabledCause: null },
+		]);
+		let calls = 0;
+		const refreshStarted = Promise.withResolvers<void>();
+		const refresh = Promise.withResolvers<Response>();
+		const storage = new AuthStorage(store, {
+			usageFetch: Object.assign(
+				async () => {
+					if (++calls > 1) {
+						refreshStarted.resolve();
+						return refresh.promise;
+					}
+					return Response.json({
+						active: true,
+						state: "active",
+						limits: { dailyImages: 10 },
+						dailyImages: { used: 2, remaining: 8, percentUsed: 0.2 },
+						routing: { paidSpendPolicyAllowsBalance: false },
+					});
+				},
+				{ preconnect: () => {} },
+			),
+		});
+		await storage.credentials.reload();
+		try {
+			const first = (await storage.usage.reports({ provider: "nanogpt" }))?.find(
+				report => report.provider === "nanogpt",
+			);
+			expect(first?.limits[0]?.amount.used).toBe(2);
+			expect(first?.metadata?.paidSpendAllowed).toBe(false);
+			expireCachePayloads(store);
+			const failed = storage.usage.reports({ provider: "nanogpt" });
+			await refreshStarted.promise;
+			// Change the global cache epoch without clearing NanoGPT's stale entry.
+			try {
+				await storage.usage.invalidate("anthropic");
+			} finally {
+				refresh.resolve(new Response(null, { status: 503 }));
+			}
+			expect((await failed)?.find(report => report.provider === "nanogpt")).toBeUndefined();
+			const cooldown = await storage.usage.reports({ provider: "nanogpt" });
+			expect(cooldown?.find(report => report.provider === "nanogpt")).toBeUndefined();
+			expect(calls).toBe(2);
+		} finally {
+			storage.close();
+		}
+	});
+
 	it("drops stale QwenCloud quota after the optional console session expires", async () => {
 		const store = makeStore([
 			{

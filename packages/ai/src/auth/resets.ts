@@ -2,10 +2,17 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { UsageReport } from "../usage";
 import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
-import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
+import {
+	codexResetOfferFingerprint,
+	consumeCodexResetCredit,
+	listCodexResetCredits,
+	pickSoonestExpiringCredit,
+} from "../usage/openai-codex-reset";
+import { deterministicUuid } from "../utils/deterministic-id";
 import type { CredentialBlocks } from "./blocks";
 import { providerTypeKey } from "./blocks";
 import { raceSignal } from "./abort";
+import { fingerprintCredential } from "./credential-binding";
 import { isUsageLimitReached } from "./usage-report";
 import type { OAuthAccounts } from "./oauth";
 import type { CredentialPool } from "./pool";
@@ -36,7 +43,10 @@ export interface ResetCreditsDeps {
 export class ResetCredits implements ResetsApi {
 	#deps: ResetCreditsDeps;
 	/** Manual and automatic attempts on one stored account share a mutation. */
-	#resetInFlight = new Map<string, { creditId?: string; promise: Promise<ResetCreditRedeemOutcome> }>();
+	#resetInFlight = new Map<
+		string,
+		{ creditId?: string; offerFingerprint?: string; promise: Promise<ResetCreditRedeemOutcome> }
+	>();
 	#listInFlight = new Map<string, Promise<ResetCreditAccountStatus[]>>();
 	/** Ambiguous Claude claims retain their idempotency key until reconciled. */
 	#pendingClaudeResets = new Map<
@@ -131,6 +141,14 @@ export class ResetCredits implements ResetsApi {
 		if (provider !== "openai-codex" && provider !== "anthropic") {
 			return { ...identity, ok: false, code: "unsupported_provider" };
 		}
+		const plan = options.codexPlan;
+		const matchesPlan = (): boolean => {
+			if (!plan) return true;
+			const row = this.#deps.pool.list(provider).find(row => row.id === target.credentialId);
+			return row !== undefined && fingerprintCredential(row) === plan.fingerprint;
+		};
+		if (plan && (provider !== "openai-codex" || !matchesPlan()))
+			return { ...identity, ok: false, code: "offer_changed" };
 		const baseUrl = options.baseUrlResolver?.(provider);
 		const match = await this.#deps.oauth.accessById(provider, target.credentialId, { signal: options.signal });
 		if (!match) return { ...identity, ok: false, code: "no_account" };
@@ -141,18 +159,25 @@ export class ResetCredits implements ResetsApi {
 			orgId: match.orgId,
 		};
 		if (!match.ok) return { ...resolvedIdentity, ok: false, code: "account_unavailable" };
+		if (
+			plan &&
+			(!matchesPlan() || !target.accountId || match.accountId !== target.accountId || match.orgId !== target.orgId)
+		)
+			return { ...identity, ok: false, code: "offer_changed" };
 		const accountKey = JSON.stringify([provider, baseUrl, target.credentialId]);
 		const inFlight = this.#resetInFlight.get(accountKey);
 		if (inFlight) {
-			if (inFlight.creditId !== creditId) return { ...resolvedIdentity, ok: false, code: "reset_in_progress" };
+			if (inFlight.creditId !== creditId || inFlight.offerFingerprint !== plan?.offerFingerprint)
+				return { ...resolvedIdentity, ok: false, code: "reset_in_progress" };
 			return inFlight.promise;
 		}
 		const promise = this.#redeemAccountReset(provider, match, accountKey, {
 			creditId,
 			baseUrl,
 			signal: options.signal,
+			codexPlan: plan,
 		}).finally(() => this.#resetInFlight.delete(accountKey));
-		this.#resetInFlight.set(accountKey, { creditId, promise });
+		this.#resetInFlight.set(accountKey, { creditId, offerFingerprint: plan?.offerFingerprint, promise });
 		return promise;
 	}
 
@@ -160,7 +185,12 @@ export class ResetCredits implements ResetsApi {
 		provider: string,
 		access: OAuthAccess,
 		accountKey: string,
-		options: { creditId?: string; baseUrl?: string; signal?: AbortSignal },
+		options: {
+			creditId?: string;
+			baseUrl?: string;
+			signal?: AbortSignal;
+			codexPlan?: RedeemResetCreditOptions["codexPlan"];
+		},
 	): Promise<ResetCreditRedeemOutcome> {
 		const identity = { provider, accountId: access.accountId, email: access.email, orgId: access.orgId };
 		const auth = { ...access, baseUrl: options.baseUrl, fetch: this.#deps.usage.fetch, signal: options.signal };
@@ -247,14 +277,44 @@ export class ResetCredits implements ResetsApi {
 				creditId,
 			};
 		} else {
-			if (!creditId) {
+			const plan = options.codexPlan;
+			if (plan) {
+				const list = await listCodexResetCredits(auth);
+				if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
+				const now = Date.now();
+				const live = list.credits.find(
+					credit =>
+						access.accountId !== undefined &&
+						codexResetOfferFingerprint(access.accountId, credit.id) === plan.offerFingerprint &&
+						(credit.status ?? "available") === "available" &&
+						credit.expiresAt !== undefined &&
+						Date.parse(credit.expiresAt) === plan.expiresAt,
+				);
+				if (!live || list.availableCount < 1 || plan.expiresAt <= now || plan.expiresAt >= plan.naturalResetAt)
+					return { ...identity, ok: false, code: "offer_changed" };
+				creditId = live.id;
+				// The live read used the old bearer if the row changed while it was in flight.
+				await this.#deps.pool.adoptExternalChanges();
+				const row = this.#deps.pool.list(provider).find(row => row.id === access.credentialId);
+				if (!row || fingerprintCredential(row) !== plan.fingerprint)
+					return { ...identity, ok: false, code: "offer_changed" };
+			} else if (!creditId) {
 				const list = await listCodexResetCredits(auth);
 				if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
 				const credit = pickSoonestExpiringCredit(list.credits);
 				if (!credit) return { ...identity, ok: false, code: "no_credit" };
 				creditId = credit.id;
 			}
-			const consumed = await consumeCodexResetCredit({ ...auth, creditId });
+			if (!creditId) return { ...identity, ok: false, code: "no_credit" };
+			options.signal?.throwIfAborted();
+			const consumed = await consumeCodexResetCredit({
+				...auth,
+				creditId,
+				// Independent gateways retrying one ambiguous provider claim reuse the same key.
+				redeemRequestId: plan
+					? deterministicUuid(JSON.stringify([provider, access.orgId, access.accountId, creditId]))
+					: undefined,
+			});
 			result = { ...identity, ok: consumed.ok, code: consumed.code, creditId };
 		}
 		if (result.ok) {

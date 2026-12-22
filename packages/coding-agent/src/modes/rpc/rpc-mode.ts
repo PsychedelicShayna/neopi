@@ -18,13 +18,17 @@ import type { MessageOrigin, Model } from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { defaultFormData, type HtmlFormValue } from "@oh-my-pi/pi-tui/html-form/data";
+import { type HtmlForm, parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import { $env, getAgentDir, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { EXIT_WITH_PARENT_EXIT_CODE, EXIT_WITH_PARENT_TEARDOWN_MS, tearDownExitTarget } from "../../exit-with-parent";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { controlActorForOrigin, runAsControlCommand } from "../../control/actor";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
 	type ExtensionAskDialogSubmitResult,
+	type ExtensionFormDialogResult,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	type ExtensionUISelectItem,
@@ -44,7 +48,7 @@ import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import { discoverMixtures, mixturesConfigFilePath } from "../../moa/config";
 import { checkMixture, readMixtureDefinitionFile, saveMixtureDefinition } from "../../moa/registration";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import { setSubagentFast, setSubagentThinkingLevel } from "../../registry/subagent-controls";
+import { runSubagentFastCommand, setSubagentFast, setSubagentThinkingLevel } from "../../registry/subagent-controls";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -494,7 +498,7 @@ export function answerRpcProtocolNegotiation(
 
 /**
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
- * (`prompt` and `steer_subagent` are also backgrounded there, but start through
+ * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
  * the serial tail.) `btw_cancel` is synchronous and must overtake a `btw` still
  * starting or a long serial command; `abort_branch_summary` likewise overtakes
  * the `navigate_tree` whose summary it stops.
@@ -514,7 +518,7 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
- * `bash`, `predict_word`, `prompt` and `steer_subagent` are dispatched in the
+ * `bash`, `predict_word`, `prompt`, `steer_subagent`, and `handoff` are dispatched in the
  * background so the caller can keep reading subsequent frames while one is
  * still settling: a `bash` command can run for a long time, and a `prompt`
  * command's response is held until the message is admitted, which can span
@@ -562,7 +566,8 @@ export function dispatchRpcInputFrame(parsed: unknown, deps: RpcInputFrameDeps):
 		command.type === "dictation_start" ||
 		command.type === "follow_up" ||
 		command.type === "navigate_tree" ||
-		command.type === "steer_subagent"
+		command.type === "steer_subagent" ||
+		command.type === "handoff"
 	) {
 		const task = (async () => {
 			try {
@@ -651,7 +656,7 @@ export class RpcUserInputGate {
 	}
 }
 
-/** Starts prompts, steers, follow-ups and `steer_subagent` after earlier ordinary commands, without
+/** Starts prompts, steers, follow-ups, `steer_subagent` and `handoff` after earlier ordinary commands, without
  * awaiting admission. Control frames, `bash` and `predict_word` dispatch immediately (see
  * dispatchRpcInputFrame). `acceptInput` runs synchronously in {@link dispatch}, before the
  * handler is queued, so an abort can invalidate a frame that has not started yet. */
@@ -1173,6 +1178,10 @@ export function requestRpcSelect(
 			title,
 			options: labels,
 			...(optionDetails ? { optionDetails } : {}),
+			initialIndex: dialogOptions?.initialIndex,
+			selectionMarker: dialogOptions?.selectionMarker,
+			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
+			markableCount: dialogOptions?.markableCount,
 			timeout: dialogOptions?.timeout,
 		},
 		response => parseValueDialogResponse(response, dialogOptions),
@@ -1315,6 +1324,109 @@ export async function requestRpcAskDialog(
 	return timedOut ? timedOutAskDialogResult(questions) : result;
 }
 
+/** Sends one parsed form; hidden input values always come from the server's form. */
+export async function requestRpcFormDialog(
+	pendingRequests: Map<string, PendingExtensionRequest>,
+	output: RpcOutput,
+	form: HtmlForm,
+	dialogOptions?: ExtensionUIDialogOptions,
+): Promise<ExtensionFormDialogResult | undefined> {
+	if (dialogOptions?.signal?.aborted) return undefined;
+	const hidden = form.hidden.map(([name, value]) => ({ name, value }));
+	const hiddenData = Object.fromEntries(form.hidden);
+	let timedOut = false;
+	const onTimeout = () => {
+		timedOut = true;
+		dialogOptions?.onTimeout?.();
+	};
+	const request = {
+		method: "form",
+		sections: form.sections,
+		hidden,
+		timeout: dialogOptions?.timeout,
+		acceptImages: dialogOptions?.acceptImages,
+	} satisfies Omit<Extract<RpcExtensionUIRequest, { method: "form" }>, "type" | "id">;
+	const result = await requestRpcDialog<ExtensionFormDialogResult | undefined>(
+		pendingRequests,
+		output,
+		{ ...dialogOptions, onTimeout },
+		undefined,
+		request,
+		response => {
+			if ("cancelled" in response && response.cancelled) {
+				if (response.timedOut === true) onTimeout();
+				return undefined;
+			}
+			if (!("data" in response) || !isRecord(response.data) || Array.isArray(response.data)) {
+				throw new Error("Form dialog response must carry data keyed by field name");
+			}
+			for (const value of Object.values<unknown>(response.data)) {
+				if (!isFormValue(value))
+					throw new Error("Form dialog values must be strings, finite numbers, or string arrays");
+			}
+			const notes = parseFormNotes(response.notes, dialogOptions?.acceptImages === true);
+			if (response.timedOut === true) onTimeout();
+			return {
+				data: { ...response.data, ...hiddenData },
+				...(notes ? { notes } : {}),
+				...(response.timedOut === true ? { timedOut: true } : {}),
+			};
+		},
+	);
+	return result ?? (timedOut ? { data: { ...defaultFormData(form), ...hiddenData }, timedOut: true } : undefined);
+}
+
+function isFormValue(value: unknown): value is HtmlFormValue {
+	return (
+		typeof value === "string" ||
+		(typeof value === "number" && Number.isFinite(value)) ||
+		(Array.isArray(value) && value.every(item => typeof item === "string"))
+	);
+}
+
+function parseFormNotes(value: unknown, acceptImages: boolean): ExtensionFormDialogResult["notes"] {
+	if (value === undefined) return undefined;
+	if (!Array.isArray(value)) throw new Error("Form dialog notes must be an array");
+	const notes: NonNullable<ExtensionFormDialogResult["notes"]> = [];
+	for (const note of value as unknown[]) {
+		if (!isRecord(note)) throw new Error("Form dialog option notes must be objects");
+		const { name, question, option, value: selectedValue, text, images } = note;
+		if (
+			typeof name !== "string" ||
+			typeof question !== "string" ||
+			typeof option !== "string" ||
+			typeof selectedValue !== "string" ||
+			typeof text !== "string"
+		) {
+			throw new Error("Form dialog option note fields must be strings");
+		}
+		const parsedImages: ImageContent[] = [];
+		if (acceptImages && images !== undefined) {
+			if (!Array.isArray(images)) throw new Error("Form dialog note images must be an array");
+			for (const image of images as unknown[]) {
+				if (
+					!isRecord(image) ||
+					image.type !== "image" ||
+					typeof image.data !== "string" ||
+					typeof image.mimeType !== "string"
+				) {
+					throw new Error("Form dialog note images must carry inline image data and MIME type");
+				}
+				parsedImages.push({ type: "image", data: image.data, mimeType: image.mimeType });
+			}
+		}
+		notes.push({
+			name,
+			question,
+			option,
+			value: selectedValue,
+			text,
+			...(parsedImages.length ? { images: parsedImages } : {}),
+		});
+	}
+	return notes.length ? notes : undefined;
+}
+
 export function requestRpcEditor(
 	pendingRequests: Map<string, PendingExtensionRequest>,
 	output: RpcOutput,
@@ -1409,17 +1521,17 @@ export function requestRpcDialog<T>(
 			targetId: id,
 		} as RpcExtensionUIRequest);
 	const onAbort = () => {
-		cancelHostDialog();
 		cleanup();
+		cancelHostDialog();
 		resolve(defaultValue);
 	};
 	opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
 	if (opts?.timeout !== undefined) {
 		timeoutId = setTimeout(() => {
-			opts.onTimeout?.();
-			cancelHostDialog();
 			cleanup();
+			cancelHostDialog();
+			opts.onTimeout?.();
 			resolve(defaultValue);
 		}, opts.timeout);
 	}
@@ -1433,7 +1545,10 @@ export function requestRpcDialog<T>(
 				reject(err);
 			}
 		},
-		reject,
+		reject: error => {
+			cleanup();
+			reject(error);
+		},
 	});
 	output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
 	return promise;
@@ -1550,8 +1665,10 @@ export interface RpcCommandHandlerContext {
 	toolApprovalBridge: RpcToolApprovalBridge;
 	pendingExtensionRequests: Map<string, PendingExtensionRequest>;
 	createUiContext: (pending: Map<string, PendingExtensionRequest>, output: RpcOutput) => ExtensionUIContext;
-	/** RPC stdio ask-dialog negotiation; native pane UI has no protocol fallback to toggle. */
+	/** Enables typed Ask for this RPC peer, without changing other UI peers. */
 	setAskDialogEnabled?: (enabled: boolean) => void;
+	/** Enables typed Form for this RPC peer, independently of Ask. */
+	setFormDialogEnabled?: (enabled: boolean) => void;
 	inputGate?: RpcUserInputGate;
 	isShutdownRequested?: () => boolean;
 	/** Goal mode over RPC; absent on transports without goal support (control sockets). */
@@ -1586,7 +1703,6 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 		reloadPluginState,
 		getAvailableCommands,
 		onPromptError,
-		origin,
 		extensionUserMessageTracker,
 		trackBackground,
 		subagentRegistry,
@@ -1644,6 +1760,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
+			const origin = ctx.origin;
 			const isCurrent = () =>
 				inputGate.isCurrent(command) && !ctx.isShutdownRequested?.() && session.sessionId === sessionId;
 			if (!isCurrent()) return { kind: "cancelled" };
@@ -1691,35 +1808,37 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
-				const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-					session,
-					sessionManager: session.sessionManager,
-					settings: session.settings,
-					cwd: session.sessionManager.getCwd(),
-					output: text => output({ type: "command_output", text }),
-					refreshCommands: emitAvailableCommandsUpdate,
-					reloadPlugins: reloadPluginState,
-					mcpManager: ctx.mcpManager,
-					reconnectMcpServer: ctx.mcpManager
-						? async (name, selected) => {
-								const manager = ctx.mcpManager!;
-								const state = await reconnectMcpManagerServer(manager, name, selected);
-								if (state) await session.refreshMCPTools(manager.getTools());
-								return state;
-							}
-						: undefined,
-					signal: builtinAbort.signal,
-					runCommandInBackground: task => {
-						backgroundedBuiltin = true;
-						trackBackground(() => task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-					},
-					notifyTitleChanged: async () => {
-						output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
-					},
-					notifyConfigChanged: async () => {
-						output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
-					},
-				});
+				const builtinResult = await runAsControlCommand(controlActorForOrigin(origin), () =>
+					executeAcpBuiltinSlashCommand(text, {
+						session,
+						sessionManager: session.sessionManager,
+						settings: session.settings,
+						cwd: session.sessionManager.getCwd(),
+						output: text => output({ type: "command_output", text }),
+						refreshCommands: emitAvailableCommandsUpdate,
+						reloadPlugins: reloadPluginState,
+						mcpManager: ctx.mcpManager,
+						reconnectMcpServer: ctx.mcpManager
+							? async (name, selected) => {
+									const manager = ctx.mcpManager!;
+									const state = await reconnectMcpManagerServer(manager, name, selected);
+									if (state) await session.refreshMCPTools(manager.getTools());
+									return state;
+								}
+							: undefined,
+						signal: builtinAbort.signal,
+						runCommandInBackground: task => {
+							backgroundedBuiltin = true;
+							trackBackground(() => task().finally(() => builtinCommandAborts.delete(builtinAbort)));
+						},
+						notifyTitleChanged: async () => {
+							output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
+						},
+						notifyConfigChanged: async () => {
+							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+						},
+					}),
+				);
 				if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
 				if (!isCurrent()) return { kind: "cancelled" };
 				if (builtinResult !== false) {
@@ -1927,7 +2046,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 					inputGate.commitSessionChange(command);
 					// `branch` leaves a live run streaming to its normal yield; new/switch detach it.
 					if (command.type !== "branch" && command.type !== "fork") promptResults.abortOpen();
-					// The detached run publishes no terminal agent_end to settle on.
+					// The detached run publishes no agent_end to settle on.
 					void settleWatcher.check();
 					await emitAvailableCommandsUpdate();
 					// A session change ends set_mode's plan mode; answer once its restore landed.
@@ -2025,6 +2144,15 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				return success(id, "set_ask_dialog", { enabled });
 			}
 
+			case "set_form_dialog": {
+				if (!ctx.setFormDialogEnabled) {
+					return error(id, "set_form_dialog", "Form-dialog negotiation is unavailable on this transport");
+				}
+				const enabled = command.enabled === true;
+				ctx.setFormDialogEnabled(enabled);
+				return success(id, "set_form_dialog", { enabled });
+			}
+
 			case "set_chat_mode": {
 				const outcome = await setRpcChatMode(session, command);
 				if (!outcome.ok) return error(id, "set_chat_mode", outcome.message, outcome.code);
@@ -2050,6 +2178,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				}
 				const items = await getBuiltinCommandCompletions(command.command.replace(/^\//, ""), command.prefix, {
 					settings: session.settings,
+					session,
 				});
 				return success(id, command.type, { items });
 			}
@@ -2345,6 +2474,7 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				return failure ? error(id, command.type, failure) : success(id, command.type);
 			}
 
+			case "set_subagent_priority_tier":
 			case "set_subagent_fast": {
 				if (!subagentRegistry) {
 					return error(id, command.type, "Subagent event bus is unavailable");
@@ -2352,11 +2482,23 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				if (typeof command.subagentId !== "string" || command.subagentId.length === 0) {
 					return error(id, command.type, "`subagentId` must be a non-empty string.");
 				}
-				if (typeof command.enabled !== "boolean") {
-					return error(id, command.type, "`enabled` must be a boolean.");
+				if (command.type === "set_subagent_fast") {
+					if (typeof command.enabled !== "boolean") {
+						return error(id, command.type, "`enabled` must be a boolean.");
+					}
+				} else if (command.tier !== "fast" && command.tier !== "ultra" && command.tier !== "off") {
+					return error(id, command.type, "`tier` must be fast, ultra, or off.");
 				}
 				const owned = resolveOwnedLiveSubagent(subagentRegistry, command.subagentId);
 				if (!owned) return error(id, command.type, `Subagent not running: ${command.subagentId}`);
+				if (command.type === "set_subagent_priority_tier") {
+					try {
+						await runSubagentFastCommand(owned.session, command.tier === "fast" ? "on" : command.tier);
+					} catch (err) {
+						return error(id, command.type, err instanceof Error ? err.message : String(err));
+					}
+					return success(id, command.type);
+				}
 				if (!(await setSubagentFast(owned.session, command.enabled))) {
 					return error(id, command.type, "Fast mode is unavailable for the subagent's current model.");
 				}
@@ -2743,15 +2885,10 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 			}
 
 			case "handoff": {
-				// Resetting the agent mid-stream lets the live turn keep emitting into a
-				// session that handoff has already torn down. Refuse while a prompt is in
-				// flight (mirrors the TUI /handoff guard).
-				if (session.isStreaming) {
-					return error(id, "handoff", "Cannot hand off while a response is in progress");
-				}
-				const result = await session.handoff(command.customInstructions);
+				// Handoff is a compaction mode: steering and `abort` stay free while it prepares.
+				await session.compact(command.customInstructions, { mode: "handoff" });
 				await planMode.settled();
-				return success(id, "handoff", result ? { savedPath: result.savedPath } : null);
+				return success(id, "handoff", {});
 			}
 
 			// =================================================================
@@ -2997,6 +3134,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		readonly supportsEditor = true;
 		/** Set by `set_ask_dialog`; hosts that never opt in keep the select/editor ask fallback. */
 		askDialogEnabled = false;
+		formDialogEnabled = false;
 
 		constructor(
 			private pendingRequests: Map<string, PendingExtensionRequest>,
@@ -3007,6 +3145,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!this.askDialogEnabled) return undefined;
 			return (questions, dialogOptions) =>
 				requestRpcAskDialog(this.pendingRequests, this.output, questions, dialogOptions);
+		}
+
+		get formDialog(): ExtensionUIContext["formDialog"] {
+			if (!this.formDialogEnabled) return undefined;
+			return (html, dialogOptions) =>
+				requestRpcFormDialog(this.pendingRequests, this.output, parseHtmlForm(html), dialogOptions);
 		}
 
 		select(
@@ -3189,6 +3333,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		rpcUiContext.askDialogEnabled = command.enabled === true;
 		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
 	};
+	const setFormDialog = (command: RpcCommand & { type: "set_form_dialog" }): RpcResponse => {
+		rpcUiContext.formDialogEnabled = command.enabled === true;
+		return success(command.id, "set_form_dialog", { enabled: rpcUiContext.formDialogEnabled });
+	};
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
 		output(error(id, command, promptError.message));
 
@@ -3229,6 +3377,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		parsed => {
 			if (isRecord(parsed) && parsed.type === "set_ask_dialog")
 				output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
+			else if (isRecord(parsed) && parsed.type === "set_form_dialog")
+				output(setFormDialog(parsed as RpcCommand & { type: "set_form_dialog" }));
 			else inputDispatcher.dispatch(parsed);
 		},
 		message => output(error(undefined, "parse", message)),
@@ -3432,6 +3582,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		setAskDialogEnabled: enabled => {
 			rpcUiContext.askDialogEnabled = enabled;
 		},
+		setFormDialogEnabled: enabled => {
+			rpcUiContext.formDialogEnabled = enabled;
+		},
 		goalController,
 		goalTurnScheduled,
 		btw,
@@ -3510,6 +3663,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park
 	// the drain: tear it down now that the client is gone.
 	abortBuiltinCommands("RPC client disconnected");
+	if (session.isBackgroundCompacting) session.abortCompaction("RPC client disconnected");
 	await shutdownCoordinator.drain();
 	subagentRegistry?.dispose();
 	// Dispose the main session before exiting so the browser reaper and other

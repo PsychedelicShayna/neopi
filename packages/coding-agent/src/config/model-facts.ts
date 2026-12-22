@@ -450,12 +450,24 @@ function thinkingWithEfforts(
 	};
 }
 
+function providerModelFacts(model: Model<Api>, issues: readonly string[] = []): ModelFactResolution {
+	const provenance: ModelFactResolution["provenance"] = {};
+	for (const field of MODEL_FACT_FIELDS) {
+		if (model.gatewayModelId || hasFact(model, field))
+			provenance[field] = { kind: "provider", provider: model.provider, model: model.id };
+	}
+	return { model, provenance, issues };
+}
+
 function resolveWithContext(
 	target: Model<Api>,
 	context: ResolutionContext,
 	overrides: ModelFactOverrides,
 	options: ModelFactResolveOptions,
 ): ModelFactResolution {
+	// These fields were already resolved by the gateway. Zero price and
+	// unknown limits are not placeholders for the local catalog to replace.
+	if (target.gatewayModelId) return providerModelFacts(target);
 	const provenance: ModelFactResolution["provenance"] = {};
 	const issues: string[] = [];
 	const values: ModelFactValues = {
@@ -587,15 +599,7 @@ export function applyModelFacts(
 	config: ModelFactConfig,
 	options: ModelFactApplyOptions = {},
 ): ModelFactResolution[] {
-	if (!config.enabled)
-		return models.map(model => {
-			const provenance: ModelFactResolution["provenance"] = {};
-			for (const field of MODEL_FACT_FIELDS) {
-				if (hasFact(model, field))
-					provenance[field] = { kind: "provider", provider: model.provider, model: model.id };
-			}
-			return { model, provenance, issues: config.issues ?? [] };
-		});
+	if (!config.enabled) return models.map(model => providerModelFacts(model, config.issues));
 	const targets = [...models];
 	const keys = new Set(models.map(keyOf));
 	for (const key of Object.keys(config.overrides)) {

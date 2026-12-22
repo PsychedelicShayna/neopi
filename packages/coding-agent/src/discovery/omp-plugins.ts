@@ -18,7 +18,7 @@ import { PRODUCT_NAME } from "@oh-my-pi/pi-utils/dirs";
  * @see ../../docs/extension-loading.md
  */
 import * as path from "node:path";
-import { logger, parseFrontmatter, tryParseJson } from "@oh-my-pi/pi-utils";
+import { logger, parseFrontmatterFile, tryParseJson } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { readDirEntries, readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
@@ -217,7 +217,7 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 							return { name: toolName, path: filePath, description, level: root.level, _source: source };
 						}
 						if (name.endsWith(".md")) {
-							const { frontmatter } = parseFrontmatter(content, { source: filePath });
+							const { frontmatter } = parseFrontmatterFile(filePath, content, { source: filePath });
 							const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
 							const description =
 								typeof frontmatter.description === "string" && frontmatter.description.trim()

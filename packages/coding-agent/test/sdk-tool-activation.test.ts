@@ -1360,29 +1360,39 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 
 		try {
+			const stalledActivationEntered = Promise.withResolvers<void>();
 			const originalSetPresentation = session.setActiveToolPresentation.bind(session);
-			vi.spyOn(session, "setActiveToolPresentation")
-				.mockImplementationOnce((_toolNames, _mountedToolNames, _forcePromptRefresh, signal) =>
-					untilAborted(signal, Promise.withResolvers<void>().promise),
-				)
-				.mockImplementation(originalSetPresentation);
+			vi.spyOn(session, "setActiveToolPresentation").mockImplementation(
+				(toolNames, mountedToolNames, forcePromptRefresh, signal) => {
+					if (toolNames.includes("stalled_registration_tool")) {
+						stalledActivationEntered.resolve();
+						return untilAborted(signal, Promise.withResolvers<void>().promise);
+					}
+					return originalSetPresentation(toolNames, mountedToolNames, forcePromptRefresh, signal);
+				},
+			);
 			const runner = session.extensionRunner;
 			if (!runner) throw new Error("expected extension runner");
 			const errors: string[] = [];
 			const unsubscribe = runner.onError(error => {
-				errors.push(error.error);
-				// The 10ms budget exists only to reap the stalled first handler
-				// quickly; handlers run sequentially and the budget is read per
-				// handler, so restoring it here keeps machine load from timing out
-				// the genuine recovery registration too (flaked in full-suite runs).
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+				if (error.extensionPath === "<inline-0>" && error.event === "session_start") errors.push(error.error);
 			});
-			testSetExtensionHandlerTimeoutMs(10);
 
-			await runner.emit({ type: "session_start" });
+			// The timeout budget is captured for the whole emission. Expire only
+			// the stalled activation on a fake clock, then restore real timers
+			// before the next handler starts with the normal budget.
+			vi.useFakeTimers();
+			const emission = runner.emit({ type: "session_start" });
+			try {
+				await stalledActivationEntered.promise;
+				vi.advanceTimersByTime(EXTENSION_HANDLER_TIMEOUT_MS);
+			} finally {
+				vi.useRealTimers();
+			}
+			await emission;
 			unsubscribe();
 
-			expect(errors).toContain("handler timed out after 10ms");
+			expect(errors).toEqual([`handler timed out after ${EXTENSION_HANDLER_TIMEOUT_MS}ms`]);
 			expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
 			expect(session.getToolByName("recovered_registration_tool")?.label).toBe("recovered_registration_tool");
 			expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
@@ -1778,7 +1788,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect(keptWithinRun.content).toEqual([{ type: "text", text: "Result submitted." }]);
 
 			resetYieldTurnState(yieldTool);
-			await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/no text \(thinking only\)/);
+			await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/none were submitted/);
 		} finally {
 			await session.dispose();
 		}
@@ -2617,6 +2627,63 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				expect(result?.isError).toBeFalsy();
 				expect(JSON.stringify(result?.content)).toContain("bank contents");
 				expect(executed).toBe(1);
+			} finally {
+				await session.dispose();
+			}
+		});
+	});
+
+	it.each([
+		// Anthropic tool names cannot carry `://`, so Claude substitutes one
+		// underscore per dropped character, or fewer.
+		["xd_probe_only", "probe_only"],
+		["xd__probe", "probe"],
+		["xd___probe", "probe"],
+		// A device whose real name starts with `xd_` keeps its exact dispatch
+		// instead of being read as the alias of `probe`.
+		["xd_probe", "xd_probe"],
+	])("dispatches a %s call to the mounted %s device", async (callName, device) => {
+		const tempDir = makeTempDir();
+		const executed: string[] = [];
+		const devices: ExtensionFactory = pi => {
+			for (const name of ["probe", "probe_only", "xd_probe"]) {
+				pi.registerTool({
+					name,
+					label: name,
+					description: `Device ${name}`,
+					parameters: type({}),
+					async execute() {
+						executed.push(name);
+						return { content: [{ type: "text", text: name }] };
+					},
+				});
+			}
+		};
+
+		await withProviderAuth(["openai"], async () => {
+			const { session } = await createAgentSession({ ...baseOptions(tempDir), extensions: [devices] });
+			try {
+				expect(session.getMountedXdevToolNames()).toEqual(
+					expect.arrayContaining(["probe", "probe_only", "xd_probe"]),
+				);
+
+				const toolCallId = "xd-underscore-spelling-1";
+				const mock = createMockModel({
+					responses: [
+						{ content: [{ type: "toolCall", id: toolCallId, name: callName, arguments: {} }] },
+						{ content: [{ type: "text", text: "done" }] },
+					],
+				});
+				vi.spyOn(session.agent, "streamFn").mockImplementation(mock.stream);
+
+				await session.prompt("hi");
+
+				const result = session.messages.find(
+					(message): message is ToolResultMessage =>
+						message.role === "toolResult" && message.toolCallId === toolCallId,
+				);
+				expect(result?.isError).toBeFalsy();
+				expect(executed).toEqual([device]);
 			} finally {
 				await session.dispose();
 			}

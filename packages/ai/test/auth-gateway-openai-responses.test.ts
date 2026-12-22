@@ -116,8 +116,7 @@ describe("openai-responses parseRequest", () => {
 			temperature: 0.1,
 			top_p: 0.9,
 			reasoning: { effort: "high", summary: "detailed" },
-			store: true,
-			previous_response_id: "resp_prev",
+			store: false,
 			stream: true,
 		});
 
@@ -179,8 +178,6 @@ describe("openai-responses parseRequest", () => {
 		// `reasoning.summary: "detailed"` is treated as the default visible-summary
 		// case (only "none" toggles hideThinkingSummary).
 		expect(parsed.options.hideThinkingSummary).toBeUndefined();
-		// `store` and `previous_response_id` are accepted by the schema but not
-		// plumbed through pi-ai — they no longer leak into options.extra.
 		expect(parsed.options.extra).toBeUndefined();
 	});
 

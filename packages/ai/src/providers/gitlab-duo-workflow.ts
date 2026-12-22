@@ -1,3 +1,4 @@
+import { providerSendScope } from "../utils/request-receipt";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -1041,7 +1042,7 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl: FetchImpl = (input, init) => providerSendScope.exit(() => (options.fetch ?? fetch)(input, init));
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
 		baseUrl,
@@ -1918,6 +1919,8 @@ export function runGitLabDuoWorkflowSocket(
 	replayMessages?: readonly unknown[],
 ): Promise<GitLabDuoWorkflowSocketResult> {
 	const { promise, resolve, reject } = Promise.withResolvers<GitLabDuoWorkflowSocketResult>();
+	const receipt = providerSendScope.getStore();
+	if (receipt) receipt.opaqueWireAuth = true;
 	let settled = false;
 	let idleTimer: NodeJS.Timeout | undefined;
 	const clearIdleTimer = (): void => {
@@ -2088,6 +2091,7 @@ export function runGitLabDuoWorkflowSocket(
 		const responses = Array.isArray(resumeResponse) ? resumeResponse : [resumeResponse];
 		for (const response of responses) {
 			ws.send(JSON.stringify(response));
+			if (receipt) receipt.sent = true;
 		}
 	} else {
 		ws.onopen = () => {
@@ -2101,6 +2105,7 @@ export function runGitLabDuoWorkflowSocket(
 				preapprovedTools: startPayload.preapproved_tools.length,
 			});
 			ws.send(JSON.stringify({ startRequest: startPayload }));
+			if (receipt) receipt.sent = true;
 		};
 	}
 	resetIdleTimer();

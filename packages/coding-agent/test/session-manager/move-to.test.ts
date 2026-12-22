@@ -3,13 +3,18 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { artifactsDirectoryFor } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry, isStrandedWriter } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { stripOuterDoubleQuotes } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getConfigRootDir, setAgentDir, spillFileName } from "@oh-my-pi/pi-utils";
 
 // -- helpers ----------------------------------------------------------------
 
@@ -19,6 +24,11 @@ function getHeader(entries: unknown[]): SessionHeader | undefined {
 	return entries.find(
 		(e): e is SessionHeader => typeof e === "object" && e !== null && "type" in e && (e as any).type === "session",
 	) as SessionHeader | undefined;
+}
+
+/** Where spill `id` lives under a session's artifacts dir: its `local://` root. */
+function spillPath(artifactsDir: string, id: string): string {
+	return path.join(artifactsDir, "local", spillFileName(id));
 }
 
 function hasAssistantEntry(entries: unknown[]): boolean {
@@ -114,8 +124,8 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile()!;
 		const oldArtifacts = oldFile.slice(0, -6);
 		await fsp.mkdir(path.join(oldArtifacts, "child"), { recursive: true });
-		await Bun.write(path.join(oldArtifacts, "1.bash.log"), "saved output");
-		await Bun.write(path.join(oldArtifacts, "child", "2.bash.log"), "nested output");
+		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
+		await Bun.write(path.join(oldArtifacts, "child", "2.md"), "nested output");
 		const rename = fs.promises.rename.bind(fs.promises);
 		const link = fs.promises.link.bind(fs.promises);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
@@ -140,8 +150,8 @@ describe("SessionManager.moveTo", () => {
 		expect(fs.existsSync(oldFile)).toBe(false);
 		expect(fs.existsSync(oldArtifacts)).toBe(false);
 		expect(getHeader(await loadEntriesFromFile(newFile))?.cwd).toBe(cwdB);
-		expect(await Bun.file(path.join(newFile.slice(0, -6), "1.bash.log")).text()).toBe("saved output");
-		expect(await Bun.file(path.join(newFile.slice(0, -6), "child", "2.bash.log")).text()).toBe("nested output");
+		expect(await Bun.file(spillPath(newFile.slice(0, -6), "1")).text()).toBe("saved output");
+		expect(await Bun.file(path.join(newFile.slice(0, -6), "child", "2.md")).text()).toBe("nested output");
 		await session.close();
 	});
 
@@ -213,7 +223,7 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile()!;
 		const oldArtifacts = oldFile.slice(0, -6);
 		await fsp.mkdir(oldArtifacts);
-		await Bun.write(path.join(oldArtifacts, "1.bash.log"), "saved output");
+		await Bun.write(spillPath(oldArtifacts, "1"), "saved output");
 		const destinationDir = path.join(testAgentDir, "destination");
 		const destinationFile = path.join(destinationDir, path.basename(oldFile));
 		const rename = fs.promises.rename.bind(fs.promises);
@@ -233,7 +243,7 @@ describe("SessionManager.moveTo", () => {
 		}
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
-		expect(await Bun.file(path.join(oldArtifacts, "1.bash.log")).text()).toBe("saved output");
+		expect(await Bun.file(spillPath(oldArtifacts, "1")).text()).toBe("saved output");
 		expect(await fsp.readdir(destinationDir)).toEqual([]);
 		await session.close();
 	});
@@ -425,7 +435,7 @@ describe("SessionManager.moveTo", () => {
 	it("moves artifact dir independently when session file does not exist", async () => {
 		const session = SessionManager.create(cwdA);
 		// Allocate an artifact — creates dir via ArtifactManager
-		const { path: artifactPath } = await session.allocateArtifactPath("bash");
+		const { path: artifactPath } = await session.allocateArtifactPath();
 		if (!artifactPath) throw new Error("Expected artifact path");
 
 		const oldArtifactDir = path.dirname(artifactPath);
@@ -444,6 +454,28 @@ describe("SessionManager.moveTo", () => {
 		const newFile = session.getSessionFile()!;
 		const newArtifactDir = newFile.slice(0, -6); // strip .jsonl
 		expect(fs.existsSync(newArtifactDir)).toBe(true);
+	});
+
+	it("keeps spills readable after a move and allocates new ids past them", async () => {
+		// Spills live at the session's `local://` root (`<session>/local/<N>.log`);
+		// a move carries them along, and the next spill must not reuse an id a
+		// moved file already holds.
+		const session = SessionManager.create(cwdA);
+		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.flush();
+		const firstId = (await session.saveArtifact("first spill"))!;
+		const secondId = (await session.saveArtifact("second spill"))!;
+
+		await session.moveTo(cwdB);
+
+		const movedDir = session.getSessionFile()!.slice(0, -6);
+		expect(await session.getArtifactPath(firstId)).toBe(spillPath(movedDir, firstId));
+		expect(await fsp.readFile(spillPath(movedDir, secondId), "utf8")).toBe("second spill");
+		const thirdId = (await session.saveArtifact("third spill"))!;
+		expect([firstId, secondId]).not.toContain(thirdId);
+		expect(await fsp.readFile(spillPath(movedDir, firstId), "utf8")).toBe("first spill");
+		expect(await fsp.readFile(spillPath(movedDir, thirdId), "utf8")).toBe("third spill");
 	});
 	it("does not orphan appends that race the session file rename", async () => {
 		const session = SessionManager.create(cwdA);
@@ -571,6 +603,562 @@ describe("SessionManager.moveTo", () => {
 		const entries = await loadEntriesFromFile(movedFile);
 		expect(entries.some(entry => entry.type === "title_change" && entry.title === "during move")).toBe(true);
 	});
+
+	it.each([
+		["already published at the source", false],
+		["publishing but not yet visible", true],
+	] as const)("keeps a live child's post-rename title when %s at rebind", async (_state, pendingAtRebind) => {
+		const parent = SessionManager.create(cwdA);
+		await parent.ensureOnDisk();
+		const oldArtifacts = parent.getArtifactsDir()!;
+		const childStorage = new FileSessionStorage();
+		const child = SessionManager.create(cwdA, oldArtifacts, childStorage);
+		await child.ensureOnDisk();
+		const oldChildFile = child.getSessionFile()!;
+
+		const atRebind = Promise.withResolvers<void>();
+		const registry = new AgentRegistry();
+		parent.setAgentRegistry(registry);
+		registry.register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			sessionFile: oldChildFile,
+			session: {
+				sessionManager: { getSessionFile: () => child.getSessionFile() },
+				relocateTranscript(source: string, destination: string, oldRoot?: string) {
+					atRebind.resolve();
+					return child.relocateTranscript(source, destination, oldRoot);
+				},
+			} as AgentSessionHandle,
+		});
+
+		const directoryMoved = Promise.withResolvers<void>();
+		const finishMove = Promise.withResolvers<void>();
+		const rename = fs.promises.rename.bind(fs.promises);
+		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+			await rename(source, target);
+			if (source !== oldArtifacts) return;
+			directoryMoved.resolve();
+			await finishMove.promise;
+		});
+		const publishEntered = Promise.withResolvers<void>();
+		const finishPublish = Promise.withResolvers<void>();
+		const write = childStorage.writeTextAtomic.bind(childStorage);
+		let held = false;
+		const writeSpy = spyOn(childStorage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+			if (pendingAtRebind && file === oldChildFile && !held) {
+				held = true;
+				publishEntered.resolve();
+				await finishPublish.promise;
+			}
+			await write(file, body, options);
+		});
+
+		const move = parent.moveTo(cwdB);
+		let title: Promise<boolean> | undefined;
+		try {
+			await directoryMoved.promise;
+			title = child.setSessionName("during move", "user");
+			if (pendingAtRebind) {
+				await publishEntered.promise;
+				finishMove.resolve();
+				await atRebind.promise;
+				// A publisher has entered storage but has not created the source.
+				// Give handoff its turn; absence alone cannot license repointing.
+				await setImmediate();
+				expect(fs.existsSync(oldChildFile)).toBe(false);
+				expect(child.getSessionFile()).toBe(oldChildFile);
+				finishPublish.resolve();
+			} else {
+				await title;
+				expect(await Bun.file(oldChildFile).text()).toContain("during move");
+				finishMove.resolve();
+			}
+
+			await move;
+			const movedChildFile = path.join(parent.getArtifactsDir()!, path.basename(oldChildFile));
+			expect(child.getSessionFile()).toBe(movedChildFile);
+			const entries = await loadEntriesFromFile(movedChildFile);
+			expect(entries.some(entry => entry.type === "title_change" && entry.title === "during move")).toBe(true);
+			expect(fs.existsSync(oldChildFile)).toBe(false);
+			await title;
+		} finally {
+			finishMove.resolve();
+			finishPublish.resolve();
+			await Promise.allSettled([move, title]);
+			renameSpy.mockRestore();
+			writeSpy.mockRestore();
+			await Promise.allSettled([parent.close(), child.close()]);
+		}
+	});
+
+	it("#1052 forgets vacated paths after the last delayed capture releases", async () => {
+		const registry = new AgentRegistry();
+		const manager = SessionManager.create(cwdA);
+		manager.setAgentRegistry(registry);
+		await manager.ensureOnDisk();
+		const source = manager.getSessionFile()!;
+		expect(artifactsDirectoryFor(source)).toBe(manager.getArtifactsDir()!);
+		const capture = registry.watchTranscriptTarget(source);
+		try {
+			await manager.moveTo(cwdB);
+			const middle = manager.getSessionFile()!;
+			await manager.moveTo(cwdA, path.join(cwdA, "third"));
+			expect(capture.getFile()).toBe(manager.getSessionFile()!);
+			expect(registry.resolveSubagentParent("Parent", middle)).toBe(middle);
+			capture.release();
+			const fresh = await registry.reserveSubagentTranscript("Parent", source);
+			try {
+				expect(fresh.parentFile).toBe(source);
+			} finally {
+				fresh.release();
+			}
+		} finally {
+			capture.release();
+			await manager.close();
+		}
+	});
+
+	it("rebuilds a missing journal in its surviving directory after a hot append", async () => {
+		const manager = SessionManager.create(cwdA);
+		try {
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			manager.appendMessage({ role: "user", content: "before unlink", timestamp: 1 });
+			await manager.flush();
+			fs.unlinkSync(file);
+			manager.appendMessage({ role: "user", content: "after unlink", timestamp: 2 });
+			await manager.flush();
+			expect(manager.getSessionFile()).toBe(file);
+			const entries = await loadEntriesFromFile(file);
+			expect(getHeader(entries)?.id).toBe(manager.getSessionId());
+			const messages = entries.flatMap(entry =>
+				entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+			);
+			expect(messages).toEqual(["before unlink", "after unlink"]);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it.each(["new", "resume"] as const)(
+		"persists fresh entries after a late append to a dropped session (%s)",
+		async transition => {
+			const manager = SessionManager.create(cwdA);
+			try {
+				await manager.ensureOnDisk();
+				const removed = manager.getSessionFile()!;
+				await manager.dropSession(removed);
+				manager.appendMessage({ role: "user", content: "late discarded row", timestamp: 1 });
+				if (transition === "new") await manager.newSession();
+				else {
+					const other = SessionManager.create(cwdA);
+					await other.ensureOnDisk();
+					await other.close();
+					await manager.setSessionFile(other.getSessionFile()!, undefined, true);
+				}
+				const fresh = manager.getSessionFile()!;
+				manager.appendMessage(makeAssistantMessage());
+				await manager.flush();
+				expect(fs.existsSync(removed)).toBe(false);
+				expect(fresh).not.toBe(removed);
+				expect(hasAssistantEntry(manager.getEntries())).toBe(true);
+				const entries = await loadEntriesFromFile(fresh);
+				expect(getHeader(entries)?.id).toBe(manager.getSessionId());
+				expect(hasAssistantEntry(entries)).toBe(true);
+				expect(await Bun.file(fresh).text()).not.toContain("late discarded row");
+			} finally {
+				await manager.close();
+			}
+		},
+	);
+
+	it("#1067 keeps a dropped session deleted when a failed switch away rolls back", async () => {
+		const manager = SessionManager.create(cwdA);
+		const other = SessionManager.create(cwdA);
+		try {
+			await other.ensureOnDisk();
+			await other.close();
+			await manager.ensureOnDisk();
+			const removed = manager.getSessionFile()!;
+			await manager.dropSession(removed);
+			const beforeSwitch = manager.captureState();
+			await manager.setSessionFile(other.getSessionFile()!, undefined, true);
+			manager.restoreState(beforeSwitch);
+			manager.appendMessage({ role: "user", content: "row after rollback", timestamp: 1 });
+			await expect(manager.flush()).rejects.toMatchObject({
+				code: "ENOENT",
+				message: `Session deleted: ${removed}`,
+			});
+			expect(fs.existsSync(path.dirname(removed))).toBe(true);
+			expect(fs.existsSync(removed)).toBe(false);
+		} finally {
+			await manager.close().catch(() => {});
+		}
+	});
+
+	it.each(["hot", "cold"] as const)("#1052 never resurrects a deleted session tree (%s writer)", async state => {
+		const storage = new FileSessionStorage();
+		const parent = SessionManager.create(cwdA, undefined, storage);
+		await parent.ensureOnDisk();
+		const artifacts = parent.getArtifactsDir()!;
+		const manager = SessionManager.create(cwdA, artifacts, storage);
+		try {
+			await manager.ensureOnDisk();
+			if (state === "hot") manager.appendMessage({ role: "user", content: "first row", timestamp: 1 });
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			await parent.close();
+			await storage.deleteSessionWithArtifacts(parent.getSessionFile()!);
+			expect(fs.existsSync(artifacts)).toBe(false);
+			manager.appendMessage({ role: "user", content: "second row", timestamp: 2 });
+			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(manager.setSessionFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+			manager.appendMessage({ role: "user", content: "third row", timestamp: 3 });
+			await expect(manager.flush()).rejects.toMatchObject({ code: "ENOENT" });
+			expect(fs.existsSync(file)).toBe(false);
+			expect(fs.existsSync(artifacts)).toBe(false);
+		} finally {
+			await manager.close().catch(() => undefined);
+			await parent.close();
+		}
+	});
+
+	it.each(["idle", "queued behind a move"] as const)(
+		"#1066 rejects a new session on a child sealed by an unrecoverable relocation refusal (%s)",
+		async timing => {
+			const registry = new AgentRegistry();
+			const child = SessionManager.create(cwdA);
+			child.setAgentRegistry(registry, "Child");
+			try {
+				await child.ensureOnDisk();
+				const source = child.getSessionFile()!;
+				const destination = path.join(cwdB, path.basename(source));
+				fs.mkdirSync(cwdB, { recursive: true });
+				await Bun.write(destination, '{"type":"session","id":"foreign"}\n');
+				fs.unlinkSync(source);
+				let pending: Promise<string | undefined> | undefined;
+				if (timing === "queued behind a move") {
+					const finish = await registry.beginTranscriptMove(source);
+					pending = child.newSession();
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					finish();
+				} else {
+					expect(await child.relocateTranscript(source, destination)).toBe(false);
+					pending = child.newSession();
+				}
+
+				await expect(pending).rejects.toThrow("sealed session manager");
+				expect(child.getSessionFile()).toBe(source);
+				child.appendMessage(makeAssistantMessage());
+				await child.flush().catch(() => {});
+				expect(fs.existsSync(source)).toBe(false);
+				expect(getHeader(await loadEntriesFromFile(destination))?.id).toBe("foreign");
+			} finally {
+				await child.close().catch(() => {});
+			}
+		},
+	);
+
+	const persistentGates = process.platform !== "linux" && process.platform !== "win32";
+
+	it.each(["intact", "foreign", "symlink"] as const)(
+		"#1052 parks an exiting writer at its verified transcript (%s)",
+		async scenario => {
+			const parent = SessionManager.create(cwdA);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const child = SessionManager.create(cwdA, parent.getArtifactsDir()!);
+			await child.ensureOnDisk();
+			const source = child.getSessionFile()!;
+			const target = path.join(cwdB, path.basename(parent.getArtifactsDir()!), path.basename(source));
+			const selection = registry.watchTranscriptTarget(source);
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript() {
+						if (scenario === "foreign") await Bun.write(target, '{"type":"session","id":"foreign"}\n');
+						if (scenario === "symlink") {
+							const outside = path.join(cwdA, "outside.jsonl");
+							await fsp.rename(target, outside);
+							await fsp.symlink(outside, target);
+						}
+						registry.detachSession("Child", ref);
+						registry.setStatus("Child", "parked", ref);
+						throw new Error("worker exited before rebind acknowledgement");
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(ref.status).toBe("parked");
+				expect(ref.session).toBeNull();
+				expect(fs.existsSync(source)).toBe(false);
+				expect(getHeader(await loadEntriesFromFile(target))?.id).toBe(
+					scenario === "foreign" ? "foreign" : child.getSessionId(),
+				);
+				const expected = scenario === "intact" ? target : source;
+				expect(ref.sessionFile).toBe(expected);
+				expect(selection.getFile()).toBe(expected);
+			} finally {
+				selection.release();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
+	it.each(["collision", "unprobeable"] as const)(
+		"#1065 grants a refused child stranded-writer proof only on a probed collision (%s)",
+		async scenario => {
+			const parent = SessionManager.create(cwdA);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const child = SessionManager.create(cwdA, parent.getArtifactsDir()!);
+			await child.ensureOnDisk();
+			const source = child.getSessionFile()!;
+			const target = path.join(cwdB, path.basename(parent.getArtifactsDir()!), path.basename(source));
+			const root = registry.register({
+				id: "Parent",
+				displayName: "Parent",
+				kind: "main",
+				session: { sessionManager: parent } as unknown as AgentSessionHandle,
+			});
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				parentId: "Parent",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript() {
+						// The worker kept writing its source and refused the rebind.
+						fs.mkdirSync(path.dirname(source), { recursive: true });
+						fs.copyFileSync(target, source);
+						await Bun.write(target, '{"type":"session","id":"foreign"}\n');
+						armed = scenario === "unprobeable";
+						return false;
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			let armed = false;
+			const lstat = fs.lstatSync;
+			// Fault only the rebase's collision probe, after the files are placed.
+			const probe = spyOn(fs, "lstatSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+				if (armed && file === target) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+				return lstat(file, options);
+			}) as typeof fs.lstatSync);
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(child.getSessionFile()).toBe(source);
+				expect(ref.sessionFile).toBe(source);
+				// The registry rebase still ran: the owner link follows the parent.
+				expect(ref.ownerSessionFile).toBe(parent.getSessionFile());
+				expect(isStrandedWriter(ref, root)).toBe(scenario === "collision");
+			} finally {
+				probe.mockRestore();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
+	it.each(["placed", "gate", "copied", "copied-hot", "collision", "refused", "rejected"] as const)(
+		"#1052 reconciles an append during the final root rewrite (%s)",
+		async scenario => {
+			const storage = new FileSessionStorage();
+			const parent = SessionManager.create(cwdA, undefined, storage);
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			await parent.ensureOnDisk();
+			const oldRoot = parent.getArtifactsDir()!;
+			const child = SessionManager.create(cwdA, path.join(oldRoot, "nested"));
+			await child.ensureOnDisk(); // No append descriptor: ENOENT republishes the entire journal.
+			child.setAgentRegistry(registry, "Child");
+			if (scenario === "copied-hot") {
+				child.appendMessage({ role: "user", content: "first row", timestamp: 1 });
+				await child.flush();
+			}
+			const source = child.getSessionFile()!;
+			const destination = path.join(cwdB, path.basename(oldRoot));
+			const target = path.join(destination, "nested", path.basename(source));
+			const spill = spillPath(destination, "17");
+			const copied = scenario === "copied" || scenario === "copied-hot";
+			const merge = scenario === "placed" || scenario === "gate" || copied || scenario === "collision";
+			if (merge) await Bun.write(spill, "unrelated destination spill");
+			const foreign = `${JSON.stringify({ type: "session", id: "foreign" })}\n`;
+			if (scenario === "collision") await Bun.write(target, foreign);
+			const sibling = path.join(oldRoot, "nested", "survivor.txt");
+			const gate = path.join(path.dirname(source), `.${path.basename(source)}.lock.os`);
+			let gateHandle: fsp.FileHandle | undefined;
+			const rename = fs.promises.rename.bind(fs.promises);
+			const link = fs.promises.link.bind(fs.promises);
+			const crossDevice = copied
+				? spyOn(fs.promises, "rename").mockImplementation(async (from, to) => {
+						if (from === path.dirname(source))
+							throw Object.assign(new Error("different device"), { code: "EXDEV" });
+						await rename(from, to);
+					})
+				: undefined;
+			const copy = copied
+				? spyOn(fs.promises, "link").mockImplementation(async (from, to) => {
+						if (from === source) throw Object.assign(new Error("different device"), { code: "EXDEV" });
+						await link(from, to);
+					})
+				: undefined;
+			const ref = registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: source,
+				session: {
+					sessionManager: child,
+					async relocateTranscript(from: string, to: string, oldRoot?: string) {
+						if (scenario === "rejected") throw new Error("lost worker");
+						return child.relocateTranscript(from, to, oldRoot);
+					},
+				} as unknown as AgentSessionHandle,
+			});
+			const selection = registry.watchTranscriptTarget(source);
+			const write = storage.writeTextAtomic.bind(storage);
+			let appended = false;
+			const rewrite = spyOn(storage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+				if (!appended && file === `${destination}.jsonl`) {
+					appended = true;
+					expect(await Bun.file(target).exists()).toBe(true);
+					child.appendMessage({ role: "user", content: "late row", timestamp: 2 });
+					await child.flush();
+					expect(await Bun.file(source).text()).toContain("late row");
+					if (copied) await Bun.write(sibling, "concurrent writer");
+					if (scenario === "gate") gateHandle = await fsp.open(gate, "a");
+					if (scenario === "refused") await Bun.write(target, foreign);
+				}
+				await write(file, body, options);
+			});
+			try {
+				await parent.moveTo(cwdB, cwdB);
+				expect(appended).toBe(true);
+				const expected = scenario === "placed" || scenario === "gate" || copied ? target : source;
+				expect((await Bun.file(expected).text()).match(/late row/g)).toHaveLength(1);
+				expect(child.getSessionFile()).toBe(expected);
+				expect(ref.sessionFile).toBe(expected);
+				expect(selection.getFile()).toBe(expected);
+				if (merge) expect(await Bun.file(spill).text()).toBe("unrelated destination spill");
+				if (copied) {
+					expect(await Bun.file(sibling).text()).toBe("concurrent writer");
+					expect(await Bun.file(source).exists()).toBe(false);
+				}
+				if (scenario === "placed" || scenario === "gate") {
+					expect(fs.existsSync(source)).toBe(false);
+					if (gateHandle) expect((await fsp.stat(gate)).ino).toBe((await gateHandle.stat()).ino);
+					else if (persistentGates) expect(fs.existsSync(gate)).toBe(true);
+					else expect(fs.existsSync(oldRoot)).toBe(false);
+					await parent.moveTo(cwdA, path.dirname(oldRoot));
+					expect(child.getSessionFile()).toBe(source);
+					expect(selection.getFile()).toBe(source);
+					expect((await Bun.file(source).text()).match(/late row/g)).toHaveLength(1);
+				}
+				if (scenario === "collision" || scenario === "refused") expect(await Bun.file(target).text()).toBe(foreign);
+			} finally {
+				await gateHandle?.close();
+				crossDevice?.mockRestore();
+				copy?.mockRestore();
+				selection.release();
+				rewrite.mockRestore();
+				await Promise.all([parent.close(), child.close()]);
+			}
+		},
+	);
+
+	it.each(["ensureOnDisk without an append handle", "rewriteEntries closed the append handle"] as const)(
+		"keeps a live child's post-rename append after %s",
+		async state => {
+			const parent = SessionManager.create(cwdA);
+			await parent.ensureOnDisk();
+			const oldArtifacts = parent.getArtifactsDir()!;
+			const childStorage = new FileSessionStorage();
+			const child = SessionManager.create(cwdA, oldArtifacts, childStorage);
+			const openWriter = spyOn(childStorage, "openWriter");
+			await child.ensureOnDisk();
+			expect(openWriter).not.toHaveBeenCalled();
+			if (state === "rewriteEntries closed the append handle") {
+				child.appendMessage({ role: "user", content: "before move", timestamp: 1 });
+				await child.flush();
+				const writer = openWriter.mock.results[0]?.value as SessionStorageWriter | undefined;
+				expect(writer?.isOpen()).toBe(true);
+				await child.rewriteEntries();
+				expect(writer?.isOpen()).toBe(false);
+			}
+			openWriter.mockRestore();
+
+			const oldChildFile = child.getSessionFile()!;
+			const registry = new AgentRegistry();
+			parent.setAgentRegistry(registry);
+			child.setAgentRegistry(registry, "Child");
+			registry.register({
+				id: "Child",
+				displayName: "Child",
+				kind: "sub",
+				sessionFile: oldChildFile,
+				session: {
+					sessionManager: { getSessionFile: () => child.getSessionFile() },
+					relocateTranscript: child.relocateTranscript.bind(child),
+				} as AgentSessionHandle,
+			});
+
+			const directoryMoved = Promise.withResolvers<string>();
+			const finishMove = Promise.withResolvers<void>();
+			const rename = fs.promises.rename.bind(fs.promises);
+			const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+				await rename(source, target);
+				if (source !== oldArtifacts) return;
+				directoryMoved.resolve(target.toString());
+				await finishMove.promise;
+			});
+			const move = parent.moveTo(cwdB);
+			try {
+				const movedArtifacts = await Promise.race([
+					directoryMoved.promise,
+					move.then(() => {
+						throw new Error("Expected a same-device artifacts directory rename");
+					}),
+				]);
+				const movedChildFile = path.join(movedArtifacts, path.basename(oldChildFile));
+				child.appendMessage({ role: "user", content: "during move", timestamp: 2 });
+				await child.flush();
+				finishMove.resolve();
+				await move;
+
+				// No post-move append or flush should be needed to reconcile the split.
+				expect(child.getSessionFile()).toBe(movedChildFile);
+				const entries = await loadEntriesFromFile(movedChildFile);
+				expect(getHeader(entries)?.id).toBe(child.getSessionId());
+				expect(
+					entries.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "user" &&
+							entry.message.content === "during move",
+					),
+				).toBe(true);
+				expect(fs.existsSync(oldChildFile)).toBe(false);
+				if (persistentGates) {
+					expect(fs.existsSync(path.join(oldArtifacts, `.${path.basename(oldChildFile)}.lock.os`))).toBe(true);
+				} else expect(fs.existsSync(oldArtifacts)).toBe(false);
+			} finally {
+				finishMove.resolve();
+				await Promise.allSettled([move]);
+				renameSpy.mockRestore();
+				await Promise.allSettled([parent.close(), child.close()]);
+			}
+		},
+	);
 
 	it("materializes an ensureOnDisk session when moveTo races the queued rewrite", async () => {
 		// A header-only session (ACP session/new, drafts) forces creation via
@@ -745,12 +1333,12 @@ describe("SessionManager.moveTo", () => {
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
 		const homeArtifactsDir = session.getSessionFile()!.slice(0, -6);
-		const firstId = (await session.saveArtifact("first", "bash"))!;
+		const firstId = (await session.saveArtifact("first"))!;
 
 		await session.moveTo(cwdB);
 		const awayArtifactsDir = session.getSessionFile()!.slice(0, -6);
 		expect(fs.existsSync(homeArtifactsDir)).toBe(false);
-		const secondId = (await session.saveArtifact("second", "read"))!;
+		const secondId = (await session.saveArtifact("second"))!;
 		await fsp.mkdir(path.join(awayArtifactsDir, "Sub"));
 		await fsp.writeFile(path.join(awayArtifactsDir, "Sub", "away.md"), "written away");
 
@@ -758,26 +1346,29 @@ describe("SessionManager.moveTo", () => {
 		await fsp.mkdir(path.join(homeArtifactsDir, "Sub"), { recursive: true });
 		await fsp.writeFile(path.join(homeArtifactsDir, "Sub", "home.md"), "written at home");
 		await fsp.writeFile(path.join(homeArtifactsDir, "SubagentA.md"), "stale summary");
+		await fsp.mkdir(path.join(homeArtifactsDir, "local"));
+		await fsp.writeFile(path.join(homeArtifactsDir, "local", "notes.md"), "model notes");
 
 		await session.moveTo(cwdA);
 
 		expect(session.getSessionFile()!.slice(0, -6)).toBe(homeArtifactsDir);
 		expect(fs.existsSync(awayArtifactsDir)).toBe(false);
-		expect(await session.getArtifactPath(firstId)).toBe(path.join(homeArtifactsDir, `${firstId}.bash.log`));
-		expect(await session.getArtifactPath(secondId)).toBe(path.join(homeArtifactsDir, `${secondId}.read.log`));
+		expect(await session.getArtifactPath(firstId)).toBe(spillPath(homeArtifactsDir, firstId));
+		expect(await session.getArtifactPath(secondId)).toBe(spillPath(homeArtifactsDir, secondId));
+		expect(await fsp.readFile(path.join(homeArtifactsDir, "local", "notes.md"), "utf8")).toBe("model notes");
 		expect((await fsp.readdir(path.join(homeArtifactsDir, "Sub"))).sort()).toEqual(["away.md", "home.md"]);
 		expect(await fsp.readFile(path.join(homeArtifactsDir, "SubagentA.md"), "utf8")).toBe("stale summary");
 	});
 
-	it("keeps both copies when a merged artifact name collides", async () => {
-		// Two buckets can each hold `0.bash.log` (ids are seeded per directory),
-		// and `artifact://0` resolves by `0.` prefix, so the merge must neither
+	it("keeps both copies when a merged spill name collides", async () => {
+		// Two buckets can each hold `local/0.log` (ids are seeded per directory),
+		// and `local://0.log` names one file, so the merge must neither
 		// overwrite the destination copy nor stack a renamed duplicate beside
 		// it: the colliding source entry stays where it was. Same for a nested
 		// name that exists on both sides.
 		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
-		await fsp.writeFile(path.join(homeArtifactsDir, `${id}.bash.log`), "written by a stale writer");
+		const id = (await session.saveArtifact("written while away"))!;
+		await Bun.write(spillPath(homeArtifactsDir, id), "written by a stale writer");
 		await fsp.writeFile(path.join(awayArtifactsDir, "unique.md"), "moves fine");
 		for (const dir of [homeArtifactsDir, awayArtifactsDir]) {
 			await fsp.mkdir(path.join(dir, "Sub"));
@@ -786,30 +1377,13 @@ describe("SessionManager.moveTo", () => {
 
 		await session.moveTo(cwdA);
 
-		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.bash.log`));
-		expect(await fsp.readFile(path.join(homeArtifactsDir, `${id}.bash.log`), "utf8")).toBe(
-			"written by a stale writer",
-		);
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([`${id}.bash.log`, "Sub", "unique.md"]);
+		expect(await session.getArtifactPath(id)).toBe(spillPath(homeArtifactsDir, id));
+		expect(await fsp.readFile(spillPath(homeArtifactsDir, id), "utf8")).toBe("written by a stale writer");
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual(["Sub", "local", "unique.md"]);
 		expect(await fsp.readFile(path.join(homeArtifactsDir, "Sub", "same.md"), "utf8")).toBe("home copy");
-		expect((await fsp.readdir(awayArtifactsDir)).sort()).toEqual([`${id}.bash.log`, "Sub"]);
-		expect(await fsp.readFile(path.join(awayArtifactsDir, `${id}.bash.log`), "utf8")).toBe("written while away");
+		expect((await fsp.readdir(awayArtifactsDir)).sort()).toEqual(["Sub", "local"]);
+		expect(await fsp.readFile(spillPath(awayArtifactsDir, id), "utf8")).toBe("written while away");
 		expect(await fsp.readdir(path.join(awayArtifactsDir, "Sub"))).toEqual(["same.md"]);
-	});
-
-	it("treats the same artifact id under a different tool suffix as a collision", async () => {
-		// `artifact://7` is resolved by the `7.` prefix, so `7.bash.log` arriving
-		// beside an existing `7.read.log` would make the lookup depend on readdir
-		// order. The id is the collision key, not the file name.
-		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
-		await fsp.writeFile(path.join(homeArtifactsDir, `${id}.read.log`), "written by a stale writer");
-
-		await session.moveTo(cwdA);
-
-		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.read.log`));
-		expect(await fsp.readdir(homeArtifactsDir)).toEqual([`${id}.read.log`]);
-		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
 	});
 
 	it("finishes the merge and keeps the session at the destination when one entry cannot move", async () => {
@@ -818,7 +1392,7 @@ describe("SessionManager.moveTo", () => {
 		// pointing away from the artifacts that already moved. The entry stays
 		// at the source and the rest of the merge completes.
 		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
+		const id = (await session.saveArtifact("written while away"))!;
 		await fsp.writeFile(path.join(awayArtifactsDir, "stuck.md"), "cannot move");
 		await fsp.writeFile(path.join(homeArtifactsDir, "stale.md"), "already here");
 		// Both the no-replace link and its exclusive-copy fallback refuse this one
@@ -843,28 +1417,29 @@ describe("SessionManager.moveTo", () => {
 		}
 
 		expect(session.getSessionFile()!.slice(0, -6)).toBe(homeArtifactsDir);
-		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.bash.log`));
+		expect(await session.getArtifactPath(id)).toBe(spillPath(homeArtifactsDir, id));
 		expect(await fsp.readFile(path.join(homeArtifactsDir, "stale.md"), "utf8")).toBe("already here");
 		expect(await fsp.readdir(awayArtifactsDir)).toEqual(["stuck.md"]);
 	});
 
-	it("notices an artifact id a writer publishes after the destination was listed", async () => {
-		// The destination is listed before moving; a writer landing `1.read.log`
-		// after that listing does not collide by name with the source's
-		// `1.bash.log`, so both would arrive and `artifact://1` would depend on
-		// readdir order. The occupancy must be re-read before an id-bearing move.
+	it("notices a spill a writer publishes after the destination was listed", async () => {
+		// The destination's `local/` is listed before moving; a writer landing
+		// `local/<id>.log` after that listing must win over the source's copy,
+		// never be replaced by it.
 		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
-		await fsp.writeFile(path.join(homeArtifactsDir, "stale.md"), "already here");
+		const id = (await session.saveArtifact("written while away"))!;
+		const homeLocal = path.join(homeArtifactsDir, "local");
+		await fsp.mkdir(homeLocal);
+		await fsp.writeFile(path.join(homeLocal, "stale.md"), "already here");
 		const readdir = fs.promises.readdir.bind(fs.promises);
 		let published = false;
 		// The relocation only ever lists with `withFileTypes: true`; satisfy the
 		// overload set with that shape.
 		const listing = async (target: fs.PathLike, options: { withFileTypes: true }) => {
 			const entries = await readdir(target, options);
-			if (!published && path.resolve(target.toString()) === homeArtifactsDir) {
+			if (!published && path.resolve(target.toString()) === homeLocal) {
 				published = true;
-				await fsp.writeFile(path.join(homeArtifactsDir, `${id}.read.log`), "published after the listing");
+				await fsp.writeFile(spillPath(homeArtifactsDir, id), "published after the listing");
 			}
 			return entries;
 		};
@@ -875,9 +1450,9 @@ describe("SessionManager.moveTo", () => {
 			readdirSpy.mockRestore();
 		}
 
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([`${id}.read.log`, "stale.md"]);
-		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.read.log`));
-		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
+		expect((await fsp.readdir(homeLocal)).sort()).toEqual([spillFileName(id), "stale.md"]);
+		expect(await fsp.readFile(spillPath(homeArtifactsDir, id), "utf8")).toBe("published after the listing");
+		expect(await fsp.readFile(spillPath(awayArtifactsDir, id), "utf8")).toBe("written while away");
 	});
 
 	it("does not merge through a symlink on either side", async () => {
@@ -886,7 +1461,7 @@ describe("SessionManager.moveTo", () => {
 		// relocation failure, not a merge: the move fails and the session stays
 		// where it was.
 		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
+		const id = (await session.saveArtifact("written while away"))!;
 		const awaySessionFile = session.getSessionFile()!;
 		const elsewhere = path.join(testAgentDir, "elsewhere");
 		await fsp.mkdir(elsewhere);
@@ -898,7 +1473,7 @@ describe("SessionManager.moveTo", () => {
 		await expect(session.moveTo(cwdA)).rejects.toThrow();
 		expect(await fsp.readdir(elsewhere)).toEqual(["unrelated.md"]);
 		expect(session.getSessionFile()).toBe(awaySessionFile);
-		expect(await session.getArtifactPath(id)).toBe(path.join(awayArtifactsDir, `${id}.bash.log`));
+		expect(await session.getArtifactPath(id)).toBe(spillPath(awayArtifactsDir, id));
 
 		// Source is a symlink and the destination is an occupied real directory.
 		await fsp.unlink(homeArtifactsDir);
@@ -917,13 +1492,15 @@ describe("SessionManager.moveTo", () => {
 		// the move itself; once entries have moved it must not throw out of the
 		// merge, or the session file is rolled back away from them.
 		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
-		const id = (await session.saveArtifact("written while away", "bash"))!;
+		const id = (await session.saveArtifact("written while away"))!;
 		await fsp.writeFile(path.join(awayArtifactsDir, "unique.md"), "moves fine");
-		await fsp.writeFile(path.join(homeArtifactsDir, "stale.md"), "already here");
+		const homeLocal = path.join(homeArtifactsDir, "local");
+		await fsp.mkdir(homeLocal);
+		await fsp.writeFile(path.join(homeLocal, "stale.md"), "already here");
 		const readdir = fs.promises.readdir.bind(fs.promises);
 		let homeListings = 0;
 		const listing = async (target: fs.PathLike, options: { withFileTypes: true }) => {
-			if (path.resolve(target.toString()) === homeArtifactsDir && ++homeListings === 2) {
+			if (path.resolve(target.toString()) === homeLocal && ++homeListings === 2) {
 				throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
 			}
 			return readdir(target, options);
@@ -936,8 +1513,9 @@ describe("SessionManager.moveTo", () => {
 		}
 
 		expect(session.getSessionFile()!.slice(0, -6)).toBe(homeArtifactsDir);
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual(["stale.md", "unique.md"]);
-		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual(["local", "unique.md"]);
+		expect(await fsp.readdir(homeLocal)).toEqual(["stale.md"]);
+		expect(await fsp.readdir(path.join(awayArtifactsDir, "local"))).toEqual([spillFileName(id)]);
 	});
 
 	it("keeps the no-replace guarantee when hard links are unavailable", async () => {
@@ -981,7 +1559,7 @@ describe("SessionManager.moveTo", () => {
 
 		const oldFile = session.getSessionFile()!;
 		const oldArtifactsDir = oldFile.slice(0, -6);
-		await session.saveArtifact("keep me", "bash");
+		await session.saveArtifact("keep me");
 
 		const realRename = fs.promises.rename.bind(fs.promises);
 		const renameSpy = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {

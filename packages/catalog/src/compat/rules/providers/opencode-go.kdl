@@ -32,6 +32,12 @@ provider "opencode-go" {
 	// Anthropic Messages: claude-haiku-5-5 warmed under any key (control
 	// 2/2), so no Messages lane opts in.
 	on-api "openai-completions" {
+		// residue: these two V4.1 Flash IDs share the speculative-decoding
+		// deployment that rejects min_p (#759). Other hosts and Go models
+		// have independent sampling contracts.
+		models "deepseek-v4.1-flash" "deepseek-flash" {
+			unsupported-sampling-params "minP"
+		}
 		models "deepseek-v4-pro" "omen-alpha" {
 			shared-prompt-cache #true
 		}
@@ -111,18 +117,6 @@ provider "opencode-go" {
 	}
 	class "kimi" {
 		thinking-mode "effort"
-	}
-	// The Go gateway proxies Muse Spark's Responses lane to Meta but cannot
-	// round-trip encrypted reasoning: the upstream issues `encrypted_content`
-	// bound to the gateway's own caller, so replaying it on a later step 400s
-	// with "reasoning `encrypted_content` was not issued to this caller"
-	// (#11928). Stop requesting it and drop native reasoning items from replay
-	// so multi-step tool-call turns stop failing.
-	class "meta" {
-		family "muse-spark" {
-			include-encrypted-reasoning #false
-			filter-reasoning-history #true
-		}
 	}
 	class "mimo" {
 		family "v2" {

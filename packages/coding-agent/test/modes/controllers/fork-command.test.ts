@@ -55,6 +55,7 @@ function createContext(
 	const session = {
 		isStreaming: options.streaming ?? false,
 		fork: vi.fn(async () => true),
+		abort: vi.fn(async () => undefined),
 		flushToDisk: vi.fn(async () => undefined),
 		sessionFile,
 		sessionId: "parent-session-id",
@@ -67,6 +68,7 @@ function createContext(
 		getHeader: vi.fn(() => undefined),
 		getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 		getSessionFile: vi.fn(() => sessionFile),
+		getSessionId: vi.fn(() => "parent-session-id"),
 		isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
 		flush,
 	};
@@ -189,6 +191,43 @@ describe("/fork terminal placement", () => {
 		]);
 		expect(ctx.showStatus).toHaveBeenCalledTimes(1);
 		expect(session.fork).not.toHaveBeenCalled();
+	});
+
+	it("launches from the focused source without flushing or forking Main", async () => {
+		const workerFile = path.join(tempDirectory, "worker.jsonl");
+		const workerCwd = path.join(tempDirectory, "worktree");
+		await Bun.write(workerFile, '{"type":"session"}\n');
+		const workerFlush = vi.fn(async () => undefined);
+		const target = {
+			isStreaming: false,
+			model: { provider: "worker-provider", id: "worker-model" },
+			configuredThinkingLevel: () => "high",
+			settings: { getAgentDir: () => "/user/agent", getConfigFiles: () => [] },
+			sessionManager: {
+				getSessionFile: () => workerFile,
+				getCwd: () => workerCwd,
+				flush: workerFlush,
+			},
+		} as unknown as InteractiveModeContext["viewSession"];
+		const { controller, launchTerminal, flush, ctx, session } = createContext();
+		Object.defineProperty(ctx, "viewSession", { value: target });
+
+		await controller.handleForkCommand("pane", target);
+
+		expect(workerFlush).toHaveBeenCalledTimes(1);
+		expect(flush).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
+		const request = launchTerminal.mock.calls[0]?.[0];
+		expect(request?.cwd).toBe(workerCwd);
+		const command = request?.command ?? [];
+		expect(command.slice(command.indexOf("--model"))).toEqual([
+			"--model",
+			"worker-provider/worker-model",
+			"--thinking",
+			"high",
+			"--fork",
+			workerFile,
+		]);
 	});
 
 	it("reports a launcher warning instead of claiming a visible placement", async () => {
@@ -458,12 +497,14 @@ describe("/fork inside Tern", () => {
 		expect(ctx.present).toHaveBeenCalledTimes(1);
 	});
 
-	it("refuses the in-place fallback mid-turn when Tern declines the fork", async () => {
+	it("aborts the running turn and forks in place when Tern declines the fork", async () => {
 		const tern = await startTern(() => ({ error: { kind: "not_agent", message: "no session file" } }));
 		const { controller, ctx, session } = createContext({ streaming: true });
 		await controller.handleForkCommand();
 		expect(tern.forks).toHaveLength(1);
-		expect(session.fork).not.toHaveBeenCalled();
-		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(session.abort).toHaveBeenCalledTimes(1);
+		expect(session.fork).toHaveBeenCalledTimes(1);
+		expect(session.abort.mock.invocationCallOrder[0]).toBeLessThan(session.fork.mock.invocationCallOrder[0]);
+		expect(ctx.showWarning).not.toHaveBeenCalled();
 	});
 });

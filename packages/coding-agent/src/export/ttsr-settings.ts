@@ -13,7 +13,8 @@ export const cfgTtsrEnabled = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "TTSR",
-		description: "Interrupt the agent mid-stream when output matches rule patterns (Time-Traveling Stream Rules)",
+		description:
+			"Check streaming output and tool arguments. Matches can interrupt, block calls, or warn. When ttsr.judge allows it, a judge can see eligible output and add cost.",
 	},
 });
 
@@ -27,12 +28,12 @@ export const cfgTtsrJudge = register({
 		group: "Rules (TTSR)",
 		label: "Judged Rules",
 		description:
-			"Ask the judge model role each `question` rule about completed replies, reasoning, and tool calls; a yes injects the rule as a warning",
+			"Question rules send eligible reply text, reasoning, or tool arguments to the judge. Auto requires a native judge; violations warn without interrupting.",
 		options: [
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Judge only when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable only when the judge role first resolves to a usable native backend.",
 			},
 			{ value: "on", label: "On", description: "Always judge, whichever model the judge role resolves to" },
 			{ value: "off", label: "Off", description: "Never judge; question rules stay inactive" },
@@ -49,7 +50,8 @@ export const cfgTtsrContextMode = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "TTSR Context Mode",
-		description: "What to do with partial output when TTSR triggers",
+		description:
+			"Keep the interrupted reply or drop active context from that reply onward before retrying. Does not delete entries from the session log.",
 	},
 });
 
@@ -62,12 +64,22 @@ export const cfgTtsrInterruptMode = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "TTSR Interrupt Mode",
-		description: "When to interrupt mid-stream vs inject warning after completion",
+		description:
+			"Choose the default interruption scope: text and reasoning, tool calls, both, or neither. Individual rules can override it; matches can still add warnings.",
 		options: [
-			{ value: "always", label: "always", description: "Interrupt on prose and tool streams" },
+			{
+				value: "always",
+				label: "always",
+				description: "Interrupt on streaming text, reasoning, or tool arguments by default.",
+			},
 			{ value: "prose-only", label: "prose-only", description: "Interrupt only on reply/thinking matches" },
 			{ value: "tool-only", label: "tool-only", description: "Interrupt only on tool-call argument matches" },
-			{ value: "never", label: "never", description: "Never interrupt; inject warning after completion" },
+			{
+				value: "never",
+				label: "never",
+				description:
+					"Do not interrupt by default. A notice can follow a reply or accompany a tool result; individual rules can override.",
+			},
 		],
 	},
 });
@@ -93,13 +105,14 @@ export const cfgTtsrRepeatGap = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "TTSR Repeat Gap",
-		description: "Messages before a rule can trigger again",
+		description:
+			"For rules that repeat after a gap, count this many model turns after the warning lands before the same rule can fire again.",
 		options: [
-			{ value: "5", label: "5 messages" },
-			{ value: "10", label: "10 messages" },
-			{ value: "15", label: "15 messages" },
-			{ value: "20", label: "20 messages" },
-			{ value: "30", label: "30 messages" },
+			{ value: "5", label: "5 turns" },
+			{ value: "10", label: "10 turns" },
+			{ value: "15", label: "15 turns" },
+			{ value: "20", label: "20 turns" },
+			{ value: "30", label: "30 turns" },
 		],
 	},
 });
@@ -124,7 +137,8 @@ export const cfgTtsrDisabledRules = register({
 		tab: "context",
 		group: "Rules (TTSR)",
 		label: "Disabled Rules",
-		description: "Rule names to ignore entirely (applies to bundled defaults and your own rules)",
+		description:
+			"When rules load, exclude these exact names from checks, permanent instructions and the rulebook, including rule://. Rule files remain on disk.",
 	},
 });
 

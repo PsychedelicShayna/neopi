@@ -3,7 +3,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import "./setup";
 import { configureRecallFeatures } from "@oh-my-pi/pi-mnemopi/config";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import type { EpisodicGraph, RelatedMemory } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
+import { EpisodicGraph, type RelatedMemory } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { transaction } from "../src/db";
 
@@ -529,6 +529,62 @@ describe("proactive memory linking", () => {
 			expect(beam.db.query("SELECT source FROM graph_edges WHERE source = ?").get(second)).toBeNull();
 		} finally {
 			beam.close();
+		}
+	});
+
+	it("reads facts only for live candidates and links across candidate batches", () => {
+		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
+		const beam = new BeamMemory({ sessionId: "proactive-fact-batches", dbPath: ":memory:" });
+		try {
+			const graph = graphOf(beam);
+			beam.importFromDict({
+				working_memory: [
+					{ id: "retired", content: "expired", valid_until: "2000-01-01T00:00:00.000Z" },
+					...Array.from({ length: 1001 }, (_, i) => ({ id: `live-${i}`, content: `record ${i}` })),
+				],
+			});
+			for (const id of ["retired", "live-0", "live-1000", "source"]) {
+				graph.storeFact(
+					{ id: `fact-${id}`, subject: "Ada", predicate: "uses", object: id, timestamp: "", confidence: 1 },
+					id,
+				);
+			}
+			// A read of the retired subject raises "malformed JSON", even if JS later discards it.
+			beam.db.exec(`CREATE TEMP VIEW facts AS
+				SELECT source_msg_id, object,
+					CASE WHEN source_msg_id = 'retired' THEN json(subject) ELSE subject END AS subject
+				FROM main.facts`);
+			const { edges } = graph.ingestMemory("different subject matter", "source", { extractEntities: false });
+			expect(
+				edges
+					.filter(edge => edge.edgeType === "references")
+					.map(edge => edge.target)
+					.sort(),
+			).toEqual(["live-0", "live-1000"]);
+		} finally {
+			beam.close();
+		}
+	});
+
+	it("matches shared entities stored with tab padding or non-ASCII capitals", () => {
+		const graph = new EpisodicGraph({ dbPath: ":memory:" });
+		try {
+			const fact = (id: string, subject: string, object: string) => ({
+				id,
+				subject,
+				predicate: "flies",
+				object,
+				timestamp: "",
+				confidence: 0.9,
+			});
+			graph.ingestMemory("first logbook entry", "m-old", { linkExisting: false, extractEntities: false });
+			graph.storeFact(fact("f-old", "\tÉMILE", "aviation"), "m-old");
+			graph.storeFact(fact("f-new", "émile", "boats"), "m-new");
+			const { edges } = graph.ingestMemory("second unrelated record", "m-new", { extractEntities: false });
+			const references = edges.filter(edge => edge.edgeType === "references" && edge.target === "m-old");
+			expect(references.map(edge => edge.weight)).toEqual([0.5]);
+		} finally {
+			graph.close();
 		}
 	});
 });

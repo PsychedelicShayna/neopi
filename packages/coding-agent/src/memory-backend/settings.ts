@@ -19,15 +19,25 @@ export const cfgMemoryBackend = register({
 		tab: "memory",
 		group: "General",
 		label: "Memory Backend",
-		description: "Off, local summary pipeline, Mnemopi SQLite, Hindsight remote memory, or Sharpshooter",
+		description:
+			"Choose which backend stores and recalls memories across sessions. Off does not delete saved memories or disable Chronicler capture.",
 		options: [
-			{ value: "off", label: "Off", description: "No memory subsystem runs" },
-			{ value: "local", label: "Local", description: "Local rollout summarisation pipeline (memory_summary.md)" },
+			{
+				value: "off",
+				label: "Off",
+				description: "Do not select a memory backend. This does not delete saved memories or disable Chronicler.",
+			},
+			{
+				value: "local",
+				label: "Local",
+				description:
+					"Store summaries locally (memory_summary.md). Summarizing can send session text to a model provider.",
+			},
 			{ value: "hindsight", label: "Hindsight", description: "Vectorize Hindsight remote memory service" },
 			{
 				value: "mnemopi",
 				label: "Mnemopi",
-				description: "Local SQLite recall/retain backend with optional embeddings",
+				description: "Store memories in local SQLite. Embeddings and LLM requests can use remote services.",
 			},
 			{
 				value: "sharpshooter",

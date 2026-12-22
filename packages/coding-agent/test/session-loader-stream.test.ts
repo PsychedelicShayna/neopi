@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -130,7 +130,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const content = [
 			JSON.stringify(HEADER),
 			JSON.stringify(msg("m1", "s1", "first")),
-			`{ this is not valid json ${"x".repeat(256 * 1024)}`,
+			`{ this is not valid json ${"x".repeat(2 * 1024 * 1024)}`,
 			JSON.stringify(msg("m2", "m1", "second")),
 		].join("\n");
 		const file = await writeTemp(content);
@@ -222,13 +222,13 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 	});
 
 	it("matches parseSessionContent on multibyte UTF-8 spanning many stream chunks", async () => {
-		// Fixture larger than Bun's default stream chunk (~64KiB) with multibyte
-		// content (✓ is 3 bytes, emoji 4) that must survive chunk-boundary splits
-		// without U+FFFD corruption — the regression this path had when the buffer
-		// was a decoded string concatenated per chunk.
+		// Fixture spanning several 1 MiB stream reads with multibyte content (✓ is
+		// 3 bytes, emoji 4) that must survive read-boundary splits without U+FFFD
+		// corruption — the regression this path had when the buffer was a decoded
+		// string concatenated per chunk.
 		const multibyte = "✓ checkmark, 🚀 emoji, こんにちは unicode ✓ ".repeat(20);
 		const lines: string[] = [JSON.stringify(HEADER)];
-		for (let i = 1; lines.join("\n").length < 128 * 1024; i++) {
+		for (let i = 1; i <= 3_000; i++) {
 			lines.push(JSON.stringify(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, multibyte)));
 		}
 		const content = lines.join("\n");
@@ -263,7 +263,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		const content = [
 			JSON.stringify(HEADER),
 			JSON.stringify(largeMessage),
-			`{ malformed ${"x".repeat(256 * 1024)}`,
+			`{ malformed ${"x".repeat(2 * 1024 * 1024)}`,
 			JSON.stringify(msg("tail", "large", "after large record")),
 		].join("\n");
 		const file = await writeTemp(content);
@@ -335,7 +335,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(await sessionLoader.readSessionHeaderId(wide)).toBe("s1");
 	});
 
-	it("stops after the first chunk of a delimiter-free file when the record cap is zero", async () => {
+	it("stops after the first read of a delimiter-free file when the record cap is zero", async () => {
 		// No newline until EOF: the streaming loop's delimiter-free fast path skips
 		// the parser, so the record cap has to be enforced before buffering or the
 		// whole journal is read despite a zero budget.
@@ -343,35 +343,20 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(content).not.toInclude("\n");
 		const file = await writeTemp(content);
 
+		let reads = 0;
 		let bytesRead = 0;
-		let firstChunkBytes = 0;
-		const realBunFile = Bun.file.bind(Bun);
-		const bunFileSpy = spyOn(Bun, "file").mockImplementation((arg: unknown, opts?: BlobPropertyBag) => {
-			const handle = realBunFile(arg as string, opts);
-			const realStream = handle.stream.bind(handle);
-			// An async generator, not a piped stream: it is strictly pull-driven, so
-			// the count reflects what the loader asked for and not read-ahead.
-			handle.stream = () =>
-				(async function* () {
-					for await (const chunk of realStream() as AsyncIterable<Uint8Array>) {
-						if (firstChunkBytes === 0) firstChunkBytes = chunk.byteLength;
-						bytesRead += chunk.byteLength;
-						yield chunk;
-					}
-				})() as unknown as ReadableStream<Uint8Array<ArrayBuffer>>;
-			return handle;
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), {
+			maxRecords: 0,
+			onBytesConsumed: bytes => {
+				reads++;
+				bytesRead += bytes;
+			},
 		});
 
-		try {
-			const visited: FileEntry[] = [];
-			await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), { maxRecords: 0 });
-
-			expect(visited).toEqual([]);
-			expect(firstChunkBytes).toBeLessThan(Buffer.byteLength(content));
-			expect(bytesRead).toBe(firstChunkBytes);
-		} finally {
-			bunFileSpy.mockRestore();
-		}
+		expect(visited).toEqual([]);
+		expect(reads).toBe(1);
+		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
 	});
 
 	it("retains an unfinished value across embedded newlines before the trailing fragment", async () => {
@@ -384,7 +369,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 	});
 
 	it("counts an unfinished malformed record across chunks before a valid trailing record", async () => {
-		const content = `${JSON.stringify(HEADER)}\n{${" ".repeat(128 * 1024)}\n${JSON.stringify(msg("tail", "s1", "x".repeat(128 * 1024)))}\n`;
+		const content = `${JSON.stringify(HEADER)}\n{${" ".repeat(2 * 1024 * 1024)}\n${JSON.stringify(msg("tail", "s1", "x".repeat(128 * 1024)))}\n`;
 		const file = await writeTemp(content);
 		const loaded = await sessionLoader.loadEntriesFromFileStream(file);
 

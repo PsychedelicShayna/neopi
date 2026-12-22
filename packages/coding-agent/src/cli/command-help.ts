@@ -27,7 +27,11 @@ export const authBrokerHelp = {
 
 export const authGatewayHelp = {
 	description:
-		"Run an auth-gateway: an HTTP forward proxy backed by the configured broker, or JSON lines on stdio with your own credentials; `link` prints one connection link to share it",
+		"Run an auth-gateway: an HTTP forward proxy backed by the configured broker, or JSON lines on stdio with your own credentials; `link` prints one connection link to share it; `key` manages scoped client keys with model grants and spend caps",
+} satisfies CommandMetadata;
+
+export const proxyHelp = {
+	description: "Start, stop, and manage NeoPi's broker-backed loopback proxy and its scoped keys",
 } satisfies CommandMetadata;
 
 export const benchHelp = {
@@ -174,9 +178,9 @@ export const setupHelp = {
 export const shellHelp = { description: "Interactive shell console" } satisfies CommandMetadata;
 
 const NATIVE_SHELL_DESCRIPTIONS = {
-	zsh: "Run zsh 5.9 on the built-in pi-shell engine (all arguments go to zsh)",
-	bash: "Run bash 5.3 on the built-in pi-shell engine (all arguments go to bash)",
-	sh: "Run a POSIX sh on the built-in pi-shell engine (all arguments go to sh)",
+	zsh: "Run zsh 5.9 on the built-in shell engine (all arguments go to zsh)",
+	bash: "Run bash 5.3 on the built-in shell engine (all arguments go to bash)",
+	sh: "Run a POSIX sh on the built-in shell engine (all arguments go to sh)",
 } as const;
 
 /** `omp zsh|bash|sh`: the whole command line after the word goes to the shell. */
@@ -228,5 +232,5 @@ export const usageHelp = {
 } satisfies CommandMetadata;
 
 export const worktreeHelp = {
-	description: "Add, list, or clear git worktrees (clone-first when enabled)",
+	description: "List or clear managed Git and ovnfs worktrees, or add a linked Git worktree at a path",
 } satisfies CommandMetadata;

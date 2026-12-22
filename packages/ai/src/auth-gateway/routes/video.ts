@@ -1,136 +1,81 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { ResolvedApiKey } from "../../auth-retry";
-import { classifyGatewayError } from "../../error/gateway";
+import { withProviderCredentialBinding } from "../../auth-retry";
+import { classifyGatewayError, type GatewayErrorClassification } from "../../error/gateway";
 import * as videoServer from "../../providers/video-server";
-import { downloadVideo, pollVideo, submitVideo } from "../../video";
-import type { VideoJob } from "../../video/types";
-import { deterministicUuid } from "../../utils/deterministic-id";
+import { raceWithSignal } from "../../utils/abort";
+import { downloadVideo, pollVideo, submitVideo, VideoApiError } from "../../video";
+import { authGatewayPriceDisposition } from "../clients";
 import {
 	type AuthGatewayRouteOptions,
-	buildGatewayApiKeyResolver,
+	type GatewayResolvedApiKey,
 	gatewayRequestLogFields,
-	mirrorRequestAbort,
 	resolveGatewayApiKey,
 } from "../dispatch";
-import { gatewayResponseHeaders, json, resolveClientIdentity, codedErrorResponse } from "../http";
+import { codedErrorResponse, gatewayResponseHeaders, json } from "../http";
+import type { GatewayTrackedVideo } from "../video-store";
+import { type AuthGatewayVideoTracker, bindVideoCredential, videoCallOptions, videoSessionId } from "../video-tracker";
 
 interface ResolvedVideoRequest {
+	tracker: AuthGatewayVideoTracker;
+	job: GatewayTrackedVideo;
 	model: Model<Api>;
-	upstreamId: string;
-	sessionId: string;
-	apiKey: ResolvedApiKey;
-	controller: AbortController;
+	apiKey: GatewayResolvedApiKey;
+	signal: AbortSignal;
 }
 
 function aborted(): Response {
 	return codedErrorResponse(499, "request_aborted", "client closed request");
 }
 
+function videoPrincipal(opts: AuthGatewayRouteOptions): string {
+	return opts.client ? `member:${opts.client.memberId}` : (opts.ownerVideoPrincipal ?? "anonymous");
+}
+
 async function resolveVideoJob(
-	bootOpts: AuthGatewayRouteOptions,
+	opts: AuthGatewayRouteOptions,
 	req: Request,
-	peer: string,
-	gatewayId: string,
+	id: string,
 ): Promise<ResolvedVideoRequest | Response> {
-	const controller = mirrorRequestAbort(req);
-	if (controller.signal.aborted) return aborted();
-	let identity: videoServer.GatewayJobIdentity;
-	try {
-		identity = videoServer.decodeGatewayJobId(gatewayId);
-	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
-		return codedErrorResponse(400, "invalid_request_error", message);
-	}
-	const model = bootOpts.resolveModel(`${identity.provider}/${identity.modelId}`);
-	if (!model) {
-		return codedErrorResponse(
-			404,
-			"invalid_request_error",
-			`Unknown model: ${identity.provider}/${identity.modelId}`,
-		);
-	}
-	if (model.api !== "openrouter-video") {
-		return codedErrorResponse(400, "invalid_request_error", `Model ${model.id} does not support video generation`);
-	}
-	const sessionId = deterministicUuid(`video\u0000${model.provider}/${model.id}`);
-	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
-	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return codedErrorResponse(apiKey.status, apiKey.type, apiKey.message);
-	return { model, upstreamId: identity.upstreamId, sessionId, apiKey, controller };
+	if (req.signal.aborted) return aborted();
+	const tracker = opts.videoTracker;
+	if (!tracker) return codedErrorResponse(503, "api_error", "Video job tracking is unavailable");
+	const signal = tracker.requestSignal(req.signal);
+	if (signal.aborted) return aborted();
+	const job = tracker.jobs.lookup(id, videoPrincipal(opts), Date.now());
+	if (!job) return codedErrorResponse(404, "invalid_request_error", "Video job is not available to this key");
+	const model = tracker.resolveModel(job, opts.resolveModel);
+	if (!model)
+		return codedErrorResponse(404, "invalid_request_error", "Video model is no longer available to this key");
+	const apiKey = await raceWithSignal(tracker.credential(job, model, signal, opts.client), signal);
+	if (!apiKey)
+		return codedErrorResponse(403, "permission_error", "The credential that submitted this job is unavailable");
+	return { tracker, job, model, apiKey, signal };
 }
 
-function videoOptions(bootOpts: AuthGatewayRouteOptions, resolved: ResolvedVideoRequest, peer: string) {
-	return {
-		apiKey: buildGatewayApiKeyResolver(
-			bootOpts,
-			resolved.model,
-			resolved.sessionId,
-			resolved.apiKey,
-			resolved.controller.signal,
-			"video",
-			peer,
-		),
-		fetch: bootOpts.fetch,
-		signal: resolved.controller.signal,
-	};
-}
-
-function logVideoRequest(
-	bootOpts: AuthGatewayRouteOptions,
-	requestId: string,
-	operation: "submit" | "poll" | "content",
-	resolved: ResolvedVideoRequest,
-	peer: string,
-): void {
-	const { model } = resolved;
-	logger.info("auth-gateway request", {
-		requestId,
-		format: `video-${operation}`,
-		model: model.id,
-		resolvedProvider: model.provider,
-		resolvedModel: model.id,
-		stream: operation === "content",
-		peer,
-		...gatewayRequestLogFields(bootOpts, resolved.apiKey),
-	});
-}
-
-function recordCompletedUsage(
-	bootOpts: AuthGatewayRouteOptions,
-	resolved: ResolvedVideoRequest,
-	req: Request,
-	job: VideoJob,
-): void {
-	if (job.status !== "completed" || job.usage === undefined) return;
-	bootOpts.storage.usage.observe({
-		provider: resolved.model.provider,
-		model: resolved.model.id,
-		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		costUsd: job.usage.cost.total,
-		client: resolveClientIdentity(req.headers),
-	});
+function videoError(error: unknown, operation: "submit" | "poll" | "content", peer: string): Response {
+	const { status, type, message } = classifyGatewayError(error);
+	logger.warn("auth-gateway video failed", { operation, status, peer });
+	return codedErrorResponse(status, type, message);
 }
 
 /** OpenRouter-compatible `POST /v1/videos` asynchronous video submit handler. */
-export async function handleVideoSubmit(
-	bootOpts: AuthGatewayRouteOptions,
-	req: Request,
-	peer: string,
-): Promise<Response> {
+export async function handleVideoSubmit(opts: AuthGatewayRouteOptions, req: Request, peer: string): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const controller = mirrorRequestAbort(req);
-	if (controller.signal.aborted) return aborted();
+	const requestId = opts.activityRequest?.id ?? crypto.randomUUID();
+	if (req.signal.aborted) return aborted();
+	const tracker = opts.videoTracker;
+	if (!tracker) return codedErrorResponse(503, "api_error", "Video job tracking is unavailable");
+	const signal = tracker.requestSignal(req.signal);
+	if (signal.aborted) return aborted();
 	let parsed: videoServer.VideoParsedRequest;
 	try {
-		parsed = videoServer.parseRequest(await req.json());
+		parsed = videoServer.parseRequest(await raceWithSignal(req.json(), signal));
 	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		const message = error instanceof Error ? error.message : String(error);
-		return codedErrorResponse(400, "invalid_request_error", message);
+		if (signal.aborted) return aborted();
+		return codedErrorResponse(400, "invalid_request_error", error instanceof Error ? error.message : String(error));
 	}
-	const model = bootOpts.resolveModel(parsed.modelId);
+	const model = opts.resolveModel(parsed.modelId);
 	if (!model) return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	if (model.api !== "openrouter-video") {
 		return codedErrorResponse(
@@ -139,99 +84,172 @@ export async function handleVideoSubmit(
 			`Model ${parsed.modelId} does not support video generation`,
 		);
 	}
-	const sessionId = deterministicUuid(`video\u0000${model.provider}/${model.id}`);
-	const apiKey = await resolveGatewayApiKey(bootOpts, model, sessionId, controller.signal, peer);
-	if (controller.signal.aborted) return aborted();
+	let apiKey: GatewayResolvedApiKey | GatewayErrorClassification;
+	try {
+		apiKey = await raceWithSignal(resolveGatewayApiKey(opts, model, videoSessionId(model), signal, peer), signal);
+	} catch {
+		return aborted();
+	}
+	if (signal.aborted) return aborted();
 	if ("status" in apiKey) return codedErrorResponse(apiKey.status, apiKey.type, apiKey.message);
+	const binding = bindVideoCredential(opts, model, apiKey);
+	if (!binding)
+		return codedErrorResponse(
+			403,
+			"permission_error",
+			"The selected credential could not be bound to this video job",
+		);
+	const baseUrl = URL.parse(model.baseUrl);
+	if (
+		!baseUrl ||
+		!["http:", "https:"].includes(baseUrl.protocol) ||
+		baseUrl.username ||
+		baseUrl.password ||
+		baseUrl.search ||
+		baseUrl.hash
+	) {
+		return codedErrorResponse(503, "api_error", "Video transport cannot be retained safely");
+	}
+	const principal = videoPrincipal(opts);
+	const memberId = opts.client?.memberId ?? null;
+	const now = Date.now();
+	tracker.jobs.expire(now);
+	const ref = tracker.jobs.reserve(
+		{
+			...binding,
+			principal,
+			memberId,
+			keyName: opts.client?.name ?? null,
+			capName: opts.client?.spend ? opts.client.name : null,
+			requestId,
+			provider: model.provider,
+			modelId: model.id,
+			listedModel: opts.activityRequest?.listedModel ?? null,
+			priceDisposition: authGatewayPriceDisposition(model),
+			baseUrl: model.baseUrl,
+		},
+		now,
+	);
+	if (!ref) return codedErrorResponse(429, "rate_limit_error", "The gateway's retained video job queue is full");
 	logger.info("auth-gateway request", {
 		requestId,
 		format: "video-submit",
-		model: parsed.modelId,
 		resolvedProvider: model.provider,
 		resolvedModel: model.id,
 		stream: false,
 		peer,
-		...gatewayRequestLogFields(bootOpts, apiKey),
+		...gatewayRequestLogFields(opts, apiKey),
 	});
+	let acknowledged = false;
+	let confirmedRejected = false;
 	try {
-		const job = await submitVideo(model, parsed.request, {
-			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "video", peer),
-			fetch: bootOpts.fetch,
-			signal: controller.signal,
+		if (signal.aborted) return aborted();
+		// Persist the acknowledgment independently of the caller's connection.
+		const pinned =
+			binding.credentialId === null
+				? apiKey
+				: {
+						...apiKey,
+						credentialPin: { id: binding.credentialId, fingerprint: binding.fingerprint },
+					};
+		const submission = tracker.submit(async signal => {
+			const options = videoCallOptions(opts, model, pinned, signal, peer);
+			const send = options.fetch ?? fetch;
+			let dispatched = false;
+			options.fetch = (input, init) => {
+				signal.throwIfAborted();
+				if (!dispatched) {
+					tracker.jobs.dispatch(ref);
+					tracker.beginMetering(ref, model.provider);
+					dispatched = true;
+				}
+				return send(input, init);
+			};
+			return withProviderCredentialBinding(pinned, () => submitVideo(model, parsed.request, options));
 		});
-		const gatewayId = videoServer.encodeGatewayJobId({
-			provider: model.provider,
-			modelId: model.id,
-			upstreamId: job.id,
-		});
-		return json(
-			202,
-			videoServer.encodeSubmitResponse(job, req, gatewayId),
-			gatewayResponseHeaders(model, { requestId, startedAt }),
-		);
+		if (!submission) return codedErrorResponse(503, "api_error", "Video submission is shutting down");
+		const job = await submission;
+		if (tracker.stopped) return aborted();
+		tracker.jobs.accept(ref, job.id, Date.now() + tracker.interval);
+		acknowledged = true;
+		const response = req.signal.aborted
+			? aborted()
+			: json(
+					202,
+					videoServer.encodeSubmitResponse(job, req, ref),
+					gatewayResponseHeaders(model, { requestId, startedAt }),
+				);
+		const tracked = tracker.jobs.lookup(ref, principal, Date.now());
+		if (tracked) tracker.stageOutcome(tracked, job, opts.activityRequest, response.status);
+		return response;
 	} catch (error) {
-		if (controller.signal.aborted) return aborted();
-		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway video submit failed", { format: "video-submit", error: classified.message, peer });
-		return codedErrorResponse(classified.status, classified.type, classified.message);
+		// An explicit provider denial proves rejection; a timeout, reset or
+		// undecodable response after dispatch does not prove no job was created.
+		confirmedRejected = error instanceof VideoApiError && [400, 401, 403, 404, 422].includes(error.status);
+		return req.signal.aborted ? aborted() : videoError(error, "submit", peer);
+	} finally {
+		if (!acknowledged && !tracker.stopped) {
+			tracker.jobs.endSubmission(ref, confirmedRejected);
+			tracker.endMetering(ref);
+		}
 	}
 }
 
 /** OpenRouter-compatible `GET /v1/videos/:id` asynchronous video poll handler. */
 export async function handleVideoPoll(
-	bootOpts: AuthGatewayRouteOptions,
+	opts: AuthGatewayRouteOptions,
 	req: Request,
 	peer: string,
-	gatewayId: string,
+	ref: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
-	if (resolved instanceof Response) return resolved;
-	logVideoRequest(bootOpts, requestId, "poll", resolved, peer);
+	const requestId = opts.activityRequest?.id ?? crypto.randomUUID();
 	try {
-		const job = await pollVideo(resolved.model, resolved.upstreamId, videoOptions(bootOpts, resolved, peer));
-		recordCompletedUsage(bootOpts, resolved, req, job);
+		const resolved = await resolveVideoJob(opts, req, ref);
+		if (resolved instanceof Response) return resolved;
+		const { tracker, job, model, apiKey, signal } = resolved;
+		const result = await raceWithSignal(
+			pollVideo(model, job.upstreamId, videoCallOptions(opts, model, apiKey, signal, peer)),
+			signal,
+		);
+		await tracker.observe(job, result, model, opts.activityRequest);
 		return json(
 			200,
-			videoServer.encodePollResponse(job, req, gatewayId),
-			gatewayResponseHeaders(resolved.model, {
+			videoServer.encodePollResponse(result, req, ref),
+			gatewayResponseHeaders(model, {
 				requestId,
-				...(job.usage !== undefined && { costUsd: job.usage.cost.total }),
 				startedAt,
+				...(result.usage?.billedUsd !== undefined && { costUsd: result.usage.billedUsd }),
 			}),
 		);
 	} catch (error) {
-		if (resolved.controller.signal.aborted) return aborted();
-		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway video poll failed", { format: "video-poll", error: classified.message, peer });
-		return codedErrorResponse(classified.status, classified.type, classified.message);
+		return req.signal.aborted ? aborted() : videoError(error, "poll", peer);
 	}
 }
 
 /** OpenRouter-compatible `GET /v1/videos/:id/content` streaming video content handler. */
 export async function handleVideoContent(
-	bootOpts: AuthGatewayRouteOptions,
+	opts: AuthGatewayRouteOptions,
 	req: Request,
 	peer: string,
-	gatewayId: string,
+	ref: string,
 ): Promise<Response> {
 	const startedAt = performance.now();
-	const requestId = crypto.randomUUID();
-	const resolved = await resolveVideoJob(bootOpts, req, peer, gatewayId);
-	if (resolved instanceof Response) return resolved;
-	logVideoRequest(bootOpts, requestId, "content", resolved, peer);
+	const requestId = opts.activityRequest?.id ?? crypto.randomUUID();
 	try {
-		const content = await downloadVideo(resolved.model, resolved.upstreamId, videoOptions(bootOpts, resolved, peer));
-		const headers = new Headers(gatewayResponseHeaders(resolved.model, { requestId, startedAt }));
+		const resolved = await resolveVideoJob(opts, req, ref);
+		if (resolved instanceof Response) return resolved;
+		const { job, model, apiKey, signal } = resolved;
+		const content = await raceWithSignal(
+			downloadVideo(model, job.upstreamId, videoCallOptions(opts, model, apiKey, signal, peer)),
+			signal,
+		);
+		const headers = new Headers(gatewayResponseHeaders(model, { requestId, startedAt }));
 		headers.set("Content-Type", content.contentType);
 		headers.set("X-Content-Type-Options", "nosniff");
 		if (content.contentLength !== undefined) headers.set("Content-Length", String(content.contentLength));
 		return new Response(content.body, { status: 200, headers });
 	} catch (error) {
-		if (resolved.controller.signal.aborted) return aborted();
-		const classified = classifyGatewayError(error);
-		logger.warn("auth-gateway video content failed", { format: "video-content", error: classified.message, peer });
-		return codedErrorResponse(classified.status, classified.type, classified.message);
+		return req.signal.aborted ? aborted() : videoError(error, "content", peer);
 	}
 }

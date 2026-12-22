@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { readTomlSibling, tomlSiblingPath } from "@oh-my-pi/pi-utils/settings-toml";
 import { YAML } from "bun";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CREDENTIAL_PATTERNS } from "./patterns";
@@ -160,7 +161,7 @@ export * from "./patterns";
 export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from "./placeholder";
 
 /**
- * Load secrets from project-local and global secrets.yml files.
+ * Load secrets from project-local and global secrets.toml or secrets.yml files.
  * Project-local entries override global entries with matching content.
  */
 export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
@@ -258,7 +259,7 @@ export function builtinCredentialSecretEntries(): SecretEntry[] {
 }
 
 /**
- * Build the session secret obfuscator from every configured source: secrets.yml
+ * Build the session secret obfuscator from every configured source: secrets files
  * (project + global), secret-shaped environment variables, and the built-in
  * credential patterns. Callers gate on `secrets.enabled`.
  *
@@ -302,12 +303,16 @@ export async function buildSecretObfuscator(
 	return obfuscator;
 }
 
-async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {
+async function loadSecretsFile(yamlPath: string): Promise<SecretEntry[]> {
+	let filePath = tomlSiblingPath(yamlPath);
 	try {
-		const text = await Bun.file(filePath).text();
-		const raw = YAML.parse(text);
+		const toml = await readTomlSibling(yamlPath);
+		if (!toml) filePath = yamlPath;
+		const raw: unknown = toml ? toml.value.secrets : YAML.parse(await Bun.file(filePath).text());
 		if (!Array.isArray(raw)) {
-			logger.warn("secrets.yml must be a YAML array", { path: filePath });
+			logger.warn(toml ? "secrets.toml must contain a secrets array" : "secrets.yml must be a YAML array", {
+				path: filePath,
+			});
 			return [];
 		}
 		const entries: SecretEntry[] = [];
@@ -326,8 +331,12 @@ async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {
 		}
 		return entries;
 	} catch (err) {
-		if (isEnoent(err)) return [];
-		logger.warn("Failed to load secrets.yml", { path: filePath, error: String(err) });
+		if (filePath !== yamlPath) {
+			// A TOML parser error can include source text, which holds secret values.
+			logger.warn("Failed to load secrets.toml", { path: filePath });
+		} else if (!isEnoent(err)) {
+			logger.warn("Failed to load secrets.yml", { path: filePath, error: String(err) });
+		}
 		return [];
 	}
 }
@@ -338,44 +347,46 @@ async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {
 // case-sensitive/punctuated regex pattern (e.g. `tok_[a-z0-9]+`) only matches
 // the label as it was actually written, not an already-uppercased,
 // separator-stripped rendering of it. Pre-sanitizing here would silently
-// defeat that check for every `secrets.yml`-loaded entry.
+// defeat that check for every entry loaded from a secrets file.
 function loadFriendlyName(entry: RawSecretEntry, filePath: string, index: number): string | undefined {
 	if (entry.friendlyName === undefined) return undefined;
+	const label = `${path.basename(filePath)}[${index}]`;
 	if (typeof entry.friendlyName !== "string") {
-		logger.warn(`secrets.yml[${index}]: friendlyName must be a string`, { path: filePath });
+		logger.warn(`${label}: friendlyName must be a string`, { path: filePath });
 		return undefined;
 	}
 	if (sanitizeSecretFriendlyName(entry.friendlyName) === undefined) {
-		logger.warn(`secrets.yml[${index}]: friendlyName must contain at least one letter or digit`, { path: filePath });
+		logger.warn(`${label}: friendlyName must contain at least one letter or digit`, { path: filePath });
 		return undefined;
 	}
 	return entry.friendlyName;
 }
 
 function validateEntry(entry: unknown, filePath: string, index: number): entry is RawSecretEntry {
+	const label = `${path.basename(filePath)}[${index}]`;
 	if (entry === null || typeof entry !== "object") {
-		logger.warn(`secrets.yml[${index}]: entry must be an object`, { path: filePath });
+		logger.warn(`${label}: entry must be an object`, { path: filePath });
 		return false;
 	}
 	const e = entry as Record<string, unknown>;
 	if (e.type !== "plain" && e.type !== "regex") {
-		logger.warn(`secrets.yml[${index}]: type must be "plain" or "regex"`, { path: filePath });
+		logger.warn(`${label}: type must be "plain" or "regex"`, { path: filePath });
 		return false;
 	}
 	if (typeof e.content !== "string" || e.content.length === 0) {
-		logger.warn(`secrets.yml[${index}]: content must be a non-empty string`, { path: filePath });
+		logger.warn(`${label}: content must be a non-empty string`, { path: filePath });
 		return false;
 	}
 	if (e.mode !== undefined && e.mode !== "obfuscate" && e.mode !== "replace") {
-		logger.warn(`secrets.yml[${index}]: mode must be "obfuscate" or "replace"`, { path: filePath });
+		logger.warn(`${label}: mode must be "obfuscate" or "replace"`, { path: filePath });
 		return false;
 	}
 	if (e.replacement !== undefined && typeof e.replacement !== "string") {
-		logger.warn(`secrets.yml[${index}]: replacement must be a string`, { path: filePath });
+		logger.warn(`${label}: replacement must be a string`, { path: filePath });
 		return false;
 	}
 	if (e.flags !== undefined && typeof e.flags !== "string") {
-		logger.warn(`secrets.yml[${index}]: flags must be a string`, { path: filePath });
+		logger.warn(`${label}: flags must be a string`, { path: filePath });
 		return false;
 	}
 	if (e.type === "regex") {
@@ -383,7 +394,7 @@ function validateEntry(entry: unknown, filePath: string, index: number): entry i
 		try {
 			regex = compileSecretRegex(e.content as string, e.flags as string | undefined);
 		} catch (error) {
-			logger.warn(`secrets.yml[${index}]: invalid regex pattern`, {
+			logger.warn(`${label}: invalid regex pattern`, {
 				path: filePath,
 				pattern: e.content,
 				error: String(error),
@@ -393,7 +404,7 @@ function validateEntry(entry: unknown, filePath: string, index: number): entry i
 		const mode = (e.mode as "obfuscate" | "replace" | undefined) ?? "obfuscate";
 		if (mode === "replace" && e.replacement === undefined && regexHasUnresolvableShortMatchFallback(regex)) {
 			logger.warn(
-				`secrets.yml[${index}]: regex matches every 1-2 character candidate with no custom replacement, so a match can never be redacted distinctly from itself`,
+				`${label}: regex matches every 1-2 character candidate with no custom replacement, so a match can never be redacted distinctly from itself`,
 				{ path: filePath, pattern: e.content },
 			);
 			return false;

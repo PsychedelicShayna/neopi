@@ -39,6 +39,7 @@ import {
 	getOpenAIPromptCacheKey,
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
+	stripUnsupportedOpenAISamplingParams,
 } from "./openai-shared";
 
 export { parseAzureDeploymentNameMap } from "./openai-shared";
@@ -127,11 +128,18 @@ const streamAzureOpenAIResponsesOnce = (
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
+			context =
+				options?.prepareReplayContext?.(context, requestModel, {
+					kind: "responses",
+					endpoint: url,
+					wireModel: deploymentName,
+				}) ?? context;
 			let params = buildParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			if (options?.onPayload) stripUnsupportedOpenAISamplingParams(params, requestModel.compat);
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
 			const firstEventTimeoutMs =
 				options?.streamFirstEventTimeoutMs ?? getOpenAIStreamFirstEventTimeoutMs(idleTimeoutMs);
@@ -207,6 +215,7 @@ const streamAzureOpenAIResponsesOnce = (
 			});
 			let sawTerminalResponseEvent = false;
 			await processResponsesStream(timedOpenaiStream, output, stream, model, {
+				onReportedUsage: () => stream.reportProviderUsage(output),
 				onFirstToken: () => {
 					if (!firstTokenTime) firstTokenTime = performance.now();
 				},

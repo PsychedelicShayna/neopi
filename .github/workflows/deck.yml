@@ -1,0 +1,102 @@
+name: Deck
+
+on:
+   push:
+      branches: [neopi, nightly]
+      paths: ["deck/**", ".github/workflows/deck.yml"]
+   pull_request:
+      branches: [neopi, nightly, "nightly/**"]
+      paths: ["deck/**", ".github/workflows/deck.yml"]
+   workflow_dispatch:
+
+permissions:
+   contents: read
+
+env:
+   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+   deck:
+      name: Deck typecheck, web build & tests
+      runs-on: ubuntu-24.04
+      timeout-minutes: 60
+      env:
+         NPI_DECK_BACKEND: ${{ github.workspace }}
+         NODE_OPTIONS: --max-old-space-size=4096
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              persist-credentials: false
+         - name: Set deck state paths
+           run: echo "NPI_DECK_HOME=$RUNNER_TEMP/deck-home" >> "$GITHUB_ENV"
+         # Install the backend first: Deck links to those in-tree packages.
+         - uses: ./.github/actions/bun-install
+         - name: Install frozen Deck dependencies
+           working-directory: deck
+           run: bun install --frozen-lockfile
+         # Reuse CI's exact-source cache where available; the baseline addon
+         # also loads on modern Linux runners. No artifacts from another run.
+         - uses: ./.github/actions/native-addon
+           with:
+              target: natives-linux-x64-baseline
+              group: x64
+         - name: Record and load the staged workspace native addon
+           id: native
+           shell: bash
+           run: |
+              set -euo pipefail
+              bun scripts/bazel-natives.ts linux-x64-baseline --source ci-natives
+              bun deck/scripts/native-addon.ts --built
+              bun -e 'import "./packages/natives/native/index.js";'
+         - name: Prepare and prove the Linux read-only sandbox
+           id: sandbox
+           shell: bash
+           run: |
+              set -euo pipefail
+              sudo apt-get update
+              sudo apt-get install --yes bubblewrap
+              bwrap --version
+              id
+              sysctl kernel.apparmor_restrict_unprivileged_userns || true
+              sysctl kernel.unprivileged_userns_clone || true
+              sysctl user.max_user_namespaces || true
+              if [[ -r /sys/module/apparmor/parameters/enabled ]]; then cat /sys/module/apparmor/parameters/enabled; fi
+              if [[ -r /proc/self/attr/current ]]; then cat /proc/self/attr/current; fi
+              grep -E '^(Uid|Gid|CapEff|NoNewPrivs|Seccomp):' /proc/self/status || true
+              # Ubuntu 24.04 restricts unprivileged user namespaces by default.
+              # Relax runner policy, never the production sandbox command.
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+                echo "::warning::Could not relax AppArmor userns policy; the sandbox startup probe will report whether namespaces work."
+              since="$(date --iso-8601=seconds)"
+              status=0
+              bun .github/scripts/deck-sandbox.ts || status=$?
+              # A denial is not by itself proof of AppArmor. Keep kernel/audit
+              # evidence on successful and failed startups, without filtering stderr.
+              sudo journalctl --kernel --since "$since" --no-pager -n 100 || true
+              if [[ "$status" != 0 ]]; then
+                echo "Deck sandbox setup failed before tests. Inspect raw bwrap stderr and the namespace/security evidence above." >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit "$status"
+         - name: Typecheck deck server, Telegram, protocol and web
+           run: bun deck/.github/scripts/typecheck.ts
+         - name: Build deck web
+           if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.sandbox.outcome == 'success' }}
+           working-directory: deck/apps/web
+           run: bun run build
+         - name: Test deck workspaces
+           id: tests
+           # Independent evidence after compiler/build failures, but not after
+           # an install, native artifact or sandbox setup failure.
+           if: ${{ !cancelled() && steps.native.outcome == 'success' && steps.sandbox.outcome == 'success' }}
+           continue-on-error: true
+           working-directory: deck
+           env:
+              FORCE_COLOR: "0"
+              NO_COLOR: "1"
+           shell: bash
+           run: |
+              set -euo pipefail
+              bun test . ./.github/scripts 2>&1 | tee "$RUNNER_TEMP/deck-tests.log"
+         - name: Report informational deck test counts and failing names
+           if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+           run: bun .github/scripts/deck-test-summary.ts "${{ runner.temp }}/deck-tests.log" "${{ steps.tests.outcome }}"

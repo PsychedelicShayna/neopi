@@ -14,6 +14,7 @@ import type {
 	UsageReport,
 	UsageWindow,
 } from "../usage";
+import { routingOnlyUsageLimit } from "../usage";
 import { isRecord } from "../utils";
 import { DAY_MS, HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
 
@@ -90,6 +91,7 @@ export function parseFactoryDroidUsage(payload: unknown, fetchedAt = Date.now())
 				window,
 				amount,
 				status: usageStatus(usedFraction),
+				...(!active && { [routingOnlyUsageLimit]: true }),
 			});
 		}
 	}
@@ -110,6 +112,7 @@ export function parseFactoryDroidUsage(payload: unknown, fetchedAt = Date.now())
 				unit: "usd",
 			},
 			status: "ok",
+			[routingOnlyUsageLimit]: true,
 		});
 	}
 

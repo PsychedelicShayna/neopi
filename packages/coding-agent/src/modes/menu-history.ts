@@ -79,9 +79,10 @@ export class MenuHistory<L extends string, S = unknown> {
 		}
 	}
 
-	/** Whether {@link back} (-1) or {@link forward} (+1) has an entry to show. */
-	canGo(direction: -1 | 1): boolean {
-		return this.#target(direction) !== undefined;
+	/** Inspect the next entry without changing the cursor or visit origin. */
+	peek(direction: -1 | 1): MenuHistoryEntry<L, S> | undefined {
+		const target = this.#target(direction);
+		return target === undefined ? undefined : this.#entries[target];
 	}
 
 	/** Step back; returns the entry to show, or undefined at the oldest entry. */

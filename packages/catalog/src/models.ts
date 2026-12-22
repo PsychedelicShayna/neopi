@@ -25,6 +25,7 @@ import type {
 const catalog = openModelCatalog(modelsData);
 const bundledProviders: readonly KnownProvider[] = Object.freeze(getCatalogProviders(catalog) as KnownProvider[]);
 const bundledProviderSet = new Set<string>(bundledProviders);
+let bundledSightingsFingerprint: string | undefined;
 const modelRegistry = new Map<string, Map<string, Model<Api>>>();
 
 /** Return one provider's bundled models, materialized by the generator. */
@@ -65,6 +66,26 @@ export function getBundledProviders(): readonly KnownProvider[] {
 	return bundledProviders;
 }
 
+/** Enumerate bundled identities without materializing provider lookups. */
+export function* bundledModelSightings(): Iterable<Pick<Model, "provider" | "id">> {
+	for (const [provider, , rows] of catalog.data.providers) {
+		for (const row of rows) yield { provider, id: row[0] };
+	}
+}
+
+/** Identity-only changes matter; model facts and cache policy do not change this key. */
+export function bundledModelIdentityFingerprint(): string {
+	if (bundledSightingsFingerprint === undefined) {
+		let hash: number | bigint = 0n;
+		for (const [provider, , rows] of catalog.data.providers) {
+			hash = Bun.hash(`${rows.length}:${provider}`, hash);
+			for (const row of rows) hash = Bun.hash(row[0], hash);
+		}
+		bundledSightingsFingerprint = hash.toString(36);
+	}
+	return bundledSightingsFingerprint;
+}
+
 /** List a provider's bundled models; nested catalog values are shared and must not be mutated. */
 export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 	const models = getProviderModels(provider);
@@ -74,6 +95,7 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
+	if (hasSpeechUnitCost(model.cost)) return "fixed";
 	return model.pricingStatus ?? "unknown";
 }
 
@@ -211,8 +233,28 @@ export function calculateUsageCost(cost: ModelCost, usage: Usage, timestamp?: nu
 	usage.cost.cacheRead =
 		(rates.cacheRead / 1000000) * (usage.cacheRead + (orchestration?.cacheRead ?? 0)) * multiplier;
 	usage.cost.cacheWrite = cacheWriteCost(rates, usage) * multiplier;
+	const speechRates = cost.speech;
+	const speech = usage.speech;
+	if (speechRates && speech) {
+		// Input audio and characters bill as input, generated audio as output.
+		usage.cost.input +=
+			((speechRates.audioInputPerHour ?? 0) * (speech.audioInputSeconds ?? 0)) / 3600 +
+			((speechRates.inputCharactersPerMillion ?? 0) * (speech.inputCharacters ?? 0)) / 1_000_000;
+		usage.cost.output += ((speechRates.audioOutputPerHour ?? 0) * (speech.audioOutputSeconds ?? 0)) / 3600;
+	}
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 	return usage.cost;
+}
+
+/** Whether a rate card prices speech by audio duration or characters. */
+export function hasSpeechUnitCost(cost: ModelCost | undefined): boolean {
+	const speech = cost?.speech;
+	return (
+		!!speech &&
+		((speech.audioInputPerHour ?? 0) > 0 ||
+			(speech.audioOutputPerHour ?? 0) > 0 ||
+			(speech.inputCharactersPerMillion ?? 0) > 0)
+	);
 }
 
 /** Price usage at its request timestamp (Unix ms); preserve the resulting monetary amounts for display. */

@@ -12,6 +12,7 @@ import {
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
+	parseFrontmatterFile,
 	PRODUCT_NAME,
 	pathIsWithin,
 	tryParseJson,
@@ -34,7 +35,11 @@ import { resolveClaudePaths } from "../config/claude-paths";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { normalizeToolNames } from "../tools/builtin-names";
-import type { AgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import {
+	AGENT_INHERITANCE_VALUES,
+	type AgentAdvisor,
+	type AgentInheritance,
+} from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
 import { parseAgentAdvisor } from "../advisor/config";
 
 import { realpathIfExists, resolveContainedPath } from "./contained-path";
@@ -217,6 +222,8 @@ export function parseArrayOrCSV(value: unknown): string[] | undefined {
 interface RuleMarkdownOptions {
 	ruleName?: string;
 	stripNamePattern?: RegExp;
+	/** Content is not read from `filePath`; never consult a TOML sidecar there. */
+	ignoreSidecar?: boolean;
 }
 
 function buildRule(
@@ -242,6 +249,9 @@ function buildRule(
 		rawMode === "never" || rawMode === "prose-only" || rawMode === "tool-only" || rawMode === "always"
 			? rawMode
 			: undefined;
+	const rawRepeat = frontmatter.repeatMode;
+	const repeatMode: Rule["repeatMode"] =
+		rawRepeat === "once" || rawRepeat === "after-gap" || rawRepeat === "always" ? rawRepeat : undefined;
 	return {
 		name: resolvedName,
 		path: filePath,
@@ -255,6 +265,7 @@ function buildRule(
 		scope,
 		agents: parseRuleAgents(frontmatter.agents),
 		interruptMode,
+		repeatMode,
 		_source: source,
 	};
 }
@@ -267,7 +278,10 @@ export function buildRuleFromMarkdown(
 	source: SourceMeta,
 	options?: RuleMarkdownOptions,
 ): Rule {
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	// Assembled content at a virtual path (OMFG preview) must not read a TOML file that happens to sit there.
+	const { frontmatter, body } = options?.ignoreSidecar
+		? parseFrontmatter(content, { source: filePath })
+		: parseFrontmatterFile(filePath, content, { source: filePath });
 	return buildRule(name, body, frontmatter as RuleFrontmatter, filePath, source, options);
 }
 
@@ -279,7 +293,7 @@ export function discoverRuleFromMarkdown(
 	source: SourceMeta,
 	options?: RuleMarkdownOptions,
 ): Rule | null {
-	const { frontmatter, body } = parseFrontmatter(content, { source: filePath });
+	const { frontmatter, body } = parseFrontmatterFile(filePath, content, { source: filePath });
 	if (frontmatter.enabled === false) return null;
 	return buildRule(name, body, frontmatter as RuleFrontmatter, filePath, source, options);
 }
@@ -303,12 +317,13 @@ export interface ParsedAgentFields {
 	model?: string[];
 	/** Runtime harness selected for this agent; omitted frontmatter normalizes to `omp`. */
 	harness?: "omp" | "claude" | "codex";
+	inherit?: AgentInheritance;
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
 	readSummarize?: boolean;
 	blocking?: boolean;
-	/** `true` = keep `yield` and the output schema when `task.structured` is off. */
+	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
 	/** `true` = prewalk into the default target; string = prewalk into that model pattern. */
 	prewalk?: boolean | string;
@@ -345,6 +360,10 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	} else if (rawHarness !== undefined) {
 		return null;
 	}
+
+	const rawInheritance = frontmatter.inherit;
+	const inherit = AGENT_INHERITANCE_VALUES.find(value => value === rawInheritance);
+	if (rawInheritance !== undefined && inherit === undefined) return null;
 
 	// Only absent or null tools select defaults; malformed restrictions must not widen access.
 	const rawTools = frontmatter.tools;
@@ -407,6 +426,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		tools,
 		spawns,
 		harness,
+		inherit,
 		model,
 		output,
 		thinkingLevel,
@@ -493,7 +513,7 @@ export async function scanSkillsFromDir(
 		try {
 			const content = await readFile(skillPath);
 			if (!content) return;
-			const { frontmatter, body } = parseFrontmatter(content, { source: skillPath });
+			const { frontmatter, body } = parseFrontmatterFile(skillPath, content, { source: skillPath });
 			if (frontmatter.enabled === false) {
 				return;
 			}

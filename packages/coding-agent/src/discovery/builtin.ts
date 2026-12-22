@@ -8,7 +8,7 @@ import {
 	getAgentDir,
 	logger,
 	normalizePathForComparison,
-	parseFrontmatter,
+	parseFrontmatterFile,
 	PRODUCT_NAME,
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
@@ -450,7 +450,14 @@ async function loadStickyRulesFile(filePath: string, level: "user" | "project"):
 	if (!content) return null;
 	const source = createSourceMeta(PROVIDER_ID, filePath, level);
 	const ruleName = level === "project" ? "RULES@project" : "RULES";
-	const rule = discoverRuleFromMarkdown("RULES.md", content, filePath, source, { ruleName });
+	let rule: Rule | null;
+	try {
+		rule = discoverRuleFromMarkdown("RULES.md", content, filePath, source, { ruleName });
+	} catch (error) {
+		// An unusable RULES.toml skips this rule (never the YAML fence) without dropping the provider.
+		logger.warn("Skipping RULES.md with unusable TOML sidecar", { filePath, error: String(error) });
+		return null;
+	}
 	if (!rule) return null;
 	// Force alwaysApply regardless of frontmatter — the whole point of RULES.md
 	// is that its body is carried on every request instead of degrading to an
@@ -628,7 +635,9 @@ async function loadExtensions(ctx: LoadContext): Promise<LoadResult<Extension>> 
 
 		for (const entry of entries) {
 			if (entry.name.startsWith(".")) continue;
-			if (!entry.isDirectory()) continue;
+			// A linked extension package reports as a link, not a directory; the manifest
+			// probe below narrows it back to a real directory.
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
 
 			const extDir = path.join(extensionsDir, entry.name);
 			manifestCandidates.push({
@@ -683,7 +692,7 @@ async function loadInstructions(ctx: LoadContext): Promise<LoadResult<Instructio
 		const result = await loadFilesFromDir<Instruction>(ctx, instructionsDir, PROVIDER_ID, level, {
 			extensions: ["md"],
 			transform: (name, content, path, source) => {
-				const { frontmatter, body } = parseFrontmatter(content, { source: path });
+				const { frontmatter, body } = parseFrontmatterFile(path, content, { source: path });
 				return {
 					name: name.replace(/\.instructions\.md$/, "").replace(/\.md$/, ""),
 					path,
@@ -812,7 +821,7 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 						};
 					}
 					if (name.endsWith(".md")) {
-						const { frontmatter } = parseFrontmatter(content, { source: path });
+						const { frontmatter } = parseFrontmatterFile(path, content, { source: path });
 						const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
 						const description =
 							typeof frontmatter.description === "string" && frontmatter.description.trim()
@@ -841,7 +850,9 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 
 		for (const entry of toolEntries) {
 			if (entry.name.startsWith(".")) continue;
-			if (!entry.isDirectory()) continue;
+			// A linked shared tool package reports as a link, not a directory; the index.ts
+			// probe below narrows it back to a real directory.
+			if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
 
 			subDirCandidates.push({
 				indexPath: path.join(toolsDir, entry.name, "index.ts"),

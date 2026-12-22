@@ -2,7 +2,7 @@
 /**
  * Post-link release stamp for pi_natives addons.
  *
- * `crates/pi-natives/src/lib.rs` links a fixed-size placeholder
+ * `crates/natives/src/lib.rs` links a fixed-size placeholder
  * (`PI_NATIVES_VERSION_STAMP:` + NUL padding, {@link VERSION_STAMP_SIZE} bytes)
  * that `__piNativesBuildVersion()` reads at runtime. This tool writes
  * `package.json#version` into that slot after the build, so a version bump
@@ -170,7 +170,7 @@ function stampNativeBytes(bytes: Buffer, version: string): boolean {
  *
  * A signed Mach-O gets its ad-hoc signature refreshed in the same write
  * ({@link refreshAdhocSignature}); `sign: false` skips that for callers that
- * sign the result themselves (the Nix build signs through its own hook).
+ * sign the result themselves.
  */
 export async function stampNativeVersion(
 	filePath: string,

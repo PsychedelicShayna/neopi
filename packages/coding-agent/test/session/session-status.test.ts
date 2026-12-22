@@ -15,7 +15,7 @@ function header(id: string): string {
 /** Ids of the picker's full scan, newest first. */
 async function pickerIds(storage: MemorySessionStorage): Promise<string[]> {
 	const listing = await SessionManager.listForPicker("/proj", SESSION_DIR, storage);
-	return (await listing.complete).map(s => s.id);
+	return (await listing.complete).sessions.map(s => s.id);
 }
 
 let nextEntryId = 0;

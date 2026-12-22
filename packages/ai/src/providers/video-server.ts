@@ -30,8 +30,6 @@ const submitRequestSchema = type({
 	"upscale_factor?": "unknown",
 });
 
-const gatewayJobIdSchema = type({ provider: "string > 0", modelId: "string > 0", upstreamId: "string > 0" });
-
 const VIDEO_RESOLUTIONS: readonly VideoResolution[] = ["360p", "480p", "720p", "768p", "1080p", "1K", "2K", "4K"];
 const VIDEO_ASPECT_RATIOS: readonly VideoAspectRatio[] = [
 	"16:9",
@@ -58,12 +56,6 @@ export class VideoWireError extends AIError.ValidationError {
 export interface VideoParsedRequest {
 	modelId: string;
 	request: VideoGenerationRequest;
-}
-
-export interface GatewayJobIdentity {
-	provider: string;
-	modelId: string;
-	upstreamId: string;
 }
 
 function invalid(message: string): never {
@@ -219,24 +211,6 @@ export function parseRequest(body: unknown): VideoParsedRequest {
 			...(upscaleFactor !== undefined && { upscaleFactor }),
 		},
 	};
-}
-
-/** Encode all provider/model routing needed to resolve a future poll without gateway state. */
-export function encodeGatewayJobId(identity: GatewayJobIdentity): string {
-	return new TextEncoder().encode(JSON.stringify(identity)).toBase64({ alphabet: "base64url", omitPadding: true });
-}
-
-/** Decode a stateless gateway job id, rejecting malformed or incomplete identities. */
-export function decodeGatewayJobId(id: string): GatewayJobIdentity {
-	try {
-		const json = new TextDecoder().decode(Uint8Array.fromBase64(id, { alphabet: "base64url" }));
-		const parsed = gatewayJobIdSchema(JSON.parse(json));
-		if (parsed instanceof type.errors) invalid("invalid video job id");
-		return parsed;
-	} catch (error) {
-		if (error instanceof VideoWireError) throw error;
-		throw new VideoWireError(400, "videos: invalid video job id", { cause: error });
-	}
 }
 
 function gatewayUrls(req: Request, gatewayId: string): { pollingUrl: string; contentUrl: string } {

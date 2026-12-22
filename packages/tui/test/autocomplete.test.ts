@@ -42,6 +42,61 @@ describe("CombinedAutocompleteProvider", () => {
 	});
 
 	describe("slash commands", () => {
+		it("matches normalized tag prefixes as one ranked command row, not an invocable spelling", async () => {
+			const provider = new CombinedAutocompleteProvider(
+				[
+					{ name: "browse", description: "Search Café inventory" },
+					{ name: "select", tags: ["Café"] },
+					{ name: "catalog", displayName: "Übersicht", tags: ["CAFE\u0301", "café", "cafés"] },
+					{ name: "skill:inspect", tags: ["audit"] },
+				],
+				"/tmp",
+				{ commandUsage: name => (name === "catalog" ? 10 : 0) },
+			);
+			for (const input of ["/CAF", "/CAFE\u0301"]) {
+				const result = await provider.getSuggestions([input], 0, input.length);
+				expect(result).toEqual(provider.trySyncSlashCompletion(input));
+				expect(result?.items.map(item => item.value)).toEqual(
+					input === "/CAF" ? ["Übersicht", "select", "browse"] : ["Übersicht", "select"],
+				);
+				expect(result?.items[0]).toMatchObject({ value: "Übersicht", label: "Übersicht" });
+			}
+			expect(provider.trySyncSlashCompletion("/cfe")?.items.some(item => item.value === "Übersicht")).toBeFalsy();
+			expect(provider.trySyncSlashCompletion("/aud")?.items[0]?.value).toBe("skill:inspect");
+			expect((await provider.getSuggestions(["Use /aud"], 0, 8))?.items).toBeUndefined();
+		});
+
+		it("prefers the exact registered spelling and uses its argument provider", async () => {
+			const provider = new CombinedAutocompleteProvider([
+				{
+					name: "language",
+					displayName: "idioma",
+					getArgumentCompletions: () => [{ value: "en", label: "English" }],
+				},
+				{ name: "IDIOMA", getArgumentCompletions: () => [{ value: "extension", label: "Extension value" }] },
+				{ name: "skill:language" },
+			]);
+			expect(provider.trySyncSlashCompletion("/IDIOMA")?.items[0]?.value).toBe("IDIOMA");
+			expect(provider.trySyncSlashCompletion("/idioma")?.items[0]?.value).toBe("idioma");
+			expect(provider.trySyncSlashCompletion("/language")?.items.map(item => item.value)).toEqual(["idioma"]);
+			expect((await provider.getSuggestions(["/IDIOMA "], 0, 8))?.items.map(item => item.value)).toEqual([
+				"extension",
+			]);
+		});
+
+		it("finds a namespace-only prompt by its tag, but not as an inline reference", async () => {
+			const provider = new CombinedAutocompleteProvider([
+				{ name: "model" },
+				{ name: "prompts:model", tags: ["reviewsetup"] },
+			]);
+			expect(provider.trySyncSlashCompletion("/reviewsetup")?.items[0]).toMatchObject({
+				value: "prompts:model",
+				label: "prompts:model",
+			});
+			expect(provider.trySyncSlashCompletion("/model")?.items.map(item => item.value)).toEqual(["model"]);
+			expect(await provider.getSuggestions(["Use /reviewsetup"], 0, 16)).toBeNull();
+		});
+
 		it("reveals hidden alias prefixes only after visible name and alias prefixes run out", async () => {
 			const provider = new CombinedAutocompleteProvider([
 				{ name: "roles", hiddenAliases: ["legacy"], description: "Configure assignments" },
@@ -288,6 +343,32 @@ describe("CombinedAutocompleteProvider", () => {
 			const result = await provider.getSuggestions(["/last"], 0, "/last".length);
 
 			expect(result?.items.map(item => item.value)).toEqual(["last-report"]);
+		});
+		it("ranks a command prefix above whole inner-segment skill matches (#18891)", async () => {
+			const provider = new CombinedAutocompleteProvider(
+				[
+					{ name: "jobs", description: "List background jobs" },
+					{ name: "join", description: "Join a session" },
+					{ name: "skill:diagnosing-vanished-job-pods", description: "Find vanished pods" },
+					{ name: "skill:hermes-scheduled-job-triage", description: "Triage scheduled runs" },
+				],
+				"/tmp",
+			);
+			// Issue repro: `/jo` and `/jobs` already ranked the leading-prefix
+			// command first; only `/job` — where `job` is a whole hyphen
+			// segment of the skill bare names — jumped the skills above.
+			// The whole-segment hit now ties the command prefix at 900, so
+			// the tie keeps the popup command-only (jobs first) instead of
+			// jumping the skills above.
+			const cases: Array<[string, Array<string>]> = [
+				["/jo", ["jobs", "join"]],
+				["/job", ["jobs"]],
+				["/jobs", ["jobs"]],
+			];
+			for (const [input, expected] of cases) {
+				const result = await provider.getSuggestions([input], 0, input.length);
+				expect(result?.items.map(item => item.value)).toEqual(expected);
+			}
 		});
 
 		it("collapses skills into a single skill: namespace row at prompt start", async () => {
