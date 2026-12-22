@@ -1209,6 +1209,30 @@ export class RpcClient {
 		return this.#getData(response);
 	}
 
+	/** {@link liveStart} on NeoPi's engine. Frames arrive through {@link onLive}. */
+	async neoliveStart(options?: { voice?: string }): Promise<{ voice?: string }> {
+		const response = await this.#send({ type: "neolive_start", voice: options?.voice });
+		return this.#getData(response);
+	}
+
+	/** {@link liveConnect} on NeoPi's engine. */
+	async neoliveConnect(sdpOffer: string, options?: { voice?: string }): Promise<{ voice?: string; sdpAnswer: string }> {
+		const response = await this.#send({ type: "neolive_connect", sdpOffer, voice: options?.voice });
+		return this.#getData(response);
+	}
+
+	/** Stop the NeoPi live voice session, if any; a call on the other engine keeps running. */
+	async neoliveStop(): Promise<void> {
+		const response = await this.#send({ type: "neolive_stop" });
+		this.#getData(response);
+	}
+
+	/** Set the NeoPi call's microphone mute, or toggle it when `muted` is omitted. Fails when none is active. */
+	async neoliveMute(muted?: boolean): Promise<{ muted: boolean }> {
+		const response = await this.#send({ type: "neolive_mute", muted });
+		return this.#getData(response);
+	}
+
 	/**
 	 * Start draft-only dictation; resolves once recording, with frames delivered to onDictation.
 	 * The deadline defaults to 10 minutes for cold model initialization. A timeout does not

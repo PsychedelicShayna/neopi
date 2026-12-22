@@ -12404,6 +12404,65 @@ func (v *LiveMuteResult) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type NeoliveStartResult struct {
+	Voice *string `json:"voice,omitempty"`
+}
+
+func (v *NeoliveStartResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "NeoliveStartResult", v.decodeFrom)
+}
+
+func (v *NeoliveStartResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out NeoliveStartResult
+	d := fieldDecoder{raw: raw, owner: "NeoliveStartResult"}
+	d.optional("voice", &out.Voice)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type NeoliveConnectResult struct {
+	SdpAnswer string  `json:"sdpAnswer"`
+	Voice     *string `json:"voice,omitempty"`
+}
+
+func (v *NeoliveConnectResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "NeoliveConnectResult", v.decodeFrom)
+}
+
+func (v *NeoliveConnectResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out NeoliveConnectResult
+	d := fieldDecoder{raw: raw, owner: "NeoliveConnectResult"}
+	d.required("sdpAnswer", &out.SdpAnswer)
+	d.optional("voice", &out.Voice)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type NeoliveMuteResult struct {
+	Muted bool `json:"muted"`
+}
+
+func (v *NeoliveMuteResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "NeoliveMuteResult", v.decodeFrom)
+}
+
+func (v *NeoliveMuteResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out NeoliveMuteResult
+	d := fieldDecoder{raw: raw, owner: "NeoliveMuteResult"}
+	d.required("muted", &out.Muted)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type DictationStopResult struct {
 	Text string `json:"text"`
 }
@@ -13904,6 +13963,48 @@ type LiveMuteCommand struct {
 func (c Commands) LiveMute(ctx context.Context, p LiveMuteCommand) (bool, error) {
 	var out LiveMuteResult
 	err := c.call(ctx, "live_mute", p, 0, &out)
+	return out.Muted, err
+}
+
+// NeoliveStartCommand holds the parameters of "neolive_start".
+type NeoliveStartCommand struct {
+	Voice *string `json:"voice,omitempty"`
+}
+
+// NeoliveStart sends "neolive_start": Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used.
+func (c Commands) NeoliveStart(ctx context.Context, p NeoliveStartCommand) (*string, error) {
+	var out NeoliveStartResult
+	err := c.call(ctx, "neolive_start", p, 0, &out)
+	return out.Voice, err
+}
+
+// NeoliveConnectCommand holds the parameters of "neolive_connect".
+type NeoliveConnectCommand struct {
+	SdpOffer string  `json:"sdpOffer"`
+	Voice    *string `json:"voice,omitempty"`
+}
+
+// NeoliveConnect sends "neolive_connect": Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.
+func (c Commands) NeoliveConnect(ctx context.Context, p NeoliveConnectCommand) (NeoliveConnectResult, error) {
+	var out NeoliveConnectResult
+	err := c.call(ctx, "neolive_connect", p, 0, &out)
+	return out, err
+}
+
+// NeoliveStop sends "neolive_stop": Stop the NeoPi live voice session, if any; a call on the other engine keeps running.
+func (c Commands) NeoliveStop(ctx context.Context) error {
+	return c.call(ctx, "neolive_stop", nil, 0, nil)
+}
+
+// NeoliveMuteCommand holds the parameters of "neolive_mute".
+type NeoliveMuteCommand struct {
+	Muted *bool `json:"muted,omitempty"`
+}
+
+// NeoliveMute sends "neolive_mute": Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state.
+func (c Commands) NeoliveMute(ctx context.Context, p NeoliveMuteCommand) (bool, error) {
+	var out NeoliveMuteResult
+	err := c.call(ctx, "neolive_mute", p, 0, &out)
 	return out.Muted, err
 }
 

@@ -490,6 +490,27 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		unwrap: "muted",
 	},
 	{
+		name: "neolive_start",
+		doc: "Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used.",
+		params: { "voice?": "string" },
+		result: { "voice?": "string" },
+		unwrap: "voice",
+	},
+	{
+		name: "neolive_connect",
+		doc: "Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
+		params: { sdpOffer: "string", "voice?": "string" },
+		result: { "voice?": "string", sdpAnswer: "string" },
+	},
+	{ name: "neolive_stop", doc: "Stop the NeoPi live voice session, if any; a call on the other engine keeps running." },
+	{
+		name: "neolive_mute",
+		doc: "Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state.",
+		params: { "muted?": "boolean" },
+		result: { muted: "boolean" },
+		unwrap: "muted",
+	},
+	{
 		name: "dictation_start",
 		doc: "Start draft-only speech-to-text; resolves once the microphone is recording.",
 		params: { captureId: "string" },

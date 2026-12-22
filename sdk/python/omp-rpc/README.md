@@ -312,7 +312,8 @@ be parsed).
   bound to this session and returns the voice in use; `live_mute(muted=None)`
   sets or toggles the microphone; `live_stop()` ends it. `on_live_phase()`,
   `on_live_levels()`, `on_live_transcript()`, and `on_live_end()` receive the
-  live frames.
+  live frames. `neolive_start()`, `neolive_connect()`, `neolive_stop()` and
+  `neolive_mute()` do the same on NeoPi's own engine.
 - `get_login_providers()` lists OAuth providers; `login(provider_id)` blocks
   (up to 10 minutes) until credentials are stored. The flow arrives as UI
   requests: an `open_url` request (prefer `launch_url` as the copy target) and,

@@ -2979,6 +2979,12 @@ class LiveConnectResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class NeoliveConnectResult:
+    sdp_answer: str
+    voice: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class GetSessionLeaseResult:
     held: tuple[str, ...]
     unknown: tuple[str, ...]
@@ -5795,6 +5801,14 @@ def parse_live_connect_result(value: object, path: str = "LiveConnectResult") ->
     )
 
 
+def parse_neolive_connect_result(value: object, path: str = "NeoliveConnectResult") -> NeoliveConnectResult:
+    payload = expect_object(value, path)
+    return NeoliveConnectResult(
+        sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
+    )
+
+
 def parse_get_session_lease_result(value: object, path: str = "GetSessionLeaseResult") -> GetSessionLeaseResult:
     payload = expect_object(value, path)
     return GetSessionLeaseResult(
@@ -6498,6 +6512,33 @@ class WireClient:
         if muted is not None:
             params["muted"] = muted
         return required(expect_object(self._command("live_mute", params), "live_mute"), "muted", decode_bool, "live_mute")
+
+    def neolive_start(self, voice: str | None = None) -> str:
+        """Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used."""
+        params: dict[str, object] = {}
+        if voice is not None:
+            params["voice"] = voice
+        return required(expect_object(self._command("neolive_start", params), "neolive_start"), "voice", decode_str, "neolive_start")
+
+    def neolive_connect(self, sdp_offer: str, *, voice: str | None = None) -> NeoliveConnectResult:
+        """Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer."""
+        params: dict[str, object] = {}
+        params["sdpOffer"] = sdp_offer
+        if voice is not None:
+            params["voice"] = voice
+        return parse_neolive_connect_result(self._command("neolive_connect", params), "neolive_connect")
+
+    def neolive_stop(self) -> None:
+        """Stop the NeoPi live voice session, if any; a call on the other engine keeps running."""
+        params: dict[str, object] = {}
+        self._command("neolive_stop", params)
+
+    def neolive_mute(self, muted: bool | None = None) -> bool:
+        """Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state."""
+        params: dict[str, object] = {}
+        if muted is not None:
+            params["muted"] = muted
+        return required(expect_object(self._command("neolive_mute", params), "neolive_mute"), "muted", decode_bool, "neolive_mute")
 
     def dictation_start(self, capture_id: str) -> None:
         """Start draft-only speech-to-text; resolves once the microphone is recording."""
@@ -7293,6 +7334,7 @@ __all__ = [
     "ModelsConfigurationChangedEvent",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
+    "NeoliveConnectResult",
     "NoticeEvent",
     "NotifyType",
     "NotifyUiRequest",
@@ -7596,6 +7638,7 @@ __all__ = [
     "parse_models_configuration_changed_event",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
+    "parse_neolive_connect_result",
     "parse_notice_event",
     "parse_notification",
     "parse_notify_ui_request",

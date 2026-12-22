@@ -3134,6 +3134,32 @@ export interface LiveMuteResult {
 	muted: boolean;
 }
 
+export interface NeoliveStartParams {
+	voice?: string;
+}
+
+export interface NeoliveStartResult {
+	voice?: string;
+}
+
+export interface NeoliveConnectParams {
+	sdpOffer: string;
+	voice?: string;
+}
+
+export interface NeoliveConnectResult {
+	sdpAnswer: string;
+	voice?: string;
+}
+
+export interface NeoliveMuteParams {
+	muted?: boolean;
+}
+
+export interface NeoliveMuteResult {
+	muted: boolean;
+}
+
 export interface DictationStartParams {
 	captureId: string;
 }
@@ -3421,6 +3447,10 @@ export interface RpcWireCommands {
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
 	live_stop: { params: undefined; result: undefined };
 	live_mute: { params: LiveMuteParams; result: LiveMuteResult };
+	neolive_start: { params: NeoliveStartParams; result: NeoliveStartResult };
+	neolive_connect: { params: NeoliveConnectParams; result: NeoliveConnectResult };
+	neolive_stop: { params: undefined; result: undefined };
+	neolive_mute: { params: NeoliveMuteParams; result: NeoliveMuteResult };
 	dictation_start: { params: DictationStartParams; result: undefined };
 	dictation_stop: { params: undefined; result: DictationStopResult };
 	set_model: { params: SetModelParams; result: ModelInfo };

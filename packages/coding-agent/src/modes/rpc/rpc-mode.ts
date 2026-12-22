@@ -125,7 +125,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { RpcPlanController } from "./rpc-plan";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControl, type RpcDictationControllerFactory } from "./rpc-dictation";
-import { LIVE_ENGINES, RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory } from "./rpc-live";
+import { LIVE_ENGINES, RpcLiveBridge, type RpcLiveControl, type RpcLiveSessionFactory, type RpcLiveStartOptions, type RpcNeoLiveSessionFactory } from "./rpc-live";
 import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
@@ -538,6 +538,8 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"predict_word",
 	"live_start",
 	"live_connect",
+	"neolive_start",
+	"neolive_connect",
 	"btw_cancel",
 	"abort_branch_summary",
 ]);
@@ -1866,6 +1868,8 @@ export interface RpcModeOptions {
 	launchModel?: string;
 	/** Builds `live_start` sessions; defaults to the real {@link LiveSessionController}. */
 	createLiveSession?: RpcLiveSessionFactory;
+	/** Builds NeoPi-engine sessions; defaults to the real `/neolive` controller. */
+	createNeoLiveSession?: RpcNeoLiveSessionFactory;
 	/** Builds the native speech controller; tests may substitute the capture boundary. */
 	createDictationController?: RpcDictationControllerFactory;
 	/** The session's MCP manager, so `/mcp` builtins resolve and reconnect live servers. */
@@ -2637,19 +2641,24 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 			}
 
 			case "live_start":
-			case "live_connect": {
+			case "live_connect":
+			case "neolive_start":
+			case "neolive_connect": {
 				const liveBridge = ctx.liveBridge;
 				if (!liveBridge) return error(id, command.type, "Live voice is unavailable on this transport");
-				const sdpOffer = command.type === "live_connect" ? command.sdpOffer : undefined;
-				if (command.engine !== undefined && !LIVE_ENGINES.includes(command.engine))
+				const connects = command.type === "live_connect" || command.type === "neolive_connect";
+				const sdpOffer = connects ? command.sdpOffer : undefined;
+				const { engine, instructions }: RpcLiveStartOptions =
+					command.type === "neolive_start" || command.type === "neolive_connect" ? { engine: "neolive" } : command;
+				if (engine !== undefined && !LIVE_ENGINES.includes(engine))
 					return error(id, command.type, `Unknown live engine; expected one of: ${LIVE_ENGINES.join(", ")}`);
-				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim()))
-					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
+				if (connects && (typeof sdpOffer !== "string" || !sdpOffer.trim()))
+					return error(id, command.type, `${command.type} requires a non-empty sdpOffer`);
 				if (ctx.dictationBridge?.active) return error(id, command.type, "End dictation before starting live voice");
 				if (ctx.sessionChangesInProgress?.() || ctx.isShutdownRequested?.())
 					return error(id, command.type, "Session is changing or shutting down");
 				try {
-					return success(id, command.type, await liveBridge.start({ engine: command.engine, voice: command.voice, instructions: command.instructions, sdpOffer }));
+					return success(id, command.type, await liveBridge.start({ engine, voice: command.voice, instructions, sdpOffer }));
 				} catch (err) {
 					return error(id, command.type, err instanceof Error ? err.message : String(err));
 				}
@@ -2660,13 +2669,21 @@ export function createRpcCommandHandler(ctx: RpcCommandHandlerContext): (command
 				return success(id, "live_stop");
 			}
 
-			case "live_mute": {
+			case "neolive_stop": {
+				if (ctx.liveBridge?.engine === "neolive") await ctx.liveBridge.stop();
+				return success(id, "neolive_stop");
+			}
+
+			case "live_mute":
+			case "neolive_mute": {
 				const liveBridge = ctx.liveBridge;
-				if (!liveBridge) return error(id, "live_mute", "Live voice is unavailable on this transport");
+				if (!liveBridge) return error(id, command.type, "Live voice is unavailable on this transport");
+				if (command.type === "neolive_mute" && liveBridge.engine !== "neolive")
+					return error(id, command.type, "No NeoPi live session is active");
 				try {
-					return success(id, "live_mute", liveBridge.setMuted(command.muted));
+					return success(id, command.type, liveBridge.setMuted(command.muted));
 				} catch (err) {
-					return error(id, "live_mute", err instanceof Error ? err.message : String(err));
+					return error(id, command.type, err instanceof Error ? err.message : String(err));
 				}
 			}
 
@@ -3345,6 +3362,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		input = claimRpcInput(),
 		launchModel,
 		createLiveSession,
+		createNeoLiveSession,
 		createDictationController,
 	} = options;
 	// Signal to RPC clients that the server is ready to accept commands
@@ -3450,7 +3468,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		settings: session.settings,
 	});
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
-	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+	const liveBridge = new RpcLiveBridge(session, output, createLiveSession, undefined, createNeoLiveSession);
 	const controlHost = controlHostFor(session);
 	if (controlHost) controlHost.liveBridge = liveBridge;
 	let lastDictationError: { message: string } | undefined;

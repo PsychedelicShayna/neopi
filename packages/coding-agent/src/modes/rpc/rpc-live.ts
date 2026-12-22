@@ -59,7 +59,7 @@ export interface RpcLiveStartResult {
 }
 
 /** Commands shared by the session's live owner across stdio, TUI, and control sockets. */
-export type RpcLiveControl = Pick<RpcLiveBridge, "start" | "stop" | "setMuted" | "active">;
+export type RpcLiveControl = Pick<RpcLiveBridge, "start" | "stop" | "setMuted" | "active" | "engine">;
 
 /** Visible assistant text: text blocks only, no thinking or tool calls. Shared with interactive mode. */
 export function extractVisibleAssistantText(message: AssistantMessage): string {
@@ -83,6 +83,7 @@ export class RpcLiveBridge {
 	/** Holds the slot while a `/neolive` call profile loads; stop clears it, so that start never opens the call. */
 	#starting: object | undefined;
 	#closing: Promise<void> | undefined;
+	#engine: LiveEngine = "live";
 	#pendingLevels: { input: number; output: number } | undefined;
 	#levelsTimer: NodeJS.Timeout | undefined;
 	#lastLevelsAt = Number.NEGATIVE_INFINITY;
@@ -106,9 +107,15 @@ export class RpcLiveBridge {
 		return this.#controller !== undefined || this.#starting !== undefined;
 	}
 
+	/** The engine of the session that is connecting, active, or closing. */
+	get engine(): LiveEngine | undefined {
+		return this.active ? this.#engine : undefined;
+	}
+
 	/** Connects a live session and resolves once it is recording (or, with `sdpOffer`, once the call is signaled). */
 	async start(options: RpcLiveStartOptions = {}): Promise<RpcLiveStartResult> {
 		if (this.active) throw new Error("A live session is already active");
+		this.#engine = options.engine ?? "live";
 		const neoProfile = options.engine === "neolive" ? await this.#claimNeoProfile(options) : undefined;
 		const voice = neoProfile ? neoProfile.voice : resolveLiveVoice(this.#session.settings, options.voice);
 		let terminated = false;

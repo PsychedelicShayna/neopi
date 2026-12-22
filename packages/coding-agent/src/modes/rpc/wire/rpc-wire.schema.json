@@ -804,6 +804,50 @@
 				"clientOmit": []
 			},
 			{
+				"name": "neolive_start",
+				"doc": "Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used.",
+				"params": "NeoliveStartParams",
+				"result": "NeoliveStartResult",
+				"nullable": false,
+				"unwrap": "voice",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "neolive_connect",
+				"doc": "Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.",
+				"params": "NeoliveConnectParams",
+				"result": "NeoliveConnectResult",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "neolive_stop",
+				"doc": "Stop the NeoPi live voice session, if any; a call on the other engine keeps running.",
+				"params": null,
+				"result": null,
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
+				"name": "neolive_mute",
+				"doc": "Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state.",
+				"params": "NeoliveMuteParams",
+				"result": "NeoliveMuteResult",
+				"nullable": false,
+				"unwrap": "muted",
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "dictation_start",
 				"doc": "Start draft-only speech-to-text; resolves once the microphone is recording.",
 				"params": "DictationStartParams",
@@ -12263,6 +12307,69 @@
 			}
 		},
 		"LiveMuteResult": {
+			"type": "object",
+			"properties": {
+				"muted": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"muted"
+			]
+		},
+		"NeoliveStartParams": {
+			"type": "object",
+			"properties": {
+				"voice": {
+					"type": "string"
+				}
+			}
+		},
+		"NeoliveStartResult": {
+			"type": "object",
+			"properties": {
+				"voice": {
+					"type": "string"
+				}
+			}
+		},
+		"NeoliveConnectParams": {
+			"type": "object",
+			"properties": {
+				"sdpOffer": {
+					"type": "string"
+				},
+				"voice": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"sdpOffer"
+			]
+		},
+		"NeoliveConnectResult": {
+			"type": "object",
+			"properties": {
+				"sdpAnswer": {
+					"type": "string"
+				},
+				"voice": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"sdpAnswer"
+			]
+		},
+		"NeoliveMuteParams": {
+			"type": "object",
+			"properties": {
+				"muted": {
+					"type": "boolean"
+				}
+			}
+		},
+		"NeoliveMuteResult": {
 			"type": "object",
 			"properties": {
 				"muted": {

@@ -160,6 +160,11 @@ export type RpcCommand =
 	| { id?: string; type: "live_connect"; engine?: LiveEngine; sdpOffer: string; voice?: string; instructions?: string }
 	| { id?: string; type: "live_stop" }
 	| { id?: string; type: "live_mute"; muted?: boolean }
+	// The same calls, always on NeoPi's engine
+	| { id?: string; type: "neolive_start"; voice?: string }
+	| { id?: string; type: "neolive_connect"; sdpOffer: string; voice?: string }
+	| { id?: string; type: "neolive_stop" }
+	| { id?: string; type: "neolive_mute"; muted?: boolean }
 
 	// Draft-only speech-to-text
 	| { id?: string; type: "dictation_start"; captureId: string }
@@ -1112,6 +1117,16 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	| { id?: string; type: "response"; command: "live_mute"; success: true; data: { muted: boolean } }
+	| { id?: string; type: "response"; command: "neolive_start"; success: true; data: { voice?: string } }
+	| {
+			id?: string;
+			type: "response";
+			command: "neolive_connect";
+			success: true;
+			data: { voice?: string; sdpAnswer: string };
+	  }
+	| { id?: string; type: "response"; command: "neolive_stop"; success: true }
+	| { id?: string; type: "response"; command: "neolive_mute"; success: true; data: { muted: boolean } }
 	// Draft-only speech-to-text
 	| { id?: string; type: "response"; command: "dictation_start"; success: true }
 	| { id?: string; type: "response"; command: "dictation_stop"; success: true; data: { text: string } }

@@ -8762,9 +8762,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Remote control of this terminal's calls: `live_*` commands drive the same call the user sees. */
 	#liveControl(): RpcLiveControl {
 		const running = () => this.#runningLiveController();
+		const engine = (): LiveEngine | undefined =>
+			this.neoLiveActive ? "neolive" : this.#liveCommandController.active ? "live" : undefined;
 		return {
 			get active() {
 				return running().active;
+			},
+			get engine() {
+				return engine();
 			},
 			start: async options => {
 				const engine = options?.engine ?? "live";

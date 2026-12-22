@@ -86,7 +86,10 @@ const session = new AgentSession({
 class FakeLiveSession implements RpcLiveSession {
 	muted = false;
 	#stopped: Promise<void> | undefined;
-	constructor(readonly options: LiveSessionControllerOptions) {}
+	constructor(
+		readonly options: Pick<LiveSessionControllerOptions, "callbacks" | "sdpOffer" | "voice" | "instructions">,
+		readonly engine?: "neolive",
+	) {}
 
 	get sdpAnswer(): string | undefined {
 		return this.options.sdpOffer === undefined ? undefined : `answer to ${this.options.sdpOffer}`;
@@ -107,7 +110,10 @@ class FakeLiveSession implements RpcLiveSession {
 
 	stop(): Promise<void> {
 		this.#stopped ??= (async () => {
-			await Bun.write(path.join(cwd, "live-stopped.json"), JSON.stringify({ voice: this.options.voice, instructions: this.options.instructions }));
+			await Bun.write(
+				path.join(cwd, "live-stopped.json"),
+				JSON.stringify({ engine: this.engine, voice: this.options.voice, instructions: this.options.instructions }),
+			);
 			this.options.callbacks.onTerminal();
 		})();
 		return this.#stopped;
@@ -162,5 +168,7 @@ class FakeDictationController implements RpcDictationController {
 
 await runRpcMode(session, {
 	createLiveSession: options => new FakeLiveSession(options),
+	createNeoLiveSession: ({ callbacks, sdpOffer, voice }) =>
+		new FakeLiveSession({ callbacks, sdpOffer, voice }, "neolive"),
 	createDictationController: () => new FakeDictationController(),
 });

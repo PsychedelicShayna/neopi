@@ -2651,6 +2651,20 @@ these sessions, because the server cannot hear the peer's playback.
 active. `live_mute` sets the microphone mute, or toggles it when `muted` is
 omitted, and fails when no session is active.
 
+NeoPi's own engine (the terminal's `/neolive`) has the same commands under its
+own names, without `instructions`: its live persona supplies them.
+
+- `{ id?, type: "neolive_start", voice?: string }` → `data: { voice?: string }`
+- `{ id?, type: "neolive_connect", sdpOffer: string, voice?: string }` → `data: { voice?: string, sdpAnswer: string }`
+- `{ id?, type: "neolive_stop" }`
+- `{ id?, type: "neolive_mute", muted?: boolean }` → `data: { muted: boolean }`
+
+`live_start` and `live_connect` run upstream's engine unless `engine: "neolive"`
+is given. The engine is fixed for the length of a call. `live_stop` and
+`live_mute` act on whichever call runs; `neolive_stop` and `neolive_mute` act
+only on a NeoPi call. Both engines send the `live_*` frames below, and only one
+call runs at a time.
+
 ```json
 { "id": "l1", "type": "live_start", "voice": "cedar" }
 { "id": "l1", "type": "response", "command": "live_start", "success": true, "data": { "voice": "sol" } }

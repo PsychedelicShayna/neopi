@@ -163,7 +163,15 @@ describe("RpcLiveBridge", () => {
 });
 
 describe("live commands over RPC", () => {
-	test("start/mute/stop wire shapes; frames bypass set_event_filter; stdin end stops the session", async () => {
+	interface LiveServer {
+		dir: string;
+		child: Bun.Subprocess<"pipe", "pipe", "pipe">;
+		seen: Record<string, unknown>[];
+		receive(): Promise<Record<string, unknown> | undefined>;
+		command(fields: object): Promise<Record<string, unknown>>;
+	}
+
+	async function withServer(run: (server: LiveServer) => Promise<void>): Promise<void> {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-live-"));
 		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "live-rpc-agent.ts")], {
 			cwd: dir,
@@ -195,6 +203,17 @@ describe("live commands over RPC", () => {
 			}
 		};
 		try {
+			await run({ dir, child, seen, receive, command });
+		} finally {
+			child.kill();
+			await child.exited;
+			await stderr;
+			await removeWithRetries(dir);
+		}
+	}
+
+	test("start/mute/stop wire shapes; frames bypass set_event_filter; stdin end stops the session", async () => {
+		await withServer(async ({ dir, child, seen, receive, command }) => {
 			while ((await receive())?.type !== "ready") {}
 			expect(await command({ type: "set_event_filter", events: ["agent_end"] })).toMatchObject({ success: true });
 			expect(await command({ type: "live_mute" })).toMatchObject({
@@ -244,11 +263,36 @@ describe("live commands over RPC", () => {
 			expect(await Bun.file(path.join(dir, "live-stopped.json")).json()).toEqual({
 				instructions: "Hey {{firstName}}",
 			});
-		} finally {
-			child.kill();
-			await child.exited;
-			await stderr;
-			await removeWithRetries(dir);
-		}
+		});
+	}, 60_000);
+
+	test("neolive_* always runs NeoPi's engine and never touches a call on the other one", async () => {
+		await withServer(async ({ dir, receive, command }) => {
+			while ((await receive())?.type !== "ready") {}
+			const stopped = () => Bun.file(path.join(dir, "live-stopped.json")).json();
+			expect(await command({ type: "live_start" })).toMatchObject({ success: true });
+			expect(await command({ type: "neolive_start" })).toMatchObject({ error: "A live session is already active" });
+			expect(await command({ type: "neolive_mute" })).toMatchObject({ error: "No NeoPi live session is active" });
+			expect(await command({ type: "neolive_stop" })).toMatchObject({ success: true });
+			expect(await command({ type: "live_mute" })).toMatchObject({ data: { muted: true } });
+			expect(await command({ type: "live_stop" })).toMatchObject({ success: true });
+			expect(await stopped()).not.toHaveProperty("engine");
+
+			expect(await command({ type: "neolive_connect" })).toMatchObject({
+				error: "neolive_connect requires a non-empty sdpOffer",
+			});
+			expect(await command({ type: "neolive_connect", sdpOffer: "v=0 offer" })).toMatchObject({
+				success: true,
+				command: "neolive_connect",
+				data: { sdpAnswer: "answer to v=0 offer" },
+			});
+			expect(await command({ type: "neolive_mute" })).toMatchObject({
+				command: "neolive_mute",
+				data: { muted: true },
+			});
+			expect(await command({ type: "neolive_stop" })).toMatchObject({ success: true });
+			expect(await stopped()).toMatchObject({ engine: "neolive" });
+			expect(await command({ type: "neolive_mute" })).toMatchObject({ error: "No NeoPi live session is active" });
+		});
 	}, 60_000);
 });

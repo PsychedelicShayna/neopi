@@ -8223,6 +8223,45 @@ pub struct LiveMuteResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveStartParams {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveStartResult {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveConnectParams {
+	#[serde(rename = "sdpOffer")]
+	pub sdp_offer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveConnectResult {
+	#[serde(rename = "sdpAnswer")]
+	pub sdp_answer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveMuteParams {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub muted: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveMuteResult {
+	pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DictationStartParams {
 	#[serde(rename = "captureId")]
 	pub capture_id: String,
@@ -11644,6 +11683,74 @@ impl Command for LiveMuteCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<LiveMuteResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.muted)
+	}
+}
+
+/// Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NeoliveStartCommand {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+impl Command for NeoliveStartCommand {
+	const NAME: &'static str = "neolive_start";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = Option<String>;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<NeoliveStartResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.voice)
+	}
+}
+
+/// Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeoliveConnectCommand {
+	#[serde(rename = "sdpOffer")]
+	pub sdp_offer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
+}
+
+impl Command for NeoliveConnectCommand {
+	const NAME: &'static str = "neolive_connect";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = NeoliveConnectResult;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<NeoliveConnectResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Stop the NeoPi live voice session, if any; a call on the other engine keeps running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NeoliveStopCommand {}
+
+impl Command for NeoliveStopCommand {
+	const NAME: &'static str = "neolive_stop";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ();
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		let _ = data;
+		Ok(())
+	}
+}
+
+/// Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NeoliveMuteCommand {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub muted: Option<bool>,
+}
+
+impl Command for NeoliveMuteCommand {
+	const NAME: &'static str = "neolive_mute";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = bool;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<NeoliveMuteResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.muted)
 	}
 }
 
