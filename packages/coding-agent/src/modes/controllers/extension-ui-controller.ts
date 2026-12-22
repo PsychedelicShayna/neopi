@@ -1091,7 +1091,31 @@ export class ExtensionUiController {
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text()) ask.setFocused?.(false);
 		else this.focusAsk();
+		// A dictated or restored draft owns typing as soon as it lands. Deliberate
+		// navigation back to the question is not undone by an unchanged draft.
+		const stopDraftWatch = createRoot(dispose => {
+			let hadDraft = !!this.ctx.composer.text();
+			effect(() => {
+				const hasDraft = !!this.ctx.composer.text();
+				if (hasDraft === hadDraft) return;
+				hadDraft = hasDraft;
+				untrack(() => {
+					if (this.#ask.peek() !== ask || !composerInPlace() || ask.hidden?.() || ask.promptOpen?.()) return;
+					if (hasDraft && this.ctx.shell.focused() === ask.node) this.#focusComposer();
+					else if (!hasDraft && this.#composerFocused()) this.focusAsk();
+				});
+			});
+			return dispose;
+		});
+		// Enter in the empty composer brings a hidden ask back.
+		const stopShow = this.ctx.composer.addKeyHandler(key => {
+			if (this.#ask.peek() !== ask || !ask.hidden?.() || !composerInPlace()) return false;
+			if (this.ctx.composer.text() || !this.#composerFocused()) return false;
+			return this.ctx.keybindings.matches(key, "tui.select.confirm") && this.focusAsk();
+		});
 		return () => {
+			stopShow();
+			stopDraftWatch();
 			detachSignal?.removeEventListener("abort", detach);
 			if (this.#ask.peek() !== ask) return;
 			this.#ask.set(undefined);
@@ -1177,6 +1201,14 @@ export class ExtensionUiController {
 					focused => model.focused.set(focused),
 					() => htmlFormKeyHints(model),
 					dialogOptions.detach,
+					{
+						hidden: () => untrack(model.hidden),
+						setHidden: hidden => {
+							if (this.ctx.shell.native()) return;
+							model.dropdown.set(undefined);
+							model.hidden.set(hidden);
+						},
+					},
 				);
 				// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
 				const askNode = this.#ask.peek()?.node;
@@ -1484,8 +1516,11 @@ export class ExtensionUiController {
 					// deferral relies on the model clearing its prompt guard in the synchronous resume
 					// after its lone `await` of the prompt (no await before the `finally`); adding one
 					// there reopens the drop-Enter race, so revisit this deferral then.
+					// A draft that landed meanwhile keeps the keys.
 					queueMicrotask(() => {
-						if (!closed) this.focusAsk();
+						if (closed) return;
+						if (this.ctx.composer.text()) this.#focusComposer();
+						else this.focusAsk();
 					});
 				};
 

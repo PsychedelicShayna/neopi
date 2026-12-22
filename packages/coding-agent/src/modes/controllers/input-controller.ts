@@ -508,6 +508,10 @@ export class InputController {
 	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
 	 */
 	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	/** Held input typed while an approval already owned the keys. */
+	readonly #heldAtApproval = new WeakSet<InputEvent>();
+	/** An image paste behind the held input failed or was cancelled: its submit keys may no longer answer anything. */
+	#heldPaste: "ok" | "cancelled" | "failed" = "ok";
 	/** Queued enhanced-paste handovers holding the composer's submissions until they run ({@link #afterHeldInput}). */
 	readonly #handoverReservations = new Map<() => void, () => void>();
 	/**
@@ -1393,6 +1397,7 @@ export class InputController {
 		)
 			return false;
 		this.#heldInput.push(entry);
+		if (typeof entry !== "function" && this.ctx.approvalOwnsComposer) this.#heldAtApproval.add(entry);
 		if (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length === 1) {
 			void composer.whenAttached().then(() => this.#replayHeldInput());
 		}
@@ -1406,6 +1411,7 @@ export class InputController {
 	 * cancels it through `hold.signal` and releases the hold.
 	 */
 	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
+		if (this.#imagePastes === 0 && this.#heldInput.length === 0) this.#heldPaste = "ok";
 		this.#imagePastes++;
 		let holding = true;
 		const abort = new AbortController();
@@ -1420,9 +1426,23 @@ export class InputController {
 			},
 			signal: abort.signal,
 		};
-		abort.signal.addEventListener("abort", hold.release, { once: true });
+		abort.signal.addEventListener(
+			"abort",
+			() => {
+				if (this.#heldPaste === "ok") this.#heldPaste = "cancelled";
+				hold.release();
+			},
+			{ once: true },
+		);
+		const settle = (failed: boolean): void => {
+			if (failed && holding) this.#heldPaste = "failed";
+			hold.release();
+		};
 		const pasted = paste(hold);
-		pasted.then(hold.release, hold.release);
+		pasted.then(
+			value => settle(value === false),
+			() => settle(true),
+		);
 		return pasted;
 	}
 
@@ -1448,8 +1468,28 @@ export class InputController {
 					queueMicrotask(() => this.#replayHeldInput());
 					return;
 				}
-			} else this.ctx.shell.input(held, { after: this.#holdInput });
+			} else if (!this.#dropsHeldAnswer(held)) this.ctx.shell.input(held, { after: this.#holdInput });
 		}
+	}
+
+	/**
+	 * Whether a held submit or approve key must not be replayed: a failed paste would submit an empty answer, and
+	 * an approval takes only keys typed at it, with no cancelled paste behind them.
+	 */
+	#dropsHeldAnswer(held: InputEvent): boolean {
+		if (held.type !== "key") return false;
+		const { key } = held;
+		const keybindings = this.ctx.keybindings;
+		if (
+			key.id !== "enter" &&
+			!keybindings.matches(key, "tui.input.submit") &&
+			!keybindings.matches(key, "app.approval.approve")
+		)
+			return false;
+		if (this.#heldPaste === "failed") return true;
+		return (
+			this.ctx.approvalOwnsComposer === true && (this.#heldPaste === "cancelled" || !this.#heldAtApproval.has(held))
+		);
 	}
 
 	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */

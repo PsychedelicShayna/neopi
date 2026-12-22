@@ -791,7 +791,10 @@ export class HtmlFormModel {
 	}
 
 	timeout(): void {
-		if (this.#end()) this.#callbacks.onTimeout?.(this.result());
+		if (!this.#end()) return;
+		// A note still being written goes along.
+		this.saveNote();
+		this.#callbacks.onTimeout?.(this.result());
 	}
 
 	/**
@@ -927,7 +930,10 @@ export class HtmlFormModel {
 		this.#keepScroll = false;
 		const handled = this.#key(routed);
 		if (!this.#keepScroll) this.scroll.set(0);
-		return handled;
+		if (handled || !isPrintable(routed) || !this.#callbacks.typeDraft) return handled;
+		// Text no row has a use for goes to the draft.
+		this.#callbacks.typeDraft(routed.text!);
+		return true;
 	}
 
 	/** {@link painted} when it is of the open field and row; keys since the last frame may have moved on. */

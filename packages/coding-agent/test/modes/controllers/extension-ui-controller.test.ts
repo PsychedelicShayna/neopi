@@ -246,7 +246,24 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.controller.composerAsk()).toBeUndefined();
 	});
 
-	it("returns notes for the selected option without changing form values", async () => {
+	it("returns notes on chosen and unchosen options without changing form values", async () => {
+		const h = makeHarness();
+		const pending = h.controller.showFormDialog(formHtml);
+		h.term.type("nleft out");
+		h.press("enter", "down");
+		h.term.type("nshared cache");
+		h.press("enter", "space", "tab", "enter");
+		expect(await pending).toEqual({
+			data: { db: "postgres" },
+			notes: [
+				{ name: "db", question: "Database", option: "SQLite", unchosen: true, text: "left out" },
+				{ name: "db", question: "Database", option: "Postgres", value: "postgres", text: "shared cache" },
+			],
+		});
+	});
+
+	// v19.8.6 also sends notes on options left unchosen, marked as such; the case above covers it.
+	it.skip("returns notes for the selected option without changing form values", async () => {
 		const harness = makeHarness();
 		const pending = harness.controller.showFormDialog(formHtml);
 		expect(harness.askSlot()).toBe(true);
@@ -624,6 +641,10 @@ describe("ExtensionUiController image paste into prompts", () => {
 		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 		"base64",
 	);
+
+	beforeAll(async () => {
+		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
+	});
 
 	/** A harness whose image pastes run through a real input controller reading `PNG` from the clipboard. */
 	function imageHarness() {
@@ -1103,7 +1124,27 @@ describe("ExtensionUiController tool approval", () => {
 		}
 	});
 
-	it("hides the approval draft caret when focus leaves, and restores it when an overlay closes", async () => {
+	it("hides the approval draft caret under an overlay and gives it back to the composer after a denial", async () => {
+		const { h, pending } = approving();
+		h.term.type("draft");
+		const cursor = h.term.cursor();
+		expect(cursor).not.toBeNull();
+		const overlay = h.ctx.shell.overlays.show(() => new UiNode("text", { text: "Nested view" }));
+		h.term.render();
+		expect(h.term.cursor()).toBeNull();
+		overlay.close();
+		h.term.render();
+		expect(h.term.cursor()).toEqual(cursor);
+		h.press("ctrl+c");
+		expect(await pending).toBe("deny");
+		expect(h.composerFocused()).toBe(true);
+		h.term.render();
+		const row = h.term.screen().findIndex(line => line.includes("draft"));
+		expect(h.term.cursor()).toEqual({ row, col: h.term.screen()[row]!.indexOf("draft") + 5 });
+	});
+
+	// In NeoPi Escape never answers an approval: Ctrl+C denies and keeps the draft. The case above covers the caret.
+	it.skip("hides the approval draft caret when focus leaves, and restores it when an overlay closes", async () => {
 		const { h, pending } = approving();
 		try {
 			h.term.type("draft");
@@ -1139,13 +1180,28 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.steering()).toEqual(["don't run that"]);
 	});
 
-	it.each(["Escape", "Deny button", "Deny choice"])("%s denies without sending or clearing the draft", async how => {
+	it("Escape leaves an approval open; Ctrl+C denies without sending or clearing the draft", async () => {
+		const { h, pending } = approving();
+		h.press("escape");
+		h.term.type("unfinished");
+		h.press("escape");
+		expect(h.approvalSlot()).toBe(true);
+		h.press("ctrl+c");
+		expect(await pending).toBe("deny");
+		expect(h.steering()).toEqual([]);
+		expect(h.composer.text()).toBe("unfinished");
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	// In NeoPi Escape never answers an approval; the case above covers it.
+	it.skip("Escape denies without sending or clearing the draft", () => {});
+
+	it.each(["Deny button", "Deny choice"])("%s denies without sending or clearing the draft", async how => {
 		const { h, pending } = approving();
 		h.term.type("unfinished");
 		const dialog = h.ctx.shell.focused()!;
 		const child = (key: string) => dialog.children().find(node => node.key() === key)!;
-		if (how === "Escape") h.press("escape");
-		else if (how === "Deny button") {
+		if (how === "Deny button") {
 			const actions = child("actions");
 			const deny = actions.children().find(node => node.key() === "deny")!;
 			bubbleEvent([dialog, actions, deny], { type: "action", key: "ask/actions/deny", act: "deny", mods: [] });
@@ -1156,7 +1212,32 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.composerFocused()).toBe(true);
 	});
 
-	it("edits chips atomically and clears on Ctrl+C before returning Enter to the empty approval", async () => {
+	it("edits chips atomically, preserves the draft on interrupt and re-arms a fresh empty approval", async () => {
+		const h = makeHarness();
+		h.steerOnSubmit();
+		h.composer.setText("keep ");
+		h.composer.insertTextAttachment("discard this attachment");
+		h.composer.addKeyHandler(key => key.id === "backspace");
+		const pending = h.controller.showCollabAwareApproval(prompt);
+		now = 2_000;
+		h.press("left", "backspace"); // Before the space after the chip.
+		expect(h.composer.chips()).toHaveLength(0);
+		expect(h.composer.text()).toBe("keep  ");
+		h.term.press("ctrl+c", { kind: "release" });
+		expect(h.approvalSlot()).toBe(true);
+		h.press("ctrl+c");
+		expect(await pending).toBe("deny");
+		expect(h.composer.text()).toBe("keep  ");
+		h.composer.clearDraft();
+		const next = h.controller.showCollabAwareApproval(prompt);
+		now = 3_000;
+		h.press("enter");
+		expect(await next).toBe("once");
+		expect(h.steering()).toEqual([]);
+	});
+
+	// In NeoPi Ctrl+C denies the call and keeps the draft; the case above covers it.
+	it.skip("edits chips atomically and clears on Ctrl+C before returning Enter to the empty approval", async () => {
 		const h = makeHarness();
 		h.steerOnSubmit();
 		h.composer.setText("keep ");
@@ -1275,6 +1356,24 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await pasted).toBe(false);
 		expect(h.approvalSlot()).toBe(true);
 		h.term.press("escape");
+		expect(h.approvalSlot()).toBe(true);
+		h.term.press("ctrl+c");
+		expect(await pending).toBe("deny");
+	});
+
+	it("an Enter typed before the approval opened cannot approve it once a paste stops holding input", async () => {
+		const h = makeHarness();
+		const clipboard = Promise.withResolvers<string>();
+		const input = installInput(h, () => clipboard.promise);
+		h.composer.setText("draft");
+		const pasted = input.handleImagePaste();
+		h.term.press("enter");
+		h.composer.setText("");
+		const pending = h.controller.showCollabAwareApproval(prompt);
+		now = 2_000;
+		clipboard.resolve("");
+		await pasted;
+		await Promise.resolve();
 		expect(h.approvalSlot()).toBe(true);
 		h.term.press("ctrl+c");
 		expect(await pending).toBe("deny");
@@ -1473,7 +1572,22 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes.slice(1)).toEqual([report("state=working:app=npi")]);
 	});
 
-	it("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
+	it("reports nothing for a user-opened dialog, and resumes NeoPi's record after one that blocks", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const confirm = ui.confirm("Approve deployment?", "terraform apply");
+		const menu = h.controller.showHookSelector("Pasted 239 lines", ["Paste inline"], undefined, { kind: "user" });
+		expect(writes).toEqual([blocked("permission", "Approve deployment? terraform apply")]);
+		h.press("enter");
+		expect(await confirm).toBe(true);
+		expect(writes.slice(1)).toEqual([report("state=working:app=npi")]);
+		h.press("escape");
+		expect(await menu).toBeUndefined();
+		expect(writes).toHaveLength(2);
+	});
+
+	// NeoPi reports itself as npi; the case above covers it.
+	it.skip("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const confirm = ui.confirm("Approve deployment?", "terraform apply");

@@ -486,6 +486,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		invalidateSecretsAutocomplete: vi.fn(),
 		showHookSelector: vi.fn(async () => undefined),
 		closeTranscriptCopyMode: vi.fn(),
+		handleTangentEscape: vi.fn(() => false),
 		addMessageToChat: vi.fn(() => []),
 		showCommandReport: vi.fn(),
 		requestShutdown: vi.fn(),
