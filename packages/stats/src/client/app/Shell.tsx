@@ -5,6 +5,7 @@ import { useLiveStatus } from "../data/live";
 import type { TimeRange } from "../types";
 import { useTranslation } from "../i18n";
 import { Segmented } from "../ui";
+import * as statsTheme from "../useSystemTheme";
 import { CloseButton } from "./CloseButton";
 import { isDialogOpen, isTypingTarget } from "./keys";
 import { LiveChip } from "./LiveChip";
@@ -27,7 +28,7 @@ const RANGE_OPTIONS = TIME_RANGES.map((range, i) => ({
 
 /**
  * Fixed glass topbar + naked sidebar framing one inset content panel. Owns
- * the global keyboard shortcuts: `1`–`6` pick a range, `g` then a letter jumps
+ * the global keyboard shortcuts: `1`–`8` pick a range, `g` then a letter jumps
  * to a page.
  */
 export function Shell({ section, onSectionChange, range, onRangeChange, children }: ShellProps) {
@@ -79,17 +80,8 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 					<span className="topbar-hide-narrow">
 						<LiveChip />
 					</span>
-					<Segmented
-						options={RANGE_OPTIONS.map(option => ({
-							...option,
-							label: tr(`range.${option.value}`, option.label),
-							title: tr(`range.title.${option.value}`, option.title),
-						}))}
-						value={range}
-						onChange={onRangeChange}
-						aria-label={tr("shell.time_range", "Time range")}
-					/>
-					<ThemeToggle />
+					<Segmented options={RANGE_OPTIONS} value={range} onChange={onRangeChange} aria-label="Time range" />
+					<ThemeToggle store={statsTheme} className="btn" data-variant="ghost" data-icon="true" iconSize={15} />
 					<CloseButton />
 				</div>
 				{progress !== undefined && (
@@ -126,7 +118,7 @@ export function Shell({ section, onSectionChange, range, onRangeChange, children
 				))}
 				<div className="sidebar-foot micro">
 					<span>
-						<span className="kbd">1</span>–<span className="kbd">6</span> {tr("shell.range", "range")}
+						<span className="kbd">1</span>–<span className="kbd">8</span> {tr("shell.range", "range")}
 					</span>
 					<span>
 						<span className="kbd">G</span> {tr("shell.jump", "then letter to jump")}

@@ -1,16 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { formatKernelRestartNotice } from "@oh-my-pi/pi-coding-agent/eval/executor-base";
-import {
-	disposeVmContextsByOwner,
-	executeInVmContext,
-	snapshotVmContext,
-} from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython,
-	shadowPlanPythonIfPresent,
-} from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { disposeVmContextsByOwner, executeInVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { disposeKernelSessionsByOwner, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 function createSession(ownerId: string): ToolSession {
@@ -65,10 +57,6 @@ describe("owner-scoped retained kernel resets", () => {
 				"[ 17, 19, 'undefined' ]",
 			);
 
-			expect(
-				(await snapshotVmContext({ sessionKey: sessionId, sessionId, cwd: process.cwd(), ownerId: childId }))
-					?.values,
-			).toEqual({ childValue: 23 });
 			expect(await run(child, "print([typeof childValue]); globalThis.childValue = 29; void 0;", true)).toBe(
 				"[ 'undefined' ]",
 			);
@@ -164,14 +152,6 @@ describe("owner-scoped retained kernel resets", () => {
 				"17 19 False",
 			);
 
-			const projected = await shadowPlanPythonIfPresent({
-				cwd: process.cwd(),
-				sessionId,
-				kernelOwnerId: childId,
-				code: "print(child_value)",
-			});
-			expect(projected?.snapshot.values.child_value).toBe(23);
-			expect(projected?.snapshot.values.parent_value).toBeUndefined();
 			expect(await run(childId, "print('child_value' in globals())\nchild_value = 29", true)).toBe("False");
 			expect(await run(childId, "print(child_value)")).toBe("29");
 

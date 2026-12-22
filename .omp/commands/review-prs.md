@@ -39,13 +39,61 @@ Ambiguous: `worthy`; the owner decides on a real branch.
 
 #### Checkout and review
 
-Apply the [owner-head check](../../docs/agents/review.md#running-pr-code).
-Contributor heads stay read-only: use the diff and report blockers without a
-local fix. For a verified owner head, if authorized to fix it, fetch the head
-from `origin` and create an ovnfs checkout pinned to the verified SHA per
-[policy](../../docs/agents/policy.md#branches-and-topic-checkouts). Check the
-checkout SHA before running code. Refresh the check when the head changes.
-Merge the base only to resolve a real conflict and never rebase.
+```bash
+gh_PR=<NUMBER>
+# pr_checkout creates ~/.omp/wt/<encoded-repo>/pr-<N>/ and configures push remote
+```
+
+MUST use `github pr_checkout`, not raw `gh pr checkout`: it creates a dedicated worktree wired for later `pr_push`.
+
+#### Symlink build artifacts
+
+Before any worktree build/test, from the worktree symlink main-checkout outputs to avoid `cargo build` / native-loader recompilation:
+
+```bash
+MAIN="<absolute path to main worktree, e.g. ~/Projects/pi>"
+WT="$(pwd)"
+
+# Rust target dir
+ln -snf "$MAIN/target"        "$WT/target"
+
+# Prebuilt native addon (avoids 30s+ napi-rs rebuild). Link only the .node
+# binaries — the rest of packages/natives/native/ is tracked by git, so
+# folder-level symlinks would shadow PR-modified files and break review.
+for f in "$MAIN"/packages/natives/native/*.node; do
+  [ -e "$f" ] && ln -snf "$f" "$WT/packages/natives/native/"
+done
+```
+
+Before `pr_checkout`, derive `$MAIN` from original cwd: `git rev-parse --show-toplevel`. Symlinks MUST use absolute paths: worktree is outside main repo; relative paths break. NEVER symlink `$MAIN/node_modules` (hoisted `@oh-my-pi/*` links resolve into `$MAIN/packages/*`, inherits stale deps, skips `prepare`) or whole `packages/natives/native/` (shadows tracked PR changes).
+
+#### Rebase
+
+```bash
+git fetch origin main
+git rebase origin/main
+```
+
+Mechanical conflicts (formatting, import order, adjacent edits): resolve, continue. Semantic conflicts: abort, note final report, do not commit.
+
+#### Review and fix
+
+Review for correctness, security, regressions, breaking-change impact, and new-path test coverage. Fix merge blockers only: build/test failure, obvious PR-introduced bugs, or edge cases required by the PR's goal. Do NOT taste-rewrite, unrelated-refactor, or expand scope.
+
+Only after the rebase completes cleanly and static review approves any `package.json`, `bun.lock`, or `prepare`/generator changes, install worktree-local deps before running builds/tests: `bun install --frozen-lockfile` (for untrusted external PRs, run in an isolated environment or pass `--ignore-scripts` and run only audited generators).
+
+Each fix: read existing patterns; follow `AGENTS.md` conventions; add/update behavior-change tests; run targeted area test files only—no project-wide subagent tests. End with `bun fmt` over union of edited files.
+
+#### Commit
+
+One conventional commit/logical fix atop rebased PR branch:
+
+```bash
+git add -A
+git commit -m "fix(<scope>): <what & why>
+
+Addresses review feedback on #<PR>."
+```
 
 Review correctness, security, regressions, breaking-change impact and coverage.
 Fix merge blockers within scope; run focused checks directly and commit signed

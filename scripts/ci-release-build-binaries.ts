@@ -51,8 +51,8 @@ const targets: BinaryTarget[] = [
 		id: "linux-musl-x64",
 		platform: "linux",
 		arch: "x64",
-		target: "bun-linux-x64-musl-baseline",
-		outfile: "packages/coding-agent/binaries/npi-linux-musl-x64",
+		target: "bun-linux-x64-baseline-musl",
+		outfile: "packages/coding-agent/binaries/omp-linux-musl-x64",
 	},
 	{
 		id: "linux-musl-arm64",
@@ -151,11 +151,11 @@ async function buildBinary(target: BinaryTarget, buildInfo: BuildIdentity): Prom
 async function generateBundle(): Promise<void> {
 	if (isDryRun) {
 		console.log("DRY RUN bun run gen:stats");
-		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer --check");
+		console.log("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer");
 		return;
 	}
 	await runCommand(["bun", "run", "gen:stats"], repoRoot);
-	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer", "--check"], repoRoot);
+	await runCommand(["bun", "--cwd=packages/collab-web", "run", "gen:export-viewer"], repoRoot);
 }
 
 async function resetArtifacts(): Promise<void> {

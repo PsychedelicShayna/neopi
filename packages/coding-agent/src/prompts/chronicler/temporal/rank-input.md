@@ -1,7 +1,7 @@
-Recollection: {{query}}
+Recollection: {{ query }}
 
-{{#each candidates}}
-### Candidate `{{key}}` — {{label}}
-{{{text}}}
+{% for candidate in candidates %}
+### Candidate `{{ candidate.key }}` — {{ candidate.label }}
+{{ candidate.text }}
 
-{{/each}}
+{% endfor %}

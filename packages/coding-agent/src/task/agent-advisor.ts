@@ -1,4 +1,4 @@
-import type { AgentAdvisor, InlineAgentAdvisor } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import type { AgentAdvisor, InlineAgentAdvisor } from "../modes/view-model/overlays/agent-definition-fields";
 import { listNamedAdvisors } from "../advisor/config";
 import {
 	type AgentAdvisorSelection,

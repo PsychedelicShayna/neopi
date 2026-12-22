@@ -11,8 +11,8 @@ import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: 
 import { AgentRegistry } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
 import { escapeHarnessTags } from "../session/harness-tags";
-import { formatBytes, formatDuration } from "@oh-my-pi/pi-tui/render/render-utils";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { formatBytes, formatDuration } from "@oh-my-pi/pi-utils";
+import type { SingleResult } from "./task-details";
 
 /**
  * Largest output inlined whole. A cut output costs the parent a
@@ -83,20 +83,11 @@ export function formatTaskResultSummary(
 				agentName: result.agent,
 				id: result.id,
 				status,
+				model: result.resolvedModel,
+				fallback: result.resolvedModelIsFallback === true,
 				duration: formatDuration(options.totalDurationMs),
 				abortReason: result.aborted ? escapeHarnessTags(result.abortReason ?? "") || undefined : undefined,
 				error: error === undefined ? undefined : escapeHarnessTags(error),
-				effortPolicy: result.effortPolicy
-					? {
-							model: result.effortPolicy.model,
-							requested: result.effortPolicy.requested ?? result.effortPolicy.model,
-							origin: result.effortPolicy.origin ?? "default",
-							supported: result.effortPolicy.supported.join(", ") || "none",
-							permitted: result.effortPolicy.permitted.join(", ") || "none",
-							rule: result.effortPolicy.selector ?? "none",
-							alternatives: result.effortPolicy.alternatives.join(", ") || "none",
-						}
-					: undefined,
 				resumable,
 				preview: escapeHarnessTags(truncated ? previewHead(output) : output),
 				truncated,
@@ -107,6 +98,11 @@ export function formatTaskResultSummary(
 						}
 					: undefined,
 				mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
+				handedOffJobs: result.handedOffJobs?.map(job => ({
+					...job,
+					label: escapeHarnessTags(job.label),
+					deadline: job.deadlineAt !== undefined ? new Date(job.deadlineAt).toISOString() : undefined,
+				})),
 			},
 			{ cwd: options.cwd, kind: "notice" },
 		);

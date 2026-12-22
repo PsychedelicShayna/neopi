@@ -32,8 +32,8 @@ async function waitFor(condition: () => boolean, timeoutMs: number): Promise<boo
 
 describe("--exit-with-parent for RPC", () => {
 	test("is parsed, opt-in, and advertised as a capability", () => {
-		expect(parseArgs(["--mode", "rpc", "--exit-with-parent"]).exitWithParent).toBe(true);
-		expect(parseArgs(["--mode", "rpc"]).exitWithParent).toBeUndefined();
+		expect(parseArgs(["--mode", "rpc", "--exit-with-parent"])).toMatchObject({ exitWithParent: true });
+		expect(parseArgs(["--mode", "rpc"])).not.toHaveProperty("exitWithParent", true);
 		expect(RPC_CAPABILITIES).toContain("exit_with_parent");
 		expect(RPC_INPUT_CLOSED_TEARDOWN_MS).toBeLessThanOrEqual(10_000);
 	});

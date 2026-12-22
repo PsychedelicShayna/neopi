@@ -1,6 +1,9 @@
 import { parseFrontmatterFile } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { AGENT_DEFINITION_FIELDS, type AgentDefinitionDraft } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import {
+	AGENT_DEFINITION_FIELDS,
+	type AgentDefinitionDraft,
+} from "../modes/view-model/overlays/agent-definition-fields";
 import { parseAgent } from "./agents";
 
 /**

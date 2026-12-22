@@ -16,7 +16,7 @@ import {
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgAdvisorEnabled, cfgAdvisorDeliveryConcern } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { SessionManager, extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { AgentDefinitionDraft } from "@oh-my-pi/pi-tui/overlays/agent-definition-editor";
+import type { AgentDefinitionDraft } from "../../src/modes/view-model/overlays/agent-definition-fields";
 
 let dir: string;
 let project: string;

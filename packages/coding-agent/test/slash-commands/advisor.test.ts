@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { provenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
-import { initTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { InteractiveModeContext } from "../../src/modes/types";
 import type { AgentSession } from "../../src/session/agent-session";
 import { executeAcpBuiltinSlashCommand } from "../../src/slash-commands/acp-builtins";

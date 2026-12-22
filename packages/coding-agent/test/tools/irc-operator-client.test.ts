@@ -1,7 +1,7 @@
 import { expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
@@ -68,7 +68,7 @@ it("sends operator DMs and restores a private client snapshot without copying it
 		expect(restored.model.conversations()[0]).toMatchObject({ id: conversationId, pinned: true });
 		expect(restored.model.notificationLevel(conversationId)).toBe("none");
 		expect(delivered).toHaveLength(1);
-		await manager.fork({ copyArtifacts: true });
+		await manager.fork(undefined, { copyArtifacts: true });
 		expect(manager.getSessionId()).not.toBe(oldId);
 		const forked = new OperatorIrcClient(root, session, options);
 		clients.push(forked);

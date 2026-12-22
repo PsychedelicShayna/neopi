@@ -1,57 +1,33 @@
-/**
- * `npi browser-relay` — drive the user's own Chrome tabs.
- */
 import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import {
-	BROWSER_RELAY_ACTIONS,
-	type BrowserRelayAction,
-	DEFAULT_RELAY_PORT,
-	runBrowserRelayCommand,
-} from "../cli/browser-relay-cli";
+import { BROWSER_RELAY_ACTIONS, runBrowserRelayCommand } from "../cli/browser-relay-cli";
+import { browserRelayHelp } from "../cli/command-help";
 
 export default class BrowserRelay extends Command {
-	static description = "Run the local CDP relay that lets the browser prelude drive your own Chrome tabs";
+	static description = browserRelayHelp.description;
 
 	static args = {
 		action: Args.string({
-			description: `Action: ${BROWSER_RELAY_ACTIONS.join(" | ")} (default serve)`,
+			description: `Action: ${BROWSER_RELAY_ACTIONS.join(" | ")} (Chrome launches native-host)`,
 			options: [...BROWSER_RELAY_ACTIONS],
-			required: false,
+			required: true,
 		}),
 	};
 
 	static flags = {
-		port: Flags.integer({ char: "p", description: "Port to listen on", default: DEFAULT_RELAY_PORT }),
-		token: Flags.string({ description: "Require the extension to present this token" }),
-		dir: Flags.string({
-			description: "Extension install directory (install; default ~/.omp/browser-relay/extension)",
-		}),
-		"no-group": Flags.boolean({
-			description: `Don't gather controllable tabs into an '${PRODUCT_NAME}' tab group`,
-			default: false,
-		}),
-		verbose: Flags.boolean({ char: "v", description: "Log relay traffic summaries to stderr", default: false }),
+		dir: Flags.string({ description: "Extension install directory (install only)" }),
 	};
 
-	static get examples(): string[] {
-		return [
-			`${APP_NAME} browser-relay install    # ${t("cli.commands.browser-relay.example.install")}`,
-			`${APP_NAME} browser-relay            # ${t("cli.commands.browser-relay.example.serve")}`,
-			`${APP_NAME} browser-relay -p 9333 --token s3cret`,
-		];
-	}
+	static examples = [
+		`${APP_NAME} browser-relay install    # install the ${PRODUCT_NAME} extension files and native host, then load unpacked in Chrome`,
+		`${APP_NAME} browser-relay sync       # sync every registered extension directory`,
+		`${APP_NAME} browser-relay chill      # restart Chrome without the "started debugging this browser" infobar`,
+	];
 
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(BrowserRelay);
-		await runBrowserRelayCommand({
-			action: (args.action as BrowserRelayAction | undefined) ?? "serve",
-			port: flags.port,
-			token: flags.token,
-			dir: flags.dir,
-			group: !flags["no-group"],
-			verbose: flags.verbose,
-		});
+		const action = BROWSER_RELAY_ACTIONS.find(candidate => candidate === args.action);
+		if (action === undefined) throw new Error(`Unknown action: ${args.action}`);
+		await runBrowserRelayCommand({ action, dir: flags.dir });
 	}
 }

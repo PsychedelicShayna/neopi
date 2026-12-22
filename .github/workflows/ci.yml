@@ -22,11 +22,11 @@ concurrency:
 
 env:
    FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-   # native_addons builds the pair TS jobs need; native_addons_cross builds the
-   # rest. Together they must equal //:natives-all (checked in the cross job),
+   # native_addons provides the linux-x64 addon TS jobs need; native_addons_cross
+   # builds the rest. Together they must equal //:natives-all (checked in the cross job),
    # so a filegroup addition cannot silently skip both.
-   NATIVES_X64_TARGETS: natives-linux-x64-baseline natives-linux-x64-modern
-   NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64-baseline natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64-baseline natives-win32-arm64 natives-win32-x64-baseline
+   NATIVES_X64_TARGETS: natives-linux-x64
+   NATIVES_CROSS_TARGETS: natives-darwin-arm64 natives-darwin-x64 natives-linux-arm64 natives-linux-musl-arm64 natives-linux-musl-x64 natives-win32-arm64 natives-win32-x64
    # Per-test wall-clock ceiling (seconds) for scripts/ci-test-ts.ts. The
    # SQLite/subprocess-heavy coding-agent suites run slower on CI runners,
    # which put several cases (model-registry refresh, session fork, credential
@@ -47,7 +47,7 @@ jobs:
          core: ${{ steps.paths.outputs.core }}
          native: ${{ steps.paths.outputs.native }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
            if: env.FULL_CI != 'true'
            with:
               fetch-depth: 2
@@ -92,7 +92,7 @@ jobs:
          github-tag: ${{ steps.fork.outputs.release-tag }}
          github-channel: ${{ steps.fork.outputs.channel }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - name: Resolve append-only GitHub release tag
            id: fork
            shell: bash
@@ -117,7 +117,7 @@ jobs:
       if: needs.changes.outputs.core == 'true'
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - name: Verify Rust license compliance (cargo-deny 0.20.2)
            if: needs.changes.outputs.native == 'true'
@@ -177,7 +177,7 @@ jobs:
       if: needs.changes.outputs.native == 'true'
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
          - name: Check crate_universe entry
            run: bun scripts/gen-bazel-lock.ts --check
@@ -197,7 +197,7 @@ jobs:
       if: needs.changes.outputs.native == 'true'
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - id: cache
            uses: ./.github/actions/bazel-cache
@@ -234,7 +234,7 @@ jobs:
    native_targets:
       name: Resolve native addon targets
       needs: [changes]
-      if: github.event_name != 'pull_request' && needs.changes.outputs.core == 'true'
+      if: needs.changes.outputs.core == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.native == 'true')
       runs-on: ubuntu-22.04
       outputs:
          x64: ${{ steps.lists.outputs.x64 }}
@@ -252,11 +252,11 @@ jobs:
                 echo "cross=$(printf '%s\n' "${cross[@]}" | jq -R . | jq -sc .)"
               } >> "$GITHUB_OUTPUT"
 
-   # Restore each Linux x64 addon by exact native source key or build it with
-   # Bazel and save it. Pushes and dispatches use these for the TS test fan-out.
+   # Restore the Linux x64 addon by exact native source key or build it with
+   # Bazel and save it. Pushes, dispatches and PRs that change native sources
+   # use it for the TS test fan-out.
    native_legs_x64:
       name: "Native addon: ${{ matrix.target }}"
-      if: github.event_name != 'pull_request'
       needs: [native_targets]
       runs-on: ubuntu-22.04
       # actions: write lets the leg prune superseded addon cache entries.
@@ -268,7 +268,7 @@ jobs:
          matrix:
             target: ${{ fromJSON(needs.native_targets.outputs.x64) }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/native-addon
            with:
               target: ${{ matrix.target }}
@@ -291,70 +291,58 @@ jobs:
          matrix:
             target: ${{ fromJSON(needs.native_targets.outputs.cross) }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/native-addon
            with:
               target: ${{ matrix.target }}
               group: cross
 
-   # Provides the linux-x64 addon pair every downstream TS job installs.
+   # Provides the linux-x64 addon every downstream TS job installs.
    #
-   # PRs never build. They restore the pair a nightly or neopi push built for
-   # the same native sources from actions/cache: the per-target entries the
-   # native_legs_x64 legs save, keyed on the native-addon-key hash of every
-   # native build input. With no exact entry (the PR changes native inputs,
-   # or its base has not built this state yet) they take the newest entry,
-   # and with none at all the latest npm release. The workspace loader skips
-   # its version sentinel for workspace loads, so any of these load under a
-   # newer checkout. Testing against the base branch's build instead of the
-   # last release keeps merged-but-unreleased native fixes from failing every
-   # PR that did not touch Rust (a merged grep fix plus its TS test failed 75
-   # PR runs against the 18.3.1 addon).
+   # A PR that leaves native sources alone never builds. It restores the addon a
+   # nightly or neopi push built for the same sources from actions/cache, keyed
+   # on the native-addon-key hash of every native build input. Without an exact
+   # entry it takes the newest one, and without any the npm release.
    #
-   # Non-PR runs collect the pair from native_legs_x64, whose legs only ever
-   # use an exact cache key, so the TS fan-out starts as soon as both legs
-   # finish. Job name says "bazel" for continuity with required checks.
+   # Pushes, dispatches and PRs that change native sources collect the addon from
+   # native_legs_x64, which only ever uses an exact cache key: TypeScript that
+   # calls a new native export cannot be tested against an older addon. Job name
+   # says "bazel" for continuity with required checks.
    native_addons:
       name: Build native addons (bazel)
       needs: [changes, native_legs_x64]
       if: ${{ !cancelled() && needs.changes.outputs.core == 'true' &&
-         (github.event_name == 'pull_request' || needs.native_legs_x64.result == 'success') }}
+         (needs.native_legs_x64.result == 'success' ||
+          (github.event_name == 'pull_request' && needs.native_legs_x64.result == 'skipped')) }}
       runs-on: ubuntu-22.04
       outputs:
          # "<artifact-relative path>=<sha256>" pairs; kata consumers restore
          # these from the in-cluster stash (see native-artifacts).
          stash: ${{ steps.stage.outputs.stash }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-         # ---- PR path: base-built addons from actions/cache, else npm ----
+         # ---- TypeScript-only PRs: base-built addon from actions/cache, else npm ----
          # `ci-natives` is a plain workspace-relative path on purpose: the
          # cache version hashes the literal path list, so the saving leg and
          # this restore must spell it identically, and upload-artifact skips
          # dot-directories by default.
          - id: natives-key
-           if: github.event_name == 'pull_request'
+           if: needs.native_legs_x64.result != 'success'
            uses: ./.github/actions/native-addon-key
-         - name: Restore base-built linux-x64-baseline addon
-           id: natives-cache-baseline
-           if: github.event_name == 'pull_request'
+         - name: Restore base-built linux-x64 addon
+           id: natives-cache
+           if: needs.native_legs_x64.result != 'success'
            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
            with:
               path: ci-natives
-              key: native-addon-v1-natives-linux-x64-baseline-${{ steps.natives-key.outputs.hash }}
+              key: native-addon-v1-natives-linux-x64-${{ steps.natives-key.outputs.hash }}
+              # Entries saved before the x64 variants merged are named
+              # natives-linux-x64-baseline-*, which this prefix also matches.
               restore-keys: |
-                 native-addon-v1-natives-linux-x64-baseline-
-         - name: Restore base-built linux-x64-modern addon
-           id: natives-cache-modern
-           if: github.event_name == 'pull_request'
-           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-           with:
-              path: ci-natives
-              key: native-addon-v1-natives-linux-x64-modern-${{ steps.natives-key.outputs.hash }}
-              restore-keys: |
-                 native-addon-v1-natives-linux-x64-modern-
-         - name: Fetch release native addons (npm)
-           if: github.event_name == 'pull_request' && (steps.natives-cache-baseline.outputs.cache-matched-key == '' || steps.natives-cache-modern.outputs.cache-matched-key == '')
+                 native-addon-v1-natives-linux-x64-
+         - name: Fetch release native addon (npm)
+           if: needs.native_legs_x64.result != 'success' && hashFiles('ci-natives/natives-linux-x64/*.node') == ''
            shell: bash
            run: |
               set -euo pipefail
@@ -367,31 +355,27 @@ jobs:
               echo "Fetching $tarball"
               curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
               rm -rf ci-natives
-              mkdir -p ci-natives/natives-linux-x64-baseline ci-natives/natives-linux-x64-modern
-              cp "$RUNNER_TEMP/package/pi_natives.linux-x64-baseline.node" ci-natives/natives-linux-x64-baseline/
-              cp "$RUNNER_TEMP/package/pi_natives.linux-x64-modern.node" ci-natives/natives-linux-x64-modern/
+              mkdir -p ci-natives/natives-linux-x64
+              cp "$RUNNER_TEMP/package/pi_natives.linux-x64.node" ci-natives/natives-linux-x64/
+              echo "::notice title=Native addon from npm::No base-built addon is cached; testing against the npm release $version."
          # Make the addon source visible whenever it is not source-matched,
-         # instead of leaving a reviewer to wonder which addons the tests ran.
+         # instead of leaving a reviewer to wonder which addon the tests ran.
          - name: Report native addon source
-           if: github.event_name == 'pull_request'
+           if: needs.native_legs_x64.result != 'success'
            shell: bash
            env:
-              EXACT_BASELINE: ${{ steps.natives-cache-baseline.outputs.cache-hit }}
-              EXACT_MODERN: ${{ steps.natives-cache-modern.outputs.cache-hit }}
-              MATCHED_BASELINE: ${{ steps.natives-cache-baseline.outputs.cache-matched-key }}
-              MATCHED_MODERN: ${{ steps.natives-cache-modern.outputs.cache-matched-key }}
+              EXACT: ${{ steps.natives-cache.outputs.cache-hit }}
+              MATCHED: ${{ steps.natives-cache.outputs.cache-matched-key }}
            run: |
-              if [ "$EXACT_BASELINE" = true ] && [ "$EXACT_MODERN" = true ]; then
-                echo "Using the base branch's addons for this exact native source state ($MATCHED_BASELINE, $MATCHED_MODERN)."
-              elif [ -n "$MATCHED_BASELINE" ] && [ -n "$MATCHED_MODERN" ]; then
-                echo "::notice title=Native addons not source-matched::No base build matches this PR's native sources; testing against the newest base addon builds ($MATCHED_BASELINE, $MATCHED_MODERN). Native changes are validated post-merge and at release."
-              else
-                echo "::notice title=Native addons from npm::No base-built addon cache entry is available for both targets; testing against the latest npm release addons."
+              if [ "$EXACT" = true ]; then
+                echo "Using the base branch's addon for this exact native source state ($MATCHED)."
+              elif [ -n "$MATCHED" ]; then
+                echo "::notice title=Native addon not source-matched::No base build matches these native sources; the newest base entry is $MATCHED."
               fi
 
-         # ---- push path: the pair the native_legs_x64 legs provided ----
-         - name: Download linux-x64 native addon legs
-           if: github.event_name != 'pull_request'
+         # ---- otherwise: the addon native_legs_x64 provided ----
+         - name: Download linux-x64 native addon leg
+           if: needs.native_legs_x64.result == 'success'
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
               pattern: native-leg-x64-*
@@ -420,12 +404,11 @@ jobs:
               loader=node
               if command -v bun >/dev/null 2>&1; then loader=bun; fi
               "$loader" "$RUNNER_TEMP/smoke-addons.js" \
-                "$PWD/ci-natives/natives-linux-x64-baseline/pi_natives.linux-x64-baseline.node" \
-                "$PWD/ci-natives/natives-linux-x64-modern/pi_natives.linux-x64-modern.node"
+                "$PWD/ci-natives/natives-linux-x64/pi_natives.linux-x64.node"
          # Kata test jobs download ~120 MB of artifact over the node's NAT
          # egress (44-68 s per job, on the critical path). Every kata pod
          # mounts the shared runner-cache PVC at /opt/bazel-repo-cache (the
-         # xwin cache already lives there), so stash the pair content-addressed
+         # xwin cache already lives there), so stash it content-addressed
          # beside it; the native-artifacts action restores and re-verifies it
          # and falls back to the artifact on any miss. Best-effort: a stash
          # failure only costs consumers the download.
@@ -435,7 +418,7 @@ jobs:
            run: |
               set -euo pipefail
               stash=""
-              for f in ci-natives/natives-linux-x64-*/*.node; do
+              for f in ci-natives/natives-linux-x64/*.node; do
                 sha="$(sha256sum "$f" | cut -d' ' -f1)"
                 stash="$stash ${f#ci-natives/}=$sha"
               done
@@ -473,7 +456,9 @@ jobs:
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
            with:
               name: natives-linux-x64
-              path: ci-natives/natives-linux-x64-*/*.node
+              # The wildcard directory keeps `natives-linux-x64/` in the
+              # artifact; bazel-natives.ts --source expects natives-<target>/.
+              path: ci-natives/natives-*/*.node
               if-no-files-found: error
               retention-days: 7
 
@@ -488,7 +473,7 @@ jobs:
       needs: [native_legs_cross]
       runs-on: ubuntu-22.04
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          # The two lists must together cover //:natives-all exactly; a target
          # added to the filegroup but to neither list would otherwise silently
          # never build or ship. Plain query without the cache rc: its
@@ -533,7 +518,7 @@ jobs:
                 exit 1
               fi
               find ci-natives -type f -exec sha256sum {} +
-         # Everything except the linux-x64 pair, which native_addons ships as
+         # Everything except linux-x64, which native_addons ships as
          # its own small `natives-linux-x64` artifact.
          - name: Upload remaining native addon artifacts
            uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -558,11 +543,11 @@ jobs:
          matrix:
             shard: ["1/3", "2/3", "3/3"]
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test coding-agent native/unit bucket
            env:
@@ -577,11 +562,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test workspace packages (TS)
            env:
@@ -595,11 +580,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 20
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test coding-agent singleton/global-state bucket
            # Keep global Settings/env/fake-timer tests serial; native addon
@@ -613,11 +598,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test native/TUI/browser-ish packages (TS)
            env:
@@ -631,11 +616,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test coding-agent UI/TUI bucket
            env:
@@ -649,11 +634,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 25
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Test coding-agent runtime bucket
            # Runtime/session tests import native-backed barrels too; keep this
@@ -669,11 +654,11 @@ jobs:
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       timeout-minutes: 15
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: CLI smoke test
            run: bun run ci:test:smoke
@@ -684,11 +669,11 @@ jobs:
       needs: [native_addons]
       if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
       steps:
-         - uses: actions/checkout@v4
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
          - uses: ./.github/actions/bun-install
          - uses: ./.github/actions/native-artifacts
            with:
-              targets: linux-x64-baseline linux-x64-modern
+              targets: linux-x64
               stash: ${{ needs.native_addons.outputs.stash }}
          - name: Install method smoke tests
            env:
@@ -718,7 +703,7 @@ jobs:
                     platform: darwin,
                     target_id: darwin-x64,
                     binary_path: packages/coding-agent/binaries/npi-darwin-x64,
-                    native_targets: darwin-x64-baseline,
+                    native_targets: darwin-x64,
                  }
                - {
                     platform: darwin,
@@ -730,13 +715,13 @@ jobs:
                     platform: linux,
                     target_id: linux-x64,
                     binary_path: packages/coding-agent/binaries/npi-linux-x64,
-                    native_targets: linux-x64-baseline linux-x64-modern,
+                    native_targets: linux-x64,
                  }
                - {
                     platform: linux,
                     target_id: linux-musl-x64,
                     binary_path: packages/coding-agent/binaries/npi-linux-musl-x64,
-                    native_targets: linux-musl-x64-baseline,
+                    native_targets: linux-musl-x64,
                  }
                - {
                     platform: linux,
@@ -754,7 +739,7 @@ jobs:
                     platform: win32,
                     target_id: win32-x64,
                     binary_path: packages/coding-agent/binaries/npi-windows-x64.exe,
-                    native_targets: win32-x64-baseline,
+                    native_targets: win32-x64,
                  }
                # Addon cross-built by Bazel (clang-cl + xwin arm64 splat) in
                # native_addons_cross.
@@ -982,8 +967,7 @@ jobs:
               pattern: omp-binary-*
               path: packages/coding-agent/binaries
               merge-multiple: true
-         # Dependency-free build (bun APIs + zip only), so no `bun install`
-         # is needed on this runner.
+         - run: bun install --frozen-lockfile
          - name: Build browser relay artifacts
            run: bun run --cwd packages/browser-relay build
          - name: Stage component legal notices

@@ -4,6 +4,7 @@
  * Commands are sent as JSON lines on stdin.
  * Responses and events are emitted as JSON lines on stdout.
  */
+import type { LiveEngine } from "./rpc-live";
 import type { AgentMessage, AgentToolResult, ThinkingLevel, ToolLoadMode, ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
@@ -17,13 +18,9 @@ import type {
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth";
-import type { FormSection } from "@oh-my-pi/pi-tui/html-form/parse";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { BashResult } from "../../exec/bash-executor";
-import type { ChatModeSetting, ChatModeState } from "../../chat/chat-mode";
-import type { ChroniclerHealth } from "../../chronicler/session-chronicler";
-import type { ContextUsage, ExtensionFormDialogResult } from "../../extensibility/extensions/types";
-import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
+import type { ContextUsage } from "../../extensibility/extensions/types";
+import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
@@ -32,13 +29,15 @@ import type { MessageEntryIdentity } from "../../session/message-entry-ids";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { AgentProgress } from "../../task/task-details";
+import type { RpcModelPickerResult } from "./rpc-model-picker";
 import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "../../task";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "../../tools/details/todo";
+import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
+import type { LivePhase } from "../view-model/apps/live-visualizer";
 import type { ApprovalMode } from "../../tools/approval";
-import type { MixtureConfigScope, MixtureDefinition } from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
-import type { LivePhase } from "../../live/controller";
+import type { MixtureConfigScope, MixtureDefinition } from "../view-model/overlays/mixture-types";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type {
 	RpcNavigateTreeOptions,
@@ -67,6 +66,9 @@ import type { BtwHistoryRecord } from "../../session/btw-history";
 import type { SessionJournalEvent, SessionJournalIdentity } from "../../session/session-journal-events";
 import type { RpcThemePalette, RpcThemesCommand, RpcThemesConfiguration } from "./rpc-themes-configuration";
 import type { UsageStatistics } from "../../session/session-entries";
+import type { ChroniclerHealth } from "../../chronicler/session-chronicler";
+import type { ChatModeSetting } from "../../chat/chat-mode";
+import type { ChatModeState } from "../../chat/chat-mode";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -92,8 +94,18 @@ export type RpcCommand =
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "abort_and_restore_queue" }
-	| { id?: string; type: "new_session"; parentSession?: string }
-	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
+	| { id?: string; type: "abort_and_deliver_queue" }
+	| { id?: string; type: "resume" }
+	| { id?: string; type: "new_session"; parentSession?: string; sessionId?: string }
+	| { id?: string; type: "clear_context" }
+	| {
+			id?: string;
+			type: "open_session";
+			sessionDir?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 
 	// State
 	| { id?: string; type: "get_state"; includeDump?: boolean }
@@ -144,17 +156,29 @@ export type RpcCommand =
 			modelId?: string;
 	  }
 	// Live voice (GPT live bound to this session)
-	| { id?: string; type: "live_start"; voice?: string }
-	| { id?: string; type: "live_connect"; sdpOffer: string; voice?: string }
+	| { id?: string; type: "live_start"; engine?: LiveEngine; voice?: string; instructions?: string }
+	| { id?: string; type: "live_connect"; engine?: LiveEngine; sdpOffer: string; voice?: string; instructions?: string }
 	| { id?: string; type: "live_stop" }
 	| { id?: string; type: "live_mute"; muted?: boolean }
+	// The same calls, always on NeoPi's engine
+	| { id?: string; type: "neolive_start"; voice?: string }
+	| { id?: string; type: "neolive_connect"; sdpOffer: string; voice?: string }
+	| { id?: string; type: "neolive_stop" }
+	| { id?: string; type: "neolive_mute"; muted?: boolean }
 
 	// Draft-only speech-to-text
 	| { id?: string; type: "dictation_start"; captureId: string }
 	| { id?: string; type: "dictation_stop" }
 
 	// Model
-	| { id?: string; type: "set_model"; provider: string; modelId: string }
+	| {
+			id?: string;
+			type: "set_model";
+			provider: string;
+			modelId: string;
+			thinkingLevel?: ConfiguredThinkingLevel;
+			role?: string;
+	  }
 	| { id?: string; type: "cycle_model" }
 	| { id?: string; type: "get_available_models" }
 	| { id?: string; type: "create_mixture"; scope: MixtureConfigScope; definition: MixtureDefinition }
@@ -173,9 +197,10 @@ export type RpcCommand =
 	| { id?: string; type: "set_model_role_storage"; value: "global" | "project"; expected: "global" | "project" }
 	| { id?: string; type: "set_provider_api_key"; providerId: string; apiKey: string }
 	| { id?: string; type: "cancel_login"; loginId: string }
+	| { id?: string; type: "get_model_picker"; query?: string; limit?: number }
 
 	// Thinking
-	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
+	| { id?: string; type: "set_thinking_level"; level: ConfiguredThinkingLevel }
 	| { id?: string; type: "cycle_thinking_level" }
 	| { id?: string; type: "get_available_thinking_levels" }
 
@@ -204,7 +229,14 @@ export type RpcCommand =
 	| { id?: string; type: "get_usage"; provider?: string; refresh?: boolean; redact?: boolean }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "export_html"; outputPath?: string }
-	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "switch_session";
+			sessionPath?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 	| { id?: string; type: "branch"; entryId: string }
 	| { id?: string; type: "fork"; entryId?: string }
 	| { id?: string; type: "abort_branch_summary" }
@@ -212,7 +244,7 @@ export type RpcCommand =
 	| { id?: string; type: "get_branch_messages" }
 	| { id?: string; type: "get_last_assistant_text" }
 	| { id?: string; type: "set_session_name"; name: string }
-	| { id?: string; type: "handoff"; customInstructions?: string }
+	| { id?: string; type: "handoff"; customInstructions?: string; local?: boolean }
 
 	// Messages
 	| { id?: string; type: "get_messages" }
@@ -237,7 +269,7 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string }
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "get_btw_history" };
 
@@ -248,11 +280,17 @@ export type RpcCommand =
 export interface RpcSessionState {
 	model?: RpcModel;
 	thinkingLevel: ThinkingLevel | undefined;
+	/** The user's thinking selector: `auto` while auto mode picks the effort. */
+	configuredThinkingLevel?: ConfiguredThinkingLevel;
+	/** Selectors the active model accepts: `off`, `auto`, then its efforts. */
+	thinkingLevels?: ConfiguredThinkingLevel[];
 	isStreaming: boolean;
 	isCompacting: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	interruptMode: "immediate" | "wait";
+	/** Texts that, submitted alone, are the continue shortcut (`resume`) rather than a prompt. */
+	continueShortcuts: string[];
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
@@ -268,6 +306,16 @@ export interface RpcSessionState {
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;
 	fastModeActive: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable: boolean;
 	/** `/slow` applies to the active model (flex tier on OpenAI/Google, low priority on Claude subscriptions). */
 	slowModeSupported: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -279,6 +327,10 @@ export interface RpcSessionState {
 	slowModeScope?: "session" | "global";
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
@@ -295,9 +347,11 @@ export interface RpcSessionState {
 	/** Displayable queue-chip text for pending user-authored messages, mirroring
 	 *  `AgentSession.getQueuedMessages()`. Render the queue from this snapshot
 	 *  (and the `queue_update` event) instead of tracking chips independently.
-	 *  `liveSteered` counts the leading `steering` entries already sent into the
-	 *  streaming response; `remove_queued_message` cannot reach them. */
-	queuedMessages: { steering: readonly string[]; followUp: readonly string[]; liveSteered: number };
+	 *  Input the agent already took leads its list until the transcript records
+	 *  it; `liveSteered` counts the leading `steering` entries among it (live
+	 *  steering inside the streaming response, or steering on its way into the
+	 *  next request), which `remove_queued_message` cannot reach. */
+	queuedMessages: { steering: string[]; followUp: string[]; liveSteered: number };
 	todoPhases: TodoPhase[];
 	/** For session dump / export (plain-text parity with /dump). */
 	systemPrompt?: string[];
@@ -324,6 +378,14 @@ export type RpcSessionControlState = Pick<
 	| "steeringMode"
 	| "followUpMode"
 	| "interruptMode"
+	| "continueShortcuts"
+	| "planModeEnabled"
+	| "extendedContextEnabled"
+	| "computerActive"
+	| "dictationAvailable"
+	| "advisorEnabled"
+	| "advisors"
+	| "fastModeSupported"
 	| "approvalMode"
 	| "sessionUsage"
 	| "chronicler"
@@ -365,7 +427,7 @@ export interface RpcModeChangedFrame {
 	planFilePath?: string;
 }
 
-/** Emitted when the agent submits a plan via `xd://propose` after the host entered plan mode with `set_mode`. */
+/** Emitted when the agent submits a plan via `propose` after the host entered plan mode with `set_mode`. */
 export interface RpcPlanProposalRequest {
 	type: "plan_proposal_request";
 	id: string;
@@ -754,7 +816,10 @@ export type RpcResponse =
 			success: true;
 			data: RpcAbortAndRestoreQueueResult;
 	  }
+	| { id?: string; type: "response"; command: "abort_and_deliver_queue"; success: true; data: { aborted: boolean } }
+	| { id?: string; type: "response"; command: "resume"; success: true }
 	| { id?: string; type: "response"; command: "new_session"; success: true; data: { cancelled: boolean } }
+	| { id?: string; type: "response"; command: "clear_context"; success: true; data: { droppedCount: number } }
 	| { id?: string; type: "response"; command: "open_session"; success: true; data: RpcOpenSessionResult }
 
 	// State
@@ -971,6 +1036,13 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "set_effort_rules"; success: true }
 	| { id?: string; type: "response"; command: "set_provider_api_key"; success: true }
 	| { id?: string; type: "response"; command: "cancel_login"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_model_picker";
+			success: true;
+			data: RpcModelPickerResult;
+	  }
 
 	// Thinking
 	| { id?: string; type: "response"; command: "set_thinking_level"; success: true }
@@ -1035,16 +1107,26 @@ export type RpcResponse =
 	  }
 	| { id?: string; type: "response"; command: "set_session_name"; success: true }
 	// Live voice
-	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice: string } }
+	| { id?: string; type: "response"; command: "live_start"; success: true; data: { voice?: string } }
 	| {
 			id?: string;
 			type: "response";
 			command: "live_connect";
 			success: true;
-			data: { voice: string; sdpAnswer: string };
+			data: { voice?: string; sdpAnswer: string };
 	  }
 	| { id?: string; type: "response"; command: "live_stop"; success: true }
 	| { id?: string; type: "response"; command: "live_mute"; success: true; data: { muted: boolean } }
+	| { id?: string; type: "response"; command: "neolive_start"; success: true; data: { voice?: string } }
+	| {
+			id?: string;
+			type: "response";
+			command: "neolive_connect";
+			success: true;
+			data: { voice?: string; sdpAnswer: string };
+	  }
+	| { id?: string; type: "response"; command: "neolive_stop"; success: true }
+	| { id?: string; type: "response"; command: "neolive_mute"; success: true; data: { muted: boolean } }
 	// Draft-only speech-to-text
 	| { id?: string; type: "response"; command: "dictation_start"; success: true }
 	| { id?: string; type: "response"; command: "dictation_stop"; success: true; data: { text: string } }
@@ -1070,7 +1152,13 @@ export type RpcResponse =
 			success: true;
 			data: { accounts: LogoutAccount[] };
 	  }
-	| { id?: string; type: "response"; command: "logout"; success: true; data: { remainingSource?: string } }
+	| {
+			id?: string;
+			type: "response";
+			command: "logout";
+			success: true;
+			data: { remainingSource?: string; signOutError?: string };
+	  }
 	| { id?: string; type: "response"; command: "activate_account"; success: true }
 
 	// Word prediction
@@ -1112,6 +1200,8 @@ export interface RpcBtwDeltaFrame {
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
 	record: RpcBtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
+	inject?: string;
 }
 
 // ============================================================================
@@ -1242,6 +1332,14 @@ export type RpcExtensionUIRequest =
 			checkedIndices?: number[];
 			/** Leading options that get a marker; trailing ones are actions. */
 			markableCount?: number;
+			/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+			approval?: boolean;
+			/** On a tool approval: the id of the tool call it gates. */
+			toolCallId?: string;
+			/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+			parentToolCallId?: string;
+			/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+			planFilePath?: string;
 			timeout?: number;
 	  }
 	| {
@@ -1284,8 +1382,7 @@ export type RpcExtensionUIRequest =
 			type: "extension_ui_request";
 			id: string;
 			method: "form";
-			sections: FormSection[];
-			hidden: { name: string; value: string }[];
+			html: string;
 			timeout?: number;
 			acceptImages?: boolean;
 	  }
@@ -1496,7 +1593,8 @@ export type RpcExtensionUIResponse =
 			id: string;
 			answers: Array<{ id: string; selectedOptions: string[]; customInput?: string }>;
 	  }
-	| ({ type: "extension_ui_response"; id: string } & ExtensionFormDialogResult);
+	/** Submitted data of a `form` request, by control `name`; validated against the form. */
+	| { type: "extension_ui_response"; id: string; data: Record<string, unknown> };
 
 // ============================================================================
 // Helper type for extracting command types

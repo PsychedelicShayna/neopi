@@ -10,11 +10,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
-import type { AutocompleteProvider } from "@oh-my-pi/pi-tui";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { AutocompleteProvider } from "../src/autocomplete/autocomplete";
+import { initTheme } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 
 const scratchRoot = path.join(os.homedir(), ".cache", "npi-canary");
 
@@ -23,8 +22,9 @@ describe("live /tool: command reports and completion", () => {
 	let auth: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
-	let terminal: VirtualTerminal;
+	let terminal: ModeTerminal;
 	let provider: AutocompleteProvider;
+	let releaseCapture: (() => void) | undefined;
 	const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "executed" }] }));
 
 	beforeAll(() => initTheme());
@@ -57,20 +57,23 @@ describe("live /tool: command reports and completion", () => {
 			modelRegistry: registry,
 			toolRegistry: new Map([read, mission, disabled].map(tool => [tool.name, tool])),
 		});
-		terminal = new VirtualTerminal(120, 32);
-		const composer = new Composer({ terminal });
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, composer);
+		terminal = createModeTerminal({ columns: 120, rows: 32 });
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 		mode.addAutocompleteProvider(base => {
 			provider = base;
 			return base;
 		});
 		await mode.init({ suppressWelcomeIntro: true });
 		void mode.getUserInput();
-		await terminal.waitForRender();
+		await terminal.settle();
 	});
 
 	afterEach(async () => {
+		releaseCapture?.();
+		releaseCapture = undefined;
 		mode?.stop();
+		await mode?.shell.stop();
+		terminal?.dispose();
 		await session?.dispose();
 		auth?.close();
 		await tempDir?.remove();
@@ -79,43 +82,33 @@ describe("live /tool: command reports and completion", () => {
 	});
 
 	function screen(): string {
-		return terminal
-			.getViewport()
-			.map(row => Bun.stripANSI(row).trimEnd())
-			.join("\n");
+		return terminal.screen().join("\n");
+	}
+
+	async function enter(command: string): Promise<void> {
+		terminal.type(command);
+		await terminal.waitFor(() => mode.composer.text() === command);
+		terminal.press("enter");
 	}
 
 	it.each(["missing", "disabled", "xd://read", "raed"])(
 		"Enter on /tool:%s resolves to a report without invoking or sending to the agent",
 		async name => {
 			const command = `/tool:${name}`;
-			const blocks = mode.chatContainer.children.length;
-			const onSubmit = mode.editor.onSubmit!;
-			const submitted = Promise.withResolvers<void>();
-			mode.editor.onSubmit = async text => {
-				try {
-					await onSubmit(text);
-					submitted.resolve();
-				} catch (error) {
-					submitted.reject(error);
-				}
-			};
-			terminal.sendInput(command);
-			await terminal.waitForRender(() => mode.editor.getText() === command);
-			terminal.sendInput("\r");
-			await expect(submitted.promise).resolves.toBeUndefined();
-			await terminal.waitForRender(() => screen().includes(`No enabled tool named "${name}"`));
+			const blocks = mode.shell.transcript.shownBlocks().length;
+			await enter(command);
+			await terminal.waitFor(() => screen().includes(`No enabled tool named "${name}"`));
 			expect(screen()).toContain("Nearest enabled matches:");
 			expect(screen()).toContain("/tool:read");
 			expect(screen()).not.toContain("/tool:disabled");
 			if (name === "raed") expect(screen().indexOf("/tool:read")).toBeLessThan(screen().indexOf("/tool:mission"));
-			expect(mode.chatContainer.children).toHaveLength(blocks);
+			expect(mode.shell.transcript.shownBlocks()).toHaveLength(blocks);
 			expect(session.messages).toEqual([]);
 			expect(execute).not.toHaveBeenCalled();
-			terminal.sendInput("\x1b");
-			await terminal.waitForRender(() => !screen().includes("No enabled tool named"));
-			terminal.sendInput("draft after report");
-			await terminal.waitForRender(() => mode.editor.getText() === "draft after report");
+			terminal.press("escape");
+			await terminal.waitFor(() => !screen().includes("No enabled tool named"));
+			terminal.type("draft after report");
+			await terminal.waitFor(() => mode.composer.text() === "draft after report");
 		},
 	);
 
@@ -124,30 +117,23 @@ describe("live /tool: command reports and completion", () => {
 			throw new Error("Unexpected provider call");
 		});
 		const command = "/tool:read {}";
-		const onSubmit = mode.editor.onSubmit!;
-		const submitted = Promise.withResolvers<void>();
-		mode.editor.onSubmit = async text => {
-			try {
-				await onSubmit(text);
-				submitted.resolve();
-			} catch (error) {
-				submitted.reject(error);
-			}
-		};
-		terminal.sendInput(command);
-		await terminal.waitForRender(() => mode.editor.getText() === command);
-		terminal.sendInput("\r");
-		await submitted.promise;
-		await terminal.waitForRender(() => screen().includes("executed"));
+		await enter(command);
+		await terminal.waitFor(() => screen().includes("executed"));
+		await mode.waitForSubmissionDispatches();
 		expect(execute).toHaveBeenCalledTimes(1);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "read" });
 		expect(mode.pendingTools.size).toBe(0);
-		mode.rebuildChatFromMessages({ reuseSettledComponents: false });
-		await terminal.waitForRender(() => screen().includes("executed"));
+		const transcript = mode.shell.transcript;
+		const live = transcript.shownBlocks().filter(block => !block.head);
+		expect(live.length).toBeGreaterThan(0);
+		mode.rebuildChatFromMessages();
+		expect(transcript.shownBlocks().some(block => live.includes(block))).toBe(false);
+		await terminal.settle();
+		expect(screen()).toContain("executed");
 		expect(screen()).toContain("read");
 		expect(stream).not.toHaveBeenCalled();
-		terminal.sendInput("next draft");
-		await terminal.waitForRender(() => mode.editor.getText() === "next draft");
+		terminal.type("next draft");
+		await terminal.waitFor(() => mode.composer.text() === "next draft");
 	});
 
 	it("Ctrl+C cancels a human call and leaves the composer usable", async () => {
@@ -155,50 +141,37 @@ describe("live /tool: command reports and completion", () => {
 		const tool = session.getToolCatalogTool("mission")!;
 		vi.spyOn(tool, "execute").mockImplementation(async (_id, _args, signal) => {
 			const stopped = Promise.withResolvers<void>();
+			releaseCapture = stopped.resolve;
 			signal!.addEventListener("abort", () => stopped.resolve(), { once: true });
 			started.resolve();
 			await stopped.promise;
 			signal!.throwIfAborted();
 			return { content: [] };
 		});
-		const onSubmit = mode.editor.onSubmit!;
-		const submitted = Promise.withResolvers<void>();
-		mode.editor.onSubmit = async text => {
-			try {
-				await onSubmit(text);
-				submitted.resolve();
-			} catch (error) {
-				submitted.reject(error);
-			}
-		};
-		terminal.sendInput("/tool:mission {}");
-		await terminal.waitForRender(() => mode.editor.getText() === "/tool:mission {}");
-		terminal.sendInput("\r");
+		await enter("/tool:mission {}");
 		await started.promise;
-		terminal.sendInput("\x03");
-		await submitted.promise;
+		terminal.press("ctrl+c");
+		await mode.waitForSubmissionDispatches();
 		expect(session.isStreaming).toBe(false);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", isError: true });
-		terminal.sendInput("draft after cancel");
-		await terminal.waitForRender(() => mode.editor.getText() === "draft after cancel");
+		terminal.type("draft after cancel");
+		await terminal.waitFor(() => mode.composer.text() === "draft after cancel");
 	});
 
 	async function toolCompletions(): Promise<string[]> {
-		const query = "/tool:";
+		const query = "/tool ";
 		const result = await provider.getSuggestions([query], 0, query.length);
-		return result?.items.map(item => item.value).filter(value => value.startsWith("tool:")) ?? [];
+		return result?.items.map(item => item.value.trimEnd()) ?? [];
 	}
 
 	it("rebuilds enabled-tool completion after runtime selection changes", async () => {
-		expect(await toolCompletions()).toEqual(expect.arrayContaining(["tool:read", "tool:mission"]));
-		expect(await toolCompletions()).not.toContain("tool:disabled");
+		expect(await toolCompletions()).toEqual(expect.arrayContaining(["read", "mission"]));
+		expect(await toolCompletions()).not.toContain("disabled");
 		await session.setActiveToolsByName([]);
-		expect(await toolCompletions()).toEqual(["tool:"]);
-		expect(mode.slashCommandNames.has("tool:read")).toBe(false);
+		expect(await toolCompletions()).toEqual([]);
 		await session.setActiveToolsByName(["disabled"]);
-		expect(await toolCompletions()).toEqual(expect.arrayContaining(["tool:", "tool:disabled"]));
-		expect(await toolCompletions()).not.toContain("tool:read");
-		expect(await toolCompletions()).not.toContain("tool:mission");
-		expect(mode.slashCommandNames.has("tool:disabled")).toBe(true);
+		expect(await toolCompletions()).toContain("disabled");
+		expect(await toolCompletions()).not.toContain("read");
+		expect(await toolCompletions()).not.toContain("mission");
 	});
 });

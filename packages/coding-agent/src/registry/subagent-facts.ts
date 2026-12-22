@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelSelectorValue } from "../config/model-selector";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 

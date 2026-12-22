@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { parseConfigArgs, runConfigCommand } from "../src/cli/config-cli";
+import { run } from "@oh-my-pi/pi-utils/cli";
+import Config from "../src/commands/config";
 import { Settings } from "../src/config/settings";
 import { overlaySettingsToml, parseSettingsToml, stringifySettingsToml } from "../src/config/settings-toml";
 import {
@@ -12,6 +13,15 @@ import {
 } from "../src/config/settings-to-toml";
 import { writeFileAtomically } from "../src/utils/atomic-file";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+
+function runConfig(...args: string[]) {
+	return run({
+		bin: "npi",
+		version: "test",
+		argv: ["config", ...args],
+		commands: [{ name: "config", load: async () => Config }],
+	});
+}
 
 let root = "";
 let agentDir: string;
@@ -244,9 +254,7 @@ describe("on-demand full YAML conversion", () => {
 		const log = spyOn(console, "log").mockImplementation(() => {});
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
-			const command = parseConfigArgs(["config", "to-toml", source, "--force"])!;
-			expect(command.flags.force).toBe(true);
-			await runConfigCommand(command);
+			await runConfig("to-toml", source, "--force");
 			expect(parseSettingsToml(await Bun.file(path.join(agentDir, "config.toml")).text())).toEqual({
 				unknown: "private-value",
 			});
@@ -269,7 +277,7 @@ describe("on-demand full YAML conversion", () => {
 			const error = spyOn(console, "error").mockImplementation(() => {});
 			const log = spyOn(console, "log").mockImplementation(() => {});
 			try {
-				await runConfigCommand(parseConfigArgs(["config", "to-toml", source, ...flags])!);
+				await runConfig("to-toml", source, ...flags);
 				expect(parseSettingsToml(await Bun.file(target).text())).toEqual({ value: "new" });
 				expect(error.mock.calls.flat().join(" ")).not.toContain("still write YAML");
 				expect(await Bun.file(source).text()).toBe("value: new\n");
@@ -282,9 +290,9 @@ describe("on-demand full YAML conversion", () => {
 	it.each(["--help", "-h"])("prints conversion help on %s without converting", async flag => {
 		const source = path.join(agentDir, "config.yml");
 		await Bun.write(source, "value: example\n");
-		const log = spyOn(console, "log").mockImplementation(() => {});
+		const log = spyOn(process.stdout, "write").mockImplementation(() => true);
 		try {
-			await runConfigCommand(parseConfigArgs(["config", "to-toml", source, flag])!);
+			await runConfig("to-toml", source, flag);
 			const help = log.mock.calls.flat().join(" ");
 			expect(help).toContain("to-toml");
 			expect(help).not.toContain("still write YAML");

@@ -15,13 +15,13 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgEffortPolicyMode, resolveImplicitEffort } from "../config/effort-policy";
-import type { ChainConfig, ChainStep } from "@oh-my-pi/pi-tui/overlays/chain-types";
+import type { ChainConfig, ChainStep } from "../modes/view-model/overlays/chain-types";
 import {
 	concreteThinkingLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelRoleAlias } from "../config/model-roles";
 import { getModelMatchPreferences, resolveExplicitModelRole, resolveModelRoleValue } from "../config/model-resolver";
@@ -30,7 +30,7 @@ import chainInputWithContext from "../prompts/chains/input-with-context.md" with
 import { obfuscateMessages, obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import bundledChainSystemPrompt from "../prompts/chains/system.md" with { type: "text" };
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "../session/context-usage";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
 import type { SessionManager } from "../session/session-manager";
 

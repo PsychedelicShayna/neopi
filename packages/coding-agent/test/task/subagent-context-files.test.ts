@@ -31,7 +31,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { localSession } from "../helpers/local-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { agentDefinitionFieldSchema } from "@oh-my-pi/pi-tui/overlays/agent-definition-fields";
+import { agentDefinitionFieldSchema } from "../../src/modes/view-model/overlays/agent-definition-fields";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -336,7 +336,7 @@ describe("subagent policy context", () => {
 			enableLsp: false,
 		});
 		const revive = await factory(ref);
-		if (!revive) throw new Error("Expected a persisted subagent reviver");
+		if (typeof revive !== "function") throw new Error("Expected a persisted subagent reviver");
 		const cold = localSession(await revive(ref));
 		expect(systemPrompt(cold)).toBe(before);
 		cold.setAdvisorEnabled(true);

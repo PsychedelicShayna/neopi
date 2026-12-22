@@ -1,17 +1,10 @@
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { Component, Focusable } from "@oh-my-pi/pi-tui";
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
-import { formTheme } from "@oh-my-pi/pi-tui/chrome/form-theme";
-import { bottomBorder, row, topBorder } from "@oh-my-pi/pi-tui/chrome/overlay-box";
-import { SelectFormField, TextFormField } from "@oh-my-pi/pi-tui/components/form";
-import type { FormField } from "@oh-my-pi/pi-tui/components/form";
-import { applyMenuMotion, MenuKeyReader, MenuViewport } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { MenuSelection } from "@oh-my-pi/pi-tui/components/menu-selection";
-import { node } from "@oh-my-pi/pi-tui/native/describe";
-import type { DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { actionBar, actionButton, overlayCard } from "@oh-my-pi/pi-tui/native/overlay";
-import { getSelectListTheme } from "@oh-my-pi/pi-tui/theme/tui-adapters";
-import { theme } from "@oh-my-pi/pi-tui/theme/theme";
+import { type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { compileMenuRegex } from "@oh-my-pi/pi-tui/menu-search";
+import { MenuKeyReader } from "../../ui/keys/menu-navigation";
+import { MenuSearchField } from "../../ui/keys/menu-search-field";
+import { editLine, type LineState } from "../../ui/overlays/settings/line-edit";
+import { fuzzyRank } from "../../utils/fuzzy";
 import {
 	MODEL_FACT_FIELDS,
 	type ModelFactConfig,
@@ -41,7 +34,6 @@ export interface ModelFactEditorOptions {
 	): ModelFactResolution | Promise<ModelFactResolution>;
 	onSave(config: ModelFactConfig): void | Promise<void>;
 	onClose(): void;
-	requestRender?(): void;
 	/** Available terminal rows, including editor chrome. */
 	rows?: number;
 }
@@ -83,24 +75,24 @@ function origin(value: ModelFactProvenance | undefined): string {
 	return [value.kind, value.source, target].filter(Boolean).join(" · ");
 }
 
-function safe(text: string, width: number): string {
-	return truncateToWidth(replaceTabs(text).replace(/[\r\n]+/g, " "), Math.max(0, width));
-}
+type Choice = { value: string; label: string };
+type EditorField = { label: string; submit(value: string): void } & (
+	| { kind: "text"; line: LineState; description: string }
+	| { kind: "choice"; items: readonly Choice[]; search: MenuSearchField; index: number }
+);
 
-/** Optional full-/models editor. No settings change until Save succeeds. */
-export class ModelFactEditorComponent implements Component, Focusable {
+/** Detached draft. Only an explicit Save writes through the host. */
+export class ModelFactEditorComponent {
+	readonly revision = signal(0);
 	readonly #options: ModelFactEditorOptions;
 	readonly #keys = new MenuKeyReader();
-	readonly #viewport = new MenuViewport();
-	readonly #menu = new MenuSelection<EditorRow>([], {
-		getKey: item => item.id,
-		getSearchText: item => item.label,
-	});
+	#rows: EditorRow[] = [];
+	#index = 0;
+	#field?: EditorField;
+	#fieldError?: string;
 	#config: ModelFactConfig;
 	#provider: string;
 	#modelId: string;
-	#field: FormField | undefined;
-	#focused = false;
 	#preview: ModelFactResolution | undefined;
 	#previewError: string | undefined;
 	#previewPending = false;
@@ -118,184 +110,162 @@ export class ModelFactEditorComponent implements Component, Focusable {
 		this.#refreshPreview();
 	}
 
-	get focused(): boolean {
-		return this.#focused;
-	}
-
-	set focused(value: boolean) {
-		this.#focused = value;
-		if (this.#field) this.#field.focused = value;
-	}
-
 	get filterFocused(): boolean {
-		return this.#field?.filterFocused ?? false;
+		return this.#field?.kind === "text" || !!this.#field?.search.focused;
 	}
-
 	get blocksMenuHistory(): boolean {
 		return this.#saving;
 	}
-
-	setUseTerminalCursor(value: boolean): void {
-		this.#field?.setUseTerminalCursor(value);
+	get target(): string {
+		return (this.#provider || "Choose provider") + "/" + (this.#modelId || "Choose model");
 	}
-
-	handleInput(data: string): void {
-		if (this.#disposed) return;
-		if (this.#field) {
-			this.#field.handleInput(data);
-			return;
-		}
-		const action = this.#keys.read(data);
-		if (!action || action === "pending") return;
-		if (action.kind === "cancel") {
-			this.#close();
-			return;
-		}
-		if (this.#saving) return;
-		if (applyMenuMotion(action, this.#menu, this.#viewport).handled) return;
-		if (action.kind === "confirm" || action.kind === "toggle") {
-			this.#menu.selectedItem?.activate();
-		}
+	get field() {
+		return this.#field;
 	}
-
-	pasteText(text: string): void {
-		this.#field?.pasteText(text);
+	get error() {
+		return this.#field ? this.#fieldError : this.#saveError;
 	}
-
-	handleNativeEvent(event: NativeUiEvent): void {
-		if (this.#disposed) return;
-		if (event.type === "action") {
-			if (event.act === "close") this.handleInput("\x1b");
-			else if (event.act === "submit-field" && this.#field instanceof TextFormField) this.#field.submit();
-			else if (!this.#field && !this.#saving) this.#menu.items.find(item => item.id === event.act)?.activate();
-			return;
-		}
-		if (this.#field instanceof SelectFormField) this.#field.handleNativeEvent(event);
-		else if (this.#field instanceof TextFormField) this.#field.input.handleNativeEvent(event);
+	get preview() {
+		return this.#previewLines();
 	}
-
-	render(width: number): readonly string[] {
-		const innerWidth = Math.max(0, width - 4);
-		const lines: string[] = [topBorder(width, "Model facts")];
-		const put = (text: string): void => {
-			lines.push(row(safe(text, innerWidth), width));
-		};
-		put(`${this.#provider || "Choose provider"}/${this.#modelId || "Choose model"}`);
-		if (this.#field) {
-			for (const line of this.#field.render(innerWidth)) put(line);
-		} else {
-			const items = this.#menu.visibleItems;
-			const budget = Math.max(3, (this.#options.rows ?? process.stdout.rows ?? 32) - 16);
-			const window = this.#viewport.layout(
-				items.map(() => 1),
-				this.#menu.selectedIndex,
-				budget,
-			);
-			for (let index = window.startIndex; index < window.endIndex; index++) {
-				const label = `${index === this.#menu.selectedIndex ? "> " : "  "}${items[index]!.label}`;
-				put(index === this.#menu.selectedIndex ? theme.fg("accent", label) : label);
-			}
-			for (const line of this.#previewLines()) put(line);
-			if (this.#saveError) put(theme.fg("error", this.#saveError));
-			put(this.#saving ? "Saving... · Esc close" : "↑/↓ move · Enter activate · Esc close without saving");
-		}
-		lines.push(bottomBorder(width));
-		return lines;
+	get rows(): readonly EditorRow[] {
+		const field = this.#field;
+		if (!field) return this.#rows;
+		if (field.kind === "text") return [];
+		const query = field.search.query;
+		const pattern = compileMenuRegex(query);
+		const choices = pattern
+			? field.items.filter(item => pattern.regex?.test(item.label))
+			: query
+				? fuzzyRank(field.items, query, item => item.label).map(result => result.item)
+				: field.items;
+		return choices.map(item => ({
+			id: "choice:" + item.value,
+			label: item.label,
+			activate: () => field.submit(item.value),
+		}));
 	}
-
-	describe(cx: DescribeContext): NativeNode {
-		const children: (NativeNode | FormField)[] = [
-			node("text", { text: safe(`${this.#provider}/${this.#modelId}`, 240) }),
-		];
-		if (this.#field) {
-			children.push(this.#field);
-			children.push(
-				actionBar([
-					...(this.#field instanceof TextFormField ? [actionButton("Apply", "submit-field")] : []),
-					actionButton("Back", "close", { keys: "escape" }),
-				]),
-			);
-		} else {
-			for (const item of this.#menu.items) children.push(actionButton(safe(item.label, 240), item.id));
-			for (const line of this.#previewLines()) children.push(node("text", { text: safe(line, 1000) }));
-			if (this.#saveError) children.push(node("text", { text: safe(this.#saveError, 1000), tone: "error" }));
-			children.push(
-				actionButton(this.#saving ? "Saving... Close" : "Close without saving", "close", { keys: "escape" }),
-			);
-		}
-		void cx;
-		return overlayCard("omp.overlay.model-facts", "Model facts", children);
+	get index(): number {
+		return this.#field?.kind === "choice" ? this.#field.index : this.#index;
 	}
-
-	invalidate(): void {
-		this.#field?.invalidate();
+	#select(index: number): void {
+		if (this.#field?.kind === "choice") this.#field.index = index;
+		else this.#index = index;
+	}
+	#changed(): void {
+		this.revision.update(n => n + 1);
 	}
 
 	dispose(): void {
 		this.#disposed = true;
 		this.#previewVersion++;
-		this.#field?.dispose();
-	}
-
-	leaveMenu(): void {
-		this.dispose();
-	}
-
-	#close(): void {
-		if (this.#field) this.#back();
-		else this.#options.onClose();
 	}
 
 	#back(): void {
-		this.#field?.dispose();
 		this.#field = undefined;
+		this.#fieldError = undefined;
 		this.#keys.reset();
-		this.#options.requestRender?.();
 	}
 
-	#show(field: FormField): void {
-		this.#field?.dispose();
-		this.#field = field;
-		field.focused = this.#focused;
-		this.#keys.reset();
-		this.#options.requestRender?.();
-	}
-
-	#text(label: string, initialValue: string, description: string, onSubmit: (value: string) => void): void {
-		this.#show(
-			new TextFormField({
-				theme: formTheme,
-				label,
-				description,
-				initialValue,
-				hint: "Enter apply · Esc back without applying",
-				onSubmit,
-				onCancel: () => this.#back(),
-				requestRender: this.#options.requestRender,
-			}),
-		);
+	#text(label: string, initialValue: string, description: string, submit: (value: string) => void): void {
+		this.#back();
+		this.#field = {
+			kind: "text",
+			label,
+			description,
+			line: { text: initialValue, cursor: initialValue.length },
+			submit,
+		};
 	}
 
 	#choose(
 		label: string,
-		items: readonly { value: string; label: string }[],
-		currentValue: string | undefined,
-		onSubmit: (value: string) => void,
+		items: readonly Choice[],
+		current: string | undefined,
+		submit: (value: string) => void,
 	): void {
-		this.#show(
-			new SelectFormField({
-				theme: formTheme,
-				label,
-				items,
-				currentValue,
-				maxVisible: 8,
-				selectTheme: getSelectListTheme(),
-				hint: "↑/↓ move · Enter choose · / search · Esc back",
-				onSubmit,
-				onCancel: () => this.#back(),
-				requestRender: this.#options.requestRender,
-			}),
-		);
+		this.#back();
+		this.#field = {
+			kind: "choice",
+			label,
+			items,
+			submit,
+			search: new MenuSearchField(),
+			index: Math.max(
+				0,
+				items.findIndex(item => item.value === current),
+			),
+		};
+	}
+
+	edit(line: LineState): void {
+		if (this.#disposed || this.#field?.kind !== "text") return;
+		this.#field.line = line;
+		this.#fieldError = undefined;
+		this.#changed();
+	}
+
+	pick(id: string, activate: boolean): void {
+		if (this.#disposed || this.#saving || this.#fieldError) return;
+		const rows = this.rows;
+		const index = rows.findIndex(row => row.id === id);
+		if (index < 0) return;
+		this.#select(index);
+		if (activate) rows[index]!.activate();
+		this.#changed();
+	}
+
+	action(id: string): void {
+		if (this.#disposed) return;
+		const field = this.#field;
+		if (id === "close") {
+			if (field) this.#back();
+			else this.#options.onClose();
+		} else if (id === "submit-field" && field?.kind === "text") {
+			try {
+				field.submit(field.line.text);
+			} catch (error) {
+				this.#fieldError = error instanceof Error ? error.message : String(error);
+			}
+		} else if (!field) return this.pick(id, true);
+		this.#changed();
+	}
+
+	key(key: KeyEvent): boolean {
+		if (this.#disposed || key.kind === "release") return false;
+		const field = this.#field;
+		if (field?.kind === "text") {
+			if (key.id === "escape" || key.id === "ctrl+c") this.action("close");
+			else if (key.id === "enter") this.action("submit-field");
+			else {
+				const next = editLine(field.line, key);
+				if (next) this.edit(next);
+			}
+			return true;
+		}
+		if (field?.search.handle(key)) {
+			this.#keys.reset();
+			this.#fieldError = compileMenuRegex(field.search.value)?.error;
+			field.index = 0;
+			this.#changed();
+			return true;
+		}
+		const action = this.#keys.read(key);
+		if (!action || action === "pending") return true;
+		if (action.kind === "cancel") this.action("close");
+		else if (!this.#saving) {
+			const rows = this.rows;
+			const last = rows.length - 1;
+			if (action.kind === "search") field?.search.focus();
+			else if (action.kind === "boundary") this.#select(action.edge === "first" ? 0 : Math.max(0, last));
+			else if (action.kind === "move" || action.kind === "page" || action.kind === "halfPage") {
+				const page = Math.max(3, (this.#options.rows ?? 32) - 16);
+				const step = action.kind === "move" ? 1 : action.kind === "page" ? page : Math.floor(page / 2);
+				this.#select(Math.max(0, Math.min(last, this.index + action.delta * step)));
+			} else if (action.kind === "confirm" || action.kind === "toggle") rows[this.index]?.activate();
+			this.#changed();
+		}
+		return true;
 	}
 
 	#modelIds(provider: string): string[] {
@@ -430,7 +400,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 				},
 			},
 		];
-		this.#menu.setItems(items);
+		this.#rows = items;
 	}
 
 	#editField(field: ModelFactField): void {
@@ -518,7 +488,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 					if (this.#disposed || version !== this.#previewVersion) return;
 					this.#preview = preview;
 					this.#previewPending = false;
-					this.#options.requestRender?.();
+					this.#changed();
 				},
 				error => this.#failPreview(version, error),
 			);
@@ -531,7 +501,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 		if (this.#disposed || version !== this.#previewVersion) return;
 		this.#previewPending = false;
 		this.#previewError = error instanceof Error ? error.message : String(error);
-		this.#options.requestRender?.();
+		this.#changed();
 	}
 
 	#previewLines(): string[] {
@@ -563,7 +533,7 @@ export class ModelFactEditorComponent implements Component, Focusable {
 			this.#saveError = error instanceof Error ? error.message : String(error);
 		} finally {
 			this.#saving = false;
-			if (!this.#disposed) this.#options.requestRender?.();
+			if (!this.#disposed) this.#changed();
 		}
 	}
 }

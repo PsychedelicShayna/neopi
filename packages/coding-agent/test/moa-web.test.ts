@@ -10,8 +10,8 @@ import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-comm
 import * as tern from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
 import type { Message } from "@oh-my-pi/pi-ai";
-import type { MixturesConfigDoc } from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+import type { MixturesConfigDoc } from "../src/modes/view-model/overlays/mixture-types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
@@ -185,7 +185,7 @@ describe("Mixture web editor", () => {
 			expect(english).toContain('<html lang="en">');
 			expect(english).toContain("<title>Mixture Studio · NeoPi</title>");
 			const glyph = provenanceGlyph("nightly", "unicode");
-			const color = theme.getColorHex("provenancePurple");
+			const color = currentTheme().hex("provenancePurple");
 			for (const page of [spanish, english]) {
 				const header = /<header class="bar">[\s\S]*?<\/header>/.exec(page)?.[0];
 				expect(header).toContain(`<span aria-hidden="true" style="color:${color}">${glyph}</span>`);

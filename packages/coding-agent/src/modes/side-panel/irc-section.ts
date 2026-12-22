@@ -1,10 +1,9 @@
-import type { MouseRoutable, SgrMouseEvent } from "@oh-my-pi/pi-tui";
-import type { PanelSelectionTarget } from "@oh-my-pi/pi-tui/chrome";
-import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import { clockTime } from "@oh-my-pi/pi-tui/overlays/irc-viewer";
-import { truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { type IrcLogEntry, type IrcLogSource, ircRemotePartyLabel } from "@oh-my-pi/pi-tui/tools/irc";
+import type { PanelPointer, PanelSelectionTarget } from "./section";
+import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
+import { clockTime } from "../view-model/overlays/irc-viewer";
+import { truncateToWidth } from "../../utils/text-width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { type IrcLogEntry, type IrcLogSource, ircRemotePartyLabel } from "../../irc/irc-types";
 import type { SidePanelViewSection } from "../controllers/side-panel-controller";
 import { RowSelection, selectedRow } from "./row-selection";
 
@@ -20,7 +19,7 @@ export interface IrcSectionHost {
 	requestRender(): void;
 }
 
-class IrcContent implements MouseRoutable {
+class IrcContent {
 	readonly #host: IrcSectionHost;
 	readonly #unsubscribe: () => void;
 	readonly selection: RowSelection;
@@ -58,13 +57,17 @@ class IrcContent implements MouseRoutable {
 		const remote = message.remote;
 		const from = remote?.direction === "inbound" ? ircRemotePartyLabel(remote) : message.from;
 		const to = remote?.direction === "outbound" ? ircRemotePartyLabel(remote) : message.to;
-		const names = `${sanitizeDisplaySingleLine(from)} ${theme.fg("accent", theme.nav.selected)} ${sanitizeDisplaySingleLine(to)}`;
+		const theme = currentTheme();
+		const names = `${sanitizeDisplaySingleLine(from)} ${theme.fg("accent", theme.symbols.symbol("nav.selected"))} ${sanitizeDisplaySingleLine(to)}`;
 		const failed = entry.outcome === "failed" ? theme.fg("error", " failed") : "";
 		const head = `${theme.fg("dim", clockTime(message.ts))} ${names}${failed}`;
 		const body = sanitizeDisplaySingleLine(message.body);
 		return [
 			truncateToWidth(head, width, ""),
-			truncateToWidth(` ${theme.fg("dim", theme.md.quoteBorder)} ${theme.fg("toolOutput", body)}`, width),
+			truncateToWidth(
+				` ${theme.fg("dim", theme.symbols.symbol("md.quoteBorder"))} ${theme.fg("toolOutput", body)}`,
+				width,
+			),
 		];
 	}
 
@@ -72,7 +75,7 @@ class IrcContent implements MouseRoutable {
 		return this.#rowIds[row];
 	}
 
-	routeMouse(event: SgrMouseEvent, line: number): void {
+	routeMouse(event: PanelPointer, line: number): void {
 		if (event.leftClick) this.#host.openViewer(this.#rowIds[line]);
 	}
 

@@ -41,7 +41,7 @@ func TestSessionEventsRouteThroughNestedUnions(t *testing.T) {
 	if _, ok := decodeFrame(t, `{"type":"agent_start"}`).(AgentStartEvent); !ok {
 		t.Fatal("agent_start is not flattened into RpcServerFrame")
 	}
-	value := decodeFrame(t, `{"type":"subagent_event","payload":{"id":"sub-1","event":{"type":"goal_updated","goal":null}}}`)
+	value := decodeFrame(t, `{"type":"subagent_event","payload":{"id":"sub-1","runToken":"worker-1","owned":true,"event":{"type":"goal_updated","goal":null}}}`)
 	event, ok := value.(SubagentEvent)
 	if !ok || event.Payload.ID != "sub-1" {
 		t.Fatalf("got %#v", value)
@@ -139,7 +139,7 @@ func TestUnknownFallbackFieldKeepsEnclosingFrame(t *testing.T) {
 		`{"type":"future_session_event","detail":1}`,
 		`{"type":"goal_updated","goal":{"id":"g"}}`,
 	} {
-		value := decodeFrame(t, `{"type":"subagent_event","payload":{"id":"sub-1","event":`+event+`}}`)
+		value := decodeFrame(t, `{"type":"subagent_event","payload":{"id":"sub-1","runToken":"worker-1","owned":true,"event":`+event+`}}`)
 		frame, ok := value.(SubagentEvent)
 		if !ok || frame.Payload.ID != "sub-1" {
 			t.Fatalf("got %#v", value)
@@ -154,16 +154,16 @@ func TestUnknownFallbackFieldKeepsEnclosingFrame(t *testing.T) {
 		}
 	}
 	var frame RpcServerFrame
-	if err := json.Unmarshal([]byte(`{"type":"subagent_event","payload":{"id":"sub-1"}}`), &frame); err == nil {
+	if err := json.Unmarshal([]byte(`{"type":"subagent_event","payload":{"id":"sub-1","runToken":"worker-1","owned":true}}`), &frame); err == nil {
 		t.Fatal("a missing fallback field still fails the frame")
 	}
 }
 
 func TestScalarOrArrayAcceptsBareScalar(t *testing.T) {
 	for line, want := range map[string][]string{
-		`{"sessionId":"s","systemPrompt":"You are omp."}`: {"You are omp."},
-		`{"sessionId":"s","systemPrompt":["a","b"]}`:      {"a", "b"},
-		`{"sessionId":"s"}`:                               {},
+		`{"sessionId":"s","chatMode":"off","mode":"default","chronicler":{"status":"off"},"systemPrompt":"You are omp."}`: {"You are omp."},
+		`{"sessionId":"s","chatMode":"off","mode":"default","chronicler":{"status":"off"},"systemPrompt":["a","b"]}`:      {"a", "b"},
+		`{"sessionId":"s","chatMode":"off","mode":"default","chronicler":{"status":"off"}}`:                               {},
 	} {
 		var state SessionState
 		if err := json.Unmarshal([]byte(line), &state); err != nil {
@@ -189,7 +189,7 @@ func TestClosedRecordRequiresFields(t *testing.T) {
 
 func TestDefaultedFieldsTakeTheirDefault(t *testing.T) {
 	var state SessionState
-	if err := json.Unmarshal([]byte(`{"sessionId":"s","unknownKey":true}`), &state); err != nil {
+	if err := json.Unmarshal([]byte(`{"sessionId":"s","chatMode":"off","mode":"default","chronicler":{"status":"off"},"unknownKey":true}`), &state); err != nil {
 		t.Fatal(err)
 	}
 	if state.SteeringMode != QueueModeOneAtATime || state.InterruptMode != InterruptModeImmediate {
@@ -308,15 +308,19 @@ func TestResultDecoding(t *testing.T) {
 		t.Fatalf("cycle_thinking_level: %v %v", result, err)
 	}
 	transport.data = json.RawMessage(`null`)
-	if _, err := commands.GetState(ctx); err == nil {
+	if _, err := commands.GetState(ctx, GetStateCommand{}); err == nil {
 		t.Fatal("null non-nullable result decoded")
 	}
 	transport.data = nil
 	if ack, err := commands.Prompt(ctx, PromptCommand{Message: "hi"}); err != nil || ack.AgentInvoked != nil {
 		t.Fatalf("absent prompt ack data: %#v %v", ack, err)
 	}
-	if _, err := commands.GetState(ctx); err == nil || !strings.Contains(err.Error(), "sessionId") {
-		t.Fatalf("absent data for a result with required fields: %v", err)
+	if _, err := commands.GetState(ctx, GetStateCommand{}); err == nil {
+		t.Fatal("absent data decoded for a result with required fields")
+	}
+	transport.data = json.RawMessage(`{"chatMode":"off","mode":"default","chronicler":{"status":"off"}}`)
+	if _, err := commands.GetState(ctx, GetStateCommand{}); err == nil || !strings.Contains(err.Error(), "sessionId") {
+		t.Fatalf("state without session identity: %v", err)
 	}
 
 	_, err = responseData(RpcResponse{Command: "get_entries", Error: Ptr("no such entry"), Code: Ptr("unknown_since")})

@@ -8,9 +8,9 @@ import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { buildSessionContextView } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
-import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { computeNonMessageBreakdown, type SystemPromptSources } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { Skill } from "../../src/extensibility/skills";
-import type { ContextViewData } from "@oh-my-pi/pi-tui/chrome/context-view-model";
+import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const sessions: AgentSession[] = [];
@@ -216,6 +216,84 @@ describe("context snapshot prompt sources", () => {
 			totals("instruction-files"),
 		]);
 		expect(status.systemPromptTokens + status.systemContextTokens).toBe(totals("system-prompt"));
+	});
+
+	it("keeps sources of changed or moved blocks in System Prompt with the changed-prompt notice", async () => {
+		const built = await buildFixturePrompt();
+		const [policy, project] = built.systemPrompt;
+		const changed = buildSessionContextView(
+			sessionWith({ prompt: [`${policy}\nhook addition`, project!], sources: built.sources, skills }),
+		);
+		expect(changed.notices).toEqual([changedNotice("1 skill stays")]);
+		expect(entryTexts(changed, "skills")).toEqual([]);
+		expect(entryTexts(changed, "instruction-files")).toHaveLength(1);
+		expect(entryTexts(changed, "system-prompt")[0]).toContain("- fixture: Use <T>");
+
+		const moved = buildSessionContextView(
+			sessionWith({ prompt: [project!, policy!], sources: built.sources, skills }),
+		);
+		expect(moved.notices).toEqual([changedNotice("1 instruction file and 1 skill stay")]);
+		expect(entryTexts(moved, "skills")).toEqual([]);
+		expect(entryTexts(moved, "instruction-files")).toEqual([]);
+		expect(entryTexts(moved, "system-prompt")).toEqual([project, policy]);
+
+		const edited = buildSessionContextView(
+			sessionWith({
+				prompt: [policy!, project!.replace("Unique instruction body", "Edited instruction body")],
+				sources: built.sources,
+				skills,
+			}),
+		);
+		expect(edited.notices).toEqual([changedNotice("1 instruction file stays")]);
+		expect(entryTexts(edited, "instruction-files")).toEqual([]);
+		expect(entryTexts(edited, "system-prompt")[1]).toContain("Edited instruction body");
+	});
+
+	it("keeps a replacement prompt and its empty blocks in System Prompt", async () => {
+		const built = await buildFixturePrompt();
+		const data = buildSessionContextView(
+			sessionWith({ prompt: ["Replacement policy", ""], sources: built.sources, skills }),
+		);
+		expect(data.notices).toEqual([changedNotice("1 instruction file and 1 skill stay")]);
+		expect(entryTexts(data, "instruction-files")).toEqual([]);
+		expect(entryTexts(data, "system-prompt")).toEqual(["Replacement policy", ""]);
+	});
+
+	it.each<{ listing: string; attributed: string[] }>([
+		{
+			listing: "{% for skill in skills %}\n* {{ skill.name }} — {{ skill.description }}\n{% endfor %}",
+			attributed: ["* fixture — Use <T> & {{literal}} without expansion"],
+		},
+		// Iterations that share a line cannot be isolated; the listing stays in System Prompt.
+		{ listing: "Skills: {% for skill in skills %}{{ skill.name }} {% endfor %}", attributed: [] },
+	])("attributes skills a custom template lists on their own lines: $listing", async ({ listing, attributed }) => {
+		const built = await buildSystemPrompt({
+			cwd: import.meta.dir,
+			personality: "none",
+			activeRepoContext: null,
+			contextFiles: [{ path: instructionPath, content: "Unique instruction body" }],
+			skills,
+			systemPromptTemplate: `Custom policy\n${listing}`,
+		});
+		const data = buildSessionContextView(sessionWith({ prompt: built.systemPrompt, sources: built.sources, skills }));
+		expect(data.notices).toEqual([]);
+		expect(entryTexts(data, "skills")).toEqual(attributed);
+		expect(category(data, "instruction-files").entries.map(entry => entry.label)).toEqual([instructionPath]);
+	});
+
+	it("attributes every instruction file when an earlier one leaves a code fence open", async () => {
+		const built = await buildFixturePrompt(undefined, [
+			{ path: "/nonexistent/a.md", content: "```\nunclosed" },
+			{ path: "/nonexistent/b.md", content: "| a   | b |" },
+		]);
+		// The open fence stays inside its own file: the next file is still formatted.
+		expect(built.systemPrompt.join("\n")).not.toContain("| a   | b |");
+		const data = buildSessionContextView(sessionWith({ prompt: built.systemPrompt, sources: built.sources, skills }));
+		expect(data.notices).toEqual([]);
+		expect(category(data, "instruction-files").entries.map(entry => entry.label)).toEqual([
+			"/nonexistent/a.md",
+			"/nonexistent/b.md",
+		]);
 	});
 
 	it("does not charge skill metadata absent from the effective system blocks", () => {

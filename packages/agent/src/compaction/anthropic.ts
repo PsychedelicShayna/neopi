@@ -254,6 +254,8 @@ export interface AnthropicNativeCompactionOptions
 			| "promptCacheKey"
 			| "providerSessionState"
 			| "maxInFlightRequests"
+			| "forceReasoningOff"
+			| "omitDemotedReasoning"
 		>,
 		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
 
@@ -296,6 +298,8 @@ export async function requestAnthropicNativeCompaction(
 			promptCacheKey: options.promptCacheKey,
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
+			forceReasoningOff: options.forceReasoningOff,
+			omitDemotedReasoning: options.omitDemotedReasoning,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
 		},
 		{

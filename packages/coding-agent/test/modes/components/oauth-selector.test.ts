@@ -1,304 +1,280 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { afterEach, beforeAll, describe, expect, it, beforeEach } from "bun:test";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
+import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
+import { OAuthSelector, type OAuthSelectorAuthSource } from "../../../src/ui/overlays/pickers/oauth-selector";
+import { findKind, mountOverlay } from "../../helpers/overlay-terminal";
+
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../../../src/ui/keys/menu-navigation";
+import { afterEach, beforeEach } from "bun:test";
 import { NATIVE_PROXY_PROVIDER_ID } from "@oh-my-pi/pi-ai/auth-gateway/catalog";
-import {
-	getOAuthProvider,
-	getOAuthProviders,
-	registerOAuthProvider,
-	unregisterOAuthProvider,
-} from "@oh-my-pi/pi-ai/oauth";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { registerNativeProxyLogin } from "@oh-my-pi/pi-coding-agent/neopi/neoproxy-connect";
-import { OAuthSelectorComponent } from "@oh-my-pi/pi-tui/overlays/oauth-selector";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { registerNativeProxyLogin } from "@oh-my-pi/pi-coding-agent/neopi/neoproxy-connect";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { registerOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
+import { unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 
-import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
-
-beforeAll(async () => {
-	await initTheme();
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 const authStorage = {
 	credentials: { has: (_providerId: string) => false },
 	keys: { source: (_providerId: string) => undefined },
-} as unknown as AuthStorage;
+} as unknown as OAuthSelectorAuthSource;
 
-describe("OAuthSelectorComponent", () => {
+/**
+ * Type `query` into the selector, then press Enter when `confirm`; answers the screen before the
+ * Enter and the providers picked.
+ */
+function search(
+	mode: "login" | "logout",
+	auth: OAuthSelectorAuthSource,
+	query: string,
+	options: { confirm?: boolean; disabledProviders?: readonly string[] } = {},
+): { rendered: string; selected: string[] } {
+	const selected: string[] = [];
+	const term = mountOverlay(
+		() =>
+			OAuthSelector({
+				mode,
+				auth,
+				...(options.disabledProviders ? { disabledProviders: options.disabledProviders } : {}),
+				onSelect: providerId => selected.push(providerId),
+				onCancel: () => {},
+			}),
+		{ columns: 80 },
+	);
+	try {
+		term.type("jk/" + query);
+		term.press("enter");
+		expect(selected).toEqual([]);
+		term.render();
+		const rendered = term.screen().join("\n");
+		if (options.confirm) term.press("enter");
+		return { rendered, selected };
+	} finally {
+		term.dispose();
+	}
+}
+
+/** Auth with a stored OpenCode Go key. */
+const storedOpencodeGo = {
+	credentials: { has: (providerId: string) => providerId === "opencode-go" },
+	keys: {
+		source: (providerId: string) => (providerId === "opencode-go" ? { kind: "api_key", concrete: true } : undefined),
+	},
+} as unknown as OAuthSelectorAuthSource;
+
+describe("OAuth selector", () => {
+	let previousVim: boolean;
+	beforeEach(() => {
+		previousVim = getMenuSearchVimMode();
+		setMenuSearchVimMode(true);
+	});
+	afterEach(() => setMenuSearchVimMode(previousVim));
 	it("marks the built-in Proxy login without replacing its picker avatar or provider ID", () => {
 		const id = NATIVE_PROXY_PROVIDER_ID;
 		const original = getOAuthProvider(id);
 		const picked: string[] = [];
-		const makeSelector = () => {
-			const selector = new OAuthSelectorComponent(
-				"login",
-				authStorage,
-				providerId => picked.push(providerId),
-				() => {},
+		const makeSelector = () =>
+			mountOverlay(
+				() =>
+					OAuthSelector({
+						mode: "login",
+						auth: authStorage,
+						onSelect: value => picked.push(value),
+						onCancel: () => {},
+					}),
+				{ columns: 80 },
 			);
-			selector.handleInput("/");
-			for (const char of "NeoPi Proxy") selector.handleInput(char);
-			selector.handleInput("\r");
-			return selector;
-		};
-		const cx = { cols: 80, reduceMotion: false, dark: true, supports: () => true, feature: () => true };
 		const moon = provenanceGlyph("nightly");
-		const label = [{ t: "NeoPi Proxy" }, { t: ` ${moon}`, s: "provenancePurple" }];
-		const pickerRow = (selector: OAuthSelectorComponent) => {
-			const picker = selector.describe(cx).c?.[0];
-			if (picker && "k" in picker && picker.k === "picker") return picker.p?.items?.find(item => item.id === id);
-		};
+		const label = [{ t: "NeoPi Proxy" }, { t: " " + moon, s: "provenancePurple" }];
+		const mark = { text: "NP", seed: id };
 		try {
-			// Opening the picker doesn't invoke the registered login callback.
 			registerNativeProxyLogin({} as ModelRegistry);
-			const selector = makeSelector();
-			const ansi = selector.render(80).join("\n");
-			expect(Bun.stripANSI(ansi)).toContain(`NeoPi Proxy ${moon}`);
-			expect(ansi).toContain(theme.fg("provenancePurple", moon));
-			expect(pickerRow(selector)).toMatchObject({ id, label, mark: { text: "NP", seed: id } });
-			const card = selector.describe({ ...cx, supports: kind => kind !== "picker" });
-			const list = card.c?.find(child => "k" in child && child.k === "list");
-			const item = list?.c?.find(child => "k" in child && child.key === id);
-			expect(item).toMatchObject({ k: "item", key: id, p: { label } });
-			selector.handleNativeEvent({ type: "activate", key: "^picker", item: id });
-			expect(picked).toEqual([id]);
-
-			// An extension taking over even the same ID and name isn't the built-in login.
+			const term = makeSelector();
+			try {
+				term.type("/NeoPi Proxy");
+				term.press("enter");
+				term.render();
+				expect(picked).toEqual([]);
+				expect(term.screen().join("\n")).toContain("NeoPi Proxy " + moon);
+				expect(term.rows().join("\n")).toContain(currentTheme().style("provenancePurple", " " + moon));
+				const node = findKind(term.surface.layer()[0]!, "picker")!;
+				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({
+					id,
+					label,
+					mark,
+				});
+				node.handlers.onActivate!(id, { type: "activate", key: "picker", item: id });
+				expect(picked).toEqual([id]);
+			} finally {
+				term.dispose();
+			}
 			registerOAuthProvider({ id, name: "NeoPi Proxy", login: async () => "" });
 			const replacement = makeSelector();
-			expect(Bun.stripANSI(replacement.render(80).join("\n"))).not.toContain(`NeoPi Proxy ${moon}`);
-			expect(pickerRow(replacement)).toMatchObject({ id, label: "NeoPi Proxy", mark: { text: "NP", seed: id } });
+			try {
+				replacement.type("/NeoPi Proxy");
+				replacement.press("enter");
+				replacement.render();
+				expect(replacement.screen().join("\n")).not.toContain("NeoPi Proxy " + moon);
+				const node = findKind(replacement.surface.layer()[0]!, "picker")!;
+				expect((node.props() as TspPickerProps).items?.find(item => item.id === id)).toMatchObject({
+					id,
+					label: "NeoPi Proxy",
+					mark,
+				});
+			} finally {
+				replacement.dispose();
+			}
 		} finally {
 			if (original) registerOAuthProvider(original);
 			else unregisterOAuthProvider(id);
 		}
 	});
 
+	it("leaves Vim Insert before discarding the filter, then closes from the list", () => {
+		let cancelled = 0;
+		const term = mountOverlay(() =>
+			OAuthSelector({
+				mode: "login",
+				auth: authStorage,
+				onSelect: () => {
+					throw new Error("unexpected sign-in");
+				},
+				onCancel: () => cancelled++,
+			}),
+		);
+		try {
+			const node = findKind(term.surface.layer()[0]!, "picker")!;
+			term.type("/hj");
+			term.press("escape");
+			expect(cancelled).toBe(0);
+			expect(node.props()).toMatchObject({ query: "hj", term: { editing: true } });
+			term.press("escape");
+			expect(cancelled).toBe(0);
+			expect(node.props()).toMatchObject({ query: "", term: { editing: false } });
+			term.press("escape");
+			expect(cancelled).toBe(1);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("navigates and filters overflowing provider lists with modal keys", () => {
 		const providers = getOAuthProviders();
 		expect(providers.length).toBeGreaterThan(10);
-		const target =
-			providers.find(provider => provider.available && provider.id === "vllm") ??
-			providers.find(provider => provider.available) ??
-			providers[0];
-		expect(target).toBeDefined();
-		if (!target) return;
+		const target = providers.find(provider => provider.available && provider.id === "vllm")!;
 
-		const selected: string[] = [];
-		const component = new OAuthSelectorComponent(
-			"login",
-			authStorage,
-			providerId => selected.push(providerId),
-			() => {},
-		);
-
-		component.handleInput("j");
-		component.handleInput("k");
-		component.handleInput("/");
-		for (const char of target.id) {
-			component.handleInput(char);
-		}
-
-		const rendered = component
-			.render(80)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
+		const { rendered, selected } = search("login", authStorage, target.id, { confirm: true });
 		expect(rendered).toContain(target.name);
 		expect(rendered).toContain(`Search: ${target.id}`);
-		component.handleInput("\n");
-		expect(selected).toEqual([]);
-		expect(Bun.stripANSI(component.render(80).join("\n"))).toContain(`Search: ${target.id}`);
-
-		component.handleInput("\n");
 		expect(selected).toEqual([target.id]);
 	});
 
-	it("leaves Vim Insert before discarding the filter, then closes from the list", () => {
-		let cancelled = 0;
-		const component = new OAuthSelectorComponent(
-			"login",
-			authStorage,
-			() => {},
-			() => cancelled++,
+	it.each([false, true])("groups sign-in methods and labels the linked account (linked=%s)", linked => {
+		const subscription = "example-subscription";
+		const connectedName = "Example subscription";
+		const signInName = "Sign in to Example";
+		const keyId = "example-key";
+		const keyName = "Example API key";
+		const group = { title: "Example", label: "Example (subscription or API key)" };
+		const providers: OAuthProviderInfo[] = [
+			{ id: keyId, name: keyName, available: true, loginGroup: { ...group, order: 2 } },
+			{ id: subscription, name: signInName, available: true, loginGroup: { ...group, order: 1 } },
+			...Array.from({ length: 10 }, (_, i) => ({ id: `vendor-${i}`, name: `Vendor ${i}`, available: true })),
+		];
+		const auth: OAuthSelectorAuthSource = {
+			credentials: { has: id => linked && id === subscription },
+			keys: {
+				source: id => (linked && id === subscription ? { kind: "oauth", concrete: true } : undefined),
+			},
+		};
+		const connected = spyOn(authRules, "providerDisplayName").mockImplementation(id =>
+			id === subscription ? connectedName : id,
 		);
-		component.handleInput("/");
-		component.handleInput("h");
-		component.handleInput("j");
-		component.handleInput("\x1b");
-		expect(cancelled).toBe(0);
-		expect(component.navigationSnapshot()).toMatchObject({ search: { value: "hj", focused: true } });
-		component.handleInput("\x1b");
-		expect(cancelled).toBe(0);
-		expect(component.navigationSnapshot()).toMatchObject({ search: { value: "", focused: false } });
-		component.handleInput("\x1b");
-		expect(cancelled).toBe(1);
+		const selected: string[] = [];
+		let cancelled = false;
+		const term = mountOverlay(
+			() =>
+				OAuthSelector({
+					mode: "login",
+					auth,
+					providers,
+					onSelect: id => selected.push(id),
+					onCancel: () => {
+						cancelled = true;
+					},
+				}),
+			{ columns: 80 },
+		);
+		try {
+			term.type(subscription);
+			const root = term.screen().join("\n");
+			expect(root).toContain(group.label);
+			// The group row reports its linked member.
+			expect(root.includes("logged in")).toBe(linked);
+			term.press("enter");
+			const menu = term.screen().join("\n");
+			const label = linked ? connectedName : signInName;
+			expect(menu.indexOf(label)).toBeGreaterThanOrEqual(0);
+			expect(menu.indexOf(keyName)).toBeGreaterThan(menu.indexOf(label));
+			expect(menu.includes("logged in")).toBe(linked);
+			expect(selected).toEqual([]);
+			term.press("escape");
+			expect(cancelled).toBe(false);
+			expect(term.screen().join("\n")).toContain(`Search: ${subscription}`);
+			term.press("enter");
+			term.press("enter");
+			term.press("down");
+			term.press("enter");
+			expect(selected).toEqual([subscription, keyId]);
+		} finally {
+			term.dispose();
+			connected.mockRestore();
+		}
 	});
 
 	it("does not offer env-only providers as logout targets", () => {
-		const selected: string[] = [];
-		const component = new OAuthSelectorComponent(
-			"logout",
-			{
-				credentials: { has: (_providerId: string) => false },
-				keys: {
-					source: (providerId: string) =>
-						providerId === "opencode-go" || providerId === "opencode-zen"
-							? { kind: "api_key", concrete: true }
-							: undefined,
-				},
-			} as unknown as AuthStorage,
-			providerId => selected.push(providerId),
-			() => {},
-		);
-
-		component.handleInput("/");
-		for (const char of "opencode-go") {
-			component.handleInput(char);
-		}
-
-		const rendered = component
-			.render(80)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
+		const auth = {
+			credentials: { has: (_providerId: string) => false },
+			keys: {
+				source: (providerId: string) =>
+					providerId === "opencode-go" || providerId === "opencode-zen"
+						? { kind: "api_key", concrete: true }
+						: undefined,
+			},
+		} as unknown as OAuthSelectorAuthSource;
+		const { rendered, selected } = search("logout", auth, "opencode-go", { confirm: true });
 		expect(rendered).toContain("No stored provider credentials to log out");
-
-		component.handleInput("\n");
-		component.handleInput("\n");
 		expect(selected).toEqual([]);
 	});
 
 	it("offers stored providers as logout targets", () => {
-		const selected: string[] = [];
-		const component = new OAuthSelectorComponent(
-			"logout",
-			{
-				credentials: { has: (providerId: string) => providerId === "opencode-go" },
-				keys: {
-					source: (providerId: string) =>
-						providerId === "opencode-go" ? { kind: "api_key", concrete: true } : undefined,
-				},
-			} as unknown as AuthStorage,
-			providerId => selected.push(providerId),
-			() => {},
-		);
-
-		component.handleInput("/");
-		for (const char of "opencode-go") {
-			component.handleInput(char);
-		}
-
-		const rendered = component
-			.render(80)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
+		const { rendered, selected } = search("logout", storedOpencodeGo, "opencode-go", { confirm: true });
 		expect(rendered).toContain("OpenCode Go");
 		expect(rendered).toContain("logged in");
-
-		component.handleInput("\n");
-		component.handleInput("\n");
 		expect(selected).toEqual(["opencode-go"]);
 	});
 
-	describe("disabledProviders", () => {
-		afterEach(() => {
-			resetSettingsForTest();
-		});
-
-		it("hides disabled providers from the login list even when searched", async () => {
-			const providers = getOAuthProviders();
-			const victim =
-				providers.find(provider => provider.available && provider.id === "vllm") ??
-				providers.find(provider => provider.available) ??
-				providers[0];
-			expect(victim).toBeDefined();
-			if (!victim) return;
-
-			resetSettingsForTest();
-			await Settings.init({ inMemory: true, overrides: { disabledProviders: [victim.id] } });
-
-			const component = new OAuthSelectorComponent(
-				"login",
-				authStorage,
-				() => {},
-				() => {},
-				{ disabledProviders: cfgDisabledProviders.get(settings) },
-			);
-			component.handleInput("/");
-			for (const char of victim.id) {
-				component.handleInput(char);
-			}
-			const rendered = component
-				.render(80)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
-			expect(rendered).not.toContain(victim.name);
-		});
-
-		it("hides alias logins whose storeCredentialsAs target is disabled", async () => {
-			const alias = getOAuthProviders().find(provider => provider.storeCredentialsAs === "openai-codex");
-			expect(alias).toBeDefined();
-			if (!alias) return;
-			expect(alias.id).not.toBe("openai-codex");
-
-			resetSettingsForTest();
-			await Settings.init({ inMemory: true, overrides: { disabledProviders: ["openai-codex"] } });
-
-			const component = new OAuthSelectorComponent(
-				"login",
-				authStorage,
-				() => {},
-				() => {},
-				{ disabledProviders: cfgDisabledProviders.get(settings) },
-			);
-			component.handleInput("/");
-			for (const char of alias.id) {
-				component.handleInput(char);
-			}
-			const rendered = component
-				.render(80)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
-			expect(rendered).not.toContain(alias.name);
-		});
-
-		it("keeps disabled providers as logout targets", async () => {
-			resetSettingsForTest();
-			await Settings.init({ inMemory: true, overrides: { disabledProviders: ["opencode-go"] } });
-
-			const selected: string[] = [];
-			const component = new OAuthSelectorComponent(
-				"logout",
-				{
-					credentials: { has: (providerId: string) => providerId === "opencode-go" },
-					keys: {
-						source: (providerId: string) =>
-							providerId === "opencode-go" ? { kind: "api_key", concrete: true } : undefined,
-					},
-				} as unknown as AuthStorage,
-				providerId => selected.push(providerId),
-				() => {},
-				{ disabledProviders: cfgDisabledProviders.get(settings) },
-			);
-			component.handleInput("/");
-			for (const char of "opencode-go") {
-				component.handleInput(char);
-			}
-			const rendered = component
-				.render(80)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
-			expect(rendered).toContain("OpenCode Go");
-		});
+	it.each([
+		// A disabled provider stays hidden from login even when searched.
+		["login", "vllm", "vllm", false],
+		// So does an alias login whose storeCredentialsAs target is disabled.
+		[
+			"login",
+			"openai-codex",
+			getOAuthProviders().find(p => p.storeCredentialsAs === "openai-codex" && p.id !== "openai-codex")!.id,
+			false,
+		],
+		// A disabled provider with stored credentials can still be logged out of.
+		["logout", "opencode-go", "opencode-go", true],
+	] as const)("with %s disabled, %s lists %s: %p", (mode, disabled, query, listed) => {
+		const name = getOAuthProviders().find(provider => provider.id === query)!.name;
+		const auth = mode === "logout" ? storedOpencodeGo : authStorage;
+		expect(search(mode, auth, query, { disabledProviders: [disabled] }).rendered.includes(name)).toBe(listed);
 	});
-});
-
-let previousVimMode: boolean;
-beforeEach(() => {
-	previousVimMode = getMenuSearchVimMode();
-	setMenuSearchVimMode(true);
-});
-afterEach(() => {
-	setMenuSearchVimMode(previousVimMode);
 });

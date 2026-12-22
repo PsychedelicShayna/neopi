@@ -125,7 +125,7 @@ describe("cold revival placed in a worker", () => {
 		const revive = async (id: string): Promise<void> => {
 			const ref = registry.get(id) as AgentRef;
 			const reviver = await factory(ref);
-			if (!reviver) throw new Error(`${id} is not revivable`);
+			if (typeof reviver !== "function") throw new Error(`${id} is not revivable`);
 			await reviver(ref);
 		};
 		try {

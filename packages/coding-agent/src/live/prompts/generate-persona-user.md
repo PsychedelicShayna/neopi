@@ -1,9 +1,9 @@
 Operator description:
-{{{description}}}
+{{ description }}
 
 Selected reference prompts:
-{{#each references}}
-## {{label}}
-{{{instructions}}}
+{% for reference2 in references %}
+## {{ reference2.label }}
+{{ reference2.instructions }}
 
-{{/each}}
+{% endfor %}

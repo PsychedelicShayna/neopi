@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { IrcBus } from "../../src/irc/bus";
 import { registerIrcOperator } from "../../src/irc/operator";
 import type { InteractiveModeContext } from "../../src/modes/types";

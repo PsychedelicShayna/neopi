@@ -9,10 +9,10 @@ import { t } from "@oh-my-pi/pi-utils/i18n";
 import { gitHelp as commandHelp } from "../cli/command-help";
 import { runGitTui } from "../cli/git-tui";
 import { Settings, settings } from "../config/settings";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
+import { setMenuSearchVimMode } from "../ui/keys/menu-navigation";
 
-import { cfgColorBlindMode, cfgSymbolPreset, cfgThemeDark, cfgThemeLight, cfgTuiVimMode } from "../modes/settings";
+import { cfgTuiVimMode, themePreferences } from "../modes/settings";
+import { initTheme } from "../ui/theme/service";
 
 export default class Git extends Command {
 	static description = commandHelp.description;
@@ -40,13 +40,7 @@ export default class Git extends Command {
 		// exactly like interactive mode (bare initTheme falls back to built-ins).
 		await Settings.init({ cwd: getProjectDir() });
 		setMenuSearchVimMode(cfgTuiVimMode.get(settings));
-		await initTheme(
-			false,
-			cfgSymbolPreset.get(settings),
-			cfgColorBlindMode.get(settings),
-			cfgThemeDark.get(settings),
-			cfgThemeLight.get(settings),
-		);
+		initTheme(themePreferences(settings));
 		await runGitTui({ cwd: flags.dir, revision: args.revision });
 	}
 }

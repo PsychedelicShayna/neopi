@@ -105,12 +105,12 @@ runs:
            fi
            ls -l "${files[0]}"
            sha256sum "${files[0]}"
-      # The linux-x64 addons load on this runner: dlopen them before they are
+      # The linux-x64 addon loads on this runner: dlopen it before it is
       # uploaded or saved, so a broken build never becomes a cache entry that
       # releases and PRs would reuse. `node -e 'require(...)'` keeps a
       # failed dlopen fatal (bun -e swallows it).
       - name: Smoke-load native addon
-        if: startsWith(inputs.target, 'natives-linux-x64-')
+        if: inputs.target == 'natives-linux-x64'
         shell: bash
         run: |
            set -euo pipefail

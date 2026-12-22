@@ -23,6 +23,12 @@ const ENCODINGS: Record<natives.Encoding, { name: string; models: string }> = {
 	[natives.Encoding.DeepSeekV3]: { name: "deepseek-v3", models: "DeepSeek V3–V4" },
 	[natives.Encoding.KimiK2]: { name: "kimi-k2", models: "Kimi K2–K3" },
 	[natives.Encoding.Glm5]: { name: "glm5", models: "GLM-5.x" },
+	[natives.Encoding.Qwen2]: { name: "qwen2", models: "Qwen 2–3.0 · MiMo" },
+	[natives.Encoding.MiniMax]: { name: "minimax", models: "MiniMax M1–M3.x" },
+	[natives.Encoding.Llama4]: { name: "llama4", models: "Llama 4 · Muse" },
+	[natives.Encoding.Gemma3]: { name: "gemma3", models: "Gemma 3" },
+	[natives.Encoding.Gemma4]: { name: "gemma4", models: "Gemma 4 E4B" },
+	[natives.Encoding.Gemini4]: { name: "gemini4", models: "Gemini 4" },
 	[natives.Encoding.Jev]: { name: "jev", models: "TypeSafe Jev 1.13" },
 };
 
@@ -97,27 +103,19 @@ export default class Toks extends Command {
 		}
 
 		const baseline = rows.find(row => row.encoding === natives.Encoding.O200kBase)?.tokens ?? 0;
-		const label =
-			source.kind === "file"
-				? path.relative(process.cwd(), source.path) || source.path
-				: t("cli.commands.toks.text");
-		const charCount = t(chars === 1 ? "cli.commands.toks.char" : "cli.commands.toks.chars", { count: int(chars) });
-		const lineCount = t(lines === 1 ? "cli.commands.toks.line" : "cli.commands.toks.lines", { count: int(lines) });
+		const label = source.kind === "file" ? path.relative(process.cwd(), source.path) || source.path : "text";
+		const modelsWidth = Math.max(...rows.map(row => row.models.length)) + 2;
 		const out = [
 			t("cli.commands.toks.inputRow", { input: chalk.dim(t("cli.commands.toks.input")), label }),
 			t("cli.commands.toks.sizeRow", {
 				size: chalk.dim(t("cli.commands.toks.size")),
 				bytes: formatBytes(bytes),
-				chars: charCount,
-				lines: lineCount,
+				chars,
+				lines,
 			}),
 			"",
 			chalk.dim(
-				t("cli.commands.toks.encoding").padEnd(18) +
-					t("cli.commands.toks.models").padEnd(22) +
-					t("cli.commands.toks.tokens").padStart(10) +
-					t("cli.commands.toks.ratio").padStart(11) +
-					t("cli.commands.toks.delta").padStart(10),
+				`${"encoding".padEnd(18)}${"models".padEnd(modelsWidth)}${"tokens".padStart(10)}${"chars/tok".padStart(11)}${"vs o200k".padStart(10)}`,
 			),
 		];
 		for (const row of rows) {
@@ -127,7 +125,7 @@ export default class Toks extends Command {
 					? "—"
 					: `${row.tokens >= baseline ? "+" : ""}${(((row.tokens - baseline) / baseline) * 100).toFixed(1)}%`;
 			out.push(
-				`${row.name.padEnd(18)}${chalk.dim(row.models.padEnd(22))}${chalk.bold(int(row.tokens).padStart(10))}${ratio.padStart(11)}${delta.padStart(10)}`,
+				`${row.name.padEnd(18)}${chalk.dim(row.models.padEnd(modelsWidth))}${chalk.bold(int(row.tokens).padStart(10))}${ratio.padStart(11)}${delta.padStart(10)}`,
 			);
 		}
 		process.stdout.write(`${out.join("\n")}\n`);

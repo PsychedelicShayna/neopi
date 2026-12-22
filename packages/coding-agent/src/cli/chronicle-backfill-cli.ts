@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { getAgentDir, getModelDbPath, getProjectDir, getSessionsDir } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import {
 	cfgChroniclerBackfillConcurrency,
 	cfgChroniclerBackfillDrainMs,
@@ -374,7 +374,9 @@ export function createChronicleBackfillDeps(): ChronicleBackfillDeps & { close()
 			return registry;
 		},
 		buildObfuscator: (cwd, settings) =>
-			cfgSecretsEnabled.get(settings) ? buildSecretObfuscator(cwd, agentDir) : Promise.resolve(undefined),
+			cfgSecretsEnabled.get(settings)
+				? buildSecretObfuscator({ cwd, agentDir, includeScanner: true })
+				: Promise.resolve(undefined),
 		close: () => closeAuth?.(),
 	};
 }

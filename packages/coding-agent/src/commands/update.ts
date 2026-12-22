@@ -9,6 +9,7 @@ import * as pluginCli from "../cli/plugin-cli";
 import { runNeoPiUpdate } from "../cli/neopi-updater";
 import { resolveNpiUpdateArgv } from "../cli/npi-update";
 import { runCli } from "../cli-main";
+import { initTheme } from "../ui/theme/service";
 
 export default class Update extends Command {
 	static description = commandHelp.description;
@@ -33,6 +34,7 @@ export default class Update extends Command {
 	async run(): Promise<void> {
 		if (this.argv.includes("--plugins") || this.argv.includes("-l")) {
 			const { flags } = await this.parse(Update);
+			initTheme();
 			await pluginCli.runPluginCommand({ action: "upgrade", args: [], flags: flags.check ? { dryRun: true } : {} });
 			return;
 		}

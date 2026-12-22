@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionInUseError } from "@oh-my-pi/pi-coding-agent/session/session-lease";
@@ -6,8 +6,16 @@ import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
+
+// Session claims live in the daemon; this process and every child share one isolated daemon.
+let daemon: IsolatedDaemon;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.running();
+});
+afterAll(() => daemon.dispose());
 
 /** What the other process reports after each command. */
 interface OtherProcessState {

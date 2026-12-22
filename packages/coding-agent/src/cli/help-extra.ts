@@ -63,54 +63,55 @@ ${chalk.bold(t("cli.extraHelp.envHeading"))}
   GEMINI_API_KEY             - ${t("cli.extraHelp.env.GEMINI_API_KEY")}
   COPILOT_GITHUB_TOKEN      - GitHub Copilot
 
-  ${chalk.dim(t("cli.extraHelp.otherProviders"))}
-  AZURE_OPENAI_API_KEY       - ${t("cli.extraHelp.env.AZURE_OPENAI_API_KEY")}
-  GROQ_API_KEY               - ${t("cli.extraHelp.env.GROQ_API_KEY")}
-  CEREBRAS_API_KEY           - ${t("cli.extraHelp.env.CEREBRAS_API_KEY")}
-  XAI_API_KEY                - ${t("cli.extraHelp.env.XAI_API_KEY")}
-  OPENROUTER_API_KEY         - ${t("cli.extraHelp.env.OPENROUTER_API_KEY")}
-  KILO_API_KEY               - ${t("cli.extraHelp.env.KILO_API_KEY")}
-  MISTRAL_API_KEY            - ${t("cli.extraHelp.env.MISTRAL_API_KEY")}
-  ZAI_API_KEY                - ${t("cli.extraHelp.env.ZAI_API_KEY")}
-  UMANS_AI_CODING_PLAN_API_KEY - ${t("cli.extraHelp.env.UMANS_AI_CODING_PLAN_API_KEY")}
-  ABLITERATION_API_KEY       - ${t("cli.extraHelp.env.ABLITERATION_API_KEY")}
-  KIRO_API_KEY               - ${t("cli.extraHelp.env.KIRO_API_KEY")}
-  UMANS_WEBSEARCH_PROVIDER    - ${t("cli.extraHelp.env.UMANS_WEBSEARCH_PROVIDER")}
-  MINIMAX_API_KEY            - ${t("cli.extraHelp.env.MINIMAX_API_KEY")}
-  OPENCODE_API_KEY           - ${t("cli.extraHelp.env.OPENCODE_API_KEY")}
-  CURSOR_ACCESS_TOKEN        - ${t("cli.extraHelp.env.CURSOR_ACCESS_TOKEN")}
-  CLINE_API_KEY              - ${t("cli.extraHelp.env.CLINE_API_KEY")}
-  COMMAND_CODE_API_KEY       - ${t("cli.extraHelp.env.COMMAND_CODE_API_KEY")}
-  CHARM_HYPER_API_KEY        - ${t("cli.extraHelp.env.CHARM_HYPER_API_KEY")}
+  ${chalk.dim("# Additional LLM Providers")}
+  AZURE_OPENAI_API_KEY       - Azure OpenAI models
+  GROQ_API_KEY               - Groq models
+  CEREBRAS_API_KEY           - Cerebras models
+  XAI_API_KEY                - xAI Grok models
+  OPENROUTER_API_KEY         - OpenRouter aggregated models
+  KILO_API_KEY               - Kilo Gateway models
+  MISTRAL_API_KEY            - Mistral models
+  ZAI_API_KEY                - z.ai models (ZhipuAI/GLM)
+  UMANS_AI_CODING_PLAN_API_KEY - Umans AI models
+  ABLITERATION_API_KEY       - Abliteration uncensored GLM models
+  KIRO_API_KEY               - Kiro agentic IDE models
+  UMANS_WEBSEARCH_PROVIDER    - Umans gateway web search backend (native or exa)
+  MINIMAX_API_KEY            - MiniMax models
+  OPENCODE_API_KEY           - OpenCode Console/OpenCode Go models
+  CURSOR_ACCESS_TOKEN        - Cursor AI models
+  CLINE_API_KEY              - ClinePass subscription models
+  COMMAND_CODE_API_KEY       - Command Code Provider API models
+  CHARM_HYPER_API_KEY        - Charm Hyper inference gateway models
   AI_GATEWAY_API_KEY         - Vercel AI Gateway
-  STEPFUN_API_KEY            - ${t("cli.extraHelp.env.STEPFUN_API_KEY")}
-  HELMCODE_API_KEY           - ${t("cli.extraHelp.env.HELMCODE_API_KEY")}
-  WAFER_SERVERLESS_API_KEY   - ${t("cli.extraHelp.env.WAFER_SERVERLESS_API_KEY")}
-  YOLO_AUTO_API_KEY          - ${t("cli.extraHelp.env.YOLO_AUTO_API_KEY")}
-  SINGULARITYAPI_DEV_API_KEY - ${t("cli.extraHelp.env.SINGULARITYAPI_DEV_API_KEY")}
-  SINGULARITYAPI_TECH_API_KEY - ${t("cli.extraHelp.env.SINGULARITYAPI_TECH_API_KEY")}
-  SCW_SECRET_KEY             - ${t("cli.extraHelp.env.SCW_SECRET_KEY")}
-  OTARI_API_KEY              - ${t("cli.extraHelp.env.OTARI_API_KEY")}
-  OTARI_BASE_URL             - ${t("cli.extraHelp.env.OTARI_BASE_URL")}
+  STEPFUN_API_KEY            - StepFun Step models
+  HELMCODE_API_KEY           - Helmcode private EU inference
+  WAFER_SERVERLESS_API_KEY   - Wafer Serverless (pay-as-you-go)
+  YOLO_AUTO_API_KEY          - Yolo-Auto flat-rate Qwen models
+  SINGULARITYAPI_DEV_API_KEY - SingularityAPI universal gateway (300+ models)
+  SINGULARITYAPI_TECH_API_KEY - SingularityAPI reserved DeepSeek lanes
+  ARKANECLOUD_API_KEY        - ArkaneCloud inference models
+  SCW_SECRET_KEY             - Scaleway Generative APIs models
+  OTARI_API_KEY              - Otari AI gateway (workspace models)
+  OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
+  VERDA_INFERENCE_API_KEY    - Verda Inference models
 
   ${chalk.dim(t("cli.extraHelp.cloudProviders"))}
   AWS_PROFILE                - ${t("cli.extraHelp.env.AWS_PROFILE")}
   GOOGLE_CLOUD_PROJECT       - ${t("cli.extraHelp.env.GOOGLE_CLOUD_PROJECT")}
   GOOGLE_APPLICATION_CREDENTIALS - ${t("cli.extraHelp.env.GOOGLE_APPLICATION_CREDENTIALS")}
 
-  ${chalk.dim(t("cli.extraHelp.searchTools"))}
-  EXA_API_KEY                - ${t("cli.extraHelp.env.EXA_API_KEY")}
-  BRAVE_API_KEY              - ${t("cli.extraHelp.env.BRAVE_API_KEY")}
-  PERPLEXITY_API_KEY         - ${t("cli.extraHelp.env.PERPLEXITY_API_KEY")}
-  PERPLEXITY_COOKIES         - ${t("cli.extraHelp.env.PERPLEXITY_COOKIES")}
-  TAVILY_API_KEY             - ${t("cli.extraHelp.env.TAVILY_API_KEY")}
-  TINYFISH_API_KEY           - ${t("cli.extraHelp.env.TINYFISH_API_KEY")}
-  KEENABLE_API_KEY           - ${t("cli.extraHelp.env.KEENABLE_API_KEY")}
-  SOFYA_API_KEY              - ${t("cli.extraHelp.env.SOFYA_API_KEY")}
-  FIRECRAWL_API_KEY          - ${t("cli.extraHelp.env.FIRECRAWL_API_KEY")}
-  ANTHROPIC_SEARCH_API_KEY   - ${t("cli.extraHelp.env.ANTHROPIC_SEARCH_API_KEY")}
-  ANTHROPIC_SEARCH_BASE_URL  - ${t("cli.extraHelp.env.ANTHROPIC_SEARCH_BASE_URL")}
-  TYPESAFE_API_KEY           - ${t("cli.extraHelp.env.TYPESAFE_API_KEY")}
+  ${chalk.dim("# Search & Tools")}
+  EXA_API_KEY                - Exa web search
+  BRAVE_API_KEY              - Brave web search
+  PERPLEXITY_API_KEY         - Perplexity web search API key (optional; anonymous fallback)
+  PERPLEXITY_COOKIES         - Perplexity web search (session cookie)
+  TAVILY_API_KEY             - Tavily web search
+  TINYFISH_API_KEY           - TinyFish web search
+  KEENABLE_API_KEY           - Keenable web search (optional; keyless public fallback)
+  SOFYA_API_KEY              - Sofya web search
+  FIRECRAWL_API_KEY          - Firecrawl web search + fetch reader backend
+  ANTHROPIC_SEARCH_API_KEY   - Anthropic web search (override; isolates search from main ANTHROPIC_API_KEY)
+  TYPESAFE_API_KEY           - TypeSafe System One judgments (auto thinking, unexpected-stop, AI staging, eval judge())
 
   ${chalk.dim(t("cli.extraHelp.configuration"))}
   OMP_PROFILE                 - ${t("cli.extraHelp.env.OMP_PROFILE")}

@@ -2,9 +2,8 @@ import { expect, test, vi } from "bun:test";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme } from "@oh-my-pi/pi-tui/theme";
-import { type Component, Container } from "@oh-my-pi/pi-tui/tui";
+import { AppFrame } from "../../src/modes/interactive/frame";
+import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -338,27 +337,24 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		toolRegistry: new Map([[noopTool.name, noopTool]]),
 	});
 	const host = new ControlHost({ session, role: "tui", dir: dir.path(), tmuxPane: null });
-	const editor = new CustomEditor(getEditorTheme());
-	const editorContainer = new Container();
-	const askContainer = new Container();
-	editorContainer.addChild(editor);
-	let focused: Component = editor;
+	const frame = new AppFrame({ version: "test", shape: "box", quiet: true });
+	const { shell, composer } = frame;
+	shell.setHome(composer.field);
+	shell.focus(composer.field);
+	const askSlot = shell.dock.slot("ask");
 	const ctx = {
 		session,
+		settings,
+		shell,
+		composer,
+		hud: frame.hud,
+		keybindings: KeybindingsManager.inMemory(),
+		dialogVim: () => undefined,
 		sessionManager: manager,
-		editor,
-		editorContainer,
-		askContainer,
-		ui: {
-			getFocused: () => focused,
-			setFocus: (component: Component) => {
-				focused = component;
-			},
-			requestRender: () => {},
-		},
 		setToolUIContext: () => {},
 		syncComposerShape: () => {},
 		syncExtensionLinks: () => {},
+		isGuidedGoalInterviewActive: () => false,
 		isKnownSlashCommand: (text: string) => text === command,
 		skillCommands: new Map(),
 		fileSlashCommands: new Set(),
@@ -369,17 +365,14 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		statusLine: { setAwaitingAnswer: () => {} },
 	} as unknown as InteractiveModeContext;
 	const ui = new ExtensionUiController(ctx);
+	let detach: (() => void) | undefined;
 	if (terminalSlash) {
 		new InputController(ctx).setupEditorSubmitHandler();
-		attachTuiPresenter(host, {
+		detach = attachTuiPresenter(host, {
 			session,
-			editor,
-			ui: {
-				injectInput: () => {},
-				getDebugDocument: () => [],
-				overlayStack: [],
-				hasOverlay: () => false,
-			},
+			composer,
+			shell,
+			keybindings: ctx.keybindings,
 			runAction: () => false,
 			rewind: async () => ({ status: "unchanged" }),
 			notify: () => {},
@@ -526,11 +519,11 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		}
 		if (target === "back off") {
 			expect(await withTimeout(result.promise, 1_000, "A stale dialog did not back off")).toBeUndefined();
-			expect(askContainer.children).toHaveLength(0);
+			expect(askSlot.occupied()).toBe(false);
 			await session.waitForIdle();
 			return;
 		}
-		expect(askContainer.children).toHaveLength(1);
+		expect(askSlot.occupied()).toBe(true);
 		if (opensForAuthor) {
 			const response = dialog === "form" ? { data: { pick: "Two" } } : { answers };
 			const reply = await b.request({ type: "extension_ui_response", id: frames[1][0].id, ...response });
@@ -546,6 +539,7 @@ test.each(dialogCases)("%s opens %s on the %s path (%s): %s", async (boundary, d
 		if (terminalSlash) expect(commandCalls).toBe(consumedSlash ? 0 : 1);
 		await session.waitForIdle();
 	} finally {
+		detach?.();
 		clock?.mockRestore();
 		release.resolve();
 		ui.cancelAsk();

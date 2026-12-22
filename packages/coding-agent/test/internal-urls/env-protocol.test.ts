@@ -6,7 +6,7 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionEnvironment } from "@oh-my-pi/pi-coding-agent/session/environment";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -93,19 +93,22 @@ describe("env:// session environment", () => {
 		expect(resolveApproval(write, args, "yolo", { write: "deny" })).toMatchObject({ policy: "deny" });
 	});
 
-	it("blocks environment mutation in plan mode and device-only sessions", async () => {
+	it("blocks environment mutation in plan mode", async () => {
 		const session = fixture();
 		session.getPlanModeState = () => ({ enabled: true, planFilePath: "local://PLAN.md" });
 		await expect(
 			new WriteTool(session).execute("plan-env", { path: "env://EDITOR", content: "nvim" }),
 		).rejects.toThrow("Plan mode");
 		expect(session.environment?.get("EDITOR")).toBe("true");
-		session.getPlanModeState = undefined;
-		session.deviceOnlyWrite = true;
-		await expect(
-			new WriteTool(session).execute("device-env", { path: "env://EDITOR", content: "nvim" }),
-		).rejects.toThrow("limited");
-		expect(session.environment?.get("EDITOR")).toBe("true");
+	});
+
+	it("does not grant a writer through discovery to an explicit read-only loadout", async () => {
+		const session = fixture();
+		const tools = await createTools(session, ["read"]);
+		expect(tools.some(tool => tool.name === "read")).toBe(true);
+		expect(tools.some(tool => tool.name === "write")).toBe(false);
+		expect(session.toolRegistry?.has("write")).toBe(false);
+		expect(session.toolCommands).toBeUndefined();
 	});
 
 	it("rejects ambiguous unsets, malformed URLs, missing owners and NUL values", async () => {
@@ -164,22 +167,26 @@ describe("env:// session environment", () => {
 				await fs.chmod(script, 0o700);
 				const session = fixture({ ...Bun.env, VISUAL: "true", EDITOR: "true" } as Record<string, string>);
 				let draft = "unfinished draft";
-				const ui = {
-					getVisibleScreenRows: () => ["visible transcript"],
-					stop: vi.fn(),
-					start: vi.fn(),
-					requestRender: vi.fn(),
-				};
+				const handoffs: string[] = [];
+				const shell = { host: { driver: { visibleRows: () => ["visible transcript"] } } };
 				const showWarning = vi.fn();
 				const ctx = {
 					session: { environment: session.environment },
-					editor: {
-						getText: () => draft,
+					composer: {
+						expandedText: () => draft,
 						setText: (text: string) => {
 							draft = text;
 						},
 					},
-					ui,
+					shell,
+					async suspend(run: () => Promise<unknown>) {
+						handoffs.push("suspend");
+						try {
+							return await run();
+						} finally {
+							handoffs.push("resume");
+						}
+					},
 					showWarning,
 				} as unknown as InteractiveModeContext;
 				const controller = new InputController(ctx);
@@ -191,8 +198,7 @@ describe("env:// session environment", () => {
 				await controller.openExternalEditor();
 				expect(draft).toBe("unfinished draft and edited");
 				expect(showWarning).not.toHaveBeenCalled();
-				expect(ui.stop).toHaveBeenCalledTimes(2);
-				expect(ui.start).toHaveBeenCalledTimes(2);
+				expect(handoffs).toEqual(["suspend", "resume", "suspend", "resume"]);
 			} finally {
 				await fs.rm(dir, { recursive: true, force: true });
 			}

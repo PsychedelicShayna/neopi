@@ -42,7 +42,7 @@ import { createAgentSession } from "../../src/sdk";
 import { AgentSession } from "../../src/session/agent-session";
 import { executeAcpBuiltinSlashCommand } from "../../src/slash-commands/acp-builtins";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import {
 	__sessionChroniclerInternalsForTesting,
 	type ChroniclerHealth,
@@ -54,7 +54,6 @@ import { type CaptureCheckpoint, ChroniclerStore, chroniclerStoreIO } from "../.
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { cfgChroniclerEnabled } from "@oh-my-pi/pi-coding-agent/chronicler/settings";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	chroniclerVisibleEntryIds,
 	readChroniclerBlindMetadata,
@@ -831,20 +830,20 @@ describe("SessionChronicler capture runtime", () => {
 		await manager.flush();
 		const open = ChroniclerStore.prototype.open;
 		let updated = false;
-		const openSpy = spyOn(ChroniclerStore.prototype, "open").mockImplementation(
-			async function (this: ChroniclerStore) {
-				// Binding has acquired the lease, after the startup metadata read.
-				// Emulate the last metadata publication observed at that lock boundary.
-				if (!updated) {
-					updated = true;
-					await writeChroniclerBlindMetadata(chroniclerRoot(manager), {
-						version: 1,
-						spans: [{ startAfter: before, endAt: hidden }],
-					});
-				}
-				await open.call(this);
-			},
-		);
+		const openSpy = spyOn(ChroniclerStore.prototype, "open").mockImplementation(async function (
+			this: ChroniclerStore,
+		) {
+			// Binding has acquired the lease, after the startup metadata read.
+			// Emulate the last metadata publication observed at that lock boundary.
+			if (!updated) {
+				updated = true;
+				await writeChroniclerBlindMetadata(chroniclerRoot(manager), {
+					version: 1,
+					spans: [{ startAfter: before, endAt: hidden }],
+				});
+			}
+			await open.call(this);
+		});
 		scripts.push(ackPass());
 		const harness = startChronicler(manager, newSettings());
 		try {
@@ -2077,16 +2076,16 @@ describe("SessionChronicler capture runtime", () => {
 		const release = Promise.withResolvers<void>();
 		const original = AdvisorTranscriptRecorder.prototype.close;
 		let held = false;
-		const closeSpy = spyOn(AdvisorTranscriptRecorder.prototype, "close").mockImplementation(
-			async function (this: AdvisorTranscriptRecorder) {
-				if (!held) {
-					held = true;
-					closing.resolve();
-					await release.promise;
-				}
-				return original.call(this);
-			},
-		);
+		const closeSpy = spyOn(AdvisorTranscriptRecorder.prototype, "close").mockImplementation(async function (
+			this: AdvisorTranscriptRecorder,
+		) {
+			if (!held) {
+				held = true;
+				closing.resolve();
+				await release.promise;
+			}
+			return original.call(this);
+		});
 		try {
 			await manager.newSession();
 			const middleRoot = chroniclerRoot(manager);
@@ -2543,7 +2542,6 @@ describe("SessionChronicler capture runtime", () => {
 			classification: { taskDepth?: number; parentTaskPrefix?: string },
 		) => {
 			const settings = newSettings();
-			cfgAsyncEnabled.override(settings, false);
 			return createAgentSession({
 				cwd,
 				agentDir: cwd,

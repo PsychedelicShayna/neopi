@@ -5,8 +5,13 @@
  */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
-import { type LiveCallProfile, resolveLiveCallProfile } from "../../live/call-profile";
 import { LiveSessionController, type LiveSessionControllerOptions } from "../../live/controller";
+import { resolveLiveVoice } from "../../live/settings";
+import { type LiveCallProfile, resolveLiveCallProfile } from "../../neolive/call-profile";
+import {
+	LiveSessionController as NeoLiveSessionController,
+	type LiveSessionControllerOptions as NeoLiveSessionControllerOptions,
+} from "../../neolive/controller";
 import {
 	cfgLiveBlockDelegateKeyword,
 	cfgLiveDelegationDelivery,
@@ -17,9 +22,13 @@ import {
 	cfgLiveSubmitKeyword,
 	cfgLiveSubmitSilenceMs,
 	cfgLiveSuppressDelegateKeyword,
-} from "../../live/settings";
+} from "../../neolive/settings";
 import type { AgentSession } from "../../session/agent-session";
 import type { RpcLiveFrame } from "./rpc-types";
+
+/** The live engines a call can run on: upstream's `/live` and NeoPi's `/neolive`. */
+export const LIVE_ENGINES = ["live", "neolive"] as const;
+export type LiveEngine = (typeof LIVE_ENGINES)[number];
 
 /** Minimum spacing between `live_levels` frames. */
 export const RPC_LIVE_LEVELS_INTERVAL_MS = 100;
@@ -30,20 +39,27 @@ export type RpcLiveSession = Pick<LiveSessionController, "start" | "stop" | "tog
 /** Builds the controller for one live session; tests substitute a fake. */
 export type RpcLiveSessionFactory = (options: LiveSessionControllerOptions) => RpcLiveSession;
 
+/** Builds the controller for one `/neolive` session. */
+export type RpcNeoLiveSessionFactory = (options: NeoLiveSessionControllerOptions) => RpcLiveSession;
+
 /** `live_start` / `live_connect` parameters. */
 export interface RpcLiveStartOptions {
+	/** Engine that runs the call; `live` when absent. */
+	engine?: LiveEngine;
 	voice?: string;
+	instructions?: string;
 	/** Caller-owned WebRTC offer; result carries its SDP answer. */
 	sdpOffer?: string;
 }
 
+/** A started live session: the voice requested (absent: the account's), plus the SDP answer for an `sdpOffer` session. */
 export interface RpcLiveStartResult {
-	voice: string;
+	voice?: string;
 	sdpAnswer?: string;
 }
 
 /** Commands shared by the session's live owner across stdio, TUI, and control sockets. */
-export type RpcLiveControl = Pick<RpcLiveBridge, "start" | "stop" | "setMuted" | "active">;
+export type RpcLiveControl = Pick<RpcLiveBridge, "start" | "stop" | "setMuted" | "active" | "engine">;
 
 /** Visible assistant text: text blocks only, no thinking or tool calls. Shared with interactive mode. */
 export function extractVisibleAssistantText(message: AssistantMessage): string {
@@ -59,13 +75,15 @@ export class RpcLiveBridge {
 	readonly #session: AgentSession;
 	readonly #output: (frame: RpcLiveFrame) => void;
 	readonly #createSession: RpcLiveSessionFactory;
+	readonly #createNeoSession: RpcNeoLiveSessionFactory;
 	readonly #levelsIntervalMs: number;
 
 	/** Set from construction until the controller has fully stopped (connecting, active, closing). */
 	#controller: RpcLiveSession | undefined;
-	/** Holds the slot while the call profile loads; stop clears it so that start never opens the call. */
+	/** Holds the slot while a `/neolive` call profile loads; stop clears it, so that start never opens the call. */
 	#starting: object | undefined;
 	#closing: Promise<void> | undefined;
+	#engine: LiveEngine = "live";
 	#pendingLevels: { input: number; output: number } | undefined;
 	#levelsTimer: NodeJS.Timeout | undefined;
 	#lastLevelsAt = Number.NEGATIVE_INFINITY;
@@ -75,10 +93,12 @@ export class RpcLiveBridge {
 		output: (frame: RpcLiveFrame) => void,
 		createSession: RpcLiveSessionFactory = options => new LiveSessionController(options),
 		levelsIntervalMs = RPC_LIVE_LEVELS_INTERVAL_MS,
+		createNeoSession: RpcNeoLiveSessionFactory = options => new NeoLiveSessionController(options),
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#createSession = createSession;
+		this.#createNeoSession = createNeoSession;
 		this.#levelsIntervalMs = levelsIntervalMs;
 	}
 
@@ -87,39 +107,21 @@ export class RpcLiveBridge {
 		return this.#controller !== undefined || this.#starting !== undefined;
 	}
 
+	/** The engine of the session that is connecting, active, or closing. */
+	get engine(): LiveEngine | undefined {
+		return this.active ? this.#engine : undefined;
+	}
+
 	/** Connects a live session and resolves once it is recording (or, with `sdpOffer`, once the call is signaled). */
 	async start(options: RpcLiveStartOptions = {}): Promise<RpcLiveStartResult> {
 		if (this.active) throw new Error("A live session is already active");
-		const token = {};
-		this.#starting = token;
-		let profile: LiveCallProfile;
-		try {
-			profile = await resolveLiveCallProfile(this.#session.settings, options.voice);
-		} finally {
-			if (this.#starting === token) this.#starting = undefined;
-			else throw new Error("The live session was stopped before it started");
-		}
-		const { voice } = profile;
+		this.#engine = options.engine ?? "live";
+		const neoProfile = options.engine === "neolive" ? await this.#claimNeoProfile(options) : undefined;
+		const voice = neoProfile ? neoProfile.voice : resolveLiveVoice(this.#session.settings, options.voice);
 		let terminated = false;
-		const controller = this.#createSession({
+		const common = {
 			session: this.#session,
 			extractAssistantText: extractVisibleAssistantText,
-			voice,
-			model: profile.model,
-			codexInstructions: profile.codex?.instructions,
-			blockDelegateKeyword: cfgLiveBlockDelegateKeyword.get(this.#session.settings),
-			delegationDelivery: () => cfgLiveDelegationDelivery.get(this.#session.settings),
-			delegationKeywords: () => ({
-				suppress: cfgLiveSuppressDelegateKeyword.get(this.#session.settings),
-				force: cfgLiveForceUtteranceKeyword.get(this.#session.settings),
-			}),
-			holdMode: () => cfgLiveHoldMode.get(this.#session.settings),
-			quietFloorMs: () => cfgLiveQuietFloorMs.get(this.#session.settings),
-			transcriptKeywords: () => ({
-				submit: cfgLiveSubmitKeyword.get(this.#session.settings),
-				force: cfgLiveForceDelegateKeyword.get(this.#session.settings),
-				silenceMs: cfgLiveSubmitSilenceMs.get(this.#session.settings),
-			}),
 			sdpOffer: options.sdpOffer,
 			callbacks: {
 				onPhase: phase => this.#output({ type: "live_phase", phase }),
@@ -144,7 +146,10 @@ export class RpcLiveBridge {
 					this.#retire(controller);
 				},
 			},
-		});
+		} satisfies Partial<LiveSessionControllerOptions & NeoLiveSessionControllerOptions>;
+		const controller = neoProfile
+			? this.#createNeoSession({ ...common, ...this.#neoSessionOptions(neoProfile) })
+			: this.#createSession({ ...common, voice, instructions: options.instructions });
 		this.#controller = controller;
 		try {
 			await controller.start();
@@ -161,10 +166,50 @@ export class RpcLiveBridge {
 		return { voice, sdpAnswer };
 	}
 
+	/** Loads the `/neolive` call profile while holding the slot; throws when a stop took it back meanwhile. */
+	async #claimNeoProfile(options: RpcLiveStartOptions): Promise<LiveCallProfile> {
+		if (options.instructions !== undefined)
+			throw new Error("The neolive engine takes its instructions from the live persona, not from the caller");
+		const token = {};
+		this.#starting = token;
+		let profile: LiveCallProfile;
+		try {
+			profile = await resolveLiveCallProfile(this.#session.settings, options.voice);
+		} catch (cause) {
+			if (this.#starting === token) this.#starting = undefined;
+			throw cause;
+		}
+		if (this.#starting !== token) throw new Error("The live session was stopped before it started");
+		this.#starting = undefined;
+		return profile;
+	}
+
+	#neoSessionOptions(profile: LiveCallProfile) {
+		const { settings } = this.#session;
+		return {
+			voice: profile.voice,
+			model: profile.model,
+			codexInstructions: profile.codex?.instructions,
+			blockDelegateKeyword: cfgLiveBlockDelegateKeyword.get(settings),
+			delegationDelivery: () => cfgLiveDelegationDelivery.get(settings),
+			delegationKeywords: () => ({
+				suppress: cfgLiveSuppressDelegateKeyword.get(settings),
+				force: cfgLiveForceUtteranceKeyword.get(settings),
+			}),
+			holdMode: () => cfgLiveHoldMode.get(settings),
+			quietFloorMs: () => cfgLiveQuietFloorMs.get(settings),
+			transcriptKeywords: () => ({
+				submit: cfgLiveSubmitKeyword.get(settings),
+				force: cfgLiveForceDelegateKeyword.get(settings),
+				silenceMs: cfgLiveSubmitSilenceMs.get(settings),
+			}),
+		} satisfies Partial<NeoLiveSessionControllerOptions>;
+	}
+
 	/** Stops the active session; resolves once it has stopped. No-op without one. */
 	async stop(): Promise<void> {
-		const controller = this.#controller;
 		this.#starting = undefined;
+		const controller = this.#controller;
 		if (!controller) return;
 		await this.#retire(controller);
 	}

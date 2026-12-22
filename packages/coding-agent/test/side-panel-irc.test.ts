@@ -5,19 +5,18 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { OperatorIrcClient } from "@oh-my-pi/pi-coding-agent/irc/operator";
-import { IrcClientComponent } from "@oh-my-pi/pi-coding-agent/modes/components/irc-client";
+import { within } from "../src/ui/shell";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { parseSgrMouse, Text } from "@oh-my-pi/pi-tui";
-import { COMPOSER_DEFAULTS, Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { IrcLogEntry } from "@oh-my-pi/pi-tui/tools/irc";
+import { decodeMouse } from "@oh-my-pi/pi-tui/driver/input/mouse";
+import { measureSideDock } from "@oh-my-pi/pi-tui/side-dock";
+import { initTheme } from "../src/ui/theme/service";
+import type { IrcLogEntry } from "../src/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualRenderScheduler } from "../../tui/test/virtual-render-scheduler";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { createModeTerminal } from "./helpers/mode-terminal";
 
 let tempDir: TempDir;
 let authStorage: AuthStorage;
@@ -57,60 +56,58 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 		};
 	});
 	const history = vi.spyOn(IrcBus.prototype, "historyForRoot").mockReturnValue(entries);
-	const term = new VirtualTerminal(120, 24);
-	const scheduler = new VirtualRenderScheduler();
-	const composer = new Composer({
-		terminal: term,
-		tuiOptions: { renderScheduler: scheduler },
-		preferences: { ...COMPOSER_DEFAULTS, quiet: true, spellingTypoDetection: false, spellingAutocomplete: "off" },
-	});
-	composer.start();
-	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, composer);
+	const term = createModeTerminal({ columns: 120, rows: 24 });
+	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame);
 	const registry = AgentRegistry.global();
 	const root = registry.register({ id: "side-panel-irc-test", displayName: "Main", kind: "main", session });
 	const client = new OperatorIrcClient(root, session, {
 		operatorName: "Operator",
-		requestRender: () => composer.ui.requestRender(),
+		requestRender: () => mode.sidePanel?.invalidate(),
 		reconcileOverlay() {},
 		agentDir: tempDir.path(),
 	});
 	Object.defineProperty(mode, "ircClient", { get: () => client });
 	const selected = () =>
 		new Set(
-			term.getViewport().flatMap((line, row) => {
+			term.screen().flatMap((line, row) => {
 				const id = line.match(/irc-\d\d/)?.[0];
-				return id && term.getViewportRowBackgroundColumns(row).length > 0 ? [id] : [];
+				return id && term.engine.cell(line.indexOf(id), row)?.bg != null ? [id] : [];
 			}),
 		);
 	const send = async (key: string) => {
-		term.sendInput(key);
-		await scheduler.settle(term);
+		term.feed(key);
+		await term.settle();
 	};
 	const viewerSelection = () => {
-		if (!(composer.ui.getFocused() instanceof IrcClientComponent)) {
+		const top = mode.shell.overlays.top();
+		const focus = mode.shell.focused();
+		if (!top || !focus || (focus !== top.node && !within(focus, top.node))) {
 			throw new Error("Expected the IRC client to have focus");
 		}
-		const selectedHeader = term.getViewport().find(line => line.includes("▍"));
+		const selectedHeader = term.screen().find(line => line.includes("▍"));
 		return selectedHeader?.match(/irc-\d\d/)?.[0];
 	};
 	try {
-		composer.setRuntimeChildren([mode.chatContainer, new Text("EDITOR", 0, 0)]);
+		await mode.init();
 		mode.sidePanel.applySettings();
 		mode.sidePanel.toggleFocus();
-		await scheduler.settle(term);
+		await term.settle();
 		await send("\x1b[B");
 		const newest = entries.at(-1)!.message.id;
 		expect([...selected()]).toEqual([newest]);
-		const page = new Set(term.getViewport().flatMap(line => line.match(/irc-\d\d/g) ?? [])).size;
+		const page = new Set(term.screen().flatMap(line => line.match(/irc-\d\d/g) ?? [])).size;
 		expect(page).toBeGreaterThan(2);
 		const paged = entries.at(-1 - page)!.message.id;
 		await send("\x1b[6~");
 		expect([...selected()]).toEqual([paged]);
 		await send("\r");
+		// Under load the overlay can own focus before its first frame lands. Wait for any
+		// selected message, then verify its identity independently of the readiness check.
+		await term.waitFor(screen => screen.some(row => row.includes("▍") && row.includes("irc-")));
 		expect(viewerSelection()).toBe(paged);
 		expect(
 			term
-				.getViewport()
+				.screen()
 				.some((line, row, viewport) => line.includes("▍") && viewport[row + 1]?.includes(`body-${paged}`)),
 		).toBe(true);
 
@@ -118,22 +115,24 @@ it("pages to an older IRC row and opens the matching message by Enter or click",
 		await send("\x1b");
 		expect(viewerSelection()).toBe(paged);
 		await send("q");
-		const panel = composer.sidePanelGeometry()?.panelRect;
+		const dock = mode.shell.sideDock();
+		const panel = dock && measureSideDock(dock, term.frame.shell.size().columns);
 		if (!panel) throw new Error("Expected the IRC side panel to be docked");
 		const neighbor = entries.at(-page)!.message.id;
-		const row = term.getViewport().findIndex(line => line.includes(`body-${neighbor}`));
+		const row = term.screen().findIndex(line => line.includes(`body-${neighbor}`));
 		expect(row).toBeGreaterThanOrEqual(0);
-		const click = parseSgrMouse(`\x1b[<0;${panel.col + 2};${row + 1}M`);
+		const click = decodeMouse(`\x1b[<0;${panel.panelLeft + 2};${row + 1}M`);
 		if (!click) throw new Error("Expected a mouse report");
 		expect(mode.sidePanel.routeInlineMouse(click)).toBe(true);
-		await scheduler.settle(term);
+		await term.waitFor(screen => screen.some(row => row.includes("▍") && row.includes("irc-")));
 		expect(viewerSelection()).toBe(neighbor);
 		await send("q");
 	} finally {
 		mode.stop();
 		client.dispose();
 		registry.unregister(root.id, root);
-		composer.stop();
+		await mode.shell.stop();
+		term.dispose();
 		history.mockRestore();
 	}
 });

@@ -1,9 +1,9 @@
-`/issue` request {{requestId}}. The operator's words, verbatim:
+`/issue` request {{ requestId }}. The operator's words, verbatim:
 
 <operator-request>
-{{prose}}
+{{ prose }}
 </operator-request>
 
-Target: `{{repo}}` · checkout `{{checkoutPath}}`
-Why this target: {{targetReason}}
-Filed from: `{{foregroundCwd}}`{{#if foregroundRepo}} (`{{foregroundRepo}}`){{/if}}
+Target: `{{ repo }}` · checkout `{{ checkoutPath }}`
+Why this target: {{ targetReason }}
+Filed from: `{{ foregroundCwd }}`{% if foregroundRepo %} (`{{ foregroundRepo }}`){% endif %}

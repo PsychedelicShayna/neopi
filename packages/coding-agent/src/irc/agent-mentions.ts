@@ -3,21 +3,21 @@
  * captured once per typed `@` so the rows (and what they match) hold still
  * while the operator types.
  */
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
-import { agentOperation, liveAgentProgress } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
-import { STATUS_ORDER } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import { type AgentRecordLike, agentModelSlug } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { agentColored } from "@oh-my-pi/pi-tui/overlays/agent-identity";
-import { sanitizeDisplaySingleLine } from "@oh-my-pi/pi-tui/overlays/extensions/display-text";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
+import { agentOperation, liveAgentProgress } from "../modes/view-model/overlays/agent-hub-renderer";
+import { STATUS_ORDER } from "../ui/overlays/pickers/agent-hub-model";
+import { type AgentRecordLike, agentModelSlug } from "../registry/agent-hub-types";
+import { agentColored } from "../ui/tools/agent-identity";
+import { sanitizeDisplaySingleLine } from "../extensibility/inventory/display-text";
+import type { ObservableSession } from "../task/session-observer-registry";
 import {
 	type AgentMentionAnchor,
 	type AgentMentionSource,
 	agentMentionToken,
-} from "@oh-my-pi/pi-tui/prompt/agent-mention-syntax";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+} from "../modes/view-model/prompt/agent-mention-syntax";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { ircAgentMatcher } from "../modes/components/irc-invite-picker";
+import { ircAgentMatcher } from "./agent-matcher";
 
 /** Rows offered for a bare `@`, before the operator types a query. */
 const UNFILTERED_LIMIT = 10;
@@ -75,13 +75,14 @@ function captureRoster(entries: readonly AgentMentionRosterEntry[]): CapturedAge
 }
 
 function mentionRow(agent: CapturedAgent): AutocompleteItem {
+	const theme = currentTheme();
 	const token = agentMentionToken(agent.name);
 	const detail = [agent.modelSlug, agent.unavailable ?? agent.activity].filter(Boolean).join(" · ");
 	return {
 		value: token,
 		label: agentColored(theme, agent.name, token),
 		description: detail || undefined,
-		icon: theme.symbol("icon.agents"),
+		icon: theme.symbols.symbol("icon.agents"),
 		agentMention: true,
 		...(agent.unavailable !== undefined && { disabled: true }),
 	};

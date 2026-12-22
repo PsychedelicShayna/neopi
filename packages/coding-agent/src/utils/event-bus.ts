@@ -4,7 +4,7 @@ import {
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 	type SubagentLifecyclePayload,
 	type SubagentProgressPayload,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+} from "../task/session-observer-registry";
 
 export const ACTIVE_RUN_LEDGER_MAX = 512;
 const activeRuns = new WeakMap<EventBus, Map<string, SubagentLifecyclePayload>>();

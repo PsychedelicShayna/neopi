@@ -3,11 +3,20 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import * as runtimeDirs from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings, settings } from "../src/config/settings";
+import { ControlHost } from "../src/control/host";
+import { ControlClient } from "../src/control/client";
+import { EventBus } from "../src/utils/event-bus";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/session-observer-registry";
+import { eventAudioCommand } from "../src/event-audio/observer";
+import { cfgEventAudioMappingPath } from "../src/event-audio/settings";
+import { cfgSttEnabled, cfgWakeEnabled } from "../src/stt/settings";
+import * as xai from "../src/stt/xai-stt";
 import { InteractiveMode } from "../src/modes/interactive-mode";
 import { AgentSession } from "../src/session/agent-session";
 import type { AuthStorage } from "../src/session/auth-storage";
@@ -38,6 +47,9 @@ describe("interactive wake interruption keeps the next reply audible", () => {
 	let auth: AuthStorage;
 	let session: AgentSession;
 	let mode: InteractiveMode;
+	let term: ReturnType<typeof createModeTerminal>;
+	let host: ControlHost;
+	let workers: EventBus;
 	let sink: capture.AudioSink | undefined;
 	let modelCalls: number;
 	let firstStream: AssistantMessageEventStream | undefined;
@@ -144,19 +156,21 @@ describe("interactive wake interruption keeps the next reply audible", () => {
 		vi.spyOn(STTController.prototype, "transcribeRecording")
 			.mockResolvedValueOnce("Computer, first request")
 			.mockResolvedValueOnce("Computer, redirect request");
-		vi.spyOn(capture, "sharedAudioCapture").mockImplementation((_rate, callback) => {
-			sink = callback;
-			return {
-				stop() {
-					sink = undefined;
-				},
-			};
-		});
-		mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.ui, "requestRender").mockImplementation(() => {});
-		vi.spyOn(mode.ui.terminal, "write").mockImplementation(() => {});
-		vi.spyOn(mode.composer, "start").mockImplementation(() => {});
-		vi.spyOn(mode.composer, "stop").mockImplementation(() => {});
+		vi.spyOn(capture, "sharedAudioCapture").mockImplementation(
+			capture.createSharedAudioCapture((_rate, callback) => {
+				sink = callback;
+				return {
+					stop() {
+						sink = undefined;
+					},
+				};
+			}),
+		);
+		workers = new EventBus();
+		host = new ControlHost({ session, role: "tui", dir: path.join(directory, "ctl"), tmuxPane: null });
+		term = createModeTerminal();
+		await term.start();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, term.frame, workers);
 		vi.spyOn(mode, "showWarning").mockImplementation(() => {});
 		vi.spyOn(mode, "showStatus").mockImplementation(() => {});
 		vi.spyOn(mode, "refreshSlashCommandState").mockResolvedValue(undefined);
@@ -166,6 +180,9 @@ describe("interactive wake interruption keeps the next reply audible", () => {
 		heldPlayback?.resolve();
 		firstStream?.push({ type: "done", reason: "stop", message: createAssistantMessage("First reply.") });
 		mode?.stop();
+		await mode?.shell.stop();
+		term?.dispose();
+		await host?.close();
 		await session?.dispose();
 		vocalizer.clear();
 		vocalizer.setModelSource(null);
@@ -173,6 +190,123 @@ describe("interactive wake interruption keeps the next reply audible", () => {
 		vi.restoreAllMocks();
 		restoreSettingsTestState(saved);
 		await fs.rm(directory, { recursive: true, force: true });
+	});
+
+	it("keeps wake and local voice exclusive, releasing capture when both are off", async () => {
+		expect(sink).toBeUndefined();
+		cfgWakeEnabled.set(settings, true);
+		await until(() => !!sink);
+		const wakeSink = sink;
+		await mode.handleLocalVoiceCommand("on");
+		expect(mode.localVoiceActive).toBe(true);
+		expect(sink).toBeDefined();
+		expect(sink).not.toBe(wakeSink);
+		await mode.handleLiveCommand();
+		expect(mode.showWarning).toHaveBeenCalledWith(expect.stringContaining("/voice off"));
+		await mode.handleLocalVoiceCommand("off");
+		await until(() => !!sink);
+		expect(mode.localVoiceActive).toBe(false);
+		cfgWakeEnabled.set(settings, false);
+		await until(() => !sink);
+	});
+
+	it("keeps one worker cue subscription across /new and releases it on off and stop", async () => {
+		const cue = () => workers.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { status: "started", runToken: "worker-1" });
+		const mapping = path.join(directory, "mapping.json");
+		await Bun.write(mapping, JSON.stringify({ version: 1, clips: {} }));
+		cfgEventAudioMappingPath.set(settings, mapping);
+		const { EventSoundPlayer } = await import("../src/event-audio/player");
+		const play = vi.spyOn(EventSoundPlayer.prototype, "play");
+		const starts = () => play.mock.calls.filter(([ids]) => ids.includes("subagent.start")).length;
+		cue();
+		await eventAudioCommand(session, "on");
+		await eventAudioCommand(session, "on");
+		expect(starts()).toBe(0);
+		cue();
+		expect(starts()).toBe(1);
+		expect(await session.newSession()).toBe(true);
+		expect(await eventAudioCommand(session, "status")).toContain("sounds on");
+		cue();
+		expect(starts()).toBe(2);
+		await eventAudioCommand(session, "off");
+		cue();
+		expect(starts()).toBe(2);
+		await eventAudioCommand(session, "on");
+		cue();
+		expect(starts()).toBe(3);
+		mode.stop();
+		cue();
+		expect(starts()).toBe(3);
+		await expect(eventAudioCommand(session, "status")).rejects.toThrow("interactive harness");
+	});
+
+	it("blocks another client's live start and retires control capture before reserved xAI recording", async () => {
+		cfgSttEnabled.set(settings, true);
+		settings.setModelRole("dictation", "openai/whisper-1");
+		await host.start();
+		const frames: Record<string, unknown>[] = [];
+		const connect = (label: string) =>
+			new ControlClient({
+				metadata: host.publication!.metadata(),
+				label,
+				kind: "cli",
+				onFrame: frame => {
+					if (label === "owner") frames.push(frame);
+				},
+			});
+		const owner = connect("owner");
+		const other = connect("other");
+		try {
+			await owner.connect();
+			await other.connect();
+			expect(await owner.request({ type: "dictation_start", captureId: "first" })).toMatchObject({ success: true });
+			expect(await other.request({ type: "live_start" })).toMatchObject({
+				success: false,
+				error: expect.stringContaining("control client"),
+			});
+			const original = sink;
+			expect(original).toBeDefined();
+			const batch = vi.spyOn(xai, "transcribeXaiAudio").mockResolvedValue("Private request");
+			await mode.handleSTTToggle();
+			sink!(null, new Float32Array([0.5]));
+			expect(sink).not.toBe(original);
+			expect(host.dictationActive).toBe(false);
+			expect(await other.request({ type: "dictation_start", captureId: "second" })).toMatchObject({
+				success: false,
+				error: expect.stringContaining("terminal"),
+			});
+			expect(batch).not.toHaveBeenCalled();
+			await mode.handleSTTToggle();
+			expect(mode.composer.text()).toBe("Private request");
+			expect(sink).toBeUndefined();
+			await owner.request({ type: "dictation_stop" });
+			expect(frames.filter(f => f.type === "dictation_end")).toEqual([
+				{ type: "dictation_end", captureId: "first", text: "", error: expect.stringContaining("Ctrl+Space") },
+			]);
+			expect(mode.showStatus).toHaveBeenCalledWith(expect.stringContaining("Ctrl+Space"));
+			expect(frames.some(f => f.type === "dictation_transcript")).toBe(false);
+		} finally {
+			owner.close();
+			other.close();
+		}
+	});
+
+	it("reserves the terminal microphone while model preflight is pending", async () => {
+		cfgSttEnabled.set(settings, true);
+		settings.setModelRole("dictation", "local/whisper-base");
+		const cached = Promise.withResolvers<boolean>();
+		const probe = vi.spyOn(downloader, "isSttModelCached").mockReturnValue(cached.promise);
+		const pending = mode.handleDictationToggle();
+		try {
+			expect(probe).toHaveBeenCalled();
+			expect(host.presenter!.dictationBusy()).toBe(true);
+			await expect(host.liveBridge!.start()).rejects.toThrow(/dictation|speech-to-text/i);
+		} finally {
+			await mode.handleSTTToggle();
+			cached.resolve(true);
+			await pending;
+		}
+		expect(mode.composerDictationRecording).toBe(true);
 	});
 
 	async function wake(): Promise<void> {

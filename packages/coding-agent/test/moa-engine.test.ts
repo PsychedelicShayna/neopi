@@ -34,7 +34,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import * as imageBudget from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
-import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "../src/modes/view-model/overlays/mixture-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createMoaFixture,

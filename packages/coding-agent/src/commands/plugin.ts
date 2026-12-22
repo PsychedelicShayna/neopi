@@ -5,7 +5,7 @@
 import { Args, Command, type CommandCtor, Flags, type ParseOutput } from "@oh-my-pi/pi-utils/cli";
 import { pluginHelp as commandHelp } from "../cli/command-help";
 import { type PluginAction, runPluginCommand } from "../cli/plugin-cli";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 const ACTIONS: PluginAction[] = [
 	"install",
@@ -75,7 +75,7 @@ async function executePlugin(
 	args: string[],
 	flags: ParseOutput<typeof Plugin.flags>["flags"],
 ): Promise<void> {
-	await initTheme();
+	initTheme();
 	await runPluginCommand({
 		action,
 		args,

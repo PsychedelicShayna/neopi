@@ -1,5 +1,5 @@
-### Source entry `{{id}}`
-Parent entry: `{{#if parentId}}{{parentId}}{{else}}null{{/if}}`
-Timestamp: `{{timestamp}}`
+### Source entry `{{ id }}`
+Parent entry: `{% if parentId %}{{ parentId }}{% else %}null{% endif %}`
+Timestamp: `{{ timestamp }}`
 
-{{#if transcript}}{{{transcript}}}{{else}}[Empty rendered content; source metadata retained.]{{/if}}
+{% if transcript %}{{ transcript }}{% else %}[Empty rendered content; source metadata retained.]{% endif %}

@@ -1,4 +1,5 @@
-import { getAvailableThemes, getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/theme";
+import { listThemes } from "@oh-my-pi/pi-tui/theme/loader";
+import { getResolvedThemeColors, getThemeExportColors } from "../../ui/theme/service";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { cfgThemeDark, cfgThemeLight } from "../settings";
@@ -39,8 +40,7 @@ async function resolvedThemeColors(name: string): Promise<Record<string, string>
 
 /** Resolve a named theme without consulting or changing the active selection. */
 export async function getThemePalette(name: string): Promise<RpcThemePalette> {
-	if (typeof name !== "string" || !(await getAvailableThemes()).includes(name))
-		throw new Error("Unknown native theme.");
+	if (typeof name !== "string" || !(await listThemes()).includes(name)) throw new Error("Unknown native theme.");
 	return { name, colors: await resolvedThemeColors(name) };
 }
 
@@ -65,7 +65,7 @@ export async function getThemesConfiguration(settings: Settings): Promise<RpcThe
 			colors,
 		};
 	};
-	const [themes, dark, light] = await Promise.all([getAvailableThemes(), selection("dark"), selection("light")]);
+	const [themes, dark, light] = await Promise.all([listThemes(), selection("dark"), selection("light")]);
 	return { themes, selection: { dark, light } };
 }
 
@@ -81,7 +81,7 @@ export async function updateTheme(
 	if (command.expected !== null && typeof command.expected !== "string")
 		throw new Error("Expected theme value is required.");
 	if (command.name !== null) {
-		if (typeof command.name !== "string" || !(await getAvailableThemes()).includes(command.name))
+		if (typeof command.name !== "string" || !(await listThemes()).includes(command.name))
 			throw new Error("Unknown native theme.");
 		// Validate and resolve the definition before changing persisted settings.
 		await getResolvedThemeColors(command.name);

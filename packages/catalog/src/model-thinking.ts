@@ -6,11 +6,11 @@
  * generator for bundled entries. Everything here reads baked fields only: no
  * id parsing, no host matching, no compat detection per request.
  */
-import { Effort, THINKING_EFFORTS, type ThinkingEffort } from "./effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort, type ThinkingEffort } from "./effort";
 import type { Api, Model, ModelSpec, ThinkingConfig } from "./types";
 
 /** Default positive Google thinking budgets, shared by request sizing and unknown-model probes. */
-export const GOOGLE_THINKING_BUDGETS: Readonly<Record<Effort, number>> = {
+export const GOOGLE_THINKING_BUDGETS: Readonly<Record<StandardEffort, number>> = {
 	minimal: 1024,
 	low: 4096,
 	medium: 8192,
@@ -47,6 +47,16 @@ export function getSupportedThinkingLevels<TApi extends Api>(model: ApiModel<TAp
 	return model.thinking.requiresEffort && !model.thinking.suppressWhenOff ? efforts : ["off", ...efforts];
 }
 
+function isDepth(effort: Effort): effort is StandardEffort {
+	return effort !== Effort.Persistent;
+}
+
+/** Ordered reasoning depths for automatic selection, excluding opt-in modes. */
+export function getSupportedStandardEfforts<TApi extends Api>(model: ApiModel<TApi>): readonly StandardEffort[] {
+	const efforts = getSupportedEfforts(model);
+	return efforts.every(isDepth) ? efforts : efforts.filter(isDepth);
+}
+
 /**
  * Neutral view of a model whose thinking ladder is unverified: `reasoning: false`
  * and no ladder. Requests without an effort use this view so
@@ -65,7 +75,8 @@ export function withoutUnverifiedThinking<T extends { reasoning?: boolean; think
  * a served tier that reaches the wire unchanged (a gateway answering `medium`
  * as `high`); otherwise it climbs down to the nearest lower tier.
  *
- * Non-reasoning models always resolve to `undefined`.
+ * Persistent is not a depth: when unavailable, use only a declared model
+ * default. Non-reasoning models always resolve to `undefined`.
  */
 export function clampThinkingLevelForModel<TApi extends Api>(
 	model: ApiModel<TApi> | undefined,
@@ -83,26 +94,36 @@ export function clampThinkingLevelForModel<TApi extends Api>(
 		return requested;
 	}
 
+	if (requested === Effort.Persistent) {
+		const fallback = model.thinking?.defaultLevel;
+		return fallback !== undefined && levels.includes(fallback) ? fallback : undefined;
+	}
+
 	const effortMap = model.thinking?.effortMap;
 	const aliased = effortMap?.[requested] as Effort | undefined;
-	if (aliased !== undefined && levels.includes(aliased) && (effortMap![aliased] ?? aliased) === aliased) {
+	if (
+		aliased !== undefined &&
+		aliased !== Effort.Persistent &&
+		levels.includes(aliased) &&
+		(effortMap![aliased] ?? aliased) === aliased
+	) {
 		return aliased;
 	}
 
-	const requestedIndex = THINKING_EFFORTS.indexOf(requested);
+	const requestedIndex = STANDARD_EFFORTS.indexOf(requested);
 	if (requestedIndex === -1) {
 		return undefined;
 	}
 
 	let clamped: Effort | undefined;
 	for (const effort of levels) {
-		if (THINKING_EFFORTS.indexOf(effort) > requestedIndex) {
+		if (effort === Effort.Persistent || STANDARD_EFFORTS.indexOf(effort) > requestedIndex) {
 			break;
 		}
 		clamped = effort;
 	}
 
-	return clamped ?? levels[0];
+	return clamped ?? minimumSupportedEffort(model);
 }
 
 export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, effort: Effort): Effort {
@@ -119,10 +140,9 @@ export function requireSupportedEffort<TApi extends Api>(model: ApiModel<TApi>, 
 }
 
 /** Maps a normalized thinking effort to Google's `thinkingLevel` values.
- * When a collapsed family routes `minimal` onto the same wire id as `low`
- * (Antigravity Gemini 3.6/3.7 Flash), emit `LOW` — Cloud Code Assist rejects
- * `MINIMAL` on those `-low` SKUs. `xhigh` reaches here only for ladders that
- * expose it (Gemini 4 Hydrogen); the Gemini API documents it as lowercase
+ * When a collapsed family routes `minimal` onto the same wire id as `low`,
+ * emit `LOW`: such `-low` SKUs reject `MINIMAL`. `xhigh` reaches here only
+ * for ladders that expose it (Gemini 4 Hydrogen); the Gemini API documents it as lowercase
  * `xhigh`, which the SDK enum does not mirror yet.
  * https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
  */
@@ -147,6 +167,8 @@ export function mapEffortToGoogleThinkingLevel<TApi extends Api>(
 			return "HIGH";
 		case Effort.XHigh:
 			return "xhigh";
+		case Effort.Persistent:
+			throw new Error("Google thinking levels do not support persistent mode");
 	}
 }
 
@@ -188,10 +210,10 @@ export function resolveWireModelId<TApi extends Api>(model: ApiModel<TApi>, effo
 export function minimumSupportedEffort<TApi extends Api>(model: ApiModel<TApi>): Effort | undefined {
 	const efforts = model.thinking?.efforts;
 	if (!efforts || efforts.length === 0) return undefined;
-	for (const effort of THINKING_EFFORTS) {
+	for (const effort of STANDARD_EFFORTS) {
 		if (efforts.includes(effort)) return effort;
 	}
-	return efforts[0];
+	return undefined;
 }
 
 /**
@@ -209,7 +231,7 @@ export function defaultSupportedEffort<TApi extends Api>(model: ApiModel<TApi>):
 	const defaultWireId = model.requestModelId;
 	if (routing !== undefined && defaultWireId !== undefined) {
 		const efforts = model.thinking?.efforts;
-		for (const effort of THINKING_EFFORTS) {
+		for (const effort of STANDARD_EFFORTS) {
 			if (efforts?.includes(effort) && routing[effort] === defaultWireId) return effort;
 		}
 	}

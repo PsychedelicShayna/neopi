@@ -213,6 +213,10 @@ function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
 			return target.setRoleEffortSelection(write.role, write.selection);
 		case "setProjectRoleEffortSelection":
 			return target.setProjectRoleEffortSelection(write.role, write.selection);
+		case "setSessionModelPreset":
+			return target.setSessionModelPreset(write.preset);
+		case "clearModelRoleOverride":
+			return target.clearModelRoleOverride(write.role);
 	}
 }
 

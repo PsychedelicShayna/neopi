@@ -18,7 +18,7 @@ import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl, Model, Api } from "@oh-my-pi/pi-ai/types";
 import { parseClaudeRateLimitHeaders } from "@oh-my-pi/pi-ai/usage/claude";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { completionsChunks } from "./helpers/factory-droid";
+import { completionsChunks } from "./helpers/sse-capture";
 
 const GATEWAY_TOKEN = "gateway-account-source-test";
 const BROKER_TOKEN = "broker-account-source-test";
@@ -367,12 +367,11 @@ describe("NeoProxy authenticated account source", () => {
 		const id = fixture.storage.credentials.list("opencode-zen")[0].id;
 		const signal = new AbortController().signal;
 		const initial = await resolveGatewayApiKey(
-			{ storage: fixture.storage },
+			{ storage: fixture.storage, credentialId: String(id) },
 			model,
 			"revocation-race",
 			signal,
 			"test",
-			String(id),
 		);
 		if ("status" in initial) throw new Error("pin preflight unexpectedly failed");
 		const resolver = buildGatewayApiKeyResolver(

@@ -6,7 +6,7 @@ import {
 	BUILTIN_SLASH_COMMANDS,
 	lookupBuiltinSlashCommand,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { PromptActionAutocompleteProvider } from "@oh-my-pi/pi-tui/prompt/prompt-action-autocomplete";
+import { PromptActionAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/prompt-actions";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 async function complete(command: string, prefix: string) {

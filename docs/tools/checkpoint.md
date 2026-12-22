@@ -18,7 +18,7 @@
 - Registration requires `checkpoint.enabled = true` (default `false`).
 - Top-level sessions receive the tool when enabled. Subagents do not discover it by default, but may receive it through an explicit `tools:`/requested-tools list.
 - `checkpoint` and `rewind` are a safety pair: when either name is explicitly requested while the feature is enabled, registration automatically includes the other.
-- In an ordinary `tools.xdev` session, discoverable built-ins may be presented as `xd://checkpoint`; an explicitly requested tool remains top-level.
+- In an ordinary `tools.commands` session with `bash` active, discoverable built-ins are presented as tool commands (`checkpoint --help`, `checkpoint <args>` in `bash`); an explicitly requested tool remains top-level.
 
 ## Context-pressure decisions
 
@@ -121,7 +121,8 @@ You are in an active checkpoint. You MUST call rewind with your investigation fi
 - The tool body has no local `try/catch`; unexpected exceptions propagate.
 
 ## Notes
-- Checkpoint saves conversation state, not a git or filesystem snapshot.
+
+- The implementation does not call git and does not snapshot filesystem state.
 - Captured state is conversation/session metadata only:
    - in-memory message count
    - persisted checkpoint tool-result entry ID in the session tree

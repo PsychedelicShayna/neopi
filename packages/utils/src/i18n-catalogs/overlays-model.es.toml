@@ -194,6 +194,7 @@
 "overlaysModel.preset.savedShadowed" = "Se guardó la configuración predefinida de modelos \"{name}\" en la configuración global, pero {source} aún define otra con el mismo nombre que tiene prioridad"
 "overlaysModel.preset.noModel" = "no hay ningún modelo disponible con credenciales configuradas"
 "overlaysModel.preset.modelUnavailable" = "el modelo predeterminado `{model}` no está disponible"
+"overlaysModel.preset.defaultSource" = "{reason} (modelo predeterminado definido por {source})"
 "overlaysModel.preset.noCredentials" = "no hay credenciales para {provider}/{model}"
 "overlaysModel.preset.unset" = "(sin configurar)"
 "overlaysModel.preset.shadowedRole" = "{role}: {actual} según {source} (configuración predefinida: {expected})"

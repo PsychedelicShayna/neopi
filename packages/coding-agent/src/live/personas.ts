@@ -1,12 +1,12 @@
 /** Live voice definitions and selection are independent settings, each scoped to the caller. */
-import { SETTINGS_FILE_SCOPES } from "@oh-my-pi/pi-tui/overlays/settings-defs";
+import { SETTINGS_FILE_SCOPES } from "../config/settings-defs";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { Settings, SettingsScope } from "../config/settings";
 import { codexLiveIngest, type LiveIngestPersonaSettings, normalizeLiveIngestSettings } from "./ingest-settings";
 import codexInstructionsTemplate from "./prompts/codex-backend.md" with { type: "text" };
-import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
-import { DEFAULT_LIVE_MODEL } from "./protocol";
+import liveInstructionsTemplate from "../neolive/prompts/live-instructions.md" with { type: "text" };
+import { LIVE_MODEL } from "./protocol";
 import { cfgLivePersona, cfgLivePersonaDefinitions } from "./settings";
 
 export const DEFAULT_LIVE_PERSONA = "default";
@@ -14,7 +14,7 @@ export const CODEX_LIVE_PERSONA = "Codex";
 export const defaultLiveInstructions: string = liveInstructionsTemplate;
 const codexDefaults: LivePersonaDefinition = {
 	instructions: codexInstructionsTemplate.trimEnd(),
-	model: DEFAULT_LIVE_MODEL,
+	model: LIVE_MODEL,
 	voice: "maple",
 };
 

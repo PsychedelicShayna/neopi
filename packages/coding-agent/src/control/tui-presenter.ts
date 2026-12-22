@@ -4,43 +4,26 @@
  * never touched. Actions go through InputController's by-id dispatch.
  */
 import { runWithDetachedDraft } from "@oh-my-pi/pi-tui/draft-scope";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
+import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import type { Composer } from "../ui/composer";
+import { within, type Shell } from "../ui/shell";
+import { KEYBINDINGS, type Keybinding } from "../config/keybindings/app-keybindings";
+import type { KeybindingsManager } from "../config/keybindings/keybindings";
 import { encodeKeyId } from "./keys";
-import { trackMountedDialog } from "./dialogs";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { ToolApprovalVerdict } from "../extensibility/extensions/tool-approval-requester";
-import { cfgControlApprovals } from "./settings";
-import { type ControlActor, currentControlActor, runAsControlActor } from "./actor";
-import { DialogRegistry, setDialogRegistry } from "./dialogs";
+import { currentControlActor, runAsControlActor, runAsControlCommand } from "./actor";
+import { DialogRegistry, dialogRegistry, setDialogRegistry, trackMountedDialog } from "./dialogs";
 import type { ControlHost } from "./host";
 import type { ControlPresenter, RewindOutcome } from "./presenter";
 import type { DialogSummary } from "./types";
 
 export interface TuiControlSurface {
 	session: AgentSession;
-	editor: {
-		getText(): string;
-		setText(text: string): void;
-		setDraft(text: string, images?: readonly ImageContent[]): void;
-		insertText(text: string): void;
-		onSubmit?: (text: string, commandActor?: ControlActor) => void | Promise<void>;
-		onEscape?: () => void;
-		pendingImages: ImageContent[];
-		onChange?: (text: string) => void;
-	};
-	ui: {
-		injectInput(data: string, origin?: "keyboard" | "control"): void;
-		onHumanInput?: () => void;
-		onFocusChange?: () => void;
-		onPaint?: () => void;
-		onOverlayShown?: (component: Component, hide: () => void) => (() => void) | void;
-		getDebugDocument(): readonly string[];
-		overlayStack: readonly unknown[];
-		hasOverlay(): boolean;
-	};
+	composer: Composer;
+	shell: Shell;
+	keybindings: KeybindingsManager;
 	runAction(id: string): boolean;
 	rewind(entryId: string, prefillDraft: boolean): Promise<RewindOutcome>;
 	notify(text: string): void;
@@ -50,32 +33,60 @@ export interface TuiControlSurface {
 	viewTarget(): { agentId: string; session: AgentViewSession } | undefined;
 }
 
-/** Attach the presenter, the dialog registry, and the approval arbiter. */
-export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface): void {
+/** Attach the presenter and registry. The pane registers its own approval at presentation time. */
+export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface): () => void {
 	const registry = new DialogRegistry();
 	setDialogRegistry(registry);
 	registry.onChange(() => host.bumpDialogs());
-	surface.ui.onHumanInput = () => host.bumpHuman();
-	surface.ui.onFocusChange = () => host.bumpFocus();
-	surface.ui.onPaint = () => host.bumpPaint();
-	const previousChange = surface.editor.onChange;
-	surface.editor.onChange = (text: string) => {
-		previousChange?.(text);
-		host.bumpDraft();
+	const { shell, composer, keybindings } = surface;
+	const inject = (bytes: string, ownsFocus?: () => boolean): boolean => {
+		let sent = false;
+		for (const event of decodeInput(bytes)) {
+			if (host.blocksInjectedInput() || (ownsFocus && !ownsFocus())) return false;
+			if (event.type !== "key" && event.type !== "paste" && event.type !== "mouse") continue;
+			shell.input(event);
+			sent = true;
+		}
+		return sent;
 	};
-	surface.ui.onOverlayShown = (component, hide) => {
-		// Plan Review registers its own dialog so it can enforce annotation ownership.
-		if (component instanceof PlanReviewOverlay) return;
-		const kind = component.constructor?.name || "overlay";
+	shell.onHumanInput = () => host.bumpHuman();
+	shell.onNativePaint = () => host.bumpPaint();
+	const offFrame = shell.host?.onFrame(() => host.bumpPaint());
+	const dispose = createRoot(stop => {
+		const text = composer.text;
+		effect(() => {
+			text();
+			host.bumpDraft();
+		});
+		effect(() => {
+			shell.focused();
+			host.bumpFocus();
+		});
+		return stop;
+	});
+	shell.overlays.onShown = handle => {
+		if (registry.hasFamily("approval")) return;
+		const ownsFocus = () => {
+			const focused = shell.focused();
+			return (
+				!handle.closed &&
+				shell.overlays.top() === handle &&
+				focused !== null &&
+				(focused === handle.node || within(focused, handle.node)) &&
+				!registry.hasFamily("approval")
+			);
+		};
+		const props = handle.node.props();
+		const kind = "role" in props && typeof props.role === "string" ? props.role : handle.node.kind;
 		return trackMountedDialog({
 			family: "app",
 			kind,
 			title: kind,
-			answer: value => answerMountedOverlay(surface, value),
-			cancel: () => hide(),
+			canSettle: ownsFocus,
+			answer: value => answerMountedOverlay(bytes => inject(bytes, ownsFocus), value),
+			cancel: () => handle.close(),
 		});
 	};
-	installApprovalArbiter(host, surface.session, registry, surface.notify);
 	const presenter: ControlPresenter = {
 		async submit(text, images, commandActor) {
 			const outer = currentControlActor();
@@ -88,9 +99,10 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 			return runAsControlActor(actor, async () => {
 				const submitted = withImageMarkers(text, images?.length ?? 0);
 				await runWithDetachedDraft(async () => {
-					surface.editor.pendingImages = images ? [...images] : [];
-					surface.editor.setText(submitted);
-					await surface.editor.onSubmit?.(submitted, commandActor);
+					if (!composer.onSubmit) throw new Error("The composer is not ready for submission");
+					composer.setDraft(submitted, images);
+					const submit = composer.onSubmit;
+					await runAsControlCommand(commandActor, async () => submit(submitted, composer.richText()));
 				});
 				return { delivery: "started" };
 			});
@@ -98,27 +110,28 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 		async action(actionId) {
 			if (actionId === "app.suspend") return { handled: false, exempt: "exempt_job_control" };
 			if (actionId === "app.editor.external") return { handled: false, exempt: "exempt_external_program" };
+			if (host.blocksInjectedInput()) return { handled: false };
 			if (surface.runAction(actionId)) return { handled: true };
 			const keys = host.presenter?.keybindings?.get(actionId) ?? [];
-			if (host.blocksInjectedInput()) return { handled: false };
 			for (const key of keys) {
 				const bytes = encodeKeyId(String(key));
-				if (!bytes) continue;
-				surface.ui.injectInput(bytes, "control");
+				if (!bytes || !inject(bytes)) continue;
 				return { handled: true, text: String(key) };
 			}
 			return { handled: false };
 		},
-		inject(bytes) {
-			if (host.blocksInjectedInput()) return;
-			surface.ui.injectInput(bytes, "control");
-		},
+		inject,
 		async esc() {
-			surface.editor.onEscape?.();
-			return { handled: true };
+			return { handled: inject("\x1b") };
 		},
 		screen() {
-			return { lines: surface.ui.getDebugDocument(), overlays: surface.ui.overlayStack.length };
+			return { lines: shell.documentRows(), overlays: shell.overlays.nodes().length };
+		},
+		keybindings: {
+			get: id => (Object.hasOwn(KEYBINDINGS, id) ? keybindings.keysFor(id as Keybinding) : []),
+			all: () => Object.fromEntries(Object.keys(KEYBINDINGS).map(id => [id, keybindings.keysFor(id as Keybinding)])),
+			set: (id, keys) => keybindings.setPersisted(id, keys),
+			reload: () => keybindings.reload(),
 		},
 		dialogs(): DialogSummary[] {
 			return registry.list();
@@ -128,13 +141,13 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 			return registry.answer(dialogId, answer);
 		},
 		draft() {
-			return { text: surface.editor.getText(), images: [...surface.editor.pendingImages] };
+			return { text: composer.expandedText(), images: [...composer.pendingImages] };
 		},
 		setDraft(text, images) {
-			surface.editor.setDraft(text, images);
+			composer.setDraft(text, images);
 		},
 		insertDraft(text) {
-			surface.editor.insertText(text);
+			composer.insertText(text);
 		},
 		rewind: (entryId, prefillDraft) => surface.rewind(entryId, prefillDraft),
 		draftRevision: () => host.revisions.draft,
@@ -145,6 +158,13 @@ export function attachTuiPresenter(host: ControlHost, surface: TuiControlSurface
 	};
 	host.presenter = presenter;
 	host.markReady();
+	return () => {
+		offFrame?.();
+		dispose();
+		shell.onHumanInput = shell.onNativePaint = shell.overlays.onShown = undefined;
+		if (dialogRegistry() === registry) setDialogRegistry(undefined);
+		if (host.presenter === presenter) host.presenter = undefined;
+	};
 }
 
 /**
@@ -160,87 +180,19 @@ export function withImageMarkers(text: string, imageCount: number): string {
 	return text ? `${text} ${missing.join(" ")}` : missing.join(" ");
 }
 
-/**
- * Every tool approval settles here. The pane dialog is the keyboard route.
- * A control answer is refused unless `control.approvals` is on, and an
- * accepted one is attributed in the pane.
- */
-function installApprovalArbiter(
-	host: ControlHost,
-	session: AgentSession,
-	registry: DialogRegistry,
-	notify: (text: string) => void,
-): void {
-	const runner = session.extensionRunner;
-	if (!runner) return;
-	const ui = runner.getUIContext();
-	runner.setToolApprovalRequester(async request => {
-		const { promise, resolve } = Promise.withResolvers<ToolApprovalVerdict>();
-		let done = false;
-		const abort = new AbortController();
-		const finish = (verdict: ToolApprovalVerdict): void => {
-			if (done) return;
-			done = true;
-			host.setApprovalUiOpen(false);
-			registry.close(opened.dialogId);
-			abort.abort();
-			resolve(verdict);
-		};
-		const opened = registry.open({
-			family: "approval",
-			kind: "approval",
-			title: `Approve ${request.toolName}?`,
-			openedBy: "agent",
-			schema: { toolName: request.toolName, details: request.details },
-			answer: value => {
-				if (cfgControlApprovals.get(session.settings) !== true) {
-					const actor = currentControlActor();
-					const who = actor ? `${actor.label}#${actor.connectionId}` : "control";
-					notify(`⌁ ${who} tried to approve ${request.toolName} — approvals are yours (control.approvals is off)`);
-					return false;
-				}
-				const actor = currentControlActor();
-				const record = typeof value === "object" && value !== null ? (value as { approved?: boolean }) : undefined;
-				const approved = value === "Approve" || value === true || record?.approved === true;
-				if (approved && actor) notify(`⌁ ${actor.label}#${actor.connectionId} approved ${request.toolName}`);
-				finish(approved ? { approved: true } : { approved: false, reason: "denied by control" });
-				return true;
-			},
-			cancel: () => finish({ approved: false, reason: "cancelled" }),
-		});
-		host.setApprovalUiOpen(true);
-		void ui
-			.select(`Approve ${request.toolName}?`, ["Approve", "Deny"], { signal: abort.signal })
-			.then(choice => {
-				finish(choice === "Approve" ? { approved: true } : { approved: false, reason: "denied" });
-			})
-			.catch(() => {
-				finish({ approved: false, reason: "cancelled" });
-			});
-		return promise;
-	});
-}
-
 /** Drive a mounted overlay from a dialog answer: an index confirms that row, a string is typed. */
-function answerMountedOverlay(surface: TuiControlSurface, value: unknown): boolean {
-	if (value === "cancel") {
-		surface.ui.injectInput("\x1b", "control");
-		return true;
-	}
+function answerMountedOverlay(inject: (bytes: string) => boolean, value: unknown): boolean {
+	if (value === "cancel") return inject("\x1b");
 	const index =
 		typeof value === "number"
 			? value
 			: typeof value === "object" && value !== null && "index" in value
 				? Number((value as { index: unknown }).index)
 				: undefined;
-	if (index !== undefined && Number.isFinite(index) && index >= 0) {
-		for (let i = 0; i < index; i++) surface.ui.injectInput("\x1b[B", "control");
-		surface.ui.injectInput("\r", "control");
-		return true;
+	if (index !== undefined && Number.isSafeInteger(index) && index >= 0 && index < 10_000) {
+		for (let i = 0; i < index; i++) if (!inject("\x1b[B")) return false;
+		return inject("\r");
 	}
-	if (typeof value === "string") {
-		surface.ui.injectInput(value.endsWith("\r") ? value : `${value}\r`, "control");
-		return true;
-	}
+	if (typeof value === "string") return inject(value.endsWith("\r") ? value : value + "\r");
 	return false;
 }

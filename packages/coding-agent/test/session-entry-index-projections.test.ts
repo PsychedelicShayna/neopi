@@ -245,9 +245,7 @@ describe("buildSessionContext with a migrated v1 compaction", () => {
 
 		const index = new SessionEntryIndex();
 		index.rebuild(sessionEntries);
-		const context = buildSessionContext(sessionEntries, index.leafId(), index.entriesById(), {
-			branch: index.branchView(),
-		});
+		const context = buildSessionContext(sessionEntries, index.leafId(), index.entriesById());
 		expect(context.messages.map(message => message.role)).toEqual(["compactionSummary", "user"]);
 		expect((context.messages[1] as UserMessage).content).toEqual([{ type: "text", text: "new" }]);
 	});

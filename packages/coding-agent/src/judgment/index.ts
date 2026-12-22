@@ -25,7 +25,7 @@ import {
 	chatTextBackend,
 	checkBoxQuestions,
 	createNativeJudge,
-	Effort,
+	idMap,
 	type ImageContent,
 	isGatewayCredentialsExhausted,
 	isJudgmentApi,
@@ -35,6 +35,7 @@ import {
 	nativeJudgmentSupportsImages,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentGatewayRoute,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type Model,
@@ -55,20 +56,11 @@ import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import { logger, untilAborted } from "@oh-my-pi/pi-utils";
-import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { classifyDifficulty } from "../auto-thinking/classifier";
-import type { EffortContextSession } from "../auto-thinking/context";
-import {
-	cfgEffortPolicyMode,
-	cfgFallbackEffortSelections,
-	cfgRoleEffortSelections,
-	resolveImplicitEffort,
-	type EffortOrigin,
-	type EffortSelection,
-} from "../config/effort-policy";
+import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
+import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { type FittedImage, fitImage } from "../utils/image-resize";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
@@ -89,6 +81,17 @@ import { getTinyLocalModelSpec } from "../tiny/models";
 import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
 import { tinyModelClient } from "../tiny/title-client";
 import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
+import type { EffortContextSession } from "../auto-thinking/context";
+import type { EffortSelection } from "../config/effort-policy";
+import { cfgFallbackEffortSelections } from "../config/effort-policy";
+import { cfgRoleEffortSelections } from "../config/effort-policy";
+import type { EffortOrigin } from "../config/effort-policy";
+import { Effort } from "@oh-my-pi/pi-ai";
+import { cfgEffortPolicyMode } from "../config/effort-policy";
+import { resolveImplicitEffort } from "../config/effort-policy";
+import { classifyDifficulty } from "../auto-thinking/classifier";
+import { splitThinkingSuffix } from "../config/model-selector";
+import { MAX_THINKING_SUFFIX_OPTIONS } from "../config/model-selector";
 
 export * from "./cache";
 
@@ -184,7 +187,7 @@ const LOCAL_REASONING_MAX_TOKENS = 1024;
 
 /**
  * How long a candidate stays skipped after a rejection that may clear on the
- * route's side: a 404 for a model the route no longer serves, or a gateway's
+ * route's side: a 404 (or a 400 naming the model as unserved) for a model the route no longer serves, or a gateway's
  * 502 `upstream_credentials_exhausted`. Every judgment rebuilds the chain,
  * so without this each call re-pays the rejected request (plus a
  * credential-rotation round trip) before reaching the next candidate.
@@ -225,7 +228,7 @@ interface RegistryWithRejections extends ModelRegistry {
 /**
  * The resolved `judge` role chain and its text {@link judgeRoleChain}, reused for {@link CANDIDATE_TTL_MS}
  * across judges over the same settings and registry. A settings change (e.g. a new judge role) resolves
- * afresh; registry or credential changes still wait out the TTL, so {@link hasNativeJudge} (uncached) can
+ * afresh; registry or credential changes still wait out the TTL, so the live gate {@link hasNativeJudge} can
  * briefly see a different chain after a login or discovery change.
  */
 function cachedJudgeRoleChain(
@@ -413,6 +416,66 @@ function unfitBox(box: BoxEdges, content: BoxEdges): BoxEdges {
 	return { top: y(box.top), bottom: y(box.bottom), left: x(box.left), right: x(box.right) };
 }
 
+interface GateRoleChain {
+	registry: ModelRegistry;
+	settingsRevision: number;
+	usageOrder: readonly string[] | undefined;
+	catalogRevision: object | undefined;
+	rulesRevision: number;
+	aliasRevision: number;
+	pool: Model[];
+	list: RoleChainCandidate[];
+}
+
+const kGateRoleChain = Symbol("judgment.gateRoleChain");
+interface SettingsWithGateChain extends Settings {
+	[kGateRoleChain]?: GateRoleChain;
+}
+
+/** The gate follows changes immediately, independently of the judge runtime's reuse window. */
+function gateJudgeRoleChain(settings: SettingsWithGateChain, registry: ModelRegistry): RoleChainCandidate[] {
+	const previous = settings[kGateRoleChain];
+	const cached = previous?.registry === registry ? previous : undefined;
+	const settingsRevision = settings.revision; // Includes role aliases, fallbacks and provider order.
+	const catalogRevision = registry.availableCatalogRevision;
+	const sameSnapshot = cached && catalogRevision !== undefined && cached.catalogRevision === catalogRevision;
+	const pool = sameSnapshot ? cached.pool : roleCandidatePool("judge", settings, registry);
+	// A lazy pool can change without a catalog revision (e.g. a credential-aware extension).
+	// Composition can also register new selector aliases; read their revision after the pool.
+	const rulesRevision = cascadeRulesRevision();
+	const aliasRevision = collapsedVariantAliasRevision();
+	const usageOrder = settings.getStorage()?.getModelUsageOrder();
+	if (
+		cached &&
+		cached.settingsRevision === settingsRevision &&
+		cached.rulesRevision === rulesRevision &&
+		cached.aliasRevision === aliasRevision &&
+		(cached.usageOrder === usageOrder ||
+			(usageOrder &&
+				cached.usageOrder?.length === usageOrder.length &&
+				usageOrder.every((key, index) => key === cached.usageOrder?.[index]))) &&
+		(sameSnapshot ||
+			(pool.length === cached.pool.length && pool.every((model, index) => model === cached.pool[index])))
+	) {
+		// An unrelated provider or MRU write can leave the actual resolution inputs unchanged.
+		cached.catalogRevision = catalogRevision;
+		cached.usageOrder = usageOrder;
+		return cached.list;
+	}
+	const list = textJudgeRoleChain(resolveRoleChain("judge", settings, pool));
+	settings[kGateRoleChain] = {
+		registry,
+		settingsRevision,
+		catalogRevision,
+		rulesRevision,
+		aliasRevision,
+		usageOrder,
+		pool,
+		list,
+	};
+	return list;
+}
+
 /** The candidate's rejection while it is still in force. */
 function activeRejection(
 	registry: RegistryWithRejections,
@@ -430,10 +493,42 @@ function activeRejection(
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
 export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
-	const primary = allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
+	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
+	return primary !== undefined && kindOf(primary) === "native";
+}
+
+/**
+ * Whether the `judge` role's first usable candidate is a native judge that takes images and answers box questions
+ * (TypeSafe Jev 1.14+, OpenRouter Decisions). The act helpers send a screenshot only then.
+ */
+export function judgeAnswersBoxes(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
+	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
+	return primary !== undefined && kindOf(primary) === "native" && nativeJudgmentSupportsBoxes(primary.model);
+}
+
+/** The judge role's first candidate that no active rejection skips, as a judgment would try it. */
+function primaryJudgeCandidate(
+	settings: Settings,
+	registry: ModelRegistry,
+	sessionModel: Model | undefined,
+): RoleChainCandidate | undefined {
+	return allowedJudgeCandidates(gateJudgeRoleChain(settings, registry), settings, sessionModel).find(
 		candidate => activeRejection(registry, candidate) === undefined,
 	);
-	return primary !== undefined && kindOf(primary) === "native";
+}
+
+/**
+ * Whether a judge-gated feature set to `mode` is on: `on` and `off` decide, and `auto` follows
+ * {@link hasNativeJudge}. Gates `find` (`find.enabled`) and the act helpers (`act.enabled`).
+ */
+export function judgeGateOpen(
+	mode: "auto" | "on" | "off",
+	settings: Settings,
+	registry: ModelRegistry | undefined,
+	sessionModel?: Model,
+): boolean {
+	if (mode !== "auto") return mode === "on";
+	return registry !== undefined && hasNativeJudge(settings, registry, sessionModel);
 }
 
 /**
@@ -449,7 +544,7 @@ export function nativeJudgeRejection(
 	// Skip resolving the role chain until some candidate was rejected.
 	if (!(registry as RegistryWithRejections)[kRejections]?.size) return undefined;
 	let first: string | undefined;
-	for (const candidate of allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel)) {
+	for (const candidate of allowedJudgeCandidates(gateJudgeRoleChain(settings, registry), settings, sessionModel)) {
 		const rejection = activeRejection(registry, candidate);
 		if (!rejection) return undefined;
 		if (kindOf(candidate) === "native") {
@@ -724,9 +819,10 @@ export class ChainJudge implements Judge {
 				: async (model, kind) => {
 						if (kind === "local") return undefined;
 						const fitted = kind === "native" ? await fitNativeImages(model, requestImages) : undefined;
+						// Judge images are not user attachments, so they keep the cap.
 						const images = fitted
 							? fitted.map(fit => fit.image)
-							: ((await normalizeModelContextImages([...requestImages], { model })) ?? []);
+							: ((await normalizeModelContextImages([...requestImages], { model, autoResize: true })) ?? []);
 						return { images, fitted };
 					},
 		);
@@ -826,7 +922,7 @@ export class ChainJudge implements Judge {
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
-				const rejected = judgmentRejectionOf(error);
+				const rejected = judgmentRejectionOf(error, candidate.model);
 				if (rejected) {
 					const fresh = !rejections.has(identity);
 					rejections.set(identity, { until: Date.now() + rejected.cooldownMs, reason: rejected.reason });
@@ -986,14 +1082,22 @@ export class ChainJudge implements Judge {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
 		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
+		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
 		if (isJudgmentApi(model.api)) {
-			const judge = await connectNativeJudge(this.#deps.registry, model, this.#deps.sessionId, signal);
+			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
+			const judge = createNativeJudge(model, { apiKey, headers });
+			const registry = this.#deps.registry;
 			return withCandidateSignal(
-				nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt)),
+				nativeJudge(
+					judge,
+					model,
+					this.#deps.cache,
+					attempt => this.#report(attempt),
+					route => servedCatalogModel(registry, model, route),
+				),
 				signal,
 			);
 		}
-		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
 		// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 		const metadata = this.#deps.metadataResolver?.(model.provider);
 		const effort =
@@ -1113,8 +1217,8 @@ function withCandidateSignal(judge: Judge, parent: AbortSignal | undefined): Jud
 }
 
 /** `answers` reduced to the headline values a `model_usage` entry journals. */
-function journaledAnswers(answers: Readonly<Record<string, Answer | undefined>>): Record<string, JudgmentRecordAnswer> {
-	const journaled: Record<string, JudgmentRecordAnswer> = {};
+function journaledAnswers(answers: Readonly<Partial<Record<string, Answer>>>): Record<string, JudgmentRecordAnswer> {
+	const journaled: Record<string, JudgmentRecordAnswer> = idMap();
 	for (const id in answers) {
 		const answer = answers[id];
 		if (!answer) continue;
@@ -1219,7 +1323,7 @@ export async function runPartialNativeJudgment(
 		const result = await judge.judgePartial(request, {
 			signal,
 			retryByCaller: true,
-			stopPartialOnError: error => judgmentRejectionOf(error) !== undefined,
+			stopPartialOnError: error => judgmentRejectionOf(error, model) !== undefined,
 			onPartialUsage: billed => {
 				usage = billed;
 			},
@@ -1247,20 +1351,45 @@ export async function runPartialNativeJudgment(
 }
 
 /**
+ * The priced catalog model behind a gateway-reported route: the gateway-qualified id under the requested
+ * model's provider (`<gateway>/<provider>/<model>`), then the plain upstream `<provider>/<model>`.
+ * Entries without known pricing are skipped (zero rates count only when the catalog declares them, e.g. a
+ * free tier); `undefined` when none is priced.
+ */
+function servedCatalogModel(registry: ModelRegistry, requested: Model, route: JudgmentGatewayRoute): Model | undefined {
+	const qualified = `${route.provider}/${route.model}`;
+	const references: [string, string][] = [
+		[requested.provider, qualified],
+		[route.provider, route.model],
+	];
+	for (const [provider, id] of references) {
+		const served = registry.find(provider, id);
+		if (!served) continue;
+		const pricing = getModelPricingStatus(served);
+		if (pricing !== "unknown" && pricing !== "variable") return served;
+	}
+	return undefined;
+}
+
+/**
  * Native judgment backend. Questions already answered about the same state
  * under this model come from `cache`; only the rest reach the provider (none
  * when every answer is cached). Each call reports exactly one attempt — failed
  * requests included so the ledger shows why a judgment errored — carrying the
  * state's identity and the answers the provider produced. Most judgment
  * APIs report tokens only, so a response without a billed amount is priced from
- * the catalog model; a route that bills (OpenRouter) keeps its reported cost.
- * Attempts and results carry the catalog id, not the wire id the judge sends.
+ * the catalog model (the served one when a gateway reports routing to another
+ * model the catalog prices, else the requested one); a route that bills
+ * (OpenRouter) keeps its reported cost. An answer a gateway routed to another
+ * model is never cached. Attempts and results carry the catalog id, not the
+ * wire id the judge sends.
  */
 function nativeJudge(
 	judge: NativeJudge,
 	model: Model,
 	cache: JudgmentCache | undefined,
 	report: (attempt: JudgmentAttempt) => void,
+	servedModel: (route: JudgmentGatewayRoute) => Model | undefined,
 ): Judge {
 	const cacheModel = `${model.provider}/${model.id}`;
 	return {
@@ -1282,8 +1411,8 @@ function nativeJudge(
 							})),
 						};
 			const cached = cache?.lookup(cacheModel, cacheRequest);
-			const known = cached?.answers ?? {};
-			const pending: Questions = {};
+			const known = cached?.answers ?? idMap<Answer>();
+			const pending: Questions = idMap();
 			let questions = 0;
 			let pendingCount = 0;
 			for (const id in request.questions) {
@@ -1322,14 +1451,14 @@ function nativeJudge(
 						},
 						{
 							signal: options?.signal,
+							// Each request is priced at the model its own route reports, before a split judgment sums them.
+							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
 							onPartialUsage: usage => {
 								partial = usage;
 							},
 						},
 					);
 				} catch (error) {
-					// A split judgment that fails still billed the chunks that succeeded.
-					if (partial.cost.total === 0) calculateCost(model, partial);
 					report({
 						...attempt,
 						usage: partial,
@@ -1341,8 +1470,8 @@ function nativeJudge(
 					throw error;
 				}
 				duration = Date.now() - sentAt;
-				if (fresh.usage.cost.total === 0) calculateCost(model, fresh.usage);
-				if (cache && cached) cache.record(cacheModel, cached, pending, fresh);
+				// A routed answer came from whatever model the gateway chose this time; never cache it.
+				if (cache && cached && fresh.gatewayRoute === undefined) cache.record(cacheModel, cached, pending, fresh);
 			}
 			const usage = fresh?.usage ?? tokenUsage(0, 0);
 			report({
@@ -1353,7 +1482,7 @@ function nativeJudge(
 				duration,
 				judgment: fresh ? { ...judgment, answers: journaledAnswers(fresh.answers) } : judgment,
 			});
-			const answers: Record<string, Answer> = {};
+			const answers: Record<string, Answer> = idMap();
 			for (const id in request.questions) {
 				const answer = known[id] ?? fresh?.answers[id];
 				if (answer) answers[id] = answer;
@@ -1365,6 +1494,7 @@ function nativeJudge(
 				// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
 				answers: answers as JudgmentResult<Q>["answers"],
 				usage,
+				...(fresh?.gatewayRoute === undefined ? {} : { gatewayRoute: fresh.gatewayRoute }),
 			};
 		},
 	};
@@ -1379,15 +1509,20 @@ interface CandidateRejection {
 /**
  * A rejection the route keeps answering until something changes out of band, with how long to skip the
  * candidate: a credential or billing rejection of the account and a regional block (451) for the rest of
- * the process; a 404 for a model the route does not serve, or a gateway 502 saying every upstream key for
- * the model failed, for {@link CANDIDATE_REJECTION_COOLDOWN_MS}. Else `undefined`.
+ * the process; a 404 (or a 400 naming `model` as unserved, {@link deniesServingModel}) for a model the
+ * route does not serve, or a gateway 502 saying every upstream key for the model failed, for
+ * {@link CANDIDATE_REJECTION_COOLDOWN_MS}. Else `undefined`.
  */
-export function judgmentRejectionOf(error: unknown): { reason: string; cooldownMs: number } | undefined {
+export function judgmentRejectionOf(error: unknown, model?: Model): { reason: string; cooldownMs: number } | undefined {
 	if (isGatewayCredentialsExhausted(error)) {
 		return { reason: "had no usable gateway credentials", cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS };
 	}
 	const status = AIError.status(error);
 	switch (status) {
+		case 400:
+			return model && deniesServingModel(error, model)
+				? { reason: "did not serve the model (400)", cooldownMs: CANDIDATE_REJECTION_COOLDOWN_MS }
+				: undefined;
 		case 401:
 		case 402:
 		case 403:
@@ -1399,6 +1534,30 @@ export function judgmentRejectionOf(error: unknown): { reason: string; cooldownM
 		default:
 			return undefined;
 	}
+}
+
+/** Wording a route uses for a model it does not serve at all, as opposed to one request it refuses. */
+const MODEL_NOT_SERVED_PATTERN =
+	/\bis not a (?:valid |supported )?model\b|\bmodel\b[^\n]{0,80}?\bnot found\b|\bdoes not exist\b|\b(?:unknown|invalid|unsupported) model\b|\bno such model\b|\bmodel_not_found\b/i;
+
+/**
+ * Whether a 400 says the route does not serve `model`: not-served wording that also names the model's
+ * wire id, whole, or with leading routing segments dropped (gateways echo `acct/v_model/x` as `v_model/x`).
+ * Provider-controlled text naming another model never skips this one.
+ */
+function deniesServingModel(error: unknown, model: Model): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	if (!MODEL_NOT_SERVED_PATTERN.test(message)) return false;
+	const wire = model.requestModelId ?? model.id;
+	const ids = [wire];
+	for (let slash = wire.indexOf("/"); slash >= 0; slash = wire.indexOf("/", slash + 1))
+		ids.push(wire.slice(slash + 1));
+	// Whole ids only: `jev-1` must not match `jev-1.14`, though a sentence may end right after one.
+	const named = new RegExp(
+		`(?<![\\w.:@/-])(?:${ids.map(id => RegExp.escape(id)).join("|")})(?![\\w:@/-]|\\.[\\w])`,
+		"i",
+	);
+	return named.test(message);
 }
 
 function isAbortOrTimeout(error: unknown): boolean {

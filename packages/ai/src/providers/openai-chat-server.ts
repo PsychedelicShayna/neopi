@@ -38,6 +38,7 @@ import {
 import { decodeDataUri } from "./openai-data-uri";
 import {
 	geminiToolCallExtraContent,
+	geminiToolCallFunctionSignature,
 	rawGeminiToolCallSignature,
 	storeGeminiToolCallSignature,
 } from "./openai-completions";
@@ -288,7 +289,7 @@ function buildAssistantMessage(
 				}
 			}
 			// A Gemini tool call replays the signature its response carried; store it as this API's transport does.
-			const thoughtSignature = storeGeminiToolCallSignature(Reflect.get(raw, "extra_content"));
+			const thoughtSignature = storeGeminiToolCallSignature(raw);
 			const call: ToolCall = {
 				type: "toolCall",
 				id: raw.id,
@@ -325,7 +326,7 @@ function buildAssistantMessage(
  */
 export function adoptReplayedGeminiSignatures(context: Context, model: Model): void {
 	const nativeGemini =
-		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-gemini-cli";
+		model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions";
 	for (const message of context.messages) {
 		if (message.role !== "assistant") continue;
 		if (!message.content.some(block => block.type === "toolCall" && block.thoughtSignature)) continue;
@@ -457,10 +458,15 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 	if (toolCalls.length > 0) {
 		responseMessage.tool_calls = toolCalls.map(tc => {
 			const extraContent = geminiToolCallExtraContent(tc.thoughtSignature);
+			const functionSignature = geminiToolCallFunctionSignature(tc.thoughtSignature);
 			return {
 				id: tc.id,
 				type: "function",
-				function: { name: tc.name, arguments: stringifyArgs(tc.arguments) },
+				function: {
+					name: tc.name,
+					arguments: stringifyArgs(tc.arguments),
+					...(functionSignature ? { thought_signature: functionSignature } : {}),
+				},
 				...(extraContent ? { extra_content: extraContent } : {}),
 			};
 		});
@@ -471,6 +477,7 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 		object: "chat.completion",
 		created: Math.floor(Date.now() / 1000),
 		model: requestedModelId,
+		service_tier: message.provider === "stencil" ? message.serviceTier : undefined,
 		// Real OpenAI always emits this key, even when the value is null. Mirror
 		// the contract so probing SDKs do not throw on a missing field.
 		system_fingerprint: null,
@@ -526,6 +533,11 @@ function flattenAssistant(message: AssistantMessage): {
 				break;
 			case "thinking":
 				reasoning += part.thinking;
+				break;
+			case "redactedThinking":
+				// Opaque blob — surface verbatim on the reasoning channel so the
+				// concatenation round-trips through clients that just echo it.
+				reasoning += part.data;
 				break;
 			case "toolCall":
 				toolCalls.push(part);
@@ -596,22 +608,14 @@ export function encodeStream(
 		}
 	};
 
-	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, terminal?: AssistantMessage) => ({
+	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, message?: AssistantMessage) => ({
 		id,
 		object: "chat.completion.chunk",
 		created,
 		model: requestedModelId,
 		system_fingerprint: null,
-		choices: [
-			{
-				index: 0,
-				delta,
-				finish_reason: finishReason,
-				logprobs: null,
-				...(terminal && safetyStop(terminal) ? { stop_details: publicStopDetails(terminal) } : {}),
-				...(terminal?.stopSequence !== undefined ? { stop_sequence: terminal.stopSequence } : {}),
-			},
-		],
+		choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+		service_tier: message?.provider === "stencil" ? message.serviceTier : undefined,
 		...(includeUsage ? { usage: null } : {}),
 	});
 
@@ -639,7 +643,13 @@ export function encodeStream(
 			// concatenation-safe corrective chunk before the finish.
 			const sentToolMeta = new Map<
 				number,
-				{ id: string; name: string; hasArgumentBytes: boolean; signed: boolean }
+				{
+					id: string;
+					name: string;
+					hasArgumentBytes: boolean;
+					sentExtraContent: boolean;
+					sentFunctionSignature: boolean;
+				}
 			>();
 			let nextToolIndex = 0;
 			let hasToolCalls = false;
@@ -714,13 +724,15 @@ export function encodeStream(
 							toolIndexByContentIndex.set(event.contentIndex, idx);
 							const partial = event.partial.content[event.contentIndex];
 							const call = partial && partial.type === "toolCall" ? partial : undefined;
+							const extraContent = geminiToolCallExtraContent(call?.thoughtSignature);
+							const functionSignature = geminiToolCallFunctionSignature(call?.thoughtSignature);
 							sentToolMeta.set(idx, {
 								id: call?.id ?? "",
 								name: call?.name ?? "",
 								hasArgumentBytes: false,
-								signed: Boolean(call?.thoughtSignature),
+								sentExtraContent: extraContent !== undefined,
+								sentFunctionSignature: functionSignature !== undefined,
 							});
-							const extraContent = geminiToolCallExtraContent(call?.thoughtSignature);
 							writeSse(
 								controller,
 								baseChunk(
@@ -730,7 +742,11 @@ export function encodeStream(
 												index: idx,
 												id: call?.id ?? "",
 												type: "function",
-												function: { name: call?.name ?? "", arguments: "" },
+												function: {
+													name: call?.name ?? "",
+													arguments: "",
+													...(functionSignature ? { thought_signature: functionSignature } : {}),
+												},
 												...(extraContent ? { extra_content: extraContent } : {}),
 											},
 										],
@@ -768,14 +784,18 @@ export function encodeStream(
 							const correctArguments = sent.hasArgumentBytes
 								? undefined
 								: stringifyArgs(event.toolCall.arguments);
-							const extraContent = sent.signed
+							const extraContent = sent.sentExtraContent
 								? undefined
 								: geminiToolCallExtraContent(event.toolCall.thoughtSignature);
+							const functionSignature = sent.sentFunctionSignature
+								? undefined
+								: geminiToolCallFunctionSignature(event.toolCall.thoughtSignature);
 							if (
 								correctId !== undefined ||
 								correctName !== undefined ||
 								correctArguments !== undefined ||
-								extraContent !== undefined
+								extraContent !== undefined ||
+								functionSignature !== undefined
 							) {
 								writeSse(
 									controller,
@@ -786,12 +806,17 @@ export function encodeStream(
 													index: idx,
 													...(extraContent ? { extra_content: extraContent } : {}),
 													...(correctId !== undefined ? { id: correctId } : {}),
-													...(correctName !== undefined || correctArguments !== undefined
+													...(correctName !== undefined ||
+													correctArguments !== undefined ||
+													functionSignature !== undefined
 														? {
 																function: {
 																	...(correctName !== undefined ? { name: correctName } : {}),
 																	...(correctArguments !== undefined
 																		? { arguments: correctArguments }
+																		: {}),
+																	...(functionSignature !== undefined
+																		? { thought_signature: functionSignature }
 																		: {}),
 																},
 															}
@@ -806,25 +831,24 @@ export function encodeStream(
 							break;
 						}
 
-						case "error":
-						case "done": {
-							const message = event.type === "done" ? event.message : event.error;
-							const blocked = safetyStop(message);
-							if (event.type === "error" && !blocked) {
-								const msg = message.errorMessage ?? "stream error";
-								writeSse(controller, { error: { message: msg, type: "upstream_error" } });
-								controller.close();
-								return;
-							}
-							for (let index = 0; index < message.content.length; index++)
-								reconcileRefusal(index, message.content[index]);
-							const refusal = terminalRefusalText(message);
-							if (refusal !== undefined)
-								writeSse(controller, baseChunk({ refusal, refusal_terminal: true }, null));
-							finishReason = blocked ? "content_filter" : mapFinishReason(message.stopReason, hasToolCalls);
-							writeSse(controller, baseChunk({}, finishReason, message));
-							if (includeUsage) writeUsage(controller, message);
+						case "done":
+							finishReason =
+								event.reason === "toolUse"
+									? "tool_calls"
+									: event.reason === "length"
+										? "length"
+										: hasToolCalls
+											? "tool_calls"
+											: "stop";
+							writeSse(controller, baseChunk({}, finishReason, event.message));
+							if (includeUsage) writeUsage(controller, event.message);
 							controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+							controller.close();
+							return;
+
+						case "error": {
+							const msg = event.error.errorMessage ?? "stream error";
+							writeSse(controller, { error: { message: msg, type: "upstream_error" } });
 							controller.close();
 							return;
 						}

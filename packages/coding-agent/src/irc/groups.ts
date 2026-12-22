@@ -1,4 +1,4 @@
-import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcDeliveryReceipt } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import messageTemplate from "../prompts/system/irc-group-message.md" with { type: "text" };

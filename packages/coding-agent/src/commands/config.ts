@@ -7,7 +7,7 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { configHelp as commandHelp } from "../cli/command-help";
 import { type ConfigAction, type ConfigCommandArgs, type ConfigScope, runConfigCommand } from "../cli/config-cli";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 const ACTIONS: ConfigAction[] = ["list", "get", "set", "reset", "path", "init-xdg", "dump-toml", "to-toml"];
 
@@ -41,6 +41,10 @@ export default class Config extends Command {
 				'With list: only the keys the "global" (config.yml in the agent dir) or "project" (<cwd>/.omp) layer sets, as written',
 			options: ["global", "project"],
 		}),
+		config: Flags.string({
+			description: "Load an extra config.yml-style overlay for get/list (repeatable)",
+			multiple: true,
+		}),
 	};
 
 	static get examples() {
@@ -63,10 +67,11 @@ export default class Config extends Command {
 				force: flags.force,
 				all: flags.all,
 				scope: flags.scope as ConfigScope | undefined,
+				config: flags.config,
 			},
 		};
 
-		if (action !== "dump-toml" && action !== "to-toml") await initTheme();
+		if (action !== "dump-toml" && action !== "to-toml") initTheme();
 		await runConfigCommand(cmd);
 	}
 }

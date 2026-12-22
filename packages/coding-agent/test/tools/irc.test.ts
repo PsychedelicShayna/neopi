@@ -10,25 +10,30 @@ import {
 	setIrcHistoryMaxEntries,
 	setIrcRelayToMainTranscript,
 } from "@oh-my-pi/pi-coding-agent/irc/policy";
+import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { UiHelpers } from "../../src/modes/utils/ui-helpers";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { IrcTool } from "@oh-my-pi/pi-coding-agent/tools/irc";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { ChatTranscriptBuilder } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { describeTree, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { ToolBlock, ToolCall } from "../../src/ui/transcript/tool-block";
+import { printRows } from "../../src/ui/print-rows";
+import { initTheme } from "../../src/ui/theme/service";
+import "../../src/ui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { createInteractiveModeContext, renderTranscript } from "../helpers/interactive-mode-context";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { until } from "../helpers/tcodingagen21";
 
 type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -121,120 +126,24 @@ describe("IRC", () => {
 		}
 	});
 
-	describe("outgoing Main transcript", () => {
-		beforeAll(() => initTheme());
+	function registerFake(id: string, kind: "main" | "sub" = "sub", status?: "idle") {
+		const fake = makeFakeSession();
+		registry.register({ id, kind, displayName: kind === "main" ? "main" : "task", session: fake.session, status });
+		return fake;
+	}
 
-		it("renders the sent body once live and after reopening the actual session file", async () => {
-			const main = makeFakeSession();
-			const peer = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", session: main.session });
-			registry.register({ id: "Peer", displayName: "peer", kind: "sub", parentId: "Main", session: peer.session });
-			const tool = new IrcTool({
-				cwd: "/tmp",
-				agentRegistry: registry,
-				getAgentId: () => "Main",
-				getSessionFile: () => null,
-			});
-			const opening = "UNIQUE OUTGOING FIRST PARAGRAPH";
-			const ending = "UNIQUE OUTGOING LAST PARAGRAPH";
-			const args = {
-				op: "send" as const,
-				to: "Peer",
-				message: `${opening}\n\n${"Some detail. ".repeat(50)}\n\n${ending}`,
-			};
-			const toolCallId = "outgoing-irc";
-			const ui = new TUI(new VirtualTerminal());
-			const live = new ToolExecutionComponent("irc", args, {}, undefined, ui, "/tmp", toolCallId);
-			const rebuilt = new ChatTranscriptBuilder({ ui, cwd: "/tmp", requestRender: () => {} });
-			const expectWholeOnce = (rows: readonly string[]) => {
-				const text = Bun.stripANSI(rows.join("\n"));
-				expect(text.split(opening)).toHaveLength(2);
-				expect(text.split(ending)).toHaveLength(2);
-				expect(text).toContain("Delivered to Peer.");
-			};
-			using temp = TempDir.createSync("irc-outgoing-");
-			const sessionManager = SessionManager.create(temp.path(), temp.path());
-			try {
-				const result = await tool.execute(toolCallId, args);
-				expect(peer.delivered.map(message => message.body)).toEqual([args.message]);
-				expect(main.relayed).toEqual([]);
-				live.updateResult(result, false, toolCallId);
-				expectWholeOnce(live.render(120));
-				const native = JSON.stringify(live.describe());
-				expect(native).toContain("omp.irc.outgoing");
-				expect(native.split(opening)).toHaveLength(2);
-				expect(native.split(ending)).toHaveLength(2);
-
-				sessionManager.appendMessage({
-					...createAssistantMessage(""),
-					stopReason: "toolUse",
-					content: [{ type: "toolCall", id: toolCallId, name: "irc", arguments: args }],
-				});
-				sessionManager.appendMessage({
-					role: "toolResult",
-					toolCallId,
-					toolName: "irc",
-					content: result.content,
-					details: result.details,
-					isError: result.isError ?? false,
-					timestamp: Date.now(),
-				});
-				await sessionManager.close();
-				const sessionFile = sessionManager.getSessionFile();
-				if (!sessionFile) throw new Error("Expected a stored IRC session");
-				const reloaded = await SessionManager.openReadOnly(sessionFile);
-				rebuilt.rebuild(reloaded.getBranch().filter(isTranscriptEntry));
-				expectWholeOnce(rebuilt.container.render(120));
-			} finally {
-				live.dispose();
-				rebuilt.dispose();
-				await sessionManager.close();
-			}
-		});
-
-		it("does not treat Main-to-operator or peer-to-peer sends as outgoing Main bubbles", async () => {
-			for (const [id, parentId] of [
-				["Main", undefined],
-				["A", "Main"],
-				["B", "Main"],
-			] as const) {
-				registry.register({
-					id,
-					displayName: id,
-					kind: parentId ? "sub" : "main",
-					parentId,
-					session: makeFakeSession().session,
-				});
-			}
-			registerIrcOperator(registry, "Captain", "Main");
-			for (const [from, to] of [
-				["Main", "Captain"],
-				["A", "B"],
-			] as const) {
-				const tool = new IrcTool({
-					cwd: "/tmp",
-					agentRegistry: registry,
-					getAgentId: () => from,
-					getSessionFile: () => null,
-				});
-				const result = await tool.execute("not-outgoing-main", { op: "send", to, message: "ping" });
-				expect(result.isError).toBe(false);
-				expect(result.details?.outgoing).toBeUndefined();
-			}
-		});
-	});
+	const send = (from: string, to: string, body: string) => bus.send({ from, to, body });
 
 	describe("IrcBus", () => {
 		it("send delivers to a live recipient and reports the session outcome", async () => {
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const sub = registerFake("0-Sub");
 
 			sub.setOutcome("injected");
-			const injected = await bus.send({ from: "0-Main", to: "0-Sub", body: "ping" });
+			const injected = await send("0-Main", "0-Sub", "ping");
 			expect(injected).toEqual({ to: "0-Sub", outcome: "injected" });
 
 			sub.setOutcome("woken");
-			const woken = await bus.send({ from: "0-Main", to: "0-Sub", body: "ping again" });
+			const woken = await send("0-Main", "0-Sub", "ping again");
 			expect(woken.outcome).toBe("woken");
 
 			expect(sub.delivered.map(msg => msg.body)).toEqual(["ping", "ping again"]);
@@ -244,16 +153,13 @@ describe("IRC", () => {
 		});
 
 		it("relays only subagent-to-subagent traffic to the main UI", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", session: main.session });
-			const a = makeFakeSession();
-			registry.register({ id: "0-A", displayName: "task", kind: "sub", session: a.session });
-			const b = makeFakeSession();
-			registry.register({ id: "0-B", displayName: "task", kind: "sub", session: b.session });
+			const main = registerFake("Main", "main");
+			registerFake("0-A");
+			registerFake("0-B");
 
-			await bus.send({ from: "Main", to: "0-A", body: "outbound from main" });
-			await bus.send({ from: "0-A", to: "Main", body: "inbound to main" });
-			await bus.send({ from: "0-A", to: "0-B", body: "sibling note" });
+			await send("Main", "0-A", "outbound from main");
+			await send("0-A", "Main", "inbound to main");
+			await send("0-A", "0-B", "sibling note");
 
 			expect(main.relayed).toHaveLength(1);
 			expect(main.relayed[0]?.details).toEqual({
@@ -305,13 +211,12 @@ describe("IRC", () => {
 		});
 
 		it("send to an unknown agent or a killed one without a transcript fails", async () => {
-			const unknown = await bus.send({ from: "0-Main", to: "0-Ghost", body: "hello?" });
+			const unknown = await send("0-Main", "0-Ghost", "hello?");
 			expect(unknown.outcome).toBe("failed");
 
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Dead", displayName: "task", kind: "sub", session: sub.session });
+			const sub = registerFake("0-Dead");
 			registry.setStatus("0-Dead", "aborted");
-			const aborted = await bus.send({ from: "0-Main", to: "0-Dead", body: "hello?" });
+			const aborted = await send("0-Main", "0-Dead", "hello?");
 			expect(aborted.outcome).toBe("failed");
 			expect(sub.delivered).toEqual([]);
 		});
@@ -332,7 +237,7 @@ describe("IRC", () => {
 				() => 0,
 			);
 
-			const receipt = await bus.send({ from: "0-Main", to: "0-Killed", body: "continue where you stopped" });
+			const receipt = await send("0-Main", "0-Killed", "continue where you stopped");
 
 			expect(receipt.outcome).toBe("failed");
 			expect(receipt.error).toContain("Explicitly revive");
@@ -349,10 +254,9 @@ describe("IRC", () => {
 		});
 
 		it("send surfaces recipient delivery errors as failed", async () => {
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const sub = registerFake("0-Sub");
 			sub.setError(new Error("boom"));
-			const receipt = await bus.send({ from: "0-Main", to: "0-Sub", body: "ping" });
+			const receipt = await send("0-Main", "0-Sub", "ping");
 			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
 			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
 		});
@@ -366,7 +270,7 @@ describe("IRC", () => {
 				revive: async () => sub.session,
 			});
 
-			const receipt = await bus.send({ from: "0-Main", to: "0-Parked", body: "wake up" });
+			const receipt = await send("0-Main", "0-Parked", "wake up");
 			expect(receipt.outcome).toBe("revived");
 			expect(sub.delivered.map(msg => msg.body)).toEqual(["wake up"]);
 			expect(registry.get("0-Parked")?.status).toBe("idle");
@@ -528,7 +432,7 @@ describe("IRC", () => {
 		it("send fails cleanly when a parked recipient has no reviver", async () => {
 			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
 			AgentLifecycleManager.global().adopt("0-Parked", { idleTtlMs: 0 });
-			const receipt = await bus.send({ from: "0-Main", to: "0-Parked", body: "wake up" });
+			const receipt = await send("0-Main", "0-Parked", "wake up");
 			expect(receipt.outcome).toBe("failed");
 			expect(receipt.error).toBeTruthy();
 		});
@@ -545,13 +449,10 @@ describe("IRC", () => {
 				sessionFile: "/tmp/0-Sub.jsonl",
 				status: "idle",
 			});
-			const { promise: neverDispose } = Promise.withResolvers<void>();
-			globalStub.session.dispose = (async () => {
-				await neverDispose;
-			}) as AgentSession["dispose"];
+			const dispose = Promise.withResolvers<void>();
+			globalStub.session.dispose = () => dispose.promise;
 			AgentLifecycleManager.global().adopt("0-Sub", { idleTtlMs: 0 });
-			void AgentLifecycleManager.global().park("0-Sub");
-			expect(AgentLifecycleManager.global().has("0-Sub")).toBe(true);
+			const parking = AgentLifecycleManager.global().park("0-Sub");
 
 			const customRegistry = new AgentRegistry();
 			const customBus = new IrcBus(customRegistry);
@@ -559,216 +460,95 @@ describe("IRC", () => {
 			live.setOutcome("injected");
 			customRegistry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: live.session });
 
-			const receipt = await customBus.send({ from: "0-Main", to: "0-Sub", body: "hi" });
-
-			expect(receipt).toEqual({ to: "0-Sub", outcome: "injected" });
-			expect(live.delivered.map(msg => msg.body)).toEqual(["hi"]);
-			expect(globalStub.delivered).toEqual([]);
+			try {
+				const receipt = await customBus.send({ from: "0-Main", to: "0-Sub", body: "hi" });
+				expect(receipt).toEqual({ to: "0-Sub", outcome: "injected" });
+				expect(live.delivered.map(msg => msg.body)).toEqual(["hi"]);
+				expect(globalStub.delivered).toEqual([]);
+			} finally {
+				dispose.resolve();
+				await parking;
+			}
 		});
 
-		it("send during pre-detach park keeps the live session and does not revive", async () => {
-			const { promise: disposeGate, resolve: resolveDispose } = Promise.withResolvers<void>();
-			let disposeCalls = 0;
-			const delivered: IrcMessage[] = [];
-			const session = {
-				deliverIrcMessage: async (msg: IrcMessage) => {
-					delivered.push(msg);
-					return "injected" as const;
-				},
-				emitIrcRelayObservation: () => {},
-				dispose: async () => {
-					disposeCalls++;
-					await disposeGate;
-				},
-			} as unknown as AgentSession;
-			registry.register({
-				id: "0-Parking",
-				displayName: "task",
-				kind: "sub",
-				session,
-				sessionFile: "/tmp/0-Parking.jsonl",
-				status: "idle",
-			});
-			let reviverRuns = 0;
-			AgentLifecycleManager.global().adopt("0-Parking", {
-				idleTtlMs: 0,
-				revive: async () => {
-					reviverRuns++;
-					return session;
-				},
-			});
-
-			const parking = AgentLifecycleManager.global().park("0-Parking");
-			// Same tick: cancel window still open — send must keep the live session.
-			const receipt = await bus.send({ from: "0-Main", to: "0-Parking", body: "stay alive" });
-			await parking;
-
-			expect(receipt.outcome).toBe("injected");
-			expect(delivered.map(msg => msg.body)).toEqual(["stay alive"]);
-			expect(disposeCalls).toBe(0);
-			expect(reviverRuns).toBe(0);
-			expect(registry.get("0-Parking")?.session).toBe(session);
-			expect(registry.get("0-Parking")?.status).toBe("idle");
-			expect(bus.take("0-Parking")).toBeUndefined();
-			resolveDispose();
-		});
-
-		it("send after park detaches waits for dispose, revives, and delivers once", async () => {
-			const { promise: disposeGate, resolve: resolveDispose } = Promise.withResolvers<void>();
-			let disposeCalls = 0;
-			const oldSession = {
-				deliverIrcMessage: async () => {
-					throw new Error("dying session must not receive mail");
-				},
-				emitIrcRelayObservation: () => {},
-				dispose: async () => {
-					disposeCalls++;
-					await disposeGate;
-				},
-			} as unknown as AgentSession;
+		it.each([0, 1, 3])("delivers before detach or coalesces %i sends during dispose", async afterDetach => {
+			const id = "0-Parking";
+			const live = makeFakeSession();
 			const revived = makeFakeSession();
-			revived.setOutcome("woken");
+			const dispose = Promise.withResolvers<void>();
+			const disposing = Promise.withResolvers<void>();
+			const disposeLive = vi.fn(async () => {
+				disposing.resolve();
+				await dispose.promise;
+			});
+			live.session.dispose = disposeLive;
+			const revive = vi.fn(async () => revived.session);
 			registry.register({
-				id: "0-Parking",
+				id,
 				displayName: "task",
 				kind: "sub",
-				session: oldSession,
-				sessionFile: "/tmp/0-Parking.jsonl",
+				session: live.session,
+				sessionFile: `/tmp/${id}.jsonl`,
 				status: "idle",
 			});
-			let reviverRuns = 0;
-			AgentLifecycleManager.global().adopt("0-Parking", {
-				idleTtlMs: 0,
-				revive: async () => {
-					reviverRuns++;
-					return revived.session;
+			const lifecycle = AgentLifecycleManager.global();
+			lifecycle.adopt(id, { idleTtlMs: 0, revive });
+			const parking = lifecycle.park(id);
+			const messages = Array.from({ length: afterDetach || 1 }, (_, i) => `message ${i}`);
+			if (afterDetach) {
+				await disposing.promise;
+				expect(registry.get(id)).toMatchObject({ status: "parked", session: null });
+			}
+			let delivered = false;
+			const sending = Promise.all(messages.map(body => bus.send({ from: "0-Main", to: id, body }))).then(
+				receipts => {
+					delivered = true;
+					return receipts;
 				},
-			});
-
-			const parking = AgentLifecycleManager.global().park("0-Parking");
-			// Pass the cancel window so park detaches before send.
-			await Promise.resolve();
-			await Promise.resolve();
-			expect(registry.get("0-Parking")?.status).toBe("parked");
-			expect(registry.get("0-Parking")?.session).toBeNull();
-			expect(disposeCalls).toBe(1);
-
-			const sendPromise = bus.send({ from: "0-Main", to: "0-Parking", body: "after park" });
-			let sendSettled = false;
-			void sendPromise.then(() => {
-				sendSettled = true;
-			});
-			await Promise.resolve();
-			await Promise.resolve();
-			// Blocked on dispose — must not inject into the dying session or buffer.
-			expect(sendSettled).toBe(false);
-			expect(reviverRuns).toBe(0);
-			expect(bus.take("0-Parking")).toBeUndefined();
-
-			resolveDispose();
-			const receipt = await sendPromise;
+			);
+			try {
+				if (afterDetach) {
+					await Promise.resolve();
+					await Promise.resolve();
+					expect(delivered).toBe(false);
+					expect(revive).not.toHaveBeenCalled();
+					expect(bus.take(id)).toBeUndefined();
+				}
+			} finally {
+				dispose.resolve();
+			}
+			const receipts = await sending;
 			await parking;
-
-			expect(receipt.outcome).toBe("revived");
-			expect(revived.delivered.map(msg => msg.body)).toEqual(["after park"]);
-			expect(reviverRuns).toBe(1);
-			expect(registry.get("0-Parking")?.session).toBe(revived.session);
-			expect(bus.take("0-Parking")).toBeUndefined();
+			expect(receipts.map(receipt => receipt.outcome)).toEqual(
+				messages.map(() => (afterDetach ? "revived" : "injected")),
+			);
+			const recipient = afterDetach ? revived : live;
+			expect(recipient.delivered.map(message => message.body).sort()).toEqual(messages);
+			expect((afterDetach ? live : revived).delivered).toEqual([]);
+			expect(disposeLive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
+			expect(revive).toHaveBeenCalledTimes(afterDetach ? 1 : 0);
+			expect(registry.get(id)?.session).toBe(recipient.session);
+			expect(bus.take(id)).toBeUndefined();
 		});
 
-		it("multiple concurrent sends during park coalesce revive and all deliver", async () => {
-			const { promise: disposeGate, resolve: resolveDispose } = Promise.withResolvers<void>();
-			const oldSession = {
-				deliverIrcMessage: async () => {
-					throw new Error("dying session must not receive mail");
-				},
-				emitIrcRelayObservation: () => {},
-				dispose: async () => {
-					await disposeGate;
-				},
-			} as unknown as AgentSession;
-			const revived = makeFakeSession();
-			revived.setOutcome("injected");
-			registry.register({
-				id: "0-Parking",
-				displayName: "task",
-				kind: "sub",
-				session: oldSession,
-				sessionFile: "/tmp/0-Parking.jsonl",
-				status: "idle",
-			});
-			let reviverRuns = 0;
-			AgentLifecycleManager.global().adopt("0-Parking", {
-				idleTtlMs: 0,
-				revive: async () => {
-					reviverRuns++;
-					return revived.session;
-				},
-			});
-
-			const parking = AgentLifecycleManager.global().park("0-Parking");
-			await Promise.resolve();
-			await Promise.resolve();
-
-			const sends = Promise.all([
-				bus.send({ from: "0-Main", to: "0-Parking", body: "one" }),
-				bus.send({ from: "0-Main", to: "0-Parking", body: "two" }),
-				bus.send({ from: "0-Main", to: "0-Parking", body: "three" }),
-			]);
-			resolveDispose();
-			const receipts = await sends;
-			await parking;
-
-			expect(reviverRuns).toBe(1);
-			expect(receipts.every(r => r.outcome === "revived")).toBe(true);
-			expect(revived.delivered.map(msg => msg.body).sort()).toEqual(["one", "three", "two"]);
-			expect(bus.take("0-Parking")).toBeUndefined();
-		});
-
-		it("wait consumes a matching send instead of delivering it to the session", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
-
-			const waiting = bus.wait("0-Main", { from: "0-Sub" }, 1000);
-			const receipt = await bus.send({ from: "0-Sub", to: "0-Main", body: "pong" });
-			expect(receipt.outcome).toBe("injected");
-
-			const msg = await waiting;
-			expect(msg?.body).toBe("pong");
-			// The waiter consumed the message: no session delivery, no inbox copy.
-			expect(main.delivered).toEqual([]);
+		it("wait intercepts only matching sends, without leaving an inbox copy", async () => {
+			const main = registerFake("0-Main", "main");
+			registerFake("0-A");
+			registerFake("0-B");
+			const waiting = bus.wait("0-Main", { from: "0-B" }, 1_000);
+			await send("0-A", "0-Main", "for the session");
+			expect(await send("0-B", "0-Main", "for the waiter")).toMatchObject({ outcome: "injected" });
+			expect(await waiting).toMatchObject({ from: "0-B", body: "for the waiter" });
+			expect(main.delivered.map(msg => msg.body)).toEqual(["for the session"]);
 			expect(bus.take("0-Main")).toBeUndefined();
 		});
 
-		it("wait from-filter ignores messages from other senders", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const a = makeFakeSession();
-			registry.register({ id: "0-A", displayName: "task", kind: "sub", session: a.session });
-			const b = makeFakeSession();
-			registry.register({ id: "0-B", displayName: "task", kind: "sub", session: b.session });
-
-			const waiting = bus.wait("0-Main", { from: "0-B" }, 1000);
-			await bus.send({ from: "0-A", to: "0-Main", body: "not for the waiter" });
-			// The non-matching message fell through to normal delivery.
-			expect(main.delivered.map(msg => msg.body)).toEqual(["not for the waiter"]);
-
-			await bus.send({ from: "0-B", to: "0-Main", body: "for the waiter" });
-			const msg = await waiting;
-			expect(msg?.from).toBe("0-B");
-			expect(msg?.body).toBe("for the waiter");
-		});
-
 		it("wait drains an already-pending mailbox message first", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const main = registerFake("0-Main", "main");
+			registerFake("0-Sub");
 
 			main.setError(new Error("temporarily unavailable"));
-			const receipt = await bus.send({ from: "0-Sub", to: "0-Main", body: "earlier" });
+			const receipt = await send("0-Sub", "0-Main", "earlier");
 			expect(receipt.outcome).toBe("failed");
 
 			// Resolves from the mailbox synchronously; the timeout never fires.
@@ -778,14 +558,12 @@ describe("IRC", () => {
 		});
 
 		it("wait does not leak the waiter after timeout or abort", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const main = registerFake("0-Main", "main");
+			registerFake("0-Sub");
 
 			// Timed-out waiter is removed: a later send goes to normal delivery.
 			expect(await bus.wait("0-Main", {}, 5)).toBeNull();
-			const afterTimeout = await bus.send({ from: "0-Sub", to: "0-Main", body: "after timeout" });
+			const afterTimeout = await send("0-Sub", "0-Main", "after timeout");
 			expect(afterTimeout.outcome).toBe("injected");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout"]);
 			expect(bus.take("0-Main")).toBeUndefined();
@@ -795,21 +573,19 @@ describe("IRC", () => {
 			const waiting = bus.wait("0-Main", {}, 1000, controller.signal);
 			controller.abort(new Error("cancelled"));
 			await expect(waiting).rejects.toThrow("cancelled");
-			await bus.send({ from: "0-Sub", to: "0-Main", body: "after abort" });
+			await send("0-Sub", "0-Main", "after abort");
 			expect(main.delivered.map(msg => msg.body)).toEqual(["after timeout", "after abort"]);
 			expect(bus.take("0-Main")).toBeUndefined();
 		});
 
 		it("resolves waiters in FIFO order", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const main = registerFake("0-Main", "main");
+			registerFake("0-Sub");
 
 			const first = bus.wait("0-Main", {}, 1000);
 			const second = bus.wait("0-Main", {}, 1000);
-			await bus.send({ from: "0-Sub", to: "0-Main", body: "one" });
-			await bus.send({ from: "0-Sub", to: "0-Main", body: "two" });
+			await send("0-Sub", "0-Main", "one");
+			await send("0-Sub", "0-Main", "two");
 
 			expect((await first)?.body).toBe("one");
 			expect((await second)?.body).toBe("two");
@@ -819,14 +595,12 @@ describe("IRC", () => {
 		});
 
 		it("mailbox drops the oldest message beyond the 100-message cap", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "0-Main", displayName: "main", kind: "main", session: main.session });
-			const sub = makeFakeSession();
-			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
+			const main = registerFake("0-Main", "main");
+			registerFake("0-Sub");
 
 			for (let i = 0; i <= 100; i++) {
 				main.setError(new Error(`down ${i}`));
-				await bus.send({ from: "0-Sub", to: "0-Main", body: `msg-${i}` });
+				await send("0-Sub", "0-Main", `msg-${i}`);
 			}
 
 			expect(bus.take("0-Main")?.body).toBe("msg-1");
@@ -844,7 +618,7 @@ describe("IRC", () => {
 				},
 			});
 
-			const receipt = await bus.send({ from: "0-Main", to: "0-Parked", body: "wake up" });
+			const receipt = await send("0-Main", "0-Parked", "wake up");
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
@@ -1216,44 +990,32 @@ describe("IRC", () => {
 			return { jobManager, delivered };
 		}
 
-		it("does not deliver woken children's turns to a main-agent broadcaster", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
-			const { jobManager, delivered } = parentJobs();
-			const a = registerIdleSubagent("0-A", { parentId: "Main", jobManager });
-			const b = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
-
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
-			await a.settled();
-			await b.settled();
-			expect(main.delivered).toEqual([]);
-			expect(delivered).toEqual([]);
-
-			// The parent's direct message still delivers the woken turn to the parent.
-			await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
-			await a.settled();
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0]).toContain("Not for me.");
-			await jobManager.dispose();
-		});
-
-		it("still delivers a child's own yield from a broadcast-woken turn to its parent", async () => {
-			const main = makeFakeSession();
-			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
-			const { jobManager, delivered } = parentJobs();
-			const child = registerIdleSubagent("0-A", { parentId: "Main", yields: true, jobManager });
-
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
-			await child.settled();
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0]).toContain("Not for me.");
-			expect(main.delivered).toEqual([]);
-			await jobManager.dispose();
-		});
+		it.each([false, true])(
+			"suppresses broadcast replies but preserves a child yield (yielding: %s)",
+			async yields => {
+				const main = registerFake("Main", "main", "idle");
+				const { jobManager, delivered } = parentJobs();
+				try {
+					const child = registerIdleSubagent("0-A", { parentId: "Main", yields, jobManager });
+					const other = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
+					await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+					await child.settled();
+					await other.settled();
+					expect(main.delivered).toEqual([]);
+					expect(delivered).toEqual(yields ? [expect.stringContaining("Not for me.")] : []);
+					if (!yields) {
+						await executeSend({ registry, senderId: "Main" }, { to: "0-A", message: "status?" });
+						await child.settled();
+						expect(delivered).toEqual([expect.stringContaining("Not for me.")]);
+					}
+				} finally {
+					await jobManager.dispose();
+				}
+			},
+		);
 
 		it("relays once to a sender whose direct message shares the wake with its broadcast", async () => {
-			const sender = makeFakeSession();
-			registry.register({ id: "0-C", displayName: "task", kind: "sub", status: "idle", session: sender.session });
+			const sender = registerFake("0-C", "sub", "idle");
 			// One peer per order: a second relay from the same peer within the same
 			// millisecond would be deduped by `sentSince`, not by the broadcast skip.
 			const first = registerIdleSubagent("0-A");
@@ -1269,8 +1031,7 @@ describe("IRC", () => {
 		});
 
 		it("does not relay a turn woken only by a progress note back to its sender", async () => {
-			const sender = makeFakeSession();
-			registry.register({ id: "0-C", displayName: "task", kind: "sub", status: "idle", session: sender.session });
+			const sender = registerFake("0-C", "sub", "idle");
 			const peer = registerIdleSubagent("0-A");
 			peer.wake([incoming("p-1", "0-C", { progress: true })]);
 			await peer.settled();
@@ -1279,24 +1040,33 @@ describe("IRC", () => {
 	});
 
 	describe("AgentSession.deliverIrcMessage", () => {
-		it("wakes an idle session with a real turn and emits the irc_message event", async () => {
+		function realSession(streaming = false) {
 			const { session } = createRealSession();
 			sessions.push(session);
 			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			if (streaming) Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+			return { session, promptSpy };
+		}
+		const inbound = (id: string, body: string, fields: Partial<IrcMessage> = {}): IrcMessage => ({
+			id,
+			from: "0-Peer",
+			to: "0-Me",
+			body,
+			ts: Date.now(),
+			...fields,
+		});
+
+		it("wakes an idle session with a real turn and emits the irc_message event", async () => {
+			const { session, promptSpy } = realSession();
 			const ircEvent = new Promise<AgentSessionEvent>(resolve => {
 				session.subscribe(event => {
 					if (event.type === "irc_message") resolve(event);
 				});
 			});
 
-			const outcome = await session.deliverIrcMessage({
-				id: "msg-1",
-				from: "0-Peer",
-				to: "0-Me",
-				body: "wake up",
-				ts: Date.now(),
-			});
+			const outcome = await session.deliverIrcMessage(inbound("msg-1", "wake up"));
 			expect(outcome).toBe("woken");
+			await until(() => promptSpy.mock.calls.length > 0, "the wake turn to start after the delivery window");
 			expect(promptSpy).toHaveBeenCalledTimes(1);
 			// The idle wake routes through #wakeForIrc, which batches records into one prompt —
 			// even a lone incoming message is delivered as a one-element array.
@@ -1308,10 +1078,8 @@ describe("IRC", () => {
 			expect(event.type).toBe("irc_message");
 		});
 		it("defers an idle wake while a pooled yield contract is installed", async () => {
-			const { session } = createRealSession();
-			sessions.push(session);
-			vi.spyOn(session, "refreshBaseSystemPrompt").mockResolvedValue(undefined);
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+			const { session, promptSpy } = realSession();
+			vi.spyOn(session, "proposeHeadRefresh").mockResolvedValue(undefined);
 			let observations = 0;
 			session.setIrcWakeTurnObserver(() => () => {
 				observations++;
@@ -1319,15 +1087,9 @@ describe("IRC", () => {
 			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
 			const queueDeferredWake = vi.spyOn(IrcBridge.prototype, "queueDeferredWake");
 			queueDeferredWake.mockClear();
-			const outcome = await session.deliverIrcMessage({
-				id: "msg-pooled",
-				from: "0-Peer",
-				to: "0-Me",
-				body: "status?",
-				ts: Date.now(),
-			});
+			const outcome = await session.deliverIrcMessage(inbound("msg-pooled", "status?"));
 			expect(outcome).toBe("woken");
-			for (let i = 0; i < 10; i++) await Promise.resolve();
+			await until(() => queueDeferredWake.mock.calls.length > 0, "the wake to park after the delivery window");
 			// An ordinary wake under pooled items would emit keyed yields against
 			// another turn's items, so no turn starts while the contract is pooled.
 			expect(promptSpy).not.toHaveBeenCalled();
@@ -1350,55 +1112,50 @@ describe("IRC", () => {
 			// the parked record into a monitored wake with no later message.
 			promptSpy.mockClear();
 			await session.setWorkPoolYieldItems([]);
-			for (let i = 0; i < 10; i++) await Promise.resolve();
-			for (let i = 0; i < 20; i++) {
-				const { promise, resolve } = Promise.withResolvers<void>();
-				setImmediate(resolve);
-				await promise;
-			}
-			expect(promptSpy).toHaveBeenCalled();
+			await until(() => promptSpy.mock.calls.length > 0, "the parked wake to resume");
+		});
+		it("starts one turn for IRC messages and background notices that land within the delivery window", async () => {
+			const { session, promptSpy } = realSession();
+			await session.deliverIrcMessage(inbound("msg-a", "first"));
+			session.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
+				id: "bg-1",
+				type: "bash",
+				command: "make watch",
+				pattern: "error",
+				running: () => true,
+				lines: ["error: build failed"],
+				omitted: 0,
+				stopped: false,
+			});
+			await session.deliverIrcMessage(inbound("msg-b", "second", { from: "0-Other" }));
+			await until(() => promptSpy.mock.calls.length > 0, "the batched turn to start");
+			expect(promptSpy).toHaveBeenCalledTimes(1);
+			const prompted = promptSpy.mock.calls[0]![0];
+			expect(prompted).toHaveLength(3);
+			expect(prompted).toMatchObject([
+				{ customType: "irc:incoming", details: { id: "msg-a" } },
+				{ customType: "irc:incoming", details: { id: "msg-b" } },
+				{ customType: ASYNC_NOTIFY_MESSAGE_TYPE },
+			]);
+			// The turn took everything along: nothing is left to start another.
+			expect(session.yieldQueue.has()).toBe(false);
+			expect(session.ircWakesPending).toBe(false);
 		});
 
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {
-			const { session } = createRealSession();
-			sessions.push(session);
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-			Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+			const { session, promptSpy } = realSession(true);
 
-			const outcome = await session.deliverIrcMessage({
-				id: "msg-2",
-				from: "0-Peer",
-				to: "0-Me",
-				body: "mid-turn note",
-				ts: Date.now(),
-			});
+			const outcome = await session.deliverIrcMessage(inbound("msg-2", "mid-turn note"));
 			expect(outcome).toBe("injected");
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(true);
 		});
 
 		it("queues a mid-turn broadcast or progress note for the next boundary without interrupting a wait", async () => {
-			const { session } = createRealSession();
-			sessions.push(session);
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-			Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+			const { session, promptSpy } = realSession(true);
 
-			await session.deliverIrcMessage({
-				id: "msg-b",
-				from: "0-Peer",
-				to: "0-Me",
-				body: "editing auth.ts",
-				ts: Date.now(),
-				broadcast: true,
-			});
-			await session.deliverIrcMessage({
-				id: "msg-p",
-				from: "0-Peer",
-				to: "0-Me",
-				body: "halfway",
-				ts: Date.now(),
-				progress: true,
-			});
+			await session.deliverIrcMessage(inbound("msg-b", "editing auth.ts", { broadcast: true }));
+			await session.deliverIrcMessage(inbound("msg-p", "halfway", { progress: true }));
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(await session.agent.hasIrcInterrupts?.()).toBe(false);
 			expect(await session.agent.hasQueuedAsides?.()).toBe(false);
@@ -1406,19 +1163,12 @@ describe("IRC", () => {
 		});
 
 		it("queues parent IRC as steering while a subagent turn is streaming", async () => {
-			const { session } = createRealSession();
-			sessions.push(session);
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-			Object.defineProperty(session, "isStreaming", { value: true, configurable: true });
+			const { session, promptSpy } = realSession(true);
 			registry.register({ id: "0-Child", displayName: "task", kind: "sub", parentId: "Main", session });
 
-			const outcome = await session.deliverIrcMessage({
-				id: "msg-parent",
-				from: "Main",
-				to: "0-Child",
-				body: "change approach",
-				ts: Date.now(),
-			});
+			const outcome = await session.deliverIrcMessage(
+				inbound("msg-parent", "change approach", { from: "Main", to: "0-Child" }),
+			);
 			const queued = session.agent.peekSteeringQueue();
 			expect(outcome).toBe("injected");
 			expect(promptSpy).not.toHaveBeenCalled();

@@ -1,8 +1,7 @@
-import { activeThemeSymbol } from "./active-symbols";
+import { currentTheme } from "./runtime";
 import uiData from "./ui-entry-provenance.json" with { type: "json" };
-import type { ThemeColor } from "./schema";
-import { SYMBOL_PRESETS, type SymbolPreset } from "./symbols";
-import { theme } from "./theme";
+import type { SymbolPreset } from "./schema";
+import { presetSymbols } from "./symbols";
 
 export type EntryProvenance = "nightly" | "stable" | "gold" | "silver" | "bronze";
 
@@ -12,10 +11,12 @@ const PROVENANCE_COLORS = {
 	gold: "provenanceGold",
 	silver: "provenanceSilver",
 	bronze: "provenanceBronze",
-} satisfies Record<EntryProvenance, ThemeColor>;
+} as const satisfies Record<EntryProvenance, string>;
 
 /** Semantic color for native spans as well as terminal suffixes. */
-export function provenanceColor(provenance: EntryProvenance | undefined): ThemeColor | undefined {
+export function provenanceColor(
+	provenance: EntryProvenance | undefined,
+): (typeof PROVENANCE_COLORS)[EntryProvenance] | undefined {
 	return provenance ? PROVENANCE_COLORS[provenance] : undefined;
 }
 
@@ -50,13 +51,13 @@ export function createProvenanceLookup<Kind extends string>(data: ProvenanceEntr
 /** Plain glyph for the active terminal or an explicit transport preset. */
 export function provenanceGlyph(provenance: EntryProvenance, preset?: SymbolPreset): string {
 	const key = provenance === "nightly" || provenance === "stable" ? "provenance.moon" : "provenance.star";
-	return preset ? SYMBOL_PRESETS[preset][key] : activeThemeSymbol(key);
+	return preset ? presetSymbols(preset)[key]! : currentTheme().symbols.symbol(key);
 }
 
 /** Display-only suffix; keep the registry identifier and completion value untouched. */
 export function provenanceSuffix(provenance: EntryProvenance | undefined): string {
 	if (!provenance) return "";
-	return ` ${theme.fg(PROVENANCE_COLORS[provenance], provenanceGlyph(provenance))}`;
+	return ` ${currentTheme().fg(PROVENANCE_COLORS[provenance], provenanceGlyph(provenance))}`;
 }
 
 export type UiRegistryKind = keyof typeof uiData.fork.nightly;

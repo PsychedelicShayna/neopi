@@ -31,10 +31,7 @@ fn group_members(pgid: libc::pid_t) -> Vec<String> {
 }
 
 fn repo_root() -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("../../..")
-		.canonicalize()
-		.unwrap()
+	Path::new("../../..").canonicalize().unwrap()
 }
 
 fn assert_clean(seen: &[Event]) {
@@ -89,7 +86,7 @@ fn smoke_real_server() {
 	assert_eq!(client.protocol_version(), 2);
 	let mut seen = Vec::new();
 
-	let state = client.call(&GetStateCommand {}).unwrap();
+	let state = client.call(&GetStateCommand::default()).unwrap();
 	println!(
 		"get_state: session {} steering {:?} streaming {}",
 		state.session_id, state.steering_mode, state.is_streaming
@@ -319,7 +316,12 @@ fn smoke_scripted_model() {
 		.prompt_and_wait(&prompt("please read_uri notes://today"), DEFAULT_PROMPT_TIMEOUT)
 		.unwrap();
 	println!("read_uri: {:?} reads {:?}", turn.assistant_text, reads.lock().unwrap());
-	assert_eq!(turn.assistant_text.as_deref(), Some("tool said: 1:note body"));
+	let tag = turn.assistant_text.as_deref()
+		.and_then(|text| text.strip_prefix("tool said: [notes://today#"))
+		.and_then(|text| text.strip_suffix("]\n1:note body"))
+		.expect("numbered host URI result with snapshot tag");
+	assert_eq!(tag.len(), 4);
+	assert!(tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
 	assert_eq!(*reads.lock().unwrap(), ["notes://today"]);
 
 	let turn = client
@@ -368,7 +370,7 @@ fn smoke_scripted_model() {
 	assert!(echoed);
 
 	let messages = client.get_messages().unwrap();
-	let state = client.call(&GetStateCommand {}).unwrap();
+	let state = client.call(&GetStateCommand::default()).unwrap();
 	println!(
 		"get_messages: {} messages, get_state messageCount {}",
 		messages.len(),

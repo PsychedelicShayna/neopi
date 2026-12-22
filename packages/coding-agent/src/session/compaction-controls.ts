@@ -15,7 +15,7 @@ import {
 	cfgCompactionThresholdTokens,
 } from "./context-settings";
 import { sessionCompactionControlKeys as sessionKeys } from "./compaction-control-state";
-import { isCompactionMethod } from "./compaction-methods";
+import { isCompactionMethod } from "./compaction/labels";
 import { getSessionCompactionBoundaries } from "./context-usage-runtime";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 

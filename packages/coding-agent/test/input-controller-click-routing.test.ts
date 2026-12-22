@@ -1,133 +1,91 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
-import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { describe, expect, it, vi } from "bun:test";
+import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { SubagentHud, SubagentHudModel, subagentEntries } from "../src/ui/dock/subagents";
+import { Shell } from "../src/ui/shell";
 
-import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
+// This ID used to identify the toggle, but is now a valid agent ID.
+const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 
-const ESC = String.fromCharCode(27);
-// SGR click on viewport row 2 (1-based y=3): the pinned expander row when the
-// candidates below resolve it to the toggle sentinel.
-const EXPANDER_CLICK = `${ESC}[<0;5;3M`;
-// Wheel ticks on the same row: capture consumes them, and omp has no viewport
-// of its own to scroll (history lives in terminal scrollback), so they must not
-// reach click routing.
-const WHEEL_UP = `${ESC}[<64;5;3M`;
-const WHEEL_DOWN = `${ESC}[<65;5;3M`;
-
-function makeHarness() {
-	const listeners: Array<(data: string) => { consume?: boolean; data?: string } | undefined> = [];
-	const focused: string[] = [];
-	let toggled = 0;
-	const ctx = {
-		ui: {
-			addInputListener: (fn: (data: string) => { consume?: boolean; data?: string } | undefined) => {
-				listeners.push(fn);
-			},
-			getMutableViewport: () => ({ top: 0, length: 5 }),
-			hasOverlay: () => false,
-			requestRender: () => {},
-			addStartListener: () => {},
-			getFocused: () => undefined,
-		},
-		handlesBtwBranchKey: () => false,
-		editor: {
-			getText: () => "",
-			setActionKeys: () => {},
-			setCustomKeyHandler: () => {},
-			clearCustomKeyHandlers: () => {},
-			spaceHold: new SpaceHoldGesture(() => {}),
-		},
-		keybindings: KeybindingsManager.inMemory(),
-		settings,
-		dictationSpaceHold: () => undefined,
-		session: {
-			extensionRunner: undefined,
-		},
-		resolveViewportClickCandidates: (index: number) => (index === 2 ? [PINNED_HUD_TOGGLE_ID] : []),
-		activateViewportLink: () => false,
-		focusedAgentId: undefined,
-		focusAgentSession: async (id: string) => {
-			focused.push(id);
-		},
-		togglePinnedHudExpanded: () => {
-			toggled++;
-		},
-		showStatus: () => {},
-		setClickHoverId: () => {},
-		// No docked panel: every report continues to row routing.
-		sidePanel: { routeInlineMouse: () => false, fullscreenActive: false, docked: false },
-	} as unknown as InteractiveModeContext;
-	const controller = new InputController(ctx);
-	controller.setupKeyHandlers();
-	/** Bytes each registered listener received alongside the ones that consumed them. */
-	const send = (data: string) => {
-		const consumed: string[] = [];
-		for (const listener of listeners) if (listener(data)?.consume) consumed.push(data);
-		return consumed;
-	};
+function mount(firstId = "Worker") {
+	const model = new SubagentHudModel();
+	const focus = vi.fn(),
+		toggle = vi.fn();
+	model.onFocus = focus;
+	model.onToggle = toggle;
+	model.entries.set(
+		subagentEntries(
+			[firstId, "Beta", "Gamma", "Delta"].map(id => ({
+				kind: "subagent",
+				id,
+				label: id,
+				status: "active",
+				detached: true,
+				lastUpdate: Date.now(),
+			})),
+		),
+	);
+	const term = createTestTerminal(() => ({ main: SubagentHud({ model }) }), {
+		columns: 120,
+		rows: 30,
+		theme: currentTheme(),
+	});
 	return {
-		send,
-		click: () => {
-			send(EXPANDER_CLICK);
+		term,
+		focus,
+		toggle,
+		press(label: string, button: "left" | "wheel-up" | "wheel-down" = "left") {
+			const row = term.screen().findIndex(text => text.includes(label));
+			if (row < 0) throw new Error("Missing HUD row: " + label + "\n" + term.screen().join("\n"));
+			term.mouse({ row, col: 2, button, action: "press", mods: [] });
 		},
-		focused,
-		toggled: () => toggled,
+		[Symbol.dispose]() {
+			term.dispose();
+		},
 	};
 }
 
-describe("InputController click routing", () => {
-	beforeEach(async () => {
-		AgentRegistry.resetGlobalForTests();
-		await Settings.init({ inMemory: true });
-		cfgTuiMouse.set(settings, true);
-	});
-
-	afterEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		resetSettingsForTest();
-	});
-
+describe("Pinned HUD click routing", () => {
 	it("focuses a live agent whose id equals the toggle sentinel", () => {
-		AgentRegistry.global().register({
-			id: PINNED_HUD_TOGGLE_ID,
-			displayName: "evil",
-			kind: "sub",
-			session: {} as unknown as AgentSession,
-			sessionFile: null,
-		});
-		const h = makeHarness();
-		h.click();
-		expect(h.focused).toEqual([PINNED_HUD_TOGGLE_ID]);
-		expect(h.toggled()).toBe(0);
+		using h = mount(PINNED_HUD_TOGGLE_ID);
+		h.press("toggle-pinned-hud");
+		expect(h.focus).toHaveBeenCalledWith(PINNED_HUD_TOGGLE_ID);
+		expect(h.toggle).not.toHaveBeenCalled();
 	});
 
 	it("toggles when no live agent matches the sentinel", () => {
-		const h = makeHarness();
-		h.click();
-		expect(h.toggled()).toBe(1);
-		expect(h.focused).toEqual([]);
+		using h = mount();
+		h.press("more — expand");
+		expect(h.toggle).toHaveBeenCalledTimes(1);
+		expect(h.focus).not.toHaveBeenCalled();
 	});
 
 	it("consumes wheel ticks without scrolling or clicking", () => {
-		const h = makeHarness();
-		expect(h.send(WHEEL_UP)).toEqual([WHEEL_UP]);
-		expect(h.send(WHEEL_DOWN)).toEqual([WHEEL_DOWN]);
-		// Consumed *and* inert: capture owns the terminal's wheel, and omp has no
-		// viewport of its own to scroll (history lives in terminal scrollback).
-		expect(h.toggled()).toBe(0);
-		expect(h.focused).toEqual([]);
+		using h = mount();
+		const before = h.term.screen();
+		h.press("more — expand", "wheel-up");
+		h.press("Worker", "wheel-down");
+		expect(h.term.screen()).toEqual(before);
+		expect(h.toggle).not.toHaveBeenCalled();
+		expect(h.focus).not.toHaveBeenCalled();
 	});
 
-	it("leaves wheel ticks unclaimed with capture off", () => {
-		cfgTuiMouse.set(settings, false);
-		const h = makeHarness();
-		expect(h.send(WHEEL_UP)).toEqual([]);
-		expect(h.toggled()).toBe(0);
+	it("leaves wheel ticks unclaimed with capture off", async () => {
+		const shell = new Shell();
+		const term = memoryTerminal({ columns: 80, rows: 20 });
+		await shell.start({ theme: currentTheme, driver: term.options, native: false });
+		try {
+			shell.setInlineMouse("any");
+			expect(term.output.join("")).toContain("\x1b[?1003h");
+			const at = term.output.length;
+			shell.setInlineMouse("off");
+			const released = term.output.slice(at).join("");
+			expect(released).toContain("\x1b[?1003l");
+			expect(released).toContain("\x1b[?1006l");
+		} finally {
+			await shell.stop();
+			shell.surface.dispose();
+		}
 	});
 });

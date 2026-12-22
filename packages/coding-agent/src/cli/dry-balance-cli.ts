@@ -2,7 +2,6 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type {
 	Api,
 	ApiKeyResolver,
-	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
@@ -12,12 +11,10 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai";
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
-import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
-import { formatDuration, getProjectDir } from "@oh-my-pi/pi-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelString,
 	getModelMatchPreferences,
@@ -26,8 +23,10 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
+import { type BenchOutputDeps, createDefaultBenchRuntime, drainBenchStream, resolveBenchOutput } from "./bench-runtime";
+import { t } from "@oh-my-pi/pi-utils/i18n";
 import dryBalanceBenchPrompt from "../prompts/dry-balance-bench.md" with { type: "text" };
-import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 
 const DEFAULT_SAMPLE_COUNT = 100;
 const DEFAULT_CONCURRENCY = 32;
@@ -150,12 +149,9 @@ type DryBalanceStreamSimple = (
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
-export interface DryBalanceDependencies {
+export interface DryBalanceDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<DryBalanceRuntime>;
 	randomSessionId?: () => string;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	streamSimple?: DryBalanceStreamSimple;
 	now?: () => number;
 	stdoutIsTTY?: boolean;
@@ -410,7 +406,6 @@ async function runBenchRequest(
 ): Promise<DryBalanceBenchResult> {
 	const { account, apiKey: initialKey, credentialId } = target;
 	const startedAt = now();
-	let firstTokenAt: number | undefined;
 	// Re-mint the cached token on a 401: a peer/broker may have rotated it out
 	// from under our snapshot (Anthropic rotates refresh tokens on every use).
 	// The bench measures one account, so the switch step intentionally declines.
@@ -439,22 +434,9 @@ async function runBenchRequest(
 			disableReasoning: true,
 			hideThinkingSummary: true,
 		});
-		let message: AssistantMessage | undefined;
-		for await (const event of stream) {
-			if (firstTokenAt === undefined && isBenchFirstTokenEvent(event)) {
-				firstTokenAt = now();
-			}
-			if (event.type === "error") {
-				return { ok: false, account, error: event.error.errorMessage ?? "request failed" };
-			}
-			if (event.type === "done") {
-				message = event.message;
-			}
-		}
-		message ??= await stream.result();
-		if (message.stopReason === "error" || message.errorMessage) {
-			return { ok: false, account, error: message.errorMessage ?? "request failed" };
-		}
+		const drained = await drainBenchStream(stream, now, isBenchFirstTokenEvent);
+		if (!drained.ok) return { ok: false, account, error: drained.error };
+		const { message, firstTokenAt } = drained;
 		const durationMs = normalizeBenchMs(message.duration ?? now() - startedAt);
 		const ttftMs = normalizeBenchMs(
 			message.ttft ?? (firstTokenAt === undefined ? durationMs : firstTokenAt - startedAt),
@@ -524,25 +506,6 @@ async function runBenchTargets(
 			return result;
 		}),
 	);
-}
-
-async function createDefaultRuntime(configFiles: string[] | undefined): Promise<DryBalanceRuntime> {
-	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd, configFiles });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
-	try {
-		const modelRegistry = new ModelRegistry(authStorage);
-		await modelRegistry.hydrateCredentialScopedModelCaches();
-		await loadCliExtensionProviders(modelRegistry, settings, cwd);
-		return {
-			modelRegistry,
-			settings,
-			close: () => authStorage.close(),
-		};
-	} catch (error) {
-		authStorage.close();
-		throw error;
-	}
 }
 
 async function resolveDryBalanceModel(
@@ -779,22 +742,17 @@ export async function runDryBalanceCommand(
 	command: DryBalanceCommandArgs,
 	deps: DryBalanceDependencies = {},
 ): Promise<DryBalanceSummary> {
+	installDaemonProviderSlotBroker();
 	const isBench = command.flags.bench === true;
 	const samples = isBench ? 0 : normalizePositiveInteger("count", command.flags.count, DEFAULT_SAMPLE_COUNT);
 	const concurrency = isBench
 		? 0
 		: Math.min(samples, normalizePositiveInteger("concurrency", command.flags.concurrency, DEFAULT_CONCURRENCY));
 	const randomSessionId = deps.randomSessionId ?? (() => Bun.randomUUIDv7());
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
 	const streamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
-	const runtime = await (deps.createRuntime?.() ?? createDefaultRuntime(command.flags.config));
+	const runtime = await (deps.createRuntime?.() ?? createDefaultBenchRuntime(command.flags.config));
 	let progress: DryBalanceBenchProgressSink | undefined;
 	let progressClosed = false;
 	const closeProgress = (): void => {

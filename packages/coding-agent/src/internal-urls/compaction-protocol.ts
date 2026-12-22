@@ -18,7 +18,7 @@ export class CompactionProtocolHandler implements ProtocolHandler {
 		backing: "device",
 		selectors: "none",
 		immutable: true,
-		write: { via: "handler", payload: "verbatim", scope: "device", tier: () => "write" },
+		write: { via: "handler", payload: "verbatim", scope: "workspace", tier: () => "write" },
 	};
 
 	promptDoc(): string {

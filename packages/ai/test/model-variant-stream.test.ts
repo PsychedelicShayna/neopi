@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { captureFetch, responsesChunks } from "./helpers/factory-droid";
+import { captureFetch, responsesChunks } from "./helpers/sse-capture";
 
 const context: Context = { messages: [{ role: "user", content: "Hello", timestamp: 0 }] };
 const base = getBundledModel<"openai-responses">("openai", "gpt-4o-mini")!;

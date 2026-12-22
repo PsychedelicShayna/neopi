@@ -105,7 +105,7 @@ const spanish: Record<string, string> = {
 	"insights.hero.fetched": "Recuperado por encima de la referencia",
 	"insights.hero.fetched_hint": "de {count} recuperados",
 	"insights.hero.fetched_tip":
-		"Tokens recuperados por encima de lo que el agente habría recuperado de todos modos, según el grupo de control (resultados completos), por herramienta. Las lecturas se separan según si era probable que el agente las editara. Abajo se muestra el intervalo del 90%",
+		"Tokens recuperados por encima de la referencia del grupo de control (resultados completos), por herramienta y según si plain limitó el resultado. Abajo se muestra el intervalo del 90%",
 	"insights.hero.full_end": ", con lo que el ahorro bruto quedaría sobreestimado en {share}.",
 	"insights.hero.full_lead": "Si se usara la salida completa que leyó el ajuste, los recortes indicarían un ahorro de",
 	"insights.hero.gross_hint": "{share} de la salida de herramientas · {cut} de {total} resultados recortados",
@@ -277,7 +277,7 @@ const spanish: Record<string, string> = {
 	"insights.saved_lower": "ahorrados",
 	"insights.savings.anyway": "Recuperado de todos modos",
 	"insights.savings.anyway_tip":
-		"Recuperaciones que el agente habría hecho de todos modos, según los resultados completos del grupo de control, por herramienta. No son un costo del recorte",
+		"Recuperaciones que no se deben a los recortes: las previstas por el grupo de control según la herramienta y si plain limitó el resultado, más las de resultados que se dejaron completos",
 	"insights.savings.beyond": "Por encima de la referencia: {interval} (90%)",
 	"insights.savings.beyond_value": " − {value} por encima de la referencia",
 	"insights.savings.by_tool": "Neto por herramienta, en tokens",
@@ -288,7 +288,7 @@ const spanish: Record<string, string> = {
 	"insights.savings.gross_saved": "Ahorro bruto",
 	"insights.savings.gross_value": "{value} bruto",
 	"insights.savings.holdout_fetched":
-		"De cada uno de los {count} resultados de control se recuperaron {tokens} de todos modos",
+		"De cada uno de los {count} resultados de control se recuperaron {tokens} en promedio. Los recortes se valoran por separado según si plain los limitó cuando cada grupo con recortes tiene suficientes controles",
 	"insights.savings.net": "Neto después de todas las recuperaciones (acumulado)",
 	"insights.savings.net_unadjusted": "Neto (aún sin referencia del grupo de control)",
 	"insights.savings.others_tip": "{count} herramientas más: {tools}",
@@ -306,9 +306,9 @@ const spanish: Record<string, string> = {
 	"insights.savings.where_description": "Ahorro bruto, menos cada forma en que se recuperó la salida oculta",
 	"insights.savings.where_title": "En qué se fue el ahorro",
 	"insights.savings.where_tokens_footer":
-		"Los tokens recuperados corresponden a los resultados completos de las llamadas de recuperación (si no hay un conteo exacto, se estiman dividiendo los caracteres entre 4). Lo que se habría recuperado de todos modos se calcula por herramienta: los tokens recuperados por resultado del grupo de control, multiplicados por los recortes de esa herramienta.",
+		"Los tokens recuperados incluyen los resultados completos (si no hay un conteo exacto, se dividen los caracteres entre 4). Por herramienta, se multiplican los tokens recuperados por control por los recortes, según si plain limitó el resultado, y se suman las recuperaciones de resultados sin recortar. Si algún grupo con recortes tiene menos de {minimum} controles, se usa la tasa conjunta de la herramienta.",
 	"insights.savings.where_usd_footer":
-		"Las recuperaciones se valoran como contexto que se arrastra. Los turnos adicionales son solicitudes que solo recuperaron salida. El costo de Spotlight corresponde a su puntuación. El costo de lo que se habría recuperado de todos modos se calcula en proporción a los tokens recuperados en el grupo de control.",
+		"Las recuperaciones se valoran como contexto acumulado. Los turnos adicionales son solicitudes que solo recuperaron salida. El costo de Spotlight corresponde a su puntuación. El costo inevitable incluye la parte del costo de recuperación de los recortes proporcional a los tokens recuperados en el grupo de control, más el de los resultados sin recortar.",
 	"insights.share.bucket": "{label} · intervalo",
 	"insights.share.description":
 		"Las sesiones con ajuste deberían incluir menos salida de herramientas que el resto de tu historial",
@@ -329,7 +329,7 @@ const spanish: Record<string, string> = {
 		"Proporción del ahorro que se conserva para cada tipo y tamaño de recorte, después de restar las recuperaciones que superan la referencia del grupo de control",
 	"insights.steps.fetch_tip": "Recuperado después del {share} de los recortes{interval}",
 	"insights.steps.footer":
-		'Se incluyen recortes con y sin puntuación. Ahorro conservado = (ahorro − recuperaciones por encima de la referencia del grupo de control para la herramienta) ÷ ahorro. La proporción recuperada indica a qué recortes volvió el agente en las 12 llamadas siguientes. El tamaño es la cantidad de tokens que el recorte ahorró frente a plain. Las combinaciones de pasos con menos de 10 recortes se agrupan en "other". Las celdas con menos de {thin} recortes se atenúan.',
+		'Se incluyen recortes con y sin puntuación. Ahorro conservado = (ahorro − recuperaciones por encima de la referencia del grupo de control para la herramienta, por separado según si plain limitó el resultado) ÷ ahorro. La proporción recuperada indica a qué recortes volvió el agente en las 12 llamadas siguientes. El tamaño es la cantidad de tokens que el recorte ahorró frente a plain. Las combinaciones de pasos con menos de 10 recortes se agrupan en "other". Las celdas con menos de {thin} recortes se atenúan.',
 	"insights.steps.full_kept": "100% conservado",
 	"insights.steps.kept_suffix": " conservado",
 	"insights.steps.no_saving": "Sin ahorro",

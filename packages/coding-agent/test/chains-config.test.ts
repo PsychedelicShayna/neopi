@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ChainsConfigDoc } from "@oh-my-pi/pi-tui/overlays/chain-types";
+import type { ChainsConfigDoc } from "../src/modes/view-model/overlays/chain-types";
 import { chainsConfigFilePath, discoverChains, loadChainsConfigFile, saveChainsConfigFile } from "../src/chains/config";
 import { enabledChainSteps } from "../src/chains/runner";
 

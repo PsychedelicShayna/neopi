@@ -12,11 +12,14 @@
  * in, text (or, with `schema`, a structured object) out.
  */
 
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
-import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { Snowflake } from "@oh-my-pi/pi-utils";
+import { clampThinkingLevelForModel, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
+import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
 import {
 	cfgEffortPolicyMode,
@@ -27,22 +30,27 @@ import {
 } from "../config/effort-policy";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
-	expandRoleAlias,
+	extractExplicitThinkingSelector,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	type ModelLookupRegistry,
+	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelFromString,
 	resolveModelOverride,
+	resolveModelRoleValue,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { AgentSelectorError, validateAgentModelSelector } from "../task/agent-selector";
 import { parseSelectorSuffix } from "../config/model-selector-suffix";
 import { Semaphore } from "../task/parallel";
 import type { ToolSession } from "../tools";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import {
 	findRetryFallbackCandidates,
 	getFallbackEffortSelection,
@@ -50,13 +58,8 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "../session/retry-fallback-chains";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	concreteThinkingLevel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { JsStatusEvent } from "./js/shared/types";
 
 import { cfgDisabledProviders } from "../config/model-settings";
@@ -71,10 +74,6 @@ const STRUCTURED_TOOL_NAME = "respond";
 
 type CompletionTier = "smol" | "default" | "slow";
 
-function isCompletionTier(value: string): value is CompletionTier {
-	return value === "smol" || value === "default" || value === "slow";
-}
-
 const TIER_TO_PATTERN: Record<CompletionTier, string> = {
 	smol: "@smol",
 	default: "@default",
@@ -83,7 +82,8 @@ const TIER_TO_PATTERN: Record<CompletionTier, string> = {
 
 const completionArgsSchema = type({
 	prompt: "string>0",
-	"model?": "string>0",
+	// A tier name, a model role (`@role`), or a user-tagged model agent (`m<N>`); see {@link isCompletionTier}.
+	"model?": "string",
 	"system?": "string",
 	"schema?": { "[string]": "unknown" },
 });
@@ -208,10 +208,24 @@ function candidateIdentity(
 
 interface FallbackExpansion {
 	context: RetryFallbackResolutionContext;
-	modelRegistry: ModelRegistry;
+	/** Where fallback selectors resolve; see {@link completionModelLookup}. */
+	lookup: ModelLookupRegistry;
 	settings: Settings;
 	tier: CompletionTier;
 	disabledProviders: Set<string>;
+	/** Offline mode (`models.offline`): the only provider a fallback entry may name. */
+	offlineProvider: string | undefined;
+}
+
+/**
+ * Where completion models resolve: the registry, or with offline mode
+ * (`models.offline`) only the active model provider's models, none without an active model.
+ */
+function completionModelLookup(session: ToolSession, registry: ModelRegistry): ModelLookupRegistry {
+	if (!cfgOffline.get(session.settings)) return registry;
+	const provider = session.getActiveModel?.()?.provider;
+	const models = provider ? registry.getAvailableForProviders(new Set([provider])) : [];
+	return { getAvailable: () => models };
 }
 
 /**
@@ -246,7 +260,10 @@ function appendFallbackCandidates(
 	for (const entry of findRetryFallbackCandidates(deps.context, chainKey, selector, model, {
 		allowMissingPrimary: true,
 	})) {
-		const resolved = resolveModelOverride([entry.raw], deps.modelRegistry, deps.settings);
+		// Like the turn path's offline filter: an entry for another provider is skipped, not re-read
+		// as a bare id that one of the allowed provider's models happens to carry.
+		if (deps.offlineProvider !== undefined && entry.provider !== deps.offlineProvider) continue;
+		const resolved = resolveModelOverride([entry.raw], deps.lookup, deps.settings);
 		const candidate = resolved.model;
 		if (!candidate || deps.disabledProviders.has(candidate.provider)) continue;
 		const selection = getFallbackEffortSelection(deps.settings, chainKey, entry);
@@ -287,26 +304,38 @@ function appendFallbackCandidates(
 function resolveTierCandidates(tier: CompletionTier, session: ToolSession): CompletionCandidate[] {
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) return [];
-	const available = modelRegistry.getAvailable();
-	if (available.length === 0 && !session.getActiveModel?.()) return [];
+	const lookup = completionModelLookup(session, modelRegistry);
+	const available = lookup.getAvailable();
+	if (available.length === 0) return [];
 
 	const matchPreferences = getModelMatchPreferences(session.settings);
 	const resolve = (
 		pattern: string | undefined,
 	): { model: Model<Api>; selector: string; level?: ThinkingLevel | typeof AUTO_THINKING } | undefined => {
 		if (!pattern) return undefined;
-		const selector = expandRoleAlias(pattern, session.settings);
-		const model = resolveModelFromString(selector, available, matchPreferences);
-		if (!model) return undefined;
-		const parsed = resolveModelOverride([selector], modelRegistry, session.settings);
-		return {
-			model,
-			selector,
-			level:
-				parsed.model?.provider === model.provider && parsed.model.id === model.id
-					? parsed.thinkingLevel
-					: undefined,
-		};
+		// A role expands to its whole chain: the first available entry wins, so an unavailable
+		// preferred default (a provider the user has no login for) falls through to the next.
+		for (const selector of resolveConfiguredModelPatterns(pattern, session.settings)) {
+			const model = resolveModelFromString(selector, available, matchPreferences);
+			if (!model) continue;
+			const configuredEffort =
+				tier === "slow"
+					? extractExplicitThinkingSelector(selector, session.settings, {
+							isLiteralModelId: (provider, id) => {
+								const normalizedProvider = provider?.trim().toLowerCase();
+								const normalizedId = id.trim().toLowerCase();
+								return available.some(
+									candidate =>
+										(normalizedProvider === undefined ||
+											candidate.provider.trim().toLowerCase() === normalizedProvider) &&
+										candidate.id.trim().toLowerCase() === normalizedId,
+								);
+							},
+						})
+					: undefined;
+			return { model, selector, level: configuredEffort };
+		}
+		return undefined;
 	};
 	const activeModel = tier === "default" ? session.getActiveModel?.() : undefined;
 	const activeEffort = activeModel ? session.getActiveEffort?.() : undefined;
@@ -338,57 +367,25 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 			origin: activeEffort?.origin ?? "role",
 		},
 	];
-	const retry = cfgRetry.get(session.settings);
-	if (!retry.enabled || !retry.modelFallback) return candidates;
-	appendFallbackCandidates(
-		{
-			context: {
-				chains: getRetryFallbackChains(session.settings),
-				getModelRole: (role: string) => session.settings.getModelRole(role),
-				modelLookup: modelRegistry,
-			},
-			modelRegistry,
-			settings: session.settings,
-			tier,
-			disabledProviders: new Set(cfgDisabledProviders.get(session.settings)),
-		},
-		primary.selector,
-		primary.model,
-		candidates[0],
-		tier,
-		new Set([`${candidateIdentity(primary.model, candidates[0])}|${candidates[0].selection?.mode ?? "inherit"}`]),
-		new Set(),
-		candidates,
-	);
+	appendRetryFallbacks(session, modelRegistry, lookup, level, tier, tier, candidates);
 	return candidates;
 }
 
 /**
- * Resolve an explicit `provider/model[:effort]` or `@role[:effort]` selector to
- * its primary candidate plus configured retry-fallback candidates. Validation is
- * loud and runs before any request: unknown models or roles, unsupported
- * efforts, and missing credentials throw. A suffix on the selector itself is a
- * caller-explicit effort; otherwise a role's saved effort selection applies.
+ * Resolve a configured model role (`@<role>`, optionally with a `:level` suffix) to its first
+ * available listed model, plus the role's retry-fallback candidates.
  */
-function resolveSelectorCandidates(selector: string, session: ToolSession): CompletionCandidate[] {
+function resolveRoleCandidates(requested: string, role: string, session: ToolSession): CompletionCandidate[] {
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) return [];
-	try {
-		validateAgentModelSelector(selector, modelRegistry, session.settings);
-	} catch (error) {
-		if (error instanceof AgentSelectorError) {
-			throw new ToolError(`completion() ${error.message.replace("agent selector", "model selector")}`);
-		}
-		throw error;
-	}
-	const resolved = resolveModelOverride([selector], modelRegistry, session.settings);
+	const lookup = completionModelLookup(session, modelRegistry);
+	const resolved = resolveModelRoleValue(requested, lookup.getAvailable(), {
+		settings: session.settings,
+		matchPreferences: getModelMatchPreferences(session.settings),
+	});
 	if (!resolved.model) return [];
-	const suffix = parseSelectorSuffix(selector);
-	const base = suffix?.base ?? selector;
-	const role = base.startsWith("@") ? base.slice(1) : undefined;
-	const explicitLevel = suffix?.level;
-	const roleSelection =
-		role && explicitLevel === undefined ? session.settings.getRoleEffortSelection(role) : undefined;
+	const explicitLevel = parseSelectorSuffix(requested)?.level;
+	const roleSelection = explicitLevel === undefined ? session.settings.getRoleEffortSelection(role) : undefined;
 	const level = explicitLevel ?? resolved.thinkingLevel;
 	const selection: EffortSelection | undefined =
 		roleSelection && roleSelection.mode !== "inherit"
@@ -400,15 +397,38 @@ function resolveSelectorCandidates(selector: string, session: ToolSession): Comp
 					: undefined;
 	const candidates: CompletionCandidate[] = [
 		{
-			selector,
+			// The resolved model at its effort, so fallback chains keyed by model and effort still match.
+			selector: formatModelSelectorValue(formatModelStringWithRouting(resolved.model), resolved.thinkingLevel),
 			model: resolved.model,
 			...reasoningForCandidate("default", resolved.model, concreteThinkingLevel(level)),
 			selection,
-			origin: explicitLevel !== undefined ? "caller" : role ? "role" : "default",
+			origin: explicitLevel === undefined ? "role" : "caller",
 		},
 	];
+	appendRetryFallbacks(session, modelRegistry, lookup, level, "default", role, candidates);
+	return candidates;
+}
+
+/**
+ * Append the retry-fallback chain behind a resolved primary (`candidates[0]`), when retries and
+ * model fallback are enabled. `tier` is the tier the fallbacks run under; `roleHint` names the
+ * tier or role whose chain applies; `primaryLevel` is the primary's configured thinking level.
+ */
+function appendRetryFallbacks(
+	session: ToolSession,
+	modelRegistry: ModelRegistry,
+	lookup: ModelLookupRegistry,
+	primaryLevel: ConfiguredThinkingLevel | undefined,
+	tier: CompletionTier,
+	roleHint: string,
+	candidates: CompletionCandidate[],
+): void {
 	const retry = cfgRetry.get(session.settings);
-	if (!retry.enabled || !retry.modelFallback) return candidates;
+	if (!retry.enabled || !retry.modelFallback) return;
+	const primary = candidates[0]!;
+	const level = primaryLevel === AUTO_THINKING ? undefined : primaryLevel;
+	const inheritPrimary = shouldDisableReasoning(level) || toReasoningEffort(level) !== undefined;
+
 	appendFallbackCandidates(
 		{
 			context: {
@@ -416,20 +436,21 @@ function resolveSelectorCandidates(selector: string, session: ToolSession): Comp
 				getModelRole: (name: string) => session.settings.getModelRole(name),
 				modelLookup: modelRegistry,
 			},
-			modelRegistry,
+			lookup,
 			settings: session.settings,
-			tier: "default",
+			tier,
 			disabledProviders: new Set(cfgDisabledProviders.get(session.settings)),
+			// Offline, the primary resolved from the active provider's models.
+			offlineProvider: cfgOffline.get(session.settings) ? primary.model.provider : undefined,
 		},
-		selector,
-		resolved.model,
-		candidates[0],
-		role,
-		new Set([`${candidateIdentity(resolved.model, candidates[0])}|${candidates[0].selection?.mode ?? "inherit"}`]),
+		primary.selector,
+		primary.model,
+		inheritPrimary ? primary : undefined,
+		roleHint,
+		new Set([candidateIdentity(primary.model, primary)]),
 		new Set(),
 		candidates,
 	);
-	return candidates;
 }
 
 /**
@@ -440,20 +461,70 @@ function resolveSelectorCandidates(selector: string, session: ToolSession): Comp
  */
 function reasoningForTier(tier: CompletionTier, model: Model<Api>): Effort | undefined {
 	if (tier !== "slow" || !model.reasoning) return undefined;
-	const efforts = getSupportedEfforts(model);
+	const efforts = getSupportedStandardEfforts(model);
 	if (efforts.length === 0) return undefined;
 	return efforts.includes(Effort.High) ? Effort.High : efforts[efforts.length - 1];
+}
+
+/** Whether `value` names one of the fixed completion tiers rather than a model agent. */
+function isCompletionTier(value: string): value is CompletionTier {
+	return value === "smol" || value === "default" || value === "slow";
+}
+
+/**
+ * The tier a request names: a bare tier, or `@smol` / `@default` / `@slow`, which keep the tier
+ * path's active-model preference and slow-tier thinking.
+ */
+function requestedTier(requested: string): CompletionTier | undefined {
+	const name = requested.startsWith("@") ? requested.slice(1) : requested;
+	return isCompletionTier(name) ? name : undefined;
+}
+
+/**
+ * Resolve a user-tagged model agent (`m<N>`) to its candidate. The agent's
+ * definition pins the exact `provider/id[:level]` the user tagged, so the
+ * candidate inherits that selector's effort. Returns nothing when the name is
+ * unknown or its pinned model is unavailable.
+ */
+function resolveTaggedAgentCandidates(agentName: string, session: ToolSession): CompletionCandidate[] {
+	const modelRegistry = session.modelRegistry;
+	if (!modelRegistry) return [];
+	const lookup = completionModelLookup(session, modelRegistry);
+	const available = lookup.getAvailable();
+	if (available.length === 0) return [];
+	const agent = session.getSessionAgents?.().find(candidate => candidate.name === agentName);
+	const selector = agent?.model?.[0];
+	if (!selector) return [];
+	// Offline mode matches the pin exactly: a fuzzy match on the active provider's models could
+	// swap in an aggregator's copy of a model the user tagged on another provider.
+	const resolved = resolveModelOverride([selector], lookup, session.settings, {
+		exactOnly: cfgOffline.get(session.settings),
+	});
+	if (!resolved.model) return [];
+	const level = resolved.thinkingLevel ?? agent?.thinkingLevel;
+	const reasoning = reasoningForCandidate("default", resolved.model, concreteThinkingLevel(level));
+	return [
+		{
+			selector,
+			model: resolved.model,
+			...reasoning,
+			origin: level === undefined ? "default" : "manual",
+			selection: level === AUTO_THINKING ? { mode: "auto" } : undefined,
+		},
+	];
 }
 
 async function executeCompletion(
 	prompt: string,
 	label: { tier?: CompletionTier; selector?: string },
+	journalRole: string | undefined,
 	system: string | undefined,
 	schema: Record<string, unknown> | undefined,
 	candidates: CompletionCandidate[],
 	session: ToolSession,
 	signal: AbortSignal,
 	attempts: CompletionAttempt[],
+	rawBuffer: RawSseDebugBuffer,
 ): Promise<EvalCompletionResult> {
 	const registry = session.modelRegistry;
 	if (!registry) throw new ToolError("completion() has no model registry.");
@@ -475,10 +546,7 @@ async function executeCompletion(
 	// consuming budget so a usable later fallback is still attempted.
 	const maxRetries = Math.max(0, cfgRetry.get(session.settings).maxRetries);
 	// One journal for the whole request: every fallback it sends is billed to the branch that asked.
-	const journal = journalCompletion(session.sessionManager, {
-		purpose: "completion",
-		role: label.tier ?? label.selector,
-	});
+	const journal = journalCompletion(session.sessionManager, { purpose: "completion", role: journalRole });
 	let response: AssistantMessage | undefined;
 	let model: Model<Api> | undefined;
 	let lastError: unknown;
@@ -540,7 +608,9 @@ async function executeCompletion(
 								model,
 								sessionId: session.getSessionId?.() ?? undefined,
 								signal,
-								allowedEfforts: decision.candidates,
+								allowedEfforts: decision.candidates.filter(
+									level => level !== "off" && level !== Effort.Persistent,
+								),
 								sessionManager: session.sessionManager,
 								onContextFallback: disclose,
 								onEffortDisclosure: disclose,
@@ -550,9 +620,10 @@ async function executeCompletion(
 						if (signal.aborted) throw error;
 						classified = undefined;
 					}
-					if (!classified || !decision.candidates.includes(classified as Exclude<ThinkingLevel, "inherit">)) {
-						classified = decision.candidates[0];
-						disclose(`Effort classification failed; using lowest permitted effort ${classified}.`);
+					if (!classified || !decision.candidates.includes(classified)) {
+						classified = decision.candidates.find(level => level !== Effort.Persistent);
+						if (classified !== undefined)
+							disclose(`Effort classification failed; using lowest permitted effort ${classified}.`);
 					}
 					reasoning = toReasoningEffort(classified);
 					disableReasoning = shouldDisableReasoning(classified);
@@ -571,7 +642,7 @@ async function executeCompletion(
 			if (!apiKey) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(
-					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another tier.`,
+					`completion() has no API key for ${formatModelString(model)}. Configure credentials for this provider or choose another model.`,
 				);
 				continue;
 			}
@@ -589,6 +660,13 @@ async function executeCompletion(
 					reasoning,
 					disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
+					// Capture this request's raw provider frames (SSE / synthesized WS
+					// frames): the local buffer backs the on-error dump; the session
+					// buffer surfaces the same frames in `/debug`.
+					onSseEvent: (event, model) => {
+						rawBuffer.recordEvent(event, model);
+						session.rawSseDebugBuffer?.recordEvent(event, model);
+					},
 				},
 				{ telemetry, oneshotKind: "eval_completion" },
 			);
@@ -670,31 +748,88 @@ export async function runEvalCompletion(
 	if (parsed instanceof type.errors) {
 		throw new ToolError(`completion() received invalid arguments: ${parsed.summary}`);
 	}
-	const { prompt, model: requested = "default", system, schema } = parsed;
-	const tier = isCompletionTier(requested) ? requested : undefined;
+	const { prompt, model: modelArg, system, schema } = parsed;
+	const requested = modelArg ?? "default";
+	const tier = requestedTier(requested);
+	const roleRequested = tier === undefined && requested.startsWith("@");
+	// Only one built-in or configured role: an unknown `@name`, alone or in a comma list, must not fall
+	// through to matching model ids.
+	const role = !roleRequested
+		? tier
+		: requested.includes(",")
+			? undefined
+			: resolveExplicitModelRole(requested, options.session.settings);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
-		: resolveSelectorCandidates(requested, options.session);
+		: roleRequested
+			? role === undefined
+				? []
+				: resolveRoleCandidates(requested, role, options.session)
+			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
+		if (roleRequested && requested.includes(",")) {
+			throw new ToolError(`completion() takes one model role, not a list: "${requested}".`);
+		}
+		if (roleRequested) {
+			const name = role ?? splitThinkingSuffix(requested.slice(1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+			throw new ToolError(
+				`completion() could not resolve model role "${name}". Configure modelRoles.${name} with a model that is available.`,
+			);
+		}
 		throw new ToolError(
 			tier
-				? `completion() could not resolve a model for the "${tier}" tier. Configure modelRoles.${tier} or ensure a provider is available.`
-				: `completion() could not resolve model selector "${requested}". Use "smol", "default", "slow", provider/model[:effort], or @role[:effort].`,
+				? `completion() could not resolve a model for the "${tier}" tier. Configure modelRoles.${tier === "default" ? "default" : tier} or ensure a provider is available.`
+				: `completion() could not resolve model "${requested}". Pass a tier ("smol"|"default"|"slow"), a model role ("@role"), or the name of a user-tagged model agent ("m<N>").`,
 		);
 	}
+	const journalRole = role;
 
-	return retainCompletionHandle("cmp", options, (signal, attempts) =>
-		executeCompletion(
-			prompt,
-			tier ? { tier } : { selector: requested },
-			system,
-			schema,
-			candidates,
-			options.session,
-			signal,
-			attempts,
-		),
-	);
+	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
+		const rawBuffer = new RawSseDebugBuffer();
+		try {
+			return await executeCompletion(
+				prompt,
+				tier ? { tier } : roleRequested ? { selector: requested } : {},
+				journalRole,
+				system,
+				schema,
+				candidates,
+				options.session,
+				signal,
+				attempts,
+				rawBuffer,
+			);
+		} catch (error) {
+			// A user cancel is not a diagnostic failure; skip the dump.
+			if (!signal.aborted) {
+				const file = await dumpCompletionStream(rawBuffer, options.session);
+				if (file && error instanceof Error) {
+					error.message = `${error.message}\nStreamed provider frames written to ${file}.`;
+				}
+			}
+			throw error;
+		}
+	});
+}
+
+/**
+ * Persist a failed `completion()`'s captured provider frames to a `.log` file,
+ * preferring the session artifacts directory so it is discoverable and cleaned
+ * up with the session. Returns the path, or `null` when nothing was captured
+ * (e.g. a transport without raw-frame support) or the write failed.
+ */
+async function dumpCompletionStream(buffer: RawSseDebugBuffer, session: ToolSession): Promise<string | null> {
+	const text = buffer.toRawText();
+	if (!text.trim()) return null;
+	const dir = session.sessionManager?.getArtifactsDir?.() ?? os.tmpdir();
+	const file = path.join(dir, `completion-${Snowflake.next()}.sse.log`);
+	try {
+		await Bun.write(file, text, { mode: 0o600 });
+		return file;
+	} catch (error) {
+		logger.debug("completion() stream dump failed", { file, error });
+		return null;
+	}
 }
 
 /**

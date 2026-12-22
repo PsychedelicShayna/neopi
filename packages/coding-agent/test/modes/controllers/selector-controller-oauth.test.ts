@@ -2,9 +2,9 @@ import { beforeAll, expect, it, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { isSettingsInitialized, resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../../../src/ui/theme/service";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 beforeAll(async () => {
 	await initTheme();
@@ -21,8 +21,6 @@ it("shows a credential-store read failure in the logout provider chooser instead
 			throw error;
 		});
 		try {
-			const settled = Promise.withResolvers<string>();
-			const loading = t("tui.components.list.loading");
 			const ctx = createInteractiveModeContext({
 				session: {
 					modelRegistry: {
@@ -30,20 +28,19 @@ it("shows a credential-store read failure in the logout provider chooser instead
 						getApiKeyForProvider: (providerId, sessionId) => authStorage.keys.get(providerId, sessionId),
 					},
 				},
-				ui: {
-					getFocused: () => null,
-					requestRender: () => {
-						const rendered = Bun.stripANSI(ctx.editorContainer.render(120).join("\n"));
-						if (!rendered.includes(loading)) settled.resolve(rendered);
-					},
-				},
 			});
-			await new SelectorController(ctx).showOAuthSelector("logout");
-			const rendered = await settled.promise;
-			expect(rendered).toContain(
-				t("overlaysModel.controller.account.credentials_load_failed", { error: error.message }),
-			);
-			expect(rendered).not.toContain(t("overlaysModel.oauthSelector.empty.logout"));
+			const term = attachTerminal(ctx, { columns: 120, rows: 30 });
+			try {
+				await new SelectorController(ctx).showOAuthSelector("logout");
+				term.render();
+				const rendered = term.screen().join("\n");
+				expect(rendered).toContain(
+					t("overlaysModel.controller.account.credentials_load_failed", { error: error.message }),
+				);
+				expect(rendered).not.toContain(t("overlaysModel.oauthSelector.empty.logout"));
+			} finally {
+				term.dispose();
+			}
 		} finally {
 			listCredentials.mockRestore();
 			authStorage.close();

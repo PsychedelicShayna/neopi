@@ -1,4 +1,4 @@
-import type { MixtureConfigScope } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixtureConfigScope } from "../../modes/view-model/overlays/mixture-types";
 import { getAgentDir, getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { MIXTURE_PROVIDER } from "../../moa/provider";

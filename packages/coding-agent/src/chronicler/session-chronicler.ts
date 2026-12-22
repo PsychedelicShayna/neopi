@@ -26,7 +26,7 @@ import { formatModelString, resolveChroniclerRoleSelection } from "../config/mod
 import { cfgModelRoles } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import { cfgChroniclerEnabled } from "./settings";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { estimateToolSchemaTokens } from "../session/context-usage";
 import contextTemplate from "../prompts/chronicler/context.md" with { type: "text" };
 import systemTemplate from "../prompts/chronicler/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -37,7 +37,7 @@ import {
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
 	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+} from "../thinking/levels";
 import { getChroniclerToolSchemas, ChronicleTool, FinishChronicleTool, ReadChronicleTool } from "./chronicle-tool";
 import * as captureSettings from "./capture-settings";
 import { type ChroniclerNoteEmitter, NoteTool } from "./note-tool";

@@ -9,9 +9,9 @@ import { getAgentDir, getProjectDir, isEnoent, saveFrontmatterFile } from "@oh-m
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { YAML } from "bun";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { loadBundledAgents } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export type AgentsAction = "unpack";
 
@@ -63,11 +63,19 @@ function toFrontmatter(agent: AgentDefinition): Record<string, unknown> {
 
 	if (agent.tools !== undefined) frontmatter.tools = agent.tools;
 	if (agent.spawns !== undefined) frontmatter.spawns = agent.spawns;
+	// An empty list is written as `none`: a YAML `[]` would read back the same, but `none` says what it means.
+	if (agent.mcp !== undefined) frontmatter.mcp = agent.mcp.length === 0 ? "none" : agent.mcp;
 	if (agent.model && agent.model.length > 0) frontmatter.model = agent.model;
 	if (agent.thinkingLevel) frontmatter.thinkingLevel = agent.thinkingLevel;
 	if (agent.output !== undefined) frontmatter.output = agent.output;
 	if (agent.blocking) frontmatter.blocking = true;
 	if (agent.structured) frontmatter.structured = true;
+	if (agent.autoloadSkills !== undefined) frontmatter.autoloadSkills = agent.autoloadSkills;
+	if (agent.skills !== undefined) frontmatter.skills = agent.skills;
+	if (agent.readSummarize !== undefined) frontmatter.readSummarize = agent.readSummarize;
+	if (agent.memory !== undefined) frontmatter.memory = agent.memory;
+	if (agent.prewalk !== undefined) frontmatter.prewalk = agent.prewalk;
+	if (agent.advisor !== undefined) frontmatter.advisor = agent.advisor;
 
 	return frontmatter;
 }
@@ -128,14 +136,17 @@ export async function runAgentsCommand(cmd: AgentsCommandArgs): Promise<void> {
 			writeStdout(chalk.dim(t("cli.commands.agents.targetDirectory", { path: result.targetDir })));
 			writeStdout(
 				chalk.green(
-					t("cli.commands.agents.written", { success: theme.status.success, count: result.written.length }),
+					t("cli.commands.agents.written", {
+						success: currentTheme().symbols.symbol("status.success"),
+						count: result.written.length,
+					}),
 				),
 			);
 			if (result.skipped.length > 0) {
 				writeStdout(
 					chalk.yellow(
 						t("cli.commands.agents.skippedExisting", {
-							warning: theme.status.warning,
+							warning: currentTheme().symbols.symbol("status.warning"),
 							count: result.skipped.length,
 						}),
 					),

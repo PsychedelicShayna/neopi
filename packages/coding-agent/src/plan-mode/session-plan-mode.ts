@@ -2,13 +2,13 @@ import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 /**
  * Session-level plan-mode transitions shared by the headless hosts (ACP, RPC)
  * and the interactive mode: the plan state a host enters, the tool set plan
- * mode runs with, and the approve/refine outcomes of an `xd://propose`
+ * mode runs with, and the approve/refine outcomes of a `propose`
  * submission. Hosts own the approval UI; everything the agent observes is
  * built here so every host answers a proposal the same way.
  */
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import planProposalApprovedPrompt from "../prompts/system/plan-proposal-approved.md" with { type: "text" };
 import planProposalRefinePrompt from "../prompts/system/plan-proposal-refine.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -46,19 +46,19 @@ export interface PlanToolPresentation {
  * The tool set plan mode activates, plus the presentation to restore on exit.
  *
  * `plan-mode-active.md` tells the agent to draft the plan with `write` and
- * refine it with `edit`, and approval itself is a `write` to `xd://propose`, so
- * plan mode adds `write` — but only when the registry entry is the built-in
+ * refine it with `edit`. Plan mode therefore adds `write` only when the
+ * registry entry is the built-in
  * write tool (issue #3165): a shadowing extension `write` must stay inactive
  * because plan mode's read-only guarantee relies on the built-in write guard.
  */
 export function planModeToolSet(
 	session: Pick<
 		AgentSession,
-		"getEnabledToolNames" | "getMountedXdevToolNames" | "getAllToolNames" | "hasBuiltInTool"
+		"getEnabledToolNames" | "getMountedToolCommandNames" | "getAllToolNames" | "hasBuiltInTool"
 	>,
 ): { previous: PlanToolPresentation; planTools: string[]; shadowedWrite: boolean } {
 	const enabled = session.getEnabledToolNames();
-	const mounted = session.getMountedXdevToolNames();
+	const mounted = session.getMountedToolCommandNames();
 	const shadowedWrite = !session.hasBuiltInTool("write");
 	const augmentations = shadowedWrite ? [] : ["write"];
 	return {
@@ -72,7 +72,7 @@ export function planModeToolSet(
 	};
 }
 
-/** A validated `xd://propose` submission awaiting the host's approve/refine decision. */
+/** A validated `propose` submission awaiting the host's approve/refine decision. */
 export interface PlanProposal {
 	/** Plan-mode state at submission time. */
 	state: PlanModeState;
@@ -83,7 +83,7 @@ export interface PlanProposal {
 }
 
 /**
- * Validate an `xd://propose` submission against the session's plan state:
+ * Validate a `propose` submission against the session's plan state:
  * locate the plan file the agent wrote and finalize its title.
  *
  * @throws ToolError when plan mode is inactive or no plan file exists.

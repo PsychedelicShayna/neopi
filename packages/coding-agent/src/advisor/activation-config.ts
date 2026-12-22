@@ -1,11 +1,11 @@
 import * as path from "node:path";
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig } from "./advisor-config-types";
 import type {
 	AdvisorActivationIdentity,
 	AdvisorActivationSetEntry,
 	AdvisorActivationSetScope,
 	AdvisorActivationSetSource,
-} from "@oh-my-pi/pi-tui/overlays/advisor-activation-sets";
+} from "../modes/view-model/overlays/advisor-activation-sets";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
 import { cfgRoleSettings, type RoleSettings } from "../config/role-settings";
 import type { Settings, SettingsScope } from "../config/settings";

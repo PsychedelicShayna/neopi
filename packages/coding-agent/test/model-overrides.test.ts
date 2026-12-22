@@ -1,19 +1,16 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { afterEach, beforeAll, describe, expect, test, beforeEach } from "bun:test";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
+import { afterEach, describe, expect, test, beforeEach } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { ModelConfigEditor } from "../src/config/model-config-editor";
 import { ModelsConfigFile } from "../src/config/models-config";
 import { getModelsConfigSchemaBundle } from "../src/config/models-config-schema-bundle";
-import { ModelConfigFields } from "@oh-my-pi/pi-tui/overlays/model-config-fields";
-import { ModelOverridesPanel, type HubModelConfigEntry } from "@oh-my-pi/pi-tui/overlays/model-overrides";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { ModelConfigFields } from "../src/modes/view-model/overlays/model-config-fields";
+import { ModelOverridesPanel } from "../src/ui/overlays/pickers/model-overrides-panel";
+import type { HubModelConfigEntry } from "../src/modes/view-model/overlays/model-overrides";
 
 const dirs: string[] = [];
-beforeAll(async () => {
-	setThemeInstance((await getThemeByName("dark"))!);
-});
 afterEach(async () => {
 	for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
@@ -53,17 +50,24 @@ function originalConfig() {
 }
 
 function view(panel: ModelOverridesPanel): string {
-	return stripVTControlCharacters(panel.render(160, 60).join("\n"));
+	return panel.list.rows.map(row => [row.label, row.description].join(" ")).join("\n");
+}
+function input(panel: ModelOverridesPanel, text: string): void {
+	for (const raw of text) {
+		const key = decodeKey(raw, { kitty: true, backspaceIsCtrl: false });
+		if (!key) throw new Error(`Undecodable input: ${JSON.stringify(raw)}`);
+		panel.key(key, 60);
+	}
 }
 function type(panel: ModelOverridesPanel, value: string): void {
-	panel.handleInput("\x15");
-	panel.handleInput(value);
-	panel.handleInput("\r");
+	input(panel, "\x15");
+	input(panel, value);
+	input(panel, "\r");
 }
 function field(editor: ModelConfigFields, key: string, value: string): void {
 	editor.activate(`field:${key}`);
 	expect(editor.input).toBeDefined();
-	editor.input!.input.setValue(value);
+	editor.input!.input = { text: value, cursor: value.length };
 	editor.acceptInput();
 }
 
@@ -110,7 +114,7 @@ describe("model override configuration UI", () => {
 		const { panel } = panelFor(editor);
 		expect(view(panel)).toContain("local/existing");
 		expect(view(panel)).toContain("local/custom");
-		panel.handleInput("\r");
+		input(panel, "\r");
 		expect(view(panel)).toContain("future");
 		expect(view(panel)).toContain("read-only");
 		expect(view(panel)).toContain("Before");
@@ -119,10 +123,10 @@ describe("model override configuration UI", () => {
 	test("edits through the panel and retains unknown root, provider, model, compat and morphed thinking fields", async () => {
 		const editor = await setup(originalConfig());
 		const { panel, settled } = panelFor(editor);
-		panel.handleInput("\r"); // existing override, selected name field
-		panel.handleInput("\r");
+		input(panel, "\r"); // existing override, selected name field
+		input(panel, "\r");
 		type(panel, "After");
-		panel.handleInput("s");
+		input(panel, "s");
 		await settled();
 		const saved = Bun.YAML.parse(await Bun.file(editor.file.path()).text());
 		const expected = originalConfig();
@@ -133,22 +137,22 @@ describe("model override configuration UI", () => {
 	test("adds and deletes an override from an initially absent file through the panel", async () => {
 		const editor = await setup();
 		const { panel, settled } = panelFor(editor);
-		panel.handleInput("\r"); // new override
-		panel.handleInput("\r");
+		input(panel, "\r"); // new override
+		input(panel, "\r");
 		type(panel, "local");
-		panel.handleInput("j");
-		panel.handleInput("\r");
+		input(panel, "j");
+		input(panel, "\r");
 		type(panel, "new");
-		panel.handleInput("s");
+		input(panel, "s");
 		await settled();
 		expect(editor.list()).toEqual([{ provider: "local", id: "new", kind: "override", fields: {} }]);
-		panel.handleInput("g");
-		panel.handleInput("g");
-		panel.handleInput("x");
+		input(panel, "g");
+		input(panel, "g");
+		input(panel, "x");
 		expect(view(panel)).toContain("Keep entry");
-		panel.handleInput("j");
-		panel.handleInput("\r");
-		panel.handleInput("\r");
+		input(panel, "j");
+		input(panel, "\r");
+		input(panel, "\r");
 		await settled();
 		expect(editor.list()).toEqual([]);
 		expect(Bun.YAML.parse(await Bun.file(editor.file.path()).text())).toEqual({ providers: {} });
@@ -157,29 +161,29 @@ describe("model override configuration UI", () => {
 	test("adds a custom model and edits its native ID through the panel", async () => {
 		const editor = await setup(originalConfig());
 		const { panel, settled } = panelFor(editor);
-		panel.handleInput("G");
-		panel.handleInput("\r");
-		panel.handleInput("\r");
+		input(panel, "G");
+		input(panel, "\r");
+		input(panel, "\r");
 		type(panel, "local");
-		panel.handleInput("j");
-		panel.handleInput("\r");
+		input(panel, "j");
+		input(panel, "\r");
 		type(panel, "ui-custom");
-		panel.handleInput("s");
+		input(panel, "s");
 		await settled();
 		expect(editor.list().some(entry => entry.kind === "custom" && entry.id === "ui-custom")).toBe(true);
-		panel.handleInput("/");
-		panel.handleInput("ui-custom");
-		panel.handleInput("\x1b"); // Insert → Normal: the filter still owns input
+		input(panel, "/");
+		input(panel, "ui-custom");
+		input(panel, "\x1b"); // Insert → Normal: the filter still owns input
 		expect(panel.editing).toBe(true);
-		panel.handleInput("\x1b"); // restore the empty filter while retaining the selected custom model
+		input(panel, "\x1b"); // restore the empty filter while retaining the selected custom model
 		expect(panel.editing).toBe(false);
-		panel.handleInput("\r");
-		panel.handleInput("g");
-		panel.handleInput("g");
-		panel.handleInput("j");
-		panel.handleInput("\r");
+		input(panel, "\r");
+		input(panel, "g");
+		input(panel, "g");
+		input(panel, "j");
+		input(panel, "\r");
 		type(panel, "ui-renamed");
-		panel.handleInput("s");
+		input(panel, "s");
 		await settled();
 		expect(editor.list().some(entry => entry.id === "ui-custom")).toBe(false);
 		expect(editor.list().some(entry => entry.kind === "custom" && entry.id === "ui-renamed")).toBe(true);
@@ -265,7 +269,7 @@ describe("model override configuration UI", () => {
 		fields.activate("choice:0");
 		fields.activate("field:extraBody");
 		fields.activate("append");
-		fields.input!.input.setValue("customFlag");
+		fields.input!.input = { text: "customFlag", cursor: "customFlag".length };
 		fields.acceptInput();
 		fields.activate("choice:2");
 		fields.activate("choice:0");

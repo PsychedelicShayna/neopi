@@ -102,7 +102,7 @@ test("a marketplace plugin's referenced YAML path honors its TOML sibling", asyn
 			version: "1",
 			path: plugin,
 			scope: "project",
-			origin: "claude",
+			origin: "omp",
 		},
 	]);
 	await Bun.write(

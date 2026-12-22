@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { addAssistantUsage, emptyAgentUsage } from "@oh-my-pi/pi-tui/tools/agent-usage";
+import { addAssistantUsage, emptyAgentUsage } from "../../coding-agent/src/tools/agent-usage";
 
 function usageAfter(duration: number) {
 	const usage = emptyAgentUsage();

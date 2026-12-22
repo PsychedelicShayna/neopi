@@ -4,26 +4,28 @@ import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/m
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
-import { SpawnScreen } from "@oh-my-pi/pi-coding-agent/modes/spawn-screen";
+import { SpawnScreen } from "../src/modes/spawn-screen";
 import type { AgentLauncher, SpawnDraft } from "@oh-my-pi/pi-coding-agent/neopi/agent-launcher";
-import { getKeybindings, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import { HookEditorComponent, type HookEditorOptions } from "@oh-my-pi/pi-tui/overlays/hook-editor";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { afterEach, beforeAll, beforeEach, expect, test, vi } from "bun:test";
 
-const cx: DescribeContext = { cols: 120, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+import { getKeybindings, setKeybindings, KeybindingsManager } from "../src/config/keybindings/keybindings";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
+import { HookEditor } from "../src/ui/overlays/panels/hook-dialogs";
+import type { HookEditorOptions } from "../src/modes/view-model/overlays/hook-editor";
+import { firstOfKind, mountLayer, type LayerTerminal } from "./helpers/layer-terminal";
+import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import { spyOn } from "bun:test";
+import * as launchers from "../src/neopi/agent-launcher";
+import { nativeShell } from "./helpers/native-shell";
+import { SelectorController } from "../src/modes/controllers/selector-controller";
+import type { InteractiveModeContext } from "../src/modes/types";
+const layers: LayerTerminal[] = [];
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("Expected the bundled Sonnet model for the spawn screen fixture.");
 const selector = `${model.provider}/${model.id}`;
 let previousBindings = getKeybindings();
 let previousVim = false;
-
-beforeAll(async () => {
-	await initTheme(false);
-});
 
 beforeEach(() => {
 	previousBindings = getKeybindings();
@@ -33,6 +35,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	for (const layer of layers.splice(0)) layer.dispose();
 	setKeybindings(previousBindings);
 	setMenuSearchVimMode(previousVim);
 });
@@ -70,15 +73,16 @@ function createScreen() {
 		},
 		launch: vi.fn(async () => "Launched"),
 	};
-	const tui = {
-		terminal: { rows: 40, columns: 120 },
-		requestRender: vi.fn(),
-		stop: vi.fn(),
-		start: vi.fn(),
-	} as unknown as TUI;
+
 	const done = vi.fn<(draft: SpawnDraft | undefined) => void>();
 	const externalEditor = vi.fn(async (text: string) => `${text}\nsecond line`);
-	const screen = new SpawnScreen(tui, {
+
+	const modelScreen: SpawnScreen = new SpawnScreen({
+		focus: () => {
+			const root = layer.term.surface.layer()[0]!;
+			layer.term.focus(firstOfKind(root, "editor") ?? firstOfKind(root, "picker"));
+		},
+		vim: () => (getMenuSearchVimMode() ? { startMode: () => "insert" } : undefined),
 		launcher,
 		browserSource: createModelBrowserSource(Settings.isolated()),
 		getAvailableModels: () => [model],
@@ -86,20 +90,28 @@ function createScreen() {
 		externalEditor,
 		done,
 	});
-	return { screen, done, externalEditor };
-}
 
-function rows(screen: SpawnScreen) {
-	const view = screen.describe(cx);
-	if (view.k !== "picker" || !view.p) throw new Error(`Expected picker, received ${view.k}.`);
-	return view.p.items ?? [];
+	const layer: LayerTerminal = mountLayer(() => modelScreen.view(), { fullscreen: true });
+	layers.push(layer);
+	const screen = {
+		...layer,
+		model: modelScreen,
+		picker() {
+			const node = firstOfKind(layer.term.surface.layer()[0]!, "picker");
+			if (!node) throw Error("expected picker");
+			return node;
+		},
+	};
+	return { screen, done, externalEditor, launcher };
 }
-
-function activate(screen: SpawnScreen, item: string): void {
-	screen.handleNativeEvent({ type: "activate", key: "", item });
+type Mounted = ReturnType<typeof createScreen>["screen"];
+function rows(screen: Mounted) {
+	return (screen.picker().props() as TspPickerProps).items ?? [];
 }
-
-function selectType(screen: SpawnScreen, type: string): void {
+function activate(screen: Mounted, item: string) {
+	bubbleEvent([screen.picker()], { type: "activate", key: "", item });
+}
+function selectType(screen: Mounted, type: string): void {
 	activate(screen, "type");
 	activate(screen, type);
 }
@@ -107,11 +119,11 @@ function selectType(screen: SpawnScreen, type: string): void {
 test("picker selection and restoration treat punctuation in preset names literally", () => {
 	const { screen } = createScreen();
 	selectType(screen, "scout@slow");
-	const saved = screen.navigationSnapshot();
+	const saved = screen.model.navigationSnapshot();
 	expect(saved).toMatchObject({ draft: { type: "scout@slow" } });
 	selectType(screen, "task");
-	screen.restoreNavigation(saved);
-	expect(screen.navigationSnapshot()).toMatchObject({ draft: { type: "scout@slow" } });
+	screen.model.restoreNavigation(saved);
+	expect(screen.model.navigationSnapshot()).toMatchObject({ draft: { type: "scout@slow" } });
 });
 
 test("type switching refreshes defaults; task checkbox gates delegation; fixed tools stay checked", () => {
@@ -149,6 +161,7 @@ test("only Launch returns the draft, with a real supported effort and externally
 	const { screen, done, externalEditor } = createScreen();
 	activate(screen, "launch");
 	expect(done).not.toHaveBeenCalled();
+	expect((screen.picker().props() as TspPickerProps).selected).toBe("assignment");
 	expect(Bun.stripANSI(screen.render(120).join("\n"))).toContain("Add an assignment");
 
 	activate(screen, "model");
@@ -179,18 +192,17 @@ test("spawn model sheet shows an invalid regex without a stale Use model action"
 	const { screen } = createScreen();
 	activate(screen, "model");
 	for (const key of "/re:(") screen.handleInput(key);
-	const picker = screen.describe(cx);
-	if (picker.k !== "picker") throw new Error("Expected the model picker");
-	expect(picker.p).toMatchObject({
+	const picker = screen.picker().props() as TspPickerProps;
+	expect(picker).toMatchObject({
 		state: "error",
 		message: expect.stringMatching(/invalid regex/i),
 		order: [],
 		selected: null,
 	});
-	expect(picker.p?.actions?.map(action => action.id)).toEqual(["close"]);
-	screen.handleNativeEvent({ type: "action", key: "", act: "use", mods: [] });
+	expect(picker.actions?.map(action => action.id)).toEqual(["close"]);
+	bubbleEvent([screen.picker()], { type: "action", key: "", act: "use", mods: [] });
 	activate(screen, selector);
-	expect(screen.describe(cx).p).toMatchObject({ state: "error", selected: null });
+	expect(screen.picker().props()).toMatchObject({ state: "error", selected: null });
 });
 
 test("assignment uses Vim when enabled; Escape navigates, app.interrupt cancels the draft", () => {
@@ -200,7 +212,7 @@ test("assignment uses Vim when enabled; Escape navigates, app.interrupt cancels 
 	activate(screen, "assignment");
 	screen.handleInput("remove");
 	screen.handleInput("\x1b");
-	expect(screen.nativeSheet(cx)).toBe(false);
+	expect(firstOfKind(screen.term.surface.layer()[0]!, "editor")?.kind).toBe("editor");
 	screen.handleInput("dd");
 	screen.handleInput("iKeep this");
 	screen.handleInput("\x1b");
@@ -219,12 +231,15 @@ test.each([
 	["\x1b", undefined],
 	["\x03", undefined],
 ] as const)("the assignment-only command handles %j in the shared editor", async (key, expected) => {
-	const tui = { terminal: { rows: 40, columns: 120 }, requestRender: vi.fn() } as unknown as TUI;
-	let editor!: HookEditorComponent;
+	let editor!: LayerTerminal;
 	const mode = {
 		showHookEditor(title: string, prefill: string | undefined, _dialog: unknown, options: HookEditorOptions) {
 			const { promise, resolve } = Promise.withResolvers<string | undefined>();
-			editor = new HookEditorComponent(tui, title, prefill, resolve, () => resolve(undefined), options);
+			editor = mountLayer(
+				() => HookEditor({ title, prefill, options, onSubmit: resolve, onCancel: () => resolve(undefined) }),
+				{ focusKind: "editor" },
+			);
+			layers.push(editor);
 			return promise;
 		},
 	} as unknown as InteractiveMode;
@@ -232,4 +247,76 @@ test.each([
 	editor.handleInput("Inspect the source.");
 	editor.handleInput(key);
 	expect(await result).toBe(expected);
+});
+
+test("Space toggles delegation in order but remains text in a filter", () => {
+	const { screen } = createScreen();
+	selectType(screen, "task");
+	activate(screen, "delegation");
+	screen.press("down", "down", "space", "down", "space");
+	expect(rows(screen).map(r => r.label)).toContain("[1] scout");
+	expect(rows(screen).map(r => r.label)).toContain("[2] scout@slow");
+	screen.handleInput("/scout ");
+	expect((screen.picker().props() as TspPickerProps).query).toBe("scout ");
+	expect(screen.model.navigationSnapshot()).toMatchObject({ draft: { delegation: ["scout", "scout@slow"] } });
+});
+test("Back settles the original spawn and Forward restores its draft for one launch", async () => {
+	await using ui = await nativeShell();
+	const { launcher } = createScreen();
+	const manager = { getSessionId: () => "one", getSessionFile: () => undefined, getCwd: () => "/repo" };
+	const ctx = {
+		shell: ui.shell,
+		settings: Settings.isolated(),
+		sessionManager: manager,
+		session: { modelRegistry: { getAvailable: () => [model] } },
+		composer: { field: null, completing: () => false },
+		dialogVim: () => undefined,
+		showStatus: vi.fn(),
+		showError: vi.fn(),
+	} as unknown as InteractiveModeContext;
+	const ctl = new SelectorController(ctx);
+	const fresh = { ...launcher, launch: vi.fn(async () => "Launched") };
+	using discovery = spyOn(launchers, "createAgentLauncher").mockResolvedValue(fresh);
+	const first = ctl.showSpawn(launcher);
+	const choose = (item: string) => ui.send({ ev: "activate", sf: ui.sf, id: ui.node("picker").id, item });
+	choose("assignment");
+	ui.type("check the log");
+	expect(ctl.navigateMenuHistory(-1)).toBe(true);
+	expect(ui.node("editor").p.text).toBe("check the log");
+	ui.type("\x1b");
+	expect(ctl.navigateMenuHistory(-1)).toBe(true);
+	expect(await first).toBeUndefined();
+	expect(launcher.launch).not.toHaveBeenCalled();
+	expect(ctl.navigateMenuHistory(1)).toBe(true);
+	await Promise.resolve();
+	expect(discovery).toHaveBeenCalledWith(ctx.session);
+	choose("launch");
+	await Promise.resolve();
+	expect(launcher.launch).not.toHaveBeenCalled();
+	expect(fresh.launch).toHaveBeenCalledTimes(1);
+	expect(fresh.launch).toHaveBeenCalledWith(expect.objectContaining({ assignment: "check the log" }));
+});
+
+test("a filtered Launch reveals the missing field, and an invalid filter cannot target stale rows", () => {
+	const { screen, done } = createScreen();
+	screen.handleInput("/re:(");
+	expect(screen.picker().props()).toMatchObject({
+		state: "error",
+		message: expect.stringMatching(/invalid regex/i),
+		items: [],
+		selected: null,
+		actions: [{ id: "close" }],
+	});
+	expect(screen.text()).toMatch(/invalid regex/i);
+	activate(screen, "assignment");
+	expect(screen.model.blocksMenuHistory).toBe(false);
+	screen.press("escape");
+	screen.handleInput("/launch");
+	const confirm = () => bubbleEvent([screen.picker()], { type: "action", key: "picker", act: "confirm", mods: [] });
+	confirm();
+	expect(screen.picker().props()).toMatchObject({ query: "launch", selected: "launch" });
+	confirm();
+	expect(screen.picker().props()).toMatchObject({ query: null, selected: "assignment" });
+	expect(screen.text()).toContain("Add an assignment");
+	expect(done).not.toHaveBeenCalled();
 });

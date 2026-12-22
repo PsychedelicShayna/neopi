@@ -1,9 +1,11 @@
 #!/usr/bin/env bun
 
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import corpusOnlySuites from "./ci-ui-corpus.json" with { type: "json" };
 
 type Mode =
 	| "all"
@@ -164,7 +166,7 @@ const codingAgentRuntimePathPatterns = [
 
 const codingAgentNativeContentMarkers = [
 	"@oh-my-pi/pi-natives",
-	"omp-natives",
+	"pi-natives",
 	"native",
 	"readImageMetadata",
 	"Bun.spawn",
@@ -274,7 +276,7 @@ async function collectTestsUnder(root: string, baseDir: string): Promise<string[
 			files.push(...(await collectTestsUnder(filePath, baseDir)));
 			continue;
 		}
-		if (!entry.isFile() || !entry.name.endsWith(".test.ts")) {
+		if (!entry.isFile() || !TEST_FILE_ARG_RE.test(entry.name)) {
 			continue;
 		}
 		files.push(path.relative(baseDir, filePath).split(path.sep).join("/"));
@@ -347,6 +349,21 @@ async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> 
 			partition[classifyCodingAgentTest(testFile, content)].push(testFile);
 		}
 
+		// Independent discovery: a collector that forgets TSX must not silently shrink every CI shard.
+		const assigned = new Set<string>();
+		for (const bucket of Object.values(partition)) {
+			for (const file of bucket) {
+				if (assigned.has(file)) throw new Error(`Test assigned more than once: ${file}`);
+				assigned.add(file);
+			}
+		}
+		for await (const file of new Bun.Glob("test/**/*.test.{ts,tsx,js,jsx,mts,cts,mjs,cjs}").scan({
+			cwd: codingAgentDir,
+			dot: true,
+		})) {
+			if (!assigned.has(file.split(path.sep).join("/")))
+				throw new Error(`Test missing from the CI partition: ${file}`);
+		}
 		return partition;
 	})();
 	return codingAgentTestPartitionPromise;
@@ -418,6 +435,7 @@ interface SlowTest {
 // What one bun junit report says about timing: seconds per repo-relative test
 // file (its file-level suite) and the slow tests.
 interface JunitReport {
+	registered: Set<string>;
 	fileSeconds: Record<string, number>;
 	slowTests: SlowTest[];
 }
@@ -457,7 +475,7 @@ function parseXmlAttributes(source: string): Record<string, string> {
 // entity-escaped, so they hold no `<`/`>`). Returns null for a truncated report.
 function parseJunitReport(xml: string, cwd: string): JunitReport | null {
 	if (!xml.includes("</testsuites>")) return null;
-	const report: JunitReport = { fileSeconds: {}, slowTests: [] };
+	const report: JunitReport = { registered: new Set(), fileSeconds: {}, slowTests: [] };
 	let depth = 0;
 	for (const [, closing, tag, rawAttributes] of xml.matchAll(JUNIT_TAG_RE)) {
 		if (tag === "testsuites" || (closing && tag === "testcase")) continue;
@@ -468,6 +486,7 @@ function parseJunitReport(xml: string, cwd: string): JunitReport | null {
 		const attributes = parseXmlAttributes(rawAttributes);
 		const seconds = Number(attributes.time);
 		const file = path.posix.join(cwd, attributes.file ?? "");
+		if (tag === "testcase" && attributes.file) report.registered.add(file);
 		if (tag === "testsuite") {
 			depth += 1;
 			if (depth === 1 && attributes.file && Number.isFinite(seconds)) {
@@ -485,6 +504,25 @@ function parseJunitReport(xml: string, cwd: string): JunitReport | null {
 		}
 	}
 	return report;
+}
+
+// Bun omits files with zero registered tests from JUnit (and writes no report for an empty chunk).
+// Only known capture-driven suites may be empty, and only when their local-only inputs are absent.
+function verifyUiRegistration(runs: readonly CommandRun[]): void {
+	const captures: Record<string, readonly string[]> = corpusOnlySuites;
+	const missing: string[] = [];
+	for (const { command, report } of runs) {
+		if (command.cwd !== codingAgentCwd) continue;
+		for (const file of command.command) {
+			if (!TEST_FILE_ARG_RE.test(file) || !(file.startsWith("test/ui/") || file.endsWith(".test.tsx"))) continue;
+			if (report?.registered.has(path.posix.join(codingAgentCwd, file))) continue;
+			const dirs = captures[file];
+			if (dirs && dirs.length && !dirs.some(dir => existsSync(path.join(repoRoot, "packages/tui/test/corpus", dir))))
+				continue;
+			missing.push(file);
+		}
+	}
+	if (missing.length) throw new Error(`UI suites registered no cases: ${missing.join(", ")}`);
 }
 
 // The junit report a finished child left at `junitPath`, or null when it wrote
@@ -620,10 +658,12 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 // environment, GitHub Actions injects `GITHUB_TOKEN`,
 // and a host may carry provider API keys. Any of these make env-sensitive code
 // non-deterministic in tests — e.g. leaked AWS creds make `amazon-bedrock` look
-// authenticated and win the provider startup fallback over `anthropic`. Run the
-// suites in a hermetic environment with all credential / cloud-config variables
-// stripped so resolution depends only on the test's own fixtures.
-const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_"];
+// authenticated and win the provider startup fallback over `anthropic`. A run
+// from a Tern pane inherits `TERN_*`, so code under test would talk to the live
+// Tern daemon (e.g. ask it for a Stencil token mid-test). Run the suites in a
+// hermetic environment with all credential / cloud-config / host-terminal
+// variables stripped so resolution depends only on the test's own fixtures.
+const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_", "TERN_"];
 const SCRUBBED_ENV_NAMES = new Set([
 	"GITHUB_TOKEN",
 	"GH_TOKEN",
@@ -1391,6 +1431,7 @@ if (isDryRun) {
 		} else {
 			await runTestCommandsSequentially(testCommands, junitDir, runs);
 		}
+		verifyUiRegistration(runs);
 	} finally {
 		await recordTimingHistory(runs);
 		await fs.rm(junitDir, { recursive: true, force: true });

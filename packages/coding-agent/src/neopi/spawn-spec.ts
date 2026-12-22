@@ -1,4 +1,4 @@
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseCompactionPointInput } from "../config/compaction-threshold";
 import { parseSelectorSuffix } from "../config/model-selector-suffix";
 

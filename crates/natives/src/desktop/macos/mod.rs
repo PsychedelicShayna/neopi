@@ -19,7 +19,7 @@ mod window_order;
 
 #[cfg(test)]
 pub(super) use ax::application_handle;
-pub(super) use ax::{ax_window_ids, has_open_window, is_standard_window, menus};
+pub(super) use ax::{ax_window_ids, has_open_window, is_standard_window, menus, viewer_subrole};
 pub(super) use capture::{application_windows, has_onscreen_window, window_titles};
 pub(super) use clicks::ClickJournal;
 use image::RgbaImage;
@@ -29,6 +29,10 @@ pub(super) use input::pin_entry_front;
 pub(super) use key_reroute::rerouted_to;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 pub(super) use process::started as process_started;
+
+pub(super) fn process_shows_remote_screen(pid: libc::pid_t) -> bool {
+	process::remote_screen(pid).is_some()
+}
 pub(super) use roster::window_roster;
 pub(super) use session::screen_state;
 pub(super) use skylight::{FrontApp, front_app, front_pid, input_held};
@@ -49,6 +53,7 @@ use super::{
 	control::{self, OperationToken},
 	error::{CoreResult, DesktopError},
 	frame::FrameGeometry,
+	input_settle::InputSettle,
 	keys::KeyName,
 	types::{
 		AxTextSelection, CaptureCaps, DesktopCapabilities, DesktopDisplay, DesktopWindow,
@@ -77,6 +82,14 @@ impl MacosBackend {
 }
 
 impl Backend for MacosBackend {
+	fn gesture_route(
+		&mut self,
+		window: &DesktopWindow,
+	) -> CoreResult<Box<dyn crate::desktop::gesture::Route>> {
+		Self::require_input_permission()?;
+		self.input.gesture_route(window)
+	}
+
 	fn capabilities(&mut self) -> DesktopCapabilities {
 		let capture_permission = capture::capture_permission();
 		let ax_trusted = ax::is_trusted();
@@ -109,7 +122,7 @@ impl Backend for MacosBackend {
 			capture_permission: permission_label(capture_permission),
 			input_permission: permission_label(permission::post_events()),
 			ax_permission: permission_label(ax_trusted),
-			display_count,
+			display_count: Some(display_count),
 			screen_locked: screen.locked,
 			display_asleep: screen.display_asleep,
 		}
@@ -123,14 +136,61 @@ impl Backend for MacosBackend {
 		self.capture.windows()
 	}
 
+	fn canvas_window(&mut self, id: &str) -> CoreResult<DesktopWindow> {
+		capture::canvas_window(id)
+	}
+
+	fn validate_canvas_presentation_window(&mut self, w: &DesktopWindow) -> CoreResult<()> {
+		capture::validate_presented_window(w)
+	}
+
+	fn display_capture_excludes_overlay(&self) -> bool {
+		capture::display_capture_excludes_overlay()
+	}
+
+	fn minimized_root(
+		&mut self,
+		id: &str,
+		retained: Option<&AxHandle>,
+	) -> CoreResult<Option<super::ax::WindowRoot>> {
+		let Ok(wid) = id.parse::<u32>() else {
+			return Ok(None);
+		};
+		let (pid, element) = if let Some(held) = retained {
+			// A retained AX root that no longer attests this ID must not rebind to
+			// a different window just because WindowServer reused its number.
+			let Some(pid) = ax::retained_minimized_owner(held, wid) else {
+				return Ok(None);
+			};
+			(pid, held.clone())
+		} else if let Some(pid) =
+			window_owner(id, skylight::window_owner_pid, || capture::window_owner_pid(wid))
+			&& let Some(element) = ax::minimized_root(pid, wid)?
+		{
+			(pid, element)
+		} else {
+			return Ok(None);
+		};
+		Ok(Some(super::ax::WindowRoot {
+			id: id.to_owned(),
+			app: self.app_name(pid),
+			state: super::ax::RootState::Minimized,
+			element,
+		}))
+	}
+
 	fn window_app(&mut self, id: &str) -> Option<libc::pid_t> {
 		window_owner(id, skylight::window_owner_pid, || {
 			self
 				.capture
 				.window(id)
-				.ok()?
-				.pid
+				.ok()
+				.and_then(|window| window.pid)
 				.and_then(|pid| libc::pid_t::try_from(pid).ok())
+				// The on-screen list omits a minimized window; its exact-ID owner is
+				// the same one `minimized_root` reads, so the user-input watch
+				// covers that read too.
+				.or_else(|| id.parse().ok().and_then(capture::window_owner_pid))
 		})
 	}
 
@@ -174,6 +234,41 @@ impl Backend for MacosBackend {
 		selector: Option<&DisplaySelector>,
 	) -> CoreResult<(RgbaImage, FrameGeometry)> {
 		self.capture.capture(target, selector)
+	}
+
+	fn window_capture_isolated(&self) -> bool {
+		capture::window_capture_isolated()
+	}
+
+	fn validate_isolated_window(
+		&mut self,
+		window: &DesktopWindow,
+		frame: &FrameGeometry,
+	) -> CoreResult<()> {
+		frame.validate_window(Some(window))?;
+		capture::validate_isolated_window(window)
+	}
+
+	fn capture_scoped(
+		&mut self,
+		target: &Target,
+		_caps: &CaptureCaps,
+		_base: Option<&FrameGeometry>,
+		owner: Option<&DesktopWindow>,
+		check: &dyn Fn() -> CoreResult<()>,
+	) -> CoreResult<(RgbaImage, FrameGeometry, super::observation::Acquisition)> {
+		if let Target::Window(id) = target {
+			let verified = owner.filter(|w| &w.id == id).ok_or_else(|| {
+				DesktopError::window_unavailable("missing verified macOS window owner")
+			})?;
+			return capture::sample_window(verified, check);
+		}
+		if let Some(DisplaySelector::Id(id)) = target.display_selector() {
+			return self.capture.sample_display(&id, check);
+		}
+		Err(DesktopError::invalid_target(
+			"scoped capture requires an exact macOS display or window ID",
+		))
 	}
 
 	fn pointer(
@@ -297,8 +392,11 @@ impl Backend for MacosBackend {
 		let mac = ax::mac_handle(element)?;
 		let (entry_front, (target, event, _aimed)) = EntryFront::before(skylight::front_pid, || {
 			ax::require_element_read_as(mac)?;
-			if ax::click_judges_placement(click.mode) {
-				ax::require_shown(mac)?;
+			// A clipped element is scrolled into view once; the ref is then
+			// checked again, and the point, owner, row and menu checks below are
+			// all made at its new place.
+			if ax::scroll_clipped_for_click(mac, click.mode, click.checks_menu_press())? {
+				ax::require_element_read_as(mac)?;
 			}
 			let (target, event) = locate_element_click(self, element, click)?;
 			// The click goes to the element's frame as read just now; no press
@@ -339,7 +437,17 @@ impl Backend for MacosBackend {
 		path: &[String],
 	) -> CoreResult<Vec<super::menus::DesktopMenuItem>> {
 		Self::require_input_permission()?;
-		menus::items(window, path)
+		menus::items(window, path, None)
+	}
+
+	fn menu_tree(
+		&mut self,
+		window: &DesktopWindow,
+		path: &[String],
+		limit: u32,
+	) -> CoreResult<Vec<super::menus::DesktopMenuItem>> {
+		Self::require_input_permission()?;
+		menus::items(window, path, Some(limit as usize))
 	}
 
 	fn menu_select(
@@ -388,6 +496,10 @@ impl Backend for MacosBackend {
 
 	fn ax(&mut self) -> Option<&mut dyn AxBackend> {
 		Some(&mut self.ax)
+	}
+
+	fn settle_input(&mut self, settle: &InputSettle, token: &OperationToken) {
+		ax::settle::settle_input(settle, token);
 	}
 }
 

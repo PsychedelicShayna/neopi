@@ -24,7 +24,7 @@ import type {
 	TerminateCondition,
 	TransitPartName,
 	TransitSpec,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
 import {
 	type BoundedText,
 	collectConfigCandidates,

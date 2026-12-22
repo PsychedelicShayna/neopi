@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { AgentSession } from "../src/session/agent-session";
 import { setAgentDir } from "@oh-my-pi/pi-utils";
 import { Settings, settings } from "../src/config/settings";
-import { LiveSessionController } from "../src/live/controller";
+import { LiveSessionController } from "../src/neolive/controller";
 import { createSharedAudioCapture } from "../src/stt/shared-audio-capture";
 import { XaiSTTController } from "../src/stt/xai-stt-controller";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";

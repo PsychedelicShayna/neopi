@@ -5,7 +5,6 @@
 import type { AssistantMessageEvent } from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
-import { deobfuscateAssistantContent } from "../../secrets/message-transform";
 import {
 	getMessageEntryId,
 	getDurableMessageEntryIdentities,
@@ -26,7 +25,7 @@ import type {
 
 type JournalSnapshotSource = Pick<
 	AgentSession,
-	"sessionManager" | "subscribeMessagePersistenceSettled" | "isSessionTransitioning" | "obfuscator"
+	"sessionManager" | "subscribeMessagePersistenceSettled" | "isSessionTransitioning"
 > & {
 	readonly agent: { readonly state: { readonly streamMessage: AgentMessage | null } };
 };
@@ -163,11 +162,7 @@ export class RpcSessionEventForwarder {
 			this.#assistantMessageId = messageId;
 			this.#openMessageIds.push(messageId);
 		}
-		const obfuscator = session.obfuscator;
-		const content = obfuscator
-			? deobfuscateAssistantContent(obfuscator, streamMessage.content)
-			: streamMessage.content;
-		const message = content === streamMessage.content ? streamMessage : { ...streamMessage, content };
+		const message = streamMessage;
 		this.#emit({ type: "message_start", snapshot: true, ...identity, messageId, message });
 		return manager.getJournalIdentity();
 	}

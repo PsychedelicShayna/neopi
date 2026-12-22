@@ -64,25 +64,25 @@ _STOP_REASON_VALUES: Final[frozenset[str]] = frozenset({"stop", "length", "toolU
 _decode_stop_reason = cast("Decoder[StopReason]", literal(_STOP_REASON_VALUES))
 
 
-Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_effort = cast("Decoder[Effort]", literal(_EFFORT_VALUES))
 
 
-ThinkingEffort: TypeAlias = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-_THINKING_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+ThinkingEffort: TypeAlias = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+_THINKING_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_thinking_effort = cast("Decoder[ThinkingEffort]", literal(_THINKING_EFFORT_VALUES))
 
 
-ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """Thinking selector; `inherit` defers to a higher-level selector."""
-_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_thinking_level = cast("Decoder[ThinkingLevel]", literal(_THINKING_LEVEL_VALUES))
 
 
-ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """User-configured thinking selector, including automatic selection."""
-_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 
@@ -204,6 +204,12 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
 
 
+AdvisorStatus: TypeAlias = Literal["running", "paused", "quota_exhausted", "error", "no_model"]
+"""`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."""
+_ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", "quota_exhausted", "error", "no_model"})
+_decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
+
+
 JobType: TypeAlias = Literal["bash", "task", "eval", "chronicle"]
 _JOB_TYPE_VALUES: Final[frozenset[str]] = frozenset({"bash", "task", "eval", "chronicle"})
 _decode_job_type = cast("Decoder[JobType]", literal(_JOB_TYPE_VALUES))
@@ -225,8 +231,8 @@ _AUTO_COMPACTION_REASON_VALUES: Final[frozenset[str]] = frozenset({"threshold", 
 _decode_auto_compaction_reason = cast("Decoder[AutoCompactionReason]", literal(_AUTO_COMPACTION_REASON_VALUES))
 
 
-AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "snapcompact"]
-_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "snapcompact"})
+AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"]
+_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"})
 _decode_auto_compaction_action = cast("Decoder[AutoCompactionAction]", literal(_AUTO_COMPACTION_ACTION_VALUES))
 
 
@@ -321,6 +327,18 @@ class ImageContent(TypedDict):
     providerFile: NotRequired[JsonObject]
 
 
+class AudioContent(TypedDict):
+    """Inline audio attachment carried in user or tool-result messages."""
+    type: Literal["audio"]
+    data: str
+    """Base64-encoded audio bytes."""
+    mimeType: str
+    format: NotRequired[str]
+    sampleRate: NotRequired[float]
+    durationSeconds: NotRequired[float]
+    sourcePath: NotRequired[str]
+
+
 class ToolCall(TypedDict):
     type: Literal["toolCall"]
     id: str
@@ -366,6 +384,11 @@ class Usage(TypedDict):
     credits: NotRequired[JsonObject]
     speech: NotRequired[JsonObject]
     billedUsd: NotRequired[float]
+    aiu: NotRequired[JsonObject]
+    aiuMissing: NotRequired[bool]
+    """The model reports AI credits and this call's billing frame never arrived."""
+    tokensMissing: NotRequired[bool]
+    """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -427,6 +450,7 @@ class ToolResultMessage(TypedDict):
     attribution: NotRequired[Attribution]
     prunedAt: NotRequired[float]
     useless: NotRequired[bool]
+    noop: NotRequired[bool]
 
 
 class BashExecutionMessage(TypedDict):
@@ -1009,11 +1033,11 @@ class ContextUsage:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
-    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`."""
+    """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1074,6 +1098,22 @@ class UsageLimitWrapUp:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorModel:
+    """The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."""
+    provider: str
+    id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorInfo:
+    """One configured advisor: its name, runtime status, and resolved model."""
+    name: str
+    status: AdvisorStatus
+    model: AdvisorModel | None = None
+    """The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     chat_mode: ChatModeSetting
     chronicler: ChroniclerHealth
@@ -1083,11 +1123,17 @@ class SessionState:
     plan_mode: PlanModeInfo | None = None
     model: ModelInfo | None = None
     thinking_level: ThinkingLevel | None = None
+    configured_thinking_level: ConfiguredThinkingLevel | None = None
+    """The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`."""
+    thinking_levels: tuple[ConfiguredThinkingLevel, ...] | None = None
+    """Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts."""
     is_streaming: bool = False
     is_compacting: bool = False
     steering_mode: QueueMode = "one-at-a-time"
     follow_up_mode: QueueMode = "one-at-a-time"
     interrupt_mode: InterruptMode = "immediate"
+    continue_shortcuts: tuple[str, ...] | None = None
+    """Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`."""
     session_file: str | None = None
     session_name: str | None = None
     approval_mode: ApprovalMode | None = None
@@ -1095,6 +1141,16 @@ class SessionState:
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
+    plan_mode_enabled: bool = False
+    """Plan mode is on; `/plan on` and `/plan off` switch it."""
+    fast_mode_supported: bool | None = None
+    """Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
+    extended_context_enabled: bool = False
+    """Larger context windows are on (`/extended-context`)."""
+    computer_active: bool = False
+    """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -1105,6 +1161,10 @@ class SessionState:
     """Where the active model's `/slow` lives; absent when unsupported."""
     usage_limit: UsageLimitState | None = None
     """Usage-limit stage of the active model's account; absent outside wrap-up and low priority."""
+    advisor_enabled: bool = False
+    """The advisor setting is on for this session, even when no advisor model resolved."""
+    advisors: tuple[AdvisorInfo, ...] = ()
+    """Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false."""
     tokens_per_second: float | None = None
     message_count: int = 0
     queued_message_count: int = 0
@@ -1129,6 +1189,17 @@ class SessionState:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class PublishedShellJob:
+    id: str
+    token: int
+    label: str
+    observe_only: bool
+    streams: bool
+    pid: int | None = None
+    deadline_at: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BashResult:
     output: str
     cancelled: bool
@@ -1137,8 +1208,12 @@ class BashResult:
     total_bytes: int
     output_lines: int
     output_bytes: int
+    background_jobs: tuple[PublishedShellJob, ...] | None = None
+    """Jobs the command left running, independent of its own exit code."""
     exit_code: int | None = None
     timed_out: bool | None = None
+    output_incomplete: bool | None = None
+    """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -1156,6 +1231,12 @@ class BashResult:
     artifact_error: JsonObject | None = None
     minimized: JsonObject | None = None
     working_dir: str | None = None
+    moved_cwd: bool | None = None
+    """The command ended in another directory than it started in; the next command starts in its own cwd."""
+    errexit: bool | None = None
+    """The command ended with `set -e` on; the next command starts with it off."""
+    exited: bool | None = None
+    """The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too."""
     images: tuple[ImageContent, ...] | None = None
     trace: JsonObject | None = None
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
@@ -1192,6 +1273,45 @@ class CompactionResult:
     details: JsonValue | None = None
     preserve_data: JsonObject | None = None
     provider_replay_through_entry_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerRole:
+    """A role a model holds, as picker rows chip it."""
+    role: str
+    label: str
+    """The role's display tag."""
+    auto: bool | None = None
+    """Auto-selected: the role has no configured model."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerRow:
+    """One row of omp's session model picker."""
+    provider: str
+    id: str
+    name: str
+    role: str | None = None
+    """The quick role this row applies (`@` search); pass it to `set_model`."""
+    roles: tuple[ModelPickerRole, ...] | None = None
+    """Visible roles the model holds, built-in order first."""
+    thinking: tuple[ConfiguredThinkingLevel, ...] | None = None
+    """Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick."""
+    thinking_level: ConfiguredThinkingLevel | None = None
+    """Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry."""
+    over_context: bool | None = None
+    """The session's context exceeds the model's window."""
+    current: bool | None = None
+    """The session runs this row: its model, or under `@` its active quick role."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPickerResult:
+    rows: tuple[ModelPickerRow, ...]
+    recent: int
+    """Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split."""
+    total: int
+    """Matching rows before `limit`."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1238,7 +1358,9 @@ class PromoteQueuedMessageResult:
 class RestoredQueuedMessage:
     """Queued user content withdrawn from the queue, as the editor would restore it."""
     text: str
+    rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
+    audios: tuple[AudioContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1282,6 +1404,14 @@ class SessionCredits:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SessionAiu:
+    nano: float
+    """Reported charge in nano-AIU (1e9 = 1 AI credit)."""
+    unknown_calls: int
+    """Calls whose billing frame never arrived; positive makes `nano` a lower bound."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionStats:
     session_id: str
     user_messages: int
@@ -1294,6 +1424,10 @@ class SessionStats:
     cost: float
     session_file: str | None = None
     credits: SessionCredits | None = None
+    tokens_missing_calls: int | None = None
+    """Calls whose provider reported no token counts: `tokens` and `cost` undercount them."""
+    aiu: SessionAiu | None = None
+    """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
@@ -1641,6 +1775,22 @@ class LogoutAccount:
     detail: str
     type: Literal["api_key", "oauth"]
     active: bool
+    connection: LogoutAccountConnection | None = None
+    """Present when signing out can also disconnect the account at the provider."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountConnection:
+    disconnect_label: str
+    """Label for the action that disconnects the account at the provider."""
+    manage: LogoutAccountLink | None = None
+    """Provider page where the connection can be managed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LogoutAccountLink:
+    label: str
+    url: str
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2135,6 +2285,20 @@ class AdvisorYieldedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupStartEvent:
+    """The primary loop is parked at a turn boundary until its advisors catch up on review."""
+    type: Literal["advisor_catchup_start"] = "advisor_catchup_start"
+    advisors: tuple[str, ...]
+    """Named advisors being waited on; the default advisor is not listed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupEndEvent:
+    """The wait announced by the matching `advisor_catchup_start` ended."""
+    type: Literal["advisor_catchup_end"] = "advisor_catchup_end"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TtsrTriggeredEvent:
     """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
     type: Literal["ttsr_triggered"] = "ttsr_triggered"
@@ -2194,7 +2358,7 @@ class QueueUpdateEvent:
     steering: tuple[str, ...]
     follow_up: tuple[str, ...]
     live_steered: int = 0
-    """Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them."""
+    """Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2406,6 +2570,8 @@ class BtwRecordEvent:
     """Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."""
     type: Literal["btw_record"] = "btw_record"
     record: BtwHistoryRecord
+    inject: str | None = None
+    """Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2474,6 +2640,14 @@ class SelectUiRequest:
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
 
 
@@ -2521,118 +2695,12 @@ class AskUiRequest:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class FormSpan:
-    text: str
-    style: Literal["code", "strong", "em"] | None = None
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormChoiceOption:
-    value: str
-    label: tuple[FormSpan, ...]
-    checked: bool
-    disabled: bool
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormChoiceField:
-    kind: Literal["choice"] = "choice"
-    name: str
-    multi: bool
-    select: bool
-    other: bool
-    label: tuple[FormSpan, ...]
-    options: tuple[FormChoiceOption, ...]
-    required: bool
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormTextField:
-    kind: Literal["text"] = "text"
-    name: str
-    type: str
-    multiline: bool
-    label: tuple[FormSpan, ...]
-    value: str
-    placeholder: str
-    required: bool
-    rows: float
-    min: float | None = None
-    max: float | None = None
-    pattern: str | None = None
-    min_length: float | None = None
-    max_length: float | None = None
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormTextBlock:
-    kind: Literal["text"] = "text"
-    spans: tuple[FormSpan, ...]
-    heading: bool
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormListBlock:
-    kind: Literal["list"] = "list"
-    items: tuple[tuple[FormSpan, ...], ...]
-    ordered: bool
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormPreBlock:
-    kind: Literal["pre"] = "pre"
-    text: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormTableBlock:
-    kind: Literal["table"] = "table"
-    rows: tuple[tuple[tuple[FormSpan, ...], ...], ...]
-    header_rows: int
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormImageBlock:
-    kind: Literal["image"] = "image"
-    src: str
-    alt: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormSvgBlock:
-    kind: Literal["svg"] = "svg"
-    markup: str
-    alt: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormFieldBlock:
-    kind: Literal["field"] = "field"
-    field: FormField
-    options_end: int | None = None
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormSection:
-    title: tuple[FormSpan, ...]
-    blocks: tuple[FormBlock, ...]
-    fieldset: bool
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class FormHiddenInput:
-    name: str
-    value: str
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
 class FormUiRequest:
-    """One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it."""
+    """The HTML `<form>` of one `ui.formDialog` call."""
     type: Literal["extension_ui_request"] = "extension_ui_request"
     id: str
     method: Literal["form"] = "form"
-    sections: tuple[FormSection, ...]
-    hidden: tuple[FormHiddenInput, ...]
+    html: str
     timeout: int | None = None
     accept_images: bool | None = None
 
@@ -2723,6 +2791,14 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
     message: str | None = None
     login_id: str | None = None
@@ -2731,8 +2807,7 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     prefill: str | None = None
     prompt_style: bool | None = None
     questions: tuple[AskQuestion, ...] | None = None
-    sections: tuple[FormSection, ...] | None = None
-    hidden: tuple[FormHiddenInput, ...] | None = None
+    html: str | None = None
     accept_images: bool | None = None
     target_id: str | None = None
     notify_type: NotifyType | None = None
@@ -2795,6 +2870,16 @@ class FollowUpResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AbortAndPromptResult:
     user_entry_id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AbortAndDeliverQueueResult:
+    aborted: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ClearContextResult:
+    dropped_count: float
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2868,8 +2953,14 @@ class SetSubagentModelResult:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
-    voice: str
     sdp_answer: str
+    voice: str | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class NeoliveConnectResult:
+    sdp_answer: str
+    voice: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2881,9 +2972,10 @@ class GetSessionLeaseResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutResult:
     remaining_source: str | None = None
+    sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -2913,14 +3005,8 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 MixtureAnswer: TypeAlias = MixtureChoiceAnswer | MixtureNoulAnswer | MixtureScoreAnswer
 
 
-RpcAgentEvent: TypeAlias = JournalStateEvent | JournalEntryEvent | MessagePersistedEvent | AdvisorMessageEvent | RunOwnersJoinedEvent | RunOwnersSkippedEvent | ChatModeChangedEvent | ApprovalModeChangedEvent | MixtureHopEndEvent | MixtureDecisionEvent | MixtureLimitEvent | MixtureCheckpointEvent | MixtureRunEndEvent | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelsConfigurationChangedEvent | ThemesConfigurationChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = JournalStateEvent | JournalEntryEvent | MessagePersistedEvent | AdvisorMessageEvent | RunOwnersJoinedEvent | RunOwnersSkippedEvent | ChatModeChangedEvent | ApprovalModeChangedEvent | MixtureHopEndEvent | MixtureDecisionEvent | MixtureLimitEvent | MixtureCheckpointEvent | MixtureRunEndEvent | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelsConfigurationChangedEvent | ThemesConfigurationChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
-
-
-FormField: TypeAlias = FormChoiceField | FormTextField
-
-
-FormBlock: TypeAlias = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormFieldBlock
 
 
 RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | JobLifecycleEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
@@ -2945,6 +3031,10 @@ parse_redacted_thinking_content = cast("Decoder[RedactedThinkingContent]", open_
 
 parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozenset({"image"})))
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
+"""Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -3079,7 +3169,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -3642,6 +3732,23 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     )
 
 
+def parse_advisor_model(value: object, path: str = "AdvisorModel") -> AdvisorModel:
+    payload = expect_object(value, path)
+    return AdvisorModel(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+    )
+
+
+def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
+    payload = expect_object(value, path)
+    return AdvisorInfo(
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_advisor_status, path),
+        model=optional(payload, "model", parse_advisor_model, path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -3653,11 +3760,14 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         plan_mode=optional(payload, "planMode", parse_plan_mode_info, path),
         model=optional(payload, "model", parse_model_info, path),
         thinking_level=optional(payload, "thinkingLevel", _decode_thinking_level, path),
+        configured_thinking_level=optional(payload, "configuredThinkingLevel", _decode_configured_thinking_level, path),
+        thinking_levels=optional(payload, "thinkingLevels", array(_decode_configured_thinking_level), path),
         is_streaming=defaulted(payload, "isStreaming", decode_bool, path, False),
         is_compacting=defaulted(payload, "isCompacting", decode_bool, path, False),
         steering_mode=defaulted(payload, "steeringMode", _decode_queue_mode, path, "one-at-a-time"),
         follow_up_mode=defaulted(payload, "followUpMode", _decode_queue_mode, path, "one-at-a-time"),
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
+        continue_shortcuts=optional(payload, "continueShortcuts", array(decode_str), path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         session_name=optional(payload, "sessionName", decode_str, path),
         approval_mode=optional(payload, "approvalMode", _decode_approval_mode, path),
@@ -3665,11 +3775,18 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
+        plan_mode_enabled=defaulted(payload, "planModeEnabled", decode_bool, path, False),
+        fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
+        extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
+        computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         dictation_enabled=defaulted(payload, "dictationEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        advisor_enabled=defaulted(payload, "advisorEnabled", decode_bool, path, False),
+        advisors=defaulted(payload, "advisors", array(parse_advisor_info), path, ()),
         tokens_per_second=defaulted(payload, "tokensPerSecond", nullable(decode_float), path, None),
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
@@ -3687,6 +3804,19 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
     )
 
 
+def parse_published_shell_job(value: object, path: str = "PublishedShellJob") -> PublishedShellJob:
+    payload = expect_object(value, path)
+    return PublishedShellJob(
+        id=required(payload, "id", decode_str, path),
+        token=required(payload, "token", decode_int, path),
+        label=required(payload, "label", decode_str, path),
+        observe_only=required(payload, "observeOnly", decode_bool, path),
+        streams=required(payload, "streams", decode_bool, path),
+        pid=optional(payload, "pid", decode_int, path),
+        deadline_at=optional(payload, "deadlineAt", decode_float, path),
+    )
+
+
 def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
     payload = expect_object(value, path)
     return BashResult(
@@ -3697,8 +3827,10 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         total_bytes=required(payload, "totalBytes", decode_int, path),
         output_lines=required(payload, "outputLines", decode_int, path),
         output_bytes=required(payload, "outputBytes", decode_int, path),
+        background_jobs=optional(payload, "backgroundJobs", array(parse_published_shell_job), path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
+        output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),
@@ -3710,6 +3842,9 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         artifact_error=optional(payload, "artifactError", decode_json_object, path),
         minimized=optional(payload, "minimized", decode_json_object, path),
         working_dir=optional(payload, "workingDir", decode_str, path),
+        moved_cwd=optional(payload, "movedCwd", decode_bool, path),
+        errexit=optional(payload, "errexit", decode_bool, path),
+        exited=optional(payload, "exited", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
         fork=optional(payload, "fork", parse_shell_fork_outcome, path),
@@ -3750,6 +3885,39 @@ def parse_compaction_result(value: object, path: str = "CompactionResult") -> Co
         details=optional(payload, "details", decode_json, path),
         preserve_data=optional(payload, "preserveData", decode_json_object, path),
         provider_replay_through_entry_id=optional(payload, "providerReplayThroughEntryId", decode_str, path),
+    )
+
+
+def parse_model_picker_role(value: object, path: str = "ModelPickerRole") -> ModelPickerRole:
+    payload = expect_object(value, path)
+    return ModelPickerRole(
+        role=required(payload, "role", decode_str, path),
+        label=required(payload, "label", decode_str, path),
+        auto=optional(payload, "auto", decode_bool, path),
+    )
+
+
+def parse_model_picker_row(value: object, path: str = "ModelPickerRow") -> ModelPickerRow:
+    payload = expect_object(value, path)
+    return ModelPickerRow(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+        name=required(payload, "name", decode_str, path),
+        role=optional(payload, "role", decode_str, path),
+        roles=optional(payload, "roles", array(parse_model_picker_role), path),
+        thinking=optional(payload, "thinking", array(_decode_configured_thinking_level), path),
+        thinking_level=optional(payload, "thinkingLevel", _decode_configured_thinking_level, path),
+        over_context=optional(payload, "overContext", decode_bool, path),
+        current=optional(payload, "current", decode_bool, path),
+    )
+
+
+def parse_model_picker_result(value: object, path: str = "ModelPickerResult") -> ModelPickerResult:
+    payload = expect_object(value, path)
+    return ModelPickerResult(
+        rows=required(payload, "rows", array(parse_model_picker_row), path),
+        recent=required(payload, "recent", decode_int, path),
+        total=required(payload, "total", decode_int, path),
     )
 
 
@@ -3806,7 +3974,9 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
     payload = expect_object(value, path)
     return RestoredQueuedMessage(
         text=required(payload, "text", decode_str, path),
+        rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
     )
 
 
@@ -3857,6 +4027,14 @@ def parse_session_credits(value: object, path: str = "SessionCredits") -> Sessio
     )
 
 
+def parse_session_aiu(value: object, path: str = "SessionAiu") -> SessionAiu:
+    payload = expect_object(value, path)
+    return SessionAiu(
+        nano=required(payload, "nano", decode_float, path),
+        unknown_calls=required(payload, "unknownCalls", decode_int, path),
+    )
+
+
 def parse_session_stats(value: object, path: str = "SessionStats") -> SessionStats:
     payload = expect_object(value, path)
     return SessionStats(
@@ -3871,6 +4049,8 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         cost=required(payload, "cost", decode_float, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        tokens_missing_calls=optional(payload, "tokensMissingCalls", decode_int, path),
+        aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
@@ -4229,6 +4409,23 @@ def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAc
         detail=required(payload, "detail", decode_str, path),
         type=required(payload, "type", cast('Decoder[Literal["api_key", "oauth"]]', literal(frozenset({"api_key", "oauth"}))), path),
         active=required(payload, "active", decode_bool, path),
+        connection=optional(payload, "connection", parse_logout_account_connection, path),
+    )
+
+
+def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
+    payload = expect_object(value, path)
+    return LogoutAccountConnection(
+        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
+        manage=optional(payload, "manage", parse_logout_account_link, path),
+    )
+
+
+def parse_logout_account_link(value: object, path: str = "LogoutAccountLink") -> LogoutAccountLink:
+    payload = expect_object(value, path)
+    return LogoutAccountLink(
+        label=required(payload, "label", decode_str, path),
+        url=required(payload, "url", decode_str, path),
     )
 
 
@@ -4805,6 +5002,21 @@ def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent"
     )
 
 
+def parse_advisor_catchup_start_event(value: object, path: str = "AdvisorCatchupStartEvent") -> AdvisorCatchupStartEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_start"]]', literal(frozenset({"advisor_catchup_start"}))), path)
+    return AdvisorCatchupStartEvent(
+        advisors=required(payload, "advisors", array(decode_str), path),
+    )
+
+
+def parse_advisor_catchup_end_event(value: object, path: str = "AdvisorCatchupEndEvent") -> AdvisorCatchupEndEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_end"]]', literal(frozenset({"advisor_catchup_end"}))), path)
+    return AdvisorCatchupEndEvent(
+    )
+
+
 def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") -> TtsrTriggeredEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["ttsr_triggered"]]', literal(frozenset({"ttsr_triggered"}))), path)
@@ -5105,6 +5317,7 @@ def parse_btw_record_event(value: object, path: str = "BtwRecordEvent") -> BtwRe
     required(payload, "type", cast('Decoder[Literal["btw_record"]]', literal(frozenset({"btw_record"}))), path)
     return BtwRecordEvent(
         record=required(payload, "record", parse_btw_history_record, path),
+        inject=optional(payload, "inject", decode_str, path),
     )
 
 
@@ -5177,6 +5390,10 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -5231,145 +5448,13 @@ def parse_ask_ui_request(value: object, path: str = "AskUiRequest") -> AskUiRequ
     )
 
 
-def parse_form_span(value: object, path: str = "FormSpan") -> FormSpan:
-    payload = expect_object(value, path)
-    return FormSpan(
-        text=required(payload, "text", decode_str, path),
-        style=optional(payload, "style", cast('Decoder[Literal["code", "strong", "em"]]', literal(frozenset({"code", "strong", "em"}))), path),
-    )
-
-
-def parse_form_choice_option(value: object, path: str = "FormChoiceOption") -> FormChoiceOption:
-    payload = expect_object(value, path)
-    return FormChoiceOption(
-        value=required(payload, "value", decode_str, path),
-        label=required(payload, "label", array(parse_form_span), path),
-        checked=required(payload, "checked", decode_bool, path),
-        disabled=required(payload, "disabled", decode_bool, path),
-    )
-
-
-def parse_form_choice_field(value: object, path: str = "FormChoiceField") -> FormChoiceField:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["choice"]]', literal(frozenset({"choice"}))), path)
-    return FormChoiceField(
-        name=required(payload, "name", decode_str, path),
-        multi=required(payload, "multi", decode_bool, path),
-        select=required(payload, "select", decode_bool, path),
-        other=required(payload, "other", decode_bool, path),
-        label=required(payload, "label", array(parse_form_span), path),
-        options=required(payload, "options", array(parse_form_choice_option), path),
-        required=required(payload, "required", decode_bool, path),
-    )
-
-
-def parse_form_text_field(value: object, path: str = "FormTextField") -> FormTextField:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
-    return FormTextField(
-        name=required(payload, "name", decode_str, path),
-        type=required(payload, "type", decode_str, path),
-        multiline=required(payload, "multiline", decode_bool, path),
-        label=required(payload, "label", array(parse_form_span), path),
-        value=required(payload, "value", decode_str, path),
-        placeholder=required(payload, "placeholder", decode_str, path),
-        required=required(payload, "required", decode_bool, path),
-        rows=required(payload, "rows", decode_float, path),
-        min=optional(payload, "min", decode_float, path),
-        max=optional(payload, "max", decode_float, path),
-        pattern=optional(payload, "pattern", decode_str, path),
-        min_length=optional(payload, "minLength", decode_float, path),
-        max_length=optional(payload, "maxLength", decode_float, path),
-    )
-
-
-def parse_form_text_block(value: object, path: str = "FormTextBlock") -> FormTextBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["text"]]', literal(frozenset({"text"}))), path)
-    return FormTextBlock(
-        spans=required(payload, "spans", array(parse_form_span), path),
-        heading=required(payload, "heading", decode_bool, path),
-    )
-
-
-def parse_form_list_block(value: object, path: str = "FormListBlock") -> FormListBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["list"]]', literal(frozenset({"list"}))), path)
-    return FormListBlock(
-        items=required(payload, "items", array(array(parse_form_span)), path),
-        ordered=required(payload, "ordered", decode_bool, path),
-    )
-
-
-def parse_form_pre_block(value: object, path: str = "FormPreBlock") -> FormPreBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["pre"]]', literal(frozenset({"pre"}))), path)
-    return FormPreBlock(
-        text=required(payload, "text", decode_str, path),
-    )
-
-
-def parse_form_table_block(value: object, path: str = "FormTableBlock") -> FormTableBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["table"]]', literal(frozenset({"table"}))), path)
-    return FormTableBlock(
-        rows=required(payload, "rows", array(array(array(parse_form_span))), path),
-        header_rows=required(payload, "headerRows", decode_int, path),
-    )
-
-
-def parse_form_image_block(value: object, path: str = "FormImageBlock") -> FormImageBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["image"]]', literal(frozenset({"image"}))), path)
-    return FormImageBlock(
-        src=required(payload, "src", decode_str, path),
-        alt=required(payload, "alt", decode_str, path),
-    )
-
-
-def parse_form_svg_block(value: object, path: str = "FormSvgBlock") -> FormSvgBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["svg"]]', literal(frozenset({"svg"}))), path)
-    return FormSvgBlock(
-        markup=required(payload, "markup", decode_str, path),
-        alt=required(payload, "alt", decode_str, path),
-    )
-
-
-def parse_form_field_block(value: object, path: str = "FormFieldBlock") -> FormFieldBlock:
-    payload = expect_object(value, path)
-    required(payload, "kind", cast('Decoder[Literal["field"]]', literal(frozenset({"field"}))), path)
-    return FormFieldBlock(
-        field=required(payload, "field", parse_form_field, path),
-        options_end=optional(payload, "optionsEnd", decode_int, path),
-    )
-
-
-def parse_form_section(value: object, path: str = "FormSection") -> FormSection:
-    payload = expect_object(value, path)
-    return FormSection(
-        title=required(payload, "title", array(parse_form_span), path),
-        blocks=required(payload, "blocks", array(parse_form_block), path),
-        fieldset=required(payload, "fieldset", decode_bool, path),
-    )
-
-
-def parse_form_hidden_input(value: object, path: str = "FormHiddenInput") -> FormHiddenInput:
-    payload = expect_object(value, path)
-    return FormHiddenInput(
-        name=required(payload, "name", decode_str, path),
-        value=required(payload, "value", decode_str, path),
-    )
-
-
 def parse_form_ui_request(value: object, path: str = "FormUiRequest") -> FormUiRequest:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["extension_ui_request"]]', literal(frozenset({"extension_ui_request"}))), path)
     required(payload, "method", cast('Decoder[Literal["form"]]', literal(frozenset({"form"}))), path)
     return FormUiRequest(
         id=required(payload, "id", decode_str, path),
-        sections=required(payload, "sections", array(parse_form_section), path),
-        hidden=required(payload, "hidden", array(parse_form_hidden_input), path),
+        html=required(payload, "html", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         accept_images=optional(payload, "acceptImages", decode_bool, path),
     )
@@ -5468,6 +5553,10 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         login_id=optional(payload, "loginId", decode_str, path),
@@ -5476,8 +5565,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         prefill=optional(payload, "prefill", decode_str, path),
         prompt_style=optional(payload, "promptStyle", decode_bool, path),
         questions=optional(payload, "questions", array(parse_ask_question), path),
-        sections=optional(payload, "sections", array(parse_form_section), path),
-        hidden=optional(payload, "hidden", array(parse_form_hidden_input), path),
+        html=optional(payload, "html", decode_str, path),
         accept_images=optional(payload, "acceptImages", decode_bool, path),
         target_id=optional(payload, "targetId", decode_str, path),
         notify_type=optional(payload, "notifyType", _decode_notify_type, path),
@@ -5551,6 +5639,20 @@ def parse_abort_and_prompt_result(value: object, path: str = "AbortAndPromptResu
     payload = expect_object(value, path)
     return AbortAndPromptResult(
         user_entry_id=required(payload, "userEntryId", decode_str, path),
+    )
+
+
+def parse_abort_and_deliver_queue_result(value: object, path: str = "AbortAndDeliverQueueResult") -> AbortAndDeliverQueueResult:
+    payload = expect_object(value, path)
+    return AbortAndDeliverQueueResult(
+        aborted=required(payload, "aborted", decode_bool, path),
+    )
+
+
+def parse_clear_context_result(value: object, path: str = "ClearContextResult") -> ClearContextResult:
+    payload = expect_object(value, path)
+    return ClearContextResult(
+        dropped_count=required(payload, "droppedCount", decode_float, path),
     )
 
 
@@ -5646,8 +5748,16 @@ def parse_set_subagent_model_result(value: object, path: str = "SetSubagentModel
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
-        voice=required(payload, "voice", decode_str, path),
         sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
+    )
+
+
+def parse_neolive_connect_result(value: object, path: str = "NeoliveConnectResult") -> NeoliveConnectResult:
+    payload = expect_object(value, path)
+    return NeoliveConnectResult(
+        sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
     )
 
 
@@ -5663,6 +5773,7 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     payload = expect_object(value, path)
     return LogoutResult(
         remaining_source=optional(payload, "remainingSource", decode_str, path),
+        sign_out_error=optional(payload, "signOutError", decode_str, path),
     )
 
 
@@ -5688,14 +5799,6 @@ def parse_mixture_answer(value: object, path: str = "MixtureAnswer") -> MixtureA
 
 def parse_rpc_agent_event(value: object, path: str = "RpcAgentEvent") -> RpcAgentEvent:
     return dispatch("type", _RPC_AGENT_EVENT_CASES)(value, path)
-
-
-def parse_form_field(value: object, path: str = "FormField") -> FormField:
-    return cast('Decoder[FormField]', _wire_union((parse_form_choice_field, parse_form_text_field,)))(value, path)
-
-
-def parse_form_block(value: object, path: str = "FormBlock") -> FormBlock:
-    return cast('Decoder[FormBlock]', _wire_union((parse_form_text_block, parse_form_list_block, parse_form_pre_block, parse_form_table_block, parse_form_image_block, parse_form_svg_block, parse_form_field_block,)))(value, path)
 
 
 def parse_notification(value: object, path: str = "notification") -> RpcNotification:
@@ -5768,6 +5871,8 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
+        "advisor_catchup_start": parse_advisor_catchup_start_event,
+        "advisor_catchup_end": parse_advisor_catchup_end_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
@@ -5843,6 +5948,8 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
+        "advisor_catchup_start": parse_rpc_agent_event,
+        "advisor_catchup_end": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
@@ -5904,17 +6011,37 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_abort_and_restore_queue_result(self._command("abort_and_restore_queue", params), "abort_and_restore_queue")
 
-    def new_session(self, parent_session: str | None = None) -> CancellationResult:
-        """Start a new session."""
+    def abort_and_deliver_queue(self) -> AbortAndDeliverQueueResult:
+        """Abort the current run and continue it with the queued user input (the TUI's empty Enter); `aborted` is false when no run was streaming with queued input."""
+        params: dict[str, object] = {}
+        return parse_abort_and_deliver_queue_result(self._command("abort_and_deliver_queue", params), "abort_and_deliver_queue")
+
+    def resume(self) -> None:
+        """Continue the agent (the TUI's `.`/`c` shortcut), interrupting a running turn first; queued input continues the run in place of the continue directive. Acknowledged once the continuation is under way."""
+        params: dict[str, object] = {}
+        self._command("resume", params)
+
+    def new_session(self, *, parent_session: str | None = None, session_id: str | None = None) -> CancellationResult:
+        """Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays."""
         params: dict[str, object] = {}
         if parent_session is not None:
             params["parentSession"] = parent_session
+        if session_id is not None:
+            params["sessionId"] = session_id
         return parse_cancellation_result(self._command("new_session", params), "new_session")
 
-    def open_session(self, session_dir: str | Path, *, provider: str | None = None, model_id: str | None = None) -> OpenSessionResult:
-        """Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request."""
+    def clear_context(self) -> ClearContextResult:
+        """Clear the conversation in place, as the TUI's `/clear` does: the session id, title, model, settings and transcript file survive. Fails with `session_busy` while a response streams or a foreground bash/eval runs."""
         params: dict[str, object] = {}
-        params["sessionDir"] = str(session_dir)
+        return parse_clear_context_result(self._command("clear_context", params), "clear_context")
+
+    def open_session(self, *, session_dir: str | Path | None = None, session_id: str | None = None, provider: str | None = None, model_id: str | None = None) -> OpenSessionResult:
+        """Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request."""
+        params: dict[str, object] = {}
+        if session_dir is not None:
+            params["sessionDir"] = str(session_dir)
+        if session_id is not None:
+            params["sessionId"] = session_id
         if provider is not None:
             params["provider"] = provider
         if model_id is not None:
@@ -6303,19 +6430,23 @@ class WireClient:
             params["modelId"] = model_id
         return parse_set_subagent_model_result(self._command("set_subagent_model", params), "set_subagent_model")
 
-    def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
-        """Start a live voice session bound to this session; returns the voice in use."""
+    def live_start(self, *, engine: Literal["live", "neolive"] | None = None, voice: str | None = None, instructions: str | None = None) -> str:
+        """Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used."""
         params: dict[str, object] = {}
+        if engine is not None:
+            params["engine"] = engine
         if voice is not None:
             params["voice"] = voice
         if instructions is not None:
             params["instructions"] = instructions
         return required(expect_object(self._command("live_start", params), "live_start"), "voice", decode_str, "live_start")
 
-    def live_connect(self, sdp_offer: str, *, voice: str | None = None, instructions: str | None = None) -> LiveConnectResult:
+    def live_connect(self, sdp_offer: str, *, engine: Literal["live", "neolive"] | None = None, voice: str | None = None, instructions: str | None = None) -> LiveConnectResult:
         """Start a live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer."""
         params: dict[str, object] = {}
         params["sdpOffer"] = sdp_offer
+        if engine is not None:
+            params["engine"] = engine
         if voice is not None:
             params["voice"] = voice
         if instructions is not None:
@@ -6334,6 +6465,33 @@ class WireClient:
             params["muted"] = muted
         return required(expect_object(self._command("live_mute", params), "live_mute"), "muted", decode_bool, "live_mute")
 
+    def neolive_start(self, voice: str | None = None) -> str:
+        """Start a live voice session on NeoPi's engine; returns the voice requested, absent when the account's selected voice is used."""
+        params: dict[str, object] = {}
+        if voice is not None:
+            params["voice"] = voice
+        return required(expect_object(self._command("neolive_start", params), "neolive_start"), "voice", decode_str, "neolive_start")
+
+    def neolive_connect(self, sdp_offer: str, *, voice: str | None = None) -> NeoliveConnectResult:
+        """Start a NeoPi live voice session whose audio runs on a caller-owned WebRTC peer: send its SDP offer, apply the returned answer."""
+        params: dict[str, object] = {}
+        params["sdpOffer"] = sdp_offer
+        if voice is not None:
+            params["voice"] = voice
+        return parse_neolive_connect_result(self._command("neolive_connect", params), "neolive_connect")
+
+    def neolive_stop(self) -> None:
+        """Stop the NeoPi live voice session, if any; a call on the other engine keeps running."""
+        params: dict[str, object] = {}
+        self._command("neolive_stop", params)
+
+    def neolive_mute(self, muted: bool | None = None) -> bool:
+        """Set the NeoPi live voice session's microphone mute, or toggle it when `muted` is omitted; returns the new state."""
+        params: dict[str, object] = {}
+        if muted is not None:
+            params["muted"] = muted
+        return required(expect_object(self._command("neolive_mute", params), "neolive_mute"), "muted", decode_bool, "neolive_mute")
+
     def dictation_start(self, capture_id: str) -> None:
         """Start draft-only speech-to-text; resolves once the microphone is recording."""
         params: dict[str, object] = {}
@@ -6345,11 +6503,15 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("dictation_stop", params, timeout=600), "dictation_stop"), "text", decode_str, "dictation_stop")
 
-    def set_model(self, provider: str, model_id: str) -> ModelInfo:
+    def set_model(self, provider: str, model_id: str, *, thinking_level: ConfiguredThinkingLevel | None = None, role: str | None = None) -> ModelInfo:
         """Select a model by provider and id."""
         params: dict[str, object] = {}
         params["provider"] = provider
         params["modelId"] = model_id
+        if thinking_level is not None:
+            params["thinkingLevel"] = thinking_level
+        if role is not None:
+            params["role"] = role
         return parse_model_info(self._command("set_model", params), "set_model")
 
     def cycle_model(self) -> ModelCycleResult | None:
@@ -6363,7 +6525,16 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_models", params), "get_available_models"), "models", array(parse_model_info), "get_available_models")
 
-    def set_thinking_level(self, level: ThinkingLevel) -> None:
+    def get_model_picker(self, *, query: str | None = None, limit: int | None = None) -> ModelPickerResult:
+        """Model picker rows ordered and ranked as omp's session model picker shows them; a query starting with `@` lists quick roles."""
+        params: dict[str, object] = {}
+        if query is not None:
+            params["query"] = query
+        if limit is not None:
+            params["limit"] = limit
+        return parse_model_picker_result(self._command("get_model_picker", params), "get_model_picker")
+
+    def set_thinking_level(self, level: ConfiguredThinkingLevel) -> None:
         """Set the thinking level."""
         params: dict[str, object] = {}
         params["level"] = level
@@ -6459,10 +6630,13 @@ class WireClient:
             params["outputPath"] = str(output_path)
         return Path(required(expect_object(self._command("export_html", params), "export_html"), "path", decode_str, "export_html"))
 
-    def switch_session(self, session_path: str | Path, *, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
-        """Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
+    def switch_session(self, *, session_path: str | Path | None = None, session_id: str | None = None, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
+        """Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
         params: dict[str, object] = {}
-        params["sessionPath"] = str(session_path)
+        if session_path is not None:
+            params["sessionPath"] = str(session_path)
+        if session_id is not None:
+            params["sessionId"] = session_id
         if provider is not None:
             params["provider"] = provider
         if model_id is not None:
@@ -6511,11 +6685,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 
@@ -6557,7 +6733,7 @@ class WireClient:
         self._command("activate_account", params)
 
     def logout(self, provider_id: str, credential_id: int) -> LogoutResult:
-        """Remove one stored credential; fails when it is no longer stored. `remainingSource` names auth that still applies."""
+        """Remove one stored credential, revoking it at the provider when one supports it; fails when it is no longer stored. `remainingSource` names auth that still applies; `signOutError` says why the provider's sign-out failed (the credential is removed regardless)."""
         params: dict[str, object] = {}
         params["providerId"] = provider_id
         params["credentialId"] = credential_id
@@ -6579,12 +6755,14 @@ class WireClient:
         params["accepted"] = accepted
         self._command("predict_word_feedback", params)
 
-    def btw(self, question: str, *, record_id: str | None = None) -> BtwHistoryRecord:
+    def btw(self, question: str, *, record_id: str | None = None, inject: bool | None = None) -> BtwHistoryRecord:
         """Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running."""
         params: dict[str, object] = {}
         params["question"] = question
         if record_id is not None:
             params["recordId"] = record_id
+        if inject is not None:
+            params["inject"] = inject
         return required(expect_object(self._command("btw", params), "btw"), "record", parse_btw_history_record, "btw")
 
     def btw_cancel(self, record_id: str | None = None) -> bool:
@@ -6851,6 +7029,14 @@ class WireClient:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
 
+    def on_advisor_catchup_start(self, listener: Callable[[AdvisorCatchupStartEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_start`: The primary loop is parked at a turn boundary until its advisors catch up on review."""
+        return self._listen("advisor_catchup_start", listener)
+
+    def on_advisor_catchup_end(self, listener: Callable[[AdvisorCatchupEndEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_end`: The wait announced by the matching `advisor_catchup_start` ended."""
+        return self._listen("advisor_catchup_end", listener)
+
     def on_ttsr_triggered(self, listener: Callable[[TtsrTriggeredEvent], None]) -> Callable[[], None]:
         """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
         return self._listen("ttsr_triggered", listener)
@@ -6885,10 +7071,16 @@ class WireClient:
 
 
 __all__ = [
+    "AbortAndDeliverQueueResult",
     "AbortAndPromptResult",
     "AbortAndRestoreQueueResult",
+    "AdvisorCatchupEndEvent",
+    "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
+    "AdvisorInfo",
     "AdvisorMessageEvent",
+    "AdvisorModel",
+    "AdvisorStatus",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -6919,6 +7111,7 @@ __all__ = [
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
     "Attribution",
+    "AudioContent",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -6949,6 +7142,7 @@ __all__ = [
     "ChatModeSetting",
     "ChatModeState",
     "ChroniclerHealth",
+    "ClearContextResult",
     "CommandCompletion",
     "CommandOutputEvent",
     "CompactionResult",
@@ -6976,21 +7170,6 @@ __all__ = [
     "FileMentionItem",
     "FileMentionMessage",
     "FollowUpResult",
-    "FormBlock",
-    "FormChoiceField",
-    "FormChoiceOption",
-    "FormField",
-    "FormFieldBlock",
-    "FormHiddenInput",
-    "FormImageBlock",
-    "FormListBlock",
-    "FormPreBlock",
-    "FormSection",
-    "FormSpan",
-    "FormSvgBlock",
-    "FormTableBlock",
-    "FormTextBlock",
-    "FormTextField",
     "FormUiRequest",
     "GetModelsConfigurationResult",
     "GetSessionLeaseResult",
@@ -7031,6 +7210,8 @@ __all__ = [
     "LiveTranscriptEvent",
     "LoginProvider",
     "LogoutAccount",
+    "LogoutAccountConnection",
+    "LogoutAccountLink",
     "LogoutResult",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
@@ -7091,6 +7272,9 @@ __all__ = [
     "ModelEffortRuleScopes",
     "ModelEffortSelection",
     "ModelInfo",
+    "ModelPickerResult",
+    "ModelPickerRole",
+    "ModelPickerRow",
     "ModelRoleConfigurationValue",
     "ModelRoleFallbacks",
     "ModelSelectorFacts",
@@ -7100,6 +7284,7 @@ __all__ = [
     "ModelsConfigurationChangedEvent",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
+    "NeoliveConnectResult",
     "NoticeEvent",
     "NotifyType",
     "NotifyUiRequest",
@@ -7113,6 +7298,7 @@ __all__ = [
     "PromptResultEvent",
     "PromptStatus",
     "ProviderUsageReport",
+    "PublishedShellJob",
     "PythonExecutionMessage",
     "QueueMode",
     "QueueUpdateEvent",
@@ -7135,6 +7321,7 @@ __all__ = [
     "RunOwnersSkippedEvent",
     "SelectOptionDetail",
     "SelectUiRequest",
+    "SessionAiu",
     "SessionCredits",
     "SessionEntries",
     "SessionInfoUpdateEvent",
@@ -7216,10 +7403,15 @@ __all__ = [
     "UserContent",
     "UserMessage",
     "WidgetPlacement",
+    "parse_abort_and_deliver_queue_result",
     "parse_abort_and_prompt_result",
     "parse_abort_and_restore_queue_result",
+    "parse_advisor_catchup_end_event",
+    "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_info",
     "parse_advisor_message_event",
+    "parse_advisor_model",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
@@ -7246,6 +7438,7 @@ __all__ = [
     "parse_assistant_tool_call_delta_event",
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
+    "parse_audio_content",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -7268,6 +7461,7 @@ __all__ = [
     "parse_chat_mode_changed_event",
     "parse_chat_mode_state",
     "parse_chronicler_health",
+    "parse_clear_context_result",
     "parse_command_completion",
     "parse_command_output_event",
     "parse_compaction_result",
@@ -7292,21 +7486,6 @@ __all__ = [
     "parse_file_mention_item",
     "parse_file_mention_message",
     "parse_follow_up_result",
-    "parse_form_block",
-    "parse_form_choice_field",
-    "parse_form_choice_option",
-    "parse_form_field",
-    "parse_form_field_block",
-    "parse_form_hidden_input",
-    "parse_form_image_block",
-    "parse_form_list_block",
-    "parse_form_pre_block",
-    "parse_form_section",
-    "parse_form_span",
-    "parse_form_svg_block",
-    "parse_form_table_block",
-    "parse_form_text_block",
-    "parse_form_text_field",
     "parse_form_ui_request",
     "parse_get_models_configuration_result",
     "parse_get_session_lease_result",
@@ -7340,6 +7519,8 @@ __all__ = [
     "parse_live_transcript_event",
     "parse_login_provider",
     "parse_logout_account",
+    "parse_logout_account_connection",
+    "parse_logout_account_link",
     "parse_logout_result",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
@@ -7393,6 +7574,9 @@ __all__ = [
     "parse_model_effort_rule_scopes",
     "parse_model_effort_selection",
     "parse_model_info",
+    "parse_model_picker_result",
+    "parse_model_picker_role",
+    "parse_model_picker_row",
     "parse_model_role_configuration_value",
     "parse_model_role_fallbacks",
     "parse_model_selector_facts",
@@ -7401,6 +7585,7 @@ __all__ = [
     "parse_models_configuration_changed_event",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
+    "parse_neolive_connect_result",
     "parse_notice_event",
     "parse_notification",
     "parse_notify_ui_request",
@@ -7413,6 +7598,7 @@ __all__ = [
     "parse_prompt_error",
     "parse_prompt_result_event",
     "parse_provider_usage_report",
+    "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
     "parse_queued_messages_state",
@@ -7432,6 +7618,7 @@ __all__ = [
     "parse_run_owners_skipped_event",
     "parse_select_option_detail",
     "parse_select_ui_request",
+    "parse_session_aiu",
     "parse_session_credits",
     "parse_session_entries",
     "parse_session_info_update_event",

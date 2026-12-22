@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcDeliveryReceipt, IrcMessage } from "../../src/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../src/irc/bus";
 import { type SessionIrcOrigin, type SessionIrcPayload, SessionIrcTransport } from "../../src/irc/session-transport";

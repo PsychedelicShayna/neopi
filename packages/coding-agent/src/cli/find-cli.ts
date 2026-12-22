@@ -2,7 +2,7 @@
  * Run the semantic `find` tool's cascade from the shell. Same search as the
  * tool, printed as a ranked, colored digest (or JSON).
  */
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
@@ -47,9 +47,7 @@ function printReport(cmd: FindCommandArgs, rel: string, result: CascadeResult, e
 	console.log("");
 	if (coverage === "unavailable") {
 		console.log(
-			`${chalk.red(t("cli.commands.find.unavailable"))} ${chalk.dim(
-				t("cli.commands.find.unavailableDetail", { query: cmd.query, path: rel, requests: stats.requests }),
-			)}`,
+			`${chalk.red("find unavailable")} ${chalk.dim(`for "${cmd.query}" in ${rel}: ${stats.failed} of ${stats.requests} judge requests failed${stats.expired > 0 ? `, ${stats.expired} ran out of time` : ""}, nothing was judged; use grep`)}`,
 		);
 	} else if (hits.length === 0) {
 		console.log(
@@ -86,7 +84,11 @@ function printReport(cmd: FindCommandArgs, rel: string, result: CascadeResult, e
 		}
 	}
 	if (coverage === "partial") {
-		console.log(chalk.yellow(t("cli.commands.find.partial", { failed: stats.failed, requests: stats.requests })));
+		console.log(
+			chalk.yellow(
+				`partial: ${stats.failed} of ${stats.requests} judge requests failed${stats.expired > 0 ? `, ${stats.expired} ran out of time` : ""}`,
+			),
+		);
 	}
 	console.log("");
 	console.log(
@@ -140,18 +142,27 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 	const spotlight = standaloneFindSpotlight(settings);
 	try {
 		const started = performance.now();
-		const raw = await runCascade({
-			root,
-			filesystem,
-			query: cmd.query.trim(),
-			extraKeywords: cmd.keywords,
-			judge,
-			verifyJudge,
-			spotlight,
-			includeHidden: cmd.hidden,
-			threshold: cfgFindHitThreshold.get(settings),
-			onProgress: log,
-		});
+		let raw: CascadeResult;
+		try {
+			raw = await runCascade({
+				root,
+				filesystem,
+				query: cmd.query.trim(),
+				extraKeywords: cmd.keywords,
+				judge,
+				verifyJudge,
+				spotlight,
+				includeHidden: cmd.hidden,
+				threshold: cfgFindHitThreshold.get(settings),
+				onProgress: log,
+			});
+		} catch (error) {
+			// An explicit file that cannot be judged whole is a refusal, not a miss.
+			if (!(error instanceof ToolError)) throw error;
+			console.error(chalk.red(`Error: ${error.message}`));
+			process.exitCode = 1;
+			return;
+		}
 		// Hits print as paths usable from the caller's cwd: relative files or URLs.
 		const result: CascadeResult = {
 			...raw,

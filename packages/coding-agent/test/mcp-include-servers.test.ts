@@ -128,7 +128,7 @@ describe("mcp.includeServers allowlist", () => {
 
 	test("a direct connect (/mcp enable, /mcp add) of an excluded server never spawns it", async () => {
 		const marker = path.join(projectDir, "spawned");
-		const manager = new MCPManager(projectDir, null, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
+		const manager = new MCPManager(projectDir, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		await manager.discoverAndConnect({ includeServers: ["github"] });
 		const result = await manager.connectServers(
 			{ unrelated: { command: "/bin/sh", args: ["-c", `touch '${marker}'`] } },

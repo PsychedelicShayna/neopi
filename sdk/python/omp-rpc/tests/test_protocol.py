@@ -44,9 +44,12 @@ GOAL = {
 }
 
 
+SESSION_FIELDS = {"chatMode": "off", "mode": "default", "chronicler": {"status": "off"}}
+
+
 class ProtocolParsingTests(unittest.TestCase):
     def test_parse_session_state_goal(self) -> None:
-        base = {"sessionId": "s", "goal": None}
+        base = {**SESSION_FIELDS, "sessionId": "s", "goal": None}
         self.assertIsNone(parse_session_state(base).goal)
 
         state = parse_session_state(
@@ -126,6 +129,7 @@ class ProtocolParsingTests(unittest.TestCase):
                 {
                     "type": "cache_warming_end",
                     "phase": "idle",
+                    "method": "replay",
                     "provider": "anthropic",
                     "model": "claude-sonnet-4-5",
                     "outcome": "miss",
@@ -170,6 +174,8 @@ class ProtocolParsingTests(unittest.TestCase):
                 "type": "subagent_event",
                 "payload": {
                     "id": "Worker",
+                    "runToken": "worker-1",
+                    "owned": True,
                     "event": {"type": "message_end", "message": {"role": "martian"}},
                 },
             }
@@ -184,6 +190,8 @@ class ProtocolParsingTests(unittest.TestCase):
                 "type": "subagent_event",
                 "payload": {
                     "id": "Worker",
+                    "runToken": "worker-1",
+                    "owned": True,
                     "event": {"type": "message_end", "message": {"role": "assistant"}},
                 },
             }
@@ -347,7 +355,7 @@ class ProtocolParsingTests(unittest.TestCase):
                 "followUpMode": "all",
                 "interruptMode": "immediate",
                 "sessionFile": "/tmp/test.jsonl",
-                "sessionId": "session-123",
+                **SESSION_FIELDS, "sessionId": "session-123",
                 "sessionName": "Scratchpad",
                 "fastModeEnabled": False,
                 "fastModeActive": True,
@@ -428,7 +436,7 @@ class ProtocolParsingTests(unittest.TestCase):
 
     def test_parse_session_state_validates_usage_limit_variants(self) -> None:
         base = {
-            "sessionId": "session-123",
+            **SESSION_FIELDS, "sessionId": "session-123",
             "steeringMode": "one-at-a-time",
             "followUpMode": "all",
             "interruptMode": "immediate",
@@ -470,7 +478,7 @@ class ProtocolParsingTests(unittest.TestCase):
         ):
             with self.subTest(tokens_per_second=tokens_per_second):
                 payload = {
-                    "sessionId": "session-123",
+                    **SESSION_FIELDS, "sessionId": "session-123",
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "all",
                     "interruptMode": "immediate",
@@ -641,7 +649,7 @@ class ProtocolParsingTests(unittest.TestCase):
     def test_parse_session_state_reads_todo_phases(self) -> None:
         state = parse_session_state(
             {
-                "sessionId": "session-123",
+                **SESSION_FIELDS, "sessionId": "session-123",
                 "steeringMode": "one-at-a-time",
                 "followUpMode": "one-at-a-time",
                 "interruptMode": "immediate",
@@ -680,7 +688,7 @@ class ProtocolParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_session_state(
                 {
-                    "sessionId": "session-123",
+                    **SESSION_FIELDS, "sessionId": "session-123",
                     "thinkingLevel": "extreme",
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "one-at-a-time",
@@ -692,7 +700,7 @@ class ProtocolParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_session_state(
                 {
-                    "sessionId": "session-123",
+                    **SESSION_FIELDS, "sessionId": "session-123",
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "one-at-a-time",
                     "interruptMode": "immediate",
@@ -711,7 +719,7 @@ class ProtocolParsingTests(unittest.TestCase):
     def test_parse_session_state_accepts_system_prompt_array(self) -> None:
         state = parse_session_state(
             {
-                "sessionId": "session-abc",
+                **SESSION_FIELDS, "sessionId": "session-abc",
                 "steeringMode": "one-at-a-time",
                 "followUpMode": "one-at-a-time",
                 "interruptMode": "immediate",
@@ -723,7 +731,7 @@ class ProtocolParsingTests(unittest.TestCase):
     def test_parse_session_state_defaults_system_prompt_to_empty_tuple(self) -> None:
         state = parse_session_state(
             {
-                "sessionId": "session-abc",
+                **SESSION_FIELDS, "sessionId": "session-abc",
                 "steeringMode": "one-at-a-time",
                 "followUpMode": "one-at-a-time",
                 "interruptMode": "immediate",
@@ -737,7 +745,7 @@ class ProtocolParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_session_state(
                 {
-                    "sessionId": "session-abc",
+                    **SESSION_FIELDS, "sessionId": "session-abc",
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "one-at-a-time",
                     "interruptMode": "immediate",
@@ -749,7 +757,7 @@ class ProtocolParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_session_state(
                 {
-                    "sessionId": "session-abc",
+                    **SESSION_FIELDS, "sessionId": "session-abc",
                     "steeringMode": "one-at-a-time",
                     "followUpMode": "one-at-a-time",
                     "interruptMode": "immediate",

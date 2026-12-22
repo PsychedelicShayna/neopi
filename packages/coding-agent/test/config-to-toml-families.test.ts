@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parse } from "yaml";
-import { parseConfigArgs, runConfigCommand } from "../src/cli/config-cli";
+import Config from "../src/commands/config";
 import { parseSettingsToml } from "../src/config/settings-toml";
 import {
 	convertAllFamiliesToToml,
@@ -255,19 +255,27 @@ describe("to-toml --all", () => {
 	});
 
 	it("parses --all, rejects --all with a file, and converts an explicit family file through the CLI", async () => {
-		expect(parseConfigArgs(["config", "to-toml", "--all", "--force"])?.flags).toEqual({ all: true, force: true });
-		expect(() => parseConfigArgs(["config", "to-toml", "--all", "models.yml"])).toThrow("--all");
+		const command = (...args: string[]) =>
+			new Config(["to-toml", ...args], { bin: "npi", version: "test", commands: new Map() });
+		const parsed = await command("--all", "--force").parse(Config);
+		expect(parsed.flags).toMatchObject({ all: true, force: true });
+		const previousExitCode = process.exitCode;
 
 		const source = path.join(agentDir, "secrets.yml");
 		await Bun.write(source, "# private comment\n- {type: plain, content: private-token-value}\n");
 		const log = spyOn(console, "log").mockImplementation(() => {});
 		const error = spyOn(console, "error").mockImplementation(() => {});
 		try {
-			await runConfigCommand(parseConfigArgs(["config", "to-toml", source])!);
+			await command("--all", "models.yml").run();
+			expect(process.exitCode).toBe(1);
+			expect(error.mock.calls.flat().join(" ")).toContain("--all");
+			error.mockClear();
+			await command(source).run();
 			expect(log.mock.calls.flat().join(" ")).toContain("secrets.toml");
 			expect(error.mock.calls.flat().join(" ")).toContain("comments");
 			expect([...log.mock.calls, ...error.mock.calls].flat().join(" ")).not.toContain("private-token-value");
 		} finally {
+			process.exitCode = previousExitCode;
 			log.mockRestore();
 			error.mockRestore();
 		}

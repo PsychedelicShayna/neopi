@@ -6,7 +6,9 @@
  * own bearer, configured only as a SHA-256 digest, and is limited to:
  *
  * - `models`: the served models it may call, as exact `provider/id` grants or
- *   `provider/*`. Absent allows every served model; `[]` allows none.
+ *   `provider/*`. Absent allows every served model; `[]` allows none. A route
+ *   that names no model (`/v1/spotlight`) needs the whole provider: `models`
+ *   absent or granting `provider/*`.
  * - `accounts`: per provider, the broker OAuth accounts (identity keys, as in
  *   account pools) its requests may use. A listed provider never falls back to
  *   a sibling account or an API key; an empty list allows no account. When
@@ -94,6 +96,12 @@ export interface AuthGatewayClientScope {
 	 * `undefined` for a priced or explicitly free model, or an uncapped key.
 	 */
 	unpricedRefusal(model: Model<Api>): GatewayErrorClassification | undefined;
+	/**
+	 * Whether the client may use `provider` through a route that names no model:
+	 * every model of the provider is granted (`models` absent or `provider/*`)
+	 * and, when `accounts` is given, the provider is bound.
+	 */
+	allowsProvider(provider: string): boolean;
 	/**
 	 * Session id the client's credential lookups for `provider` resolve under:
 	 * its own restricted session when `accounts` lists the provider, otherwise
@@ -384,6 +392,11 @@ class ClientScope implements AuthGatewayClientScope {
 			type: "permission_error",
 			message: `Model ${model.provider}/${model.id} has no price data, so a key with a spend cap cannot use it`,
 		};
+	}
+
+	allowsProvider(provider: string): boolean {
+		if (this.#bindsAccounts && !this.#accounts.has(provider)) return false;
+		return !this.#grantsModels || this.#providers.has(provider);
 	}
 
 	credentialSessionId(provider: string, sessionId: string): string {

@@ -3,14 +3,15 @@ import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 /**
  * NeoPi operator commands: `/notice`, `/persona`, `/loadout`, `/repl`, `/kernel`, `/neoproxy`.
  */
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import {
 	currentDeferredDraft,
 	type DetachedDraft,
 	runWithDetachedDraft,
 	runWithoutDetachedDraft,
 } from "@oh-my-pi/pi-tui/draft-scope";
-import { formatVisionMarker } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
+import { formatVisionMarker } from "../modes/view-model/prompt/composer-attachments";
+import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import { uiProvenanceSuffix } from "@oh-my-pi/pi-tui/theme/provenance";
 import { logger } from "@oh-my-pi/pi-utils";
 import { currentControlActor } from "../control/actor";
@@ -69,8 +70,6 @@ import { runProxySlash } from "./proxy";
 import type { SlashCommandSpec, SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 const deferCancelValues = argumentValues("cancel");
-
-// Compile the static wrapper without prompt.format(), which would rewrite payload whitespace.
 
 const PERSONA_DEFS: SubcommandDef[] = PERSONA_SUBCOMMANDS.map(item => ({ ...item }));
 const LOADOUT_DEFS: SubcommandDef[] = [
@@ -347,7 +346,7 @@ function setRepl(ctx: InteractiveModeContext, target: ReplTarget): void {
 			? t("commands.neopi.replOff")
 			: t("commands.neopi.replKeys", {
 					target: replTargetLabel(target),
-					keys: ctx.keybindings.getKeys("app.repl.execute").join(" / "),
+					keys: ctx.keybindings.keysFor("app.repl.execute").join(" / "),
 				}),
 	);
 }
@@ -375,9 +374,10 @@ async function personalityPrompt(settings: Settings, name: string, cwd: string):
 }
 
 function operatorNotice(text: string): string {
-	return prompt.compile(
+	return prompt.render(
 		resolvePromptAsset("system/operator-notice.md", noticeTemplate, { kind: "notice" }).text.trimEnd(),
-	)({ text });
+		{ text },
+	);
 }
 
 function noticeOptions(rawText: string) {
@@ -389,6 +389,15 @@ function noticeOptions(rawText: string) {
 		expandPromptTemplates: false,
 		streamingBehavior: "steer" as const,
 	};
+}
+
+function personalityListing(settings: Settings): string {
+	return [
+		t("commands.neopi.personality", { name: currentPersonalityName(settings) }),
+		t("commands.neopi.available"),
+		...listPersonalityNames(settings).map(name => `  ${name}`),
+		t("commands.neopi.personalityUsage"),
+	].join("\n");
 }
 
 function personalityCompletions(names: readonly string[], prefix: string) {
@@ -421,17 +430,8 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		// dialog; the cache impact the terminal asks about is reported after the change instead.
 		handle: async (command, runtime) => {
 			const requested = command.args.trim();
-			const current = currentPersonalityName(runtime.settings);
 			if (!requested) {
-				const names = listPersonalityNames(runtime.settings);
-				await runtime.output(
-					[
-						t("commands.neopi.personality", { name: current }),
-						t("commands.neopi.available"),
-						...names.map(name => `  ${name}`),
-						t("commands.neopi.personalityUsage"),
-					].join("\n"),
-				);
+				await runtime.output(personalityListing(runtime.settings));
 				return commandConsumed();
 			}
 			try {
@@ -458,7 +458,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 			const requested = command.args.trim();
 			if (!requested) {
-				ctx.showPersonalityManager();
+				ctx.showStatus(personalityListing(ctx.settings));
 				return;
 			}
 			try {
@@ -589,6 +589,9 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const images = runtime.input?.images ? [...runtime.input.images] : [];
 			const imageLinks = runtime.input?.imageLinks ? [...runtime.input.imageLinks] : images.map(() => undefined);
+			const richText = stripDraftPrefix(runtime.input?.richText, command.text.length - parsed.input.length) ?? [
+				parsed.input,
+			];
 			const id = schedules.schedule(
 				parsed.delayMs,
 				() =>
@@ -599,16 +602,15 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 								const draft = currentDeferredDraft();
 								if (!draft) throw new Error(t("commands.neopi.missingDeferredScope"));
 								returned = draft;
-								ctx.editor.pendingImages = [...images];
-								ctx.editor.pendingImageLinks = [...imageLinks];
-								ctx.editor.imageLinks = draft.imageLinks;
+								draft.images = [...images];
+								draft.imageLinks = [...imageLinks];
 								// Enter has already removed the submitted text; only refusal paths put it back.
 								try {
-									await ctx.editor.onSubmit?.(parsed.input);
+									await ctx.composer.onSubmit?.(parsed.input, richText);
 								} catch (error) {
-									ctx.editor.setText(parsed.input);
-									ctx.editor.pendingImages = [...images];
-									ctx.editor.pendingImageLinks = [...imageLinks];
+									ctx.composer.setText(parsed.input);
+									draft.images = [...images];
+									draft.imageLinks = [...imageLinks];
 									throw error;
 								}
 							}, "defer");
@@ -618,19 +620,17 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 									returned.text ||
 									returned.images.map((_, index) => formatVisionMarker("image", index + 1)).join(" ");
 								if (text.trim()) {
-									restoreDetachedDraft(ctx.editor, text, returned.images, returned.imageLinks);
+									restoreDetachedDraft(ctx.composer, text, returned.images, returned.imageLinks);
 									ctx.showWarning(t("commands.neopi.deferUnconsumed"));
-									ctx.ui.requestRender();
 								}
 							}
 						}
 					}),
 				error => ctx.showError(t("commands.neopi.deferFailed", { error: errorMessage(error) })),
 			);
-			if (images.length && images.every((image, index) => ctx.editor.pendingImages[index] === image)) {
-				ctx.editor.pendingImages.splice(0, images.length);
-				ctx.editor.pendingImageLinks.splice(0, images.length);
-				ctx.editor.imageLinks = ctx.editor.pendingImageLinks.length ? ctx.editor.pendingImageLinks : undefined;
+			if (images.length && images.every((image, index) => ctx.composer.pendingImages[index] === image)) {
+				ctx.composer.pendingImages.splice(0, images.length);
+				ctx.composer.pendingImageLinks.splice(0, images.length);
 			}
 			ctx.showStatus(t("commands.neopi.deferScheduled", { id, target: id }));
 		},
@@ -666,7 +666,6 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			const notice = operatorNotice(text);
 			const options = noticeOptions(command.text);
-			ctx.editor.clearSubmittedDraft();
 			if (!runtime.focusedSession && ctx.onInputCallback && !target.isStreaming) {
 				ctx.onInputCallback({ text: notice, ...options, cancelled: false, started: true });
 				return;
@@ -674,11 +673,10 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			try {
 				await target.prompt(notice, options);
 			} catch (error) {
-				ctx.editor.setCollapsedText(command.text);
+				restoreDetachedDraft(ctx.composer, command.text);
 				ctx.showError(errorMessage(error));
 			}
 			ctx.updatePendingMessagesDisplay();
-			ctx.ui.requestRender();
 		},
 	},
 	{
@@ -710,14 +708,10 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			const parsed = parsePersonaCommand(command.args);
-			if (!parsed.verb) {
-				if (runtime.focusedSession) {
-					await focusedRuntimeChoice(runtime, "persona");
-					return;
-				}
-				ctx.showPersonaConfigure("persona");
+			if (!parsed.verb && runtime.focusedSession) {
+				await focusedRuntimeChoice(runtime, "persona");
 				return;
 			}
 			try {
@@ -762,7 +756,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			if (!command.args.trim()) {
 				if (runtime.focusedSession) {
 					await focusedRuntimeChoice(runtime, "loadout");
@@ -804,7 +798,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (_command, runtime) => usage(t("commands.neopi.replTuiOnly"), runtime),
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			const token = command.args.trim();
 			if (!token) {
 				await replMenu(ctx);
@@ -848,7 +842,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "" || verb === "status") {
 				ctx.showStatus(kernelStatus(ctx.session));
@@ -917,7 +911,7 @@ export const BUILTIN_NEOPI_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			clearSubmittedText(runtime);
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "" || verb === "status") {
 				const status = describeNeoProxy(ctx.session.modelRegistry);

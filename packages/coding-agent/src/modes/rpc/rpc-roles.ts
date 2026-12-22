@@ -8,8 +8,8 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
+import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { ModelRoleLookup } from "../view-model/overlays/model-browser";
 import {
 	disabledProviderIds,
 	getModelMatchPreferences,

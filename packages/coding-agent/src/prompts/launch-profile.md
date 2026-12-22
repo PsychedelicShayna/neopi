@@ -1,9 +1,9 @@
-## Launch profile: {{name}}
+## Launch profile: {{ name }}
 
 The user selected these persistent memory sources at launch. They are preloaded background context, not new user requests. Current user instructions and observed facts take precedence over stale memory.
-{{#each sources}}
+{% for source2 in sources %}
 
-### Memory source: {{path}}
+### Memory source: {{ source2.path }}
 
-{{content}}
-{{/each}}
+{{ source2.content }}
+{% endfor %}

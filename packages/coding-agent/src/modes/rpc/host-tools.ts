@@ -1,8 +1,8 @@
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { type HostRequestHandlers, registerHostRequest } from "./host-request";
 import { applyToolProxy } from "../../extensibility/tool-proxy";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type {
 	RpcHostToolCallRequest,
@@ -11,13 +11,12 @@ import type {
 	RpcHostToolResult,
 	RpcHostToolUpdate,
 } from "./rpc-types";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
 type RpcHostToolOutput = (frame: RpcHostToolCallRequest | RpcHostToolCancelRequest) => void;
 
-type PendingHostToolCall = {
+type PendingHostToolCall = HostRequestHandlers<AgentToolResult<unknown>> & {
 	toolName: string;
-	resolve: (result: AgentToolResult<unknown>) => void;
-	reject: (error: Error) => void;
 	onUpdate?: AgentToolUpdateCallback<unknown>;
 };
 
@@ -49,7 +48,6 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 	declare description: string;
 	declare parameters: TParams;
 	readonly strict = true;
-	concurrency: "shared" | "exclusive" = "shared";
 	readonly loadMode: ToolLoadMode;
 	#bridge: RpcHostToolBridge;
 	#definition: RpcHostToolDefinition;
@@ -173,44 +171,15 @@ export class RpcHostToolBridge {
 			return Promise.reject(new Error(`Host tool "${definition.name}" registration revoked`));
 		}
 
-		const id = Snowflake.next() as string;
-		const { promise, resolve, reject } = Promise.withResolvers<AgentToolResult<unknown>>();
-		let settled = false;
-
-		const cleanup = () => {
-			signal?.removeEventListener("abort", onAbort);
-			this.#pendingCalls.delete(id);
-		};
-
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			this.#output({
-				type: "host_tool_cancel",
-				id: Snowflake.next() as string,
-				targetId: id,
-			});
-			reject(new Error(`Host tool "${definition.name}" was aborted`));
-		};
-
-		signal?.addEventListener("abort", onAbort, { once: true });
-		this.#pendingCalls.set(id, {
-			toolName: definition.name,
-			resolve: result => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve(result);
+		const { id, promise } = registerHostRequest<AgentToolResult<unknown>, PendingHostToolCall>(
+			this.#pendingCalls,
+			signal,
+			handlers => ({ ...handlers, toolName: definition.name, onUpdate }),
+			targetId => {
+				this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId });
+				return new Error(`Host tool "${definition.name}" was aborted`);
 			},
-			reject: error => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(error);
-			},
-			onUpdate,
-		});
+		);
 
 		this.#output({
 			type: "host_tool_call",
@@ -227,7 +196,8 @@ export class RpcHostToolBridge {
 		let error: Error | undefined;
 		for (const [id, pending] of this.#pendingCalls) {
 			if (retained?.has(pending.toolName)) continue;
-			this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId: id });
+			if (!this.#closedError)
+				this.#output({ type: "host_tool_cancel", id: Snowflake.next() as string, targetId: id });
 			pending.reject((error ??= new Error(message)));
 		}
 	}

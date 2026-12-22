@@ -1,116 +1,62 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { cfgModelsDefaultScope } from "../../src/config/model-settings";
+import { tuiSlash } from "../helpers/codingagen-29";
 
 const MODELS = [
-	{ provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 },
-	{ provider: "anthropic", id: "claude-sonnet-4-5", contextWindow: 200_000 },
+	{ provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-5", contextWindow: 200_000 },
+	{ provider: "anthropic", api: "anthropic-messages", id: "claude-sonnet-4-5", contextWindow: 200_000 },
 	{ provider: "openai", id: "gpt-5.2", contextWindow: 400_000 },
 ];
 
-function createRuntime() {
-	const showModelSelector = vi.fn();
-	const switchSessionModel = vi.fn(async () => {});
-	const showError = vi.fn();
-	const showStatus = vi.fn();
-	const setText = vi.fn();
-	const settings = Settings.isolated();
-	return {
-		showModelSelector,
-		switchSessionModel,
-		showError,
-		setText,
-		settings,
-		runtime: {
-			ctx: {
-				editor: { setText } as unknown as InteractiveModeContext["editor"],
-				settings,
-				session: {
-					scopedModels: [],
-					modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS },
-				},
-				showModelSelector,
-				switchSessionModel,
-				showError,
-				showStatus,
-			} as unknown as InteractiveModeContext,
-		},
-	};
-}
-
-describe.each(["roles", "models"])("/%s slash command", name => {
-	it("opens session scope when no default is configured", async () => {
-		const harness = createRuntime();
-		await executeBuiltinSlashCommand(`/${name}`, harness.runtime);
-		expect(harness.showModelSelector).toHaveBeenCalledWith({ scope: "session" });
+const harness = () =>
+	tuiSlash({
+		settings: Settings.isolated(),
+		session: { scopedModels: [], modelRegistry: { getAll: () => MODELS, getAvailable: () => MODELS } },
+		showModelSelector: vi.fn(),
+		switchSessionModel: vi.fn(async () => {}),
 	});
 
-	it.each(["session", "project", "global"] as const)("opens %s in the requested scope", async scope => {
-		const harness = createRuntime();
-		await executeBuiltinSlashCommand(`/${name} ${scope}`, harness.runtime);
-		expect(harness.showModelSelector).toHaveBeenCalledWith({ scope });
+describe("/model and /switch slash commands", () => {
+	it.each([
+		// /model opens the setup picker for role and thinking assignment; /switch mirrors alt+p.
+		["/model", []],
+		["/switch", [{ temporaryOnly: true }]],
+	])("%s opens its model selector", async (input, args) => {
+		const h = harness();
+		expect(await h.run(input)).toBe(true);
+		expect(h.showModelSelector.mock.calls).toEqual([args]);
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
-	it("resolves the scopable default scope with session precedence", async () => {
-		const harness = createRuntime();
-		harness.settings.writeScopeValue(cfgModelsDefaultScope, "global", "global");
-		harness.settings.writeScopeValue(cfgModelsDefaultScope, "project", "project");
-		harness.settings.writeScopeValue(cfgModelsDefaultScope, "session", "session");
-		await executeBuiltinSlashCommand(`/${name}`, harness.runtime);
-		expect(harness.showModelSelector).toHaveBeenLastCalledWith({ scope: "session" });
-		harness.settings.writeScopeValue(cfgModelsDefaultScope, undefined, "session");
-		await executeBuiltinSlashCommand(`/${name}`, harness.runtime);
-		expect(harness.showModelSelector).toHaveBeenLastCalledWith({ scope: "project" });
+	it.each([
+		["/switch sonnet:high", MODELS[1], "high", undefined],
+		["/switch ^anthropic/claude-sonnet-4-5:high", MODELS[1], "high", undefined],
+		["/switch @smol", MODELS[2], undefined, undefined],
+		["/model sonnet:high", MODELS[1], "high", undefined],
+		["/switch opus:fast:low", MODELS[0], "low", "fast"],
+		["/model ^anthropic/claude-opus-4-5:low:std", MODELS[0], "low", "std"],
+		["/model gpt-5.2:ultra", MODELS[2], undefined, "ultrafast"],
+	])("%s resolves the model and switches session-only", async (input, model, thinking, speed) => {
+		const h = harness();
+		h.settings.setModelRole("smol", "openai/gpt-5.2");
+		expect(await h.run(input)).toBe(true);
+		expect(h.showError).not.toHaveBeenCalled();
+		expect(h.switchSessionModel).toHaveBeenCalledWith(model, thinking, speed);
+		expect(h.showModelSelector).not.toHaveBeenCalled();
 	});
 
-	it("rejects an invalid scope without opening a model menu", async () => {
-		const harness = createRuntime();
-		await executeBuiltinSlashCommand(`/${name} wrong`, harness.runtime);
-		expect(harness.showError).toHaveBeenCalledWith("Usage: /roles [session|project|global]");
-		expect(harness.showModelSelector).not.toHaveBeenCalled();
-	});
-});
-
-describe.each(["model", "switch"])("/%s slash command", name => {
-	it("opens the temporary model selector (mirrors alt+p)", async () => {
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand(`/${name}`, harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.showModelSelector).toHaveBeenCalledWith({ temporaryOnly: true });
-		expect(harness.setText).toHaveBeenCalledWith("");
+	it("refuses a speed the model cannot run without switching", async () => {
+		const h = harness();
+		await h.run("/model opus:ultrafast");
+		expect(h.showError).toHaveBeenCalledWith('anthropic/claude-opus-4-5 cannot run at the "ultrafast" speed.');
+		expect(h.switchSessionModel).not.toHaveBeenCalled();
 	});
 
-	it("fuzzy-resolves and switches session-only with the thinking suffix", async () => {
-		const harness = createRuntime();
-
-		const handled = await executeBuiltinSlashCommand(`/${name} sonnet:high`, harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.switchSessionModel).toHaveBeenCalledWith(MODELS[1], "high");
-		expect(harness.showModelSelector).not.toHaveBeenCalled();
-		expect(harness.setText).toHaveBeenCalledWith("");
-	});
-
-	it("resolves the configured role alias", async () => {
-		const harness = createRuntime();
-		harness.settings.setModelRole("smol", "openai/gpt-5.2");
-
-		await executeBuiltinSlashCommand(`/${name} @smol`, harness.runtime);
-
-		expect(harness.switchSessionModel).toHaveBeenCalledWith(MODELS[2], undefined);
-	});
-
-	it("surfaces unknown selectors without opening the picker or switching", async () => {
-		const harness = createRuntime();
-
-		await executeBuiltinSlashCommand(`/${name} nope-9000`, harness.runtime);
-
-		expect(harness.showError).toHaveBeenCalledWith("Unknown model: nope-9000");
-		expect(harness.switchSessionModel).not.toHaveBeenCalled();
-		expect(harness.showModelSelector).not.toHaveBeenCalled();
+	it("/switch unknown surfaces an error without opening the picker or switching", async () => {
+		const h = harness();
+		await h.run("/switch nope-9000");
+		expect(h.showError).toHaveBeenCalledWith("Unknown model: nope-9000");
+		expect(h.switchSessionModel).not.toHaveBeenCalled();
+		expect(h.showModelSelector).not.toHaveBeenCalled();
 	});
 });

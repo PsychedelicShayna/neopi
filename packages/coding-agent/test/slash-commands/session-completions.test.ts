@@ -10,7 +10,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { provenanceGlyph } from "@oh-my-pi/pi-tui/theme/provenance";
 
 function complete(name: string, prefix: string, commands = BUILTIN_SLASH_COMMANDS) {
@@ -30,7 +30,7 @@ const liveCommands = buildTuiBuiltinSlashCommands({
 
 describe("session slash command argument completion", () => {
 	it("marks the built-in /login pro suggestion without changing the submitted value", async () => {
-		await initTheme();
+		const theme = currentTheme();
 		const id = NATIVE_PROXY_PROVIDER_ID;
 		const original = getOAuthProvider(id);
 		const value = `${id} `;

@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "@oh-my-pi/pi-tui/chat/messages";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { ChroniclerMessageDetails, NormalizedCustomMessagePayload } from "../session/transcript/messages";
+import { ToolError } from "../tools/tool-errors";
 import { escapeXmlText } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset, resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import bundledNoteDescription from "../prompts/chronicler/note-tool.md" with { type: "text" };

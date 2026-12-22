@@ -1,6 +1,20 @@
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
-import { t } from "@oh-my-pi/pi-utils/i18n";
+import { errorMessage, pluralize } from "@oh-my-pi/pi-utils";
+import {
+	deleteManagedSkill,
+	getManagedSkillsDir,
+	listManagedSkills,
+	type ManagedSkillEntry,
+} from "../autolearn/managed-skills";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { SkillSearchHit } from "@oh-my-pi/pi-wire/skillshare";
+import {
+	formatSkillId,
+	getSkillsInstallPaths,
+	parseSkillId,
+	readSkillsLock,
+	readSkillsManifest,
+} from "../skillshare/manifest";
+import { argumentValues, completeCurrentArgument } from "./builtin-completions";
 import type { InteractiveModeContext } from "../modes/types";
 import { parseSkillSpec, SkillshareClient } from "../skillshare/client";
 import {
@@ -14,27 +28,11 @@ import {
 	type SkillInstallHooks,
 	updateSkillPackages,
 } from "../skillshare/installer";
-import {
-	formatSkillId,
-	getSkillsInstallPaths,
-	parseSkillId,
-	readSkillsLock,
-	readSkillsManifest,
-} from "../skillshare/manifest";
-import { argumentValues, completeCurrentArgument } from "./builtin-completions";
+import { shortenPath } from "../utils/render-utils";
 import { clearSubmittedText } from "./helpers/draft";
-import { errorMessage, parseSubcommand } from "./helpers/parse";
+import { parseSubcommand } from "./helpers/parse";
 import type { SlashCommandSpec, SubcommandDef } from "./types";
-
-function skillsUsage() {
-	return [
-		t("commands.skills.guide"),
-		t("commands.skills.guideSearch"),
-		t("commands.skills.guideInstall"),
-		t("commands.skills.guideInstalled"),
-		t("commands.skills.guideUpdate"),
-	].join("\n");
-}
+import { t } from "@oh-my-pi/pi-utils/i18n";
 
 const GLOBAL_FLAGS = ["--global", "-g"];
 const completeGlobalFlag = argumentValues(...GLOBAL_FLAGS);
@@ -98,6 +96,43 @@ function completeSkillTargets(install: boolean): NonNullable<SubcommandDef["getA
 		});
 }
 
+const USAGE = [
+	"Skill registry (skills.omp.sh) commands:",
+	"  /skills search <query>                        Search the registry",
+	"  /skills install <@scope/name[@range]>… [-g]   Install into this project (-g: user-global)",
+	"  /skills installed                             List installed registry skills",
+	"  /skills update [@scope/name…] [-g]            Update within the ranges in skills.json",
+	"",
+	"Learned (auto-learn managed) skills:",
+	"  /skills learned                               Review learned skills and their provenance",
+	"  /skills forget <name>                         Delete a learned skill",
+].join("\n");
+
+/** Render the `/skills learned` review listing: each managed skill with its provenance. */
+function formatManagedSkills(entries: readonly ManagedSkillEntry[]): string {
+	const root = shortenPath(getManagedSkillsDir());
+	if (entries.length === 0) return `No learned skills in ${root}.`;
+	const lines = [`Learned skills (${root}):`];
+	for (const entry of entries) {
+		lines.push(`  ${entry.name} — ${entry.description || "(no description)"}`);
+		const provenance = entry.provenance;
+		if (!provenance) {
+			lines.push("    no provenance recorded");
+			continue;
+		}
+		const details = [`updated ${provenance.updated.slice(0, 10)} via ${provenance.generator}`];
+		if (provenance.created) details.push(`created ${provenance.created.slice(0, 10)}`);
+		details.push(`${provenance.sessions.length} ${pluralize("session", provenance.sessions.length)}`);
+		lines.push(`    ${details.join(" · ")}`);
+		if (provenance.projects.length > 0) {
+			lines.push(`    projects: ${provenance.projects.map(project => shortenPath(project)).join(", ")}`);
+		}
+		const latestSession = provenance.sessions.at(-1);
+		if (latestSession) lines.push(`    latest session: ${latestSession}`);
+	}
+	return lines.join("\n");
+}
+
 /** Split `<name…> [--global|-g]`; unknown flags are errors. */
 function parseTargets(tokens: readonly string[]): { names: string[]; global: boolean } | { error: string } {
 	const names: string[] = [];
@@ -106,7 +141,7 @@ function parseTargets(tokens: readonly string[]): { names: string[]; global: boo
 		if (!token) continue;
 		if (GLOBAL_FLAGS.includes(token)) global = true;
 		else if (token.startsWith("-"))
-			return { error: t("commands.skills.unknownOption", { option: token, usage: skillsUsage() }) };
+			return { error: t("commands.skills.unknownOption", { option: token, usage: USAGE }) };
 		else names.push(token);
 	}
 	return { names, global };
@@ -142,9 +177,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "skills",
 		icon: "skill",
-		get description() {
-			return t("commands.skills.description");
-		},
+		description: "Search, install, and update registry skills; review learned skills",
 		subcommands: [
 			{
 				name: "search",
@@ -175,12 +208,8 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				usage: "[@scope/name…] [--global]",
 				getArgumentCompletions: completeSkillTargets(false),
 			},
-			{
-				name: "help",
-				get description() {
-					return t("commands.skills.helpDescription");
-				},
-			},
+			{ name: "learned", description: "Review learned (auto-learn) skills and their provenance" },
+			{ name: "forget", description: "Delete a learned skill", usage: "<name>" },
 		],
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
@@ -238,12 +267,26 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						await reportChanges(ctx, changes);
 						return;
 					}
+					case "learned": {
+						ctx.showStatus(formatManagedSkills(await listManagedSkills()));
+						return;
+					}
+					case "forget": {
+						if (!rest || /\s/.test(rest)) {
+							ctx.showError("Usage: /skills forget <name>");
+							return;
+						}
+						await deleteManagedSkill(rest);
+						await ctx.refreshSkillState();
+						ctx.showStatus(`Forgot learned skill "${rest}".`);
+						return;
+					}
 					case "":
 					case "help":
-						ctx.showStatus(skillsUsage());
+						ctx.showStatus(USAGE);
 						return;
 					default:
-						ctx.showError(t("commands.skills.unknownSubcommand", { subcommand: verb, usage: skillsUsage() }));
+						ctx.showError(t("commands.skills.unknownSubcommand", { subcommand: verb, usage: USAGE }));
 						return;
 				}
 			} catch (error) {

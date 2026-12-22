@@ -103,6 +103,7 @@ export class RpcDictationBridge {
 		const callbacks: SttCallbacks = {
 			manualSubmit: true,
 			showStatus: () => {},
+			clearStatus: () => {},
 			showWarning: message => {
 				if (!capture.ended) capture.error = message;
 			},
@@ -162,12 +163,13 @@ export class RpcDictationBridge {
 		return capture.stopPromise;
 	}
 
-	/** Cancel pending work and close the microphone immediately when the RPC process is going away. */
-	dispose(): void {
+	/** Close immediately on disconnect or operator takeover, preserving the last preview. */
+	dispose(reason?: string): void {
 		this.#disposed = true;
 		const capture = this.#capture;
 		if (!capture) return;
 		capture.stopping = true;
+		if (reason) capture.error = reason;
 		this.#finish(capture);
 	}
 

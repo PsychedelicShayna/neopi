@@ -13,20 +13,14 @@ import type {
 	ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import { resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
-import {
-	renderTableRow,
-	replaceTabs,
-	type TableCell,
-	type TableColumn,
-	truncateToWidth,
-	visibleWidth,
-} from "@oh-my-pi/pi-tui";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { APP_NAME, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelSelectorValue } from "../config/model-selector";
 import { formatModelStringWithRouting } from "../config/model-resolver";
-import { buildServiceTierByFamily, serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
+import { serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import { Settings } from "../config/settings";
 import { resolveWebsocketPreference } from "../session/settings-stream-fn";
 import cachePrefixTemplate from "../prompts/bench/cache-prefix.md" with { type: "text" };
@@ -35,18 +29,24 @@ import cacheSuffixTemplate from "../prompts/bench/cache-suffix.md" with { type: 
 import chatTemplate from "../prompts/bench/chat.md" with { type: "text" };
 import generationTemplate from "../prompts/bench/generation.md" with { type: "text" };
 import prefillInstruction from "../prompts/bench/prefill-instruction.md" with { type: "text" };
-import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import {
+	type BenchOutputDeps,
 	type BenchRuntime,
 	type BenchTarget,
+	benchMaxTokens,
 	createDefaultBenchRuntime,
+	drainBenchStream,
+	normalizePositiveInteger,
+	resolveBenchOutput,
 	resolveBenchTargets,
+	runWithConcurrency,
 	type StreamSimpleFn,
 } from "./bench-runtime";
-import { createLiveBoard, type LiveBoardOutput } from "@oh-my-pi/pi-tui/chrome/live-board";
-import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
+import { createLiveBoard, type LiveBoardOutput } from "../modes/view-model/chrome/live-board";
+import { formatCost } from "../modes/view-model/overlays/agent-hub-renderer";
 
-import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "../session/settings";
+import { cfgTiers } from "../session/settings";
 
 const DEFAULT_PAR = 4;
 const DEFAULT_CACHE_MAX_TOKENS = 64;
@@ -311,12 +311,9 @@ export interface BenchSummary {
 	};
 }
 
-export interface BenchDependencies {
+export interface BenchDependencies extends BenchOutputDeps {
 	createRuntime?: () => Promise<BenchRuntime>;
 	randomSessionId?: () => string;
-	writeStdout?: (text: string) => void;
-	writeStderr?: (text: string) => void;
-	setExitCode?: (code: number) => void;
 	streamSimple?: StreamSimpleFn;
 	now?: () => number;
 	/** Uniform [0,1) source for challenge randomization; default `Math.random`. */
@@ -328,14 +325,6 @@ export interface BenchDependencies {
 function getErrorMessage(error: unknown): string {
 	if (error instanceof Error && error.message) return error.message;
 	return String(error);
-}
-
-function normalizePositiveInteger(name: string, value: number | undefined, fallback: number): number {
-	if (value === undefined) return fallback;
-	if (!Number.isInteger(value) || value <= 0) {
-		throw new Error(t("cli.commands.bench.invalidPositiveInteger", { name, value }));
-	}
-	return value;
 }
 
 function closeProviderSessionStates(providerSessionState: Map<string, ProviderSessionState>): void {
@@ -628,24 +617,6 @@ function buildPhaseReport(concurrency: number, results: readonly BenchRunResult[
 	};
 }
 
-async function runWithConcurrency<T>(
-	count: number,
-	concurrency: number,
-	run: (index: number) => Promise<T>,
-): Promise<T[]> {
-	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-	const results = new Array<T>(count);
-	let next = 0;
-	const worker = async (): Promise<void> => {
-		while (next < count) {
-			const index = next++;
-			results[index] = await run(index);
-		}
-	};
-	await Promise.all(Array.from({ length: Math.min(count, concurrency) }, worker));
-	return results;
-}
-
 function formatCachePairLine(pair: BenchCachePairReport, index: number, total: number): string {
 	const formatPhase = (run: BenchCacheRunReport, alreadyWarm = false) => {
 		if (!run.result.ok) {
@@ -706,7 +677,6 @@ async function runBenchRequest(
 	now: () => number,
 ): Promise<BenchRunResult> {
 	const startedAt = now();
-	let firstTokenAt: number | undefined;
 	let transport: "http" | "websocket" | undefined;
 	const providerSessionState = new Map<string, ProviderSessionState>();
 	try {
@@ -719,10 +689,7 @@ async function runBenchRequest(
 		const stream = streamFn(model, context, {
 			apiKey: options.apiKey,
 			sessionId: options.sessionId,
-			maxTokens:
-				model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
-					? Math.min(options.maxTokens, model.maxTokens)
-					: options.maxTokens,
+			maxTokens: benchMaxTokens(model, options.maxTokens),
 			reasoning: options.reasoning,
 			promptCacheKey: options.promptCacheKey,
 			statefulResponses: options.statefulResponses,
@@ -755,22 +722,9 @@ async function runBenchRequest(
 			// measures a fresh generation.
 			headers: model.provider === "openrouter" ? { "X-OpenRouter-Cache": "false" } : undefined,
 		});
-		let message: AssistantMessage | undefined;
-		for await (const event of stream) {
-			if (firstTokenAt === undefined && isFirstTokenEvent(event)) {
-				firstTokenAt = now();
-			}
-			if (event.type === "error") {
-				return { ok: false, error: event.error.errorMessage ?? "request failed" };
-			}
-			if (event.type === "done") {
-				message = event.message;
-			}
-		}
-		message ??= await stream.result();
-		if (message.stopReason === "error" || message.errorMessage) {
-			return { ok: false, error: message.errorMessage ?? "request failed" };
-		}
+		const drained = await drainBenchStream(stream, now, isFirstTokenEvent);
+		if (!drained.ok) return drained;
+		const { message, firstTokenAt } = drained;
 		if (options.serviceTier === "priority" && message.disabledFeatures?.includes("priority")) {
 			return { ok: false, error: "Provider rejected priority service; request fell back to standard speed" };
 		}
@@ -1054,30 +1008,41 @@ function formatBenchTable(rows: readonly BenchTableRow[], spec: BenchTableSpec, 
 		.map(row => ({ row, rate: spec.rank(row.report) ?? Number.NEGATIVE_INFINITY }))
 		.sort((a, b) => b.rate - a.rate);
 	const { columns } = spec;
-	const headers = columns.map(column => column.header);
 	const texts = ranked.map(({ row }) =>
 		columns.map(column => column.value(row.report) ?? (row.state === "done" ? "-" : PENDING_CELL)),
 	);
-	const layout = headers.map((header, index): TableColumn => ({
-		width: Math.max(visibleWidth(header), ...texts.map(cells => visibleWidth(cells[index]!))),
-		align: "left",
-		overflow: "allow",
-	}));
-	// Unpadded trailing status: progress, queue position, or failures.
-	layout.push({ width: 0, align: "left", overflow: "allow" });
-	const table: TableCell[][] = [headers.map(text => ({ text, style: chalk.dim }))];
+	const widths = columns.map((column, index) =>
+		Math.max(visibleWidth(column.header), ...texts.map(cells => visibleWidth(cells[index]!))),
+	);
+	// A cell padded to its column; the trailing status (progress, queue position, failures) stays unpadded.
+	const cell = (text: string, index: number, style?: (text: string) => string): string => {
+		const pad = " ".repeat(Math.max(0, (widths[index] ?? 0) - visibleWidth(text)));
+		return `${style ? style(text) : text}${pad}`;
+	};
+	const lines = [
+		columns
+			.map((column, index) => cell(column.header, index, chalk.dim))
+			.join("  ")
+			.trimEnd(),
+	];
 	for (const [index, { row, rate }] of ranked.entries()) {
-		const cells = texts[index]!.map((text): TableCell => ({
-			text,
-			style: text === PENDING_CELL ? chalk.dim : undefined,
-		}));
-		// Green marks the leader: the top row once it has a headline rate.
-		if (index === 0 && rate > Number.NEGATIVE_INFINITY) cells[0] = { text: cells[0]!.text, style: chalk.green };
+		const cells = texts[index]!.map((text, column) =>
+			// Green marks the leader: the top row once it has a headline rate.
+			cell(
+				text,
+				column,
+				column === 0 && index === 0 && rate > Number.NEGATIVE_INFINITY
+					? chalk.green
+					: text === PENDING_CELL
+						? chalk.dim
+						: undefined,
+			),
+		);
 		const status = formatRowStatus(row, spinner);
-		if (status) cells.push({ text: status });
-		table.push(cells);
+		if (status) cells.push(status);
+		lines.push(cells.join("  ").trimEnd());
 	}
-	return table.map(cells => renderTableRow(cells, layout, undefined, { gap: "  " }).trimEnd());
+	return lines;
 }
 
 function assertCacheModeSupported(targets: BenchTarget[]): void {
@@ -1163,13 +1128,7 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 	const randomSessionId = deps.randomSessionId ?? (() => Bun.randomUUIDv7());
 	const readTextFile = deps.readTextFile ?? readBoundedUtf8File;
 	const cachePrefix = cacheMode ? await resolveCachePrefix(command.flags, readTextFile) : undefined;
-	const writeStdout = deps.writeStdout ?? ((text: string) => process.stdout.write(text));
-	const writeStderr = deps.writeStderr ?? ((text: string) => process.stderr.write(text));
-	const setExitCode =
-		deps.setExitCode ??
-		((code: number) => {
-			process.exitCode = code;
-		});
+	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
 	const baseStreamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
@@ -1225,12 +1184,10 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 		const flagTier = command.flags.serviceTier ? serviceTierSettingToTier(command.flags.serviceTier) : undefined;
 		const serviceTierByFamily = command.flags.serviceTier
 			? serviceTierForAllFamilies(flagTier)
-			: buildServiceTierByFamily(
-					(runtime.settings ? cfgTierOpenai.get(runtime.settings) : undefined) ?? "none",
-					(runtime.settings ? cfgTierAnthropic.get(runtime.settings) : undefined) ?? "none",
-					(runtime.settings ? cfgTierGoogle.get(runtime.settings) : undefined) ?? "none",
-				);
-		if (!json && flagTier) print(chalk.dim(t("cli.commands.bench.serviceTier", { tier: flagTier })));
+			: runtime.settings
+				? cfgTiers.get(runtime.settings)
+				: {};
+		if (!json && flagTier) print(chalk.dim(`service tier: ${flagTier}`));
 		const total = cacheMode ? cachePairs! : runs;
 		rows = targets.map(({ selector, model, thinking }): BenchTableRow => ({
 			report: buildModelReport(selector, model, thinking, []),

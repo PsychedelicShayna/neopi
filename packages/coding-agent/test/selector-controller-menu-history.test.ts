@@ -1,4 +1,4 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
 import { beforeAll, afterAll, describe, expect, it, beforeEach, afterEach, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";

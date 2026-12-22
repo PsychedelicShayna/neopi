@@ -11,8 +11,8 @@ import type {
 	MixtureMember,
 	MixturesConfigDoc,
 	TransitSpec,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { isFanoutEdge } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
+import { isFanoutEdge } from "../modes/view-model/overlays/mixture-types";
 
 const BARE_KEY = /^[A-Za-z0-9_-]+$/;
 // Characters a multi-line basic string must escape: backslash, quote, and control characters except newline and tab.

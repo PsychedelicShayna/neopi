@@ -1,0 +1,66 @@
+/** The `debug` look: a pending one-liner, or a card with the session snapshot and the capped output. */
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import type { DebugTerm } from "../../tools/debug";
+import { expandHint, type FrameSection, frameRows, spinnerGlyph } from "./frame";
+import { defineToolLook, toolProps } from "./look";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+
+/** Output lines shown collapsed / expanded. */
+const COLLAPSED_LINES = 3;
+const EXPANDED_LINES = 12;
+
+function paintDebug(node: UiNode, cx: PaintContext): Block {
+	const props = toolProps(node);
+	const term = props.term as DebugTerm | undefined;
+	if (!term) return { rows: [] };
+	const theme = cx.theme;
+	if (!term.result) {
+		const glyph = theme.fg("muted", theme.symbols.symbol("status.pending"));
+		return {
+			rows: wrap(`${glyph} ${theme.fg("accent", "Debug")}: ${theme.fg("muted", term.description)}`, cx.width),
+		};
+	}
+	const failed = props.tone === "error";
+	const glyph =
+		props.status === "running"
+			? spinnerGlyph(cx)
+			: failed
+				? theme.fg("error", theme.symbols.symbol("status.error"))
+				: theme.fg("accent", theme.symbols.symbol("tool.debug"));
+	const sections: FrameSection[] = [];
+	if (term.session && term.session.length > 0) {
+		sections.push({
+			label: t("tools.debug.session"),
+			lines: term.session.map(fact =>
+				fact.label === t("tools.debug.session")
+					? t("tools.debug.session_line", { value: fact.value })
+					: `${fact.label}: ${fact.value}`,
+			),
+		});
+	}
+	const expanded = props.collapsed === false;
+	let lines: string[];
+	if (!term.output) lines = [t("tools.common.no_output_plain")];
+	else {
+		const all = term.output.split("\n").map(line => replaceTabs(line));
+		const limit = expanded ? EXPANDED_LINES : COLLAPSED_LINES;
+		lines = all.slice(0, limit);
+		const hidden = all.length - lines.length;
+		if (hidden > 0) {
+			const more = t("tools.debug.more_lines", { remaining: hidden, hint: expanded ? "" : expandHint(theme) });
+			lines.push(theme.fg("muted", more.trimEnd()));
+		}
+	}
+	sections.push({ label: t("tools.common.output"), lines });
+	return {
+		rows: frameRows(theme, cx.width, {
+			head: `${glyph} Debug ${term.action}`,
+			sections,
+			border: failed ? "error" : props.status === "running" ? "accent" : "dim",
+		}),
+	};
+}
+
+defineToolLook("debug", { paint: paintDebug, margin: true, animated: true });

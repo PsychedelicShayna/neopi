@@ -14,6 +14,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath } from "../discovery/contained-path";
+import { substitutePluginRoot } from "../discovery/substitute-plugin-root";
 import {
 	findStaleSkillStandIn,
 	getActiveSkills,
@@ -23,8 +24,7 @@ import {
 	type SkillRediscoveryHost,
 } from "../extensibility/skills";
 import { MCPManager, type MCPManagerApi } from "../mcp/manager";
-import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
-import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { scopeMCPManager } from "../mcp/server-scope";
 import skillDoc from "../prompts/internal-urls/skill.md" with { type: "text" };
 import {
 	buildDirectoryResource,
@@ -44,6 +44,8 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
+import { resolvePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { render as renderPrompt } from "@oh-my-pi/pi-utils/prompt";
 
 /** No loaded skill owns the URL's name; the only miss an MCP server may fill. */
 class UnknownSkillError extends Error {}
@@ -183,6 +185,7 @@ function contextRediscoveryHost(skills: readonly Skill[], context: ResolveContex
 interface LocatedSkillTarget {
 	path: string;
 	stats: fsTypes.Stats | null;
+	skill: Skill;
 }
 
 /**
@@ -258,7 +261,8 @@ async function locateSkillTarget(
 				contain,
 			);
 			const heldStats = await statIfExists(heldTarget.path);
-			if (!(await isStaleTarget(heldTarget, heldStats, host))) return { path: heldTarget.path, stats: heldStats };
+			if (!(await isStaleTarget(heldTarget, heldStats, host)))
+				return { path: heldTarget.path, stats: heldStats, skill: heldTarget.skill };
 		}
 		const rediscovered = findStaleSkillStandIn(named.skill, await rediscoverSkills(host));
 		// Not an UnknownSkillError: when an upgrade dropped the skill, another plugin's colliding skill
@@ -268,12 +272,12 @@ async function locateSkillTarget(
 		target = await skillTargetPath(url, { skill: rediscovered, urlPath: named.urlPath }, directory, create, contain);
 		stats = await statIfExists(target.path);
 	}
-	return { path: target.path, stats };
+	return { path: target.path, stats, skill: target.skill };
 }
 
 /** The file or directory resource at a located target; a target removed since it was located rejects with ENOENT. */
 async function readSkillTarget(url: InternalUrl, target: LocatedSkillTarget): Promise<InternalResource> {
-	const { path: targetPath, stats } = target;
+	const { skill, path: targetPath, stats } = target;
 	if (!stats) throw new Error(`File not found: ${targetPath}`);
 
 	if (stats.isDirectory()) {
@@ -284,11 +288,18 @@ async function readSkillTarget(url: InternalUrl, target: LocatedSkillTarget): Pr
 	}
 
 	const content = await Bun.file(targetPath).text();
+	// Claude Code parity (#20165): plugin skills resolve ${CLAUDE_PLUGIN_ROOT} /
+	// ${OMP_PLUGIN_ROOT} in Markdown content when it is loaded, not in bash.
+	// Non-Markdown files (bundled scripts, data) are served verbatim.
+	let substituted = content;
+	if (skill.pluginRoot !== undefined && contentTypeForPath(targetPath) === "text/markdown") {
+		substituted = substitutePluginRoot(content, skill.pluginRoot);
+	}
 	return {
 		url: url.href,
-		content,
+		content: substituted,
 		contentType: contentTypeForPath(targetPath),
-		size: Buffer.byteLength(content, "utf-8"),
+		size: Buffer.byteLength(substituted, "utf-8"),
 		sourcePath: targetPath,
 		notes: [],
 	};
@@ -320,6 +331,8 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			target = await locateSkillTarget(url, context, false);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
+			// An agent limited to no MCP server has no resource to fall back to: never wait on MCP startup.
+			if (context?.session?.mcpServers?.length === 0) throw error;
 			// Loaded skills always win; otherwise serve the resource an MCP server advertises under
 			// exactly this URI (Figma's `skill://figma/figma-use/SKILL.md`). Templates stay behind `mcp://`.
 			// A deferred MCP startup that fails cannot change the diagnosis: the skill is still unknown.
@@ -341,7 +354,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			}
 			const resource =
 				mcpManager &&
-				(await readMcpResource(mcpManager, url, {
+				(await readMcpResource(scopeMCPManager(mcpManager, context?.session?.mcpServers), url, {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,

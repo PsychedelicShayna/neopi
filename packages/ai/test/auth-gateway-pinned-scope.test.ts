@@ -11,7 +11,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-sto
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ProviderTlsTrust } from "@oh-my-pi/pi-utils";
-import { completionsChunks } from "./helpers/factory-droid";
+import { completionsChunks } from "./helpers/sse-capture";
 
 const origin = "https://pinned-scope.test";
 const model: Model<Api> = buildModel({
@@ -107,7 +107,13 @@ test("pinned first send and provider transient retry retain CA-only verified TLS
 test("initial and recovery pin resolutions retain scope and refuse a changed final row", async () => {
 	const id = await seed(origin);
 	const signal = new AbortController().signal;
-	const initial = await resolveGatewayApiKey({ storage }, model, "scope-session", signal, "test", String(id));
+	const initial = await resolveGatewayApiKey(
+		{ storage, credentialId: String(id) },
+		model,
+		"scope-session",
+		signal,
+		"test",
+	);
 	if ("status" in initial) throw new Error("pin unexpectedly rejected");
 	expect(initial.requestOrigin).toBe(origin);
 	const resolver = buildGatewayApiKeyResolver({ storage }, model, "scope-session", initial, signal, "test", "test");

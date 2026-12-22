@@ -2,13 +2,13 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { ADVISOR_SEVERITIES } from "@oh-my-pi/pi-tui/chat/messages";
-import { ADVISOR_REVIEW_MODES, ADVISOR_SYNC_BACKLOG_MODES } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import { ADVISOR_SEVERITIES } from "../session/transcript/messages";
+import { ADVISOR_REVIEW_MODES, ADVISOR_SYNC_BACKLOG_MODES } from "./advisor-config-types";
 import { Derived, register, type AnySetting } from "../config/registry";
 import { cfgRoleSettings } from "../config/role-settings";
 import type { Settings } from "../config/settings";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE } from "./emission-guard";
-import type { AdvisorConfigScope } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfigScope } from "./advisor-config-types";
 
 export const ADVISOR_DELIVERY_TIMINGS = ["on-yield", "next-tool-call"] as const;
 export type AdvisorDeliveryTiming = (typeof ADVISOR_DELIVERY_TIMINGS)[number];

@@ -13,7 +13,7 @@ import * as fs from "node:fs/promises";
 import { APP_NAME, getProjectDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 import { monitorHelp as commandHelp } from "../cli/command-help";
 import { resolveCtlTarget } from "../cli/ctl-cli";
 import { Settings, settings } from "../config/settings";
@@ -73,13 +73,12 @@ export default class Monitor extends Command {
 			? await readCapabilityFile(capabilityFile)
 			: await mintCapability(metadata, flags.agent ?? "");
 		await Settings.init({ cwd: getProjectDir() });
-		await initTheme(
-			false,
-			cfgSymbolPreset.get(settings),
-			cfgColorBlindMode.get(settings),
-			cfgThemeDark.get(settings),
-			cfgThemeLight.get(settings),
-		);
+		initTheme({
+			symbolPreset: cfgSymbolPreset.get(settings),
+			colorBlindMode: cfgColorBlindMode.get(settings),
+			dark: cfgThemeDark.get(settings),
+			light: cfgThemeLight.get(settings),
+		});
 		// Esc, Ctrl+C, or tmux killing the pane (SIGHUP) mark the pane as closed on purpose, so
 		// the monitor does not reopen it. A crash or a failed attach leaves no marker.
 		const markClosed = (): void => {

@@ -21,33 +21,33 @@ describe("endpoint sampling parameter capabilities", () => {
 	it("keeps temperature available but rejects unsupported OpenAI Chat Completions extensions", () => {
 		const model = buildModel(spec("openai", "openai-completions"));
 		expect(model.compat.supportsSamplingParams).toBe(true);
-		expect(model.compat.unsupportedSamplingParams).toEqual(["topK", "minP", "repetitionPenalty"]);
+		expect(model.compat.samplingParameters).toEqual([
+			"temperature",
+			"top_p",
+			"presence_penalty",
+			"frequency_penalty",
+		]);
 	});
 
 	it("also withholds penalty fields on first-party Responses", () => {
 		const model = buildModel(spec("openai", "openai-responses"));
 		expect(model.compat.supportsSamplingParams).toBe(true);
-		expect(model.compat.unsupportedSamplingParams).toEqual([
-			"topK",
-			"minP",
-			"presencePenalty",
-			"repetitionPenalty",
-			"frequencyPenalty",
-		]);
+		expect(model.compat.samplingParameters).toEqual(["temperature", "top_p"]);
 	});
 
 	it("does not apply first-party restrictions to a compatible proxy", () => {
 		const model = buildModel(spec("custom-proxy", "openai-completions"));
 		expect(model.compat.supportsSamplingParams).toBe(true);
-		expect(model.compat.unsupportedSamplingParams).toBeUndefined();
+		expect(model.compat.samplingParameters).toContain("min_p");
+		expect(model.compat.samplingParameters).toContain("repetition_penalty");
 	});
 
 	it("honors explicit endpoint capability overrides", () => {
 		const model = buildModel({
 			...spec("openai", "openai-completions"),
-			compat: { unsupportedSamplingParams: [] },
+			compat: { samplingParameters: ["top_k", "min_p"] },
 		});
-		expect(model.compat.unsupportedSamplingParams).toEqual([]);
+		expect(model.compat.samplingParameters).toEqual(["top_k", "min_p"]);
 	});
 
 	it.each([
@@ -59,32 +59,33 @@ describe("endpoint sampling parameter capabilities", () => {
 	])("resolves the base Responses contract for %s/%s", (provider, id) => {
 		const model = buildModel({ ...spec(provider, "openai-responses"), id });
 		expect(model.compat.supportsSamplingParams).toBe(true);
-		expect(model.compat.unsupportedSamplingParams).toEqual([
-			"topK",
-			"minP",
-			"presencePenalty",
-			"repetitionPenalty",
-			"frequencyPenalty",
-		]);
+		expect(model.compat.samplingParameters).toEqual(["temperature", "top_p"]);
 	});
 
 	it("preserves documented extensions for OpenRouter Responses", () => {
 		const model = buildModel(spec("openrouter", "openai-responses"));
-		expect(model.compat.unsupportedSamplingParams).toEqual(["minP", "repetitionPenalty"]);
+		expect(model.compat.samplingParameters).toEqual([
+			"temperature",
+			"top_p",
+			"top_k",
+			"presence_penalty",
+			"frequency_penalty",
+		]);
 	});
 
 	it("limits Go's speculative-decoding restriction to its V4.1 Flash lanes", () => {
 		for (const id of ["deepseek-v4.1-flash", "deepseek-flash"]) {
 			const model = buildModel({ ...spec("opencode-go", "openai-completions"), id });
 			expect(model.compat.supportsSamplingParams).toBe(true);
-			expect(model.compat.unsupportedSamplingParams).toEqual(["minP"]);
+			expect(model.compat.samplingParameters).not.toContain("min_p");
+			expect(model.compat.samplingParameters).toContain("repetition_penalty");
 		}
 		for (const [provider, id] of [
 			["opencode-go", "deepseek-v4-pro"],
 			["custom-proxy", "deepseek-v4.1-flash"],
 		] as const) {
 			const model = buildModel({ ...spec(provider, "openai-completions"), id });
-			expect(model.compat.unsupportedSamplingParams).toBeUndefined();
+			expect(model.compat.samplingParameters).toContain("min_p");
 		}
 	});
 });

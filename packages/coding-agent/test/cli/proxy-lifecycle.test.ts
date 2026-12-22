@@ -125,7 +125,9 @@ interface Status {
 }
 
 async function status(client: {
-	cmd: (...args: string[]) => Promise<{ stdout: string; stderr: string; exit: number; signal: string | null }>;
+	cmd: (
+		...args: string[]
+	) => Promise<{ stdout: string; stderr: string; exit: number; signal: number | NodeJS.Signals | null }>;
 }): Promise<Status> {
 	const reply = await client.cmd("proxy", "status", "--json");
 	if (!reply.stdout) {

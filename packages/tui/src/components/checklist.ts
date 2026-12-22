@@ -1,21 +1,26 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import type { SelectItem } from "./select-list";
+export interface ChecklistItem {
+	value: string;
+	label: string;
+	description?: string;
+	disabled?: boolean;
+}
 
 export interface ChecklistOptions {
-	entries: readonly SelectItem[];
+	entries: readonly ChecklistItem[];
 	selected: readonly string[];
 	/** Already granted outside the editable selection; shown checked and locked. */
 	fixed?: readonly string[];
 	/** Show position numbers when selection order matters. */
 	ordered?: boolean;
 	/** Rows replacing the whole selection, including an omitted/default selection. */
-	presets?: readonly (SelectItem & { apply: () => string[] | undefined })[];
+	presets?: readonly (ChecklistItem & { apply: () => string[] | undefined })[];
 }
 
-/** Row and selection model for SelectList-backed checkboxes. */
+/** Row and selection model for ordered and fixed checkboxes. */
 export class Checklist {
 	selected: string[] | undefined;
-	readonly #entries: ReadonlyMap<string, SelectItem>;
+	readonly #entries: ReadonlyMap<string, ChecklistItem>;
 
 	constructor(private readonly options: ChecklistOptions) {
 		this.#entries = new Map(options.entries.map(entry => [entry.value, entry]));
@@ -26,7 +31,7 @@ export class Checklist {
 		return [...(this.selected ?? []), ...(this.options.fixed ?? [])].map(name => `item:${name}`);
 	}
 
-	items(): SelectItem[] {
+	items(): ChecklistItem[] {
 		const names = [...this.#entries.keys(), ...(this.selected ?? []).filter(name => !this.#entries.has(name))];
 		return [
 			...(this.options.presets ?? []),

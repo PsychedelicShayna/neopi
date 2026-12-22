@@ -2,15 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTerminalImageProtocol } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { getKittyGraphics, setKittyGraphics } from "@oh-my-pi/pi-tui/kitty-graphics";
-import { isSixelPassthroughEnabled } from "@oh-my-pi/pi-tui/render/sixel";
-import {
-	ImageProtocol,
-	isImageProtocolForced,
-	setTerminalImageProtocol,
-	setTerminalImageProtocolSetting,
-	TERMINAL,
-} from "@oh-my-pi/pi-tui/terminal-capabilities";
+import { isSixelPassthroughEnabled } from "@oh-my-pi/pi-coding-agent/utils/sixel-passthrough";
+import { selectedImageProtocol, setTerminalImageProtocolSetting } from "@oh-my-pi/pi-tui/driver/caps/env";
+import { kittyPlaceholdersSupported } from "@oh-my-pi/pi-tui/driver/images/kitty";
 
 const ENV_KEYS = [
 	"PI_FORCE_IMAGE_PROTOCOL",
@@ -20,14 +14,10 @@ const ENV_KEYS = [
 	"PI_NO_KITTY_PLACEHOLDERS",
 ] as const;
 let savedEnv: (string | undefined)[];
-let savedProtocol: ImageProtocol | null;
-let savedPlaceholders: boolean;
 let release: (() => void) | undefined;
 
 beforeEach(() => {
 	savedEnv = ENV_KEYS.map(key => Bun.env[key]);
-	savedProtocol = TERMINAL.imageProtocol;
-	savedPlaceholders = getKittyGraphics().unicodePlaceholders;
 });
 afterEach(() => {
 	release?.();
@@ -38,8 +28,6 @@ afterEach(() => {
 		else Bun.env[key] = value;
 	}
 	setTerminalImageProtocolSetting("auto");
-	setTerminalImageProtocol(savedProtocol);
-	setKittyGraphics({ unicodePlaceholders: savedPlaceholders });
 });
 
 describe("terminal.imageProtocol live setting", () => {
@@ -47,22 +35,22 @@ describe("terminal.imageProtocol live setting", () => {
 		Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
 		const settings = Settings.isolated({});
 		release = bindEffects(settings);
-		expect(TERMINAL.imageProtocol).toBe(ImageProtocol.Sixel);
+		expect(selectedImageProtocol(Bun.env)).toBe("sixel");
 		for (const [setting, protocol] of [
-			["kitty", ImageProtocol.Kitty],
-			["iterm2", ImageProtocol.Iterm2],
+			["kitty", "kitty"],
+			["iterm2", "iterm"],
 			["off", null],
 		] as const) {
 			cfgTerminalImageProtocol.set(settings, setting);
-			expect(TERMINAL.imageProtocol).toBe(protocol);
-			expect(isImageProtocolForced()).toBe(true);
+			expect(selectedImageProtocol(Bun.env)).toBe(protocol);
+			expect(selectedImageProtocol(Bun.env)).not.toBeUndefined();
 		}
 		cfgTerminalImageProtocol.set(settings, "auto");
-		expect(TERMINAL.imageProtocol).toBe(ImageProtocol.Sixel);
+		expect(selectedImageProtocol(Bun.env)).toBe("sixel");
 		delete Bun.env.PI_FORCE_IMAGE_PROTOCOL;
 		cfgTerminalImageProtocol.set(settings, "off");
 		cfgTerminalImageProtocol.set(settings, "auto");
-		expect(isImageProtocolForced()).toBe(false);
+		expect(selectedImageProtocol(Bun.env)).toBeUndefined();
 	});
 
 	it("recomputes placeholder support and applies the explicit Sixel passthrough gate", () => {
@@ -73,9 +61,9 @@ describe("terminal.imageProtocol live setting", () => {
 		const settings = Settings.isolated({});
 		release = bindEffects(settings);
 		cfgTerminalImageProtocol.set(settings, "kitty");
-		expect(getKittyGraphics().unicodePlaceholders).toBe(true);
+		expect(kittyPlaceholdersSupported("base", Bun.env, selectedImageProtocol(Bun.env) === "kitty")).toBe(true);
 		cfgTerminalImageProtocol.set(settings, "sixel");
-		expect(getKittyGraphics().unicodePlaceholders).toBe(false);
+		expect(kittyPlaceholdersSupported("base", Bun.env, selectedImageProtocol(Bun.env) === "kitty")).toBe(false);
 		Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
 		expect(isSixelPassthroughEnabled()).toBe(true);
 		cfgTerminalImageProtocol.set(settings, "off");

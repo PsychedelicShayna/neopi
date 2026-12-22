@@ -1,5 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import type { PersonaSourceField } from "@oh-my-pi/pi-tui/overlays/persona-config";
+import type { PersonaSourceField } from "../modes/view-model/overlays/persona-config";
 import type { Settings } from "../config/settings";
 import { CODEX_LIVE_PERSONA, resolveSelectedLivePersona } from "./personas";
 

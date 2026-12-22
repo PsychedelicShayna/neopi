@@ -1,91 +1,139 @@
-import { listPromptHelpers } from "@oh-my-pi/pi-utils/prompt";
-import {
-	type CallExpression,
-	type Expression,
-	type Node,
-	parseTemplate,
-	type SourceLocation,
-} from "@oh-my-pi/pi-utils/template";
+import { listPromptFilters, parseTemplate } from "@oh-my-pi/pi-utils/template";
+
+interface Position {
+	offset: number;
+	line: number;
+	column: number;
+}
 
 export interface PromptReference {
-	kind: "helper" | "variable" | "partial";
+	kind: "helper" | "variable";
 	name: string;
 	path: string;
-	loc: SourceLocation;
+	loc: { start: Position; end: Position };
 	expression: string;
 }
 
-const LOCAL_HELPERS = new Set(["jtdToTypeScript", "renderYieldSchema"]);
-
 export function globalPromptHelpers(): string[] {
-	return listPromptHelpers().filter(name => !LOCAL_HELPERS.has(name));
+	return Array.from(listPromptFilters()).filter(name => name !== "jtdToTypeScript" && name !== "renderYieldSchema");
 }
 
-/** Resolve references in lexical context, including each/with and parent paths. */
-export function analyzePromptReferences(text: string, localHelpers: readonly string[] = []): PromptReference[] {
-	const helpers = new Set([...globalPromptHelpers(), ...localHelpers]);
+/** Resolve runtime template references, mapping loop variables back to the iterable's context path. */
+export function analyzePromptReferences(text: string): PromptReference[] {
+	const nodes = parseTemplate(text);
+	type Node = (typeof nodes)[number];
+	type Expr = Extract<Node, { t: "output" }>["expr"];
 	const references: PromptReference[] = [];
-	function pathInContext(raw: string, contexts: string[]): string {
-		if (raw.startsWith("@root.")) return raw.slice(6);
-		if (raw === "@root") return "";
-		if (raw.startsWith("@")) return raw;
-		let path = raw;
-		let level = contexts.length - 1;
-		while (path.startsWith("../")) {
-			level = Math.max(0, level - 1);
-			path = path.slice(3);
+	const starts = [0];
+	for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+	function position(offset: number): Position {
+		let low = 0;
+		let high = starts.length;
+		while (low + 1 < high) {
+			const mid = (low + high) >>> 1;
+			if (starts[mid] <= offset) low = mid;
+			else high = mid;
 		}
-		path = path.replace(/^this(?:\.|\/|$)/, "").replace(/^\.\//, "");
-		if (path === ".") path = "";
-		path = path.replace(/\[([^\]]+)\]/g, "$1").replaceAll("/", ".");
-		return [contexts[level], path].filter(Boolean).join(".");
+		return { offset, line: low + 1, column: offset - starts[low] + 1 };
 	}
-	function add(kind: PromptReference["kind"], name: string, contexts: string[], loc: SourceLocation): void {
+	function add(kind: PromptReference["kind"], name: string, path: string, at: number): void {
+		const end = at + name.length;
 		references.push({
 			kind,
 			name,
-			path: kind === "variable" ? pathInContext(name, contexts) : name,
-			loc,
-			expression: text.slice(loc.start.offset, loc.end.offset),
+			path,
+			loc: { start: position(at), end: position(end) },
+			expression: text.slice(at, end),
 		});
 	}
-	function argument(expression: Expression, contexts: string[], fallback: SourceLocation): void {
-		if (expression.kind === "path") add("variable", expression.value, contexts, expression.loc ?? fallback);
-		else if (expression.kind === "call") call(expression, contexts, expression.loc ?? fallback, true);
-	}
-	function call(expression: CallExpression, contexts: string[], loc: SourceLocation, forceHelper = false): void {
-		const helper =
-			helpers.has(expression.name) ||
-			forceHelper ||
-			expression.args.length > 0 ||
-			Object.keys(expression.hash).length > 0;
-		add(helper ? "helper" : "variable", expression.name, contexts, expression.loc ?? loc);
-		for (const value of expression.args) argument(value, contexts, loc);
-		for (const value of Object.values(expression.hash)) argument(value, contexts, loc);
-	}
-	function walk(nodes: Node[], contexts: string[]): void {
-		for (const node of nodes) {
-			if (node.kind === "text") continue;
-			if (node.kind === "partial") {
-				add("partial", node.expression.name, contexts, node.loc);
-				for (const value of node.expression.args) argument(value, contexts, node.loc);
-				continue;
+	function visit(expr: Expr, locals: ReadonlyMap<string, string>, suffix = ""): string {
+		switch (expr.t) {
+			case "name": {
+				const root = locals.get(expr.name) ?? expr.name;
+				if (!root) return "";
+				add("variable", expr.name + suffix, root + suffix, expr.at);
+				return root + suffix;
 			}
-			call(node.expression, contexts, node.loc);
-			if (node.kind !== "block") continue;
-			if (node.inverse.length) add("helper", "else", contexts, node.loc);
-			const { name, args } = node.expression;
-			let childContexts = contexts;
-			if (["each", "with", "list", "table"].includes(name) && args[0]?.kind === "path") {
-				const child = pathInContext(args[0].value, contexts) + (name === "with" ? "" : "[]");
-				childContexts = [...contexts, child];
-			} else if (!helpers.has(name) && args.length === 0) {
-				childContexts = [...contexts, pathInContext(name, contexts)];
+			case "attr":
+				return visit(expr.object, locals, `.${expr.name}${suffix}`);
+			case "index":
+				visit(expr.index, locals);
+				return visit(expr.object, locals, expr.index.t === "literal" ? `.${expr.index.value}${suffix}` : "");
+			case "filter": {
+				const input = visit(expr.input, locals);
+				add("helper", expr.name, expr.name, text.indexOf(expr.name, expr.at));
+				for (const arg of expr.args) visit(arg, locals);
+				return input;
 			}
-			walk(node.body, childContexts);
-			walk(node.inverse, contexts);
+			case "defined":
+			case "not":
+			case "negate":
+				visit(expr.operand, locals);
+				break;
+			case "binary":
+				visit(expr.left, locals);
+				visit(expr.right, locals);
+				break;
+			case "conditional":
+				visit(expr.test, locals);
+				visit(expr.consequent, locals);
+				if (expr.alternate) visit(expr.alternate, locals);
+				break;
+			case "list":
+				for (const item of expr.items) visit(item, locals);
+				break;
+			case "dict":
+				for (const [key, value] of expr.entries) {
+					visit(key, locals);
+					visit(value, locals);
+				}
+		}
+		return "";
+	}
+	function walk(body: Node[], locals: Map<string, string>): void {
+		for (const node of body) {
+			switch (node.t) {
+				case "output":
+					visit(node.expr, locals);
+					break;
+				case "if": {
+					const after = new Map(locals);
+					walk(node.otherwise, after);
+					for (const branch of node.branches) {
+						visit(branch.test, locals);
+						const scope = new Map(locals);
+						walk(branch.body, scope);
+						for (const name of after.keys()) if (!scope.has(name)) after.delete(name);
+					}
+					for (const [name, value] of after) locals.set(name, value);
+					break;
+				}
+				case "for": {
+					const path = visit(node.iterable, locals);
+					if (node.separator) visit(node.separator, locals);
+					const scope = new Map(locals);
+					for (const name of node.targets) scope.set(name, node.targets.length === 1 && path ? `${path}[]` : "");
+					if (node.filter) visit(node.filter, scope);
+					scope.set("loop", "");
+					walk(node.body, scope);
+					walk(node.otherwise, locals);
+					break;
+				}
+				case "set":
+					if (node.expr) visit(node.expr, locals);
+					else walk(node.body, locals);
+					locals.set(node.name, "");
+					break;
+				case "block":
+					walk(node.body, locals);
+					break;
+				case "filter":
+					add("helper", node.name, node.name, text.indexOf(node.name, node.at));
+					for (const arg of node.args) visit(arg, locals);
+					walk(node.body, locals);
+			}
 		}
 	}
-	walk(parseTemplate(text), [""]);
+	walk(nodes, new Map());
 	return references;
 }

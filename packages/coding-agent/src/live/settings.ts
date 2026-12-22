@@ -3,15 +3,47 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register, type ScopeLike } from "../config/registry";
+import type { HostDeviceChoice } from "./routes";
+import { LIVE_VOICE_OPTIONS } from "./voices";
 import { type LivePersonaState, validateLivePersonaState } from "./personas";
-import { DEFAULT_LIVE_MODEL, LIVE_MODEL_OPTIONS } from "./protocol";
-import { DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS } from "./voices";
+import { LIVE_MODEL } from "./protocol";
+import { LIVE_MODEL_OPTIONS } from "../neolive/protocol";
+
+/** Values of `live.provider`: which service runs live calls when `live.endpoint` is unset. */
+export const LIVE_PROVIDER_CHOICES = ["auto", "codex", "stencil"] as const;
+export type LiveProviderChoice = (typeof LIVE_PROVIDER_CHOICES)[number];
+
+export const cfgLiveProvider = register({
+	id: "live.provider",
+	type: "enum",
+	values: LIVE_PROVIDER_CHOICES,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Provider",
+		description: "Service that runs live voice calls; live.endpoint overrides it",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Codex with an OpenAI Codex login, else Stencil Cloud with a Stencil account",
+			},
+			{ value: "codex", label: "Codex", description: "GPT-Live through your OpenAI Codex (ChatGPT) login" },
+			{
+				value: "stencil",
+				label: "Stencil Cloud",
+				description: "GPT-Live through Stencil Cloud, billed to your omp pass",
+			},
+		],
+	},
+});
 
 export const cfgLiveModel = register({
 	id: "live.model",
 	modelSelectors: "value",
 	type: "string",
-	default: DEFAULT_LIVE_MODEL,
+	default: LIVE_MODEL,
 	validate: value => {
 		if (value === undefined) return;
 		if (typeof value !== "string" || !value || /\s/.test(value)) {
@@ -22,25 +54,11 @@ export const cfgLiveModel = register({
 		tab: "providers",
 		group: "Services",
 		label: "Live Model",
-		description: "Model requested for the next live call; the service does not report which model answers",
+		description: "Model requested for the next /neolive call; the service does not report which model answers",
 		options: LIVE_MODEL_OPTIONS,
 	},
 });
 
-export const cfgLiveVoice = register({
-	id: "live.voice",
-	type: "string",
-	default: DEFAULT_LIVE_VOICE,
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Voice",
-		description: "Voice of realtime voice sessions; a custom live endpoint may take other names (set in config)",
-		options: LIVE_VOICE_OPTIONS,
-	},
-});
-
-/** Each scope owns its definitions; consumers resolve whole definitions by name, not by field. */
 export const cfgLivePersonaDefinitions = register({
 	id: "live.personaDefinitions",
 	type: "record",
@@ -55,170 +73,87 @@ export const cfgLivePersona = register({
 	id: "live.persona",
 	type: "string",
 	default: "default",
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Persona",
-		description: "Persona that drives the next /live call; edit personas in /live configure",
-		options: [
-			{ value: "default", label: "Default", description: "Built-in live voice instructions" },
-			{ value: "Codex", label: "Codex", description: "Optional built-in persona with its own model and voice" },
-		],
-	},
 });
 
 export const cfgLiveModelCatalogPath = register({
 	id: "live.modelCatalogPath",
 	type: "string",
 	default: "~/.bnuuy-agents/skills/model-catalog/catalog.json",
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Model Catalog",
-		description: "Path to the operator-editable model catalog JSON used for effort alerts.",
-	},
 });
 
-export const cfgLiveDelegationDelivery = register({
-	id: "live.delegationDelivery",
-	type: "enum",
-	values: ["steer", "followUp", "interrupt"],
-	default: "steer",
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Handoff Delivery",
-		description:
-			"While the main agent works, steer without cancelling, wait for it to yield, or interrupt and restart. If it’s idle, the handoff can start a new turn.",
-		options: [
-			{ value: "steer", label: "Steer without cancelling (default)" },
-			{ value: "followUp", label: "Queue as follow-up" },
-			{ value: "interrupt", label: "Interrupt and restart" },
-		],
-	},
-});
-
-export const cfgLiveSuppressDelegateKeyword = register({
-	id: "live.suppressDelegateKeyword",
+export const cfgLiveVoice = register({
+	id: "live.voice",
 	type: "string",
-	default: "Iris",
+	default: "",
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Live Direct-Address Keyword",
+		label: "Live Voice",
 		description:
-			"Begin with this phrase to skip automatic handoff. The main agent can still get transcript text or a direct send. Case and punctuation do not matter; blank disables.",
+			"Voice of realtime voice sessions, by id or name; empty uses the voice selected in your ChatGPT account (Stencil Cloud: marin). Stencil Cloud and a custom live endpoint take other names (set in config)",
+		options: LIVE_VOICE_OPTIONS,
 	},
 });
 
-export const cfgLiveForceUtteranceKeyword = register({
-	id: "live.forceUtteranceKeyword",
+export const cfgLiveInputDevice = register({
+	id: "live.inputDevice",
 	type: "string",
-	default: "relay",
+	default: undefined,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Live Force-Utterance Keyword",
-		description:
-			"Say this anywhere to delegate once speech is final. Direct address and block phrases take priority. Hold and quiet still apply. Leave blank to disable it.",
+		label: "Live Microphone",
+		description: "Microphone of live voice sessions on this machine, by device id; empty uses the system default",
+		options: "runtime",
 	},
 });
 
-export const cfgLiveHoldMode = register({
-	id: "live.holdMode",
+export const cfgLiveOutputDevice = register({
+	id: "live.outputDevice",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Speaker",
+		description: "Speaker of live voice sessions on this machine, by device id; empty uses the system default",
+		options: "runtime",
+	},
+});
+
+export const cfgLiveEchoCancellation = register({
+	id: "live.echoCancellation",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Live Hold Mode",
-		description:
-			"Hold automatic replies and handoffs until submission. This does not mute the mic, block direct sends to the main agent, or cut off a reply already authorized.",
+		label: "Live Echo Cancellation",
+		description: "Remove the call's own voice from this machine's microphone, so speakers work without headphones",
 	},
 });
 
-export const cfgLiveQuietFloorMs = register({
-	id: "live.quietFloorMs",
-	type: "number",
-	default: 0,
-	validate: value => {
-		if (typeof value === "number" && value < 0) throw new Error("Live quiet floor must not be negative");
-	},
+export const cfgLiveNoiseSuppression = register({
+	id: "live.noiseSuppression",
+	type: "boolean",
+	default: true,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Live Quiet Floor (ms)",
-		description:
-			"Wait this many ms after speech or edits before automatic replies or handoff delivery. Authorized replies can play, and Interrupt and restart may abort sooner. 0 removes this delay.",
-		options: [
-			{ value: "0", label: "Disabled (default)" },
-			{ value: "2000", label: "2000 ms" },
-			{ value: "5000", label: "5000 ms" },
-			{ value: "10000", label: "10000 ms" },
-		],
-	},
-});
-export const cfgLiveForceDelegateKeyword = register({
-	id: "live.forceDelegateKeyword",
-	type: "string",
-	default: "",
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Force-Delegate Keyword",
-		description:
-			"End the composer text or live transcript with this phrase to force a handoff after the required silence. Voice-only speech stays out. Leave blank to disable it.",
+		label: "Live Noise Suppression",
+		description: "Suppress steady background noise in this machine's microphone during live calls",
 	},
 });
 
-export const cfgLiveBlockDelegateKeyword = register({
-	id: "live.blockDelegateKeyword",
-	type: "string",
-	default: "",
+export const cfgLiveAutoGain = register({
+	id: "live.autoGain",
+	type: "boolean",
+	default: true,
 	ui: {
 		tab: "providers",
 		group: "Services",
-		label: "Live Block-Delegate Keyword",
-		description:
-			"Keep matching finalized speech out of automatic live handoffs. This does not redact the live transcript or block direct sends to the main agent. Restart live voice to change it.",
-	},
-});
-
-export const cfgLiveSubmitKeyword = register({
-	id: "live.submitKeyword",
-	type: "string",
-	default: "",
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Submit Keyword",
-		description:
-			"End a request with this phrase to release replies and handoffs after silence, even with Hold Mode off. The mic stays live; the voice agent may answer or delegate.",
-	},
-});
-
-export const cfgLiveSubmitSilenceMs = register({
-	id: "live.submitSilenceMs",
-	type: "number",
-	default: 2000,
-	validate: value => {
-		if (typeof value === "number" && value < 0) throw new Error("Live submit silence must not be negative");
-	},
-	ui: {
-		tab: "providers",
-		group: "Services",
-		label: "Live Submit Silence (ms)",
-		description:
-			"Milliseconds of silence before a trailing submit or force-delegate phrase runs. Speech must be final, and the quiet floor still applies if it is longer.",
-		options: [
-			{ value: "0", label: "No extra delay" },
-			{ value: "500", label: "500 ms" },
-			{ value: "1000", label: "1000 ms" },
-			{ value: "2000", label: "2000 ms (default)" },
-			{ value: "3000", label: "3000 ms" },
-			{ value: "5000", label: "5000 ms" },
-			{ value: "10000", label: "10000 ms" },
-		],
+		label: "Live Auto Gain",
+		description: "Level this machine's microphone volume automatically during live calls",
 	},
 });
 
@@ -245,7 +180,7 @@ export const cfgLiveEndpoint = register({
 		group: "Services",
 		label: "Live Endpoint",
 		description:
-			"Overrides automatic live voice routing with an OpenAI Realtime WebRTC-compatible server; empty prefers Codex, then an eligible NeoProxy login",
+			"Base URL of an OpenAI Realtime WebRTC-compatible server (e.g. http://127.0.0.1:8080/v1) used for live voice instead of Codex or Stencil Cloud; empty uses live.provider",
 	},
 });
 
@@ -262,7 +197,79 @@ export const cfgLiveApiKey = register({
 	},
 });
 
-/** The voice a live session uses: an explicit choice, else the `live.voice` setting, else the default. */
-export function resolveLiveVoice(scope: ScopeLike, voice?: string): string {
-	return voice?.trim() || cfgLiveVoice.get(scope).trim() || DEFAULT_LIVE_VOICE;
+export const cfgLiveSleepPrevention = register({
+	id: "live.sleepPrevention",
+	type: "enum",
+	values: ["off", "idle", "display"] as const,
+	default: "off",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Sleep Prevention",
+		description:
+			"Keep the machine awake for the whole connected live call, including while listening and between turns; manual locking still works",
+		options: [
+			{ value: "off", label: "Off", description: "Hold nothing beyond power.sleepPrevention during agent turns" },
+			{ value: "idle", label: "Prevent Idle Sleep", description: "Keep the system awake (macOS `caffeinate -i`)" },
+			{
+				value: "display",
+				label: "Prevent Display Sleep",
+				description: "Also keep the display from idle-sleeping (macOS `caffeinate -i -d`)",
+			},
+		],
+	},
+});
+
+export const cfgLiveIdleStopMinutes = register({
+	id: "live.idleStopMinutes",
+	type: "number",
+	default: 10,
+	validate: raw => {
+		if (typeof raw === "number" && raw < 0) {
+			throw new Error(`Invalid live.idleStopMinutes: expected 0 or more minutes, got ${raw}.`);
+		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Idle Stop",
+		description:
+			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "2", label: "2 minutes" },
+			{ value: "5", label: "5 minutes" },
+			{ value: "10", label: "10 minutes" },
+			{ value: "15", label: "15 minutes" },
+			{ value: "30", label: "30 minutes" },
+			{ value: "60", label: "1 hour" },
+		],
+	},
+});
+
+/** The host devices the live settings name; unset fields are the system defaults. */
+export function liveHostDeviceChoice(scope: ScopeLike): HostDeviceChoice {
+	const inputDevice = cfgLiveInputDevice.get(scope)?.trim();
+	const outputDevice = cfgLiveOutputDevice.get(scope)?.trim();
+	return { ...(inputDevice ? { inputDevice } : {}), ...(outputDevice ? { outputDevice } : {}) };
+}
+
+/** Microphone processing of host-route live calls (`live.echoCancellation`, `live.noiseSuppression`, `live.autoGain`). */
+export interface LiveAudioProcessing {
+	readonly echoCancellation: boolean;
+	readonly noiseSuppression: boolean;
+	readonly autoGain: boolean;
+}
+
+export function liveAudioProcessing(scope: ScopeLike): LiveAudioProcessing {
+	return {
+		echoCancellation: cfgLiveEchoCancellation.get(scope),
+		noiseSuppression: cfgLiveNoiseSuppression.get(scope),
+		autoGain: cfgLiveAutoGain.get(scope),
+	};
+}
+
+/** The voice a live session asks for: an explicit choice, else the `live.voice` setting; unset uses the account's voice. */
+export function resolveLiveVoice(scope: ScopeLike, voice?: string): string | undefined {
+	return voice?.trim() || cfgLiveVoice.get(scope).trim() || undefined;
 }

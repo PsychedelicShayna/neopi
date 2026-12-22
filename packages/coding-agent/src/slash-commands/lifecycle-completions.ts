@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { AutocompleteItem } from "@oh-my-pi/pi-tui";
+import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	listAllSessions,

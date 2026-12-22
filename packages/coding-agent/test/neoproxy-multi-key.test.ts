@@ -254,7 +254,7 @@ describe("NeoProxy multi-key aggregation", () => {
 		let pending: Promise<unknown> | undefined;
 		const ctx = {
 			oauthManualInput: new OAuthManualInputManager(),
-			editor: { setText: () => {} } as unknown as InteractiveModeContext["editor"],
+			composer: { clearDraft: () => {} },
 			session: { modelRegistry: registry } as unknown as InteractiveModeContext["session"],
 			showStatus: () => {},
 			showWarning: () => {},

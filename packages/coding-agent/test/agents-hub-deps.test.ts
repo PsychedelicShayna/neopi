@@ -163,7 +163,7 @@ describe("agents hub scoped definitions", () => {
 			["user", true],
 		]);
 		expect(await Bun.file(sourceFile).text()).toBe(parkedBody);
-		const active = await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts });
+		const active = await discoverAgents(f.cwd, undefined, undefined, undefined, { sessionDir: f.artifacts });
 		expect(active.agents.find(agent => agent.name === "review")?.filePath).toBe(target);
 		f.deps.dispose?.();
 	});
@@ -201,6 +201,13 @@ describe("agents hub scoped definitions", () => {
 		await f.deps.saveDefinition("project", parked, parked, undefined, "enable");
 		expect((await f.deps.loadAgents()).find(item => item.filePath === file)?.disabled).toBe(false);
 		expect(await Bun.file(file).text()).toBe(markdown);
+		const current = (await f.deps.loadAgents()).find(item => item.filePath === file)!;
+		const changed = `# External note\n${await Bun.file(sidecar).text()}`;
+		await Bun.write(sidecar, changed);
+		await expect(f.deps.saveDefinition("project", current, current)).rejects.toThrow(/changed since/);
+		await expect(f.deps.deleteDefinition!(current)).rejects.toThrow(/changed since/);
+		expect(await Bun.file(sidecar).text()).toBe(changed);
+		expect(await Bun.file(file).text()).toBe(markdown);
 		f.deps.dispose?.();
 	});
 
@@ -218,7 +225,7 @@ describe("agents hub scoped definitions", () => {
 		expect(target).toBe(path.join(f.sessionAgents, "review (copy) 3.md"));
 		const findCopy = async () => (await f.deps.loadAgents()).find(agent => agent.filePath === target)!;
 		const effective = async () =>
-			(await discoverAgents(f.cwd, undefined, undefined, { sessionDir: f.artifacts })).agents;
+			(await discoverAgents(f.cwd, undefined, undefined, undefined, { sessionDir: f.artifacts })).agents;
 		const copy = await findCopy();
 		expect(copy).toMatchObject({ name: "review (copy) 3", disabled: true, scopeEnabled: false, tools: ["read"] });
 		expect((await effective()).some(agent => agent.filePath === target)).toBe(false);
@@ -250,6 +257,10 @@ describe("agents hub scoped definitions", () => {
 		const changed = definition("review", "Changed outside the editor.");
 		await Bun.write(file, changed);
 		await Bun.write(target, changed);
+		await expect(f.deps.saveDefinition("project", { ...source, description: "dirty" }, source)).rejects.toThrow(
+			/changed since/,
+		);
+		await expect(f.deps.deleteDefinition!(source)).rejects.toThrow(/changed since/);
 		await expect(f.deps.saveDefinition("session", source, source, undefined, "copy")).rejects.toThrow(
 			/changed since/,
 		);
@@ -531,7 +542,9 @@ describe("agents hub scoped definitions", () => {
 			await f.deps.assertDefinitionWritable(agent.filePath!); // Ctrl+G's controller boundary
 			await f.deps.saveDefinition(agent.scope!, { ...agent, systemPrompt: "Edited" }, agent);
 			expect(await Bun.file(agent.filePath!).text()).toContain("Edited");
-			await f.deps.deleteDefinition!(agent);
+			await expect(f.deps.deleteDefinition!(agent)).rejects.toThrow(/changed since/);
+			const edited = (await f.deps.loadAgents()).find(row => row.filePath === agent.filePath)!;
+			await f.deps.deleteDefinition!(edited);
 			expect(await exists(agent.filePath!)).toBe(false);
 		}
 		await expect(

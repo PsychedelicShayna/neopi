@@ -1,6 +1,3 @@
-import { subprocessToolRegistry } from "./subprocess-tool-registry";
-import { isTaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
 /**
  * Task tool - Delegate tasks to specialized agents.
  *
@@ -12,10 +9,12 @@ import { taskSubprocessRenderer } from "@oh-my-pi/pi-tui/tools/subprocess";
  * Supports:
  *   - Single agent spawn per call (parallelism = parallel task calls)
  *   - Batch spawning + shared context per call when `task.batch` is enabled
- *   - Background execution through AsyncJobManager when `async.enabled` is enabled
+ *   - Background execution through AsyncJobManager for nonblocking agents
  *   - Progress tracking via JSON events
  *   - Session artifacts for debugging
  */
+import { subprocessToolRegistry } from "./subprocess-tool-registry";
+import { isTaskToolDetails } from "./task-details";
 import * as path from "node:path";
 import type {
 	AgentTool,
@@ -24,44 +23,41 @@ import type {
 	ToolSpeculationPolicy,
 } from "@oh-my-pi/pi-agent-core";
 import type { ToolCallExample, Usage } from "@oh-my-pi/pi-ai";
+import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $env, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
 import taskCoordinationAdvisoryTemplate from "../prompts/tools/task-coordination-advisory.md" with { type: "text" };
+import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
-import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { type: "text" };
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
-import { cfgEffortPolicyMode } from "../config/effort-policy";
-import { cfgRoutingPolicies, fillRoutingPolicy, parseRoutingPolicySelector } from "../config/routing-policies";
-import { resolveConfiguredModelPatterns } from "../config/model-resolver";
-import { TASK_EFFORTS, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
+import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
 import { type AgentDefinition, canSpawnAtDepth, getTaskSchema, type TaskToolSchemaInstance } from "./types";
-import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobError, type AsyncJobManagerApi } from "../async";
-import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
-import { AgentRegistry, isResumable } from "../registry/agent-registry";
-import { type DiscoveryResult, discoverAgents } from "./discovery";
+import type { AgentProgress, SingleResult, TaskItem, TaskParams, TaskToolDetails } from "./task-details";
+import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { cancelAgentRegistration } from "../async/job-control";
+import { AGENT_KILL_LABEL } from "../session/messages";
+import { callerTranscriptStorage, hasResolvableTranscript } from "../internal-urls/registry-helpers";
+import { type DiscoveryResult, discoverAgents, getAgentDiscoverySources } from "./discovery";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
-import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
-import { repairTaskParams } from "@oh-my-pi/pi-tui/tools/task-repair-args";
+import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
@@ -71,14 +67,13 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { SpawnRun, type SpawnPermit } from "./spawn-run";
+import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
-import type { SubagentToolResult } from "./executor";
+import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
-
-import { cfgAsyncEnabled } from "../tools/settings";
 import {
+	cfgTaskAgentModelOverrides,
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
@@ -92,6 +87,12 @@ import {
 	cfgTaskStructured,
 	perCallModelEnabled,
 } from "./settings";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
+import { cfgEffortPolicyMode } from "../config/effort-policy";
+import { parseRoutingPolicySelector } from "../config/routing-policies";
+import { fillRoutingPolicy } from "../config/routing-policies";
+import { resolveConfiguredModelPatterns } from "../config/model-resolver";
 
 function createUsageTotals(): Usage {
 	return {
@@ -156,7 +157,7 @@ export type {
 	SubagentLifecyclePayload,
 	SubagentProgressPayload,
 } from "./types";
-export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "./task-details";
 export * from "./result-summary";
 export {
 	TASK_SUBAGENT_EVENT_CHANNEL,
@@ -168,6 +169,7 @@ export {
 interface TaskDescriptionOptions {
 	cwd: string;
 	agents: readonly AgentDefinition[];
+	sessionAgents: readonly AgentDefinition[];
 	hasModelMentions: boolean;
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
@@ -179,24 +181,43 @@ interface TaskDescriptionOptions {
 	evalToolsEnabled: boolean;
 	structured: boolean;
 	steps: boolean;
-	asyncEnabled: boolean;
 	ircEnabled: boolean;
 	asyncGuidance: string;
-	defaultAgent: string;
-	routingPolicies?: { selector: string; model: string; effort: string; boundary: string }[];
+	parentSpawns: string;
+	strictSchemaDefault: boolean;
+	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
+	settings: Settings;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
 function renderDescription(options: TaskDescriptionOptions): string {
+	const spawnPolicy = resolveSpawnPolicy(options.parentSpawns);
 	const spawningDisabled = options.agents.length === 0;
-	const renderedAgents = options.agents.map(agent => ({
-		name: agent.name,
-		description: `${agent.description}\nHarness: ${agent.harness ?? "omp"}`,
-		readOnly: isReadOnlyAgent(agent),
-		blocking: agent.blocking === true,
-		// Marked only while `task.structured` is off; with it on, every agent's result is structured.
-		structured: !options.structured && agent.structured === true,
-	}));
+	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
+	const renderedAgents = options.agents.map(agent => {
+		const configured = configuredAgentModels(
+			agent,
+			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
+			options.settings,
+		);
+		return {
+			name: agent.name,
+			description: agent.description,
+			...configured,
+			// A user-tagged model the spawn still dispatches: it runs or the spawn fails, never the caller's model.
+			pinned:
+				options.sessionAgents.includes(agent) &&
+				configured.models?.length === 1 &&
+				configured.models[0] === agent.model?.[0],
+			readOnly: isReadOnlyAgent(agent),
+			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
+			// `yield` is internal plumbing, never a capability the spawner routes on.
+			tools: agent.tools?.filter(tool => tool !== "yield"),
+			blocking: agent.blocking === true,
+			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
+			structured: !options.structured && agent.structured === true,
+		};
+	});
 	const scoutAvailable = options.agents.some(agent => agent.name === "scout");
 	return renderPromptAsset(
 		"tools/task.md",
@@ -205,30 +226,72 @@ function renderDescription(options: TaskDescriptionOptions): string {
 			agents: renderedAgents,
 			scoutAvailable,
 			spawningDisabled,
-			defaultAgent: options.agents.some(agent => agent.name === options.defaultAgent)
-				? options.defaultAgent
-				: undefined,
-			steps: options.steps,
-			hasStructuredAgents: renderedAgents.some(agent => agent.structured),
-			asyncGuidance: options.asyncGuidance,
+			defaultAgent: spawnPolicy.defaultAgent,
 			isolationEnabled: options.isolationEnabled,
 			applyIsolatedChanges: options.applyIsolatedChanges,
 			batchEnabled: options.batchEnabled,
 			effortEnabled: options.effortEnabled,
-			legacyEffort: options.effortMode === "legacy",
 			perCallModelEnabled: options.perCallModelEnabled,
 			perCallModelAdvertisement: options.perCallModelAdvertisement,
 			evalToolsEnabled: options.evalToolsEnabled,
 			structured: options.structured,
-			asyncEnabled: options.asyncEnabled,
+			steps: options.steps,
 			hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
+			hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 			hasModelMentions: options.hasModelMentions,
+			legacyEffort: options.effortMode === "legacy",
 			ircEnabled: options.ircEnabled,
-			routingPolicies: options.routingPolicies,
+			asyncGuidance: options.asyncGuidance,
+			strictSchemaDefault: options.strictSchemaDefault,
 		},
 		{ cwd: options.cwd },
 	);
 }
+
+/**
+ * The model candidates an agent's override or frontmatter configures, in the order the spawn
+ * tries them, with role aliases expanded (`@slow` names models, not the role's usual one).
+ * `modelRole` is set only when the whole selector is one role alias. Static config only, so
+ * the description stays prompt-cache stable; which candidate is available is decided at spawn.
+ * Empty when the agent follows the caller's model.
+ */
+function configuredAgentModels(
+	agent: AgentDefinition,
+	override: string | string[] | undefined,
+	settings: Settings,
+): { models?: string[]; modelRole?: string } {
+	const { source, patterns } = resolveEffectiveAgentModelSelection({
+		settingsOverride: override,
+		agentModel: agent.model,
+		settings,
+	});
+	if (source === undefined || patterns.length === 0) return {};
+	const selectors = normalizeModelPatternList(source);
+	const [selector] = selectors;
+	const isRole = selectors.length === 1 && selector.startsWith("@") && selector !== patterns[0];
+	return isRole ? { models: patterns, modelRole: selector } : { models: patterns };
+}
+/**
+ * Append the spawn advisory to a result's first text part (or as a new part). Returns a fresh result
+ * rather than mutating the caller's: an in-place edit on a shared/cached AgentToolResult would be a hidden trap.
+ */
+function appendAdvisory(
+	result: AgentToolResult<TaskToolDetails>,
+	advisory: string | undefined,
+): AgentToolResult<TaskToolDetails> {
+	if (!advisory) return result;
+	let appended = false;
+	const content = result.content.map(part => {
+		if (!appended && part.type === "text" && typeof part.text === "string") {
+			appended = true;
+			return { ...part, text: `${part.text}\n\n${advisory}` };
+		}
+		return part;
+	});
+	if (!appended) content.push({ type: "text", text: advisory });
+	return { ...result, content };
+}
+
 function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
 	return {
 		content: [{ type: "text", text }],
@@ -297,6 +360,12 @@ function normalizeTaskEffort(effort: TaskParams["effort"]): TaskEffort | undefin
 	return concrete;
 }
 
+/** Reject an unknown `wake` policy on internal/stale-transcript calls that bypass the wire schema. */
+function validateWake(wake: TaskParams["wake"], label: string): string | undefined {
+	if (wake === undefined || wake === "each" || wake === "all") return undefined;
+	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -336,6 +405,9 @@ function validateSpawnParams(
 	const mode = cfgEffortPolicyMode.get(settings);
 	const tasks = params.tasks;
 	if (batchEnabled && tasks !== undefined) {
+		if (typeof tasks === "string") {
+			return '`tasks` must be an array of task items, not a JSON string. Pass a real JSON array, e.g. [{"task":"instructions","solutionSpace":"Open-ended"}].';
+		}
 		if (!Array.isArray(tasks) || tasks.length === 0) {
 			return `Missing \`tasks\`. Provide at least one task item with \`${stepsEnabled ? "steps" : "task"}\`.`;
 		}
@@ -351,6 +423,8 @@ function validateSpawnParams(
 			if (effortError) return effortError;
 			const modelError = validateModel(item, label, settings);
 			if (modelError) return modelError;
+			const wakeError = validateWake(item.wake, label);
+			if (wakeError) return wakeError;
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
@@ -366,7 +440,7 @@ function validateSpawnParams(
 		if (typeof params.context !== "string" || params.context.trim() === "") {
 			return "Missing `context`. Provide the shared background for this batch — goal, constraints, and any contract the tasks share.";
 		}
-		return undefined;
+		return validateWake(params.wake, "The call");
 	}
 	if (batchEnabled && params.task === undefined && params.steps === undefined) {
 		return "Missing `tasks`. Provide a `tasks` array (one subagent per item) with a shared `context`.";
@@ -652,26 +726,15 @@ export function composeSpawnAdvisory(args: {
 class TaskJobError extends AsyncJobError {}
 
 /**
- * Process-level create-time discovery memo and published snapshots, keyed by
- * resolved cwd, the exact effective `extensions` array and the root
- * conversation's Session definitions directory.
+ * Process-level create-time discovery memo and published reload snapshots,
+ * keyed by resolved cwd, effective extension roots and discovery providers.
  *
- * `TaskTool.create` runs for every (sub)agent session in this process. Sessions
- * may share a cwd while carrying different overlay/runtime extension settings
- * or root conversations, so cwd alone is not an isolation boundary. Every scan
- * publishes its definitions under the key it was scanned for; a task tool's
- * roster reads only its session's current key, so a tool retained across a
- * session transition never advertises the previous session's definitions.
- * While that key has no snapshot yet (a switch or relocation before its scan
- * lands), the roster shows the same root's session-independent snapshot, which
- * every Session scan also publishes. Execution-time discovery (`#runSpawn`)
- * intentionally stays fresh. The memo also tracks the live `discoverAgents`
- * binding: test spies swap that binding, which invalidates both caches.
- *
- * Keys are pruned to sessions in use: {@link retainAgentDiscovery} registers a
- * live session, and every refresh drops keys no retained session currently
- * resolves, so retained data and a reload's rescans track live conversations
- * and active subagents rather than session history.
+ * Startup can begin the scan before a ToolSession exists. `TaskTool.create`
+ * looks up the session's current identity so it shares that work only if the
+ * scope and settings still match. Explicit reloads replace only the matching
+ * snapshot; execution-time discovery stays fresh.
+ * The memo tracks the live `discoverAgents` binding, so a test spy invalidates
+ * both caches automatically.
  */
 const discoveryMemo = new Map<string, Promise<DiscoveryResult>>();
 const discoverySnapshots = new Map<string, AgentDefinition[]>();
@@ -691,7 +754,7 @@ const discoveryConsumers = new Set<AgentDiscoveryConsumer>();
 
 /** Cache prefix shared by sessions with one filesystem root and effective extension-root struct. */
 function discoveryRootKey(cwd: string, extensionRoots?: EffectiveExtensionRoots): string {
-	return `${path.resolve(cwd)}\0${JSON.stringify(extensionRoots ?? null)}\0`;
+	return `${path.resolve(cwd)}\0${getAgentDiscoverySources()}\0${JSON.stringify(extensionRoots ?? null)}\0`;
 }
 
 /** Stable cache identity: root, extension roots and the root conversation's Session definitions directory. */
@@ -751,7 +814,7 @@ function discoverAgentsForCreate(
 	const key = discoveryCacheKey(cwd, extensionRoots, sessionDir);
 	let pending = discoveryMemo.get(key);
 	if (!pending) {
-		pending = fn(cwd, undefined, extensionRoots, sessionDir ? { sessionDir } : undefined);
+		pending = fn(cwd, undefined, extensionRoots, getAgentDiscoverySources(), { sessionDir });
 		discoveryMemo.set(key, pending);
 		discoveryKeyArgs.set(key, { extensionRoots, sessionDir });
 		pending.then(
@@ -834,6 +897,24 @@ function formatApprovalSteps(steps: unknown): string[] {
 	);
 }
 
+/**
+ * An async call's `details.async.state` from its async (non-blocking) spawns' latest runs: running until
+ * each settles, then failed if any did.
+ */
+function asyncCallState(
+	spawns: readonly { blocking?: boolean }[],
+	progress: readonly AgentProgress[],
+): "running" | "completed" | "failed" {
+	let failed = false;
+	for (let index = 0; index < progress.length; index++) {
+		if (spawns[index]?.blocking) continue;
+		const status = progress[index]?.status;
+		if (status === "pending" || status === "running") return "running";
+		if (status === "failed" || status === "aborted") failed = true;
+	}
+	return failed ? "failed" : "completed";
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -844,8 +925,7 @@ const NO_TASK_EXAMPLES: readonly ToolCallExample[] = [];
  * Task tool - Delegate tasks to specialized agents.
  *
  * Each call spawns one subagent — or, with `task.batch`, one per `tasks[]`
- * item. When `async.enabled` is on, spawns run as AsyncJobManager jobs; when
- * disabled, the tool blocks until every spawn finishes.
+ * item. Blocking agents return inline; other spawns use the session’s job manager.
  */
 export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetails, Theme> {
 	readonly name = "task";
@@ -923,11 +1003,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	// calls still normalize through arktype; `execute()` resolves `agent`
 	// defaults independently, so the success path is unchanged.
 	readonly lenientArgValidation = true;
-	readonly renderResult = renderResult;
-	// Suppress the streaming call preview once a (partial or final) result exists
-	// so the task renders as ONE block that transitions in place — not a pending
-	// call frame stacked above the result frame. Mirrors `taskToolRenderer`.
-	readonly mergeCallAndResult = true;
+
 	readonly #blockedAgent: string | undefined;
 	/**
 	 * One semaphore per TaskTool instance (i.e. per session): bounds concurrent
@@ -945,6 +1021,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	};
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
 	readonly #launchSessions = new Map<string, TaskLaunchSession>();
+	/**
+	 * Report sinks of async calls, keyed by the agent each spawned: a later turn
+	 * of that agent (a message after its run ended) reports its job on the call
+	 * that started it. Fed through `ExecutorOptions.onWakeJob`. An entry lives
+	 * while the registry knows its agent ({@link #setWakeJobSink}).
+	 */
+	readonly #wakeJobSinks = new Map<string, (update: WakeJobUpdate) => void>();
+	/** Drops the sinks of agents the registry removes; subscribed only while {@link #wakeJobSinks} holds any. */
+	#unwatchRemovedAgents: (() => void) | undefined;
 	readonly #launcher: TaskLauncher = {
 		spawns: args => {
 			const plan = planSpawns(
@@ -967,10 +1052,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		stream: {
 			open: async context => {
 				if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;
-				if (!context.coordinator.authorizeLaunch) return undefined;
 				const id = context.parentToolCallId;
 				const session = new TaskLaunchSession({
-					sink: context.coordinator,
+					authorizer: context.coordinator,
 					tool: this,
 					launcher: this.#launcher,
 					onClose: () => {
@@ -1005,7 +1089,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							(policy.allowedAgents === null || policy.allowedAgents.includes(name)),
 					)
 				: [];
-		return { agents, hasModelMentions: sessionAgents.length > 0, policy };
+		return { agents, sessionAgents, hasModelMentions: sessionAgents.length > 0, policy };
 	}
 
 	// Keep the registration stable between requests; the append-only prompt cache keys examples by identity.
@@ -1064,31 +1148,32 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		});
 	}
 
-	renderCall(args: unknown, options: Parameters<typeof renderTaskCall>[1], theme: Theme) {
-		const params = { ...repairTaskParams(args as TaskParams) };
-		params.routingPreview = [];
-		for (const item of params.tasks ?? [params]) {
+	/** Resolved call labels only. The renderer never receives session settings. */
+	routingPreview(args: unknown): string[] | undefined {
+		if (!isRecord(args)) return undefined;
+		const params = repairTaskParams(args as TaskParams);
+		const preview: string[] = [];
+		for (const item of Array.isArray(params.tasks) ? params.tasks : [params]) {
+			if (typeof item?.agent !== "string") continue;
 			try {
 				const reference = item.agent ? parseRoutingPolicySelector(item.agent) : undefined;
 				if (!reference) continue;
 				const fields = fillRoutingPolicy(this.session.settings, reference);
 				const model = resolveConfiguredModelPatterns(fields.model, this.session.settings).join(", ");
-				params.routingPreview.push(`${item.agent} · model: ${model} · effort: ${item.effort ?? fields.effort}`);
+				preview.push(`${item.agent} · model: ${model} · effort: ${item.effort ?? fields.effort}`);
 			} catch (error) {
-				params.routingPreview.push(error instanceof Error ? error.message : String(error));
+				preview.push(error instanceof Error ? error.message : String(error));
 			}
 		}
-		return renderTaskCall(params, options, theme);
+		return preview.length ? preview : undefined;
 	}
-
 	/** Background-job lifecycle contract; inherited by extension replacements that delegate to Task. */
 	get delegationGuidance(): string {
-		if (!cfgAsyncEnabled.get(this.session.settings)) return "";
 		return renderPromptAsset(
 			"tools/task-async-contract.md",
 			taskAsyncContractTemplate,
 			{
-				ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+				ircEnabled: isSessionIrcEnabled(this.session),
 				waitTool: hasWaitTool(this.session),
 			},
 			{ cwd: this.session.cwd, kind: "notice" },
@@ -1097,7 +1182,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 	/** Dynamic description that reflects current task settings and the session's current discovery key. */
 	get description(): string {
-		const { agents, hasModelMentions, policy } = this.#roster("description");
+		const { agents, sessionAgents, hasModelMentions } = this.#roster("description");
 		const planMode = this.session.getPlanModeState?.()?.enabled === true;
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
@@ -1113,6 +1198,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return renderDescription({
 			cwd: this.session.cwd,
 			agents,
+			sessionAgents,
 			hasModelMentions,
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
@@ -1123,21 +1209,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),
-			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			steps: cfgTaskSteps.get(this.session.settings),
+			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
-			defaultAgent: policy.defaultAgent,
-			routingPolicies: Object.entries(cfgRoutingPolicies.get(this.session.settings)).flatMap(([name, policy]) =>
-				Object.keys(policy.slots).map(slot => {
-					const fields = fillRoutingPolicy(this.session.settings, { policy: name, slot });
-					return {
-						selector: `policy:${name}/${slot}`,
-						model: resolveConfiguredModelPatterns(fields.model, this.session.settings).join(", "),
-						effort: fields.effort!,
-						boundary: fields.boundary!,
-					};
-				}),
-			),
+			parentSpawns: this.session.getSessionSpawns() ?? "*",
+			strictSchemaDefault: this.session.outputSchemaMode === "strict",
+			settings: this.session.settings,
 		});
 	}
 	private constructor(private readonly session: ToolSession) {
@@ -1172,6 +1249,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * and lenient argument fallbacks still deliver the field, and honoring it
 	 * would override the agent's configured thinking selector.
 	 */
+	/** Isolation request plus the session's agent block, LSP/IRC switches, and runtime cap, shared by preflight and dispatch. */
+	#sessionRunParams(
+		params: TaskParams,
+	): Pick<StructuredSubagentRequest, "isolation" | "blockedAgent" | "enableLsp" | "enableIrc" | "maxRuntimeMs"> {
+		return {
+			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			blockedAgent: this.#blockedAgent,
+			enableLsp: this.session.enableLsp ?? true,
+			enableIrc: isSessionIrcEnabled(this.session),
+			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+		};
+	}
+
 	#effortParams(params: TaskParams): Pick<StructuredSubagentRequest, "effort"> {
 		if (params.effort === undefined || !cfgTaskEnableEffort.get(this.session.settings)) return {};
 		return { effort: normalizeTaskEffort(params.effort) };
@@ -1187,6 +1277,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (!manager) {
 			manager = new AgentOutputManager(this.session.getArtifactsDir ?? (() => null), {
 				settings: this.session.settings,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
 			});
 			this.session.agentOutputManager = manager;
 		}
@@ -1201,6 +1292,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 	}): SpawnRun {
+		const { agentId } = spawn;
+		const onWakeJob =
+			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
 			this.#permit,
 			run =>
@@ -1209,15 +1303,37 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.params,
 					run.signal,
 					run.onUpdate,
-					spawn.agentId,
+					agentId,
 					spawn.index,
 					spawn.detached,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
+					onWakeJob,
 				),
-			{ agentId: spawn.agentId, detached: spawn.detached },
+			{ agentId, detached: spawn.detached },
+			agentId ? () => this.#retireDiscarded(agentId) : undefined,
 		);
+	}
+
+	/**
+	 * Kill the agent of a discarded speculative run (#22001). No job or call
+	 * result ever carries its outcome, so left alone it would idle, park, and
+	 * read as one of this session's children that never reported back.
+	 */
+	async #retireDiscarded(agentId: string): Promise<void> {
+		try {
+			const ownerId = this.session.getAgentId?.() ?? undefined;
+			const outcome = await cancelAgentRegistration(this.session, ownerId, agentId, AGENT_KILL_LABEL);
+			if (outcome.status === "already_completed") {
+				logger.warn("task: discarded speculative agent was not fully retired", {
+					agentId,
+					message: outcome.message,
+				});
+			}
+		} catch (error) {
+			logger.warn("task: failed to retire discarded speculative agent", { agentId, error: String(error) });
+		}
 	}
 
 	/**
@@ -1238,8 +1354,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		} catch {
 			return undefined;
 		}
-		const detached =
-			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
+		const detached = this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
 		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
@@ -1275,28 +1390,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			...spawnModelFields(params),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
-			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
-			blockedAgent: this.#blockedAgent,
-			enableLsp: this.session.enableLsp ?? true,
-			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+			...this.#sessionRunParams(params),
 		});
 	}
 
-	/**
-	 * Scan (memoized) and publish the agents a TaskTool for `session` offers,
-	 * keyed by cwd, extension roots and Session definitions directory, together
-	 * with the root's session-independent snapshot its roster falls back to.
-	 */
-	static async discoverAgents(session: ToolSession): Promise<AgentDefinition[]> {
-		const cwd = session.cwd;
-		const roots = session.effectiveExtensionRoots?.();
-		const sessionDir = sessionDefinitionsDir(session);
-		const [result] = await Promise.all([
-			discoverAgentsForCreate(cwd, roots, sessionDir),
-			sessionDir ? discoverAgentsForCreate(cwd, roots) : undefined,
-		]);
-		return result.agents;
+	/** Start or reuse discovery of the agents a TaskTool will offer for this session scope. */
+	static async discoverAgents(session: AgentDiscoveryConsumer): Promise<AgentDefinition[]> {
+		return (
+			await discoverAgentsForCreate(session.cwd, session.effectiveExtensionRoots?.(), sessionDefinitionsDir(session))
+		).agents;
 	}
 
 	/** Create a TaskTool synchronously once {@link TaskTool.discoverAgents} has published the session's agents. */
@@ -1401,8 +1503,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// `blocking: true` runs inline on this turn (the parent waits on its
 		// result); every other item becomes a background job when async
 		// execution is available.
-		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
-		const manager = asyncEnabled ? this.session.asyncJobManager : undefined;
+		const manager = this.session.asyncJobManager;
 		const asyncItems = manager ? spawnItems.filter((_, index) => !itemBlocking[index]) : [];
 		// Runs started while the call streamed. An item runs detached iff it
 		// becomes a background job here; a run launched under the other mode
@@ -1417,15 +1518,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgTaskMaxRecursionDepth.get(this.session.settings),
 			this.session.taskDepth ?? 0,
 		);
-		const ircEnabled = isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0);
+		const ircEnabled = isSessionIrcEnabled(this.session);
 
 		if (!manager || asyncItems.length === 0) {
-			// Sync fallback: async execution disabled, orphaned host that never
-			// wired a job manager, or every item's agent type declares
-			// `blocking: true`.
-			if (asyncEnabled && !this.session.asyncJobManager) {
-				logger.warn("task: no AsyncJobManager registered; falling back to sync execution");
-			}
+			// Blocking agents and standalone hosts without a job manager return inline.
 			const advisory = this.session.suppressSpawnAdvisory
 				? undefined
 				: composeSpawnAdvisory({
@@ -1448,17 +1544,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				signal,
 				onUpdate,
 			);
-			if (!advisory) return result;
-			let appended = false;
-			const content = result.content.map(part => {
-				if (!appended && part.type === "text" && typeof part.text === "string") {
-					appended = true;
-					return { ...part, text: `${part.text}\n\n${advisory}` };
-				}
-				return part;
-			});
-			if (!appended) content.push({ type: "text", text: advisory });
-			return { ...result, content };
+			return appendAdvisory(result, advisory);
 		}
 
 		// Coordination only makes sense for spawns that keep running after this
@@ -1478,22 +1564,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						this.session.getSessionSpawns?.() ?? "*",
 					),
 				});
-		// Returns a fresh result (copied content array, copied text part) rather
-		// than mutating the caller's — task results are short-lived here, but an
-		// in-place edit on a shared/cached AgentToolResult would be a hidden trap.
-		const withAdvisory = (result: AgentToolResult<TaskToolDetails>): AgentToolResult<TaskToolDetails> => {
-			if (!advisory) return result;
-			let appended = false;
-			const content = result.content.map(part => {
-				if (!appended && part.type === "text" && typeof part.text === "string") {
-					appended = true;
-					return { ...part, text: `${part.text}\n\n${advisory}` };
-				}
-				return part;
-			});
-			if (!appended) content.push({ type: "text", text: advisory });
-			return { ...result, content };
-		};
 		const outputManager = this.#outputManager();
 		const callStartedAt = Date.now();
 		const spawns: Array<{
@@ -1543,35 +1613,50 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		// Aggregate state for the one tool call. Async spawns report into the
 		// shared progress snapshot through their jobs: the async half stays
-		// "running" until every job settles, then turns "failed" if any spawn
-		// failed. Blocking spawns run inline below and land in `results` before
-		// the call returns, so post-return job updates never drop them.
-		let settledCount = 0;
-		let failedCount = 0;
+		// "running" while any spawn is pending or running, then turns "failed"
+		// if any spawn failed. A later turn of a spawned agent replaces that
+		// spawn's row with its own job's progress and outcome. Blocking spawns
+		// run inline below and land in `results` before the call returns, so
+		// post-return job updates never drop them.
 		let primaryJobId = asyncSpawns[0].agentId;
+		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
+		const wakeRuns = new Map<string, WakeJobUpdate>();
 		const syncResults: SingleResult[] = [];
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncUsage: Usage | undefined;
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (): TaskToolDetails => ({
-			projectAgentsDir: syncProjectAgentsDir,
-			results: [...syncResults],
-			totalDurationMs: Date.now() - callStartedAt,
-			usage: syncUsage,
-			outputPaths: syncOutputPaths,
-			progress: spawns.map(spawn => ({ ...spawn.progress })),
-			async: {
-				state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
-				jobId: primaryJobId,
-				type: "task",
-			},
-		});
+		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
+			const progress = spawns.map(spawn => {
+				const wake = wakeRuns.get(spawn.agentId);
+				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+			});
+			return {
+				projectAgentsDir: syncProjectAgentsDir,
+				results: [...syncResults],
+				totalDurationMs: Date.now() - callStartedAt,
+				usage: syncUsage,
+				outputPaths: syncOutputPaths,
+				progress,
+				async: {
+					state: asyncCallState(spawns, progress),
+					jobId,
+					...(started.length > 1 ? { jobIds: started.map(entry => entry.jobId) } : {}),
+					type: "task",
+				},
+			};
+		};
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
+		// Items whose `wake` (else the call's) is "all" form one wave per call: their
+		// results that land close together deliver as one batch (see AsyncJob.deliveryGroup).
+		// The key is fresh per call: a provider may reuse a tool-call id while an earlier wave is still open.
+		const wave = `wave:${crypto.randomUUID()}`;
+		let waveCount = 0;
 		for (const spawn of asyncSpawns) {
+			const deliveryGroup = (spawn.item.wake ?? params.wake) === "all" ? wave : undefined;
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,
@@ -1583,21 +1668,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
-					onSettled: failed => {
-						settledCount += 1;
-						if (failed) failedCount += 1;
-					},
+					deliveryGroup,
 				});
+				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
+				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
+					wakeRuns.set(spawn.agentId, update);
+					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				// An adopted run already executes; without its job nothing would own it.
 				spawn.run?.discard(`background job registration failed: ${message}`);
 				failedSchedules.push(`${spawn.agentId}: ${message}`);
 				spawn.progress.status = "failed";
-				settledCount += 1;
-				failedCount += 1;
 			}
 		}
 
@@ -1645,6 +1730,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					started,
 					scheduleFailureSummary,
 					guidance,
+					waveCount: waveCount > 1 ? waveCount : 0,
 				},
 				{ cwd: this.session.cwd, kind: "notice" },
 			).trim();
@@ -1657,7 +1743,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					content: [{ type: "text", text: `Spawned agent \`${agentId}\`...` }],
 					details: buildAsyncDetails(),
 				});
-				return withAdvisory({
+				return appendAdvisory(
+					{
+						content: [
+							{
+								type: "text",
+								text: renderSpawnFeedback(false),
+							},
+						],
+						details: buildAsyncDetails(),
+					},
+					advisory,
+				);
+			}
+			onUpdate?.({
+				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
+				details: buildAsyncDetails(),
+			});
+			return appendAdvisory(
+				{
 					content: [
 						{
 							type: "text",
@@ -1665,21 +1769,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						},
 					],
 					details: buildAsyncDetails(),
-				});
-			}
-			onUpdate?.({
-				content: [{ type: "text", text: `Spawned ${started.length} agents...` }],
-				details: buildAsyncDetails(),
-			});
-			return withAdvisory({
-				content: [
-					{
-						type: "text",
-						text: renderSpawnFeedback(false),
-					},
-				],
-				details: buildAsyncDetails(),
-			});
+				},
+				advisory,
+			);
 		}
 
 		// Mixed call: the async jobs above already run detached; the blocking
@@ -1746,18 +1838,49 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const text = [merged.contentParts.join("\n\n"), spawnedSummary]
 			.filter(section => section.trim().length > 0)
 			.join("\n\n");
-		return withAdvisory({
-			content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
-			...(merged.isError ? { isError: true } : {}),
-			details: buildAsyncDetails(),
+		return appendAdvisory(
+			{
+				content: [{ type: "text", text: text.length > 0 ? text : "No results." }],
+				...(merged.isError ? { isError: true } : {}),
+				details: buildAsyncDetails(),
+			},
+			advisory,
+		);
+	}
+
+	/**
+	 * Route `agentId`'s later-turn jobs to `sink` while the registry knows the agent: a
+	 * `removed` event drops it, and so does the spawn's job settling with no agent registered
+	 * (cancelled while queued, or failed before its session opened). Holding it longer would
+	 * keep the call's update callback and progress snapshot for the session's lifetime.
+	 */
+	#setWakeJobSink(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		agentId: string,
+		sink: (update: WakeJobUpdate) => void,
+	): void {
+		this.#wakeJobSinks.set(agentId, sink);
+		this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
+			if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
 		});
+		const dropIfUnregistered = () => {
+			if (!AgentRegistry.global().get(agentId)) this.#dropWakeJobSink(agentId);
+		};
+		void manager.getJob(jobId)?.promise.then(dropIfUnregistered, dropIfUnregistered);
+	}
+
+	#dropWakeJobSink(agentId: string): void {
+		if (!this.#wakeJobSinks.delete(agentId) || this.#wakeJobSinks.size > 0) return;
+		this.#unwatchRemovedAgents?.();
+		this.#unwatchRemovedAgents = undefined;
 	}
 
 	/**
 	 * Register one background job that runs a single spawn to completion and
 	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
-	 * supplies the (possibly batch-shared) progress snapshot and `onSettled`
-	 * feeds the caller's aggregate counters.
+	 * supplies the (possibly batch-shared) progress snapshot, whose `progress`
+	 * statuses decide the call's aggregate state.
 	 */
 	#registerSpawnJob(options: {
 		manager: AsyncJobManagerApi;
@@ -1770,20 +1893,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
-		onSettled?: (failed: boolean) => void;
+		/** See {@link AsyncJob.deliveryGroup}. */
+		deliveryGroup?: string;
 	}): string {
-		const {
-			manager,
-			toolCallId,
-			spawnParams,
-			agentId,
-			run,
-			progress,
-			ircEnabled,
-			buildDetails,
-			onUpdate,
-			onSettled,
-		} = options;
+		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1796,8 +1909,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const isolated = spawnParams.isolated === true;
 			// A failed or killed run may never have written the transcript a revival
 			// reads, so a resumable-looking ref alone does not make it messageable.
-			const transcriptAvailable = await hasResolvableTranscript(agentId);
-			const ref = AgentRegistry.global().get(agentId);
+			const caller = {
+				sessionFile: this.session.getSessionFile() ?? undefined,
+				sessionStorage: this.session.sessionManager?.getStorage?.(),
+			};
+			const transcriptAvailable = await hasResolvableTranscript(agentId, caller);
+			const candidate = AgentRegistry.global().get(agentId);
+			const ref =
+				candidate && agentTranscriptStorage(candidate) === callerTranscriptStorage(caller) ? candidate : undefined;
 			return `\n\n${renderPromptAsset(
 				"tools/task-follow-up.md",
 				taskFollowUpTemplate,
@@ -1825,6 +1944,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// polling row reflects the resolved model, reasoning level,
 						// and running counters without reverting the "running"
 						// status back to the subagent's initial "pending" snapshot.
+						progress.description = nextProgress.description ?? progress.description;
 						progress.modelRole = nextProgress.modelRole ?? progress.modelRole;
 						progress.resolvedModel = nextProgress.resolvedModel;
 						progress.resolvedModelIdentity = nextProgress.resolvedModelIdentity;
@@ -1882,7 +2002,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					},
 				});
 				// An acquire-time abort and a post-acquire abort take the same
-				// path: progress + onSettled have to fire even when the spawn
+				// path: the progress status has to settle even when the spawn
 				// never reached the executor, otherwise the batch aggregate state
 				// stays "running" forever.
 				const permitHeld = await activeRun.started.then(
@@ -1891,12 +2011,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
-					onSettled?.(true);
-					// A speculative run that already started may be constructing a
-					// registered child; root cancellation settles only after it is gone.
-					if (permitHeld && runSignal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON) {
-						await activeRun.result.catch(() => {});
-					}
+					// Publish the aborted card before throwing: nothing else settles a run that never started.
+					await reportProgress(
+						`Aborted background task ${agentId} before execution`,
+						buildDetails() as unknown as Record<string, unknown>,
+					);
 					throw new Error("Aborted before execution");
 				}
 				try {
@@ -1932,6 +2051,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					progress.extractedToolData = singleResult?.extractedToolData;
 					progress.retryFailure = singleResult?.retryFailure;
 					progress.retryState = undefined;
+					progress.description = singleResult?.description ?? progress.description;
 					progress.modelRole = singleResult?.modelRole ?? progress.modelRole;
 					progress.advisor = singleResult?.advisor ?? progress.advisor;
 					progress.resolvedModelRoute = singleResult?.resolvedModelRoute ?? progress.resolvedModelRoute;
@@ -1946,7 +2066,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
 					}
-					onSettled?.(resultFailed);
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
@@ -1964,7 +2083,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					progress.status = "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					onSettled?.(true);
 					const statusText = `Background task ${agentId} failed.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
@@ -1977,6 +2095,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				deliveryGroup: options.deliveryGroup,
 				widgetInputs: createTaskWidgetInputs({
 					manager,
 					agentId,
@@ -2158,6 +2277,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
+		onWakeJob?: (update: WakeJobUpdate) => void,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -2198,13 +2318,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
-				...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
-				blockedAgent: this.#blockedAgent,
-				enableLsp: this.session.enableLsp ?? true,
-				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
+				...this.#sessionRunParams(params),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
+				...(onWakeJob ? { onWakeJob } : {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, recentTools: progress.recentTools.slice() };
 					onUpdate?.({
@@ -2274,6 +2391,5 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 }
 
 subprocessToolRegistry.register<TaskToolDetails>("task", {
-	...taskSubprocessRenderer,
 	extractData: event => (isTaskToolDetails(event.result?.details) ? event.result.details : undefined),
 });

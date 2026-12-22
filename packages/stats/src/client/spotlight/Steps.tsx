@@ -114,7 +114,7 @@ export function Steps({ stats, stale }: { stats: SpotlightDashboardStats; stale:
 			stale={stale}
 			footer={tr(
 				"insights.steps.footer",
-				'Scored and score-free cuts. Kept = (saved − fetch-back beyond the tool\'s holdout baseline) ÷ saved; fetched back is the share of cuts the agent came back for within 12 calls. Sizes are the tokens a cut saved against plain; step combinations under 10 cuts fold into "other". Cells under {thin} cuts are dimmed.',
+				'Scored and score-free cuts. Kept = (saved − fetch-back beyond the tool\'s holdout baseline, apart for results plain capped and shown whole) ÷ saved; fetched back is the share of cuts the agent came back for within 12 calls. Sizes are the tokens a cut saved against plain; step combinations under 10 cuts fold into "other". Cells under {thin} cuts are dimmed.',
 				{ thin: THIN_CUTS },
 			)}
 		>

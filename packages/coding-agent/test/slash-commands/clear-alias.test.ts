@@ -3,10 +3,10 @@ import {
 	BUILTIN_SLASH_COMMANDS,
 	lookupBuiltinSlashCommand,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import { ensureTheme } from "@oh-my-pi/pi-tui/theme";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { initTheme } from "../../src/ui/theme/service";
 
-beforeAll(ensureTheme);
+beforeAll(() => initTheme());
 
 describe("/clear slash command", () => {
 	it("resolves /clear to the context reset command and removed /clear alias from /new", async () => {

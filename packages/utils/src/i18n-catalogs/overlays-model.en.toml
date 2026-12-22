@@ -194,6 +194,7 @@
 "overlaysModel.preset.savedShadowed" = "Saved model preset \"{name}\" to the global config, but the {source} still defines a preset of the same name, which takes precedence"
 "overlaysModel.preset.noModel" = "no model with configured credentials is available"
 "overlaysModel.preset.modelUnavailable" = "default model `{model}` is not available"
+"overlaysModel.preset.defaultSource" = "{reason} (default set by {source})"
 "overlaysModel.preset.noCredentials" = "no credentials for {provider}/{model}"
 "overlaysModel.preset.unset" = "(unset)"
 "overlaysModel.preset.shadowedRole" = "{role}: {actual} from {source} (preset: {expected})"

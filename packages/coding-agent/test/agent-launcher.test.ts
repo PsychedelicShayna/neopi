@@ -4,8 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { buildAsyncResultBlock } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -188,7 +189,7 @@ async function fixture(serveCompletion = false, firstToolCall?: { name: string; 
 			showSpawnAssignment,
 			showStatus,
 			showError,
-			editor: { setText },
+			composer: { setText, clearDraft: vi.fn() },
 		},
 	} as unknown as TuiSlashCommandRuntime;
 	const submit = (args: string, owner = session) =>
@@ -411,11 +412,19 @@ it("delivers a spawned worker's reply into the launching session without opening
 		.messages.find(message => message.role === "custom" && message.customType === "async-result");
 	expect(result).toMatchObject({ display: true, content: expect.stringMatching(/^73$/m) });
 	if (result?.role !== "custom") throw new Error("Expected a delivered async-result");
-	await initTheme(false, undefined, undefined, "dark", "light");
-	const rendered = buildAsyncResultBlock(result)
-		.render(100)
-		.map(line => Bun.stripANSI(line).trim());
-	expect(rendered).toContain("73");
+	const terminal = createTestTerminal(
+		() => ({ main: [AsyncResult({ message: result, expanded: false, visible: true })] }),
+		{
+			columns: 100,
+			theme: currentTheme(),
+		},
+	);
+	try {
+		terminal.render();
+		expect(terminal.rows().map(line => Bun.stripANSI(line).trim())).toContain("73");
+	} finally {
+		terminal.dispose();
+	}
 }, 20_000);
 
 it("opens only the assignment editor for /spawn scout and launches after it returns multiline text", async () => {

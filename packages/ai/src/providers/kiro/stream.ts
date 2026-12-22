@@ -23,7 +23,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../../utils/idle-iterator";
 import { notifyProviderResponse } from "../../utils/provider-response";
-import { waitForRetry } from "../../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../../utils/retry-wait";
+import { applyFinalizeResult } from "../assistant-stream";
 import { decodeEventStream, type EventStreamMessage } from "../aws-eventstream";
 import { transformKiroRequest } from "./transform";
 
@@ -40,6 +41,14 @@ const IDLE_TIMEOUT_ERROR = "Kiro stream timed out while waiting for the next eve
 const FIRST_EVENT_TIMEOUT_ERROR = "Kiro stream timed out while waiting for the first visible output";
 /** `ThrottlingError.reason` when the selected model has no capacity (Smithy model in aws/amazon-q-developer-cli). */
 const INSUFFICIENT_MODEL_CAPACITY = "INSUFFICIENT_MODEL_CAPACITY";
+/**
+ * Body text of Kiro's context-window rejection. The Kiro CLI treats any error
+ * body containing it as a context overflow, whatever the HTTP status
+ * (`classify_error_kind` in aws/amazon-q-developer-cli `api_client/mod.rs`).
+ */
+const INPUT_TOO_LONG = "Input is too long.";
+/** Kiro runtime's structured rejection when serialized input exceeds its content threshold. */
+const CONTENT_LENGTH_EXCEEDS_THRESHOLD = "CONTENT_LENGTH_EXCEEDS_THRESHOLD";
 /**
  * HTTP-equivalent status of in-stream exception shapes, keyed lowercase. Exception
  * frames ride inside an HTTP 200, so without this the shared retry classifier
@@ -109,7 +118,11 @@ async function httpError(response: Response, signal: AbortSignal | undefined): P
 	const detail = kiroString(payload.message) ?? kiroString(payload.reason);
 	const message = `Kiro HTTP ${response.status}${code ? ` ${code}` : ""}${detail ? `: ${detail}` : ""}`;
 	const error = new KiroApiError(message, response.status, code, payload.reason, response.headers);
-	return response.status === 413 ? AIError.attach(error, AIError.create(AIError.Flag.ContextOverflow)) : error;
+	const overflow =
+		response.status === 413 ||
+		payload.reason === CONTENT_LENGTH_EXCEEDS_THRESHOLD ||
+		(body !== null && new TextDecoder().decode(body.bytes).includes(INPUT_TOO_LONG));
+	return overflow ? AIError.attach(error, AIError.create(AIError.Flag.ContextOverflow)) : error;
 }
 
 /** An `exception`/`error` frame: the failure is in its headers, a payload (when present) adds the shape's fields. */
@@ -167,6 +180,11 @@ class KiroAttempt {
 	metered = false;
 	stopReason: string | undefined;
 	refusal: Record<string, unknown> | undefined;
+	/** `metadataEvent.tokenUsage`; undefined when the runtime reported none. */
+	tokenUsage: Record<string, unknown> | undefined;
+	/** Credits `meteringEvent`s billed for this response. */
+	credits: number | undefined;
+	contextUsagePercentage: number | undefined;
 	firstOutputTime: number | undefined;
 	emittedTools = 0;
 	readonly #stream: AssistantMessageEventStream;
@@ -320,23 +338,34 @@ class KiroAttempt {
 		for (const index of dropped.reverse()) this.output.content.splice(index, 1);
 	}
 
-	/** Metadata token usage counts uncached input separately from reads and writes. */
-	reportTokenUsage(model: Model, tokens: Record<string, unknown>): void {
-		const count = (value: unknown) => (typeof value === "number" && value >= 0 ? value : 0);
+	/**
+	 * Usage comes from `metadataEvent.tokenUsage` (the runtime's `TokenUsage`;
+	 * `uncachedInputTokens` excludes cache reads and writes). `contextUsageEvent`
+	 * reports occupancy as a share of the model's window, and `meteringEvent` the
+	 * credits billed. Without `tokenUsage` the counts and dollar estimate are unknown.
+	 */
+	finalizeUsage(model: Model): void {
 		const usage = this.output.usage;
-		usage.input = count(tokens.uncachedInputTokens);
-		usage.output = count(tokens.outputTokens);
-		usage.cacheRead = count(tokens.cacheReadInputTokens);
-		usage.cacheWrite = count(tokens.cacheWriteInputTokens);
+		if (this.contextUsagePercentage !== undefined && model.contextWindow) {
+			usage.contextTokens = Math.round((this.contextUsagePercentage / 100) * model.contextWindow);
+		}
+		if (this.credits !== undefined) usage.credits = { cost: this.credits };
+		if (this.tokenUsage || this.credits !== undefined || this.contextUsagePercentage !== undefined) {
+			this.#stream.reportProviderUsage(this.output);
+		}
+		const tokenUsage = this.tokenUsage;
+		if (!tokenUsage) {
+			// Only a response that produced or billed something has counts that went missing.
+			if (this.visible || this.metered) usage.tokensMissing = true;
+			return;
+		}
+		const count = (value: unknown) => (typeof value === "number" && value >= 0 ? value : 0);
+		usage.input = count(tokenUsage.uncachedInputTokens);
+		usage.output = count(tokenUsage.outputTokens);
+		usage.cacheRead = count(tokenUsage.cacheReadInputTokens);
+		usage.cacheWrite = count(tokenUsage.cacheWriteInputTokens);
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
-		calculateCost(model, usage, this.output.timestamp);
-		this.#stream.reportProviderUsage(this.output);
-	}
-
-	reportContextUsage(model: Model, percentage: number): void {
-		if (!model.contextWindow) return;
-		this.output.usage.contextTokens = Math.round((percentage / 100) * model.contextWindow);
-		this.#stream.reportProviderUsage(this.output);
+		calculateCost(model, usage);
 	}
 }
 
@@ -429,7 +458,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 								if (isRecord(event.stopDetails) && isRecord(event.stopDetails.refusal)) {
 									attempt.refusal = event.stopDetails.refusal;
 								}
-								if (isRecord(event.tokenUsage)) attempt.reportTokenUsage(model, event.tokenUsage);
+								if (isRecord(event.tokenUsage)) attempt.tokenUsage = event.tokenUsage;
 								break;
 							case "reasoningContentEvent":
 								attempt.thinking(kiroString(event.text) ?? "", kiroString(event.signature));
@@ -446,18 +475,27 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 							case "contextUsageEvent": {
 								const percentage = event.contextUsagePercentage;
 								if (typeof percentage === "number" && percentage >= 0 && percentage <= 100) {
-									attempt.reportContextUsage(model, percentage);
+									attempt.contextUsagePercentage = percentage;
 								}
 								break;
 							}
 							case "meteringEvent":
 								attempt.metered = true;
+								if (event.unit === "credit" && typeof event.usage === "number" && event.usage >= 0) {
+									attempt.credits = (attempt.credits ?? 0) + event.usage;
+								}
 								break;
 						}
 					}
 				} catch (error) {
 					transport.abort();
 					if (!shouldRetry(attempt, attemptNumber, error)) throw error;
+					notifyProviderRetry(options, model, {
+						attempt: attemptNumber,
+						maxAttempts: MAX_ATTEMPTS,
+						reason: error instanceof Error ? error.message : String(error),
+						delayMs: RETRY_DELAY_MS,
+					});
 					await waitForRetry(options.providerRetryWait, RETRY_DELAY_MS, options.signal);
 					continue;
 				} finally {
@@ -467,6 +505,7 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				const contentFiltered = attempt.stopReason === "CONTENT_FILTERED" || attempt.refusal !== undefined;
 				const truncated = attempt.stopReason === "MAX_TOKENS" || attempt.stopReason === "LENGTH";
 				attempt.finish(contentFiltered || truncated);
+				attempt.finalizeUsage(model);
 				if (contentFiltered) {
 					const category = kiroString(attempt.refusal?.category);
 					const explanation = kiroString(attempt.refusal?.explanation);
@@ -499,10 +538,8 @@ export function streamKiro(model: Model, context: Context, options: KiroOptions 
 				provider: model.provider,
 				signal: options.signal,
 			});
-			attempt.output.stopReason = result.stopReason;
-			attempt.output.errorMessage = result.message;
-			attempt.output.errorStatus = result.status;
-			attempt.output.errorId = result.id;
+			attempt.finalizeUsage(model);
+			applyFinalizeResult(attempt.output, result);
 			attempt.output.duration = performance.now() - startTime;
 			if (attempt.firstOutputTime !== undefined) attempt.output.ttft = attempt.firstOutputTime - startTime;
 			stream.push({ type: "error", reason: result.stopReason, error: attempt.output });

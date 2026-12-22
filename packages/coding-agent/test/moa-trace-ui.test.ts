@@ -1,13 +1,13 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "@oh-my-pi/pi-tui/overlays/mixture-types";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { Component } from "@oh-my-pi/pi-tui/tui";
+import { MIXTURE_TRACE_MESSAGE_TYPE, type MixtureTraceDetails } from "../src/modes/view-model/overlays/mixture-types";
+import { blockText } from "./helpers/transcript-text";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 type HopTrace = Extract<MixtureTraceDetails, { kind: "hop" | "branch" }>;
@@ -77,14 +77,7 @@ function card(details: MixtureTraceDetails): CustomMessage<MixtureTraceDetails> 
 	};
 }
 
-function text(component: Component): string {
-	return Bun.stripANSI(component.render(100).join("\n"));
-}
-
 describe("mixture trace cards in the transcript", () => {
-	beforeAll(async () => {
-		await initTheme(false);
-	});
 	beforeEach(async () => {
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
 	});
@@ -93,17 +86,16 @@ describe("mixture trace cards in the transcript", () => {
 	});
 
 	it("inserts a live hop card above the streaming answer", async () => {
-		const streamingComponent = new AssistantMessageComponent();
-		const ctx = createInteractiveModeContext({ streamingComponent });
-		ctx.chatContainer.addChild(streamingComponent);
+		const ctx = createInteractiveModeContext();
+		ctx.streaming = ctx.presentAssistant(answer("streaming"));
 		const controller = new EventController(ctx);
 
 		await controller.handleEvent({ type: "mixture_hop_end", details: hopTrace(1, "writer", "the draft") });
 		await controller.handleEvent({ type: "mixture_hop_end", details: hopTrace(2, "editor", undefined) });
 
-		const children = ctx.chatContainer.children;
-		expect(children.at(-1)).toBe(streamingComponent);
-		expect(children.slice(0, -1).map(text)).toEqual([
+		const children = ctx.shell.transcript.blocks();
+		expect(children.at(-1)).toBe(ctx.streaming.block);
+		expect(children.slice(0, -1).map(block => blockText(block))).toEqual([
 			expect.stringContaining("◆ draft-then-edit · hop 1 · writer (fake/writer) · $0.01 · 1s"),
 			expect.stringContaining("◆ draft-then-edit · hop 2 · editor (fake/editor)"),
 		]);
@@ -137,21 +129,19 @@ describe("mixture trace cards in the transcript", () => {
 			},
 		};
 		await new EventController(ctx).handleEvent({ type: "mixture_decision", details: decision });
-		expect(text(ctx.chatContainer.children[0]!)).toContain("hop 3 · route → rebut 0.71 · fake/jev (native)");
+		expect(blockText(ctx.shell.transcript.blocks()[0]!)).toContain("hop 3 · route → rebut 0.71 · fake/jev (native)");
 	});
 
 	it("hides live cards when moa.show_trace_cards is off", async () => {
-		const streamingComponent = new AssistantMessageComponent();
 		const ctx = createInteractiveModeContext({
-			streamingComponent,
 			settings: Settings.isolated({ "moa.show_trace_cards": false }),
 		});
-		ctx.chatContainer.addChild(streamingComponent);
+		ctx.streaming = ctx.presentAssistant(answer("streaming"));
 		await new EventController(ctx).handleEvent({
 			type: "mixture_hop_end",
 			details: hopTrace(1, "writer", "the draft"),
 		});
-		expect(ctx.chatContainer.children).toEqual([streamingComponent]);
+		expect(ctx.shell.transcript.blocks()).toEqual([ctx.streaming.block]);
 	});
 
 	it("renders persisted cards, then the answer, on reload; only the visible hop carries its output body", () => {
@@ -164,7 +154,7 @@ describe("mixture trace cards in the transcript", () => {
 		]) {
 			helpers.addMessageToChat(message);
 		}
-		const rendered = ctx.chatContainer.children.map(text);
+		const rendered = ctx.shell.transcript.blocks().map(block => blockText(block));
 		expect(rendered).toHaveLength(3);
 		expect(rendered[0]).toContain("hop 1 · writer");
 		expect(rendered[0]).toContain("the draft");
@@ -178,7 +168,8 @@ describe("mixture trace cards in the transcript", () => {
 		new UiHelpers(ctx).addMessageToChat(
 			card(hopTrace(1, "writer", "\x1b[2J\x1b]0;pwned\x07clear\x1b[31m red\x1b[0m\rline\x08 end")),
 		);
-		const raw = ctx.chatContainer.children[0]!.render(100).join("\n");
+		const env = staticEnvironment(loadThemeSync("dark"), { now: 0 });
+		const raw = paintNode(env, ctx.shell.transcript.blocks()[0]!.node, 100).rows.join("\n");
 		for (const sequence of ["\x1b[2J", "\x1b]0;", "\x07", "\x1b[31m", "\r", "\x08"]) {
 			expect(raw).not.toContain(sequence);
 		}

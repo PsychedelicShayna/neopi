@@ -1,256 +1,280 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Context, ImageContent } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { isQueuedMessageList, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { ChainLock } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getLocale, setLocale } from "@oh-my-pi/pi-utils/i18n";
-import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-test-state";
-import * as chainRunner from "../src/chains/runner";
+import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { KeybindingsManager } from "../src/config/keybindings/keybindings";
+import { initTheme } from "../src/ui/theme/service";
+import { actionKeys, formatKeyHint } from "../src/ui/keys/hints";
+import { createInputHarness } from "./helpers/input-harness";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { BackgroundCompactionModel } from "../src/ui/dock/status";
+import { type ChainProgress, ProgressHud, ProgressHudModel } from "../src/ui/dock/progress";
+import {
+	queueShorthandMarks,
+	splitQueuedMessages,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
+import {
+	buildTuiBuiltinSlashCommands,
+	executeInlineBuiltinSlashCommand,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { createInputContext, gate, pngImage, submitDraft } from "./helpers/tcodingagen16";
+import { getLocale } from "@oh-my-pi/pi-utils/i18n";
+import { setLocale } from "@oh-my-pi/pi-utils/i18n";
 import * as chainConfig from "../src/chains/config";
-import { cfgChainingActive, cfgChainingAuto } from "../src/chains/settings";
-import { ChainProgressHud } from "../src/modes/progress-hud";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest } from "./helpers/settings-test-state";
+import { setAgentDir } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs/promises";
+import * as chainRunner from "../src/chains/runner";
+import { cfgChainingActive } from "../src/chains/settings";
+import { restoreSettingsTestState } from "./helpers/settings-test-state";
+import { cfgChainingAuto } from "../src/chains/settings";
+import type { Context } from "@oh-my-pi/pi-ai";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 
-// Drives the real editor submit handler through the builtin slash dispatch
-// path. Before #3148 only a handful of commands recorded their text (each
-// added it inside its own handler); everything else returned `true` from
-// executeBuiltinSlashCommand and the controller returned before any
-// addToHistory call. The fix centralizes recording after dispatch, with a
-// secret filter (shouldSkipHistory) for credential-bearing commands.
-function makeCtx(isStreaming = false, messages: AgentMessage[] = []) {
-	const addToHistory = vi.fn();
-	const handleMCPCommand = vi.fn(async () => {});
-	const followUp = vi.fn(async (_text: string, _images?: ImageContent[]) => {});
-	const steer = vi.fn(async (_text: string, _images?: ImageContent[]) => {});
-	const prompt = vi.fn(async () => false);
-	const onInputCallback = vi.fn();
-	const shutdown = vi.fn(async () => {});
-	let text = "";
-	const editor = {
-		onSubmit: undefined as undefined | ((t: string) => Promise<void>),
-		getText: () => text,
-		setText: (t: string) => {
-			text = t;
-		},
-		setCollapsedText: (t: string) => {
-			text = t;
-		},
-		getExpandedText: () => text,
-		restoreSubmittedDraft: () => false,
-		clearSubmittedDraft: vi.fn(),
-		composerChips: () => [],
-		addToHistory,
-		pendingImages: [] as ImageContent[],
-		pendingImageLinks: [] as (string | undefined)[],
-		imageLinks: undefined as (string | undefined)[] | undefined,
-		clearDraft(historyText?: string) {
-			if (historyText !== undefined) addToHistory(historyText);
-			text = "";
-			this.imageLinks = undefined;
-			this.pendingImages = [];
-			this.pendingImageLinks = [];
-		},
-	};
-	// Mirrors the real contract: a pending submission is recorded as a local
-	// submission until its canonical user `message_start` lands.
-	const locallySubmittedUserSignatures = new Set<string>();
-	const sessionManager = {
-		sessionId: "session-a",
-		getSessionId: () => sessionManager.sessionId,
-		getLeafId: () => null,
-	};
-	const ctx = {
-		editor,
-		keybindings: KeybindingsManager.inMemory(),
-		slashCommandNames: new Set(["rename", "hotkeys", "mcp", "queue", "exit", "quit", "q"]),
-		isKnownSlashCommand: (command: string) =>
-			Boolean(ctx.session.extensionRunner?.getCommand(command.slice(1).split(/\s+/, 1)[0]!)),
-		sessionManager,
-		session: {
-			getSessionDefinitionsDir: () => undefined,
-			messages,
-			isStreaming,
-			isCompacting: false,
-			queuedMessageCount: 0,
-			captureSubmissionGuard: () => () => true,
-			extensionRunner: undefined,
-			customCommands: [],
-			promptTemplates: [],
-			followUp,
-			steer,
-			prompt,
-		},
-		focusedAgentId: undefined,
-		collabGuest: undefined,
-		shutdown,
-		locallySubmittedUserSignatures,
-		flushPendingBashComponents: vi.fn(),
-		handleHotkeysCommand: vi.fn(),
-		handleMCPCommand,
-		showStatus: vi.fn(),
-		onInputCallback,
-		startPendingSubmission: (input: {
-			text: string;
-			images?: ImageContent[];
-			imageLinks?: (string | undefined)[];
-			customType?: string;
-			display?: boolean;
-			streamingBehavior?: "steer" | "followUp";
-		}) => {
-			locallySubmittedUserSignatures.add(`${input.text}\u0000${input.images?.length ?? 0}`);
-			return { ...input, cancelled: false, started: false };
-		},
-		ui: { requestRender: vi.fn() },
-		compactionQueuedMessages: [],
-		skillCommands: new Map(),
-		fileSlashCommands: new Set<string>(),
-		withLocalSubmission: async (_text: string, fn: () => Promise<unknown>) => fn(),
-		updatePendingMessagesDisplay: vi.fn(),
-		routeLiveSubmit: vi.fn(() => "primary"),
-		discardLiveSpeech: vi.fn(),
-		shareLiveSubmit: vi.fn(),
-		noteLiveComposerActivity: vi.fn(),
-		showWarning: vi.fn(),
-		showError: vi.fn(),
-	} as unknown as InteractiveModeContext;
-	return {
-		ctx,
-		editor,
-		addToHistory,
-		followUp,
-		steer,
-		onInputCallback,
-		handleMCPCommand,
-		showStatus: ctx.showStatus,
-		prompt,
-		shutdown,
-		sessionManager,
-	};
-}
+const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
+const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : undefined), hasHandlers: () => false };
 
-function controllerFor(ctx: InteractiveModeContext) {
-	const controller = new InputController(ctx);
+// Drives the real editor submit handler through the builtin slash dispatch path.
+function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: object = {}) {
+	const onInput = vi.fn();
+	const sessionManager = { sessionId: "session-a", getSessionId: () => sessionManager.sessionId };
+	const t = createInputContext({
+		ctx: { sessionManager, onInputCallback: onInput, handleMCPCommand: vi.fn(async () => {}) },
+		session: { isStreaming, messages, prompt: vi.fn(async () => false), ...session },
+	});
+	// A pending submission is recorded as local until its canonical user `message_start` lands.
+	t.fn.startPendingSubmission.mockImplementation(input => {
+		t.ctx.locallySubmittedUserSignatures.add(`${input.text}\u0000${input.images?.length ?? 0}`);
+		return { ...input, cancelled: false, started: false };
+	});
+	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
-	return controller;
+	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
+	const submit = (text: string) => submitDraft(t.editor, text);
+	const texts = () => onInput.mock.calls.map(call => call[0].text);
+	return { ...t, controller, onInput, sessionManager, submit, texts };
 }
 
 function setupChainSubmit(ctx: InteractiveModeContext) {
-	const { editor } = ctx;
-	let chainKey: (() => void) | undefined;
-	let submission: Promise<void> | undefined;
-	let lock: ChainLock | undefined;
+	const editor = ctx.composer;
+	const input = createInputHarness();
 	const bindings = KeybindingsManager.inMemory({
 		"app.message.chain": "alt+c",
 		"app.chain.skipStep": "alt+j",
 		"app.interrupt": "ctrl+x",
 	});
-	const hud = new ChainProgressHud(
-		() => ctx.ui.requestRender(),
-		() => bindings,
-	);
-	Object.assign(ctx, {
+	const hud = new ProgressHudModel(new BackgroundCompactionModel(), () => false);
+	Object.assign(ctx, input.context, {
 		keybindings: bindings,
-		setChainProgress: hud.update.bind(hud),
-		dictationSpaceHold: () => vi.fn(),
+		settings: ctx.settings ?? Settings.isolated(),
+		shell: { focused: () => editor.field, overlays: { open: () => false } },
+		replMode: { active: false },
+		sidePanel: { docked: false, fullscreenActive: false },
+		setChainProgress: (progress: ChainProgress | undefined) =>
+			hud.chain.set(
+				progress && {
+					progress,
+					skip: bindings.keysFor("app.chain.skipStep")[0],
+					cancel: bindings.keysFor("app.interrupt")[0],
+				},
+			),
+		cancelAsk: () => false,
+		dictationSpaceHold: () => undefined,
+		syncIdleMaintenanceView: vi.fn(),
+		updateEditorBorderColor: vi.fn(),
 	});
 	Object.assign(ctx.sessionManager, { getCwd: () => process.cwd() });
-	Object.assign(ctx.ui, { addInputListener: vi.fn(), addStartListener: vi.fn() });
-	Object.assign(editor, {
-		setActionKeys: vi.fn(),
-		clearCustomKeyHandlers: vi.fn(),
-		setCustomKeyHandler: (key: string, handler: () => void) => {
-			if (key === "alt+c") chainKey = handler;
-		},
-		spaceHold: {},
-		submit: () => {
-			const text = editor.getText();
-			editor.setText("");
-			submission = Promise.resolve(editor.onSubmit!(text));
-		},
-		clearPasteState: vi.fn(),
-		setChainLock: (next: ChainLock | undefined) => {
-			lock = next;
-		},
-	});
-	controllerFor(ctx).setupKeyHandlers();
+	Object.assign(ctx.session, { prewarmModelConnection: vi.fn() });
+	const controller = new InputController(ctx);
+	controller.setupEditorSubmitHandler();
+	controller.setupKeyHandlers();
 	return {
 		hud,
+		press: (key: string) => input.press(ctx, key),
 		submit(text: string) {
 			editor.setText(text);
-			chainKey!();
-			if (!submission) throw new Error("Alt+C did not submit the draft");
-			return submission;
-		},
-		get lock() {
-			return lock;
+			expect(input.press(ctx, "alt+c")).toBe("composer");
+			return controller.waitForSubmissionDispatches();
 		},
 	};
 }
 
+function chainView(hud: ProgressHudModel) {
+	const term = createTestTerminal(() => ({ main: ProgressHud({ model: hud }) }), {
+		columns: 120,
+		rows: 6,
+		theme: currentTheme(),
+		now: performance.timeOrigin + performance.now(),
+	});
+	return {
+		ansi(width = 120) {
+			term.resize(width, 6);
+			return term.screen().join(" ").replace(/\s+/g, " ").trim();
+		},
+		native() {
+			const row = term.surface
+				.main()[0]
+				?.children()
+				.find(node => node.key() === "chain");
+			if (!row) return undefined;
+			const wire = describeTree(row, staticEnvironment(currentTheme())) as {
+				c: { k: string; p: { spans?: { t: string }[]; age?: number; format?: string } }[];
+			};
+			expect(wire.c[1]).toMatchObject({ k: "elapsed", p: { format: "short", age: expect.any(Number) } });
+			return wire.c[0]?.p.spans?.map(span => span.t).join("");
+		},
+		tick: (ms: number) => term.tick(ms),
+		[Symbol.dispose]() {
+			term.dispose();
+		},
+	};
+}
+
+function inlinePicker(t: { ctx: InteractiveModeContext; controller: InputController }) {
+	let dispatch: Promise<void> | undefined;
+	const commands = buildTuiBuiltinSlashCommands({ ctx: t.ctx }, (name, argument) => {
+		dispatch = t.controller.runInlineBuiltin(name, argument);
+	});
+	return {
+		command: (name: string) => commands.find(cmd => cmd.name === name),
+		dispatched: () => dispatch,
+	};
+}
+
+describe("inline builtin actions", () => {
+	it("opens bare debug without taking images, trailing arguments or edits made while the menu opens", async () => {
+		const t = makeCtx();
+		const menu = gate();
+		t.ctx.showDebugSelector = vi.fn(() => menu.hold());
+		const image = pngImage();
+		t.editor.setRichText(["inspect ", { type: "image", n: 1 }, " trace"], [image], ["local://draft.png"]);
+		const picker = inlinePicker(t);
+		expect(picker.command("tan")!.runInline).toBeUndefined();
+		expect(picker.command("new")!.runInline).toBeUndefined();
+		picker.command("debug")!.runInline!();
+		await menu.entered;
+		t.editor.insertText(" later");
+		menu.release();
+		await picker.dispatched();
+
+		expect(t.editor.expandedText()).toBe('inspect <IMG id="1" path="local://draft.png"/> trace later');
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.onInput).not.toHaveBeenCalled();
+	});
+
+	it("runs the selected advisor report without interpreting or clearing other draft text", async () => {
+		const t = makeCtx();
+		const report = gate();
+		t.ctx.handleAdvisorStatusCommand = () => report.hold();
+		t.editor.setText("unrelated /session delete");
+		const picker = inlinePicker(t);
+		const complete = picker.command("advisor")!.getInlineArgumentCompletions!;
+		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump", "configure"]);
+		const [status] = complete("sta")!;
+		expect(picker.dispatched()).toBeUndefined();
+		expect(status!.inlineAction!.accept).toBe("pick");
+		status!.inlineAction!.run();
+		await report.entered;
+		t.editor.insertText(" later");
+		report.release();
+		await picker.dispatched();
+
+		expect(t.editor.text()).toBe("unrelated /session delete later");
+		expect(t.onInput).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["session", "delete"],
+		["jobs", "kill all"],
+		["usage", "reset"],
+		["todo", "rm"],
+		["debug", "clear-cache"],
+		["sampling", "temperature 0"],
+		["advisor", "dump raw"],
+		["advisor", "sta"],
+		["advisor status", ""],
+	])("neither offers nor dispatches unreviewed /%s %s", async (name, argument) => {
+		const t = makeCtx();
+		const choices = inlinePicker(t).command(name)?.getInlineArgumentCompletions?.("");
+		expect(choices?.some(row => row.value === argument) ?? false).toBe(false);
+		expect(await executeInlineBuiltinSlashCommand(name, argument, t.ctx, "main")).toBe(false);
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("rechecks a picked effort level against the live session, then accepts a supported one", async () => {
+		let levels = ["low", "high"];
+		const setThinkingLevel = vi.fn();
+		const t = makeCtx(false, [], {
+			model: { reasoning: true },
+			getAvailableEffortSelectors: () => levels,
+			configuredThinkingLevel: () => undefined,
+			setThinkingLevel,
+		});
+		const picker = inlinePicker(t);
+		const complete = picker.command("effort")!.getInlineArgumentCompletions!;
+		const [high] = complete("hi")!;
+		levels = ["low"];
+		high!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).not.toHaveBeenCalled();
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+		expect(complete("hi")).toBeNull();
+
+		complete("")![0]!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).toHaveBeenCalledWith("low");
+	});
+
+	it("reports a failed inline command without restoring its text over the draft", async () => {
+		const t = makeCtx();
+		t.ctx.handleSessionCommand = async () => {
+			throw new Error("session unavailable");
+		};
+		t.editor.setText("unfinished");
+		await t.controller.runInlineBuiltin("session");
+		expect(t.ctx.showError).toHaveBeenCalledWith("session unavailable");
+		expect(t.editor.text()).toBe("unfinished");
+	});
+});
+
 describe("input controller — slash command history (#3148)", () => {
-	it("records a plain handled command (/hotkeys) that has no per-handler history call", async () => {
-		const { ctx, editor, addToHistory } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("/hotkeys");
-
-		expect(addToHistory).toHaveBeenCalledWith("/hotkeys");
-	});
-
-	it("records a non-secret /mcp subcommand", async () => {
-		const { ctx, editor, addToHistory, handleMCPCommand } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("/mcp list");
-
-		expect(handleMCPCommand).toHaveBeenCalledWith("/mcp list");
-		expect(addToHistory).toHaveBeenCalledWith("/mcp list");
-	});
-
-	it("does NOT record /mcp add with a --token (would leak the bearer token)", async () => {
-		const { ctx, editor, addToHistory, handleMCPCommand } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("/mcp add srv --url http://x --token sk-secret123");
-
-		// Command still executes...
-		expect(handleMCPCommand).toHaveBeenCalledWith("/mcp add srv --url http://x --token sk-secret123");
-		// ...but the secret-bearing text is kept out of recallable history.
-		expect(addToHistory).not.toHaveBeenCalled();
+	it("records handled commands without a per-handler history call, but never a secret-bearing /mcp add", async () => {
+		const t = makeCtx();
+		await t.submit("/hotkeys");
+		await t.submit("/mcp list");
+		await t.submit("/mcp add srv --url http://x --token sk-secret123");
+		// The secret-bearing command still executes.
+		expect(t.ctx.handleMCPCommand).toHaveBeenCalledWith("/mcp add srv --url http://x --token sk-secret123");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toEqual(["/hotkeys", "/mcp list"]);
 	});
 
 	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
-		const { ctx, editor, addToHistory, onInputCallback, prompt } = makeCtx();
-		Object.defineProperty(ctx.session, "extensionRunner", {
-			value: {
-				getCommand: (name: string) => (name === "id" ? { name } : undefined),
-				hasHandlers: () => false,
-				getEvalBackendAliases: () => [],
-			},
+		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
+		const image = pngImage("image-data");
+		t.editor.pendingImages.push(image);
+		t.editor.pendingImageLinks.push("file:///draft.png");
+		await t.submit("/id [Image #1]");
+
+		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
+			images: [image],
+			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
 		});
-		const image: ImageContent = { type: "image", data: "image-data", mimeType: "image/png" };
-		editor.pendingImages = [image];
-		editor.pendingImageLinks = ["file:///draft.png"];
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("/id [Image #1]");
-
-		expect(prompt).toHaveBeenCalledWith("/id [Image #1]", { images: [image] });
-		expect(addToHistory).toHaveBeenCalledWith("/id [Image #1]");
-		expect(onInputCallback).not.toHaveBeenCalled();
-		expect(editor.pendingImages).toEqual([]);
-		expect(editor.pendingImageLinks).toEqual([]);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
+		expect(t.onInput).not.toHaveBeenCalled();
+		expect(t.editor.pendingImages).toEqual([]);
+		expect(t.editor.pendingImageLinks).toEqual([]);
 	});
 
 	// #13925: queue shorthand must not write to a guest's local session/history.
@@ -259,66 +283,48 @@ describe("input controller — slash command history (#3148)", () => {
 		{ input: "=>\n1. /new\n2. inspect the result", readOnly: true, compacting: false },
 		{ input: "-> inspect the result", readOnly: false, compacting: true },
 	])("refuses guest queue shorthand ($input, readOnly=$readOnly)", async ({ input, readOnly, compacting }) => {
-		const { ctx, editor, addToHistory, followUp, prompt, onInputCallback, showStatus } = makeCtx(true);
+		const t = makeCtx(true, [], { isCompacting: compacting });
 		const sendPrompt = vi.fn();
-		Object.assign(ctx, { collabGuest: { readOnly, sendPrompt } });
-		Object.assign(ctx.session, { isCompacting: compacting });
-		controllerFor(ctx);
+		Object.assign(t.ctx, { collabGuest: { readOnly, sendPrompt } });
 		// The real editor clears its text before invoking the submit callback.
-		editor.setText("");
+		t.editor.setText("");
+		await t.submit(input);
 
-		await editor.onSubmit?.(input);
-
-		expect(showStatus).toHaveBeenCalledWith("/queue is host-only during a collab session");
-		expect(editor.getText()).toBe(input);
-		expect(addToHistory).not.toHaveBeenCalled();
-		expect(followUp).not.toHaveBeenCalled();
-		expect(prompt).not.toHaveBeenCalled();
-		expect(onInputCallback).not.toHaveBeenCalled();
-		expect(sendPrompt).not.toHaveBeenCalled();
-		expect(ctx.compactionQueuedMessages).toEqual([]);
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("/queue is host-only during a collab session");
+		expect(t.editor.text()).toBe(input);
+		for (const fn of [t.editor.addToHistory, t.session.followUp, t.session.prompt, t.onInput, sendPrompt])
+			expect(fn).not.toHaveBeenCalled();
+		expect(t.ctx.compactionQueuedMessages).toEqual([]);
 	});
 
-	it("routes /queue through the yield-only follow-up queue while streaming", async () => {
-		const { ctx, editor, addToHistory, followUp, showStatus } = makeCtx(true);
-		controllerFor(ctx);
-		editor.setText("/queue inspect the final result");
-
-		await editor.onSubmit?.("/queue inspect the final result");
-
-		expect(followUp).toHaveBeenCalledWith("inspect the final result", undefined);
-		expect(addToHistory).toHaveBeenCalledWith("/queue inspect the final result");
-		expect(showStatus).toHaveBeenCalledWith("Queued message for when the agent yields");
-	});
-
-	it("queues an enumerated shorthand prompt as separate ordered follow-ups", async () => {
-		const { ctx, editor, addToHistory, followUp, showStatus } = makeCtx(true);
-		controllerFor(ctx);
-		const input = "=>\n1. inspect types\n2. run focused tests\n3. summarize failures";
-		editor.setText(input);
-
-		await editor.onSubmit?.(input);
-
-		expect(followUp.mock.calls.map(call => call[0])).toEqual([
-			"inspect types",
-			"run focused tests",
-			"summarize failures",
-		]);
-		expect(addToHistory).toHaveBeenCalledWith(input);
-		expect(showStatus).toHaveBeenCalledWith("Queued 3 messages for when the agent yields");
+	it.each([
+		["/queue inspect the final result", ["inspect the final result"]],
+		[
+			"=>\n1. inspect types\n2. run focused tests\n3. summarize failures",
+			["inspect types", "run focused tests", "summarize failures"],
+		],
+	])("routes %p through the yield-only follow-up queue while streaming", async (input, queued) => {
+		const t = makeCtx(true);
+		t.editor.setText(input);
+		await t.submit(input);
+		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
 	});
 	it("warns on an unknown slash command before allowing an intentional second submit", async () => {
-		const { ctx, editor, prompt } = makeCtx(true);
-		controllerFor(ctx);
+		const {
+			ctx,
+			editor,
+			session: { prompt },
+		} = makeCtx(true);
 		editor.setText("/reename session");
 
-		await editor.onSubmit?.("/reename session");
+		await submitDraft(editor, "/reename session");
 
 		expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("Did you mean /rename?"));
-		expect(editor.getText()).toBe("/reename session");
+		expect(editor.text()).toBe("/reename session");
 		expect(prompt).not.toHaveBeenCalled();
 
-		await editor.onSubmit?.("/reename session");
+		await submitDraft(editor, "/reename session");
 
 		expect(prompt).toHaveBeenCalledWith("/reename session", {
 			streamingBehavior: "steer",
@@ -331,19 +337,23 @@ describe("input controller — slash command history (#3148)", () => {
 			const previous = getLocale();
 			setLocale("en");
 			try {
-				const { ctx, editor, prompt } = makeCtx(true);
-				const controller = controllerFor(ctx);
+				const {
+					ctx,
+					controller,
+					editor,
+					session: { prompt },
+				} = makeCtx(true);
 				if (key === "enter") {
-					await editor.onSubmit?.("/idioma es");
+					await submitDraft(editor, "/idioma es");
 				} else {
 					editor.setText("/idioma es");
 					await controller.handleFollowUp();
 				}
-				const confirmKey = key === "enter" ? "Enter" : ctx.keybindings.getDisplayString("app.message.followUp");
+				const confirmKey = key === "enter" ? "Enter" : actionKeys("app.message.followUp", ctx.keybindings);
 				expect(ctx.showWarning).toHaveBeenCalledWith(
 					`Unknown command /idioma. Did you mean /language es? Press ${confirmKey} again to send it as a message.`,
 				);
-				expect(editor.getText()).toBe("/idioma es");
+				expect(editor.text()).toBe("/idioma es");
 				expect(prompt).not.toHaveBeenCalled();
 			} finally {
 				setLocale(previous);
@@ -351,20 +361,28 @@ describe("input controller — slash command history (#3148)", () => {
 		},
 	);
 	it("expires unknown-command confirmation after a handled built-in", async () => {
-		const { ctx, editor, prompt } = makeCtx(true);
-		controllerFor(ctx);
+		const {
+			ctx,
+			editor,
+			session: { prompt },
+		} = makeCtx(true);
 
-		await editor.onSubmit?.("/typo");
+		await submitDraft(editor, "/typo");
 		expect(ctx.showWarning).toHaveBeenCalledTimes(1);
-		await editor.onSubmit?.("/hotkeys");
-		await editor.onSubmit?.("/typo");
+		await submitDraft(editor, "/hotkeys");
+		await submitDraft(editor, "/typo");
 
 		expect(ctx.showWarning).toHaveBeenCalledTimes(2);
 		expect(prompt).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("/typo");
+		expect(editor.text()).toBe("/typo");
 	});
 	it("keeps a newer composer draft when an asynchronous input hook triggers the warning", async () => {
-		const { ctx, editor, addToHistory, prompt } = makeCtx();
+		const {
+			ctx,
+			editor,
+			addToHistory,
+			session: { prompt },
+		} = makeCtx();
 		const gate = Promise.withResolvers<{ handled: false }>();
 		Object.assign(ctx.session, {
 			extensionRunner: {
@@ -373,29 +391,32 @@ describe("input controller — slash command history (#3148)", () => {
 				getCommand: () => undefined,
 			},
 		});
-		controllerFor(ctx);
 
-		const pending = editor.onSubmit?.("/typo");
+		const pending = submitDraft(editor, "/typo");
 		editor.setText("new draft");
 		gate.resolve({ handled: false });
 		await pending;
 
-		expect(editor.getText()).toBe("new draft");
+		expect(editor.text()).toBe("new draft");
 		expect(addToHistory).toHaveBeenCalledWith("/typo");
 		expect(prompt).not.toHaveBeenCalled();
 	});
 	it("keeps the Alt+C chain request when an unknown command needs confirmation", async () => {
 		const discovery = vi.spyOn(chainConfig, "discoverChains").mockResolvedValue({ chains: [], warnings: [] });
 		try {
-			const { ctx, editor, prompt } = makeCtx();
+			const {
+				ctx,
+				editor,
+				session: { prompt },
+			} = makeCtx();
 			const chain = setupChainSubmit(ctx);
 
 			await chain.submit("/typo");
 			expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("Unknown command /typo"));
-			expect(editor.getText()).toBe("/typo");
+			expect(editor.text()).toBe("/typo");
 
 			editor.setText("");
-			await editor.onSubmit?.("/typo");
+			await submitDraft(editor, "/typo");
 			expect(ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("No post-processing chains defined"));
 			expect(prompt).not.toHaveBeenCalled();
 		} finally {
@@ -435,7 +456,7 @@ describe("input controller — post-processing chain controls (#629)", () => {
 				await chainConfig.migrateChains(cwd, agentDir);
 				await initTheme();
 				await Settings.init({ inMemory: true, cwd });
-				const { ctx, onInputCallback } = makeCtx();
+				const { ctx, onInput: onInputCallback } = makeCtx();
 				const submit = setupChainSubmit(ctx);
 				Object.assign(ctx, { settings: Settings.instance });
 				Object.assign(ctx.sessionManager, { getCwd: () => cwd });
@@ -465,7 +486,7 @@ describe("input controller — post-processing chain controls (#629)", () => {
 			await Bun.write(temp.join("project", ".git", "HEAD"), "ref: refs/heads/main\n");
 			await initTheme();
 			await Settings.init({ inMemory: true, cwd });
-			const { ctx, editor, onInputCallback } = makeCtx();
+			const { ctx, editor, onInput: onInputCallback } = makeCtx();
 			const submit = setupChainSubmit(ctx);
 			let owner = temp.join("one");
 			const picker = vi.fn(async () => undefined);
@@ -492,7 +513,7 @@ describe("input controller — post-processing chain controls (#629)", () => {
 			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "one" }));
 			cfgChainingAuto.set(Settings.instance, true);
 			owner = temp.join("two");
-			await editor.onSubmit?.("automatic");
+			await submitDraft(editor, "automatic");
 			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "two" }));
 		} finally {
 			restoreSettingsTestState(before);
@@ -531,7 +552,12 @@ describe("input controller — post-processing chain controls (#629)", () => {
 			await Settings.init({ inMemory: true });
 			cfgChainingActive.set(Settings.instance, "rewrite");
 			registerMockApi(source);
-			const { ctx, editor, onInputCallback, prompt } = makeCtx();
+			const {
+				ctx,
+				editor,
+				onInput: onInputCallback,
+				session: { prompt },
+			} = makeCtx();
 			Object.assign(ctx, { settings: Settings.instance });
 			Object.assign(ctx.session, {
 				modelRegistry: { getAvailable: () => stages.map(stage => stage.model), resolver: () => "test-key" },
@@ -553,35 +579,33 @@ describe("input controller — post-processing chain controls (#629)", () => {
 					}),
 				]);
 				expect(context.messages.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: input }] });
-				expect(chain.lock).toBeDefined();
+				expect(chain.press("z")).toBe("intercepted");
 				return signal;
 			};
-			const cx: DescribeContext = {
-				cols: 120,
-				dark: true,
-				reduceMotion: true,
-				supports: () => true,
-				feature: () => true,
-			};
-			const ansi = (width = 120) => Bun.stripANSI(chain.hud.render(width).join(" ")).replace(/\s+/g, " ").trim();
-			const native = () => {
-				const node = chain.hud.describe(cx);
-				return node.k === "text" ? node.p?.spans?.map(span => span.t).join("") : undefined;
+			using view = chainView(chain.hud);
+			const { ansi, native } = view;
+			const checkNative = () => {
+				const label = native();
+				expect(label).toBeDefined();
+				expect(ansi()).toContain(label!);
 			};
 
 			const firstSignal = await waitForStage(first, draft);
-			expect(ansi()).toMatch(/^Chain rewrite · step 1\/3 "first" · \d+s \(Alt\+J skip · Ctrl\+X cancel\)$/);
-			expect(native()).toBe(ansi());
-			expect(ansi(48)).toContain("Alt+J skip");
-			expect(ansi(48)).toContain("Ctrl+X cancel");
+			expect(chain.press("escape")).toBe("intercepted");
+			expect(firstSignal?.aborted).toBe(false);
+			expect(ansi()).toContain('Chain rewrite · step 1/3 "first"');
+			checkNative();
+			expect(ansi(48)).toContain(formatKeyHint("alt+j") + " skip");
+			expect(ansi(48)).toContain(formatKeyHint("ctrl+x") + " cancel");
 			if (clock) {
 				now = 3000;
 				vi.advanceTimersByTime(3000);
-				expect(ansi()).toContain(" · 3s (");
-				expect(native()).toBe(ansi());
+				view.tick(3000);
+				expect(ansi()).toMatch(/\b3(?:\.0+)?s\b/);
+				checkNative();
 			}
 			if (action !== "cancel second") {
-				chain.lock!.onSkip();
+				expect(chain.press("alt+j")).toBe("intercepted");
 				expect(firstSignal?.aborted).toBe(true);
 				expect(ansi()).toContain('step 1/3 "first" · skipping…');
 			}
@@ -591,12 +615,12 @@ describe("input controller — post-processing chain controls (#629)", () => {
 			expect(ansi()).toContain(
 				action === "cancel second" ? 'step 2/3 "second"' : 'skipped "first" → step 2/3 "second"',
 			);
-			expect(native()).toBe(ansi());
+			checkNative();
 			if (action === "skip both") {
-				chain.lock!.onSkip();
+				expect(chain.press("alt+j")).toBe("intercepted");
 				expect(secondSignal?.aborted).toBe(true);
 			} else if (action === "cancel second") {
-				chain.lock!.onCancel();
+				expect(chain.press("ctrl+x")).toBe("intercepted");
 				expect(secondSignal?.aborted).toBe(true);
 				expect(ansi()).toBe("");
 				expect(native()).toBeUndefined();
@@ -605,7 +629,7 @@ describe("input controller — post-processing chain controls (#629)", () => {
 
 			if (action === "cancel second") {
 				await pending;
-				expect(editor.getText()).toBe(draft);
+				expect(editor.text()).toBe(draft);
 				expect(third.model.calls).toHaveLength(0);
 				expect(onInputCallback).not.toHaveBeenCalled();
 				expect(prompt).not.toHaveBeenCalled();
@@ -618,9 +642,9 @@ describe("input controller — post-processing chain controls (#629)", () => {
 				await pending;
 				expect(onInputCallback).toHaveBeenCalledTimes(1);
 				expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "third rewrite" }));
-				expect(editor.getText()).toBe("");
+				expect(editor.text()).toBe("");
 			}
-			expect(chain.lock).toBeUndefined();
+			expect(chain.press("z")).not.toBe("intercepted");
 			expect(ansi()).toBe("");
 			expect(native()).toBeUndefined();
 		} finally {
@@ -644,72 +668,48 @@ describe("input controller — bare exit on empty session (#3850)", () => {
 	});
 
 	it.each(["exit", "quit", "q", "Exit", "QUIT", "Q"])("quits on exactly %p before the first message", async word => {
-		const { ctx, editor, shutdown, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.(word);
-
-		expect(shutdown).toHaveBeenCalledTimes(1);
-		expect(onInputCallback).not.toHaveBeenCalled();
+		const t = makeCtx();
+		await t.submit(word);
+		expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
+		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
-	it.each([" exit", "q ", "exit.", "exit the loop"])(
-		"sends %p to the model because the whole input is not exactly the word",
-		async input => {
-			const { ctx, editor, shutdown, onInputCallback } = makeCtx();
-			controllerFor(ctx);
-
-			await editor.onSubmit?.(input);
-
-			expect(shutdown).not.toHaveBeenCalled();
-			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: input.trim() }));
-		},
-	);
-
-	it("sends bare exit to the model once the session has messages", async () => {
-		const history: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
-		const { ctx, editor, shutdown, onInputCallback } = makeCtx(false, history);
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("exit");
-
-		expect(shutdown).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "exit" }));
+	it.each([
+		[" exit", []],
+		["q ", []],
+		["exit.", []],
+		["exit the loop", []],
+		["exit", HISTORY],
+	])("sends %p to the model when it is not exactly the word or the session has messages", async (input, messages) => {
+		const t = makeCtx(false, messages);
+		await t.submit(input);
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.onInput).toHaveBeenCalledWith(expect.objectContaining({ text: input.trim() }));
 	});
 
 	it("does not quit while the first prompt is still in flight before reaching history", async () => {
-		const { ctx, editor, shutdown, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("fix the build");
-		await editor.onSubmit?.("exit");
-
-		expect(shutdown).not.toHaveBeenCalled();
-		expect(onInputCallback.mock.calls.map(call => call[0].text)).toEqual(["fix the build", "exit"]);
+		const t = makeCtx();
+		await t.submit("fix the build");
+		await t.submit("exit");
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.texts()).toEqual(["fix the build", "exit"]);
 	});
 
 	it("steers bare exit into a streaming first turn instead of quitting", async () => {
-		const { ctx, editor, shutdown, prompt } = makeCtx(true);
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("exit");
-
-		expect(shutdown).not.toHaveBeenCalled();
-		expect(prompt).toHaveBeenCalledWith("exit", expect.objectContaining({ streamingBehavior: "steer" }));
+		const t = makeCtx(true);
+		await t.submit("exit");
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledWith("exit", expect.objectContaining({ streamingBehavior: "steer" }));
 	});
 
 	it("delivers an image attached to exit instead of quitting", async () => {
-		const image: ImageContent = { type: "image", data: "aGk=", mimeType: "image/png" };
-		const { ctx, editor, shutdown, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-		editor.pendingImages = [image];
-		editor.pendingImageLinks = [undefined];
-
-		await editor.onSubmit?.("exit [Image #1]");
-
-		expect(shutdown).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledWith(
-			expect.objectContaining({ text: "exit [Image #1]", images: [image] }),
+		const t = makeCtx();
+		t.editor.pendingImages.push(pngImage());
+		t.editor.pendingImageLinks.push(undefined);
+		await t.submit("exit [Image #1]");
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.onInput).toHaveBeenCalledWith(
+			expect.objectContaining({ text: "exit [Image #1]", images: [pngImage()] }),
 		);
 	});
 
@@ -717,196 +717,146 @@ describe("input controller — bare exit on empty session (#3850)", () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
 		cfgBareExitOnEmptySession.set(Settings.instance, false);
-		const { ctx, editor, shutdown, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("exit");
-
-		expect(shutdown).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "exit" }));
+		const t = makeCtx();
+		await t.submit("exit");
+		expect(t.ctx.shutdown).not.toHaveBeenCalled();
+		expect(t.onInput).toHaveBeenCalledWith(expect.objectContaining({ text: "exit" }));
 	});
 });
 
 describe("input controller — bare slash commands opt-in", () => {
-	async function enable() {
+	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
 		cfgBareSlashCommands.set(Settings.instance, true);
-	}
+	});
 
 	afterEach(() => {
 		resetSettingsForTest();
 	});
 
 	it.each(["hotkeys", "HotKeys"])("runs builtin %p as its slash command before the first message", async word => {
-		await enable();
-		const { ctx, editor, addToHistory, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.(word);
-
-		expect(ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-		expect(addToHistory).toHaveBeenCalledWith("/hotkeys");
-		expect(onInputCallback).not.toHaveBeenCalled();
+		const t = makeCtx();
+		await t.submit(word);
+		expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
+		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
 	it("runs a bare extension command locally", async () => {
-		await enable();
-		const { ctx, editor, onInputCallback, prompt } = makeCtx();
-		Object.defineProperty(ctx.session, "extensionRunner", {
-			value: {
-				getCommand: (name: string) => (name === "id" ? { name } : undefined),
-				hasHandlers: () => false,
-				getEvalBackendAliases: () => [],
-			},
-		});
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("id");
-
-		expect(prompt).toHaveBeenCalledWith("/id", { images: undefined });
-		expect(onInputCallback).not.toHaveBeenCalled();
+		const t = makeCtx(false, [], { extensionRunner: ID_RUNNER });
+		await t.submit("id");
+		expect(t.session.prompt).toHaveBeenCalledWith("/id", expect.objectContaining({ images: undefined }));
+		expect(t.onInput).not.toHaveBeenCalled();
 	});
 
 	describe("once the session has messages", () => {
-		const history: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
-
 		it("holds the first Enter for confirmation and runs on the second", async () => {
-			await enable();
-			const { ctx, editor, addToHistory, onInputCallback, showStatus } = makeCtx(false, history);
-			controllerFor(ctx);
+			const t = makeCtx(false, HISTORY);
+			await t.submit("hotkeys");
+			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe("hotkeys");
+			expect(t.ctx.showStatus).toHaveBeenCalledWith(
+				expect.stringContaining("Enter again to run /hotkeys"),
+				expect.anything(),
+			);
 
-			await editor.onSubmit?.("hotkeys");
-
-			expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-			expect(onInputCallback).not.toHaveBeenCalled();
-			expect(editor.getText()).toBe("hotkeys");
-			expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("Enter again to run /hotkeys"));
-
-			await editor.onSubmit?.(editor.getText());
-
-			expect(ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
-			expect(addToHistory).toHaveBeenCalledWith("/hotkeys");
-			expect(onInputCallback).not.toHaveBeenCalled();
+			await t.submit(t.editor.text());
+			expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/hotkeys");
+			expect(t.onInput).not.toHaveBeenCalled();
 		});
 
 		it("confirms bare exit instead of sending it to the model", async () => {
-			await enable();
-			const { ctx, editor, shutdown, onInputCallback } = makeCtx(false, history);
-			controllerFor(ctx);
-
-			await editor.onSubmit?.("exit");
-			expect(shutdown).not.toHaveBeenCalled();
-			await editor.onSubmit?.("exit");
-
-			expect(shutdown).toHaveBeenCalledTimes(1);
-			expect(onInputCallback).not.toHaveBeenCalled();
+			const t = makeCtx(false, HISTORY);
+			await t.submit("exit");
+			expect(t.ctx.shutdown).not.toHaveBeenCalled();
+			await t.submit("exit");
+			expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
+			expect(t.onInput).not.toHaveBeenCalled();
 		});
 
 		it("disarms the confirmation when a different submission comes in between", async () => {
-			await enable();
-			const { ctx, editor, onInputCallback } = makeCtx(false, history);
-			controllerFor(ctx);
+			const t = makeCtx(false, HISTORY);
+			await t.submit("hotkeys");
+			await t.submit(" hotkeys");
+			await t.submit("hotkeys");
+			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+			expect(t.texts()).toEqual(["hotkeys"]);
 
-			await editor.onSubmit?.("hotkeys");
-			await editor.onSubmit?.(" hotkeys");
-			await editor.onSubmit?.("hotkeys");
-
-			expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-			expect(onInputCallback.mock.calls.map(call => call[0].text)).toEqual(["hotkeys"]);
-		});
-
-		it("does not let a different command word confirm the armed one", async () => {
-			await enable();
-			const { ctx, editor, shutdown, showStatus } = makeCtx(false, history);
-			controllerFor(ctx);
-
-			await editor.onSubmit?.("hotkeys");
-			await editor.onSubmit?.("exit");
-
-			expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-			expect(shutdown).not.toHaveBeenCalled();
-			expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Enter again to run /exit"));
+			// A different command word does not confirm the armed one either.
+			await t.submit("exit");
+			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+			expect(t.ctx.shutdown).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe("exit");
+			await t.submit(t.editor.text());
+			expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
 		});
 
 		it("requires a fresh confirmation after switching sessions", async () => {
-			await enable();
-			const { ctx, editor, shutdown, onInputCallback, showStatus, sessionManager } = makeCtx(false, history);
-			controllerFor(ctx);
-
-			await editor.onSubmit?.("exit");
+			const t = makeCtx(false, HISTORY);
+			await t.submit("exit");
 			// Resume/new/fork swap the session without an editor submission.
-			sessionManager.sessionId = "session-b";
-			await editor.onSubmit?.("exit");
+			t.sessionManager.sessionId = "session-b";
+			await t.submit("exit");
+			expect(t.ctx.shutdown).not.toHaveBeenCalled();
+			expect(t.ctx.showStatus).toHaveBeenCalledTimes(2);
 
-			expect(shutdown).not.toHaveBeenCalled();
-			expect(onInputCallback).not.toHaveBeenCalled();
-			expect(showStatus).toHaveBeenCalledTimes(2);
-
-			await editor.onSubmit?.("exit");
-			expect(shutdown).toHaveBeenCalledTimes(1);
+			await t.submit("exit");
+			expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
 		});
 	});
 
 	it("asks for confirmation while the first prompt is still in flight", async () => {
-		await enable();
-		const { ctx, editor, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("fix the build");
-		await editor.onSubmit?.("hotkeys");
-
-		expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-		expect(onInputCallback.mock.calls.map(call => call[0].text)).toEqual(["fix the build"]);
-		expect(editor.getText()).toBe("hotkeys");
+		const t = makeCtx();
+		await t.submit("fix the build");
+		await t.submit("hotkeys");
+		expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+		expect(t.texts()).toEqual(["fix the build"]);
+		expect(t.editor.text()).toBe("hotkeys");
 	});
 
 	it.each(["hotkeys please", " hotkeys", "hotkeys.", "notacommand"])(
 		"sends %p to the model because it is not exactly a command name",
 		async input => {
-			await enable();
-			const { ctx, editor, onInputCallback } = makeCtx();
-			controllerFor(ctx);
-
-			await editor.onSubmit?.(input);
-
-			expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-			expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: input.trim() }));
+			const t = makeCtx();
+			await t.submit(input);
+			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+			expect(t.onInput).toHaveBeenCalledWith(expect.objectContaining({ text: input.trim() }));
 		},
 	);
 
 	it("delivers an image attached to a command name instead of running it", async () => {
-		await enable();
-		const image: ImageContent = { type: "image", data: "aGk=", mimeType: "image/png" };
-		const { ctx, editor, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-		editor.pendingImages = [image];
-		editor.pendingImageLinks = [undefined];
-
-		await editor.onSubmit?.("hotkeys [Image #1]");
-
-		expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledWith(
-			expect.objectContaining({ text: "hotkeys [Image #1]", images: [image] }),
+		const t = makeCtx();
+		t.editor.pendingImages.push(pngImage());
+		t.editor.pendingImageLinks.push(undefined);
+		await t.submit("hotkeys [Image #1]");
+		expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+		expect(t.onInput).toHaveBeenCalledWith(
+			expect.objectContaining({ text: "hotkeys [Image #1]", images: [pngImage()] }),
 		);
 	});
 
 	it("sends a bare command name to the model when the setting is off (default)", async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true });
-		const { ctx, editor, onInputCallback } = makeCtx();
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("hotkeys");
-
-		expect(ctx.handleHotkeysCommand).not.toHaveBeenCalled();
-		expect(onInputCallback).toHaveBeenCalledWith(expect.objectContaining({ text: "hotkeys" }));
+		const t = makeCtx();
+		await t.submit("hotkeys");
+		expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
+		expect(t.onInput).toHaveBeenCalledWith(expect.objectContaining({ text: "hotkeys" }));
 	});
 });
 
 describe("yield queue list parsing", () => {
+	it("locates the prefix and list markers in the draft across a padded body and CRLF breaks", () => {
+		const text = "->  a) first\r\nb) second";
+		const marks = queueShorthandMarks(text);
+		expect(marks?.prefix).toEqual({ from: 0, to: 2 });
+		expect(marks?.markers.map(({ from, to }) => text.slice(from, to))).toEqual(["a)", "b)"]);
+		expect(queueShorthandMarks("a) first\nb) second")).toBeUndefined();
+	});
+
 	it("recognizes numeric, Roman, and alphabetic sequences", () => {
-		const expected = ["first", "second", "third"];
 		for (const input of [
 			"1. first\n2. second\n3. third",
 			"I. first\nII. second\nIII. third",
@@ -914,7 +864,7 @@ describe("yield queue list parsing", () => {
 			"A. first\nB. second\nC. third",
 			"a) first\nb) second\nc) third",
 		]) {
-			expect(splitQueuedMessages(input)).toEqual(expected);
+			expect(splitQueuedMessages(input)).toEqual(["first", "second", "third"]);
 		}
 	});
 
@@ -924,7 +874,14 @@ describe("yield queue list parsing", () => {
 			"second",
 		]);
 		expect(splitQueuedMessages("1. first\n3. third")).toEqual(["1. first\n3. third"]);
-		expect(isQueuedMessageList("1. first\n2. second\n3. third\n4.")).toBe(true);
 		expect(splitQueuedMessages("1. first\n2. second\n3. third\n4.")).toEqual(["first", "second", "third"]);
+	});
+
+	it("locates the prefix and list markers in the draft across a padded body and CRLF breaks", () => {
+		const text = "->  a) first\r\nb) second";
+		const marks = queueShorthandMarks(text);
+		expect(marks?.prefix).toEqual({ from: 0, to: 2 });
+		expect(marks?.markers.map(({ from, to }) => text.slice(from, to))).toEqual(["a)", "b)"]);
+		expect(queueShorthandMarks("a) first\nb) second")).toBeUndefined();
 	});
 });

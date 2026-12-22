@@ -1,13 +1,14 @@
-import { FrontmatterSidecarError, parseFrontmatter, parseFrontmatterFile, prompt } from "@oh-my-pi/pi-utils";
+import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { slashCommandCapability } from "../capability/slash-command";
-import { slashCommandFrontmatterDisplay } from "@oh-my-pi/pi-tui/overlays/extensions/inspector-model";
+import { slashCommandFrontmatterDisplay } from "./inventory/inspector-model";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { appendInlineArgsFallback, templateUsesInlineArgPlaceholders } from "../config/prompt-templates";
+import { renderArgTemplate, templateDescription } from "../config/prompt-templates";
 import type { SlashCommand } from "../discovery";
 import { loadCapability } from "../discovery";
+import { parseCommandArgs } from "../utils/command-args";
+import { parseFrontmatterFile } from "@oh-my-pi/pi-utils";
+import { FrontmatterSidecarError } from "@oh-my-pi/pi-utils";
 import { getEmbeddedCommandTemplates } from "../task/commands";
-import { readSlashCommandTags } from "../slash-commands/helpers/parse";
-import { parseCommandArgs, substituteArgs } from "../utils/command-args";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
 
@@ -64,24 +65,10 @@ function parseCommandTemplate(
 		: parseFrontmatter(content, parseOptions);
 	const { description: frontmatterDesc, argumentHint } = slashCommandFrontmatterDisplay(frontmatter);
 
-	// Get description from frontmatter or first non-empty line
-	let description = frontmatterDesc ?? "";
-	if (!description) {
-		const firstLine = body.split("\n").find(line => line.trim());
-		if (firstLine) {
-			description = firstLine.slice(0, 60);
-			if (firstLine.length > 60) description += "...";
-		}
-	}
-
-	const argumentCompletions =
-		frontmatter.argumentCompletions === "deck-active-tasks" ? "deck-active-tasks" : undefined;
 	return {
-		description,
-		tags: readSlashCommandTags(frontmatter),
+		description: templateDescription(frontmatterDesc ?? "", body),
 		body,
 		argumentHint,
-		argumentCompletions,
 		side: frontmatter.side === true,
 	};
 }
@@ -175,12 +162,7 @@ export function parseFileSlashInvocation(text: string): { name: string; args: st
 
 /** Render a file command's template with `argsString`. Throws on a malformed template. */
 export function renderFileSlashCommand(command: FileSlashCommand, argsString: string): string {
-	const args = parseCommandArgs(argsString);
-	const argsText = args.join(" ");
-	const usesInlineArgPlaceholders = templateUsesInlineArgPlaceholders(command.content);
-	const substituted = substituteArgs(command.content, args);
-	const rendered = prompt.render(substituted, { args, ARGUMENTS: argsText, arguments: argsText });
-	return appendInlineArgsFallback(rendered, argsText, usesInlineArgPlaceholders);
+	return renderArgTemplate(command.content, parseCommandArgs(argsString), `/${command.name}`);
 }
 
 /**

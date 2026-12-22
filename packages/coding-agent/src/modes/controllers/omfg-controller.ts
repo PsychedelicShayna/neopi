@@ -6,8 +6,8 @@ import { invalidate as invalidateCapabilityCache } from "../../capability";
 import type { Rule } from "../../capability/rule";
 import omfgUserPrompt from "../../prompts/system/omfg-user.md" with { type: "text" };
 import { TtsrToolInspector } from "../../session/ttsr-outputs";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { OmfgPanelComponent } from "@oh-my-pi/pi-tui/overlays/omfg-panel";
+import { shortenPath } from "../../utils/render-utils";
+import { OmfgPanel, OmfgPanelState } from "../../ui/overlays/panels/omfg-panel";
 import type { InteractiveModeContext } from "../types";
 import {
 	buildOmfgRuleForPath,
@@ -20,7 +20,7 @@ import {
 } from "./omfg-rule";
 
 interface OmfgRequest {
-	component: OmfgPanelComponent;
+	panel: OmfgPanelState;
 	abortController: AbortController;
 	complaint: string;
 	settled: boolean;
@@ -88,14 +88,23 @@ export class OmfgController {
 		this.#closeActiveRequest({ abort: true });
 
 		const request: OmfgRequest = {
-			component: new OmfgPanelComponent({ complaint: trimmedComplaint, tui: this.ctx.ui }),
+			panel: new OmfgPanelState(),
 			abortController: new AbortController(),
 			complaint: trimmedComplaint,
 			settled: false,
 		};
-		this.ctx.omfgContainer.clear();
-		this.ctx.omfgContainer.addChild(request.component);
-		this.ctx.ui.requestRender();
+		this.ctx.shell.dock.slot("omfg").set(() =>
+			OmfgPanel({
+				complaint: trimmedComplaint,
+				state: request.panel,
+				onCancel: () => {
+					if (this.#isActiveRequest(request)) this.handleCancel();
+				},
+				onDismiss: () => {
+					if (this.#isActiveRequest(request)) this.handleDismiss();
+				},
+			}),
+		);
 		this.#activeRequest = request;
 		void this.#runRequest(request);
 	}
@@ -106,12 +115,12 @@ export class OmfgController {
 			for (;;) {
 				if (!this.#isActiveRequest(request)) return;
 				if (!candidate) {
-					request.component.markError(t("overlays.omfg_controller.invalid_rule"));
+					request.panel.markError(t("overlays.omfg_controller.invalid_rule"));
 					return;
 				}
 
 				if (!candidate.validated) {
-					request.component.setStatus("confirming", t("overlays.omfg_controller.no_match"));
+					request.panel.setStatus("confirming", t("overlays.omfg_controller.no_match"));
 					const shouldSave = await this.ctx.showHookConfirm(
 						t("overlays.omfg_controller.validation"),
 						t("overlays.omfg_controller.confirm_unmatched"),
@@ -119,7 +128,7 @@ export class OmfgController {
 					);
 					if (!this.#isActiveRequest(request)) return;
 					if (!shouldSave) {
-						request.component.markRejected();
+						request.panel.markRejected();
 						return;
 					}
 				}
@@ -140,10 +149,10 @@ export class OmfgController {
 				return;
 			}
 			if (request.abortController.signal.aborted) {
-				request.component.markAborted();
+				request.panel.markAborted();
 				return;
 			}
-			request.component.markError(error instanceof Error ? error.message : String(error));
+			request.panel.markError(error instanceof Error ? error.message : String(error));
 		} finally {
 			request.settled = true;
 		}
@@ -159,8 +168,8 @@ export class OmfgController {
 
 		for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 			if (this.#shouldStop(request)) return undefined;
-			request.component.setRule("");
-			request.component.setStatus(
+			request.panel.setRule("");
+			request.panel.setStatus(
 				"generating",
 				t("overlays.omfg_controller.generating", { part1: `${attempt}`, part2: `${MAX_ATTEMPTS}` }),
 			);
@@ -180,7 +189,7 @@ export class OmfgController {
 				dedupeReply: false,
 				onTextDelta: delta => {
 					if (this.#isActiveRequest(request)) {
-						request.component.appendDraft(delta);
+						request.panel.appendDraft(delta);
 					}
 				},
 				signal: request.abortController.signal,
@@ -194,7 +203,7 @@ export class OmfgController {
 					`Attempt ${attempt} failed: invalid rule (${parsed.error}).\nFailed candidate:\n${failedRule}`,
 				);
 				previousRule = failedRule;
-				request.component.setStatus(
+				request.panel.setStatus(
 					"validating",
 					t("overlays.omfg_controller.attempt", {
 						part1: `${attempt}`,
@@ -205,8 +214,8 @@ export class OmfgController {
 				continue;
 			}
 
-			request.component.setRule(parsed.fileContent);
-			request.component.setStatus(
+			request.panel.setRule(parsed.fileContent);
+			request.panel.setStatus(
 				"validating",
 				t("overlays.omfg_controller.validating", { part1: `${attempt}`, part2: `${MAX_ATTEMPTS}` }),
 			);
@@ -217,7 +226,7 @@ export class OmfgController {
 			);
 			if (this.#shouldStop(request)) return undefined;
 			if (validated.repairedCondition) {
-				request.component.setRule(validated.candidate.fileContent);
+				request.panel.setRule(validated.candidate.fileContent);
 			}
 			if (validated.validation.matched) {
 				return { ...validated.candidate, validated: true };
@@ -243,7 +252,7 @@ export class OmfgController {
 		if (this.#shouldStop(request)) return { kind: "aborted" };
 
 		for (;;) {
-			request.component.setStatus("saving", t("overlays.omfg_controller.select_action"));
+			request.panel.setStatus("saving", t("overlays.omfg_controller.select_action"));
 			const location = await this.ctx.showHookSelector(
 				t("overlays.omfg_controller.save_where"),
 				[
@@ -255,16 +264,18 @@ export class OmfgController {
 			);
 			if (!this.#isActiveRequest(request)) return { kind: "aborted" };
 			if (!location) {
-				request.component.markAborted();
+				request.panel.markAborted();
 				this.#closeActiveRequest({ abort: false });
 				return { kind: "aborted" };
 			}
 
 			if (location === "amend") {
-				request.component.setStatus("confirming", t("overlays.omfg_controller.describe_amendment"));
+				request.panel.setStatus("confirming", t("overlays.omfg_controller.describe_amendment"));
 				const amendment = await this.ctx.showHookInput(
-					t("overlays.omfg_controller.amend_rule"),
-					t("overlays.omfg_controller.amend_example"),
+					"Amend TTSR rule",
+					"e.g. Make it specific to Ruby string eval in tool:write(*.rb)",
+					undefined,
+					{ kind: "user" },
 				);
 				if (!this.#isActiveRequest(request)) return { kind: "aborted" };
 				const feedback = amendment?.trim();
@@ -281,15 +292,12 @@ export class OmfgController {
 				);
 				if (!this.#isActiveRequest(request)) return { kind: "aborted" };
 				if (!shouldOverwrite) {
-					request.component.markRejected();
+					request.panel.markRejected();
 					return { kind: "rejected" };
 				}
 			}
 
-			request.component.setStatus(
-				"saving",
-				t("overlays.omfg_controller.saving", { part1: `${candidate.rule.name}` }),
-			);
+			request.panel.setStatus("saving", t("overlays.omfg_controller.saving", { part1: `${candidate.rule.name}` }));
 			await Bun.write(target.filePath, candidate.fileContent);
 			// Drop the cached directory snapshot the discovery layer reads, so the next
 			// session-scoped rebuild's rule rediscovery observes this new file instead of
@@ -308,7 +316,9 @@ export class OmfgController {
 				target.level,
 			);
 			this.#registerLive(savedRule);
-			request.component.markSaved(shortenPath(target.filePath));
+			// Dismiss on success; errors keep the panel so the user can read them.
+			this.#closeActiveRequest({ abort: false });
+			this.ctx.showStatus(`Saved TTSR rule to ${shortenPath(target.filePath)}`);
 			return { kind: "saved" };
 		}
 	}
@@ -337,9 +347,8 @@ export class OmfgController {
 		if (options.abort) {
 			request.abortController.abort();
 		}
-		request.component.close();
-		this.ctx.omfgContainer.clear();
-		this.ctx.ui.requestRender();
+		request.panel.close();
+		this.ctx.shell.dismissDock("omfg");
 	}
 
 	#isActiveRequest(request: OmfgRequest): boolean {

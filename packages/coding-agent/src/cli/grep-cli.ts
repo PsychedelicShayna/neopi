@@ -5,7 +5,6 @@
  */
 import * as path from "node:path";
 import { GrepOutputMode, grep } from "@oh-my-pi/pi-natives";
-import { APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { expandPath } from "../tools/path-utils";
@@ -18,55 +17,6 @@ export interface GrepCommandArgs {
 	context: number;
 	mode: GrepOutputMode;
 	gitignore: boolean;
-}
-
-/**
- * Parse grep subcommand arguments.
- * Returns undefined if not a grep command.
- */
-export function parseGrepArgs(args: string[]): GrepCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "grep") {
-		return undefined;
-	}
-
-	const result: GrepCommandArgs = {
-		pattern: "",
-		path: ".",
-		limit: 20,
-		context: 2,
-		mode: GrepOutputMode.Content,
-		gitignore: true,
-	};
-
-	const positional: string[] = [];
-
-	for (let i = 1; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--glob" || arg === "-g") {
-			result.glob = args[++i];
-		} else if (arg === "--limit" || arg === "-l") {
-			result.limit = parseInt(args[++i], 10);
-		} else if (arg === "--context" || arg === "-C") {
-			result.context = parseInt(args[++i], 10);
-		} else if (arg === "--files" || arg === "-f") {
-			result.mode = GrepOutputMode.FilesWithMatches;
-		} else if (arg === "--count" || arg === "-c") {
-			result.mode = GrepOutputMode.Count;
-		} else if (arg === "--no-gitignore") {
-			result.gitignore = false;
-		} else if (!arg.startsWith("-")) {
-			positional.push(arg);
-		}
-	}
-
-	if (positional.length >= 1) {
-		result.pattern = positional[0];
-	}
-	if (positional.length >= 2) {
-		result.path = positional[1];
-	}
-
-	return result;
 }
 
 export async function runGrepCommand(cmd: GrepCommandArgs): Promise<void> {
@@ -139,33 +89,4 @@ export async function runGrepCommand(cmd: GrepCommandArgs): Promise<void> {
 		);
 		process.exit(1);
 	}
-}
-
-export function printGrepHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} grep`)} - ${t("cli.commands.grep.helpDescription")}
-
-${chalk.bold(t("cli.commands.grep.helpUsage"))}
-  ${APP_NAME} grep <pattern> [path] [options]
-
-${chalk.bold(t("cli.commands.grep.helpArguments"))}
-  pattern   ${t("cli.commands.grep.helpPattern")}
-  path      ${t("cli.commands.grep.helpPath")}
-
-${chalk.bold(t("cli.config.help.options"))}
-  -g, --glob <pattern>  ${t("cli.commands.grep.helpGlob")}
-  -l, --limit <n>       ${t("cli.commands.grep.helpLimit")}
-  -C, --context <n>     ${t("cli.commands.grep.helpContext")}
-  -f, --files           ${t("cli.commands.grep.helpFiles")}
-  -c, --count           ${t("cli.commands.grep.helpCount")}
-  -h, --help            ${t("cli.commands.grep.helpFlag")}
-  --no-gitignore        ${t("cli.commands.grep.helpGitignore")}
-
-${chalk.bold(t("cli.commands.grep.helpEnvironment"))}
-  PI_WALK_WORKERS=N    ${t("cli.commands.grep.helpWalkerWorkers")}
-
-${chalk.bold(t("cli.config.help.examples"))}
-  ${APP_NAME} grep "import" src/
-  ${APP_NAME} grep "TODO" . --glob "*.ts"
-  ${APP_NAME} grep "function" --files
-`);
 }

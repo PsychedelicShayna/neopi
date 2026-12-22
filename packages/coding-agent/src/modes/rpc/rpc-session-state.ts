@@ -3,7 +3,7 @@
  * control socket's `hello` / `get_status` / `state` snapshots.
  */
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
-import { shortHostname } from "@oh-my-pi/pi-tui/status-line/short-hostname";
+import { shortHostname } from "../view-model/status-line/short-hostname";
 import { cfgSttEnabled } from "../../stt/settings";
 import type { AgentSession } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
@@ -15,6 +15,10 @@ import { rpcPlanModeState } from "./rpc-plan-mode";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcSessionControlState, RpcSessionState } from "./rpc-types";
 import { rpcSessionTelemetry } from "./rpc-session-telemetry";
+import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
+import { cfgExtendedContext } from "../../session/context-settings";
+import { isDictationAvailable } from "../../stt/stt-controller";
+import { cfgContinueShortcuts } from "../settings";
 
 export interface RpcSessionStateOptions {
 	/** Role the current model was selected through; omit for sessions without RPC roles. */
@@ -69,7 +73,19 @@ export function captureRpcSessionControlState(
 	session: AgentSession,
 	scheduledTurn?: RpcScheduledTurnProbe,
 ): RpcSessionControlState {
+	const advisorOverview = session.getAdvisorStatusOverview();
 	return {
+		continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
+		planModeEnabled: session.getPlanModeState()?.enabled === true,
+		fastModeSupported: session.isFastModeSupported(),
+		extendedContextEnabled: cfgExtendedContext.get(session.settings),
+		computerActive: session.getEvalPreludes().some(prelude => prelude.name === COMPUTER_PRELUDE.name),
+		dictationAvailable: isDictationAvailable(session.settings, session.modelRegistry, session.model?.provider),
+		advisorEnabled: advisorOverview.configured,
+		// Stopping the runtime keeps the last statuses for the status line; a disabled advisor reports no roster.
+		advisors: advisorOverview.configured
+			? advisorOverview.advisors.map(({ name, status, model }) => ({ name, status, model }))
+			: [],
 		steeringMode: session.steeringMode,
 		followUpMode: session.followUpMode,
 		interruptMode: session.interruptMode,
@@ -118,6 +134,8 @@ export function buildRpcSessionState(session: AgentViewSession, options: RpcSess
 		...control,
 		model: model ? serializeRpcModel(model) : undefined,
 		thinkingLevel: session.thinkingLevel,
+		configuredThinkingLevel: session.configuredThinkingLevel(),
+		thinkingLevels: session.getAvailableEffortSelectors(),
 		isStreaming: session.isStreaming,
 		isCompacting: session.isCompacting,
 		sessionFile: session.sessionFile,

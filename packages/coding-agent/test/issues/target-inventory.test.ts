@@ -13,11 +13,11 @@ import {
 	type IssueRepoCandidate,
 } from "../../src/issues/target-inventory";
 import * as sessionListing from "../../src/session/session-listing";
-import { defaultGhHost, repoFromRemoteUrl, repoFromUrl } from "../../src/tools/gh-common";
+import { defaultGhHost, repoFromRemoteUrl } from "../../src/tools/gh-common";
 import { github } from "../../src/utils/github";
 
 const REMOTE = "https://github.com/Owner/Project.git";
-const REPO = repoFromUrl("https://github.com/Owner/Project")!;
+const REPO = repoFromRemoteUrl("https://github.com/Owner/Project")!;
 const REMOTE_METADATA = {
 	nameWithOwner: REPO,
 	isArchived: false,
@@ -301,7 +301,7 @@ describe("issue target inventory (real git)", () => {
 
 	it("never treats a fork checkout's upstream remote as its local repository", async () => {
 		const cwd = await createRepo(root, "fork");
-		const upstream = repoFromUrl("https://github.com/Upstream/Project")!;
+		const upstream = repoFromRemoteUrl("https://github.com/Upstream/Project")!;
 		await git(cwd, "remote", "add", "upstream", "git@github.com:Upstream/Project.git");
 		const inventory = await collectIssueTargetInventory({ cwd, settings: Settings.isolated() });
 

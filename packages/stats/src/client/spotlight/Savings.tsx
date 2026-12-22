@@ -222,7 +222,8 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 				},
 			);
 		}
-		// Without holdouts there is no baseline to add back: the net is unadjusted.
+		// What the net does not charge the cuts: their fetch-backs the holdout baseline explains, plus fetch-backs of
+		// results shaping left whole (all of it without holdouts).
 		const unadjusted = usd ? compounding.netUsd : clawback.netTokens;
 		const adjustedNet = usd ? adjusted.netUsd.value : adjusted.netTokens.value;
 		if (adjustedNet !== null) {
@@ -241,7 +242,7 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 				note: share(anyway),
 				title: tr(
 					"insights.savings.anyway_tip",
-					"Fetch-backs held-out results (shown whole) show the agent makes regardless, per tool: not the cut's cost",
+					"Fetch-backs that are not the cuts' cost: what held-out results (shown whole) show the agent makes regardless, per tool and whether plain capped the result, plus fetch-backs of results shaping left whole",
 				),
 			});
 		}
@@ -271,11 +272,12 @@ export function WhereSavingsWent({ stats, stale }: Omit<SavingsProps, "range">) 
 				unit === "usd"
 					? tr(
 							"insights.savings.where_usd_footer",
-							"Recoveries are priced as carried context; extra turns are requests that only recovered; Spotlight cost is its own scoring bill. What comes back anyway is the recovery $ in proportion to the tokens held-out results fetch regardless.",
+							"Recoveries are priced as carried context; extra turns are requests that only recovered; Spotlight cost is its own scoring bill. What comes back anyway is the cuts' recovery $ in proportion to the tokens held-out results fetch regardless, plus the recovery $ of results shaping left whole.",
 						)
 					: tr(
 							"insights.savings.where_tokens_footer",
-							"Recovered tokens are the full results of the recovery calls (estimated as chars ÷ 4 where no exact count exists). What comes back anyway is, per tool, the tokens a held-out result gets fetched back times the tool's cuts.",
+							"Recovered tokens are the full results of the recovery calls (estimated as chars ÷ 4 where no exact count exists). What comes back anyway is, per tool, the tokens a held-out result gets fetched back times the cuts, apart for results plain capped and shown whole, plus the recovered tokens of results shaping left whole; while a side with cuts has under {minimum} held-out results, all the tool's cuts take its pooled rate.",
+							{ minimum: formatInteger(adjusted.minHoldouts) },
 						)
 			}
 		>
@@ -334,7 +336,7 @@ function ToolNetList({
 								? tr("insights.no_holdout_baseline", "No held-out baseline yet")
 								: tr(
 										"insights.savings.holdout_fetched",
-										"{count} held-out results get {tokens} each fetched back anyway",
+										"{count} held-out results get {tokens} each fetched back anyway, pooled (cuts are priced apart by whether plain capped them once each side with cuts has enough held out)",
 										{ count: formatInteger(row.holdouts), tokens: formatCompact(baseline) },
 									),
 							excessInterval === ""

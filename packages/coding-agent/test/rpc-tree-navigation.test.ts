@@ -381,7 +381,6 @@ describe("native RPC tree navigation", () => {
 				onHostToolUpdate: () => {},
 				onHostUriResult: () => {},
 				onToolApprovalResponse: () => {},
-				onPlanProposalResponse: () => {},
 			},
 		});
 		dispatcher.dispatch({ id: "tree", type: "navigate_tree", targetId: target, summarize: true, ...before });

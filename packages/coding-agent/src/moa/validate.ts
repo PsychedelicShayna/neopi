@@ -12,7 +12,7 @@ import {
 	type MixtureMember,
 	mixtureEdgeId,
 	TRANSIT_PART_NAMES,
-} from "@oh-my-pi/pi-tui/overlays/mixture-types";
+} from "../modes/view-model/overlays/mixture-types";
 import type { Settings } from "../config/settings";
 import { DEFAULT_EDGE_ENVELOPE, type EnvelopeContext, isInlineTemplate, renderEnvelope } from "./envelopes";
 import { codedMixtureIssue } from "./findings";

@@ -77,6 +77,7 @@ export const systemPromptContextFixture = {
 	model: "example/model",
 	delegationTier: "balanced",
 	personality: "Be clear and direct.",
+	interactiveChrome: true,
 	intentTracing: false,
 	intentField: "i",
 	intentGuidance: "",
@@ -87,7 +88,6 @@ export const systemPromptContextFixture = {
 	scoutAvailable: true,
 	taskIrcEnabled: true,
 	secretsEnabled: false,
-	encourageEdits: true,
 	resultShaping: "",
 	browserEnabled: false,
 	computerEnabled: false,
@@ -96,13 +96,13 @@ export const systemPromptContextFixture = {
 	renderSvg: false,
 	renderEmbeds: false,
 	autoGraph: false,
+	renderBlocks: false,
 	reactions: false,
-	xdevTools: [{ name: "report_issue", summary: "Report a defect.", dynamic: false }],
-	hasDynamicXdevTools: false,
-	xdevDocs: "Write a JSON request to xd://report_issue.",
+	mountedCommands: [{ name: "report_issue", summary: "Report a defect.", dynamic: false }],
+	hasDynamicToolCommands: false,
+	toolCommandDocs: "report_issue '<tool>: <concise description>'",
 	autoQaEnabled: false,
 	ovnfs: "ovnfs",
-	writeTransportOnly: false,
 	subagent: false,
 };
 
@@ -114,23 +114,17 @@ export function buildSystemPromptContext<T extends Record<keyof typeof systemPro
 }
 
 export const bashPromptContextFixture = {
-	hasClientTerminal: false,
-	asyncEnabled: true,
 	defaultTimeoutSec: 30,
-	autoBackgroundEnabled: true,
+	strictJobScope: false,
+	timedPromotion: true,
 	autoBackgroundSeconds: 5,
-	hasAstGrep: true,
-	hasAstEdit: true,
-	hasGrep: true,
-	hasGlob: true,
-	hasFind: true,
-	hasRead: true,
-	hasSkills: true,
+	approvalPatternsActive: false,
+	allowCompoundCommands: true,
+	canManageServices: true,
+	hasMcpMount: true,
 	hasLaunch: true,
 	hasPty: true,
-	hasEval: true,
 	builtins: ["ls", "cat", "rg"],
-	isWindows: false,
 };
 
 export function buildBashPromptContext<T extends Record<keyof typeof bashPromptContextFixture, unknown>>(

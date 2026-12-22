@@ -21,8 +21,8 @@ export interface PromptLexicon {
 }
 
 const ENGINE_NOTES = [
-	"Templates render with strict: false and noEscape: true. Check validates the exposed context without changing runtime rendering.",
-	"SYSTEM.md, APPEND_SYSTEM.md, TITLE_SYSTEM.md and PERSONALITY.md are plain inserted text, not Handlebars templates.",
+	"Template validation checks exposed values and filters against the runtime template grammar.",
+	"SYSTEM.md, APPEND_SYSTEM.md, TITLE_SYSTEM.md and PERSONALITY.md are plain inserted text, not templates.",
 	"Live identity exposes OS account username and firstName only; it does not expose hostname or home directory.",
 	"Runtime-generated strings and agent discovery are separate from built-in prompt template overrides.",
 ];
@@ -46,7 +46,7 @@ export function getPromptLexicon(assets: readonly PromptAsset[] = promptAssets):
 			if (!scopes) helperScopes.set(name, (scopes = new Set()));
 			scopes.add(asset.scope);
 		}
-		for (const ref of analyzePromptReferences(asset.bundled, asset.localHelpers)) {
+		for (const ref of analyzePromptReferences(asset.bundled)) {
 			if (ref.kind === "helper") helperUses.get(ref.name)?.add(asset.id);
 			else if (ref.kind === "variable") {
 				const root = ref.path.split(".")[0].replaceAll("[]", "");

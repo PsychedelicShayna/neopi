@@ -1,11 +1,13 @@
 import { scheduler } from "node:timers/promises";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { getOAuthProvider, normalizeOAuthCredentialExpiry, refreshOAuthToken } from "../registry/oauth";
+import { normalizeOAuthCredentialExpiry, refreshProviderOAuthToken } from "../registry/oauth";
 import { cursorRefreshDisabledCause } from "../registry/oauth/cursor";
-import type { OAuthCredentials, OAuthProvider } from "../registry/oauth/types";
+import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
+import type { CredentialBlocks } from "./blocks";
 import { authCredentialEquals, type CredentialPool, credentialDisabledEvent, redactCredentialForWire } from "./pool";
 import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import {
@@ -26,8 +28,9 @@ import {
 } from "./types";
 
 /**
- * Refresh OAuth access tokens this many ms before their stated expiry. The
- * skew exists so callers downstream of {@link OAuthRefresher} (stream providers,
+ * Refresh OAuth access tokens this many ms before their stated expiry unless the
+ * provider's KDL `refresh window-ms` says otherwise ({@link oauthRefreshSkewMs}).
+ * The skew exists so callers downstream of {@link OAuthRefresher} (stream providers,
  * usage probes, web_search) never observe a credential that is expired or
  * about to expire mid-request — there's a single rotation point and everyone
  * downstream trusts the token they receive.
@@ -37,7 +40,69 @@ import {
  * mint access tokens with 30-60min lifetimes, so refreshing 60s early changes
  * the rotation cadence by <4%.
  */
-export const OAUTH_REFRESH_SKEW_MS = 60_000;
+const OAUTH_REFRESH_SKEW_MS = 60_000;
+
+/** How long before expiry `provider`'s OAuth access tokens are refreshed. */
+export function oauthRefreshSkewMs(provider: string): number {
+	const refresh = authPolicyFor(provider)?.refresh;
+	return (refresh && refresh.kind !== "none" ? refresh.windowMs : undefined) ?? OAUTH_REFRESH_SKEW_MS;
+}
+
+/**
+ * After a proactive refresh fails without proving the grant dead, the caller's
+ * unexpired token stays in service and the exchange waits this long before it
+ * is tried again, as Claude Code holds back a failed renewal.
+ */
+const OAUTH_RENEWAL_RETRY_MS = 10_000;
+/**
+ * How long auth recovery may reuse a token minted moments ago — by this
+ * refresher or, through the shared store, by another process.
+ * Re-minting a token that a provider rejected moments ago only rotates the
+ * refresh token, revokes the access token every peer holds, and churns broker
+ * snapshots during provider-wide outages.
+ */
+const OAUTH_REMINT_COOLDOWN_MS = 5 * 60_000;
+const OAUTH_REFRESH_LEASE_TTL_MS = 15_000;
+const OAUTH_REFRESH_LEASE_POLL_MS = 50;
+const OAUTH_REFRESH_LEASE_WAIT_MAX_MS = 250;
+const OAUTH_REFRESH_LEASE_RENEW_MS = 5_000;
+/** How long a caller waits for an OAuth token exchange before giving up. */
+const OAUTH_REFRESH_OPERATION_TIMEOUT_MS = 10_000;
+const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 10_000;
+/**
+ * Hard ceiling on one leased token exchange. Callers stop waiting after the
+ * refresh budget, but the exchange itself runs on so a refresh token the
+ * provider already rotated server-side is still persisted; this bounds how
+ * long a hung exchange can hold the row lease. One minute covers a slow grant
+ * plus post-exchange hooks (whoami/org lookups) several times over, while
+ * peers waiting on the lease still recover within a minute.
+ */
+const OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS = 60_000;
+/**
+ * How long a refresher keeps retrying a busy store to save a token it already
+ * exchanged. The provider has consumed the old refresh token by then, so
+ * giving up loses the login for every process sharing the store.
+ */
+const OAUTH_REFRESH_PERSIST_TIMEOUT_MS = 60_000;
+const OAUTH_REFRESH_PERSIST_RETRY_MAX_MS = 1_000;
+/**
+ * How long after another refresher's lease lapsed that refresher may still be
+ * saving a token it exchanged: its exchange backstop plus its save window.
+ */
+const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
+/**
+ * How long process exit waits for refreshes still in flight: an exchange up to
+ * its backstop, then the save window, plus slack for the last save attempt. A
+ * shorter wait drops a token the provider already rotated, which leaves the
+ * shared store with a spent refresh token.
+ */
+const OAUTH_REFRESH_SHUTDOWN_WAIT_MS = OAUTH_REFRESH_STALLED_OWNER_MS + 5_000;
+
+/** Short non-secret fingerprint so logs can tell which process minted which token. */
+function tokenFingerprint(token: unknown): string {
+	if (typeof token !== "string" || token.length === 0) return "none";
+	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
+}
 
 /** Safe at log, persistence and broker boundaries; never copy a provider's error text. */
 export function oauthRefreshFailure(error: unknown) {
@@ -89,80 +154,27 @@ interface StoredRefreshOutcome<T extends OAuthCredential> extends StoredOAuthRef
 function storageFailureReason(error: unknown): "store_busy" | "store_error" {
 	return isSqliteBusyError(error) ? "store_busy" : "store_error";
 }
-/**
- * How long auth recovery may reuse a token minted moments ago — by this
- * refresher or, through the shared store, by another process.
- * Re-minting a token that a provider rejected moments ago only rotates the
- * refresh token, revokes the access token every peer holds, and churns broker
- * snapshots during provider-wide outages.
- */
-const OAUTH_REMINT_COOLDOWN_MS = 5 * 60_000;
-const OAUTH_REFRESH_LEASE_TTL_MS = 15_000;
-const OAUTH_REFRESH_LEASE_POLL_MS = 50;
-const OAUTH_REFRESH_LEASE_WAIT_MAX_MS = 250;
-const OAUTH_REFRESH_LEASE_RENEW_MS = 5_000;
-/** How long a caller waits for an OAuth token exchange before giving up. */
-const OAUTH_REFRESH_OPERATION_TIMEOUT_MS = 10_000;
-const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 10_000;
-/**
- * Hard ceiling on one leased token exchange. Callers stop waiting after the
- * refresh budget, but the exchange itself runs on so a refresh token the
- * provider already rotated server-side is still persisted; this bounds how
- * long a hung exchange can hold the row lease. One minute covers a slow grant
- * plus post-exchange hooks (whoami/org lookups) several times over, while
- * peers waiting on the lease still recover within a minute.
- */
-const OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS = 60_000;
-/**
- * How long a refresher keeps retrying a busy store to save a token it already
- * exchanged. The provider has consumed the old refresh token by then, so
- * giving up loses the login for every process sharing the store.
- */
-const OAUTH_REFRESH_PERSIST_TIMEOUT_MS = 60_000;
-const OAUTH_REFRESH_PERSIST_RETRY_MAX_MS = 1_000;
-/**
- * How long after another refresher's lease lapsed that refresher may still be
- * saving a token it exchanged: its exchange backstop plus its save window.
- */
-const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
-/**
- * How long process exit waits for refreshes still in flight: an exchange up to
- * its backstop, then the save window, plus slack for the last save attempt. A
- * shorter wait drops a token the provider already rotated, which leaves the
- * shared store with a spent refresh token.
- */
-const OAUTH_REFRESH_SHUTDOWN_WAIT_MS = OAUTH_REFRESH_STALLED_OWNER_MS + 5_000;
-
-/** Short non-secret fingerprint so logs can tell which process minted which token. */
-function tokenFingerprint(token: unknown): string {
-	if (typeof token !== "string" || token.length === 0) return "none";
-	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
-}
 
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredRefreshOutcome<T> } | { failure: unknown };
+/** The credential a stored refresh targets, or the result it settles on without refreshing. */
+type RefreshTarget<T extends OAuthCredential> =
+	| { settled: StoredOAuthRefreshResult<T> }
+	| { row: StoredAuthCredential; current: T };
 
-type OrganizationScope = Pick<
-	OAuthCredentials,
-	"orgId" | "region" | "inferenceRegion" | "activeOrganizationId" | "orgName"
->;
+type OrganizationScope = Pick<OAuthCredentials, "orgId" | "region" | "orgName">;
 
 /**
  * Organization-scoped identity after a refresh: refreshed values win; stored
- * org/residency/inference scope carries over only while the organization is
- * unchanged. The WorkOS selection always falls back to the stored one.
+ * org/residency scope carries over only while the organization is unchanged.
  */
 export function mergeRefreshedOrganizationScope(
 	current: OrganizationScope,
 	refreshed: OrganizationScope,
 ): OrganizationScope {
-	const sameOrg =
-		(refreshed.orgId === undefined || refreshed.orgId === current.orgId) &&
-		(refreshed.activeOrganizationId === undefined || refreshed.activeOrganizationId === current.activeOrganizationId);
+	const sameOrg = refreshed.orgId === undefined || refreshed.orgId === current.orgId;
 	return {
 		orgId: refreshed.orgId ?? (sameOrg ? current.orgId : undefined),
 		region: refreshed.region ?? (sameOrg ? current.region : undefined),
-		inferenceRegion: refreshed.inferenceRegion ?? (sameOrg ? current.inferenceRegion : undefined),
-		activeOrganizationId: refreshed.activeOrganizationId ?? current.activeOrganizationId,
 		orgName: refreshed.orgName ?? (sameOrg ? current.orgName : undefined),
 	};
 }
@@ -180,8 +192,15 @@ export function mergeRefreshedCredential<T extends OAuthCredential>(current: T, 
 		enterpriseUrl: refreshed.enterpriseUrl ?? current.enterpriseUrl,
 		apiEndpoint: refreshed.apiEndpoint ?? current.apiEndpoint,
 		kiroProfileArn: refreshed.kiroProfileArn ?? current.kiroProfileArn,
+		dpopNonce: refreshed.dpopNonce ?? current.dpopNonce,
 		...mergeRefreshedOrganizationScope(current, refreshed),
 		authorizedAt: refreshed.authorizedAt ?? current.authorizedAt,
+		// Login states when the grant ends. A refresh may report a per-rotation
+		// lifetime, so like Claude Code it can only bring a known end forward.
+		refreshExpires:
+			current.refreshExpires === undefined
+				? undefined
+				: Math.min(current.refreshExpires, refreshed.refreshExpires ?? current.refreshExpires),
 	};
 }
 
@@ -189,6 +208,7 @@ export function mergeRefreshedCredential<T extends OAuthCredential>(current: T, 
 export interface OAuthRefresherDeps {
 	store: AuthCredentialStore;
 	pool: CredentialPool;
+	blocks: CredentialBlocks;
 	override?: AuthStorageOptions["refreshOAuthCredential"];
 	overrideMints?: AuthStorageOptions["refreshOAuthCredentialMints"];
 }
@@ -205,6 +225,8 @@ export class OAuthRefresher {
 	 * credential id: that refresher may still save their successor until `until`.
 	 */
 	#stalledRefreshes = new Map<number, { refresh: string; until: number }>();
+	/** Access token kept in service per credential id after its proactive refresh failed, until `retryAt`. */
+	#heldBackRenewals = new Map<number, { access: string; retryAt: number }>();
 	#pendingRefreshes = new Set<Promise<unknown>>();
 	#cancelRefreshCleanup?: () => void;
 	#shuttingDown = false;
@@ -229,7 +251,7 @@ export class OAuthRefresher {
 		if (
 			credential?.type !== "oauth" ||
 			credential.access !== mint.access ||
-			credential.expires <= now + OAUTH_REFRESH_SKEW_MS
+			credential.expires <= now + oauthRefreshSkewMs(mint.provider)
 		) {
 			this.#recentMints.delete(id);
 			return undefined;
@@ -245,11 +267,11 @@ export class OAuthRefresher {
 		this.#recentMints.set(id, { provider, access: credential.access, at: now });
 	}
 
-	/** Whether refreshes run the provider token exchange in this process rather than delegating it. */
-	#mintsLocally(): boolean {
-		return this.#deps.override
-			? this.#deps.overrideMints === true
-			: this.#deps.store.refreshOAuthCredential === undefined;
+	/** Whether refreshing `credentialId` runs the provider token exchange in this process rather than delegating it. */
+	#mintsLocally(credentialId: number): boolean {
+		const { override, overrideMints, store } = this.#deps;
+		if (override) return overrideMints === true;
+		return store.refreshOAuthCredential === undefined || store.refreshMintsLocally?.(credentialId) === true;
 	}
 
 	/**
@@ -329,9 +351,11 @@ export class OAuthRefresher {
 	 * a blocked event loop can outlive its TTL, and an expired lease no peer
 	 * took is still ours) instead of dropping the only valid token. A refused
 	 * save is retried too, within the same 60 s window, while the row still
-	 * holds the spent token: a peer that took over the lapsed lease hands it
-	 * back once the provider rejects that token, but the next peer can hold it
-	 * at the moment this save lands.
+	 * holds the spent token and a peer holds (or lapsed) the lease: a peer that
+	 * took over the lapsed lease hands it back once the provider rejects that
+	 * token, but the next peer can hold it at the moment this save lands. A
+	 * refusal when no lease exists or when our own lease is still live right
+	 * now is terminal, since waiting on a peer lease cannot make it succeed.
 	 */
 	async #persistExchangedCredential(
 		provider: string,
@@ -390,6 +414,24 @@ export class OAuthRefresher {
 				const stored = this.#deps.store.listAuthCredentials(provider).find(entry => entry.id === credentialId);
 				if (!stored || serializeCredential(provider, stored.credential)?.data !== expectedData) {
 					logger.warn("OAuth exchanged token not saved", { ...fingerprints, leaseHeld: renewed });
+					return "changed";
+				}
+				if (!lease) {
+					logger.warn("OAuth exchanged token save refused without a refresh lease", {
+						...fingerprints,
+						leaseHeld: false,
+					});
+					return "changed";
+				}
+				const holder = lease.store.getCredentialRefreshLeaseHolder?.(credentialId);
+				if (holder?.owner === lease.owner && holder.expiresAtMs > Date.now()) {
+					// Our own lease is still live right now and the row still matches
+					// what we read, so lease contention did not cause the refusal;
+					// retrying while holding our own lease cannot succeed.
+					logger.warn("OAuth exchanged token save refused under our own live lease", {
+						...fingerprints,
+						leaseHeld: true,
+					});
 					return "changed";
 				}
 				if (!refused) {
@@ -488,12 +530,74 @@ export class OAuthRefresher {
 		});
 	}
 
+	/**
+	 * Re-reads the provider's rows into the pool and picks the credential to
+	 * refresh, settling without a refresh when it is gone, fresh, or not
+	 * refreshable. Runs before and again after taking the refresh lease.
+	 */
+	#refreshTarget<T extends OAuthCredential>(
+		provider: string,
+		options: StoredOAuthRefreshOptions<T>,
+		refreshSkewMs: number,
+		credentialId = options.credentialId,
+	): RefreshTarget<T> {
+		const rows = this.#deps.store.listAuthCredentials(provider);
+		this.#deps.pool.replace(
+			provider,
+			rows.map(row => ({ id: row.id, credential: row.credential })),
+		);
+		const row = rows.find(
+			entry => entry.credential.type === "oauth" && (credentialId === undefined || entry.id === credentialId),
+		);
+		if (row?.credential.type !== "oauth") {
+			return { settled: { credential: undefined, refreshed: false, removed: false } };
+		}
+		const current = options.credentialFromRow(row.credential);
+		if (!current) {
+			return { settled: { credential: undefined, refreshed: false, removed: false } };
+		}
+		const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
+		// A peer rotated the credential out from under the caller's observation.
+		// Adopt the stored copy only when it is still usable; a stored copy that
+		// is itself expired must fall through to a refresh rather than be handed
+		// back and fail the downstream `getOAuthApiKey` expiry precondition.
+		if (currentIsFresh && this.#storedIsNewer(current, options)) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		if (!options.forceRefresh && currentIsFresh) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		if (options.canRefresh && !options.canRefresh(current)) {
+			return { settled: { credential: current, refreshed: false, removed: false } };
+		}
+		return { row, current };
+	}
+
+	/** Reloads the pool and reports the row's stored credential as an unrefreshed outcome. */
+	async #storedOutcome<T extends OAuthCredential>(
+		provider: string,
+		credentialId: number,
+		options: StoredOAuthRefreshOptions<T>,
+	): Promise<LeasedExchangeOutcome<T>> {
+		await this.#deps.pool.reload();
+		const latest = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		return {
+			result: {
+				credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
+				refreshed: false,
+				removed: false,
+			},
+		};
+	}
+
 	async #refreshStored<T extends OAuthCredential = OAuthCredential>(
 		provider: string,
 		options: StoredOAuthRefreshOptions<T>,
 	): Promise<StoredRefreshOutcome<T>> {
-		const refreshSkewMs = options.refreshSkewMs ?? OAUTH_REFRESH_SKEW_MS;
-		const leaseStore = hasRefreshLeases(this.#deps.store) ? this.#deps.store : undefined;
+		const refreshSkewMs = options.refreshSkewMs ?? oauthRefreshSkewMs(provider);
+		const store = this.#deps.store;
+		let target: RefreshTarget<T>;
+		let leaseStore: CredentialRefreshLeaseStore | undefined;
 		const owner = crypto.randomUUID();
 		let leasedCredentialId: number | undefined;
 		let takenOverFrom: CredentialRefreshLeaseHolder | undefined;
@@ -501,40 +605,14 @@ export class OAuthRefresher {
 		// Waiting on a peer's lease counts against the same budget as the exchange.
 		const waitDeadline = Date.now() + budgetMs;
 
-		while (leaseStore) {
+		while (true) {
 			if (this.#shuttingDown) throw new AIError.AbortError("OAuth refresh stopped during shutdown");
 			if (options.signal?.aborted) throw new AIError.AbortError("OAuth refresh ownership aborted by caller");
-			const rows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				rows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-			const row = rows.find(
-				entry =>
-					entry.credential.type === "oauth" &&
-					(options.credentialId === undefined || entry.id === options.credentialId),
-			);
-			if (row?.credential.type !== "oauth") {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const current = options.credentialFromRow(row.credential);
-			if (!current) {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
-			// A peer rotated the credential out from under the caller's observation.
-			// Adopt the stored copy only when it is still usable; a stored copy that
-			// is itself expired must fall through to a refresh rather than be handed
-			// back and fail the downstream `getOAuthApiKey` expiry precondition.
-			if (currentIsFresh && this.#storedIsNewer(current, options)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (!options.forceRefresh && currentIsFresh) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (options.canRefresh && !options.canRefresh(current)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
+			target = this.#refreshTarget(provider, options, refreshSkewMs);
+			if ("settled" in target) return target.settled;
+			const { row, current } = target;
+			leaseStore = hasRefreshLeases(store, row.id) ? store : undefined;
+			if (!leaseStore) break;
 			// A caller whose budget ran out must not start an exchange it will not wait for.
 			if (Date.now() >= waitDeadline) return this.#budgetExceeded(provider, options, current);
 			// This process already had this refresh token rejected after taking over
@@ -587,42 +665,19 @@ export class OAuthRefresher {
 		}
 
 		try {
-			const rows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				rows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-			const row = rows.find(
-				entry =>
-					entry.credential.type === "oauth" &&
-					(options.credentialId === undefined || entry.id === options.credentialId),
-			);
-			if (row?.credential.type !== "oauth") {
-				return { credential: undefined, refreshed: false, removed: false };
+			if (leasedCredentialId !== undefined) {
+				// A peer may have just rotated the row. Re-check the row we actually leased.
+				target = this.#refreshTarget(provider, options, refreshSkewMs, leasedCredentialId);
+				if ("settled" in target) return target.settled;
 			}
-			const current = options.credentialFromRow(row.credential);
-			if (!current) {
-				return { credential: undefined, refreshed: false, removed: false };
-			}
-			const currentIsFresh = Date.now() + refreshSkewMs < current.expires;
-			// Re-check after acquiring the lease: a peer that held it may have just
-			// rotated the row, mirroring the pre-lease guard.
-			if (currentIsFresh && this.#storedIsNewer(current, options)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (!options.forceRefresh && currentIsFresh) {
-				return { credential: current, refreshed: false, removed: false };
-			}
-			if (options.canRefresh && !options.canRefresh(current)) {
-				return { credential: current, refreshed: false, removed: false };
-			}
+			const { row, current } = target;
 			// Arm the drain first: once exit has begun, arming it sets `#shuttingDown`, so a
 			// refresh that starts then stops here instead of spending a token nobody saves.
 			this.#armShutdownDrain();
 			if (this.#shuttingDown || options.signal?.aborted) {
 				throw new AIError.AbortError("OAuth refresh stopped before token exchange");
 			}
-			const serialized = serializeCredential(provider, current);
+			const serialized = serializeCredential(provider, row.credential);
 			if (!serialized) return { credential: current, refreshed: false, removed: false };
 			// Acquiring the lease can block on SQLite past the deadline; do not start an exchange nobody waits for.
 			if (Date.now() >= waitDeadline) return this.#budgetExceeded(provider, options, current);
@@ -871,32 +926,7 @@ export class OAuthRefresher {
 						},
 					};
 				}
-				await this.#deps.pool.reload();
-				const latest = this.#deps.pool.entries(provider).find(entry => entry.id === row.id)?.credential;
-				const lostLease =
-					leasedCredentialId !== undefined &&
-					latest?.type === "oauth" &&
-					serializeCredential(provider, latest)?.data === serializedData;
-				if (lostLease) {
-					logger.warn("OAuth refresh lost its lease before disabling a rejected grant", {
-						provider,
-						credentialId: row.id,
-					});
-				}
-				return {
-					result: {
-						credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
-						refreshed: false,
-						removed: false,
-						...(lostLease && {
-							failure: new OAuthRefreshStateError(
-								"OAuth refresh could not disable a rejected grant",
-								"lease_lost",
-								upstreamStatus,
-							),
-						}),
-					},
-				};
+				return await this.#storedOutcome(provider, row.id, options);
 			} finally {
 				leaseRenewalStop.abort();
 				await leaseRenewal;
@@ -941,27 +971,14 @@ export class OAuthRefresher {
 				);
 				if (persistence !== "saved") {
 					logger.warn("OAuth refresh lost its compare-and-set; exchanged token not saved", fingerprints);
-					await this.#deps.pool.reload();
-					const latest = this.#deps.pool.entries(provider).find(entry => entry.id === row.id)?.credential;
-					return {
-						result: {
-							credential: latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined,
-							refreshed: false,
-							removed: false,
-							...(persistence === "lease_lost" && {
-								failure: new OAuthRefreshStateError(
-									"OAuth refresh ownership was lost before persistence",
-									"lease_lost",
-								),
-							}),
-						},
-					};
+					return await this.#storedOutcome(provider, row.id, options);
 				}
 			} else {
 				this.#deps.store.updateAuthCredential(row.id, merged);
 			}
 			saved = true;
-			if (this.#mintsLocally()) {
+			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
+			if (this.#mintsLocally(row.id)) {
 				this.#rememberMint(provider, row.id, merged);
 			}
 			// Re-read rather than reuse `rows`: siblings may have been removed while the exchange ran.
@@ -1044,7 +1061,8 @@ export class OAuthRefresher {
 	/**
 	 * Refresh `credential` unless it is still fresh. Shutdown waits for the
 	 * refresh, and for the caller's synchronous save of its result, before the
-	 * store closes.
+	 * store closes. A proactive refresh (no `reason`) that fails without proving
+	 * the grant dead returns the caller's token while it is unexpired.
 	 */
 	refresh(
 		provider: Provider,
@@ -1061,7 +1079,7 @@ export class OAuthRefresher {
 				credentialId === undefined ? undefined : this.#oauthCredentialRefreshInFlight.get(credentialId);
 			if (inFlight) return raceSignal(inFlight, signal, "credential refresh aborted");
 			const current = normalizeOAuthCredentialExpiry(provider, credential);
-			if (Date.now() + OAUTH_REFRESH_SKEW_MS < current.expires) return Promise.resolve(current);
+			if (Date.now() + oauthRefreshSkewMs(provider) < current.expires) return Promise.resolve(current);
 			return Promise.reject(new AIError.AbortError("OAuth refresh stopped during shutdown"));
 		}
 		const authRecovery = reason === "auth-recovery";
@@ -1070,7 +1088,51 @@ export class OAuthRefresher {
 			// A token the provider has just rejected is not a usable recent mint.
 			if (recent && recent.credential.access !== rejectedAccess) return Promise.resolve(recent.credential);
 		}
-		return this.#track(this.#refreshSingleFlight(provider, credential, credentialId, signal, reason, rejectedAccess));
+		// Forced callers pass an `expires: 0` copy, so only a proactive renewal can keep its token.
+		const current = normalizeOAuthCredentialExpiry(provider, credential);
+		const held =
+			reason === undefined && credentialId !== undefined ? this.#heldBackRenewals.get(credentialId) : undefined;
+		if (held?.access === current.access && Date.now() < Math.min(held.retryAt, current.expires)) {
+			return Promise.resolve(current);
+		}
+		const refreshed = this.#track(
+			this.#refreshSingleFlight(provider, credential, credentialId, signal, reason, rejectedAccess),
+		);
+		if (reason !== undefined || credentialId === undefined) return refreshed;
+		return refreshed.catch(error => {
+			if (signal?.aborted) throw error;
+			return this.#keepUnexpired(provider, current, credentialId, error);
+		});
+	}
+
+	/**
+	 * Keep `current` in service after its proactive refresh failed, as Claude Code
+	 * sends its request with the token it holds; rethrows when the failure was an
+	 * abort or a dead grant, the token has expired, or the stored row no longer
+	 * holds it.
+	 */
+	#keepUnexpired(provider: Provider, current: OAuthCredential, credentialId: number, error: unknown): OAuthCredential {
+		const stored = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		if (
+			(error instanceof Error && error.name === "AbortError") ||
+			AIError.isDefinitiveOAuthFailure(error) ||
+			Date.now() >= current.expires ||
+			stored?.type !== "oauth" ||
+			stored.access !== current.access
+		) {
+			throw error;
+		}
+		this.#heldBackRenewals.set(credentialId, {
+			access: current.access,
+			retryAt: Date.now() + OAUTH_RENEWAL_RETRY_MS,
+		});
+		logger.warn("OAuth refresh failed; serving the unexpired access token", {
+			provider,
+			credentialId,
+			expires: current.expires,
+			error: String(error),
+		});
+		return current;
 	}
 
 	/** Refresh without recent-mint reuse; still shares the per-credential in-flight request. */
@@ -1093,7 +1155,7 @@ export class OAuthRefresher {
 				return this.#refreshSingleFlight(provider, credential, credentialId, signal, reason, rejectedAccess);
 			}
 		}
-		if (Date.now() + OAUTH_REFRESH_SKEW_MS < credential.expires) return credential;
+		if (Date.now() + oauthRefreshSkewMs(provider) < credential.expires) return credential;
 		// A caller that already left must not own a refresh that later callers join:
 		// they would inherit its cancellation instead of a credential.
 		if (signal?.aborted) throw new AIError.AbortError("credential refresh aborted");
@@ -1111,7 +1173,7 @@ export class OAuthRefresher {
 			.then(refreshed => {
 				// A delegated refresh may have returned a broker-cached token rather
 				// than minting one. Only direct local requests can establish mint time.
-				if (!hasRefreshLeases(this.#deps.store) && this.#mintsLocally()) {
+				if (this.#mintsLocally(credentialId) && !hasRefreshLeases(this.#deps.store, credentialId)) {
 					this.#rememberMint(provider, credentialId, refreshed);
 				}
 				return refreshed;
@@ -1132,7 +1194,7 @@ export class OAuthRefresher {
 		reason?: OAuthRefreshReason,
 		rejectedAccess?: string,
 	): Promise<OAuthCredentials> {
-		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store)) {
+		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store, credentialId)) {
 			const forceRefresh = credential.expires === 0;
 			const result = await this.#refreshStored(provider, {
 				credentialId,
@@ -1167,10 +1229,7 @@ export class OAuthRefresher {
 					// are legitimately short-lived); the next resolve simply treats it as
 					// due for refresh again instead of rejecting a token we just minted.
 					if (Date.now() < replacement.expires) return replacement;
-				} else if (
-					Date.now() + OAUTH_REFRESH_SKEW_MS < replacement.expires &&
-					(!failure || replacement.access !== credential.access || replacement.refresh !== credential.refresh)
-				) {
+				} else if (Date.now() + oauthRefreshSkewMs(provider) < replacement.expires) {
 					// Reloaded (not refreshed by us) credential — match refresh's
 					// freshness contract: a reload within the refresh skew still counts as
 					// needing refresh, so returning it here would make the final candidate pass
@@ -1194,7 +1253,7 @@ export class OAuthRefresher {
 				definitive: result.removed,
 			});
 		}
-		return this.#requestOAuthCredentialRefresh(
+		const refreshed = await this.#requestOAuthCredentialRefresh(
 			provider,
 			credential,
 			credentialId,
@@ -1203,6 +1262,8 @@ export class OAuthRefresher {
 			DEFAULT_OAUTH_REFRESH_TIMEOUT_MS,
 			rejectedAccess,
 		);
+		if (credentialId !== undefined) this.#deps.blocks.clearOAuthRefreshFailure(provider, credentialId);
+		return refreshed;
 	}
 
 	async #requestOAuthCredentialRefresh(
@@ -1225,15 +1286,7 @@ export class OAuthRefresher {
 			if (overrideRefresh && credentialId !== undefined) {
 				return overrideRefresh(provider, credentialId, credential, signal, reason, rejectedAccess);
 			}
-			const customProvider = getOAuthProvider(provider);
-			if (!customProvider) return refreshOAuthToken(provider as OAuthProvider, credential, signal, reason);
-			if (!customProvider.refreshToken) {
-				throw new AIError.OAuthError(`OAuth provider "${provider}" does not support token refresh`, {
-					kind: "configuration",
-					provider,
-				});
-			}
-			return customProvider.refreshToken(credential, signal, reason);
+			return refreshProviderOAuthToken(provider, credential, signal, reason);
 		});
 		// Stop awaiting after `timeoutMs` or on `signal`. Leased exchanges pass no
 		// timeout: `refreshStored` stops its caller waiting without dropping the

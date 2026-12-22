@@ -39,7 +39,7 @@ A terminal-owned session (control role `tui`) advertises `dictation` in its `rea
 
 - The `dictation_state`, `dictation_transcript` and `dictation_end` frames go only to the connection that sent `dictation_start`, not to other connections. Closing that connection ends the capture and frees the microphone.
 - One capture at a time per process. `dictation_start` fails with `The terminal's own dictation is active` while the terminal's composer microphone, push-to-talk or chord recording is running, `Dictation is already active on another control connection` while another connection records, and `A dictation capture is already active` for a second start on the same connection. Live voice and dictation exclude each other as over stdio.
-- Meanwhile the terminal's own composer microphone, push-to-talk and chord refuse to start (a status line says a control client is recording). The separate Ctrl+Space xAI path is not gated.
+- Meanwhile the terminal's own composer microphone, push-to-talk and chord refuse to start (a status line says a control client is recording). Ctrl+Space always starts the separate xAI recorder. It first cancels any control dictation, shows a notice in the terminal and sends the owner one `dictation_end` with the accumulated preview and a cancellation error. The client must explicitly start a new capture; it receives none of the reserved recording. This does not end a Live call.
 - `dictation_stop` from a connection that is not recording returns empty text and leaves the capture running.
 - A headless control endpoint (`rpc`, `print`) has no terminal microphone owner: it does not advertise `dictation`, and `dictation_start` answers `Dictation is unavailable on this transport`.
 

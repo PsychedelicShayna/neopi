@@ -1,10 +1,9 @@
-import { getMenuSearchVimMode, setMenuSearchVimMode } from "@oh-my-pi/pi-tui/components/menu-navigation";
-import { afterEach, beforeAll, describe, expect, test, beforeEach } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
+import { getMenuSearchVimMode, setMenuSearchVimMode } from "../src/ui/keys/menu-navigation";
+import { afterEach, describe, expect, test, beforeEach } from "bun:test";
+import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { CURSOR_MARKER, getKeybindings, setKeybindings } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { ModelFactEditor } from "../src/ui/overlays/panels/model-fact-editor";
+import { mountLayer, type LayerTerminal } from "./helpers/layer-terminal";
 import {
 	MODEL_FACT_FIELDS,
 	type ModelFactConfig,
@@ -13,18 +12,14 @@ import {
 } from "../src/config/model-facts";
 import { ModelFactEditorComponent, type ModelFactEditorOptions } from "../src/modes/components/model-fact-editor";
 
-const previousBindings = getKeybindings();
-const editors: ModelFactEditorComponent[] = [];
-
-beforeAll(async () => {
-	const theme = await getThemeByName("dark");
-	if (!theme) throw new Error("Dark test theme is unavailable");
-	setThemeInstance(theme);
-});
+type Editor = ModelFactEditorComponent & { layer: LayerTerminal; handleInput: LayerTerminal["handleInput"] };
+const editors: Editor[] = [];
 
 afterEach(() => {
-	for (const editor of editors.splice(0)) editor.dispose();
-	setKeybindings(previousBindings);
+	for (const editor of editors.splice(0)) {
+		editor.layer.dispose();
+		editor.dispose();
+	}
 });
 
 function config(): ModelFactConfig {
@@ -53,8 +48,7 @@ function resolution(contextWindow = 4096): ModelFactResolution {
 	};
 }
 
-function create(overrides: Partial<ModelFactEditorOptions> = {}): ModelFactEditorComponent {
-	setKeybindings(KeybindingsManager.inMemory());
+function create(overrides: Partial<ModelFactEditorOptions> = {}): Editor {
 	const editor = new ModelFactEditorComponent({
 		providers: [
 			{ id: "local", models: [{ id: "listed" }] },
@@ -69,33 +63,34 @@ function create(overrides: Partial<ModelFactEditorOptions> = {}): ModelFactEdito
 		onClose: () => {},
 		...overrides,
 	});
-	editor.focused = true;
-	editors.push(editor);
-	return editor;
+	const layer = mountLayer(() => ModelFactEditor({ model: editor }), { rows: 40, columns: 200 });
+	const mounted = Object.assign(editor, { layer, handleInput: layer.handleInput });
+	editors.push(mounted);
+	return mounted;
 }
 
-function text(editor: ModelFactEditorComponent, width = 200): string {
-	return stripVTControlCharacters(editor.render(width).join("\n").replaceAll(CURSOR_MARKER, ""));
+function text(editor: Editor, width = 200): string {
+	return editor.layer.text(width);
 }
 
-function row(editor: ModelFactEditorComponent, index: number): void {
+function row(editor: Editor, index: number): void {
 	editor.handleInput("g");
 	editor.handleInput("g");
 	for (let offset = 0; offset < index; offset++) editor.handleInput("\x1b[B");
 	editor.handleInput("\r");
 }
 
-function field(editor: ModelFactEditorComponent, name: ModelFactField): void {
+function field(editor: Editor, name: ModelFactField): void {
 	row(editor, 4 + MODEL_FACT_FIELDS.indexOf(name));
 }
 
-function replace(editor: ModelFactEditorComponent, value: string): void {
+function replace(editor: Editor, value: string): void {
 	editor.handleInput("\x15");
 	editor.handleInput(value);
 	editor.handleInput("\r");
 }
 
-async function save(editor: ModelFactEditorComponent): Promise<void> {
+async function save(editor: Editor): Promise<void> {
 	editor.handleInput("G");
 	editor.handleInput("\r");
 	await Promise.resolve();
@@ -249,10 +244,10 @@ describe("model fact editor", () => {
 		expect(text(editor)).toContain("Fallback facts: enabled");
 
 		editor.handleInput("G");
-		expect(text(editor)).toContain("> Save model facts");
+		expect(editor.rows[editor.index]?.id).toBe("save");
+		expect(text(editor)).toContain("Save model facts");
 		editor.handleInput("/");
 		expect(saved).toEqual([]);
-		expect(text(editor)).not.toContain("Enter or / edit");
 
 		editor.handleInput("\r");
 		await Promise.resolve();
@@ -346,11 +341,14 @@ describe("model fact editor", () => {
 				saved.push(value);
 			},
 		});
-		const action = (act: string): void => editor.handleNativeEvent({ type: "action", key: "", act, mods: [] });
-		action("sources");
+		const root = editor.layer.term.surface.layer()[0]!;
+		const action = (act: string): void => {
+			bubbleEvent([root], { type: "action", key: "", act, mods: [] });
+		};
+		bubbleEvent([root], { type: "activate", key: "facts", item: "sources" });
 		const before = "first, second";
 		const after = "extension-only";
-		editor.handleNativeEvent({
+		bubbleEvent([root], {
 			type: "edit",
 			key: "",
 			from: 0,
@@ -360,7 +358,7 @@ describe("model fact editor", () => {
 			len: before.length,
 		});
 		action("submit-field");
-		action("save");
+		bubbleEvent([root], { type: "activate", key: "facts", item: "save" });
 		await Promise.resolve();
 		expect(saved[0]!.sources).toEqual(["extension-only"]);
 	});

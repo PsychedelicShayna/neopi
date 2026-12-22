@@ -1,4 +1,5 @@
-import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 /** Split a recognized trailing thinking suffix without loading model or task discovery. */
 export function parseSelectorSuffix(value: string): { base: string; level: ConfiguredThinkingLevel } | undefined {

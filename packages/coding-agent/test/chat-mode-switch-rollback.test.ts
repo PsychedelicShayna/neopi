@@ -53,7 +53,7 @@ describe("AgentSession.setChatMode rollback", () => {
 			agentDir: tempDir,
 			sessionManager: SessionManager.inMemory(tempDir),
 			modelRegistry,
-			settings: Settings.isolated({}),
+			settings: Settings.isolated({ "dev.autoqa": true }),
 			skills: [],
 			rules: [],
 			disableExtensionDiscovery: true,
@@ -141,7 +141,7 @@ describe("AgentSession.setChatMode rollback", () => {
 
 		await target.setChatMode({ mode: "off" });
 		expect(target.getEnabledToolNames()).toContain(tool.name);
-		expect(target.getMountedXdevToolNames()).toContain(tool.name);
+		expect(target.getMountedToolCommandNames()).toContain(tool.name);
 		expect(target.getActiveToolNames()).not.toContain(tool.name);
 	}, 60_000);
 
@@ -163,7 +163,7 @@ describe("AgentSession.setChatMode rollback", () => {
 		await target.setChatMode({ mode: "off" });
 
 		expect(target.getEnabledToolNames()).toContain(tool.name);
-		expect(target.getMountedXdevToolNames()).toContain(tool.name);
+		expect(target.getMountedToolCommandNames()).toContain(tool.name);
 		expect(target.getActiveToolNames()).not.toContain(tool.name);
 	}, 60_000);
 
@@ -180,10 +180,10 @@ describe("AgentSession.setChatMode rollback", () => {
 			},
 		};
 		await target.refreshRpcHostTools([tool]);
-		expect(target.getMountedXdevToolNames()).toContain(tool.name);
+		expect(target.getMountedToolCommandNames()).toContain(tool.name);
 		await target.setActiveToolPresentation(
 			target.getEnabledToolNames(),
-			target.getMountedXdevToolNames().filter(name => name !== tool.name),
+			target.getMountedToolCommandNames().filter(name => name !== tool.name),
 		);
 		expect(target.getActiveToolNames()).toContain(tool.name);
 
@@ -193,6 +193,6 @@ describe("AgentSession.setChatMode rollback", () => {
 
 		expect(target.getToolByName(tool.name)?.description).toBe("Updated lookup");
 		expect(target.getActiveToolNames()).toContain(tool.name);
-		expect(target.getMountedXdevToolNames()).not.toContain(tool.name);
+		expect(target.getMountedToolCommandNames()).not.toContain(tool.name);
 	}, 60_000);
 });

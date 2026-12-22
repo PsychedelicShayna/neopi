@@ -1,18 +1,18 @@
 /**
- * Owns the `/cleanse` overlay lifecycle: mounts the {@link CleansePanelComponent}
- * above the editor and drives the shared cleanse core against it.
+ * Owns the `/cleanse` panel lifecycle: mounts the {@link CleansePanel} in the
+ * `cleanse` dock slot above the editor, drives the shared cleanse core against it, and maps Esc to
+ * cancel-then-dismiss (mirroring the `/omfg` panel).
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { runCleanse } from "../../cleanse";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { CleanseBoardModel } from "@oh-my-pi/pi-tui/apps/cleanse-board";
 import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
-import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
-import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
+import { actionKey } from "../../ui/keys/hints";
+import { CleansePanel, CleanseRun } from "../../ui/overlays/panels/cleanse-panel";
+import type { CleanseTargetChoice } from "../view-model/apps/cleanse-picker";
 import type { InteractiveModeContext } from "../types";
 
-interface CleanseRun {
-	panel: CleansePanelComponent;
+interface ActiveCleanse {
+	panel: CleanseRun;
 	abortController: AbortController;
 	settled: boolean;
 }
@@ -27,9 +27,10 @@ interface ParsedCleanseArgs {
 }
 
 const cleanseUsage = () => t("overlays.cleanse_command_controller.usage");
+const CUSTOM_REQUEST_OPTION = "Describe what to fix…";
 
 export class CleanseCommandController {
-	#active: CleanseRun | undefined;
+	#active: ActiveCleanse | undefined;
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
@@ -63,7 +64,7 @@ export class CleanseCommandController {
 		if (this.#active) {
 			this.ctx.showStatus(
 				t("overlays.cleanse_command_controller.already_active", {
-					part1: `${appKey(this.ctx.keybindings, "app.interrupt")}`,
+					part1: `${actionKey("app.interrupt", this.ctx.keybindings)}`,
 				}),
 			);
 			return;
@@ -73,23 +74,24 @@ export class CleanseCommandController {
 			this.ctx.showStatus(parsed.error);
 			return;
 		}
-		const run: CleanseRun = {
-			panel: new CleansePanelComponent({
-				request: parsed.request,
-				tui: this.ctx.ui,
-				model: new CleanseBoardModel(),
-			}),
+		const run: ActiveCleanse = {
+			panel: new CleanseRun(),
 			abortController: new AbortController(),
 			settled: false,
 		};
 		this.#active = run;
-		this.ctx.cleanseContainer.clear();
-		this.ctx.cleanseContainer.addChild(run.panel);
-		this.ctx.ui.requestRender();
+		this.ctx.shell.dock.slot("cleanse").set(() =>
+			CleansePanel({
+				run: run.panel,
+				request: parsed.request,
+				onCancel: () => this.handleCancel(),
+				onDismiss: () => this.handleEscape(),
+			}),
+		);
 		await this.#run(run, parsed, cwd);
 	}
 
-	async #run(run: CleanseRun, options: ParsedCleanseArgs, cwd?: string): Promise<void> {
+	async #run(run: ActiveCleanse, options: ParsedCleanseArgs, cwd?: string): Promise<void> {
 		try {
 			const result = await runCleanse(
 				{
@@ -122,43 +124,37 @@ export class CleanseCommandController {
 	}
 
 	async #pickTarget(checkers: readonly CleanseCheckerDescriptor[]): Promise<CleanseTargetChoice> {
-		const allLabel = t("overlays.cleanse_command_controller.run_all", {
-			part1: `${checkers.length}`,
-			part2: `${checkers.length === 1 ? "" : "s"}`,
-		});
-		const choice = await this.ctx.showHookSelector(t("overlays.cleanse_command_controller.select"), [
-			{ value: "all", label: allLabel },
-			...checkers.map(checker => ({
-				value: `checker:${checker.id}`,
-				label: `${checker.label} — ${checker.command}`,
-			})),
-			{ value: "request", label: t("overlays.cleanse_command_controller.describe_fix") },
-		]);
+		const allOption = `Run all ${checkers.length} discovered checker${checkers.length === 1 ? "" : "s"}`;
+		const labels = checkers.map(checker => `${checker.label} — ${checker.command}`);
+		const choice = await this.ctx.showHookSelector(
+			"Select what to cleanse",
+			[allOption, ...labels, CUSTOM_REQUEST_OPTION],
+			undefined,
+			{ kind: "user" },
+		);
 		if (choice === undefined) return { kind: "cancel" };
-		if (choice === "all") return { kind: "all" };
-		if (choice === "request") {
+		if (choice === allOption) return { kind: "all" };
+		if (choice === CUSTOM_REQUEST_OPTION) {
 			const request = await this.#promptRequest();
 			return request === null ? { kind: "cancel" } : { kind: "request", request };
 		}
-		const checker = checkers.find(checker => `checker:${checker.id}` === choice);
+		const checker = checkers[labels.indexOf(choice)];
 		return checker ? { kind: "checker", id: checker.id } : { kind: "cancel" };
 	}
 
 	async #promptRequest(): Promise<string | null> {
-		const answer = await this.ctx.showHookInput(
-			t("overlays.cleanse_command_controller.describe"),
-			t("overlays.cleanse_command_controller.example"),
-		);
+		const answer = await this.ctx.showHookInput("Describe what to detect and fix", 'e.g. "ts errors"', undefined, {
+			kind: "user",
+		});
 		const trimmed = answer?.trim();
 		return trimmed ? trimmed : null;
 	}
 
-	#close(run: CleanseRun): void {
+	#close(run: ActiveCleanse): void {
 		if (this.#active !== run) return;
 		this.#active = undefined;
-		run.panel.dispose();
-		this.ctx.cleanseContainer.clear();
-		this.ctx.ui.requestRender();
+		run.panel.close();
+		this.ctx.shell.dismissDock("cleanse");
 	}
 }
 

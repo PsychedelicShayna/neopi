@@ -20,30 +20,6 @@ export interface ShellCommandArgs {
 	noSnapshot?: boolean;
 }
 
-export function parseShellArgs(args: string[]): ShellCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "shell") {
-		return undefined;
-	}
-
-	const result: ShellCommandArgs = {};
-
-	for (let i = 1; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--cwd" || arg === "-C") {
-			result.cwd = args[++i];
-		} else if (arg === "--timeout" || arg === "-t") {
-			const parsed = Number.parseInt(args[++i], 10);
-			if (Number.isFinite(parsed)) {
-				result.timeoutMs = parsed;
-			}
-		} else if (arg === "--no-snapshot") {
-			result.noSnapshot = true;
-		}
-	}
-
-	return result;
-}
-
 export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 	if (!process.stdin.isTTY) {
 		process.stderr.write(`${t("cli.commands.shell.tty_required")}\n`);
@@ -156,23 +132,4 @@ export async function runShellCommand(cmd: ShellCommandArgs): Promise<void> {
 		process.off("SIGINT", interruptHandler);
 		rl.close();
 	}
-}
-
-export function printShellHelp(): void {
-	process.stdout.write(`${chalk.bold(`${APP_NAME} shell`)} - ${t("cli.commands.shell.title")}
-
-${chalk.bold(t("cli.commands.shell.usage"))}
-  ${APP_NAME} shell [options]
-
-${chalk.bold(t("cli.config.help.options"))}
-  --cwd, -C <path>     ${t("cli.command.shell.flag.cwd.description")}
-  --timeout, -t <ms>   ${t("cli.command.shell.flag.timeout.description")}
-  --no-snapshot        ${t("cli.command.shell.flag.no-snapshot.description")}
-  -h, --help           ${t("cli.commands.shell.show_help")}
-
-${chalk.bold(t("cli.config.help.examples"))}
-  ${APP_NAME} shell
-  ${APP_NAME} shell --cwd ./tmp
-  ${APP_NAME} shell --timeout 2000
-`);
 }

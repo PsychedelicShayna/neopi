@@ -1,12 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import {
 	getMenuSearchVimMode,
 	MenuKeyReader,
-	MenuSearchField,
-	MenuViewport,
 	setMenuSearchVimMode,
-} from "../src/components/menu-navigation";
-import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings";
+} from "../../coding-agent/src/ui/keys/menu-navigation";
+import { MenuSearchField } from "../../coding-agent/src/ui/keys/menu-search-field";
+import { MenuViewport } from "../../coding-agent/src/ui/keys/menu-selection";
+import {
+	getKeybindings,
+	KeybindingsManager,
+	setKeybindings,
+} from "../../coding-agent/src/config/keybindings/keybindings";
+
+function press(raw: string, kitty = false) {
+	const key = decodeKey(raw, { kitty, backspaceIsCtrl: false });
+	if (!key) throw new Error(`Undecodable menu key: ${JSON.stringify(raw)}`);
+	return key;
+}
 
 let previousVimMode: boolean;
 beforeEach(() => {
@@ -22,7 +33,7 @@ describe("menu keybinding ownership", () => {
 		setMenuSearchVimMode(false);
 		const reader = new MenuKeyReader();
 		for (const key of ["h", "j", "k", "l", "H", "J", "K", "L", "g", "G", "\x15", "\x04", "\x05", "\x19"]) {
-			expect(reader.read(key)).toBeUndefined();
+			expect(reader.read(press(key))).toBeUndefined();
 			expect(reader.pending).toBe(false);
 		}
 		for (const [key, action] of [
@@ -41,7 +52,7 @@ describe("menu keybinding ownership", () => {
 			["\r", { kind: "confirm" }],
 			["\x1b", { kind: "cancel" }],
 		] as const) {
-			expect(reader.read(key)).toEqual(action);
+			expect(reader.read(press(key))).toEqual(action);
 		}
 	});
 
@@ -58,44 +69,44 @@ describe("menu keybinding ownership", () => {
 			["\x19", { kind: "scroll", delta: -1 }],
 			["\x05", { kind: "scroll", delta: 1 }],
 		] as const) {
-			expect(reader.read(key)).toEqual(action);
+			expect(reader.read(press(key))).toEqual(action);
 		}
-		expect(reader.read("g")).toBe("pending");
-		expect(reader.read("g")).toEqual({ kind: "boundary", edge: "first" });
-		expect(reader.read("g")).toBe("pending");
+		expect(reader.read(press("g"))).toBe("pending");
+		expect(reader.read(press("g"))).toEqual({ kind: "boundary", edge: "first" });
+		expect(reader.read(press("g"))).toBe("pending");
 		setMenuSearchVimMode(false);
-		expect(reader.read("g")).toBeUndefined();
+		expect(reader.read(press("g"))).toBeUndefined();
 		setMenuSearchVimMode(true);
-		expect(reader.read("g")).toBe("pending");
+		expect(reader.read(press("g"))).toBe("pending");
 	});
 
 	it("keeps explicit non-Vim half-page and scroll bindings usable when Vim is disabled", () => {
 		setMenuSearchVimMode(false);
 		const reader = new MenuKeyReader(
-			new KeybindingsManager(TUI_KEYBINDINGS, {
+			new KeybindingsManager({
 				"tui.select.halfPageDown": "alt+d",
 				"tui.select.scrollUp": "alt+y",
 			}),
 		);
-		expect(reader.read("\x1bd")).toEqual({ kind: "halfPage", delta: 1 });
-		expect(reader.read("\x1by")).toEqual({ kind: "scroll", delta: -1 });
+		expect(reader.read(press("\x1bd"))).toEqual({ kind: "halfPage", delta: 1 });
+		expect(reader.read(press("\x1by"))).toEqual({ kind: "scroll", delta: -1 });
 	});
 
 	it("honors an injected registry while default readers follow global changes", () => {
 		const previous = getKeybindings();
 		try {
-			setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": "alt+b" }));
-			const local = new MenuKeyReader(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": "alt+a" }));
+			setKeybindings(new KeybindingsManager({ "tui.select.down": "alt+b" }));
+			const local = new MenuKeyReader(new KeybindingsManager({ "tui.select.down": "alt+a" }));
 			const shared = new MenuKeyReader();
-			expect(local.read("\x1ba")).toEqual({ kind: "move", delta: 1 });
-			expect(local.read("\x1bb")).toBeUndefined();
-			expect(shared.read("\x1bb")).toEqual({ kind: "move", delta: 1 });
-			expect(shared.read("\x1ba")).toBeUndefined();
+			expect(local.read(press("\x1ba"))).toEqual({ kind: "move", delta: 1 });
+			expect(local.read(press("\x1bb"))).toBeUndefined();
+			expect(shared.read(press("\x1bb"))).toEqual({ kind: "move", delta: 1 });
+			expect(shared.read(press("\x1ba"))).toBeUndefined();
 
-			setKeybindings(new KeybindingsManager(TUI_KEYBINDINGS, { "tui.select.down": "alt+c" }));
-			expect(shared.read("\x1bc")).toEqual({ kind: "move", delta: 1 });
-			expect(local.read("\x1ba")).toEqual({ kind: "move", delta: 1 });
-			expect(local.read("\x1bc")).toBeUndefined();
+			setKeybindings(new KeybindingsManager({ "tui.select.down": "alt+c" }));
+			expect(shared.read(press("\x1bc"))).toEqual({ kind: "move", delta: 1 });
+			expect(local.read(press("\x1ba"))).toEqual({ kind: "move", delta: 1 });
+			expect(local.read(press("\x1bc"))).toBeUndefined();
 		} finally {
 			setKeybindings(previous);
 		}
@@ -107,7 +118,7 @@ describe("literal menu field typing", () => {
 		const previous = getKeybindings();
 		try {
 			setKeybindings(
-				new KeybindingsManager(TUI_KEYBINDINGS, {
+				new KeybindingsManager({
 					"tui.select.cancel": "j",
 					"tui.input.submit": "k",
 					"tui.editor.deleteCharBackward": "l",
@@ -115,14 +126,16 @@ describe("literal menu field typing", () => {
 					"tui.editor.undo": "ctrl+z",
 				}),
 			);
-			const field = new MenuSearchField("", true);
-			for (const key of "jklg/") expect(field.handleInput(key)).toBe("edited");
+			const field = new MenuSearchField();
+			field.focus();
+			for (const key of "jklg/") expect(field.handle(press(key))).toBe(true);
 			expect(field.value).toBe("jklg/");
 			expect(field.focused).toBe(true);
-			expect(field.handleInput("\x1a")).toBe("edited");
+			expect(field.handle(press("\x1a"))).toBe(true);
 			expect(field.value).toBe("jklg");
-			expect(field.handleInput("\x1b")).toBe("edited");
-			expect(field.handleInput("\x1b")).toBe("exited");
+			expect(field.handle(press("\x1b"))).toBe(true);
+			expect(field.focused).toBe(true);
+			expect(field.handle(press("\x1b"))).toBe(true);
 			expect(field.focused).toBe(false);
 		} finally {
 			setKeybindings(previous);
@@ -130,9 +143,10 @@ describe("literal menu field typing", () => {
 	});
 
 	it("inserts Kitty text at the caret through the same typing path", () => {
-		const field = new MenuSearchField("ab", true);
-		field.input.setCursor(1);
-		expect(field.handleInput("\x1b[106u")).toBe("edited");
+		const field = new MenuSearchField();
+		field.focus();
+		field.replaceDraft({ text: "ab", cursor: 1 });
+		expect(field.handle(press("\x1b[106u", true))).toBe(true);
 		expect(field.value).toBe("ajb");
 		expect(field.cursor).toBe(2);
 	});

@@ -9,7 +9,7 @@
  */
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
-import { getSegmenter } from "@oh-my-pi/pi-tui";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 
 export interface HopParts {
 	output?: string;
@@ -66,7 +66,7 @@ export function truncateToTokens(text: string, budget: number, tokenizer: Tokeni
 	const bare = truncationMarker(tokens);
 	if (tokenizer.countTokens(bare) > budget) return "";
 	let keepChars = Math.floor((text.length * budget) / tokens);
-	const segments = getSegmenter().segment(text);
+	const segments = segmentGraphemes(text);
 	while (keepChars > 1) {
 		// Round inward without materializing a grapheme array for the whole text.
 		const headEnd = segments.containing(Math.ceil(keepChars / 2))!.index;

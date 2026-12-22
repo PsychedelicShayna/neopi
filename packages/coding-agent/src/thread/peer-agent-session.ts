@@ -10,14 +10,17 @@
  * main-side forwarding subscription each, shared by every local listener.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model, ServiceTierByFamily, ThinkingEffort } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ImageContent, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "../irc/irc-types";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { heldTranscriptPaths } from "../registry/agent-registry";
 import type { SubagentModelSelection, SubagentModelSelectionResult } from "../registry/subagent-controls";
 import type {
+	AgentModelChange,
+	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
@@ -109,6 +112,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 			getSessionFile: () => this.#field("sessionFile"),
 			getArtifactsDir: () => this.#field("artifactsDir"),
 			getUsageStatistics: () => this.#field("usageStatistics"),
+			getForkBaseline: () => this.#field("forkBaseline"),
 		};
 	}
 
@@ -285,8 +289,16 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("abort", this, options);
 	}
 
+	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState> {
+		return mainBridge().remote.call("applyAgentModelChange", this, change);
+	}
+
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void> {
 		return mainBridge().remote.call("setWorkPoolYieldItems", this, items);
+	}
+
+	reloadContext(keepCache?: boolean): Promise<boolean> {
+		return mainBridge().remote.call("reloadContext", this, keepCache);
 	}
 
 	dispose(options?: AgentSessionDisposeOptions): Promise<void> {

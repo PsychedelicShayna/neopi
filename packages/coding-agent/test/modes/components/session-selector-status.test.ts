@@ -1,89 +1,60 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { SessionInfo, SessionStatus } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { describe, expect, it } from "bun:test";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import type { SessionSelectorStatus } from "../../../src/modes/view-model/overlays/session-selector";
+import { SessionSelector } from "../../../src/ui/overlays/pickers/session-selector";
+import { sessionEntry } from "../../helpers/session-selector";
 
-beforeAll(async () => {
-	await initTheme();
-});
-
-afterAll(async () => {
-	// Other suites in the run share the global theme; restore the default preset.
-	await initTheme();
-});
-
-function createSession(id: string, status: SessionStatus | undefined): SessionInfo {
-	return {
-		path: `/work/${id}.jsonl`,
-		id,
-		cwd: "/work",
-		title: `Session ${id}`,
-		created: new Date("2024-01-01T00:00:00Z"),
-		modified: new Date("2024-01-02T00:00:00Z"),
-		messageCount: 1,
-		size: 2048,
-		firstMessage: `first message ${id}`,
-		allMessagesText: `first message ${id}`,
-		status,
-	};
-}
-
-function renderPlain(sessions: SessionInfo[]): string {
-	const selector = new SessionSelectorComponent(
-		sessions,
-		() => {},
-		() => {},
-		// Tall viewport so every asserted row is inside the visible window; these
-		// tests cover status formatting, not the viewport-fit window sizing.
-		{ getTerminalRows: () => 100 },
+function render(
+	statuses: (SessionSelectorStatus | undefined)[],
+	symbolPreset: "unicode" | "nerd" | "ascii" = "unicode",
+) {
+	const theme = loadThemeSync("dark", { symbolPreset });
+	const sessions = statuses.map((status, i) =>
+		sessionEntry(String(i), "Session " + i, "2024-01-02T00:00:00Z", { status }),
 	);
-	// Strip ANSI so assertions target the visible glyph/label, not theme colors.
-	return selector
-		.render(120)
-		.join("\n")
-		.replace(/\x1b\[[0-9;]*m/g, "");
+	const term = createTestTerminal(
+		() => ({ layer: SessionSelector({ sessions, terminalRows: 100, onSelect() {}, onCancel() {} }) }),
+		{ columns: 120, rows: 100, theme },
+	);
+	try {
+		return { theme, text: term.screen().join("\n") };
+	} finally {
+		term.dispose();
+	}
 }
 
-describe("SessionSelectorComponent status labels", () => {
+describe("session selector status labels", () => {
 	it("renders each derived status as a themed glyph + label on the metadata line", () => {
-		const rendered = renderPlain([
-			createSession("complete", "complete"),
-			createSession("interrupted", "interrupted"),
-			createSession("aborted", "aborted"),
-			createSession("error", "error"),
-			createSession("pending", "pending"),
-		]);
-
-		expect(rendered).toContain(`${theme.status.success} done`);
-		expect(rendered).toContain(`${theme.status.warning} interrupted`);
-		expect(rendered).toContain(`${theme.status.aborted} aborted`);
-		expect(rendered).toContain(`${theme.status.error} error`);
-		expect(rendered).toContain(`${theme.status.pending} pending`);
+		const { text, theme } = render(["complete", "interrupted", "aborted", "error", "pending"]);
+		for (const [symbol, label] of [
+			["success", "done"],
+			["warning", "interrupted"],
+			["aborted", "aborted"],
+			["error", "error"],
+			["pending", "pending"],
+		] as const) {
+			const glyph = theme.symbols.symbol("status." + symbol);
+			expect(glyph).not.toBe("");
+			expect(text).toContain(glyph + " " + label);
+		}
 	});
 
-	it("draws the glyph from the active symbol preset (nerdfont / unicode / ascii)", async () => {
-		const sessions = [createSession("complete", "complete")];
+	it("draws the glyph from the active symbol preset (nerdfont / unicode / ascii)", () => {
 		const glyphs = new Set<string>();
 		for (const preset of ["unicode", "nerd", "ascii"] as const) {
-			await initTheme(false, preset);
-			// The rendered glyph tracks whatever the active preset resolves.
-			expect(renderPlain(sessions)).toContain(`${theme.status.success} done`);
-			glyphs.add(theme.status.success);
+			const { text, theme } = render(["complete"], preset);
+			const glyph = theme.symbols.symbol("status.success");
+			expect(text).toContain(glyph + " done");
+			glyphs.add(glyph);
 		}
-		// Each preset maps to a distinct glyph, so the status is genuinely
-		// preset-aware rather than a hardcoded symbol.
 		expect(glyphs.size).toBe(3);
 	});
 
 	it("omits the status segment when status is unknown or unset", () => {
-		const rendered = renderPlain([createSession("a", "unknown"), createSession("b", undefined)]);
-
-		// The session rows still render (titles present)…
-		expect(rendered).toContain("Session a");
-		expect(rendered).toContain("Session b");
-		// …but no status label is emitted for either row.
-		for (const label of ["done", "interrupted", "aborted", "error", "pending"]) {
-			expect(rendered).not.toContain(label);
-		}
+		const { text } = render(["unknown", undefined]);
+		expect(text).toContain("Session 0");
+		expect(text).toContain("Session 1");
+		for (const label of ["done", "interrupted", "aborted", "error", "pending"]) expect(text).not.toContain(label);
 	});
 });

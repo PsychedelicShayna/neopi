@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
 import { logger } from "@oh-my-pi/pi-utils";
+import { formatTimeoutNotice } from "../tools/details/bash";
 import {
 	attachSessionOwner,
 	type CancelledErrorClass,
@@ -9,6 +10,7 @@ import {
 	isCancellationError,
 	isTimedOutCancellation,
 	type SessionOwners,
+	settleSessionReset,
 	waitForPromiseWithCancellation,
 } from "./executor-base";
 import { OwnerScopedSessionKeys } from "./session-owner-keys";
@@ -63,7 +65,8 @@ interface KernelSessionRegistryDescriptor<
 > {
 	languageLabel: string;
 	cancelledErrorClass: CancelledErrorClass;
-	buildSessionKey: (sessionId: string, cwd: string, interpreter: string | undefined) => string;
+	/** Identity of a retained kernel: two calls share a kernel only when their keys match. */
+	buildSessionKey: (sessionId: string, cwd: string, options: TOptions) => string;
 	createSession: (session: KernelSession<TKernel>) => TSession;
 	startKernel: (cwd: string, options: TOptions) => Promise<TKernel>;
 	executeWithKernel: (kernel: TKernel, code: string, options: TOptions) => Promise<R>;
@@ -89,17 +92,13 @@ interface KernelSessionRegistryDescriptor<
 	validateKernel?: (session: TSession, kernel: TKernel) => boolean;
 }
 
-interface KernelSessionRegistry<
-	TKernel extends RegistryKernel,
-	TOptions extends KernelSessionRegistryOptions,
-	R,
-	TSession extends KernelSession<TKernel>,
-> {
+interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends KernelSessionRegistryOptions, R> {
 	disposeAll(): Promise<void>;
 	disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void>;
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
-	getPresentSession(cwd: string, options: TOptions): TSession | undefined;
+	/** Live kernels of every session `ownerId` holds. */
+	liveKernelsOwnedBy(ownerId: string): TKernel[];
 }
 
 export function normalizeKernelSessionCwd(cwd: string): string {
@@ -118,19 +117,9 @@ export function requireRemainingKernelTimeoutMs(
 	return remainingMs;
 }
 
-export function formatSessionTimeoutAnnotation(timeoutMs?: number): string {
-	if (timeoutMs === undefined) return "Command timed out";
-	const secs = Math.max(1, Math.round(timeoutMs / 1000));
-	return `Command timed out after ${secs} seconds`;
-}
-
 export function formatSessionKernelTimeoutAnnotation(timeoutMs: number | undefined, kernelKilled: boolean): string {
-	const secs = timeoutMs === undefined ? undefined : Math.max(1, Math.round(timeoutMs / 1000));
-	if (kernelKilled) {
-		return "eval cell timed out and the kernel was unresponsive to interrupt; the kernel has been killed and will be recreated on the next call.";
-	}
-	const duration = secs === undefined ? "the configured timeout" : `${secs}s`;
-	return `eval cell timed out after ${duration}; kernel interrupted but remains running. Reset the kernel via { reset: true } if state appears corrupted.`;
+	const timedOut = formatTimeoutNotice(timeoutMs);
+	return kernelKilled ? `${timedOut}; kernel killed, state gone` : `${timedOut}; kernel interrupted, state kept`;
 }
 
 export function createKernelSessionRegistry<
@@ -140,7 +129,7 @@ export function createKernelSessionRegistry<
 	TSession extends KernelSession<TKernel>,
 >(
 	descriptor: KernelSessionRegistryDescriptor<TKernel, TOptions, R, TSession>,
-): KernelSessionRegistry<TKernel, TOptions, R, TSession> {
+): KernelSessionRegistry<TKernel, TOptions, R> {
 	const sessions = new Map<string, TSession>();
 	const startingSessions = new Map<string, StartingKernelSession<TSession>>();
 	const resettingSessions = new Map<string, Promise<void>>();
@@ -154,7 +143,7 @@ export function createKernelSessionRegistry<
 	function resolveSessionKey(cwd: string, options: TOptions, reset: boolean): string {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		return ownerSessionKeys.resolve(
-			descriptor.buildSessionKey(sessionId, cwd, options.interpreter),
+			descriptor.buildSessionKey(sessionId, cwd, options),
 			options.kernelOwnerId,
 			reset,
 			getSessionOwners,
@@ -465,8 +454,12 @@ export function createKernelSessionRegistry<
 		return kernel?.isAlive() ? kernel : undefined;
 	}
 
-	function getPresentSession(cwd: string, options: TOptions): TSession | undefined {
-		return sessions.get(resolveSessionKey(cwd, options, false));
+	function liveKernelsOwnedBy(ownerId: string): TKernel[] {
+		const kernels: TKernel[] = [];
+		for (const session of sessions.values()) {
+			if (session.ownerIds.has(ownerId) && session.kernel.isAlive()) kernels.push(session.kernel);
+		}
+		return kernels;
 	}
 
 	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
@@ -475,26 +468,17 @@ export function createKernelSessionRegistry<
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
-		if (options.reset) {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-			else {
-				servedKernelIds.delete(sessionKey);
-				const resetPromise = resetSession(sessionKey);
-				resettingSessions.set(
-					sessionKey,
-					resetPromise.then(() => undefined),
-				);
-				try {
-					await resetPromise;
-				} finally {
-					resettingSessions.delete(sessionKey);
-				}
-			}
-		} else {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-		}
+		const resetting = settleSessionReset(
+			resettingSessions,
+			sessionKey,
+			options.reset
+				? () => {
+						servedKernelIds.delete(sessionKey);
+						return resetSession(sessionKey);
+					}
+				: undefined,
+		);
+		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		throwIfCallerCancelled(options);
 		const kernel = await acquireLiveSessionKernel(session, cwd, options);
@@ -528,5 +512,5 @@ export function createKernelSessionRegistry<
 		return result;
 	}
 
-	return { disposeAll, disposeByOwner, executeOnSession, peekLiveKernel, getPresentSession };
+	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
 }

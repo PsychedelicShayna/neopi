@@ -5,22 +5,17 @@
  */
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { getProjectDir, getSSHConfigPath } from "@oh-my-pi/pi-utils";
-import { Text } from "@oh-my-pi/pi-tui";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { reportTextView } from "./command-views";
+import { shortenPath } from "../../utils/render-utils";
 import { reset as resetCapabilities } from "../../capability";
 import { type SSHHost, sshCapability } from "../../capability/ssh";
 import { loadCapability } from "../../discovery";
 import { addSSHHost, readSSHConfigFile, removeSSHHost, type SSHHostConfig } from "../../ssh/config-writer";
+import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../types";
-import {
-	groupBySource,
-	parseRemoveArgs,
-	readScopeFlag,
-	type ScopeValue,
-	showCommandMessage,
-} from "./command-controller-shared";
+import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export class SSHCommandController {
 	constructor(private ctx: InteractiveModeContext) {}
@@ -60,7 +55,7 @@ export class SSHCommandController {
 		const helpText = [
 			t("overlays.ssh_command_controller.help_intro"),
 			"",
-			theme.fg("accent", t("overlays.ssh_command_controller.commands")),
+			currentTheme().fg("accent", t("overlays.ssh_command_controller.commands")),
 			"  /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--desc <description>] [--compat] [--scope project|user]",
 			t("overlays.ssh_command_controller.help_list"),
 			t("overlays.ssh_command_controller.help_remove"),
@@ -206,7 +201,7 @@ export class SSHCommandController {
 			const scopeLabel = scope === "user" ? "user" : "project";
 			const lines = [
 				"",
-				theme.fg(
+				currentTheme().fg(
 					"success",
 					t("overlays.ssh_command_controller.added", { part1: `${name}`, part2: `${scopeLabel}` }),
 				),
@@ -220,9 +215,9 @@ export class SSHCommandController {
 			if (compat) lines.push(`  Compat: true`);
 			lines.push("");
 			lines.push(
-				theme.fg(
+				currentTheme().fg(
 					"muted",
-					t("overlays.ssh_command_controller.list_hint", { part1: `${theme.fg("accent", "/ssh list")}` }),
+					t("overlays.ssh_command_controller.list_hint", { part1: `${currentTheme().fg("accent", "/ssh list")}` }),
 				),
 			);
 			lines.push("");
@@ -234,7 +229,7 @@ export class SSHCommandController {
 			let helpText = "";
 			if (errorMsg.includes("already exists")) {
 				helpText = t("overlays.ssh_command_controller.duplicate_hint", {
-					part1: `${theme.fg("accent", "/ssh remove")}`,
+					part1: `${currentTheme().fg("accent", "/ssh remove")}`,
 				});
 			}
 
@@ -277,9 +272,11 @@ export class SSHCommandController {
 				this.#showReport(
 					t("overlays.ssh_command_controller.hosts"),
 					[
-						theme.fg("muted", t("overlays.ssh_command_controller.none")),
+						currentTheme().fg("muted", t("overlays.ssh_command_controller.none")),
 						"",
-						t("overlays.ssh_command_controller.add_hint", { part1: `${theme.fg("accent", "/ssh add")}` }),
+						t("overlays.ssh_command_controller.add_hint", {
+							part1: `${currentTheme().fg("accent", "/ssh add")}`,
+						}),
 					].join("\n"),
 				);
 				return;
@@ -290,13 +287,13 @@ export class SSHCommandController {
 			// Show user-level hosts
 			if (userHosts.length > 0) {
 				lines.push(
-					theme.fg("accent", t("overlays.ssh_command_controller.user_level")) +
-						theme.fg("muted", ` (${shortenPath(userPath)}):`),
+					currentTheme().fg("accent", t("overlays.ssh_command_controller.user_level")) +
+						currentTheme().fg("muted", ` (${shortenPath(userPath)}):`),
 				);
 				for (const name of userHosts) {
 					const config = userConfig.hosts![name];
 					const details = this.#formatHostDetails(config);
-					lines.push(`  ${theme.fg("accent", name)} ${details}`);
+					lines.push(`  ${currentTheme().fg("accent", name)} ${details}`);
 				}
 				lines.push("");
 			}
@@ -304,13 +301,13 @@ export class SSHCommandController {
 			// Show project-level hosts
 			if (projectHosts.length > 0) {
 				lines.push(
-					theme.fg("accent", t("overlays.ssh_command_controller.project_level")) +
-						theme.fg("muted", ` (${shortenPath(projectPath)}):`),
+					currentTheme().fg("accent", t("overlays.ssh_command_controller.project_level")) +
+						currentTheme().fg("muted", ` (${shortenPath(projectPath)}):`),
 				);
 				for (const name of projectHosts) {
 					const config = projectConfig.hosts![name];
 					const details = this.#formatHostDetails(config);
-					lines.push(`  ${theme.fg("accent", name)} ${details}`);
+					lines.push(`  ${currentTheme().fg("accent", name)} ${details}`);
 				}
 				lines.push("");
 			}
@@ -319,9 +316,9 @@ export class SSHCommandController {
 			if (discoveredHosts.length > 0) {
 				for (const { providerName, shortPath, items: hosts } of groupBySource(discoveredHosts, h => h._source)) {
 					lines.push(
-						theme.fg("accent", t("overlays.ssh_command_controller.discovered")) +
-							theme.fg("muted", ` (${providerName}: ${shortPath}):`) +
-							theme.fg("dim", t("overlays.ssh_command_controller.read_only")),
+						currentTheme().fg("accent", t("overlays.ssh_command_controller.discovered")) +
+							currentTheme().fg("muted", ` (${providerName}: ${shortPath}):`) +
+							currentTheme().fg("dim", t("overlays.ssh_command_controller.read_only")),
 					);
 					for (const host of hosts) {
 						const details = this.#formatHostDetails({
@@ -329,7 +326,7 @@ export class SSHCommandController {
 							username: host.username,
 							port: host.port,
 						});
-						lines.push(`  ${theme.fg("accent", host.name)} ${details}`);
+						lines.push(`  ${currentTheme().fg("accent", host.name)} ${details}`);
 					}
 					lines.push("");
 				}
@@ -353,7 +350,7 @@ export class SSHCommandController {
 		if (config.host) parts.push(config.host);
 		if (config.username) parts.push(`user=${config.username}`);
 		if (config.port && config.port !== 22) parts.push(`port=${config.port}`);
-		return theme.fg("dim", parts.length > 0 ? `[${parts.join(", ")}]` : "");
+		return currentTheme().fg("dim", parts.length > 0 ? `[${parts.join(", ")}]` : "");
 	}
 
 	/**
@@ -362,12 +359,11 @@ export class SSHCommandController {
 	async #handleRemove(text: string): Promise<void> {
 		const match = text.match(/^\/ssh\s+(?:remove|rm)\b\s*(.*)$/i);
 		const rest = match?.[1]?.trim() ?? "";
-		const parsed = parseRemoveArgs(rest);
-		if (!parsed.ok) {
-			this.ctx.showError(parsed.error);
+		const { name, scope, error } = parseNamedScopeArgs(parseCommandArgs(rest));
+		if (error) {
+			this.ctx.showError(error);
 			return;
 		}
-		const { name, scope } = parsed.value;
 		if (!name) {
 			this.ctx.showError(t("overlays.ssh_command_controller.remove_usage"));
 			return;
@@ -388,7 +384,7 @@ export class SSHCommandController {
 			this.#showMessage(
 				[
 					"",
-					theme.fg(
+					currentTheme().fg(
 						"success",
 						t("overlays.ssh_command_controller.removed", { part1: `${name}`, part2: `${scope}` }),
 					),
@@ -413,6 +409,6 @@ export class SSHCommandController {
 
 	/** A read-only listing shown outside the transcript (see `InteractiveModeContext.showCommandReport`). */
 	#showReport(title: string, text: string): void {
-		this.ctx.showCommandReport({ title, body: new Text(text.trim(), 0, 0) });
+		this.ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
 	}
 }

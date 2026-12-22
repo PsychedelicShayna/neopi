@@ -4,10 +4,10 @@ import type { ThinkingEffort } from "@oh-my-pi/pi-catalog/effort";
 import type { Rule } from "../capability/rule";
 import type { ChatModeSetting } from "../chat/chat-mode";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { TodoItem } from "../tools/details/todo";
 import type { MixtureSessionEvent } from "../moa/host";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
@@ -61,11 +61,11 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_compaction_start";
 			reason: "threshold" | "overflow" | "idle" | "incomplete";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	  }
 	| {
 			type: "auto_compaction_end";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -119,6 +119,12 @@ export type AgentSessionEvent =
 	| { type: "advisor_yielded" }
 	/** A finalized advisor-agent message (the same data the advisor transcript records). Fork seam for live ingest. */
 	| { type: "advisor_message"; advisor: string; slug: string; message: AgentMessage }
+	// The primary loop is parked at a turn boundary until the listed advisors
+	// catch up on their review (`advisor.syncBacklog`); the matching end follows
+	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
+	// advisors are not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
@@ -141,12 +147,13 @@ export type AgentSessionEvent =
 	/** Live chat-mode change: `mode` is `off` outside chat mode; `include` is comma-joined. */
 	| { type: "chat_mode_changed"; mode: ChatModeSetting; include: string }
 	// Coalesced snapshot of the displayable steering/follow-up queue: emitted
-	// whenever it differs from the last `queue_update` (enqueue, dequeue on
-	// delivery, remove, clear/restore, live-steering adoption/withdrawal, or
-	// session switch), never on a no-op mutation. Mirrors
-	// `AgentSession.getQueuedMessages()`; `liveSteered` counts the leading
-	// `steering` entries already sent into the streaming response, which
-	// `remove_queued_message` cannot reach.
+	// whenever it differs from the last `queue_update` (enqueue, remove,
+	// clear/restore, the transcript recording delivered input, live-steering
+	// adoption/withdrawal, or session switch), never on a no-op mutation.
+	// Mirrors `AgentSession.getQueuedMessages()`: input the agent already took
+	// leads its list until the transcript records it; `liveSteered` counts the
+	// leading `steering` entries among it, which `remove_queued_message` cannot
+	// reach.
 	| { type: "queue_update"; steering: string[]; followUp: string[]; liveSteered: number };
 
 /**
@@ -154,9 +161,9 @@ export type AgentSessionEvent =
  * stops; see {@link AgentSession.wakeSources}.
  */
 export interface WakeSources {
-	/** Owned background jobs whose result will be delivered into the run. */
+	/** Owned background jobs whose result will be delivered into the run; never a `/tan`, which starts no turn. */
 	readonly jobs: readonly string[];
-	/** Child agents whose run is still open; a message from one wakes the run. */
+	/** Child agents whose run is still open, a `/tan`'s clone aside; a message from one wakes the run. */
 	readonly agents: readonly string[];
 	/** Job results, launch completions or peer messages already queued for a wake turn. */
 	readonly queued: boolean;

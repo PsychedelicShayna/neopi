@@ -1,5 +1,4 @@
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
-import { TemplateSyntaxError } from "@oh-my-pi/pi-utils/template";
 import "../config/prompt-templates";
 import { boundedEditDistance } from "../utils/string-distance";
 import { analyzePromptReferences, globalPromptHelpers, type PromptReference } from "./analysis";
@@ -12,8 +11,6 @@ export interface ValidatePromptOptions {
 	runtime?: boolean;
 	strict?: boolean;
 	strictWarnings?: boolean;
-	/** Resolved partial sources for the selected override directory. */
-	partials?: Record<string, string>;
 }
 
 function nearest(name: string, candidates: Iterable<string>): string[] {
@@ -80,7 +77,7 @@ function hasValue(context: Record<string, unknown>, path: string): boolean {
 	return value !== undefined;
 }
 
-/** Validate template source without changing the renderer's permissive runtime contract. */
+/** Validate template source and render it against the supplied fixture. */
 export function validatePrompt(
 	asset: PromptAsset,
 	text: string,
@@ -89,11 +86,6 @@ export function validatePrompt(
 	const diagnostics: PromptDiagnostic[] = [];
 	const file = options.file ?? asset.relPath;
 	const helpers = new Set([...globalPromptHelpers(), ...(asset.localHelpers ?? [])]);
-	const partials: Record<string, string> = {};
-	for (const [name, id] of Object.entries(asset.partials ?? {})) {
-		const source = options.partials?.[name] ?? promptAssets.find(candidate => candidate.id === id)?.bundled;
-		if (source !== undefined) partials[name] = source;
-	}
 	function report(
 		ref: PromptReference,
 		code: string,
@@ -120,20 +112,19 @@ export function validatePrompt(
 	}
 	let references: PromptReference[];
 	try {
-		references = analyzePromptReferences(text, asset.localHelpers);
-		prompt.compile(text);
+		references = analyzePromptReferences(text);
 	} catch (error) {
-		const loc = error instanceof TemplateSyntaxError ? error.loc : undefined;
+		const loc = error instanceof prompt.TemplateError ? error : undefined;
 		return [
 			{
 				code: "compile-error",
 				severity: "error",
 				file,
-				line: loc?.start.line ?? 1,
-				column: loc?.start.column ?? 1,
-				endLine: loc?.end.line ?? 1,
-				endColumn: loc?.end.column ?? 1,
-				expression: loc ? text.slice(loc.start.offset, loc.end.offset) : "",
+				line: loc?.line ?? 1,
+				column: loc?.column ?? 1,
+				endLine: loc?.line ?? 1,
+				endColumn: loc?.column ?? 1,
+				expression: loc ? (text.split("\n")[loc.line - 1]?.trim() ?? "") : "",
 				scope: asset.scope,
 				message: error instanceof Error ? error.message : String(error),
 				candidates: [],
@@ -142,11 +133,6 @@ export function validatePrompt(
 		];
 	}
 	for (const ref of references) {
-		if (ref.kind === "partial") {
-			if (!Object.hasOwn(partials, ref.name))
-				report(ref, "unknown-partial", `Partial '${ref.name}' is not exposed in scope '${asset.scope}'.`);
-			continue;
-		}
 		if (ref.kind === "helper") {
 			if (!helpers.has(ref.name))
 				report(
@@ -224,7 +210,7 @@ export function validatePrompt(
 	}
 	if (!diagnostics.some(item => item.severity === "error")) {
 		try {
-			prompt.render(text, fixture, { partials });
+			prompt.render(text, fixture);
 		} catch (error) {
 			diagnostics.push({
 				code: "render-error",

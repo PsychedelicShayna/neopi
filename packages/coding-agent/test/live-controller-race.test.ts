@@ -15,14 +15,14 @@ import { AgentRegistry } from "../src/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type CustomMessage, LIVE_DELEGATION_MESSAGE_TYPE } from "../src/session/messages";
 import { setMessageEntryId } from "../src/session/message-entry-ids";
-import { type LiveDelegationDelivery, LiveSessionController, type LiveTranscript } from "../src/live/controller";
+import { type LiveDelegationDelivery, LiveSessionController, type LiveTranscript } from "../src/neolive/controller";
 import { LiveIngest } from "../src/live/ingest";
 import { LIVE_INGEST_DEFAULTS, type LiveIngestSettingsSource } from "../src/live/ingest-settings";
 import { OUTPUT_RELEASE_MS } from "../src/live/output-activity";
 import * as livePersonas from "../src/live/personas";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, type SubagentLifecyclePayload } from "../src/task/types";
 import { EventBus, emitSubagentFrame } from "../src/utils/event-bus";
-import type { LiveClientMessage, LiveServerEvent } from "../src/live/protocol";
+import type { LiveClientMessage, LiveServerEvent } from "../src/neolive/protocol";
 import { Settings } from "../src/config/settings";
 import { operatorInput } from "./helpers/live-handoff";
 import { RpcLiveBridge } from "../src/modes/rpc/rpc-live";
@@ -1050,6 +1050,8 @@ describe("operator-owned live floor", () => {
 		const bridge = new RpcLiveBridge(
 			h.session,
 			() => {},
+			undefined,
+			undefined,
 			options =>
 				new LiveSessionController({
 					...options,
@@ -1067,7 +1069,7 @@ describe("operator-owned live floor", () => {
 					createRecorder: () => ({ stop() {} }),
 				}),
 		);
-		await bridge.start();
+		await bridge.start({ engine: "neolive" });
 		try {
 			fire?.({ type: "turn.done", turn: { role: "user", transcript: "fix the cache thanks" } });
 			fire?.(delegation("rpc-held", ""));
@@ -1324,6 +1326,40 @@ describe("transcript-aware live handoff", () => {
 			expect(h.prompts[1]).toBe("Now document it.");
 			expect(h.deliveries[1]?.content).toContain("<transcript_delta>user: Now document it.</transcript_delta>");
 			expect(h.deliveries[1]?.content).not.toContain("keyboard-first");
+		} finally {
+			await h.controller.stop();
+		}
+	});
+
+	it("delivers a long request exactly once across transcript overflow, a backchannel and a failed handoff", async () => {
+		const h = makeHarness({ holdDelivery: true });
+		const parts = Array.from(
+			{ length: 30 },
+			(_, i) => `Minute ${i + 1}: ${"retain this detail. ".repeat(36)}end ${i + 1}.`,
+		);
+		await h.controller.start();
+		try {
+			for (const [index, transcript] of parts.entries()) {
+				h.fireLive({ type: "turn.done", turn: { role: "user", transcript } });
+				if (index === 28) h.fireLive({ type: "turn.done", turn: { role: "assistant", transcript: "Mm-hmm." } });
+				await settle();
+				for (const delivery of h.deliveries) {
+					if (!delivery.accepted && delivery.options?.triggerTurn === false) delivery.accept();
+				}
+			}
+			await settle();
+			expect(h.prompts).toEqual([]);
+			h.fireLive(delegation("long-rejected", ""));
+			await settle();
+			const rejected = h.deliveries.at(-1)!;
+			expect(rejected.options?.triggerTurn).not.toBe(false);
+			rejected.failBeforeAcceptance();
+			await settle();
+			h.fireLive(delegation("long-retry", ""));
+			await settle();
+			h.deliveries.at(-1)!.accept();
+			await settle();
+			expect(h.prompts).toEqual([parts.join("\n\n")]);
 		} finally {
 			await h.controller.stop();
 		}

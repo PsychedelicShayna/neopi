@@ -1,17 +1,17 @@
 import { normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { getPromptAsset } from "../prompts/catalog";
 import { BUILTIN_TOOL_NAMES, HIDDEN_TOOL_NAMES } from "./builtin-names";
 import { editDistance } from "../utils/edit-distance";
 import type { Tool, ToolSession } from "./index";
 import { intentTracingActive } from "./settings";
 import type { ToolUnavailableReason } from "./tool-availability";
-import { toolSummary } from "./xdev";
+import { toolSummary } from "./tool-commands";
 
 export type ToolCatalogSession = Pick<
 	ToolSession,
-	"toolRegistry" | "xdev" | "getEnabledToolNames" | "isToolActive" | "settings"
+	"toolRegistry" | "toolCommands" | "getEnabledToolNames" | "isToolActive" | "settings"
 >;
 
 /** Definition authoring includes dormant built-ins without constructing gated tool instances. */
@@ -29,14 +29,14 @@ export function listAgentDefinitionTools(
 
 /** Shared catalog for URL and command consumers. Never instantiates or executes tools. */
 export function listEnabledTools(session: ToolCatalogSession): Tool[] {
-	const registry = session.toolRegistry ?? session.xdev?.tools;
+	const registry = session.toolRegistry ?? session.toolCommands?.tools;
 	if (!registry) return [];
 	const enabledNames = session.getEnabledToolNames?.();
 	const enabled = enabledNames === undefined ? undefined : new Set(enabledNames);
 	return [...registry.values()].filter(tool =>
 		enabled
 			? enabled.has(tool.name)
-			: session.isToolActive?.(tool.name) === true || session.xdev?.mountedNames.has(tool.name) === true,
+			: session.isToolActive?.(tool.name) === true || session.toolCommands?.mountedNames.has(tool.name) === true,
 	);
 }
 
@@ -50,7 +50,7 @@ export interface ToolInventoryRegistration {
 
 export interface ToolCatalogEntry extends ToolInventoryRegistration {
 	name: string;
-	route?: "direct" | "xd" | "eval" | "device-write";
+	route?: "direct" | "command" | "eval";
 	unavailableReason?: ToolUnavailableReason;
 	registered: boolean;
 }
@@ -58,7 +58,6 @@ export interface ToolCatalogEntry extends ToolInventoryRegistration {
 interface InventoryState {
 	mountedNames: ReadonlySet<string>;
 	evalNames: ReadonlySet<string>;
-	deviceOnlyWrite: boolean;
 	registration(tool: Tool): ToolInventoryRegistration | undefined;
 	unavailableReasons: ReadonlyMap<string, ToolUnavailableReason>;
 }
@@ -67,7 +66,7 @@ const INVENTORY_BUILTINS = [...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES];
 
 /** The current session's inventory, including known tools that were not installed or enabled. */
 export function listToolInventory(session: ToolCatalogSession, state: InventoryState): ToolCatalogEntry[] {
-	const registry = session.toolRegistry ?? session.xdev?.tools;
+	const registry = session.toolRegistry ?? session.toolCommands?.tools;
 	const enabled = new Set(listEnabledTools(session).map(tool => tool.name));
 	const names = new Set([...INVENTORY_BUILTINS, ...(registry?.keys() ?? [])]);
 	return Array.from(names, name => {
@@ -77,8 +76,7 @@ export function listToolInventory(session: ToolCatalogSession, state: InventoryS
 		let route: ToolCatalogEntry["route"];
 		if (!registration?.pending && enabled.has(name)) {
 			if (state.evalNames.has(name)) route = "eval";
-			else if (state.mountedNames.has(name)) route = "xd";
-			else if (name === "write" && origin === "builtin" && state.deviceOnlyWrite) route = "device-write";
+			else if (state.mountedNames.has(name)) route = "command";
 			else route = "direct";
 		}
 		return {

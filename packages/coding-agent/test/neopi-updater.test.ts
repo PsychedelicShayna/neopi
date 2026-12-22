@@ -238,6 +238,16 @@ test("declining a legacy rollback preserves binary and cursor before downloading
 	expect(f.requests.every(url => url.includes("api.github.com"))).toBe(true);
 });
 
+test("refuses an upstream binary in a NeoPi release before download or replacement", async () => {
+	const f = await fixture();
+	const binary = f.releases[0]!.assets.find(asset => asset.name === "npi-linux-x64")!;
+	binary.browser_download_url = binary.browser_download_url.replace("PsychedelicShayna/neopi", "can1357/oh-my-pi");
+	await expect(runNeoPiUpdate(["nightly"], f.options)).rejects.toThrow(binary.name);
+	expect(f.requests.map(url => new URL(url).hostname)).toEqual(["api.github.com"]);
+	expect(await readFile(f.executablePath, "utf8")).toBe(f.initial);
+	expect(await Bun.file(`${f.executablePath}.update.json`).exists()).toBe(false);
+});
+
 test("checksum refusal leaves the installed release, previous image and rollback cursor unchanged", async () => {
 	const f = await fixture();
 	await runNeoPiUpdate(["nightly"], f.options);

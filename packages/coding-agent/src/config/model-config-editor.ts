@@ -1,5 +1,5 @@
-import type { HubModelConfigEntry } from "@oh-my-pi/pi-tui/overlays/model-overrides";
-import type { ModelConfigFieldSchema } from "@oh-my-pi/pi-tui/overlays/model-config-fields";
+import type { HubModelConfigEntry } from "../modes/view-model/overlays/model-overrides";
+import type { ModelConfigFieldSchema } from "../modes/view-model/overlays/model-config-fields";
 import { getModelsConfigSchemaBundle } from "./models-config-schema-bundle";
 import type { ConfigFile } from "./config-file";
 import type { ModelsConfig } from "./models-config-schema";
@@ -97,7 +97,7 @@ export class ModelConfigEditor {
 			delete provider.modelOverrides?.[entry.id];
 			if (Object.keys(provider.modelOverrides ?? {}).length === 0) delete provider.modelOverrides;
 		} else {
-			if (entry.index === undefined || provider.models?.[entry.index]?.id !== entry.id)
+			if (!provider.models || entry.index === undefined || provider.models[entry.index]?.id !== entry.id)
 				throw new Error("Model changed on disk. Reopen the entry.");
 			provider.models.splice(entry.index, 1);
 			if (provider.models.length === 0) delete provider.models;

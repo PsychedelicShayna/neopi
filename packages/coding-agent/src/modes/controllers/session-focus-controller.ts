@@ -3,16 +3,15 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
+	type AgentRef,
 	AgentRegistry,
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
-	type AgentRef,
 	type RegistryEvent,
 } from "../../registry/agent-registry";
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
-import { setRunStatus } from "../../utils/run-status";
 import type { InteractiveModeContext } from "../types";
 
 /** Whether a rebuild's own reads of the session already show `event`, the `arrival`-th it emitted. */
@@ -37,40 +36,14 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
 }
 
 /**
- * Pick the most recently active focusable subagent. Advisors are read-only
- * transcripts and aborted agents are terminal, so neither is focusable; root
- * sessions (the main session is the view itself; any other top-level session
- * hosted in-process is a separate root, not part of this view's tree) are not
- * focus targets. A focused caller passes its id to cycle to the
- * next-most-recent agent (wrapping), so repeated presses walk the roster
- * instead of sticking on the newest row.
- */
-export function pickRecentFocusableAgentId(refs: readonly AgentRef[], currentId?: string): string | undefined {
-	const ordered = refs
-		.filter(
-			ref => ref.id !== MAIN_AGENT_ID && ref.kind === "sub" && !ref.history?.readOnly && ref.status !== "aborted",
-		)
-		.filter(ref => ref.status === "running" || ref.status === "idle" || ref.status === "parked")
-		.toSorted(
-			(a, b) =>
-				b.lastActivity - a.lastActivity || b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-		);
-	if (ordered.length === 0) return undefined;
-	if (!currentId) return ordered[0]?.id;
-	const currentIndex = ordered.findIndex(ref => ref.id === currentId);
-	if (currentIndex === -1) return ordered[0]?.id;
-	return ordered[(currentIndex + 1) % ordered.length]?.id;
-}
-
-/**
  * SessionFocusController - Weak retargeting primitive between the rendering/
  * input layer and the AgentSession it displays.
  *
  * Focusing re-points the transcript, streaming event subscription, status
  * line, and editor prompt/interrupt at a subagent's live AgentSession (from
  * AgentRegistry) without touching the main session underneath; unfocusing
- * re-attaches the main session and rebuilds the transcript from its
- * authoritative state.
+ * re-attaches the main session, catching its parked transcript up to new entries
+ * or replaying its authoritative state when the parked history no longer matches.
  */
 export class SessionFocusController {
 	#focusedAgentId: string | undefined;
@@ -81,6 +54,13 @@ export class SessionFocusController {
 	#attachGeneration = 0;
 	/** Monotonic focus-request id: a request that resolves after a newer one drops instead of clobbering the view. */
 	#focusRequestSeq = 0;
+	/** Agent last reported through `agent_view_changed`; undefined for the main session. */
+	#shownAgentId: string | undefined;
+	/**
+	 * When the focused agent's last run handed its result over, if that run was already over when
+	 * the view focused it: only a later handover ends the agent.
+	 */
+	#handedOverAt: number | undefined;
 
 	constructor(
 		private ctx: InteractiveModeContext,
@@ -99,19 +79,15 @@ export class SessionFocusController {
 	/** Focus the main view on an agent's live session. Throws an Error with a user-displayable message. */
 	async focusAgent(id: string): Promise<void> {
 		if (this.ctx.collabGuest) throw new Error("Viewing agents is unavailable in a collab session.");
-		if (id === MAIN_AGENT_ID || this.registry.get(id)?.kind === "main") return this.unfocus();
-		const ref = this.registry.get(id);
-		if (ref && (ref.kind !== "sub" || ref.history?.readOnly || ref.status === "aborted")) {
-			throw new Error(
-				`Agent ${id} is a read-only transcript; explicitly revive a killed agent in the Agent Hub first.`,
-			);
+		if (id === MAIN_AGENT_ID) return this.unfocus();
+		if (this.registry.get(id)?.runsElsewhere) {
+			throw new Error(`Agent ${id} runs outside this session: open its transcript in the Agent Hub.`);
 		}
-		// Several top-level roots can share the registry; this view may only
-		// attach to agents of the root it belongs to.
-		if (!this.registry.isInRootTree(id, this.registry.rootForSession(this.ctx.session))) {
-			throw new Error(`Agent ${id} belongs to another session.`);
-		}
-		const request = ++this.#focusRequestSeq;
+		return this.#focus(id, ++this.#focusRequestSeq);
+	}
+
+	/** Focus agent `id` as focus request `request`, which drops once a newer request is made. */
+	async #focus(id: string, request: number): Promise<void> {
 		let session: AgentViewSession;
 		try {
 			const live = await this.lifecycle().ensureLive(id);
@@ -140,6 +116,8 @@ export class SessionFocusController {
 			++this.#attachGeneration;
 			this.#focusedAgentId = id;
 			this.#attachedSession = session;
+			const ref = this.registry.get(id);
+			this.#handedOverAt = ref?.status === "running" ? undefined : ref?.lifecycle?.acceptedAt;
 			this.#registryUnsubscribe ??= this.registry.onChange(e => this.#onRegistryEvent(e));
 			attachment = this.#attach(session);
 			this.#focusAttachment = attachment;
@@ -211,26 +189,64 @@ export class SessionFocusController {
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {
-		if (event.ref.id !== this.#focusedAgentId) return;
-		const gone = event.type === "removed";
-		const dead = event.type === "status_changed" && (event.ref.status === "parked" || event.ref.status === "aborted");
-		if (!gone && !dead) return;
-		void this.#detachToMain().then(() => {
-			this.ctx.showStatus(
-				t("overlays.session_focus_controller.agent_returned_main", {
-					id: `${event.ref.id}`,
-					value: `${gone ? "gone" : event.ref.status}`,
-				}),
-			);
+		const ref = event.ref;
+		if (ref.id !== this.#focusedAgentId) return;
+		const state = this.#ended(event);
+		if (!state) return;
+		void this.#leave(ref).then(to => {
+			if (to) this.ctx.showStatus(`Agent ${ref.id} is ${state}; returned to ${to}`);
 		});
+	}
+
+	/**
+	 * How `event` ends the focused agent: `gone`, `parked`, `aborted`, or `done` once a run handed
+	 * its result over to whoever gave it the work. A run that hands nothing over (a reply to what
+	 * the user sent it from the view) keeps the view. Undefined while it is still on.
+	 */
+	#ended(event: RegistryEvent): string | undefined {
+		const ref = event.ref;
+		if (event.type === "removed") return "gone";
+		if (event.type === "status_changed" && (ref.status === "parked" || ref.status === "aborted")) return ref.status;
+		// The handover may land before the run's end (`status_changed`) or after it (`metadata_changed`).
+		const handedOverAt = ref.lifecycle?.acceptedAt;
+		if (ref.status === "idle" && handedOverAt !== undefined && handedOverAt !== this.#handedOverAt) return "done";
+		return undefined;
+	}
+
+	/**
+	 * Leave the focused agent `ref`, which ended, for its parent agent while that is live (its run
+	 * open or idle), else for the main session. Reactive, as a teardown is: a pending explicit
+	 * focus still wins. Resolves to where the view went; undefined when something else moved it.
+	 */
+	async #leave(ref: AgentRef): Promise<string | undefined> {
+		const parentId = ref.parentId === MAIN_AGENT_ID ? undefined : ref.parentId;
+		const parent = parentId ? this.registry.get(parentId) : undefined;
+		if (parent && (parent.status === "running" || parent.status === "idle")) {
+			try {
+				await this.#focus(parent.id, this.#focusRequestSeq);
+			} catch {
+				// Not viewable after all (homed on another thread, gone meanwhile): main below.
+			}
+			if (this.#focusedAgentId === parent.id) return parent.id;
+		}
+		if (this.#focusedAgentId !== ref.id) return undefined;
+		await this.#detachToMain();
+		return "main session";
 	}
 
 	/** Retarget core, both directions: swap subscription, transcript, and status line onto `target`. */
 	async #attach(target: AgentViewSession): Promise<void> {
 		const generation = ++this.#attachGeneration;
+		this.ctx.hud.status.background.inView.set(target === this.ctx.session);
+		this.ctx.hud.jobs.inView.set(target === this.ctx.session);
+		this.ctx.hud.tangents.viewed.set(target === this.ctx.session ? undefined : this.#focusedAgentId);
 		this.ctx.syncIdleMaintenanceView(target);
 		try {
+			// Ahead of the view's own subscription: a start records its row before the view draws it.
+			this.ctx.eventController.watchCompactionRows(target);
 			this.ctx.unsubscribe?.();
+			// Leaving main keeps its view to show again; the reset below would end it.
+			if (target !== this.ctx.session) this.ctx.parkView();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });
 			this.ctx.eventController.resetTranscriptAnchors();
 			let assistantStreamSynced = false;
@@ -282,6 +298,7 @@ export class SessionFocusController {
 					await this.ctx.eventController.handleEvent(event);
 				});
 			});
+			this.ctx.eventController.watchRequests(target);
 			let restored: Promise<void> | undefined;
 			await this.#runSerialized(generation, async () => {
 				const rebuilt = await this.#rebuild(target, generation, () => arrivals, restoreAssistant);
@@ -294,7 +311,7 @@ export class SessionFocusController {
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.updateEditorBorderColor();
-			this.ctx.ui.requestRender();
+			this.#reportViewChange(target);
 		} catch (error) {
 			if (generation === this.#attachGeneration) {
 				this.#focusedAgentId = undefined;
@@ -313,6 +330,20 @@ export class SessionFocusController {
 			}
 			throw error;
 		}
+	}
+
+	/** Tell the main session's extensions which agent the view now shows, once per actual change. */
+	#reportViewChange(target: AgentViewSession): void {
+		const agentId = this.#focusedAgentId;
+		const previousAgentId = this.#shownAgentId;
+		if (agentId === previousAgentId) return;
+		this.#shownAgentId = agentId;
+		void this.ctx.session.extensionRunner?.emit({
+			type: "agent_view_changed",
+			agentId,
+			previousAgentId,
+			sessionId: target.sessionManager.getSessionId(),
+		});
 	}
 
 	/**
@@ -335,19 +366,33 @@ export class SessionFocusController {
 		// Reset run bookkeeping before replay populates pending tool handles.
 		const statusRead = arrivals();
 		// A run paused between loops (awaiting jobs, child agents or queued input) is
-		// still active: program status stays `working`, not idle because nothing streams.
-		if (target.isStreaming || target.runStartedAt !== undefined) {
+		// still active: its working row stays, not idle because nothing streams.
+		const runOpen = target.isStreaming || target.runStartedAt !== undefined;
+		this.ctx.eventController.retargetView(target, runOpen);
+		if (runOpen) {
 			await this.ctx.eventController.handleEvent({ type: "agent_start" });
+			if (generation !== this.#attachGeneration) return undefined;
 			if (!target.isStreaming) this.ctx.eventController.showAsyncWait();
+			else this.ctx.eventController.restoreAdvisorWait();
+		}
+		if (!target.isCompacting) {
+			this.ctx.eventController.clearStaleAutoCompactionSpec(target);
 		} else {
-			setRunStatus({ state: "idle" });
-			this.ctx.eventController.markViewIdle();
+			const tracked = this.ctx.eventController.compactionWorkingSpec(target);
+			if (tracked) {
+				this.ctx.showWorking(tracked.kind, {
+					...tracked.spec,
+					interruptKey: this.ctx.maintenanceInterruptKey(),
+				});
+			}
 		}
 		if (generation !== this.#attachGeneration) return undefined;
 		const replayed = new Map<unknown, AgentMessage[]>();
 		const resultTools = new Set<string>();
 		await this.ctx.renderInitialMessages({
 			clearTerminalHistory: true,
+			renew: true,
+			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {
 					const key = transcriptKey(message);
@@ -368,6 +413,7 @@ export class SessionFocusController {
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);
+			else this.ctx.eventController.restorePendingReply(target);
 			for (const event of running) {
 				if (generation !== this.#attachGeneration) return;
 				await this.ctx.eventController.handleEvent(event);

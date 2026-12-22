@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "bun:test";
 import * as path from "node:path";
-import type { MixtureDefinition } from "@oh-my-pi/pi-tui/overlays/mixture-types";
+import type { MixtureDefinition } from "../src/modes/view-model/overlays/mixture-types";
 import { RpcChild } from "./helpers/rpc-child";
 
 let child: RpcChild | undefined;

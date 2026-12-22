@@ -362,7 +362,7 @@
 					"advisor.continueSeverity",
 					"async.printWake",
 					"async.widgets",
-					"computer.backgroundFallback",
+					"computer.takeover",
 					"display.advisorCollapsedLines",
 					"extensionHandlers.modeControl",
 					"extensionRenderers.assistantText",

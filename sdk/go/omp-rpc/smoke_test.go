@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -119,7 +120,7 @@ func TestSmoke(t *testing.T) {
 	defer cancel()
 	client, log, finish := startServer(t, root, t.TempDir(), nil)
 
-	state, err := client.GetState(ctx)
+	state, err := client.GetState(ctx, GetStateCommand{})
 	if err != nil {
 		t.Fatalf("get_state: %v", err)
 	}
@@ -325,7 +326,8 @@ func TestSmokeModel(t *testing.T) {
 	uriMu.Lock()
 	reads := slices.Clone(uriReads)
 	uriMu.Unlock()
-	if deref(turn.AssistantText) != "tool said: 1:note body" || !slices.Contains(reads, "notes://today") {
+	readResult := regexp.MustCompile(`^tool said: \[notes://today#[0-9A-F]{4}\]\n1:note body$`)
+	if !readResult.MatchString(deref(turn.AssistantText)) || !slices.Contains(reads, "notes://today") {
 		t.Fatalf("read_uri: text=%q reads=%v", deref(turn.AssistantText), reads)
 	}
 	t.Logf("read_uri: assistant=%q reads=%v", *turn.AssistantText, reads)
@@ -361,7 +363,7 @@ func TestSmokeModel(t *testing.T) {
 	}
 	t.Logf("large prompt: %d bytes, user message_end carried the full text, assistant=%q, frames reassembled from rpc_chunk=%d", len(big), *turn.AssistantText, client.reassembled.Load())
 
-	state, err := client.GetState(ctx)
+	state, err := client.GetState(ctx, GetStateCommand{})
 	if err != nil {
 		t.Fatal(err)
 	}

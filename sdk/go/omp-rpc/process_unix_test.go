@@ -31,7 +31,7 @@ func TestCloseKillsTheProcessGroup(t *testing.T) {
 	script := `sleep 30 >/dev/null 2>&1 &
 child=$!
 trap "" TERM
-echo '{"type":"ready"}'
+echo '{"type":"ready","capabilities":[]}'
 echo "{\"type\":\"command_output\",\"text\":\"$child\"}"
 while :; do sleep 1; done`
 	cmd := exec.Command("sh", "-c", script)
@@ -63,7 +63,7 @@ while :; do sleep 1; done`
 
 // A server that exits on stdin EOF is torn down without waiting out the grace periods.
 func TestCloseOfACooperativeServerIsQuick(t *testing.T) {
-	cmd := exec.Command("sh", "-c", `echo '{"type":"ready"}'; cat >/dev/null`)
+	cmd := exec.Command("sh", "-c", `echo '{"type":"ready","capabilities":[]}'; cat >/dev/null`)
 	c, err := Start(context.Background(), cmd)
 	if err != nil {
 		t.Fatal(err)

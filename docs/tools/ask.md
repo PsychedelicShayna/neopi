@@ -8,8 +8,7 @@
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/ask.md`
 - Key collaborators:
    - `packages/coding-agent/src/modes/settings.ts` — `ask.timeout` / `ask.notify` defaults
-   - `packages/tui/src/theme/theme.ts` — checkbox and radio glyphs for TUI rendering
-   - `packages/tui/src/tools/ask.ts` — call/result normalization and rendering
+   - `packages/coding-agent/src/ui/tools/ask.tsx` — call/result rendering
 
 ## Inputs
 

@@ -36,6 +36,18 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+/** Inline audio attachment carried in user or tool-result messages. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	mimeType: string;
+	format?: string;
+	sampleRate?: number;
+	durationSeconds?: number;
+	sourcePath?: string;
+}
+
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -60,7 +72,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent;
+export type UserContent = TextContent | ImageContent | AudioContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -91,6 +103,11 @@ export interface Usage {
 	credits?: Record<string, unknown>;
 	speech?: Record<string, unknown>;
 	billedUsd?: number;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
+	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
+	tokensMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -156,6 +173,7 @@ export interface ToolResultMessage {
 	attribution?: Attribution;
 	prunedAt?: number;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 export interface BashExecutionMessage {
@@ -339,15 +357,15 @@ export interface AssistantErrorEvent {
 /** Streaming update for one assistant message, discriminated by `type`. */
 export type AssistantMessageEvent = AssistantStartEvent | AssistantTextStartEvent | AssistantTextDeltaEvent | AssistantTextEndEvent | AssistantThinkingStartEvent | AssistantThinkingDeltaEvent | AssistantThinkingEndEvent | AssistantImageEndEvent | AssistantToolCallStartEvent | AssistantToolCallDeltaEvent | AssistantToolCallEndEvent | AssistantDoneEvent | AssistantErrorEvent;
 
-export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
-export type ThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Thinking selector; `inherit` defers to a higher-level selector. */
-export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** User-configured thinking selector, including automatic selection. */
-export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ConfiguredThinkingLevel = "auto" | "inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 
 /** Per-million-token USD rates. */
 export interface ModelCost {
@@ -756,11 +774,11 @@ export interface ContextUsage {
 	percent: number;
 }
 
-/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. */
+/** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
@@ -821,6 +839,23 @@ export interface UsageLimitWrapUp {
 /** Provider-neutral state of an account past its usage limit, discriminated by `stage`. */
 export type UsageLimitState = UsageLimitLowPriority | UsageLimitWrapUp;
 
+/** `paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status. */
+export type AdvisorStatus = "running" | "paused" | "quota_exhausted" | "error" | "no_model";
+
+/** The model an advisor runs on, by provider and id only; transport fields such as headers are never sent. */
+export interface AdvisorModel {
+	provider: string;
+	id: string;
+}
+
+/** One configured advisor: its name, runtime status, and resolved model. */
+export interface AdvisorInfo {
+	name: string;
+	status: AdvisorStatus;
+	/** The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached. */
+	model?: AdvisorModel;
+}
+
 export interface SessionState {
 	chatMode: ChatModeSetting;
 	chronicler: ChroniclerHealth;
@@ -830,11 +865,17 @@ export interface SessionState {
 	planMode?: PlanModeInfo;
 	model?: ModelInfo;
 	thinkingLevel?: ThinkingLevel;
+	/** The user's thinking selector: `auto` while auto mode picks the effort, else `thinkingLevel`. */
+	configuredThinkingLevel?: ConfiguredThinkingLevel;
+	/** Selectors the active model accepts, as omp's thinking selector lists them: `off`, `auto`, then its efforts. */
+	thinkingLevels?: ConfiguredThinkingLevel[];
 	isStreaming?: boolean;
 	isCompacting?: boolean;
 	steeringMode?: QueueMode;
 	followUpMode?: QueueMode;
 	interruptMode?: InterruptMode;
+	/** Texts that, submitted alone, are omp's continue shortcut: clients send `resume` instead of a prompt. Absent from hosts that predate it, where they are `.` and `c`. */
+	continueShortcuts?: string[];
 	sessionFile?: string;
 	sessionName?: string;
 	approvalMode?: ApprovalMode;
@@ -842,6 +883,16 @@ export interface SessionState {
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;
 	fastModeActive?: boolean;
+	/** Plan mode is on; `/plan on` and `/plan off` switch it. */
+	planModeEnabled?: boolean;
+	/** Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown. */
+	fastModeSupported?: boolean;
+	/** Larger context windows are on (`/extended-context`). */
+	extendedContextEnabled?: boolean;
+	/** Computer use is loaded in this session (`/computer`). */
+	computerActive?: boolean;
+	/** `dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider. */
+	dictationAvailable?: boolean;
 	/** `/slow` applies to the active model. */
 	slowModeSupported?: boolean;
 	/** `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`. */
@@ -852,6 +903,10 @@ export interface SessionState {
 	slowModeScope?: SlowModeScope;
 	/** Usage-limit stage of the active model's account; absent outside wrap-up and low priority. */
 	usageLimit?: UsageLimitState;
+	/** The advisor setting is on for this session, even when no advisor model resolved. */
+	advisorEnabled?: boolean;
+	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. */
+	advisors?: AdvisorInfo[];
 	tokensPerSecond?: number | null;
 	messageCount?: number;
 	queuedMessageCount?: number;
@@ -875,6 +930,16 @@ export interface SessionState {
 	goal?: GoalModeState | null;
 }
 
+export interface PublishedShellJob {
+	id: string;
+	token: number;
+	label: string;
+	observeOnly: boolean;
+	streams: boolean;
+	pid?: number;
+	deadlineAt?: number;
+}
+
 export interface BashResult {
 	output: string;
 	cancelled: boolean;
@@ -883,8 +948,12 @@ export interface BashResult {
 	totalBytes: number;
 	outputLines: number;
 	outputBytes: number;
+	/** Jobs the command left running, independent of its own exit code. */
+	backgroundJobs?: PublishedShellJob[];
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
+	outputIncomplete?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */
@@ -902,6 +971,12 @@ export interface BashResult {
 	artifactError?: Record<string, unknown>;
 	minimized?: Record<string, unknown>;
 	workingDir?: string;
+	/** The command ended in another directory than it started in; the next command starts in its own cwd. */
+	movedCwd?: boolean;
+	/** The command ended with `set -e` on; the next command starts with it off. */
+	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -934,6 +1009,42 @@ export interface CompactionResult {
 	details?: unknown;
 	preserveData?: Record<string, unknown>;
 	providerReplayThroughEntryId?: string;
+}
+
+/** A role a model holds, as picker rows chip it. */
+export interface ModelPickerRole {
+	role: string;
+	/** The role's display tag. */
+	label: string;
+	/** Auto-selected: the role has no configured model. */
+	auto?: boolean;
+}
+
+/** One row of omp's session model picker. */
+export interface ModelPickerRow {
+	provider: string;
+	id: string;
+	name: string;
+	/** The quick role this row applies (`@` search); pass it to `set_model`. */
+	role?: string;
+	/** Visible roles the model holds, built-in order first. */
+	roles?: ModelPickerRole[];
+	/** Steps of the model's thinking slider, low to high: `auto`, `off`, then its efforts. Absent when it has no effort to pick. */
+	thinking?: ConfiguredThinkingLevel[];
+	/** Model rows: the session's level as this model would run it (the untouched slider). Quick-role rows: the role's explicit level, which `set_model` should carry. */
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The session's context exceeds the model's window. */
+	overContext?: boolean;
+	/** The session runs this row: its model, or under `@` its active quick role. */
+	current?: boolean;
+}
+
+export interface ModelPickerResult {
+	rows: ModelPickerRow[];
+	/** Leading rows that are recently used or role-held (the picker's Recent block); 0 when there is no such split. */
+	recent: number;
+	/** Matching rows before `limit`. */
+	total: number;
 }
 
 export interface ModelCycleResult {
@@ -973,7 +1084,9 @@ export interface PromoteQueuedMessageResult {
 /** Queued user content withdrawn from the queue, as the editor would restore it. */
 export interface RestoredQueuedMessage {
 	text: string;
+	richText?: unknown;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -1011,6 +1124,13 @@ export interface SessionCredits {
 	acuCost: number;
 }
 
+export interface SessionAiu {
+	/** Reported charge in nano-AIU (1e9 = 1 AI credit). */
+	nano: number;
+	/** Calls whose billing frame never arrived; positive makes `nano` a lower bound. */
+	unknownCalls: number;
+}
+
 export interface SessionStats {
 	sessionId: string;
 	userMessages: number;
@@ -1023,6 +1143,10 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Calls whose provider reported no token counts: `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
+	/** Server-reported AI credits of the session and its subagent tree. */
+	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
@@ -1349,6 +1473,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {
@@ -1363,7 +1501,7 @@ export interface PromptAck {
 
 export type AutoCompactionReason = "threshold" | "overflow" | "idle" | "incomplete";
 
-export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+export type AutoCompactionAction = "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 
 export type CacheWarmingPhase = "streaming" | "idle";
 
@@ -1804,6 +1942,18 @@ export interface AdvisorYieldedEvent {
 	type: "advisor_yielded";
 }
 
+/** The primary loop is parked at a turn boundary until its advisors catch up on review. */
+export interface AdvisorCatchupStartEvent {
+	type: "advisor_catchup_start";
+	/** Named advisors being waited on; the default advisor is not listed. */
+	advisors: string[];
+}
+
+/** The wait announced by the matching `advisor_catchup_start` ended. */
+export interface AdvisorCatchupEndEvent {
+	type: "advisor_catchup_end";
+}
+
 /** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
@@ -1855,12 +2005,12 @@ export interface QueueUpdateEvent {
 	type: "queue_update";
 	steering: string[];
 	followUp: string[];
-	/** Leading `steering` entries are live steering already sent into the streaming response; `remove_queued_message` cannot reach them. */
+	/** Leading `steering` entries the agent already took (live steering inside the streaming response, or steering on its way into the next request); `remove_queued_message` cannot reach them. */
 	liveSteered?: number;
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = JournalStateEvent | JournalEntryEvent | MessagePersistedEvent | AdvisorMessageEvent | RunOwnersJoinedEvent | RunOwnersSkippedEvent | ChatModeChangedEvent | ApprovalModeChangedEvent | MixtureHopEndEvent | MixtureDecisionEvent | MixtureLimitEvent | MixtureCheckpointEvent | MixtureRunEndEvent | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelsConfigurationChangedEvent | ThemesConfigurationChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = JournalStateEvent | JournalEntryEvent | MessagePersistedEvent | AdvisorMessageEvent | RunOwnersJoinedEvent | RunOwnersSkippedEvent | ChatModeChangedEvent | ApprovalModeChangedEvent | MixtureHopEndEvent | MixtureDecisionEvent | MixtureLimitEvent | MixtureCheckpointEvent | MixtureRunEndEvent | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ModelsConfigurationChangedEvent | ThemesConfigurationChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -2057,6 +2207,8 @@ export interface BtwDeltaEvent {
 export interface BtwRecordEvent {
 	type: "btw_record";
 	record: BtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
+	inject?: string;
 }
 
 /** Output of a builtin slash command. */
@@ -2125,6 +2277,14 @@ export interface SelectUiRequest {
 	checkedIndices?: number[];
 	/** Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set. */
 	markableCount?: number;
+	/** The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise. */
+	approval?: boolean;
+	/** On a tool approval: the id of the tool call it gates. */
+	toolCallId?: string;
+	/** On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call. */
+	parentToolCallId?: string;
+	/** Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise. */
+	planFilePath?: string;
 	timeout?: number;
 }
 
@@ -2169,7 +2329,7 @@ export interface AskUiRequest {
 
 export interface FormSpan {
 	text: string;
-	style?: "code" | "strong" | "em";
+	style?: "code" | "strong" | "em" | "mark";
 }
 
 export interface FormChoiceOption {
@@ -2242,6 +2402,12 @@ export interface FormSvgBlock {
 	kind: "svg";
 	markup: string;
 	alt: string;
+	last: boolean;
+}
+
+export interface FormMermaidBlock {
+	kind: "mermaid";
+	source: string;
 }
 
 export interface FormFieldBlock {
@@ -2250,7 +2416,7 @@ export interface FormFieldBlock {
 	optionsEnd?: number;
 }
 
-export type FormBlock = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormFieldBlock;
+export type FormBlock = FormTextBlock | FormListBlock | FormPreBlock | FormTableBlock | FormImageBlock | FormSvgBlock | FormMermaidBlock | FormFieldBlock;
 
 export interface FormSection {
 	title: FormSpan[];
@@ -2258,18 +2424,12 @@ export interface FormSection {
 	fieldset: boolean;
 }
 
-export interface FormHiddenInput {
-	name: string;
-	value: string;
-}
-
-/** One parsed extension `ui.formDialog` call; sent only after `set_form_dialog` enables it. */
+/** The HTML `<form>` of one `ui.formDialog` call. */
 export interface FormUiRequest {
 	type: "extension_ui_request";
 	id: string;
 	method: "form";
-	sections: FormSection[];
-	hidden: FormHiddenInput[];
+	html: string;
 	timeout?: number;
 	acceptImages?: boolean;
 }
@@ -2360,7 +2520,7 @@ export interface ConfirmUiResponse {
 	confirmed: boolean;
 }
 
-/** Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers). */
+/** Dismisses a dialog; `timedOut` reports the host's own deadline (an `ask` dialog then takes its recommended answers, a `form` its defaults). */
 export interface CancelUiResponse {
 	type: "extension_ui_response";
 	id: string;
@@ -2375,8 +2535,6 @@ export interface AnswersUiResponse {
 	answers: AskAnswer[];
 }
 
-export type FormValue = string | number | string[];
-
 export interface FormNoteImage {
 	type: "image";
 	data: string;
@@ -2387,8 +2545,9 @@ export interface FormOptionNote {
 	name: string;
 	question: string;
 	option: string;
-	value: string;
 	text: string;
+	value?: string | boolean;
+	unchosen?: boolean;
 	images?: FormNoteImage[];
 }
 
@@ -2396,9 +2555,8 @@ export interface FormOptionNote {
 export interface FormUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	data: Record<string, FormValue>;
-	notes?: FormOptionNote[];
-	timedOut?: boolean;
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
+	data: Record<string, unknown>;
 }
 
 /** Host reply to an extension UI request; variants share `type` and differ by their payload key. */
@@ -2424,6 +2582,7 @@ export interface HostToolResultPayload {
 	details?: unknown;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 	providerMetadata?: Record<string, unknown>;
 }
 
@@ -2572,12 +2731,22 @@ export interface AbortAndPromptResult {
 	userEntryId: string;
 }
 
+export interface AbortAndDeliverQueueResult {
+	aborted: boolean;
+}
+
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
+}
+
+export interface ClearContextResult {
+	droppedCount: number;
 }
 
 export interface OpenSessionParams {
-	sessionDir: string;
+	sessionDir?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -2934,23 +3103,25 @@ export interface SetSubagentModelResult {
 }
 
 export interface LiveStartParams {
+	engine?: "live" | "neolive";
 	voice?: string;
 	instructions?: string;
 }
 
 export interface LiveStartResult {
-	voice: string;
+	voice?: string;
 }
 
 export interface LiveConnectParams {
 	sdpOffer: string;
+	engine?: "live" | "neolive";
 	voice?: string;
 	instructions?: string;
 }
 
 export interface LiveConnectResult {
-	voice: string;
 	sdpAnswer: string;
+	voice?: string;
 }
 
 export interface LiveMuteParams {
@@ -2958,6 +3129,32 @@ export interface LiveMuteParams {
 }
 
 export interface LiveMuteResult {
+	muted: boolean;
+}
+
+export interface NeoliveStartParams {
+	voice?: string;
+}
+
+export interface NeoliveStartResult {
+	voice?: string;
+}
+
+export interface NeoliveConnectParams {
+	sdpOffer: string;
+	voice?: string;
+}
+
+export interface NeoliveConnectResult {
+	sdpAnswer: string;
+	voice?: string;
+}
+
+export interface NeoliveMuteParams {
+	muted?: boolean;
+}
+
+export interface NeoliveMuteResult {
 	muted: boolean;
 }
 
@@ -2972,14 +3169,26 @@ export interface DictationStopResult {
 export interface SetModelParams {
 	provider: string;
 	modelId: string;
+	/** Thinking level to run the model at, clamped to it; omitted re-applies the session's level. */
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Model role the switch records (a quick-role pick passes its role); default `default`. Nothing is persisted. */
+	role?: string;
 }
 
 export interface GetAvailableModelsResult {
 	models: ModelInfo[];
 }
 
+export interface GetModelPickerParams {
+	/** Search text; blank browses every model, `provider/` limits matches to a provider. */
+	query?: string;
+	/** Most rows to return; default 100. */
+	limit?: number;
+}
+
 export interface SetThinkingLevelParams {
-	level: ThinkingLevel;
+	/** `auto` lets omp pick the effort per turn. */
+	level: ConfiguredThinkingLevel;
 }
 
 export interface GetAvailableThinkingLevelsResult {
@@ -3041,7 +3250,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -3073,6 +3283,7 @@ export interface SetSessionNameParams {
 
 export interface HandoffParams {
 	customInstructions?: string;
+	local?: boolean;
 }
 
 export interface GetMessagesResult {
@@ -3118,6 +3329,7 @@ export interface LogoutParams {
 
 export interface LogoutResult {
 	remainingSource?: string;
+	signOutError?: string;
 }
 
 export interface PredictWordParams {
@@ -3139,6 +3351,8 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. Defaults to the `btw.inject` setting. */
+	inject?: boolean;
 }
 
 export interface BtwResult {
@@ -3168,7 +3382,10 @@ export interface RpcWireCommands {
 	abort: { params: undefined; result: undefined };
 	abort_and_prompt: { params: AbortAndPromptParams; result: AbortAndPromptResult };
 	abort_and_restore_queue: { params: undefined; result: AbortAndRestoreQueueResult };
+	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
+	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
+	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: GetStateParams; result: SessionState };
 	create_mixture: { params: CreateMixtureParams; result: CreateMixtureResult };
@@ -3228,11 +3445,16 @@ export interface RpcWireCommands {
 	live_connect: { params: LiveConnectParams; result: LiveConnectResult };
 	live_stop: { params: undefined; result: undefined };
 	live_mute: { params: LiveMuteParams; result: LiveMuteResult };
+	neolive_start: { params: NeoliveStartParams; result: NeoliveStartResult };
+	neolive_connect: { params: NeoliveConnectParams; result: NeoliveConnectResult };
+	neolive_stop: { params: undefined; result: undefined };
+	neolive_mute: { params: NeoliveMuteParams; result: NeoliveMuteResult };
 	dictation_start: { params: DictationStartParams; result: undefined };
 	dictation_stop: { params: undefined; result: DictationStopResult };
 	set_model: { params: SetModelParams; result: ModelInfo };
 	cycle_model: { params: undefined; result: ModelCycleResult | null };
 	get_available_models: { params: undefined; result: GetAvailableModelsResult };
+	get_model_picker: { params: GetModelPickerParams; result: ModelPickerResult };
 	set_thinking_level: { params: SetThinkingLevelParams; result: undefined };
 	cycle_thinking_level: { params: undefined; result: ThinkingLevelCycleResult | null };
 	get_available_thinking_levels: { params: undefined; result: GetAvailableThinkingLevelsResult };

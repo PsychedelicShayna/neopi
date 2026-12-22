@@ -6,7 +6,7 @@ import * as net from "node:net";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import type { TranscriptLiveState } from "@oh-my-pi/pi-tui/chat/chat-transcript-builder";
+import type { TranscriptLiveState } from "../../src/session/transcript/live-state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";

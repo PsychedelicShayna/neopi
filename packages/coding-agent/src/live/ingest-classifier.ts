@@ -9,7 +9,7 @@ import {
 	type Model,
 	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { concreteThinkingLevel, shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { EffortPolicyError, type EffortOrigin, type EffortSelection } from "../config/effort-policy";
 import type { Settings } from "../config/settings";

@@ -10,7 +10,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { InteractiveMode } from "../src/modes/interactive-mode";
+import { getProjectDir, setProjectDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	createMoaFixture,
 	createMoaSession,
@@ -355,6 +356,51 @@ describe("workspace-scoped rosters on a shared registry", () => {
 		expect(await run(first, "draft-then-edit")).toEqual({ calls: ["writer", "writer"], error: undefined });
 		expect(await run(moved, "draft-then-edit")).toEqual({ calls: ["compact", "compact"], error: undefined });
 	});
+	function interactiveWorkspace(session: AgentSession) {
+		const original = getProjectDir();
+		setProjectDir(session.sessionManager.getCwd());
+		const errors: string[] = [];
+		const host = {
+			session,
+			sessionManager: session.sessionManager,
+			statusLine: { invalidateVcs: vi.fn() },
+			showError: (message: string) => errors.push(message),
+		} as unknown as InteractiveMode;
+		return {
+			errors,
+			apply: (cwd: string) => InteractiveMode.prototype.applyCwdChange.call(host, cwd, { onWarning: vi.fn() }),
+			[Symbol.dispose]() {
+				setProjectDir(original);
+			},
+		};
+	}
+	it("runs the source mixture after a rejected interactive move and the destination mixture after retry", async () => {
+		const sourceDir = await workspace(
+			"interactive-source",
+			DRAFT_THEN_EDIT_TOML.replace("Tighten the draft.", "SOURCE."),
+		);
+		const targetDir = await workspace(
+			"interactive-target",
+			DRAFT_THEN_EDIT_TOML.replace("Tighten the draft.", "DESTINATION."),
+		);
+		const session = await sessionIn(sourceDir);
+		using host = interactiveWorkspace(session);
+		const editorPrompt = async () => {
+			expect(await run(session, "draft-then-edit")).toEqual({ calls: ["writer", "editor"], error: undefined });
+			return (members.callsTo("editor").at(-1)?.context.systemPrompt ?? []).join("\n");
+		};
+		expect(await editorPrompt()).toContain("SOURCE.");
+		session.sessionManager.setCwdWithoutRelocation(targetDir);
+		failNextRegistration(new Error("destination registration failed after mutation"));
+		expect(await host.apply(targetDir)).toBe(false);
+		expect(host.errors[0]).toContain("destination registration failed after mutation");
+		expect(session.sessionManager.getCwd()).toBe(sourceDir);
+		expect(getProjectDir()).toBe(sourceDir);
+		expect(await editorPrompt()).toContain("SOURCE.");
+		session.sessionManager.setCwdWithoutRelocation(targetDir);
+		expect(await host.apply(targetDir)).toBe(true);
+		expect(await editorPrompt()).toContain("DESTINATION.");
+	});
 	it("preserves a source mixture run when a cross-project resume fails after cwd adoption", async () => {
 		const sourceDir = await workspace("resume-rollback-source", DRAFT_THEN_EDIT_TOML);
 		const targetDir = await workspace("resume-rollback-target", DRAFT_THEN_EDIT_TOML);
@@ -382,8 +428,9 @@ describe("workspace-scoped rosters on a shared registry", () => {
 		if (!targetPath) throw new Error("Missing target session file");
 		const failure = new Error("target model loading failed");
 		let failTarget = true;
+		using interactive = interactiveWorkspace(source);
 		const onCwdChange = async (cwd: string) => {
-			await source.rebindMixturesForCwd(cwd, true);
+			if (!(await interactive.apply(cwd))) return false;
 			if (cwd === targetDir && failTarget) {
 				// Session restoration now looks up saved selectors directly instead of listing available models.
 				vi.spyOn(fixture.registry, "find").mockImplementationOnce(() => {

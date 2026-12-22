@@ -7,7 +7,7 @@ import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { StreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { captureFetch, type CapturedRequest, completionsChunks, responsesChunks } from "./helpers/factory-droid";
+import { captureFetch, type CapturedRequest, completionsChunks, responsesChunks } from "./helpers/sse-capture";
 
 const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
 const options: StreamOptions = {
@@ -66,13 +66,16 @@ describe.each([true, false])("endpoint sampling capability filtering, simple=%s"
 
 	it("preserves supported proxy parameters", async () => {
 		const body = await payload(modelSpec("custom-proxy"), simple);
-		expect(body.top_k).toBe(40);
+		expect(body).not.toHaveProperty("top_k");
 		expect(body.min_p).toBe(0.05);
 		expect(body.repetition_penalty).toBe(1.1);
 	});
 
 	it("lets an explicit capability override enable endpoint extensions", async () => {
-		const body = await payload({ ...modelSpec("openai"), compat: { unsupportedSamplingParams: [] } }, simple);
+		const body = await payload(
+			{ ...modelSpec("openai"), compat: { samplingParameters: ["top_k", "min_p", "repetition_penalty"] } },
+			simple,
+		);
 		expect(body.top_k).toBe(40);
 		expect(body.min_p).toBe(0.05);
 		expect(body.repetition_penalty).toBe(1.1);

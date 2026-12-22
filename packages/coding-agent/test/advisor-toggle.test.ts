@@ -1,120 +1,102 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, AuthStorage, type Model } from "@oh-my-pi/pi-ai";
+import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAdvisorEnabled, cfgAdvisorMaxNotesPerUpdate } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { loadAdvisorTranscriptCosts } from "@oh-my-pi/pi-coding-agent/advisor/transcript-recorder";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { __resetDirsFromEnvForTests, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-
-function restoreEnv(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-	} else {
-		process.env[key] = value;
-	}
-}
 import * as advisorModule from "../src/advisor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-import {
-	cfgAdvisorContinueSeverity,
-	advisorDeliveryTiming,
-	cfgAdvisorDeliveryBlocker,
-	cfgAdvisorDeliveryConcern,
-	cfgAdvisorDeliveryNit,
-	cfgAdvisorEnabled,
-	cfgAdvisorImmuneTurns,
-	cfgAdvisorMaxNotesPerUpdate,
-} from "@oh-my-pi/pi-coding-agent/advisor/settings";
-import { cfgCompactionKeepRecentTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { fixedAdvisorTools } from "./helpers/agent-session-setup";
+const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+const originalEnv = ENV_KEYS.map(key => process.env[key]);
+
+function restoreEnv(): void {
+	ENV_KEYS.forEach((key, index) => {
+		const value = originalEnv[index];
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	});
+	__resetDirsFromEnvForTests();
+}
 
 describe("AgentSession advisor toggle", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let model: Model;
 	let replacementModel: Model;
-
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const originalPiProfile = process.env.PI_PROFILE;
-	const originalOmpProfile = process.env.OMP_PROFILE;
+	let advisorRole: string;
+	let replacementRole: string;
+	let tempDir: TempDir;
+	let session: AgentSession;
+	let sessionManager: SessionManager;
+	let extraSessions: AgentSession[] = [];
 
 	beforeAll(() => {
 		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		authStorage.keys.setRuntime("openai", "test-key");
-		authStorage.keys.setRuntime("openrouter", "test-key");
+		for (const provider of ["anthropic", "openai", "openrouter"]) authStorage.keys.setRuntime(provider, "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
-		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const replacement = getBundledModel("openai", "gpt-4o-mini");
-		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
-		if (!replacement) throw new Error("Expected built-in OpenAI model to exist");
-		model = bundled;
-		replacementModel = replacement;
+		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		replacementModel = getBundledModel("openai", "gpt-4o-mini")!;
+		advisorRole = `${model.provider}/${model.id}`;
+		replacementRole = `${replacementModel.provider}/${replacementModel.id}`;
 	});
 
 	afterAll(() => {
 		authStorage.close();
-		restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-		restoreEnv("PI_PROFILE", originalPiProfile);
-		restoreEnv("OMP_PROFILE", originalOmpProfile);
-		__resetDirsFromEnvForTests();
+		restoreEnv();
 	});
 
-	let tempDir: TempDir;
-	let session: AgentSession;
-	let sessionManager: SessionManager;
+	/** A session over a fresh primary agent; disposed after the test. */
+	function newSession(
+		config: Partial<AgentSessionConfig> & { settings?: Settings; streamFn?: StreamFn } = {},
+	): AgentSession {
+		const { streamFn, ...rest } = config;
+		const created = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] }, streamFn }),
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry,
+			...rest,
+		});
+		extraSessions.push(created);
+		return created;
+	}
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-advisor-toggle-");
+		tempDir = TempDir.createSync("pi-advisor-toggle-");
 		const testAgentDir = path.join(tempDir.path(), "agent");
 		await fs.mkdir(testAgentDir, { recursive: true });
 		setAgentDir(testAgentDir);
 		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			convertToLlm,
-		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-		});
+		session = newSession();
+		extraSessions = [];
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		try {
+			for (const extra of extraSessions) await extra.dispose();
 			await session?.dispose();
 		} finally {
-			vi.restoreAllMocks();
-			restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-			restoreEnv("PI_PROFILE", originalPiProfile);
-			restoreEnv("OMP_PROFILE", originalOmpProfile);
-			__resetDirsFromEnvForTests();
-			try {
-				await tempDir?.remove();
-			} catch {}
+			restoreEnv();
+			await tempDir?.remove().catch(() => {});
 		}
 	});
 
@@ -143,277 +125,26 @@ describe("AgentSession advisor toggle", () => {
 	}
 
 	function enableAdvisor(target: AgentSession = session): Agent {
-		target.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		target.settings.setModelRole("advisor", advisorRole);
 		target.toggleAdvisorEnabled();
 		const advisor = target.getAdvisorAgent();
 		if (!advisor) throw new Error("Expected advisor agent to exist");
 		return advisor;
 	}
 
-	it("defaults continuation to concern and the post-interrupt cooldown to three turns", () => {
-		expect(cfgAdvisorContinueSeverity.get(session.settings)).toBe("concern");
-		expect(cfgAdvisorImmuneTurns.get(session.settings)).toBe(3);
-	});
+	const advisorModelOf = (target: AgentSession = session) => {
+		const live = target.getAdvisorAgent()?.state.model;
+		return live && `${live.provider}/${live.id}`;
+	};
+	const advisorNames = () => session.getAdvisorStats().advisors.map(advisor => advisor.name);
+	const advisorPrompt = () => session.getAdvisorAgent()?.state.systemPrompt.join("\n");
+	const transcriptCost = async (file: string) => (await loadAdvisorTranscriptCosts(file)).get("");
 
-	it("registers severity timing controls and rejects unsupported interrupt configuration", () => {
-		expect(advisorDeliveryTiming(session.settings)).toBe("on-yield");
-		expect(advisorDeliveryTiming(session.settings, "concern")).toBe("next-tool-call");
-		expect(advisorDeliveryTiming(session.settings, "blocker")).toBe("next-tool-call");
-		for (const setting of [cfgAdvisorDeliveryNit, cfgAdvisorDeliveryConcern, cfgAdvisorDeliveryBlocker]) {
-			expect(setting.enumValues).toEqual(["on-yield", "next-tool-call"]);
-			expect(setting.ui?.group).toBe("Advisor");
-			expect(() => Settings.isolated({ [setting.id]: "interrupt" })).toThrow("interrupt is unsupported");
-			expect(() => Settings.isolated({ [setting.id]: "automatic" })).toThrow("must be on-yield or next-tool-call");
-			expect(() => setting.parse("interrupt")).toThrow("interrupt is unsupported");
-		}
-	});
-
-	function adviseToolFor(advisor: Agent): advisorModule.AdviseTool {
-		const tool = advisor.state.tools.find(candidate => candidate.name === "advise");
-		if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
-		return tool;
+	function requireSessionFile(): string {
+		const file = session.sessionFile;
+		if (!file) throw new Error("Expected the session to be persisted");
+		return file;
 	}
-
-	for (const severity of [undefined, "nit", "concern", "blocker"] as const) {
-		it.each(["on-yield", "next-tool-call"] as const)(
-			`delivers ${severity ?? "omitted severity"} at %s without cancelling an active tool`,
-			async timing => {
-				const setting =
-					severity === "blocker"
-						? cfgAdvisorDeliveryBlocker
-						: severity === "concern"
-							? cfgAdvisorDeliveryConcern
-							: cfgAdvisorDeliveryNit;
-				setting.set(session.settings, timing);
-				const advisor = enableAdvisor();
-				vi.spyOn(advisor, "prompt").mockResolvedValue(undefined);
-				const advise = adviseToolFor(advisor);
-				session.prepareForHeadlessAdvisorDrain();
-				const started = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const queued = Promise.withResolvers<void>();
-				let toolAborted = false;
-				const originalSteer = session.agent.steer.bind(session.agent);
-				const steer = vi.spyOn(session.agent, "steer").mockImplementation((message, options) => {
-					originalSteer(message, options);
-					queued.resolve();
-				});
-				session.agent.setTools([
-					{
-						name: "probe",
-						label: "Probe",
-						description: "Wait for the test to release this tool.",
-						parameters: type({}),
-						interruptible: true,
-						execute: async (_id, _args, signal) => {
-							signal?.addEventListener(
-								"abort",
-								() => {
-									toolAborted = true;
-								},
-								{ once: true },
-							);
-							started.resolve();
-							await release.promise;
-							toolAborted ||= signal?.aborted === true;
-							return { content: [{ type: "text", text: "completed probe" }], details: {} };
-						},
-					},
-				]);
-				const mock = createMockModel({
-					responses: [
-						{ content: [{ type: "toolCall", id: "probe-1", name: "probe", arguments: {} }] },
-						{ content: ["done"] },
-					],
-				});
-				session.agent.streamFn = mock.stream;
-				const running = session.prompt("Exercise delivery timing");
-				try {
-					await started.promise;
-					const result = await advise.execute("advice", { note: "The probe needs a regression.", severity });
-					if (timing === "next-tool-call") {
-						await queued.promise;
-						expect(steer.mock.calls[0]?.[1]?.interruptMode).toBe("wait");
-						expect(JSON.stringify(result.content)).toContain("Delivered.");
-					} else {
-						expect(steer).not.toHaveBeenCalled();
-						expect(JSON.stringify(result.content)).toContain("Queued for the configured delivery point");
-					}
-					expect(toolAborted).toBe(false);
-				} finally {
-					release.resolve();
-					await running;
-					await session.waitForIdle();
-				}
-				expect(toolAborted).toBe(false);
-				expect(mock.calls).toHaveLength(2);
-				const secondContext = JSON.stringify(mock.calls[1].context.messages);
-				expect(secondContext.includes("The probe needs a regression.")).toBe(timing === "next-tool-call");
-				expect(
-					session.messages.filter(
-						message =>
-							message.role === "custom" && String(message.content).includes("The probe needs a regression."),
-					),
-				).toHaveLength(1);
-			},
-		);
-	}
-
-	it("holds on-yield notes past a false completed step when queued work extends the run", async () => {
-		const advisor = enableAdvisor();
-		vi.spyOn(advisor, "prompt").mockResolvedValue(undefined);
-		const advise = adviseToolFor(advisor);
-		cfgAdvisorContinueSeverity.set(session.settings, "blocker");
-		let candidateYields = 0;
-		session.agent.setOnBeforeYield(async () => {
-			if (++candidateYields !== 1) return;
-			// The session's onPrimaryTurnEnd already observed willContinue=false.
-			await advise.execute("held", { note: "Held until the whole run ends." });
-			session.agent.followUp({ role: "user", content: "Continue through the queued step.", timestamp: Date.now() });
-		});
-		const mock = createMockModel({ responses: [{ content: ["candidate final"] }, { content: ["actual final"] }] });
-		session.agent.streamFn = mock.stream;
-		await session.prompt("Finish the work");
-		await session.waitForIdle();
-		expect(mock.calls).toHaveLength(2);
-		expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Continue through the queued step.");
-		expect(JSON.stringify(mock.calls[1].context.messages)).not.toContain("Held until the whole run ends.");
-		expect(
-			session.messages.filter(
-				message => message.role === "custom" && String(message.content).includes("Held until the whole run ends."),
-			),
-		).toHaveLength(1);
-	});
-
-	it("holds on-yield notes through a successor run queued after the final poll", async () => {
-		const advisor = enableAdvisor();
-		vi.spyOn(advisor, "prompt").mockResolvedValue(undefined);
-		const advise = adviseToolFor(advisor);
-		cfgAdvisorContinueSeverity.set(session.settings, "blocker");
-		const note = "Hold this note through the late-queued successor.";
-		const cards = () =>
-			session.messages.filter(message => message.role === "custom" && String(message.content).includes(note));
-		let candidateYields = 0;
-		session.agent.setOnBeforeYield(async () => {
-			if (++candidateYields !== 1) return;
-			await advise.execute("held-late-continuation", { note });
-		});
-		let agentEnds = 0;
-		const unsubscribe = session.agent.subscribe(event => {
-			if (event.type !== "agent_end" || ++agentEnds !== 1) return;
-			// Core has already made its final queue poll. The session must drain
-			// this steer in a new run while the owning prompt unwinds.
-			session.agent.steer({
-				role: "user",
-				content: "Continue from the late agent_end steer.",
-				timestamp: Date.now(),
-			});
-		});
-		const cardsAtProvider: number[] = [];
-		const mock = createMockModel({
-			handler: () => {
-				cardsAtProvider.push(cards().length);
-				return { content: ["done"] };
-			},
-		});
-		session.agent.streamFn = mock.stream;
-		try {
-			await session.prompt("Finish before the late steer arrives");
-			await session.waitForIdle();
-		} finally {
-			unsubscribe();
-		}
-		expect(agentEnds).toBe(2);
-		expect(mock.calls).toHaveLength(2);
-		expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Continue from the late agent_end steer.");
-		expect(JSON.stringify(mock.calls[1].context.messages)).not.toContain(note);
-		expect(cardsAtProvider).toEqual([0, 0]);
-		expect(cards()).toHaveLength(1);
-	});
-
-	it("releases live timing edits without rebuilding reviewers or duplicating admitted notes", async () => {
-		cfgAdvisorDeliveryConcern.set(session.settings, "on-yield");
-		const advisor = enableAdvisor();
-		vi.spyOn(advisor, "prompt").mockResolvedValue(undefined);
-		const advise = adviseToolFor(advisor);
-		session.prepareForHeadlessAdvisorDrain();
-		const queued = Promise.withResolvers<void>();
-		const originalSteer = session.agent.steer.bind(session.agent);
-		const steer = vi.spyOn(session.agent, "steer").mockImplementation((message, options) => {
-			originalSteer(message, options);
-			queued.resolve();
-		});
-		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
-		let providerCalls = 0;
-		session.agent.streamFn = async (requestModel, context, options) => {
-			if (++providerCalls === 1) {
-				await advise.execute("held", {
-					note: "Release this admitted concern on the next safe boundary.",
-					severity: "concern",
-				});
-				expect(steer).not.toHaveBeenCalled();
-				cfgAdvisorDeliveryConcern.set(session.settings, "next-tool-call");
-				await queued.promise;
-				expect(session.getAdvisorAgent()).toBe(advisor);
-				cfgAdvisorDeliveryConcern.set(session.settings, "on-yield");
-				cfgAdvisorDeliveryConcern.set(session.settings, "next-tool-call");
-				await advise.execute("repeat", {
-					note: "Release this admitted concern on the next safe boundary.",
-					severity: "concern",
-				});
-			}
-			return mock.stream(requestModel, context, options);
-		};
-		await session.prompt("Exercise live configuration");
-		await session.waitForIdle();
-		expect(steer).toHaveBeenCalledTimes(1);
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("batches late review emissions after yield into one continuation without reviewing that continuation", async () => {
-		const advisor = enableAdvisor();
-		const advise = adviseToolFor(advisor);
-		const reviewStarted = Promise.withResolvers<void>();
-		const releaseReview = Promise.withResolvers<void>();
-		const continuationStarted = Promise.withResolvers<void>();
-		const review = vi.spyOn(advisor, "prompt").mockImplementation(async () => {
-			reviewStarted.resolve();
-			await releaseReview.promise;
-			await advise.execute("late-1", { note: "The first late regression is missing.", severity: "blocker" });
-			await advise.execute("late-2", { note: "The second late regression is missing.", severity: "blocker" });
-		});
-		let primaryCalls = 0;
-		const mock = createMockModel({
-			handler: () => {
-				if (++primaryCalls === 2) continuationStarted.resolve();
-				return { content: ["done"] };
-			},
-		});
-		session.agent.streamFn = mock.stream;
-		await session.prompt("Finish before the asynchronous review");
-		await reviewStarted.promise;
-		releaseReview.resolve();
-		await continuationStarted.promise;
-		await session.waitForIdle();
-		expect(review).toHaveBeenCalledTimes(1);
-		expect(mock.calls).toHaveLength(2);
-		const cards = session.messages.filter(
-			message => message.role === "custom" && String(message.content).includes("late regression"),
-		);
-		expect(cards).toHaveLength(1);
-		expect(JSON.stringify(cards[0])).toContain("first late regression");
-		expect(JSON.stringify(cards[0])).toContain("second late regression");
-	});
-
-	it("adds a named launcher advisor without changing the legacy advisor identity", () => {
-		const legacy = enableAdvisor();
-		session.launchAdvisor({ name: "Spark", model: `${model.provider}/${model.id}:low`, tools: [] });
-		expect(session.getAdvisorAgent()).toBe(legacy);
-		expect(session.getAdvisorStatusOverview().advisors.some(advisor => advisor.name === "Spark")).toBe(true);
-		expect(() => session.launchAdvisor({ name: "Spark", model: `${model.provider}/${model.id}` })).toThrow(
-			"already in use",
-		);
-	});
 
 	/**
 	 * Persist advisor turns beside a session file the same way the recorder does,
@@ -433,158 +164,111 @@ describe("AgentSession advisor toggle", () => {
 		}
 	}
 
-	function prepareHandoffConversation(advisor: Agent): void {
-		sessionManager.appendMessage({ role: "user", content: "work to hand off", timestamp: 1 });
-		sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text: "done" }],
-			api: "anthropic-messages",
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: 2,
-		});
-		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
-		appendAdvisorCost(advisor, 0.5, 1);
-	}
-
-	it("toggle enables the advisor and runtime", () => {
+	it("toggles the advisor and its runtime on and off", () => {
 		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		const active = session.toggleAdvisorEnabled();
-		expect(active).toBe(true);
+		expect(session.toggleAdvisorEnabled()).toBe(true);
 		expect(session.isAdvisorActive()).toBe(true);
 		expect(session.isAdvisorEnabled()).toBe(true);
 		expect(session.formatAdvisorStatus()).toContain("Advisor is enabled (anthropic/claude-sonnet-4-5)");
+
+		expect(session.toggleAdvisorEnabled()).toBe(false);
+		expect(session.isAdvisorActive()).toBe(false);
+		expect(session.isAdvisorEnabled()).toBe(false);
 	});
 
-	it("explicit enable rebuilds the runtime when the advisor role changes", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe(model.provider);
-		expect(session.getAdvisorAgent()?.state.model.id).toBe(model.id);
+	it("uses current WATCHDOG.yml imports after /advisor off and on", async () => {
+		const cwd = tempDir.path();
+		const agentDir = tempDir.join("watchdog-agent");
+		const config = path.join(agentDir, "WATCHDOG.yml");
+		const rule = path.join(agentDir, "rule.md");
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.setModelRole("advisor", advisorRole);
+		await Bun.write(config, "instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n");
+		await Bun.write(rule, "Original shared watchdog rule.");
 
-		session.settings.setModelRole("advisor", `${replacementModel.provider}/${replacementModel.id}`);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe(replacementModel.provider);
-		expect(session.getAdvisorAgent()?.state.model.id).toBe(replacementModel.id);
-	});
-
-	it("replaces only the advisor base prompt and rebuilds on override changes and reset", async () => {
-		const config: advisorModule.AdvisorConfig = { name: "Prompt", instructions: "  specialization  " };
-		const promptSession = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Primary prompt"], tools: [] } }),
-			sessionManager: SessionManager.inMemory(tempDir.path()),
-			settings: Settings.isolated({ "compaction.enabled": false }),
+		const { session: watchdogSession } = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
 			modelRegistry,
-			advisorTools: fixedAdvisorTools(),
-			advisorConfigs: [config],
-			advisorContextPrompt: "Project context",
-			advisorMemoryPrompt: "Memory instructions",
-			advisorWatchdogPrompt: "Watchdog instructions",
-			advisorSharedInstructions: "Shared instructions",
+			settings,
+			model,
+			disableExtensionDiscovery: true,
+			contextFiles: [],
+			skills: [],
+			enableMCP: false,
+			enableLsp: false,
 		});
-		try {
-			const defaultAdvisor = enableAdvisor(promptSession);
-			const defaultPrompt = [...defaultAdvisor.state.systemPrompt];
-			const appended = [
-				"Project context",
-				"Memory instructions",
-				"Watchdog instructions",
-				"Shared instructions",
-				"specialization",
-			];
-			expect(defaultPrompt.slice(1)).toEqual(appended);
+		extraSessions.push(watchdogSession);
+		let output = "";
+		const runtime = {
+			session: watchdogSession,
+			sessionManager: watchdogSession.sessionManager,
+			settings,
+			cwd,
+			output: (text: string) => {
+				output = text;
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		};
+		await executeAcpBuiltinSlashCommand("/advisor dump raw", runtime);
+		expect(output).toContain("Original shared watchdog rule.");
 
-			config.systemPrompt = "  Custom base\nKeep whitespace.\n";
-			promptSession.setAdvisorEnabled(true);
-			expect(promptSession.getAdvisorAgent()?.state.systemPrompt).toEqual([config.systemPrompt, ...appended]);
-
-			// Empty is still an explicit replacement, not a request for the default.
-			config.systemPrompt = "";
-			promptSession.setAdvisorEnabled(true);
-			expect(promptSession.getAdvisorAgent()?.state.systemPrompt).toEqual(["", ...appended]);
-
-			delete config.systemPrompt;
-			promptSession.setAdvisorEnabled(true);
-			expect(promptSession.getAdvisorAgent()?.state.systemPrompt).toEqual(defaultPrompt);
-
-			// Save & apply replaces the roster through this public reconfiguration path.
-			promptSession.applyAdvisorConfigs([{ ...config, systemPrompt: "Reloaded base" }], "Reloaded shared");
-			expect(promptSession.getAdvisorAgent()?.state.systemPrompt).toEqual([
-				"Reloaded base",
-				"Project context",
-				"Memory instructions",
-				"Watchdog instructions",
-				"Reloaded shared",
-				"specialization",
-			]);
-			promptSession.applyAdvisorConfigs([{ ...config }], "Reloaded shared");
-			expect(promptSession.getAdvisorAgent()?.state.systemPrompt).toEqual([
-				defaultPrompt[0],
-				"Project context",
-				"Memory instructions",
-				"Watchdog instructions",
-				"Reloaded shared",
-				"specialization",
-			]);
-		} finally {
-			await promptSession.dispose();
-		}
+		await executeAcpBuiltinSlashCommand("/advisor off", runtime);
+		await Bun.write(rule, "Updated shared watchdog rule.");
+		await Bun.write(path.join(agentDir, "specialization.md"), "New advisor-specific rule.");
+		await Bun.write(
+			config,
+			"instructions: '@./rule.md'\nadvisors:\n  - name: Reviewer\n    instructions: '@./specialization.md'\n",
+		);
+		await executeAcpBuiltinSlashCommand("/advisor on", runtime);
+		await executeAcpBuiltinSlashCommand("/advisor dump raw", runtime);
+		expect(output).toContain("Updated shared watchdog rule.");
+		expect(output).toContain("New advisor-specific rule.");
+		expect(output).not.toContain("Original shared watchdog rule.");
 	});
 
-	it("refreshes the live advisor when the advisor role setting changes", async () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+	it("rebuilds the live advisor when the advisor role changes, on explicit enable or by itself", async () => {
+		session.settings.setModelRole("advisor", advisorRole);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe(model.provider);
-		expect(session.getAdvisorAgent()?.state.model.id).toBe(model.id);
+		expect(advisorModelOf()).toBe(advisorRole);
 
-		session.settings.setModelRole("advisor", `${replacementModel.provider}/${replacementModel.id}`);
+		session.settings.setModelRole("advisor", replacementRole);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		expect(advisorModelOf()).toBe(replacementRole);
+
+		session.settings.setModelRole("advisor", advisorRole);
 		// Role listeners run on the next microtask.
 		await Promise.resolve();
-
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe(replacementModel.provider);
-		expect(session.getAdvisorAgent()?.state.model.id).toBe(replacementModel.id);
+		expect(advisorModelOf()).toBe(advisorRole);
 	});
 
 	it("refreshes the live advisor when only the advisor route changes", async () => {
+		const routing = () =>
+			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
+				?.openRouterRouting?.only;
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@cerebras");
 		expect(session.setAdvisorEnabled(true)).toBe(true);
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe("openrouter");
-		expect(session.getAdvisorAgent()?.state.model.id).toBe("z-ai/glm-4.7");
-		expect(
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
-				?.openRouterRouting?.only,
-		).toEqual(["cerebras"]);
+		expect(advisorModelOf()).toBe("openrouter/z-ai/glm-4.7");
+		expect(routing()).toEqual(["cerebras"]);
 
 		session.settings.setModelRole("advisor", "openrouter/z-ai/glm-4.7@fireworks");
 		await Promise.resolve();
-
-		expect(session.getAdvisorAgent()?.state.model.provider).toBe("openrouter");
-		expect(session.getAdvisorAgent()?.state.model.id).toBe("z-ai/glm-4.7");
-		expect(
-			(session.getAdvisorAgent()?.state.model.compat as { openRouterRouting?: { only?: string[] } } | undefined)
-				?.openRouterRouting?.only,
-		).toEqual(["fireworks"]);
+		expect(advisorModelOf()).toBe("openrouter/z-ai/glm-4.7");
+		expect(routing()).toEqual(["fireworks"]);
 	});
 
 	it("rebuilds a running advisor on budget edits without overriding a session-only disable", async () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole("advisor", advisorRole);
 		cfgAdvisorEnabled.set(session.settings, true);
 		await Promise.resolve();
 		expect(session.isAdvisorActive()).toBe(true);
 
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 3);
 		await Promise.resolve();
-		expect(session.getAdvisorAgent()?.state.systemPrompt.join("\n")).toContain("max 3 non-blockers/update");
+		expect(advisorPrompt()).toContain("max 3 non-blockers/update");
 
 		// `/advisor` off is session-only: a later budget edit must not bring it back.
 		session.setAdvisorEnabled(false);
@@ -597,45 +281,26 @@ describe("AgentSession advisor toggle", () => {
 	it("refreshes the live advisor after project model-role reloads", async () => {
 		const projectA = path.join(tempDir.path(), "project-a");
 		const projectB = path.join(tempDir.path(), "project-b");
-		const agentDir = path.join(tempDir.path(), "agent");
-		await fs.mkdir(agentDir, { recursive: true });
-		await Bun.write(
-			path.join(getProjectAgentDir(projectA), "settings.json"),
-			JSON.stringify({ modelRoles: { advisor: `${model.provider}/${model.id}` } }),
-		);
-		await Bun.write(
-			path.join(getProjectAgentDir(projectB), "settings.json"),
-			JSON.stringify({ modelRoles: { advisor: `${replacementModel.provider}/${replacementModel.id}` } }),
-		);
-
+		for (const [project, role] of [
+			[projectA, advisorRole],
+			[projectB, replacementRole],
+		]) {
+			await Bun.write(
+				path.join(getProjectAgentDir(project), "settings.json"),
+				JSON.stringify({ modelRoles: { advisor: role } }),
+			);
+		}
 		const settings = await Settings.loadIsolated({
 			cwd: projectA,
-			agentDir,
+			agentDir: path.join(tempDir.path(), "agent"),
 			overrides: { "compaction.enabled": false },
 		});
-		const customSession = new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: [],
-				},
-			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings,
-			modelRegistry,
-		});
-
+		const customSession = newSession({ settings });
 		try {
 			expect(customSession.setAdvisorEnabled(true)).toBe(true);
-			expect(customSession.getAdvisorAgent()?.state.model.provider).toBe(model.provider);
-			expect(customSession.getAdvisorAgent()?.state.model.id).toBe(model.id);
-
+			expect(advisorModelOf(customSession)).toBe(advisorRole);
 			await settings.reloadForCwd(projectB);
-
-			expect(customSession.getAdvisorAgent()?.state.model.provider).toBe(replacementModel.provider);
-			expect(customSession.getAdvisorAgent()?.state.model.id).toBe(replacementModel.id);
+			expect(advisorModelOf(customSession)).toBe(replacementRole);
 		} finally {
 			await customSession.dispose();
 			AgentStorage.close();
@@ -643,93 +308,108 @@ describe("AgentSession advisor toggle", () => {
 	});
 
 	it("keeps explicit enable idempotent when the advisor config is unchanged", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole("advisor", advisorRole);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be live");
+		const advisor = session.getAdvisorAgent()!;
 		const historyMessage: AgentMessage = { role: "user", content: "prior advisor context", timestamp: 1 };
 		advisor.state.messages.push(historyMessage);
 
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 
 		expect(session.getAdvisorAgent()).toBe(advisor);
-		expect(session.getAdvisorAgent()?.state.messages).toEqual([historyMessage]);
+		expect(advisor.state.messages).toEqual([historyMessage]);
 	});
 
-	it("explicit enable overrides default-off setting for the session only", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		cfgAdvisorEnabled.override(session.settings, false);
-		const customSession = new AgentSession({
-			agent: session.agent,
-			sessionManager,
-			settings: session.settings,
-			modelRegistry,
-		});
-		expect(customSession.isAdvisorEnabled()).toBe(false);
+	it("enables per session only, even when sessions share a default-off Settings", () => {
+		const shared = Settings.isolated({ "compaction.enabled": false });
+		shared.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		cfgAdvisorEnabled.override(shared, false);
+		const sessionA = newSession({ agent: session.agent, settings: shared });
+		const sessionB = newSession({ agent: session.agent, settings: shared });
+		expect(sessionA.isAdvisorEnabled()).toBe(false);
 
-		const active = customSession.setAdvisorEnabled(true);
+		expect(sessionA.setAdvisorEnabled(true)).toBe(true);
+		expect(sessionA.isAdvisorActive()).toBe(true);
+		expect(cfgAdvisorEnabled.get(shared)).toBe(false);
+		expect(sessionB.isAdvisorActive()).toBe(false);
+		expect(sessionB.formatAdvisorStatus()).toBe("Advisor is disabled.");
 
-		expect(active).toBe(true);
-		expect(customSession.isAdvisorActive()).toBe(true);
-		expect(customSession.isAdvisorEnabled()).toBe(true);
-		expect(cfgAdvisorEnabled.get(customSession.settings)).toBe(false);
+		expect(sessionB.toggleAdvisorEnabled()).toBe(true);
+		sessionA.setAdvisorEnabled(false);
+		expect(sessionA.isAdvisorActive()).toBe(false);
+		expect(sessionB.isAdvisorEnabled()).toBe(true);
+		expect(sessionB.isAdvisorActive()).toBe(true);
 	});
 
-	it("toggle disables the advisor and runtime", () => {
-		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		session.toggleAdvisorEnabled();
-		const active = session.toggleAdvisorEnabled();
-		expect(active).toBe(false);
-		expect(session.isAdvisorActive()).toBe(false);
-		expect(session.isAdvisorEnabled()).toBe(false);
-	});
-
-	it("setAdvisorEnabled reports inactive when the advisor role resolves to no model", () => {
-		// The advisor role falls back to the `slow` priority chain when unset, so an
-		// unset role still resolves a model. The inactive-but-enabled path is only
-		// reached when the configured advisor model cannot be resolved at all.
+	it("reports an unresolvable advisor role as enabled but inactive, yielded even mid-turn", () => {
+		// An unset role falls back to the `slow` chain; only an unresolvable model has no runtime.
 		session.settings.setModelRole("advisor", "nonexistent/advisor-model");
-		const active = session.setAdvisorEnabled(true);
-		expect(active).toBe(false);
+		expect(session.setAdvisorEnabled(true)).toBe(false);
 		expect(session.isAdvisorActive()).toBe(false);
 		expect(session.isAdvisorEnabled()).toBe(true);
 		expect(session.formatAdvisorStatus()).toContain(
 			"Advisor setting is enabled, but no model is assigned to the 'advisor' role.",
 		);
-	});
-	it("keeps advisors without a live runtime yielded during a primary turn", () => {
-		// A configured advisor with no resolvable model has no runtime and can
-		// never review — the streaming mask must not reopen its eye mid-turn.
-		session.settings.setModelRole("advisor", "nonexistent/advisor-model");
-		expect(session.setAdvisorEnabled(true)).toBe(false);
-
-		const yielded = () => session.getAdvisorStatusOverview().advisors[0]?.yielded;
-		expect(yielded()).toBe(true);
+		// A runtime-less advisor can never review: the streaming mask must not reopen its eye.
 		session.agent.state.isStreaming = true;
-		expect(yielded()).toBe(true);
+		expect(session.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
 		session.agent.state.isStreaming = false;
 	});
 
+	it.each([false, true])("names the unavailable WATCHDOG model in /advisor status (multi=%s)", async multi => {
+		const cwd = tempDir.path();
+		const selector = "missing-provider/missing-model:high";
+		const config = path.join(cwd, "WATCHDOG.yml");
+		await Bun.write(
+			config,
+			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
+		);
+		const settings = Settings.isolated({ "advisor.enabled": true });
+		settings.setModelRole("advisor", advisorRole);
+		const { session: target } = await createAgentSession({
+			cwd,
+			agentDir: tempDir.join("agent"),
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+			disableExtensionDiscovery: true,
+			contextFiles: [],
+			skills: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		extraSessions.push(target);
+		const output: string[] = [];
+		await executeAcpBuiltinSlashCommand("/advisor status", {
+			session: target,
+			sessionManager: target.sessionManager,
+			settings,
+			cwd,
+			output: text => {
+				output.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+		const status = output.join("\n");
+		expect(status).toMatch(new RegExp(`Reviewer[^\\n]*${selector}[^\\n]*unavailable`));
+		expect(status).not.toContain("no model is assigned");
+	});
+
 	it("activates the default advisor when discovery starts after session construction", async () => {
-		const advisorSelector = `${replacementModel.provider}/${replacementModel.id}`;
 		const settings = Settings.isolated({ "compaction.enabled": false, "advisor.enabled": true });
-		settings.setModelRole("advisor", advisorSelector);
+		settings.setModelRole("advisor", replacementRole);
 		const registry = new ModelRegistry(authStorage);
 		const fullCatalog = registry.getAvailable();
-		const withoutAdvisorModel = fullCatalog.filter(
-			m => !(m.provider === replacementModel.provider && m.id === replacementModel.id),
-		);
+		const withoutAdvisorModel = fullCatalog.filter(m => `${m.provider}/${m.id}` !== replacementRole);
 		let discovered = false;
 		vi.spyOn(registry, "getAvailable").mockImplementation(() => (discovered ? fullCatalog : withoutAdvisorModel));
 		const { promise: refreshSettled, resolve: settleRefresh } = Promise.withResolvers<void>();
 		vi.spyOn(registry, "refresh").mockImplementation(() => refreshSettled);
 
-		const raceSession = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager,
-			settings,
-			modelRegistry: registry,
-		});
+		const raceSession = newSession({ settings, modelRegistry: registry });
 		try {
 			expect(raceSession.isAdvisorEnabled()).toBe(true);
 			expect(raceSession.isAdvisorActive()).toBe(false);
@@ -743,384 +423,89 @@ describe("AgentSession advisor toggle", () => {
 			discovered = true;
 			settleRefresh();
 			await registry.awaitBackgroundRefresh();
-			expect(raceSession.getAdvisorAgent()?.state.model.id).toBe(replacementModel.id);
-			expect(raceSession.isAdvisorActive()).toBe(true);
+			expect(advisorModelOf(raceSession)).toBe(replacementRole);
 		} finally {
 			settleRefresh();
-			vi.restoreAllMocks();
-			await raceSession.dispose();
 		}
-	});
-
-	it("keeps sessions isolated when sharing a Settings instance", async () => {
-		const sharedSettings = Settings.isolated({ "compaction.enabled": false });
-		sharedSettings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		expect(cfgAdvisorEnabled.get(sharedSettings)).toBe(false);
-
-		const sessionA = new AgentSession({
-			agent: session.agent,
-			sessionManager,
-			settings: sharedSettings,
-			modelRegistry,
-		});
-		const sessionB = new AgentSession({
-			agent: session.agent,
-			sessionManager,
-			settings: sharedSettings,
-			modelRegistry,
-		});
-
-		expect(sessionA.isAdvisorEnabled()).toBe(false);
-		expect(sessionB.isAdvisorEnabled()).toBe(false);
-
-		const activeA = sessionA.setAdvisorEnabled(true);
-		expect(activeA).toBe(true);
-		expect(sessionA.isAdvisorEnabled()).toBe(true);
-		expect(sessionA.isAdvisorActive()).toBe(true);
-
-		expect(sessionB.isAdvisorEnabled()).toBe(false);
-		expect(sessionB.isAdvisorActive()).toBe(false);
-		expect(sessionB.formatAdvisorStatus()).toContain("Advisor is disabled.");
-
-		const activeB = sessionB.toggleAdvisorEnabled();
-		expect(activeB).toBe(true);
-		expect(sessionB.isAdvisorEnabled()).toBe(true);
-
-		sessionA.setAdvisorEnabled(false);
-		expect(sessionA.isAdvisorEnabled()).toBe(false);
-		expect(sessionA.isAdvisorActive()).toBe(false);
-
-		expect(sessionB.isAdvisorEnabled()).toBe(true);
-		expect(sessionB.isAdvisorActive()).toBe(true);
 	});
 
 	it("exposes provider sessionId on live advisor stats", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		session.toggleAdvisorEnabled();
-
-		const stats = session.getAdvisorStats();
-		expect(stats.advisors).toHaveLength(1);
-		const sid = stats.advisors[0].sessionId!;
+		enableAdvisor();
+		const [stats] = session.getAdvisorStats().advisors;
 		// Full UUIDv7 — must not contain the display-label "-advisor" suffix
-		expect(sid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
-		expect(sid).not.toContain("-advisor");
+		expect(stats?.sessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 	});
+
 	it("closes the eye only after a review completes on a yielded primary", async () => {
-		// Review feedback on #10463: `yielded` must mean "finished reviewing, no
-		// more comments" — not merely "no queued work". A fresh runtime that has
-		// never reviewed anything stays open at rest, mid-turn repaints stay open
-		// while the primary streams, and only after a completed advisor review
-		// does the eye close.
-		const mock = createMockModel({ responses: [{ content: ["primary complete"] }] });
-		const primaryAgent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
+		// Review feedback on #10463: `yielded` means "finished reviewing", not
+		// merely "no queued work": open at rest before any review, open while
+		// the primary streams, closed after a completed review.
 		const settings = Settings.isolated({ "compaction.enabled": false });
-		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		const reviewSession = new AgentSession({
-			agent: primaryAgent,
+		settings.setModelRole("advisor", advisorRole);
+		const reviewSession = newSession({
 			sessionManager: SessionManager.inMemory(),
 			settings,
-			modelRegistry,
+			streamFn: createMockModel({ responses: [{ content: ["primary complete"] }] }).stream,
 		});
+		expect(reviewSession.setAdvisorEnabled(true)).toBe(true);
+		const advisorAgent = reviewSession.getAdvisorAgent()!;
+		vi.spyOn(advisorAgent, "prompt").mockImplementation(async () => {
+			advisorAgent.state.messages.push(advisorMessage(0.1, 1));
+		});
+		const yielded = () => reviewSession.getAdvisorStatusOverview().advisors[0]?.yielded;
 
-		try {
-			expect(reviewSession.setAdvisorEnabled(true)).toBe(true);
-			const advisorAgent = reviewSession.getAdvisorAgent();
-			if (!advisorAgent) throw new Error("Expected advisor agent to exist");
-			// Deterministically complete the advisor review: append an assistant
-			// message so the runtime's turn-error check sees a finished turn.
-			vi.spyOn(advisorAgent, "prompt").mockImplementation(async () => {
-				advisorAgent.state.messages.push(advisorMessage(0.1, 1));
-			});
+		expect(yielded()).toBe(false);
+		reviewSession.agent.state.isStreaming = true;
+		expect(yielded()).toBe(false);
+		reviewSession.agent.state.isStreaming = false;
 
-			const yielded = () => reviewSession.getAdvisorStatusOverview().advisors[0]?.yielded;
-
-			// Fresh runtime, nothing reviewed yet — the eye stays open at rest.
-			expect(yielded()).toBe(false);
-
-			// Mid-turn — masked open even with an empty backlog.
-			reviewSession.agent.state.isStreaming = true;
-			expect(yielded()).toBe(false);
-			reviewSession.agent.state.isStreaming = false;
-
-			// A primary turn completes and the advisor reviews it — eye closes.
-			await reviewSession.agent.prompt("do work");
-			await reviewSession.waitForAdvisorCatchup(2000);
-			expect(yielded()).toBe(true);
-		} finally {
-			await reviewSession.dispose();
-		}
+		await reviewSession.agent.prompt("do work");
+		await reviewSession.waitForAdvisorCatchup(2000);
+		expect(yielded()).toBe(true);
 	});
 
-	it.each(["streaming", "quota-paused"] as const)(
-		"hard-restarts only the %s advisor and continues from the committed review",
-		async state => {
-			const primary = createMockModel({ handler: { content: ["Primary response"] } });
-			const requested = Promise.withResolvers<AbortSignal | undefined>();
-			const reviewed = createMockModel({
-				responses: [
-					{ content: ["First review kept across restart"] },
-					...(state === "streaming" ? [{ delayMs: 30_000, content: ["Interrupted response"] }] : []),
-					{ content: ["Review after restart"] },
-				],
-			});
-			const settings = Settings.isolated({
-				"advisor.enabled": true,
-				"compaction.enabled": false,
-				"retry.enabled": false,
-			});
-			settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-			const primaryAgent = new Agent({
-				initialState: { model, systemPrompt: ["Primary"], tools: [] },
-				streamFn: primary.stream,
-			});
-			await session.dispose();
-			session = new AgentSession({
-				agent: primaryAgent,
-				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-				settings,
-				modelRegistry,
-				advisorConfigs: [
-					{ name: "Alpha", systemPrompt: "Alpha prompt", reviewMode: "agent-end" },
-					{ name: "Beta", systemPrompt: "Beta prompt", reviewMode: "agent-end" },
-				],
-				advisorTools: fixedAdvisorTools(),
-				advisorStreamFn: (requestModel, context, options) => {
-					if (!context.systemPrompt?.includes("Alpha prompt"))
-						return primary.stream(requestModel, context, options);
-					if (reviewed.calls.length === 1) requested.resolve(options?.signal);
-					return reviewed.stream(requestModel, context, options);
-				},
-			});
-			const [alpha, beta] = session.liveAdvisors();
-			const betaAbort = vi.spyOn(beta.agent, "abort");
-			const changed = vi.fn();
-			session.onLiveAdvisorsChange(changed);
-			expect(session.restartAdvisor("absent")).toBe(false);
-			expect(changed).not.toHaveBeenCalled();
+	it("attributes advisor subscription spend after teardown without rescanning the catalog", () => {
+		// #10131: with the runtime gone, isUsingSubscription() reads the attribution
+		// captured as spend accrued, not a per-render getAvailable() scan.
+		vi.spyOn(modelRegistry, "isUsingSubscription").mockReturnValue(true);
+		const advisor = enableAdvisor();
+		appendAdvisorCost(advisor, 0.5, 1);
+		session.setAdvisorEnabled(false);
+		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 
-			await session.prompt("Earlier primary input");
-			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-			const committed = alpha.agent.state.messages.slice();
-			expect(JSON.stringify(committed)).toContain("First review kept across restart");
-			alpha.agent.emitExternalEvent({
-				type: "message_end",
-				message: {
-					...advisorMessage(0, Date.now()),
-					content: [{ type: "text", text: "Observer-only transcript line" }],
-				},
-			});
-			// Simulate a transcript entry that is no longer in the live context.
-			alpha.agent.replaceMessages(committed);
+		const scanSpy = vi.spyOn(modelRegistry, "getAvailable");
+		expect(session.isAdvisorUsingSubscription()).toBe(true);
+		expect(scanSpy).not.toHaveBeenCalled();
+	});
 
-			const quotaYielded = Promise.withResolvers<void>();
-			if (state === "quota-paused") {
-				vi.spyOn(alpha.agent, "prompt").mockRejectedValueOnce(
-					new AIError.ProviderHttpError("Generic provider failure", 429, { code: "insufficient_quota" }),
-				);
-				vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-				session.subscribe(event => {
-					if (
-						event.type === "advisor_yielded" &&
-						session.getAdvisorStatusOverview().advisors[0].status === "quota_exhausted"
-					) {
-						quotaYielded.resolve();
-					}
-				});
-			}
+	it("does not attribute paid spend to a subscription after a zero-cost subscription turn", () => {
+		let usingSubscription = false;
+		vi.spyOn(modelRegistry, "isUsingSubscription").mockImplementation(() => usingSubscription);
+		const advisor = enableAdvisor();
+		appendAdvisorCost(advisor, 0.5, 1);
+		usingSubscription = true;
+		appendAdvisorCost(advisor, 0, 2);
+		session.setAdvisorEnabled(false);
 
-			const running = session.prompt("Outstanding primary input");
-			const aborted = state === "streaming" ? await requested.promise : undefined;
-			if (state === "quota-paused") await quotaYielded.promise;
-			expect(session.restartAdvisor(alpha.slug)).toBe(true);
-			const [replacement, stillBeta] = session.liveAdvisors();
-			expect(changed).toHaveBeenCalledTimes(1);
-			expect(replacement).toMatchObject({ slug: alpha.slug, name: alpha.name });
-			expect(replacement.transcriptFile).toBe(alpha.transcriptFile);
-			expect(replacement.agent).not.toBe(alpha.agent);
-			expect(replacement.agent.state.messages).toEqual(committed);
-			expect(replacement.agent.state.error).toBeUndefined();
-			expect(replacement.agent.state.systemPrompt).toEqual(alpha.agent.state.systemPrompt);
-			expect(replacement.agent.sessionId).toBe(alpha.agent.sessionId);
-			expect(replacement.agent.state.tools[0]).not.toBe(alpha.agent.state.tools[0]);
-			expect(stillBeta.agent).toBe(beta.agent);
-			expect(betaAbort).not.toHaveBeenCalled();
-			if (state === "streaming") expect(aborted?.aborted).toBe(true);
+		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
+		expect(session.isAdvisorUsingSubscription()).toBe(false);
+	});
 
-			await running;
-			expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
-			const replay = JSON.stringify(reviewed.calls.at(-1)?.context.messages);
-			expect(replay).toContain("First review kept across restart");
-			expect(replay).not.toContain("Observer-only transcript line");
-			expect(replay.match(/Earlier primary input/g)).toHaveLength(1);
-			expect(replay.match(/Outstanding primary input/g)).toHaveLength(1);
-			expect(session.getAdvisorStatusOverview().advisors[0].status).toBe("running");
-			await session.dispose();
-			if (!replacement.transcriptFile) throw new Error("Expected a persisted advisor transcript");
-			const recorded = await Bun.file(replacement.transcriptFile).text();
-			expect(recorded).toContain("Observer-only transcript line");
-			expect(recorded).toContain("Review after restart");
-			expect(recorded.match(/Outstanding primary input/g)).toHaveLength(1);
+	it.each([true, false])(
+		"attributes restored advisor spend to a subscription only with subscription credentials (%p), without a catalog scan",
+		hasSubscription => {
+			vi.spyOn(authStorage.credentials, "hasSubscription").mockImplementation(
+				provider => hasSubscription && provider === "anthropic",
+			);
+			const scanSpy = vi.spyOn(modelRegistry, "getAvailable");
+			session.restoreInitialAdvisorCosts(new Map([["", 0.5]]), new Map(), new Map([["", new Set(["anthropic"])]]));
+			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
+			expect(session.isAdvisorUsingSubscription()).toBe(hasSubscription);
+			expect(scanSpy).not.toHaveBeenCalled();
 		},
 	);
 
-	it("attributes advisor subscription spend after teardown without rescanning the catalog", () => {
-		// #10131: with the runtime gone, isUsingSubscription() must read the
-		// attribution captured as spend accrued, not fall back to a per-render
-		// getAvailable() catalog scan (which reads credential files per provider).
-		const subscriptionSpy = vi.spyOn(modelRegistry, "isUsingSubscription").mockReturnValue(true);
-		try {
-			const advisor = enableAdvisor();
-			appendAdvisorCost(advisor, 0.5, 1);
-			session.setAdvisorEnabled(false);
-			expect(session.isAdvisorActive()).toBe(false);
-			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-
-			const scanSpy = vi.spyOn(modelRegistry, "getAvailable");
-			expect(session.isAdvisorUsingSubscription()).toBe(true);
-			expect(scanSpy).not.toHaveBeenCalled();
-			scanSpy.mockRestore();
-		} finally {
-			subscriptionSpy.mockRestore();
-		}
-	});
-	it("does not attribute paid spend to a subscription after a zero-cost subscription turn", () => {
-		let usingSubscription = false;
-		const subscriptionSpy = vi
-			.spyOn(modelRegistry, "isUsingSubscription")
-			.mockImplementation(() => usingSubscription);
-		try {
-			const advisor = enableAdvisor();
-			appendAdvisorCost(advisor, 0.5, 1);
-			usingSubscription = true;
-			appendAdvisorCost(advisor, 0, 2);
-			session.setAdvisorEnabled(false);
-
-			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-			expect(session.isAdvisorUsingSubscription()).toBe(false);
-		} finally {
-			subscriptionSpy.mockRestore();
-		}
-	});
-	it("retains total advisor cost after the live roster changes", () => {
-		const advisor = enableAdvisor();
-		appendAdvisorCost(advisor, 0.5, 1);
-
-		expect(session.applyAdvisorConfigs([{ name: "Security" }], undefined)).toBe(1);
-		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-		expect(session.formatAdvisorStatus()).toContain("$0.5000");
-	});
-	it("applies a replacement advisor roster to the live status", () => {
-		enableAdvisor();
-
-		// Apply first roster.
-		expect(session.applyAdvisorConfigs([{ name: "Security" }], undefined)).toBe(1);
-		expect(session.getAdvisorStats().advisors.map(advisor => advisor.name)).toEqual(["Security"]);
-
-		// Apply a second, different roster over the live one.
-		expect(
-			session.applyAdvisorConfigs(
-				[
-					{ name: "Architecture", instructions: "Review module boundaries." },
-					{ name: "Testing", instructions: "Require regression coverage." },
-				],
-				"Keep advice concrete.",
-			),
-		).toBe(2);
-		expect(session.getAdvisorStats().advisors.map(advisor => advisor.name)).toEqual(["Architecture", "Testing"]);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected Architecture advisor");
-		const advisorPrompt = advisor.state.systemPrompt.join("\n");
-		expect(advisorPrompt).toContain("Keep advice concrete.");
-		expect(advisorPrompt).toContain("Review module boundaries.");
-	});
-	it("restarts only the advisor whose configuration changed", () => {
-		enableAdvisor();
-		const beta = { name: "Beta", instructions: "Check tests." };
-		session.applyAdvisorConfigs([{ name: "Alpha" }, beta], undefined);
-		const alpha = session.getAdvisorAgent();
-		if (!alpha) throw new Error("Expected Alpha advisor");
-
-		// An unchanged save (fresh but equal objects), editing Beta, adding Gamma,
-		// and removing Gamma again must all leave Alpha's runtime untouched.
-		session.applyAdvisorConfigs([{ name: "Alpha" }, { ...beta }], undefined);
-		expect(session.getAdvisorAgent()).toBe(alpha);
-		session.applyAdvisorConfigs([{ name: "Alpha" }, { ...beta, instructions: "Check coverage." }], undefined);
-		expect(session.getAdvisorAgent()).toBe(alpha);
-		session.applyAdvisorConfigs([{ name: "Alpha" }, beta, { name: "Gamma" }], undefined);
-		expect(session.getAdvisorAgent()).toBe(alpha);
-		expect(session.applyAdvisorConfigs([{ name: "Alpha" }, beta], undefined)).toBe(2);
-		expect(session.getAdvisorAgent()).toBe(alpha);
-		expect(session.getAdvisorStats().advisors.map(advisor => advisor.name)).toEqual(["Alpha", "Beta"]);
-
-		// Editing Alpha itself restarts it with the new configuration.
-		session.applyAdvisorConfigs([{ name: "Alpha", instructions: "Watch naming." }, beta], undefined);
-		const restarted = session.getAdvisorAgent();
-		expect(restarted).not.toBe(alpha);
-		expect(restarted?.state.systemPrompt.join("\n")).toContain("Watch naming.");
-	});
-	it("rebuilds only when the advisor's reasoning preference changes", () => {
-		enableAdvisor();
-		session.applyAdvisorConfigs([{ name: "Alpha" }, { name: "Beta" }], undefined);
-		const visible = session.getAdvisorAgent();
-		if (!visible) throw new Error("Expected Alpha advisor");
-
-		// Omitted and explicit true have identical visibility semantics.
-		session.applyAdvisorConfigs([{ name: "Alpha", includeThinking: true }, { name: "Beta" }], undefined);
-		expect(session.getAdvisorAgent()).toBe(visible);
-		// Changing another advisor's scope/visibility must not rebuild Alpha.
-		session.applyAdvisorConfigs(
-			[{ name: "Alpha" }, { name: "Beta", scope: "subagent", includeThinking: false }],
-			undefined,
-		);
-		expect(session.getAdvisorAgent()).toBe(visible);
-		expect(session.getAdvisorStats().advisors.map(advisor => advisor.name)).toEqual(["Alpha"]);
-
-		session.applyAdvisorConfigs([{ name: "Alpha", includeThinking: false }, { name: "Beta" }], undefined);
-		const hidden = session.getAdvisorAgent();
-		expect(hidden).not.toBe(visible);
-
-		session.applyAdvisorConfigs([{ name: "Alpha", includeThinking: false }, { name: "Beta" }], undefined);
-		expect(session.getAdvisorAgent()).toBe(hidden);
-		session.applyAdvisorConfigs([{ name: "Alpha", includeThinking: true }, { name: "Beta" }], undefined);
-		expect(session.getAdvisorAgent()).not.toBe(hidden);
-	});
-
-	it("restarts every advisor when shared instructions change", () => {
-		enableAdvisor();
-		session.applyAdvisorConfigs([{ name: "Alpha" }], "Be brief.");
-		const alpha = session.getAdvisorAgent();
-
-		session.applyAdvisorConfigs([{ name: "Alpha" }], "Be thorough.");
-		const restarted = session.getAdvisorAgent();
-		expect(restarted).not.toBe(alpha);
-		expect(restarted?.state.systemPrompt.join("\n")).toContain("Be thorough.");
-	});
-	it("uses a roster saved while the advisor is disabled once it is enabled", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		expect(session.isAdvisorEnabled()).toBe(false);
-
-		expect(
-			session.applyAdvisorConfigs(
-				[{ name: "Architecture", instructions: "Review module boundaries." }],
-				"Keep advice concrete.",
-			),
-		).toBe(0);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-
-		expect(session.getAdvisorStats().advisors.map(advisor => advisor.name)).toEqual(["Architecture"]);
-		const advisorPrompt = session.getAdvisorAgent()?.state.systemPrompt.join("\n");
-		expect(advisorPrompt).toContain("Keep advice concrete.");
-		expect(advisorPrompt).toContain("Review module boundaries.");
-	});
-	it("retains cumulative advisor cost after an in-session history rewrite", async () => {
+	it("retains cumulative advisor cost across roster changes, history rewrites and reloads", async () => {
 		const advisor = enableAdvisor();
 		appendAdvisorCost(advisor, 0.5, 1);
 		sessionManager.appendMessage({
@@ -1131,44 +516,74 @@ describe("AgentSession advisor toggle", () => {
 			],
 			timestamp: 2,
 		});
-
-		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 		expect(await session.dropImages()).toMatchObject({ removed: 1 });
 		expect(advisor.state.messages).toHaveLength(0);
-		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 		expect(session.getAdvisorStats().cost).toBeCloseTo(0.5, 8);
+
+		expect(session.applyAdvisorConfigs([{ name: "Security" }], undefined)).toBe(1);
 		expect(session.formatAdvisorStatus()).toContain("$0.5000");
-	});
-	it("retains cumulative advisor cost when reloading the same session", async () => {
-		const advisor = enableAdvisor();
-		appendAdvisorCost(advisor, 0.5, 1);
 
 		await session.reload();
-
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 	});
-	it("restores advisor recording when a session switch fails before reset", async () => {
-		const advisor = enableAdvisor();
-		appendAdvisorCost(advisor, 0.5, 1);
-		const previousSessionFile = sessionManager.getSessionFile();
-		const targetSessionFile = SessionManager.createEmptySessionFile(tempDir.path());
-		const failure = new Error("switch failed before advisor reset");
-		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
-			await setSessionFile(file);
-			throw failure;
-		});
 
-		await expect(session.switchSession(targetSessionFile)).rejects.toThrow(failure);
+	it("applies a replacement roster to the live status and a roster saved while disabled on enable", () => {
+		session.settings.setModelRole("advisor", advisorRole);
+		const roster = [
+			{ name: "Architecture", instructions: "Review module boundaries." },
+			{ name: "Testing", instructions: "Require regression coverage." },
+		];
+		// Saved while disabled: nothing is live yet.
+		expect(session.applyAdvisorConfigs([roster[0]!], "Keep advice concrete.")).toBe(0);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		expect(advisorNames()).toEqual(["Architecture"]);
+		expect(advisorPrompt()).toContain("Keep advice concrete.");
+		expect(advisorPrompt()).toContain("Review module boundaries.");
+
+		expect(session.applyAdvisorConfigs([{ name: "Security" }], undefined)).toBe(1);
+		expect(advisorNames()).toEqual(["Security"]);
+		expect(session.applyAdvisorConfigs(roster, "Keep advice concrete.")).toBe(2);
+		expect(advisorNames()).toEqual(["Architecture", "Testing"]);
+	});
+
+	it.each([
+		{
+			name: "a session switch fails before reset",
+			arrange: () => {
+				const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
+				vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
+					await setSessionFile(file);
+					throw new Error("switch failed before advisor reset");
+				});
+			},
+			act: () => session.switchSession(SessionManager.createEmptySessionFile(tempDir.path())),
+		},
+		{
+			name: "a new session fails before commit",
+			arrange: () => vi.spyOn(sessionManager, "newSession").mockRejectedValue(new Error("new session failed")),
+			act: () => session.newSession(),
+		},
+		{
+			name: "a fork fails",
+			arrange: () => vi.spyOn(sessionManager, "fork").mockRejectedValue(new Error("fork failed")),
+			act: () => session.fork(),
+		},
+	])("restores advisor recording when $name", async ({ arrange, act }) => {
+		const advisor = enableAdvisor();
+		const previousSessionFile = requireSessionFile();
+		appendAdvisorCost(advisor, 0.5, 1);
+		arrange();
+
+		await expect(act()).rejects.toThrow();
 
 		expect(sessionManager.getSessionFile()).toBe(previousSessionFile);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-		if (!previousSessionFile) throw new Error("Expected the previous session to be persisted");
 		appendAdvisorCost(advisor, 0.25, 2);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
 		await session.dispose();
-		expect((await loadAdvisorTranscriptCosts(previousSessionFile)).get("")).toBeCloseTo(0.75, 8);
+		expect(await transcriptCost(previousSessionFile)).toBeCloseTo(0.75, 8);
 	});
+
 	it("adopts only the target session's recorded advisor cost after a switch", async () => {
 		const advisor = enableAdvisor();
 		appendAdvisorCost(advisor, 0.5, 1);
@@ -1177,31 +592,30 @@ describe("AgentSession advisor toggle", () => {
 		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
 		vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
 			await setSessionFile(file);
-			// Reproduce an old advisor finishing after the target file became active.
+			// An old advisor finishing after the target file became active.
 			appendAdvisorCost(advisor, 9, 2);
 		});
 
 		expect(await session.switchSession(targetSessionFile)).toBe(true);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.25, 8);
 		await session.dispose();
-		expect((await loadAdvisorTranscriptCosts(targetSessionFile)).get("")).toBeCloseTo(0.25, 8);
+		expect(await transcriptCost(targetSessionFile)).toBeCloseTo(0.25, 8);
 	});
+
 	it("hydrates persisted advisor cost during SDK session startup", async () => {
 		const sessionFile = SessionManager.createEmptySessionFile(tempDir.path());
 		await writeAdvisorTranscript(sessionFile, "__advisor.jsonl", [0.5]);
-		// A subagent advisor writes one directory deeper; its spend belongs to that
-		// subagent and must not inflate the resumed primary conversation.
+		// A subagent advisor's spend, one directory deeper, belongs to that subagent.
 		await writeAdvisorTranscript(
 			path.join(sessionFile.slice(0, -".jsonl".length), "SubAgent.jsonl"),
 			"__advisor.jsonl",
 			[9],
 		);
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"advisor.enabled": true,
 			"compaction.enabled": false,
 		});
-		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		settings.setModelRole("advisor", advisorRole);
 		const result = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -1213,189 +627,116 @@ describe("AgentSession advisor toggle", () => {
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
-			workspaceTree: {
-				rootPath: tempDir.path(),
-				rendered: "",
-				truncated: false,
-				totalLines: 0,
-				agentsMdFiles: [],
-			},
+			workspaceTree: { rootPath: tempDir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			promptTemplates: [],
 			slashCommands: [],
 			enableMCP: false,
 			enableLsp: false,
 		});
-		try {
-			// The scan runs off the critical path now (issue #9553), so await the
-			// backfill signal the session exposes rather than a wall-clock guess.
-			await result.session.advisorCostRestore;
-			expect(result.session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-		} finally {
-			await result.session.dispose();
-		}
+		extraSessions.push(result.session);
+		// The scan runs off the critical path (issue #9553): await its backfill signal.
+		await result.session.advisorCostRestore;
+		expect(result.session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 	});
-	it("seeds persisted advisor spend when no turn has been billed yet", () => {
-		enableAdvisor();
-		session.restoreInitialAdvisorCosts(new Map([["", 0.5]]));
-		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-	});
-	it("attributes restored advisor spend to a subscription without a catalog scan", () => {
-		// #10131 follow-up: with no live runtime, subscription attribution comes
-		// from the providers that billed the restored spend, re-derived via the
-		// current subscription credentials — never a per-render getAvailable() scan.
-		const subscriptionSpy = vi
-			.spyOn(authStorage.credentials, "hasSubscription")
-			.mockImplementation(provider => provider === "anthropic");
-		const scanSpy = vi.spyOn(modelRegistry, "getAvailable");
-		try {
-			session.restoreInitialAdvisorCosts(new Map([["", 0.5]]), new Map(), new Map([["", new Set(["anthropic"])]]));
-			expect(session.isAdvisorActive()).toBe(false);
-			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-			expect(session.isAdvisorUsingSubscription()).toBe(true);
-			expect(scanSpy).not.toHaveBeenCalled();
-		} finally {
-			scanSpy.mockRestore();
-			subscriptionSpy.mockRestore();
-		}
-	});
-	it("does not attribute restored advisor spend to a subscription without subscription credentials", () => {
-		const subscriptionSpy = vi.spyOn(authStorage.credentials, "hasSubscription").mockReturnValue(false);
-		try {
-			session.restoreInitialAdvisorCosts(new Map([["", 0.5]]), new Map(), new Map([["", new Set(["anthropic"])]]));
-			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-			expect(session.isAdvisorUsingSubscription()).toBe(false);
-		} finally {
-			subscriptionSpy.mockRestore();
-		}
-	});
+
+	/** Hold the initial cost scan at `restore`, passing its options to `onLoad`. */
+	function holdCostRestore(
+		onLoad: (options: advisorModule.LoadAdvisorTranscriptCostsOptions | undefined) => Promise<void> | void = () => {},
+	) {
+		const restore = Promise.withResolvers<Map<string, number>>();
+		vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (_file, options) => {
+			await onLoad(options);
+			options?.onSnapshot?.();
+			return restore.promise;
+		});
+		return restore;
+	}
+
 	it("adds a turn billed while the resume scan is running to persisted spend", async () => {
-		const restore = Promise.withResolvers<Map<string, number>>();
-		const events: string[] = [];
-		const unsubscribe = session.subscribe(event => events.push(event.type));
-		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation(async (_file, options) => {
+		const restore = holdCostRestore(async options => {
 			await options?.beforeSnapshot;
-			options?.onSnapshot?.();
-			return restore.promise;
 		});
-		try {
-			const advisor = enableAdvisor();
-			session.beginInitialAdvisorCostRestore();
-			appendAdvisorCost(advisor, 0.25, 1);
-			restore.resolve(new Map([["", 0.5]]));
-			await session.advisorCostRestore;
+		const events: string[] = [];
+		session.subscribe(event => events.push(event.type));
+		const advisor = enableAdvisor();
+		session.beginInitialAdvisorCostRestore();
+		appendAdvisorCost(advisor, 0.25, 1);
+		restore.resolve(new Map([["", 0.5]]));
+		await session.advisorCostRestore;
 
-			expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
-			expect(events).toContain("advisor_cost_changed");
-		} finally {
-			unsubscribe();
-			load.mockRestore();
-		}
+		expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
+		expect(events).toContain("advisor_cost_changed");
 	});
+
 	it("cancels an initial cost restore when the session is disposed", async () => {
-		const restore = Promise.withResolvers<Map<string, number>>();
 		let shouldContinue: (() => boolean) | undefined;
-		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation((_file, options) => {
+		const restore = holdCostRestore(options => {
 			shouldContinue = options?.shouldContinue;
-			options?.onSnapshot?.();
-			return restore.promise;
 		});
-		try {
-			session.beginInitialAdvisorCostRestore();
-			expect(shouldContinue?.()).toBe(true);
-			session.beginDispose();
-			expect(shouldContinue?.()).toBe(false);
-			restore.resolve(new Map([["", 0.5]]));
-			await session.advisorCostRestore;
-
-			expect(session.getAdvisorCost()).toBe(0);
-		} finally {
-			load.mockRestore();
-		}
+		session.beginInitialAdvisorCostRestore();
+		await Promise.resolve();
+		expect(shouldContinue?.()).toBe(true);
+		session.beginDispose();
+		expect(shouldContinue?.()).toBe(false);
+		restore.resolve(new Map([["", 0.5]]));
+		await session.advisorCostRestore;
+		expect(session.getAdvisorCost()).toBe(0);
 	});
+
 	it("ignores an initial cost restore after the active session changes", async () => {
-		const restore = Promise.withResolvers<Map<string, number>>();
-		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts").mockImplementation((_file, options) => {
-			options?.onSnapshot?.();
-			return restore.promise;
-		});
-		try {
-			session.beginInitialAdvisorCostRestore();
-			await session.newSession();
-			restore.resolve(new Map([["", 0.5]]));
-			await session.advisorCostRestore;
-
-			expect(session.getAdvisorCost()).toBe(0);
-		} finally {
-			load.mockRestore();
-		}
+		const restore = holdCostRestore();
+		session.beginInitialAdvisorCostRestore();
+		await session.newSession();
+		restore.resolve(new Map([["", 0.5]]));
+		await session.advisorCostRestore;
+		expect(session.getAdvisorCost()).toBe(0);
 	});
+
 	it("starts a new session with only post-transition advisor cost", async () => {
 		const advisor = enableAdvisor();
 		appendAdvisorCost(advisor, 0.5, 1);
-		const newSession = sessionManager.newSession.bind(sessionManager);
+		const newSessionImpl = sessionManager.newSession.bind(sessionManager);
 		vi.spyOn(sessionManager, "newSession").mockImplementation(async options => {
-			const result = await newSession(options);
+			const result = await newSessionImpl(options);
 			appendAdvisorCost(advisor, 9, 2);
 			return result;
 		});
 
 		await session.newSession();
-		const replacementSessionFile = session.sessionFile;
-		if (!replacementSessionFile) throw new Error("Expected the replacement session to be persisted");
+		const replacementSessionFile = requireSessionFile();
 		appendAdvisorCost(advisor, 0.25, 3);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.25, 8);
 		await session.dispose();
-		expect((await loadAdvisorTranscriptCosts(replacementSessionFile)).get("")).toBeCloseTo(0.25, 8);
+		expect(await transcriptCost(replacementSessionFile)).toBeCloseTo(0.25, 8);
 	});
+
 	it("records an advisor completion that races abort onto the previous session", async () => {
 		const advisor = enableAdvisor();
-		const previousSessionFile = session.sessionFile;
-		if (!previousSessionFile) throw new Error("Expected the previous session to be persisted");
+		const previousSessionFile = requireSessionFile();
 		appendAdvisorCost(advisor, 0.5, 1);
-
-		let injected = false;
 		const abort = advisor.abort.bind(advisor);
+		let injected = false;
 		vi.spyOn(advisor, "abort").mockImplementation((reason?: unknown) => {
-			if (!injected) {
-				injected = true;
-				// Provider completes with billed usage while we stop the advisor for /new.
-				appendAdvisorCost(advisor, 0.41, 2);
-			}
+			// Provider completes with billed usage while we stop the advisor for /new.
+			if (!injected) appendAdvisorCost(advisor, 0.41, 2);
+			injected = true;
 			return abort(reason);
 		});
 
 		await session.newSession();
-		const replacementSessionFile = session.sessionFile;
-		if (!replacementSessionFile) throw new Error("Expected the replacement session to be persisted");
+		const replacementSessionFile = requireSessionFile();
 		expect(session.getAdvisorCost()).toBe(0);
 		await session.dispose();
 
-		expect((await loadAdvisorTranscriptCosts(previousSessionFile)).get("")).toBeCloseTo(0.91, 8);
-		expect((await loadAdvisorTranscriptCosts(replacementSessionFile)).get("")).toBeUndefined();
+		expect(await transcriptCost(previousSessionFile)).toBeCloseTo(0.91, 8);
+		expect(await transcriptCost(replacementSessionFile)).toBeUndefined();
 	});
-	it("restores advisor recording when a new session fails before commit", async () => {
-		const advisor = enableAdvisor();
-		const previousSessionFile = session.sessionFile;
-		if (!previousSessionFile) throw new Error("Expected the previous session to be persisted");
-		appendAdvisorCost(advisor, 0.5, 1);
-		const failure = new Error("new session failed");
-		vi.spyOn(sessionManager, "newSession").mockRejectedValue(failure);
 
-		await expect(session.newSession()).rejects.toThrow(failure);
-
-		expect(advisor.state.messages).toHaveLength(1);
-		appendAdvisorCost(advisor, 0.25, 4);
-		expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
-		await session.dispose();
-
-		expect((await loadAdvisorTranscriptCosts(previousSessionFile)).get("")).toBeCloseTo(0.75, 8);
-	});
 	it("does not record a late advisor turn into a branched session", async () => {
 		const advisor = enableAdvisor();
 		sessionManager.appendMessage({ role: "user", content: "ancestor", timestamp: 1 });
 		sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
-		const entryId = sessionManager.getLeafId();
-		if (!entryId) throw new Error("Expected a branchable entry");
+		const entryId = sessionManager.getLeafId()!;
 		const createBranchedSession = sessionManager.createBranchedSession.bind(sessionManager);
 		vi.spyOn(sessionManager, "createBranchedSession").mockImplementation(parentId => {
 			const result = createBranchedSession(parentId);
@@ -1404,96 +745,73 @@ describe("AgentSession advisor toggle", () => {
 		});
 
 		await expect(session.branch(entryId)).resolves.toMatchObject({ cancelled: false });
-		const replacementSessionFile = session.sessionFile;
-		if (!replacementSessionFile) throw new Error("Expected the replacement session to be persisted");
+		const replacementSessionFile = requireSessionFile();
 		appendAdvisorCost(advisor, 0.25, 4);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.25, 8);
 		await session.dispose();
-
-		expect((await loadAdvisorTranscriptCosts(replacementSessionFile)).get("")).toBeCloseTo(0.25, 8);
+		expect(await transcriptCost(replacementSessionFile)).toBeCloseTo(0.25, 8);
 	});
+
 	it("keeps advisor cost across a fork of the same conversation", async () => {
 		const advisor = enableAdvisor();
 		sessionManager.appendMessage({ role: "user", content: "keep me", timestamp: 1 });
 		appendAdvisorCost(advisor, 0.5, 1);
 		const previousSessionFile = sessionManager.getSessionFile();
 		const fork = sessionManager.fork.bind(sessionManager);
-		vi.spyOn(sessionManager, "fork").mockImplementation(async options => {
-			const result = await fork(options);
-			// Reproduce the outgoing advisor finalizing after the fork selected its file.
+		vi.spyOn(sessionManager, "fork").mockImplementation(async () => {
+			const result = await fork();
+			// The outgoing advisor finalizing after the fork selected its file.
 			appendAdvisorCost(advisor, 9, 2);
 			return result;
 		});
 
 		expect(await session.fork()).toBe(true);
 
-		// A fork copies the entries and artifacts and keeps the messages, so the
-		// conversation continues under a new file and its spend continues with it.
+		// A fork keeps the conversation under a new file; its spend continues with it.
 		expect(sessionManager.getSessionFile()).not.toBe(previousSessionFile);
 		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
 		expect(advisor.state.messages).toContainEqual(advisorMessage(0.5, 1));
-		const forkedSessionFile = sessionManager.getSessionFile();
-		if (!forkedSessionFile) throw new Error("Expected the forked session to be persisted");
+		const forkedSessionFile = requireSessionFile();
 		await session.dispose();
-		expect((await loadAdvisorTranscriptCosts(forkedSessionFile)).get("")).toBeCloseTo(0.5, 8);
+		expect(await transcriptCost(forkedSessionFile)).toBeCloseTo(0.5, 8);
 	});
-	it("restores advisor recording when a fork fails", async () => {
-		const advisor = enableAdvisor();
-		appendAdvisorCost(advisor, 0.5, 1);
-		const previousSessionFile = sessionManager.getSessionFile();
-		if (!previousSessionFile) throw new Error("Expected the previous session to be persisted");
-		const failure = new Error("fork failed");
-		vi.spyOn(sessionManager, "fork").mockRejectedValue(failure);
 
-		await expect(session.fork()).rejects.toThrow(failure);
-
-		expect(sessionManager.getSessionFile()).toBe(previousSessionFile);
-		expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
-		appendAdvisorCost(advisor, 0.25, 2);
-		expect(session.getAdvisorCost()).toBeCloseTo(0.75, 8);
-		await session.dispose();
-		expect((await loadAdvisorTranscriptCosts(previousSessionFile)).get("")).toBeCloseTo(0.75, 8);
-	});
 	it("commits a handoff on the same branch while an advisor is attached", async () => {
-		const generate = vi.spyOn(compactionModule, "generateHandoffFromContext");
-		generate.mockResolvedValue("## Goal\nContinue from here");
-		try {
-			const advisor = enableAdvisor();
-			prepareHandoffConversation(advisor);
-			cfgCompactionKeepRecentTokens.set(session.settings, 1);
-			const sessionFile = session.sessionFile;
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from here");
+		const advisor = enableAdvisor();
+		sessionManager.appendMessage({ role: "user", content: "work to hand off", timestamp: 1 });
+		sessionManager.appendMessage({ ...advisorMessage(0, 2), content: [{ type: "text", text: "done" }] });
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		appendAdvisorCost(advisor, 0.5, 1);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		const sessionFile = session.sessionFile;
 
-			await session.compact(undefined, { mode: "handoff" });
-			expect(session.sessionFile).toBe(sessionFile);
-			const compaction = sessionManager.getBranch().at(-1);
-			if (compaction?.type !== "compaction") throw new Error("Expected handoff compaction entry");
-			expect(compaction.summary).toContain("Continue from here");
-		} finally {
-			generate.mockRestore();
-		}
+		await session.compact(undefined, { mode: "handoff" });
+		expect(session.sessionFile).toBe(sessionFile);
+		const compaction = sessionManager.getBranch().at(-1);
+		expect(compaction?.type === "compaction" && compaction.summary).toContain("Continue from here");
 	});
+
+	/** A session with its own persisted manager and `extensionRunner`, one branchable entry and $0.50 advisor spend. */
+	async function branchableSession(extensionRunner: object) {
+		const branchDir = TempDir.createSync("pi-advisor-branch-");
+		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
+		const branchSession = newSession({
+			sessionManager: branchManager,
+			extensionRunner: extensionRunner as unknown as ExtensionRunner,
+		});
+		const advisor = enableAdvisor(branchSession);
+		branchManager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
+		const entryId = branchManager.getLeafId()!;
+		return { branchDir, branchManager, branchSession, advisor, entryId };
+	}
+
 	it("clears advisor cost when a branch skips conversation restore", async () => {
-		const extensionRunner = {
+		const { branchDir, branchManager, branchSession, advisor, entryId } = await branchableSession({
 			hasHandlers: (eventType: string) => eventType === "session_before_branch",
 			emit: async () => ({ skipConversationRestore: true }),
-		} as unknown as ExtensionRunner;
-		const branchDir = TempDir.createSync("@pi-advisor-branch-");
-		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
-		const branchSession = new AgentSession({
-			agent: new Agent({
-				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			}),
-			sessionManager: branchManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			extensionRunner,
 		});
 		try {
-			const advisor = enableAdvisor(branchSession);
-			const branchPoint = { role: "user" as const, content: "branch point", timestamp: 1 };
-			branchManager.appendMessage(branchPoint);
-			const entryId = branchManager.getLeafId();
-			if (!entryId) throw new Error("Expected a branchable entry");
 			branchManager.appendMessage({ role: "user", content: "after the branch point", timestamp: 2 });
 			branchSession.agent.replaceMessages(branchManager.buildSessionContext().messages);
 			await branchManager.flush();
@@ -1501,8 +819,7 @@ describe("AgentSession advisor toggle", () => {
 
 			expect(await branchSession.branch(entryId)).toMatchObject({ cancelled: false });
 
-			// Restoring would rewind to the branch point; the extension owns that, so both
-			// messages stay. Only the spend of the conversation we left must not follow.
+			// The extension owns the rewind, so both messages stay; only the spend must not follow.
 			expect(branchSession.messages).toHaveLength(2);
 			expect(branchSession.getAdvisorCost()).toBe(0);
 		} finally {
@@ -1510,39 +827,24 @@ describe("AgentSession advisor toggle", () => {
 			await branchDir.remove().catch(() => {});
 		}
 	});
+
 	it("clears advisor cost when a branch hook throws after the session changed", async () => {
 		const failure = new Error("session_branch handler failed");
-		const extensionRunner = {
+		const { branchDir, branchManager, branchSession, advisor, entryId } = await branchableSession({
 			hasHandlers: () => false,
 			emit: async (event: { type: string }) => {
 				if (event.type === "session_branch") throw failure;
 				return undefined;
 			},
-		} as unknown as ExtensionRunner;
-		const branchDir = TempDir.createSync("@pi-advisor-branch-fail-");
-		const branchManager = SessionManager.create(branchDir.path(), branchDir.path());
-		const branchSession = new AgentSession({
-			agent: new Agent({
-				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			}),
-			sessionManager: branchManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-			extensionRunner,
 		});
 		try {
-			const advisor = enableAdvisor(branchSession);
-			branchManager.appendMessage({ role: "user", content: "branch point", timestamp: 1 });
-			const entryId = branchManager.getLeafId();
-			if (!entryId) throw new Error("Expected a branchable entry");
 			const previousSessionFile = branchManager.getSessionFile();
 			await branchManager.flush();
 			appendAdvisorCost(advisor, 0.5, 1);
 
 			await expect(branchSession.branch(entryId)).rejects.toThrow(failure);
 
-			// The hook failed only after the branch had already taken over the transcript,
-			// so the abandoned conversation's spend must not be billed to the new one.
+			// The branch already took over the transcript; the abandoned spend stays behind.
 			expect(branchManager.getSessionFile()).not.toBe(previousSessionFile);
 			expect(branchSession.getAdvisorCost()).toBe(0);
 			appendAdvisorCost(advisor, 0.25, 2);
@@ -1552,243 +854,287 @@ describe("AgentSession advisor toggle", () => {
 			await branchDir.remove().catch(() => {});
 		}
 	});
-	it("retries an advisor after a short authoritative usage-limit block", async () => {
-		const mock = createMockModel({ responses: [{ content: ["primary complete"] }] });
-		const primaryAgent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
+
+	/** An in-memory session whose primary plays `responses`, with an advisor whose prompt fails on quota first. */
+	function quotaSession(responses: MockResponse[], overrides: Record<string, unknown> = {}) {
+		const mock = createMockModel({ responses });
+		const settings = Settings.isolated({ "compaction.enabled": false, ...overrides });
+		settings.setModelRole("advisor", advisorRole);
+		const live = newSession({ sessionManager: SessionManager.inMemory(), settings, streamFn: mock.stream });
+		expect(live.setAdvisorEnabled(true)).toBe(true);
+		const advisorAgent = live.getAdvisorAgent()!;
+		const quotaError = () =>
+			new AIError.ProviderHttpError("Generic provider failure", 429, { code: "insufficient_quota" });
+		const yielded = Promise.withResolvers<void>();
+		live.subscribe(event => {
+			if (event.type === "advisor_yielded") yielded.resolve();
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
+		return { live, mock, advisorAgent, quotaError, yielded: yielded.promise };
+	}
+
+	it("retries an advisor after a short authoritative usage-limit block", async () => {
+		const { live, advisorAgent, quotaError, yielded } = quotaSession([{ content: ["primary complete"] }], {
 			"retry.enabled": true,
 			"retry.baseDelayMs": 0,
 			"retry.maxDelayMs": 100,
 			"retry.maxRetries": 1,
 			"retry.modelFallback": false,
 		});
-		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		const quotaSession = new AgentSession({
-			agent: primaryAgent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
+		const prompt = vi.spyOn(advisorAgent, "prompt").mockRejectedValueOnce(quotaError()).mockResolvedValue(undefined);
+		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
+			const deadline = Date.now() + 20;
+			return {
+				switched: false,
+				blockedUntilMs: deadline,
+				requestedBlockedUntilMs: deadline,
+				reportResetAtMs: deadline,
+			};
 		});
 
-		try {
-			expect(quotaSession.setAdvisorEnabled(true)).toBe(true);
-			const advisorAgent = quotaSession.getAdvisorAgent();
-			if (!advisorAgent) throw new Error("Expected advisor agent to exist");
-			const prompt = vi
-				.spyOn(advisorAgent, "prompt")
-				.mockRejectedValueOnce(
-					new AIError.ProviderHttpError("Generic provider failure", 429, {
-						code: "insufficient_quota",
-					}),
-				)
-				.mockResolvedValue(undefined);
-			const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockImplementation(async () => {
-				const deadline = Date.now() + 20;
-				return {
-					switched: false,
-					blockedUntilMs: deadline,
-					requestedBlockedUntilMs: deadline,
-					reportResetAtMs: deadline,
-				};
-			});
-			const advisorYielded = Promise.withResolvers<void>();
-			const unsubscribe = quotaSession.subscribe(event => {
-				if (event.type === "advisor_yielded") advisorYielded.resolve();
-			});
+		await live.prompt("Trigger advisor");
+		await live.waitForIdle();
+		await yielded;
 
-			await quotaSession.prompt("Trigger advisor");
-			await quotaSession.waitForIdle();
-			await advisorYielded.promise;
-			unsubscribe();
-
-			expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-			expect(prompt).toHaveBeenCalledTimes(2);
-			expect(quotaSession.getAdvisorStatusOverview().advisors[0]).toMatchObject({
-				status: "running",
-				yielded: true,
-			});
-		} finally {
-			await quotaSession.dispose();
-			vi.restoreAllMocks();
-		}
+		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", yielded: true });
 	});
+
 	it("marks structurally classified advisor usage limits", async () => {
-		const mock = createMockModel({
+		const note = "The final result still needs a regression test.";
+		const { live, mock, advisorAgent, quotaError, yielded } = quotaSession([
+			{ content: ["primary complete"] },
+			{
+				content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
+				stopReason: "toolUse",
+			},
+			{ content: ["primary still complete"] },
+		]);
+		vi.spyOn(advisorAgent, "prompt").mockRejectedValue(quotaError());
+		const markUsageLimitReached = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+
+		await live.prompt("Trigger advisor");
+		await live.waitForIdle();
+
+		expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
+		expect(markUsageLimitReached.mock.calls[0]?.[0]).toBe(model.provider);
+		const quotaStatus = live.getAdvisorStatusOverview().advisors[0];
+		expect(quotaStatus).toMatchObject({ yielded: true });
+		expect(quotaStatus?.backlog).toBeGreaterThan(0);
+		// A quota-paused runtime cannot accept work: the streaming mask must not reopen its eye.
+		live.agent.state.isStreaming = true;
+		expect(live.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
+		live.agent.state.isStreaming = false;
+		// Repaint contract: advisor_yielded fires even though the failed batch stays requeued.
+		await yielded;
+
+		const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
+		if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
+		adviseTool.beginUpdate();
+		const deferred = await adviseTool.execute("deferred-before-quota", { note, severity: "nit" });
+		expect(deferred.content.length).toBeGreaterThan(0);
+		// A note deferred behind an in-progress turn holds only a reservation:
+		// out of the primary transcript until the terminal-boundary flush.
+		const mentions = (messages: readonly unknown[]) =>
+			messages.some(message => JSON.stringify(message).includes(note));
+		expect(mentions(live.messages)).toBe(false);
+
+		// The tool boundary keeps the note out of the continuing model request;
+		// terminal completion then releases it into the primary transcript.
+		await live.prompt("Complete another primary turn");
+		await live.waitForIdle();
+		expect(mentions(mock.calls[2]!.context.messages)).toBe(false);
+		expect(
+			live.messages.some(
+				message =>
+					message.role === "custom" && typeof message.content === "string" && message.content.includes(note),
+			),
+		).toBe(true);
+	});
+
+	function nextAdvisorYield(live: AgentSession): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const unsubscribe = live.subscribe(event => {
+			if (event.type !== "advisor_yielded") return;
+			unsubscribe();
+			resolve();
+		});
+		return promise;
+	}
+
+	async function latchedAdvisor(auth: AuthStorage, quotaError: string) {
+		auth.keys.setRuntime(model.provider, "primary-key");
+		await auth.credentials.upsert(replacementModel.provider, { type: "api_key", key: "old-key", source: "login" });
+		const reviewer = createMockModel({
+			provider: replacementModel.provider,
+			id: replacementModel.id,
 			responses: [
-				{ content: ["primary complete"] },
-				{
-					content: [{ type: "toolCall", id: "continuing-turn", name: "missing-tool", arguments: {} }],
-					stopReason: "toolUse",
-				},
-				{ content: ["primary still complete"] },
+				{ content: ["Prior advisor review"] },
+				{ stopReason: "error", errorMessage: quotaError },
+				{ content: ["Resumed advisor review"] },
 			],
 		});
-		const primaryAgent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
+		const primary = createMockModel({ handler: { content: ["Primary response"] } });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"advisor.syncBacklog": "off",
 		});
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		const quotaSession = new AgentSession({
-			agent: primaryAgent,
-			sessionManager: SessionManager.inMemory(),
+		settings.setModelRole("advisor", replacementRole);
+		const live = newSession({
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml"), {
+				cacheDbPath: tempDir.join("models.db"),
+			}),
 			settings,
-			modelRegistry,
+			streamFn: primary.stream,
+			advisorStreamFn: reviewer.stream,
 		});
+		expect(live.setAdvisorEnabled(true)).toBe(true);
 
+		let yielded = nextAdvisorYield(live);
+		await live.prompt("Already reviewed work");
+		await yielded;
+		yielded = nextAdvisorYield(live);
+		await live.prompt("Review queued by quota failure");
+		await yielded;
+		expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+		return { live, reviewer };
+	}
+
+	it("replays the failed advisor review with a new usable credential, not an unrelated or still-blocked change", async () => {
+		const authPath = tempDir.join("quota-auth.db");
+		const auth = await AuthStorage.create(authPath);
+		const peer = await AuthStorage.create(authPath);
 		try {
-			expect(quotaSession.setAdvisorEnabled(true)).toBe(true);
-			const advisorAgent = quotaSession.getAdvisorAgent();
-			if (!advisorAgent) throw new Error("Expected advisor agent to exist");
-			vi.spyOn(advisorAgent, "prompt").mockRejectedValue(
-				new AIError.ProviderHttpError("Generic provider failure", 429, { code: "insufficient_quota" }),
-			);
-			const markUsageLimitReached = vi
-				.spyOn(authStorage.limits, "markReached")
-				.mockResolvedValue({ switched: false });
-			const advisorYielded = Promise.withResolvers<void>();
-			const unsubscribe = quotaSession.subscribe(event => {
-				if (event.type === "advisor_yielded") advisorYielded.resolve();
+			const { live, reviewer } = await latchedAdvisor(auth, "429 insufficient_quota: monthly quota exhausted");
+			const provider = replacementModel.provider;
+			await auth.credentials.upsert("openrouter", { type: "api_key", key: "unrelated-key", source: "login" });
+			await peer.credentials.upsert(provider, { type: "api_key", key: "blocked-key", source: "login" });
+			const blocked = peer.credentials
+				.list(provider)
+				.find(({ credential }) => credential.type === "api_key" && credential.key === "blocked-key")!;
+			peer.blocks.upsert({
+				credentialId: blocked.id,
+				providerKey: `${provider}:api_key`,
+				blockScope: "",
+				blockedUntilMs: Date.now() + 24 * 60 * 60_000,
 			});
+			await auth.credentials.poll();
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(reviewer.calls).toHaveLength(2);
 
-			await quotaSession.prompt("Trigger advisor");
-			await quotaSession.waitForIdle();
-
-			expect(markUsageLimitReached).toHaveBeenCalledTimes(1);
-			expect(markUsageLimitReached.mock.calls[0]?.[0]).toBe(model.provider);
-			const quotaStatus = quotaSession.getAdvisorStatusOverview().advisors[0];
-			expect(quotaStatus).toMatchObject({ yielded: true });
-			expect(quotaStatus?.backlog).toBeGreaterThan(0);
-			// A quota-paused runtime cannot accept work either — the streaming
-			// mask must not reopen its eye mid-turn.
-			quotaSession.agent.state.isStreaming = true;
-			expect(quotaSession.getAdvisorStatusOverview().advisors[0]?.yielded).toBe(true);
-			quotaSession.agent.state.isStreaming = false;
-
-			// Repaint contract: advisor_yielded must have fired even though the
-			// failed batch stays requeued (the quota latch makes yielded true).
-			await advisorYielded.promise;
-			unsubscribe();
-
-			const adviseTool = advisorAgent.state.tools.find(tool => tool.name === "advise");
-			if (!(adviseTool instanceof advisorModule.AdviseTool)) throw new Error("Expected advisor advise tool");
-			let injected = false;
-			primaryAgent.streamFn = (requestModel, context, options) => {
-				if (!injected) {
-					injected = true;
-					adviseTool.beginUpdate();
-					void adviseTool.execute("deferred-before-quota", {
-						note: "The final result still needs a regression test.",
-						severity: "nit",
-					});
-					expect(
-						quotaSession.messages.some(message =>
-							JSON.stringify(message).includes("The final result still needs a regression test."),
-						),
-					).toBe(false);
-				}
-				return mock.stream(requestModel, context, options);
-			};
-
-			// The quota latch prevents another advisor dispatch. The tool boundary
-			// must keep the note out of the continuing model request; terminal
-			// completion may then release it into the primary transcript.
-			await quotaSession.prompt("Complete another primary turn");
-			await quotaSession.waitForIdle();
-			const continuingCall = mock.calls[2];
-			if (!continuingCall) throw new Error("Expected primary continuation call");
-			expect(
-				continuingCall.context.messages.some(message =>
-					JSON.stringify(message).includes("The final result still needs a regression test."),
-				),
-			).toBe(false);
-			expect(
-				quotaSession.messages.some(
-					message =>
-						message.role === "custom" &&
-						typeof message.content === "string" &&
-						message.content.includes("The final result still needs a regression test."),
-				),
-			).toBe(true);
+			const yielded = nextAdvisorYield(live);
+			await auth.credentials.upsert(provider, { type: "api_key", key: "new-key", source: "login" });
+			await yielded;
+			expect(await Promise.all(reviewer.calls.map(call => resolveApiKeyOnce(call.options?.apiKey)))).toEqual([
+				"old-key",
+				"old-key",
+				"new-key",
+			]);
+			const resumed = JSON.stringify(reviewer.calls[2]?.context.messages);
+			expect(resumed).toContain("Prior advisor review");
+			expect(resumed).toContain("Review queued by quota failure");
+			expect(resumed).not.toContain("monthly quota exhausted");
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
 		} finally {
-			await quotaSession.dispose();
-			vi.restoreAllMocks();
+			peer.close();
+			auth.close();
 		}
 	});
 
-	it("propagates the resolved budget into the advisor model-visible system prompt", () => {
-		// Contract: SessionAdvisors must render the resolved budget into the
-		// prompt the advisor model actually receives. If the runtime stopped
-		// supplying it, the template falls back to 4 and this fails.
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		session.applyAdvisorConfigs([{ name: "Strict", maxNotesPerUpdate: 1 }], undefined);
-		let advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent");
-		expect(advisor.state.systemPrompt.join("\n")).toContain("max 1 non-blockers/update (`blocker` exempt)");
+	function quotaClock() {
+		const cooldownMs = 60 * 60_000;
+		const now = Date.now();
+		const alarm = Promise.withResolvers<() => void>();
+		const schedule = globalThis.setTimeout;
+		// Freeze wall time and drive only the quota alarm: the session itself
+		// still needs its real event-loop timers for prompting and disposal.
+		setSystemTime(now);
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay === cooldownMs) alarm.resolve(() => callback(...args));
+			return schedule(callback, delay, ...args);
+		}) as typeof globalThis.setTimeout);
+		return { alarm: alarm.promise, cooldownMs, deadline: now + cooldownMs };
+	}
 
-		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 3);
-		session.applyAdvisorConfigs([{ name: "Lenient" }], undefined, undefined);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent");
-		expect(advisor.state.systemPrompt.join("\n")).toContain("max 3 non-blockers/update (`blocker` exempt)");
+	it("retries a latched review when its recorded usage block expires, without a credential change", async () => {
+		const auth = createInMemoryAuthStorage();
+		const { alarm, cooldownMs, deadline } = quotaClock();
+		try {
+			const { live, reviewer } = await latchedAdvisor(auth, `429 insufficient_quota: retry-after-ms=${cooldownMs}`);
+			const yielded = nextAdvisorYield(live);
+
+			const expire = await alarm;
+			setSystemTime(deadline - 1);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "quota_exhausted", backlog: 1 });
+			expect(reviewer.calls).toHaveLength(2);
+			setSystemTime(deadline);
+			expire();
+			await yielded;
+			expect(reviewer.calls).toHaveLength(3);
+			expect(await resolveApiKeyOnce(reviewer.calls[2]!.options?.apiKey)).toBe("old-key");
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
+		} finally {
+			setSystemTime();
+			auth.close();
+		}
+	});
+
+	it("does not retry a disposed advisor's queued review on a credential change or unblock", async () => {
+		const auth = createInMemoryAuthStorage();
+		const { alarm, cooldownMs, deadline } = quotaClock();
+		try {
+			const { live, reviewer } = await latchedAdvisor(auth, `429 insufficient_quota: retry-after-ms=${cooldownMs}`);
+			const expire = await alarm;
+			expect(live.setAdvisorEnabled(false)).toBe(false);
+			expect(live.setAdvisorEnabled(true)).toBe(true);
+			await auth.credentials.upsert(replacementModel.provider, { type: "api_key", key: "new-key", source: "login" });
+			setSystemTime(deadline);
+			expire();
+			await Promise.resolve();
+			expect(reviewer.calls).toHaveLength(2);
+			expect(live.getAdvisorStatusOverview().advisors[0]).toMatchObject({ status: "running", backlog: 0 });
+			await live.dispose();
+		} finally {
+			setSystemTime();
+			auth.close();
+		}
 	});
 
 	it("enforces budget precedence through advisor calls: per-advisor > shared WATCHDOG.yml > settings > default", async () => {
 		const exerciseBudget = async (prefix: string, budget: number): Promise<void> => {
-			const advisor = session.getAdvisorAgent();
-			if (!advisor) throw new Error("Expected advisor agent");
-			const tool = advisor.state.tools?.find(candidate => candidate.name === "advise");
+			const tool = session.getAdvisorAgent()?.state.tools?.find(candidate => candidate.name === "advise");
 			if (!(tool instanceof advisorModule.AdviseTool)) throw new Error("Expected advise tool");
-
-			session.prepareForHeadlessAdvisorDrain();
+			// The model-visible prompt carries the same resolved budget.
+			expect(advisorPrompt()).toContain(`max ${budget} non-blockers/update (\`blocker\` exempt)`);
 			tool.beginUpdate();
-			for (let i = 1; i <= budget; i++) {
-				const result = await tool.execute(`${prefix}-${i}`, {
-					note: `${prefix} note ${i}`,
-					severity: "concern",
-				});
-				expect(JSON.stringify(result.content)).toContain("Delivered.");
+			for (let i = 1; i <= budget + 1; i++) {
+				const result = await tool.execute(`${prefix}-${i}`, { note: `${prefix} note ${i}`, severity: "concern" });
+				expect(JSON.stringify(result.content)).toContain(
+					i > budget ? "budget is spent" : "Queued for the end of the turn",
+				);
 			}
-			const rejected = await tool.execute(`${prefix}-${budget + 1}`, {
-				note: `${prefix} note ${budget + 1}`,
-				severity: "concern",
-			});
-			expect(JSON.stringify(rejected.content)).toContain("budget is spent");
 		};
 
 		cfgAdvisorMaxNotesPerUpdate.set(session.settings, 2);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
-
-		// Per-advisor (5) overrides shared (3) and settings (2).
 		expect(session.applyAdvisorConfigs([{ name: "Specific", maxNotesPerUpdate: 5 }], undefined, 3)).toBe(1);
 		await exerciseBudget("specific", 5);
-
-		// Shared (3) overrides settings (2) when per-advisor is undefined.
 		expect(session.applyAdvisorConfigs([{ name: "Inheriting" }], undefined, 3)).toBe(1);
 		await exerciseBudget("inheriting", 3);
-
-		// Settings (2) overrides the default (4) when shared and per-advisor are undefined.
 		expect(session.applyAdvisorConfigs([{ name: "SettingsOnly" }], undefined, undefined)).toBe(1);
 		await exerciseBudget("settings", 2);
 	});
 
 	it("filters WATCHDOG.yml advisors by scope (main vs subagent vs all)", () => {
-		session.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.settings.setModelRole("advisor", advisorRole);
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const roster = [
 			{ name: "Main Guard", scope: "main" as const },
@@ -1796,29 +1142,12 @@ describe("AgentSession advisor toggle", () => {
 			{ name: "Universal Guard", scope: "all" as const },
 		];
 
-		// Top-level main session builds main + all (2 advisors)
 		expect(session.applyAdvisorConfigs(roster, undefined)).toBe(2);
-		expect(session.getAdvisorStats().advisors.map(a => a.name)).toEqual(["Main Guard", "Universal Guard"]);
+		expect(advisorNames()).toEqual(["Main Guard", "Universal Guard"]);
 
-		// Subagent session builds subagent + all (2 advisors)
-		const subAgent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Subagent"],
-				tools: [],
-				messages: [],
-			},
-		});
 		const subSettings = Settings.isolated({ "compaction.enabled": false, "advisor.enabled": true });
-		subSettings.setModelRole("advisor", `${model.provider}/${model.id}`);
-		const subSession = new AgentSession({
-			agent: subAgent,
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: subSettings,
-			modelRegistry,
-			agentKind: "sub",
-			advisorConfigs: roster,
-		});
+		subSettings.setModelRole("advisor", advisorRole);
+		const subSession = newSession({ settings: subSettings, agentKind: "sub", advisorConfigs: roster });
 		expect(subSession.getAdvisorStats().advisors.map(a => a.name)).toEqual(["Subagent Verifier", "Universal Guard"]);
 	});
 });

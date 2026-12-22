@@ -1,68 +1,34 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { SpaceHoldGesture } from "@oh-my-pi/pi-tui/space-hold";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { keyEvent } from "./helpers/input-harness";
+import { createInputContext } from "./helpers/tcodingagen16";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 
-const CTRL_BACKSLASH = "\x1c";
-const CTRL_N = "\x0e";
+const CTRL_BACKSLASH = "ctrl+\\";
+const CTRL_N = "ctrl+n";
 
-type Listener = (data: string) => { consume?: boolean; data?: string } | undefined;
-
-/** The input-listener chain the controller installs, with a composer whose Vim mode the test sets. */
 function makeHarness(bindings: KeybindingsManager = KeybindingsManager.inMemory()) {
-	const listeners: Listener[] = [];
-	const state = { vimMode: "normal", vimEnabled: true, overlay: false, focusGeneration: 0, opened: 0 };
-	const editor = {
-		getText: () => "draft that must survive",
-		setActionKeys: () => {},
-		setCustomKeyHandler: () => {},
-		clearCustomKeyHandlers: () => {},
-		handleSpeechShortcut: () => false,
-		spaceHold: new SpaceHoldGesture(() => {}),
-		get vimMode() {
-			return state.vimMode;
-		},
-		get vimEnabled() {
-			return state.vimEnabled;
-		},
-	};
-	const ctx = {
-		ui: {
-			addInputListener: (fn: Listener) => {
-				listeners.push(fn);
-			},
-			hasOverlay: () => state.overlay,
-			requestRender: () => {},
-			addStartListener: () => {},
-			getFocused: () => editor,
-			get focusGeneration() {
-				return state.focusGeneration;
+	const state = { opened: 0 };
+	const { ctx, input, editor, setOverlayVisible } = createInputContext({
+		ctx: {
+			keybindings: bindings,
+			openTranscriptCopyMode: () => {
+				state.opened++;
+				return true;
 			},
 		},
-		handlesBtwBranchKey: () => false,
-		canCopyBtw: () => false,
-		canFollowUpBtw: () => false,
-		linkHintsActive: false,
-		editor,
-		keybindings: bindings,
-		settings,
-		dictationSpaceHold: () => undefined,
-		session: { extensionRunner: undefined },
-		focusedAgentId: undefined,
-		showStatus: () => {},
-		sidePanel: { routeInlineMouse: () => false, fullscreenActive: false, docked: false },
-		openTranscriptCopyMode: () => {
-			state.opened++;
-			return true;
-		},
-	} as unknown as InteractiveModeContext;
+	});
+	editor.setVimStartMode("normal");
+	editor.setVim(true);
+	const focus = signal<UiNode | null>(editor.field);
+	Object.assign(ctx.shell, { focused: () => focus() });
 	new InputController(ctx).setupKeyHandlers();
-	/** Whether some listener consumed `data` before it could reach the editor. */
-	const send = (data: string) => listeners.some(listener => listener(data)?.consume === true);
-	return { send, state };
+	// Observe only the interceptors, before the editor consumes ordinary Vim keys.
+	const send = (id: string) => input.interceptors.toReversed().some(fn => fn({ type: "key", key: keyEvent(id) }));
+	return { send, state, editor, focus, setOverlayVisible };
 }
 
 describe("copy mode opener sequence", () => {
@@ -96,11 +62,10 @@ describe("copy mode opener sequence", () => {
 
 	it("does nothing outside Vim Normal mode", () => {
 		const h = makeHarness();
-		h.state.vimMode = "insert";
+		h.editor.setVimStartMode("insert");
 		expect(h.send(CTRL_BACKSLASH)).toBe(false);
 		expect(h.send(CTRL_N)).toBe(false);
-		h.state.vimEnabled = false;
-		h.state.vimMode = "normal";
+		h.editor.setVim(false);
 		expect(h.send(CTRL_BACKSLASH)).toBe(false);
 		expect(h.send(CTRL_N)).toBe(false);
 		expect(h.state.opened).toBe(0);
@@ -109,17 +74,20 @@ describe("copy mode opener sequence", () => {
 	it("drops a pending Ctrl+\\ when focus or the Vim mode changes before Ctrl+N", () => {
 		const h = makeHarness();
 		h.send(CTRL_BACKSLASH);
-		h.state.focusGeneration++;
+		h.focus.set(null);
+		h.focus.set(h.editor.field);
 		expect(h.send(CTRL_N)).toBe(false);
 		h.send(CTRL_BACKSLASH);
-		h.state.vimMode = "insert";
+		h.editor.setVimStartMode("insert");
 		h.send(CTRL_N);
-		h.state.vimMode = "normal";
+		h.editor.setVimStartMode("normal");
 		expect(h.send(CTRL_N)).toBe(false);
 		h.send(CTRL_BACKSLASH);
-		h.state.overlay = true;
+		h.setOverlayVisible(true);
+		h.focus.set(null);
 		h.send(CTRL_N);
-		h.state.overlay = false;
+		h.setOverlayVisible(false);
+		h.focus.set(h.editor.field);
 		expect(h.send(CTRL_N)).toBe(false);
 		expect(h.state.opened).toBe(0);
 	});

@@ -1,6 +1,6 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { resolveSessionModelSelector } from "../config/session-model-selector";
 import { isLocalAgentSession, type AgentSessionHandle } from "../session/agent-session-handle";
 import { FAST_USAGE, runFastCommand } from "../session/fast-command";

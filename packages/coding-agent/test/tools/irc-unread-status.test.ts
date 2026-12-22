@@ -1,7 +1,15 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
-import { createStartupStatusLine } from "@oh-my-pi/pi-tui/status-line/startup";
-import type { StatusLineSegmentId, StatusLineSettings } from "@oh-my-pi/pi-tui/status-line/types";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { StatusLineSegmentId } from "../../src/config/status-line-schema";
+import type { StatusLineSettings } from "../../src/modes/view-model/status-line/types";
+import { resetSettingsForTest, Settings } from "../../src/config/settings";
+import { mountLayer } from "../helpers/layer-terminal";
+import {
+	statusLine as sessionLine,
+	statusSession,
+	statusRows,
+	disposeStatusLines,
+} from "../helpers/session-status-line";
 import { IrcBus } from "../../src/irc/bus";
 import { bindIrcUnreadStatus, IRC_TRAFFIC_ID, IrcClientModel, ircDmId } from "../../src/irc/client-model";
 import { ircHistoryMaxEntries, setIrcHistoryMaxEntries } from "../../src/irc/policy";
@@ -12,10 +20,13 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 const historyCap = ircHistoryMaxEntries();
 
 beforeAll(async () => {
-	await initTheme();
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
 });
 
+afterAll(() => resetSettingsForTest());
 afterEach(() => {
+	disposeStatusLines();
 	setIrcHistoryMaxEntries(historyCap);
 });
 
@@ -34,17 +45,8 @@ function fixture() {
 }
 
 function statusLine(rightSegments: StatusLineSegmentId[]) {
-	return createStartupStatusLine({
-		settings: { preset: "custom", leftSegments: [], rightSegments, separator: "none" },
-		gitEnabled: false,
-		autoThinking: false,
-		fastMode: false,
-		usingSubscription: false,
-		autoCompactEnabled: false,
-		compactionBoundaries: null,
-	});
+	return sessionLine(statusSession(), { preset: "custom", leftSegments: [], rightSegments, separator: "none" });
 }
-
 function mount(source: ConstructorParameters<typeof IrcClientModel>[0]) {
 	const model = new IrcClientModel(source, { operatorId: "Shayna" });
 	const client = new IrcClientComponent({
@@ -58,13 +60,18 @@ function mount(source: ConstructorParameters<typeof IrcClientModel>[0]) {
 			act: () => undefined,
 		},
 		onClose() {},
-		requestRender() {},
+		native: () => false,
+		columns: () => 120,
+		focused: () => true,
 		maxRows: () => 30,
 	});
+	const layer = mountLayer(() => client.view(), { fullscreen: true, rows: 30 });
 	return {
 		model,
 		client,
+		render: layer.render,
 		dispose() {
+			layer.dispose();
 			client.dispose();
 			model.dispose();
 		},
@@ -74,7 +81,7 @@ function mount(source: ConstructorParameters<typeof IrcClientModel>[0]) {
 describe("IRC unviewed count", () => {
 	it("keeps the number through a default Alt+I that lands on Traffic, until each conversation is viewed", async () => {
 		const { source, send } = fixture();
-		const { model, client, dispose } = mount(source);
+		const { model, client, render, dispose } = mount(source);
 		try {
 			model.trackUnviewed(true);
 			await send("A", "B", "between agents");
@@ -86,7 +93,7 @@ describe("IRC unviewed count", () => {
 
 			// Nothing notified her, so the real default open lands on Traffic; rendering it marks every entry read.
 			client.open("resume");
-			client.render(120);
+			render(120);
 			expect(model.selected).toBe(IRC_TRAFFIC_ID);
 			expect(model.unread()).toBe(0);
 			expect(model.unviewed()).toBe(3);
@@ -112,7 +119,7 @@ describe("IRC unviewed count", () => {
 
 	it("deducts only the conversation a default Alt+I lands on when a message notified the operator", async () => {
 		const { source, send } = fixture();
-		const { model, client, dispose } = mount(source);
+		const { model, client, render, dispose } = mount(source);
 		try {
 			model.trackUnviewed(true);
 			await send("A", "B", "between agents");
@@ -122,7 +129,7 @@ describe("IRC unviewed count", () => {
 			expect(model.arrivedSinceOpen).toBe(true);
 
 			client.open("resume");
-			client.render(120);
+			render(120);
 			expect(model.selected).toBe(ircDmId("B", "Shayna"));
 			expect(model.unviewed()).toBe(2);
 			expect(model.arrivedSinceOpen).toBe(false);
@@ -242,24 +249,29 @@ describe("IRC unread status-line binding", () => {
 		const model = new IrcClientModel(source, { operatorId: "Shayna" });
 		const line = statusLine(["irc_unread_hex"]);
 		let renders = 0;
-		const release = bindIrcUnreadStatus(model, line, () => renders++);
+		const release = bindIrcUnreadStatus(model, line, () => {
+			renders++;
+			line.refresh();
+		});
 		try {
-			expect(Bun.stripANSI(line.getTopBorder(120).content)).not.toContain("0x");
+			expect(Bun.stripANSI(statusRows(line.settings(), line.facts(), 120).join("\n"))).not.toContain("0x");
 			for (let i = 0; i < 300; i++) await send("A", "B", `chatter ${i}`);
 			expect(renders).toBe(300);
-			expect(line.getTopBorder(120).content).toContain(`${theme.getFgAnsi("accent")}0x12C`);
+			expect(statusRows(line.settings(), line.facts(), 120).join("\n")).toContain(
+				currentTheme().fg("accent", "0x12C"),
+			);
 
 			model.open();
 			expect(renders).toBe(301);
-			const opened = line.getTopBorder(120).content;
-			expect(opened).toContain(`${theme.getFgAnsi("muted")}0x12C`);
-			expect(opened).not.toContain(`${theme.getFgAnsi("accent")}0x12C`);
+			const opened = statusRows(line.settings(), line.facts(), 120).join("\n");
+			expect(opened).toContain(currentTheme().fg("muted", "0x12C"));
+			expect(opened).not.toContain(currentTheme().fg("accent", "0x12C"));
 
 			model.select(ircDmId("A", "B"));
-			expect(Bun.stripANSI(line.getTopBorder(120).content)).not.toContain("0x");
+			expect(Bun.stripANSI(statusRows(line.settings(), line.facts(), 120).join("\n"))).not.toContain("0x");
 		} finally {
 			release();
-			line.dispose();
+
 			model.dispose();
 		}
 	});
@@ -269,27 +281,30 @@ describe("IRC unread status-line binding", () => {
 		const model = new IrcClientModel(source, { operatorId: "Shayna" });
 		const line = statusLine(["time"]);
 		let renders = 0;
-		const release = bindIrcUnreadStatus(model, line, () => renders++);
+		const release = bindIrcUnreadStatus(model, line, () => {
+			renders++;
+			line.refresh();
+		});
 		try {
 			await send("A", "B", "not shown anywhere");
 			expect(model.unviewed()).toBe(0);
 			expect(renders).toBe(0);
 
 			const custom: StatusLineSettings = { preset: "custom", leftSegments: [], separator: "none" };
-			line.updateSettings({ ...custom, rightSegments: ["irc_unread"] });
+			line.previewSettings({ ...custom, rightSegments: ["irc_unread"] });
 			expect(model.unviewed()).toBe(1);
 			await send("A", "B", "now shown");
 			expect(renders).toBe(1);
-			expect(Bun.stripANSI(line.getTopBorder(120).content)).toContain("2");
+			expect(Bun.stripANSI(statusRows(line.settings(), line.facts(), 120).join("\n"))).toContain("2");
 
-			line.updateSettings({ ...custom, rightSegments: ["time"] });
+			line.previewSettings({ ...custom, rightSegments: ["time"] });
 			expect(model.unviewed()).toBe(0);
-			line.updateSettings({ ...custom, rightSegments: ["irc_unread"] });
+			line.previewSettings({ ...custom, rightSegments: ["irc_unread"] });
 			release();
 			expect(model.unviewed()).toBe(0);
 		} finally {
 			release();
-			line.dispose();
+
 			model.dispose();
 		}
 	});

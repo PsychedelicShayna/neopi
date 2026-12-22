@@ -4,10 +4,10 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	buildSessionModelScope,
-	ModelBrowser,
 	type ModelBrowserPerf,
 	type ModelBrowserSource,
-} from "@oh-my-pi/pi-tui/overlays/model-browser";
+} from "../src/modes/view-model/overlays/model-browser";
+import { ModelBrowserState } from "../src/ui/overlays/pickers/model-browser-state";
 import { Settings } from "../src/config/settings";
 import { ModelRegistry } from "../src/config/model-registry";
 import { AgentSession } from "../src/session/agent-session";
@@ -81,7 +81,7 @@ describe("read-only native model selector", () => {
 		};
 		const catalog = registry(models);
 		const scope = buildSessionModelScope(source, catalog, []);
-		const picker = new ModelBrowser(source);
+		const picker = new ModelBrowserState(source);
 		picker.setRoles(scope.roles);
 		picker.setMruOrder(scope.mruOrder);
 		picker.setItems(scope.items);

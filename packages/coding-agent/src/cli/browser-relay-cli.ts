@@ -1,118 +1,112 @@
 /**
- * `npi browser-relay` implementation: serve the local CDP relay and install
- * its Chrome extension. Standalone CLI command — console output here is
- * intentional user-facing output.
+ * `omp browser-relay` implementation: install and sync the omp Chrome extension, restart Chrome without the debugging
+ * infobar, and run its native host (which serves the browser relay while Chrome runs). Standalone CLI command —
+ * console output here is intentional user-facing output.
  */
-import * as path from "node:path";
-import { APP_NAME, PRODUCT_NAME, VERSION } from "@oh-my-pi/pi-utils";
-import { t } from "@oh-my-pi/pi-utils/i18n";
-import { probeRelayServer } from "../tools/browser/relay/daemon";
-import { defaultRelayExtensionDir, writeRelayExtension } from "../tools/browser/relay/extension-files";
-import { DEFAULT_RELAY_URL } from "../tools/browser/relay/kind";
-import { type RelayServer, startRelayServer } from "../tools/browser/relay/server";
 
-export const BROWSER_RELAY_ACTIONS = ["serve", "install"] as const;
+import { Settings } from "../config/settings";
+import {
+	browserRunsWith,
+	relayBrowserName,
+	relayChromiumBrowser,
+	startBrowser,
+	stopBrowser,
+} from "../tools/browser/relay/chromium-profiles";
+import { defaultRelayExtensionDir } from "../tools/browser/relay/extension-files";
+import { installRelayExtension, registeredRelayExtensionIds, syncRelayInstalls } from "../tools/browser/relay/installs";
+import { runNativeHost } from "../tools/browser/relay/native-host";
+import { registerRelayNativeHost } from "../tools/browser/relay/native-host-manifest";
+import { cfgBrowserRelayBrowser, type RelayBrowserPreference } from "../tools/browser/settings";
+import { t } from "@oh-my-pi/pi-utils/i18n";
+import { APP_NAME, PRODUCT_NAME } from "@oh-my-pi/pi-utils";
+
+/** Subcommands supported by `omp browser-relay`. */
+export const BROWSER_RELAY_ACTIONS = ["install", "sync", "chill", "native-host"] as const;
+
+/** Chrome switch that hides the "started debugging this browser" infobar from `chrome.debugger` extensions. */
+const SILENT_DEBUGGER_SWITCH = "--silent-debugger-extension-api";
+
+/** Selected browser-relay subcommand. */
 export type BrowserRelayAction = (typeof BROWSER_RELAY_ACTIONS)[number];
 
 export interface BrowserRelayCommandArgs {
 	action: BrowserRelayAction;
-	port: number;
-	token?: string;
-	/** Install target directory; defaults to ~/.omp/browser-relay/extension. */
 	dir?: string;
-	/** Gather tabs the agent actively drives into a 'NeoPi' Chrome tab group (default true). */
-	group?: boolean;
-	verbose?: boolean;
 }
-
-/** Default port of the relay endpoint (kept in sync with DEFAULT_RELAY_URL). */
-export const DEFAULT_RELAY_PORT = Number(new URL(DEFAULT_RELAY_URL).port);
 
 export async function runBrowserRelayCommand(args: BrowserRelayCommandArgs): Promise<void> {
-	if (args.action === "install") {
-		await runInstall(args.dir);
-		return;
+	switch (args.action) {
+		case "install":
+			return runInstall(args.dir);
+		case "sync":
+			return runSync();
+		case "chill":
+			return runChill();
+		case "native-host":
+			return runNativeHost();
 	}
-	await runServe(args);
 }
 
-async function runInstall(dirOverride: string | undefined): Promise<void> {
-	const dir = dirOverride ? path.resolve(dirOverride) : defaultRelayExtensionDir();
-	await writeRelayExtension(dir, VERSION);
+async function runSync(): Promise<void> {
+	const results = await syncRelayInstalls();
+	if (results.length === 0) {
+		console.log(t("cli.commands.browser-relay.noInstalls", { app: APP_NAME }));
+		return;
+	}
+	let failed = false;
+	for (const result of results) {
+		if (result.status === "failed") {
+			failed = true;
+			console.error(`${result.dir}: failed (${result.error})`);
+		} else {
+			console.log(`${result.dir}: ${result.status}`);
+		}
+	}
+	if (failed) process.exitCode = 1;
+}
+
+/** Why no browser was selected: none is installed, or not the one `browser.relayBrowser` names. */
+function missingBrowserMessage(preference: RelayBrowserPreference): string {
+	if (preference === "auto") return "No supported Chromium browser was found.";
+	return `${relayBrowserName(preference)} is not installed (browser.relayBrowser is "${preference}").`;
+}
+
+/**
+ * Restarts the relay browser with {@link SILENT_DEBUGGER_SWITCH}, restoring its tabs. A browser that does not quit
+ * gracefully is killed; its tabs are restored all the same.
+ */
+async function runChill(): Promise<void> {
+	const preference = cfgBrowserRelayBrowser.get(await Settings.init());
+	const browser = await relayChromiumBrowser(preference);
+	if (!browser) {
+		console.error(missingBrowserMessage(preference));
+		process.exitCode = 1;
+		return;
+	}
+	const restarted = await stopBrowser(browser);
+	await startBrowser(browser, [SILENT_DEBUGGER_SWITCH, "--restore-last-session"]);
+	const deadline = Date.now() + 10_000;
+	while (!browserRunsWith(browser, SILENT_DEBUGGER_SWITCH)) {
+		if (Date.now() >= deadline) {
+			console.error(
+				`${browser.name} launched, but ${SILENT_DEBUGGER_SWITCH} was not detected; check chrome://version.`,
+			);
+			process.exitCode = 1;
+			return;
+		}
+		await Bun.sleep(250);
+	}
+	console.log(`${restarted ? "Restarted" : "Started"} ${browser.name} with ${SILENT_DEBUGGER_SWITCH}.`);
+}
+
+async function runInstall(dirOverride?: string): Promise<void> {
+	console.log(t("cli.commands.browser-relay.permissions"));
+	const dir = await installRelayExtension(dirOverride ?? defaultRelayExtensionDir());
+	await registerRelayNativeHost(await registeredRelayExtensionIds());
 	console.log(t("cli.commands.browser-relay.installed", { product: PRODUCT_NAME, path: dir }));
-	console.log("");
 	console.log(t("cli.commands.browser-relay.chromeSetup"));
 	console.log(t("cli.commands.browser-relay.developerMode"));
 	console.log(t("cli.commands.browser-relay.loadUnpacked", { path: dir }));
 	console.log(t("cli.commands.browser-relay.enableMode", { app: APP_NAME }));
-	console.log("");
-	console.log(t("cli.commands.browser-relay.startsAutomatically", { app: APP_NAME }));
-	console.log(t("cli.commands.browser-relay.manualStart", { app: APP_NAME }));
 	console.log(t("cli.commands.browser-relay.connectionBadge"));
-	if (!dirOverride) console.log(t("cli.commands.browser-relay.autoUpdate", { app: APP_NAME }));
-	console.log(t("cli.commands.browser-relay.oldErrors"));
-}
-
-async function runServe(args: BrowserRelayCommandArgs): Promise<void> {
-	const log = args.verbose
-		? (message: string, data?: Record<string, unknown>) => {
-				console.error(`[relay] ${message}${data ? ` ${JSON.stringify(data)}` : ""}`);
-			}
-		: undefined;
-	let relay: RelayServer;
-	try {
-		relay = startRelayServer({ port: args.port, token: args.token, group: args.group !== false, log });
-	} catch (err) {
-		// The port is machine-global while relays can be started by any project's
-		// broker (or by hand): losing the bind to a live relay is success.
-		if (err instanceof Error && "code" in err && err.code === "EADDRINUSE") {
-			if (await probeRelayServer(`http://127.0.0.1:${args.port}`)) {
-				console.log(
-					t("cli.commands.browser-relay.alreadyRunning", {
-						product: PRODUCT_NAME,
-						url: `http://127.0.0.1:${args.port}`,
-					}),
-				);
-				return;
-			}
-			console.error(t("cli.commands.browser-relay.portConflict", { port: args.port, product: PRODUCT_NAME }));
-			process.exit(1);
-		}
-		throw err;
-	}
-
-	console.log(`${PRODUCT_NAME} browser relay listening on http://127.0.0.1:${args.port}`);
-	console.log(
-		t("cli.commands.browser-relay.extensionEndpoint", {
-			url: `ws://127.0.0.1:${args.port}/ext${args.token ? "?token=***" : ""}`,
-		}),
-	);
-	const defaultEnable = `${APP_NAME} config set browser.relay true`;
-	const enable =
-		args.port === DEFAULT_RELAY_PORT
-			? defaultEnable
-			: `${defaultEnable} && ${APP_NAME} config set browser.relayUrl http://127.0.0.1:${args.port}`;
-	console.log(t("cli.commands.browser-relay.enableCommand", { command: enable }));
-	console.log(t("cli.commands.browser-relay.waitingExtension", { product: PRODUCT_NAME, app: APP_NAME }));
-
-	let announced = false;
-	const readiness = setInterval(() => {
-		if (relay.bridge.ready && !announced) {
-			announced = true;
-			console.log(t("cli.commands.browser-relay.connected", { product: PRODUCT_NAME }));
-		} else if (!relay.bridge.ready && announced) {
-			announced = false;
-			console.log(t("cli.commands.browser-relay.disconnected"));
-		}
-	}, 500);
-
-	const shutdown = () => {
-		clearInterval(readiness);
-		relay.stop();
-		process.exit(0);
-	};
-	process.on("SIGINT", shutdown);
-	process.on("SIGTERM", shutdown);
-	// Serve runs until SIGINT/SIGTERM; keep the process alive.
-	await new Promise<never>(() => {});
 }

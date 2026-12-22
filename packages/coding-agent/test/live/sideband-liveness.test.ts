@@ -10,18 +10,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthStorage, OAuthAccess } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { LiveSessionController, type LiveTranscript } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { LiveSessionController, type LiveTranscript } from "@oh-my-pi/pi-coding-agent/neolive/controller";
 import {
 	buildSessionContextAppend,
 	type LiveClientMessage,
 	type LiveServerEvent,
-} from "@oh-my-pi/pi-coding-agent/live/protocol";
+} from "@oh-my-pi/pi-coding-agent/neolive/protocol";
 import * as neoproxy from "@oh-my-pi/pi-coding-agent/live/neoproxy";
 import {
 	type LiveDeliveryNotice,
 	LiveTransport,
 	type LiveTransportOptions,
-} from "@oh-my-pi/pi-coding-agent/live/transport";
+} from "@oh-my-pi/pi-coding-agent/neolive/transport";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as natives from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -35,14 +35,14 @@ const SOCKET_CLOSED = 3;
 class FakePeer {
 	static instances: FakePeer[] = [];
 	readonly #onEvent: (error: Error | null, payload: string) => void;
-	readonly #onLevel: (error: Error | null, level: number) => void;
+	readonly #onLevel: (error: Error | null, levels: { input: number; output: number }) => void;
 	/** Client events sent over the data channel. */
 	readonly sent: LiveClientMessage[] = [];
 	rejectSends = false;
 
 	constructor(
 		onEvent: (error: Error | null, payload: string) => void,
-		onLevel: (error: Error | null, level: number) => void,
+		onLevel: (error: Error | null, levels: { input: number; output: number }) => void,
 	) {
 		this.#onEvent = onEvent;
 		this.#onLevel = onLevel;
@@ -75,7 +75,7 @@ class FakePeer {
 
 	/** One speaker output-level window. */
 	level(level: number): void {
-		this.#onLevel(null, level);
+		this.#onLevel(null, { input: 0, output: level });
 	}
 }
 
@@ -166,7 +166,7 @@ class FakeSideband {
 function installFakes(): void {
 	vi.spyOn(natives, "LiveWebRtcPeer").mockImplementation(function (
 		onEvent: (error: Error | null, payload: string) => void,
-		onLevel: (error: Error | null, level: number) => void,
+		onLevel: (error: Error | null, levels: { input: number; output: number }) => void,
 	) {
 		return new FakePeer(onEvent, onLevel);
 	} as never);
@@ -222,7 +222,7 @@ function routeOptions(route: Route): Pick<LiveTransportOptions, "authStorage" | 
 	return {
 		authStorage: { oauth: { access: async () => undefined } } as unknown as AuthStorage,
 		endpoint: undefined,
-		modelRegistry: { getConfigFile: () => "models.yml" },
+		modelRegistry: { modelsConfigPath: () => "models.yml" },
 	};
 }
 

@@ -33,13 +33,18 @@ export class DialogRegistry {
 		return this.#revision;
 	}
 
+	hasFamily(family: DialogFamily): boolean {
+		for (const dialog of this.#open.values()) if (dialog.family === family) return true;
+		return false;
+	}
+
 	list(): DialogSummary[] {
 		return [...this.#open.values()].map(dialog => ({
 			dialogId: dialog.dialogId,
 			family: dialog.family,
 			kind: dialog.kind,
 			title: dialog.title,
-			answerable: true,
+			answerable: dialog.canSettle?.() ?? true,
 			openedBy: dialog.openedBy,
 			schema: dialog.schema,
 			openedAt: dialog.openedAt,

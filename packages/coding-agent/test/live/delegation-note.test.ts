@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { prompt } from "@oh-my-pi/pi-utils";
+import { compilePromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../../src/config/settings";
 import type { AgentSession } from "../../src/session/agent-session";
@@ -10,11 +10,11 @@ import {
 	type LiveDelegationDetails,
 	LIVE_VOICE_NOTE_ENTRY_TYPE,
 } from "../../src/live/delegation-note";
-import { LiveSessionController } from "../../src/live/controller";
+import { LiveSessionController } from "../../src/neolive/controller";
 import liveClientProtocolTemplate from "../../src/live/prompts/live-client-protocol.md" with { type: "text" };
-import liveInstructionsTemplate from "../../src/live/prompts/live-instructions.md" with { type: "text" };
+import liveInstructionsTemplate from "../../src/neolive/prompts/live-instructions.md" with { type: "text" };
 import voiceAgentNoteTemplate from "../../src/live/prompts/voice-agent-note.md" with { type: "text" };
-import type { LiveClientMessage, LiveServerEvent } from "../../src/live/protocol";
+import type { LiveClientMessage, LiveServerEvent } from "../../src/neolive/protocol";
 
 function delegation(id: string, text: string): LiveServerEvent {
 	return {
@@ -166,7 +166,9 @@ describe("live delegation provenance", () => {
 		const voice = "Should I check the tests too?";
 		const { content, details } = buildLiveDelegationMessage(operator, voice, true);
 		expect(content.startsWith(operator + "\n\n")).toBe(true);
-		expect(content.slice(operator.length + 2)).toBe(prompt.compile(voiceAgentNoteTemplate)({ voice }));
+		expect(content.slice(operator.length + 2)).toBe(
+			compilePromptAsset("live/voice-agent-note.md", voiceAgentNoteTemplate)({ voice }),
+		);
 		expect(voiceAgentNoteTemplate.endsWith("</voice-agent-note>\n")).toBe(true);
 		expect(details).toEqual({ operator, voice });
 	});
@@ -183,10 +185,10 @@ describe("live delegation provenance", () => {
 			details: { operator, voice },
 		});
 		expect(buildLiveDelegationMessage(operator, voice, true).content).toBe(
-			`${operator}\n\n${prompt.compile(voiceAgentNoteTemplate)({ voice })}`,
+			`${operator}\n\n${compilePromptAsset("live/voice-agent-note.md", voiceAgentNoteTemplate)({ voice })}`,
 		);
 		expect(buildLiveDelegationMessage("", voice, true)).toEqual({
-			content: prompt.compile(voiceAgentNoteTemplate)({ voice }),
+			content: compilePromptAsset("live/voice-agent-note.md", voiceAgentNoteTemplate)({ voice }),
 			details: { operator: "", voice },
 		});
 	});

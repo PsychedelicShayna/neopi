@@ -14,7 +14,7 @@ import {
 	resolvePromptAsset,
 	withPromptAssetBatch,
 } from "@oh-my-pi/pi-utils/prompt-assets";
-import { TemplateSyntaxError } from "@oh-my-pi/pi-utils/template";
+import { TemplateError } from "@oh-my-pi/pi-utils/template";
 
 let root: string;
 let cwd: string;
@@ -161,24 +161,25 @@ describe("whole-file prompt asset resolution", () => {
 });
 
 describe("invalid override policy and provenance", () => {
-	it("fails closed for core assets with original error spans and file provenance", async () => {
-		await Bun.write(projectFile(), "Header\n  {{#if ready}}\ntext\n");
+	it("fails closed for core assets with original error coordinates and file provenance", async () => {
+		await Bun.write(projectFile(), "Header\n  {% if ready %}\ntext\n");
 		try {
 			resolvePromptAsset(id, bundled, options());
 			throw new Error("Expected core template failure");
 		} catch (error) {
-			expect(error).toBeInstanceOf(TemplateSyntaxError);
-			if (!(error instanceof TemplateSyntaxError)) throw error;
+			expect(error).toBeInstanceOf(TemplateError);
+			if (!(error instanceof TemplateError)) throw error;
 			expect(error.message).toContain(projectFile());
-			expect(error).toMatchObject({ line: 2, column: 3, expression: "{{#if ready}}" });
+			expect(error).toMatchObject({ line: 2, column: 3 });
+			expect(error.message).toContain("{% if ready %}");
 		}
-		expect(inspectPromptAsset(id, bundled, options()).text).toBe("Header\n  {{#if ready}}\ntext\n");
+		expect(inspectPromptAsset(id, bundled, options()).text).toBe("Header\n  {% if ready %}\ntext\n");
 		expect(getPromptAssetProvenance(options())).toEqual([]);
 	});
 
 	it("warns once for a broken notice and falls back until it is repaired", async () => {
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-		await Bun.write(projectFile(), "{{#if broken}}");
+		await Bun.write(projectFile(), "{% if broken %}");
 		const noticeOptions = { ...options(), kind: "notice" as const };
 		expect(resolvePromptAsset(id, bundled, noticeOptions)).toMatchObject({ text: bundled, source: "bundled" });
 		expect(resolvePromptAsset(id, bundled, noticeOptions).source).toBe("bundled");
@@ -208,9 +209,9 @@ describe("invalid override policy and provenance", () => {
 		expect(getPromptAssetProvenance(options())[0].source).toBe("bundled");
 	});
 
-	it("falls back for unknown notice helpers and records the effective bundled asset", async () => {
+	it("falls back for unknown notice filters and records the effective bundled asset", async () => {
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-		await Bun.write(projectFile(), "{{missingPromptHelper username}}");
+		await Bun.write(projectFile(), "{{ username | missingPromptFilter }}");
 		expect(
 			renderPromptAsset(
 				id,
@@ -226,19 +227,19 @@ describe("invalid override policy and provenance", () => {
 		expect(getPromptAssetProvenance(options())[0].source).toBe("bundled");
 	});
 
-	it("includes override provenance when a core helper fails during rendering", async () => {
-		await Bun.write(projectFile(), "{{missingPromptHelper username}}");
+	it("includes override provenance when a core filter fails during rendering", async () => {
+		await Bun.write(projectFile(), "{{ username | missingPromptFilter }}");
 		expect(() => renderPromptAsset(id, bundled, { username: "Ada" }, options())).toThrow(projectFile());
 	});
 
-	it("preserves unformatted compilation and catches delayed notice helper failures", async () => {
+	it("preserves interpolated whitespace and catches delayed notice filter failures", async () => {
 		spyOn(logger, "warn").mockImplementation(() => {});
-		const baseline = "\n  {{username}}  \n";
-		await Bun.write(projectFile(), "{{jsonStringify value}}");
+		const baseline = "{{username}}";
+		await Bun.write(projectFile(), "{{ value | tojson }}");
 		const compiled = compilePromptAsset(id, baseline, { ...options(), kind: "notice" });
 		const value: { self?: unknown } = {};
 		value.self = value;
-		expect(compiled({ username: "Ada", value })).toBe("\n  Ada  \n");
+		expect(compiled({ username: "\n  Ada  \n", value })).toBe("\n  Ada  \n");
 		expect(getPromptAssetProvenance(options())[0].source).toBe("bundled");
 		expect(compiled({ value: "fine" })).toBe('"fine"');
 		expect(getPromptAssetProvenance(options())[0].source).toBe("project");
@@ -259,8 +260,8 @@ describe("prompt asset batches", () => {
 			source: "project",
 			text: "Valid {{username}}",
 		});
-		writeSync(projectFile(), "Broken {{#if ready}} without a close");
-		expect(() => resolvePromptAsset(id, bundled, options())).toThrow(TemplateSyntaxError);
+		writeSync(projectFile(), "Broken {% if ready %} without a close");
+		expect(() => resolvePromptAsset(id, bundled, options())).toThrow(TemplateError);
 		fsSync.rmSync(projectFile());
 		expect(resolvePromptAsset(id, bundled, options()).source).toBe("bundled");
 	});
