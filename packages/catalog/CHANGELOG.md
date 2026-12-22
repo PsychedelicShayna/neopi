@@ -20,6 +20,11 @@
 
 ### Fixed
 
+- GPT-6.3 Astra on Codex shows its real cost ($8 input, $0.40 cached, $40 output per million tokens) instead of appearing free.
+- Prices, context windows and output limits of existing models match upstream's current catalog, including GPT-5.6 Sol at $5/$30 and $10/$45 above 272K input.
+- Gemini 3.6 to 3.8 Flash and Gemini 4 cache writes switch to their January 2027 prices on the day Google does.
+- Intelligence scores all use the current Artificial Analysis index, so older models no longer rank too high.
+- GPT-6.3 system prompts are cached on the Responses API instead of being billed in full every turn.
 - Claude models newer than the installed build get their context window, output limit and image support from Anthropic instead of having none, so they auto-compact ([#23844](https://github.com/can1357/oh-my-pi/pull/23844)).
 - Unbundled `gpt-image-*` models are no longer dropped from OpenAI discovery, and unbundled Jev models from OpenCode Zen route as judgments instead of chat. ([#735](https://github.com/PsychedelicShayna/neopi/issues/735))
 - Catalog capabilities drop unsupported sampling fields on Responses endpoints and affected OpenCode Go DeepSeek deployments without dropping the fields they accept ([#759](https://github.com/PsychedelicShayna/neopi/issues/759)).
