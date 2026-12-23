@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { StreamingAudioPlayer } from "../tts/streaming-player";
 import { EVENT_AUDIO_IDS, isStreamingCue, record } from "./events";
 import { ownEventAudio } from "./activity";
@@ -18,7 +19,47 @@ export function expandAudioPath(value: string): string {
 			: path.resolve(value);
 }
 
+interface Normalization {
+	ceilingDbtp: number;
+	clips: Record<string, unknown>;
+}
+
+async function readNormalization(archiveRoot: string): Promise<Normalization | undefined> {
+	const filename = path.join(archiveRoot, "normalization.json");
+	const stat = await fs.lstat(filename).catch(error => {
+		if (!isEnoent(error)) throw error;
+	});
+	if (!stat) return;
+	if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw new Error("expected a regular file up to 8 MiB");
+	const profile = record(await Bun.file(filename).json());
+	const clips = record(profile?.clips);
+	const ceiling = profile?.ceilingDbtp;
+	if (profile?.version !== 1 || !clips || typeof ceiling !== "number" || !Number.isFinite(ceiling) || ceiling > 0)
+		throw new Error("expected version 1, clips and a non-positive ceilingDbtp");
+	return { clips, ceilingDbtp: ceiling };
+}
+
+function clipTrim(profile: Normalization | undefined, relative: string, peak: number): number {
+	if (!profile) return 1;
+	const entry = record(profile.clips[relative]);
+	const gain = entry?.gainDb;
+	const measuredPeak = entry?.peakDbtp;
+	if (
+		typeof gain !== "number" ||
+		!Number.isFinite(gain) ||
+		typeof measuredPeak !== "number" ||
+		!Number.isFinite(measuredPeak)
+	)
+		return 1;
+	// Respect the measured true peak and the preview's sample cap, even for a replaced file.
+	const db = Math.min(gain, profile.ceilingDbtp - measuredPeak);
+	const ceiling = Math.min(0.79, 10 ** (profile.ceilingDbtp / 20));
+	return Math.min(10 ** (db / 20), ceiling / Math.max(0.00001, peak));
+}
+
 interface Clip {
+	peak: number;
+	trim: number;
 	samples: Float32Array;
 	stamp: string;
 }
@@ -137,6 +178,11 @@ export class EventSoundPlayer {
 		}
 		const selected = new Set(assignments.values());
 		if (selected.size > MAX_FILES) throw new Error(`more than ${MAX_FILES} selected clips`);
+		const profile = await readNormalization(archiveRoot).catch(error => {
+			if (generation === this.#generation)
+				this.#warn("normalization", `ignoring normalization.json: ${String(error)}`);
+			return undefined;
+		});
 		const cache = new Map<string, Clip>();
 		let bytes = 0;
 		for (const filename of selected) {
@@ -183,7 +229,11 @@ export class EventSoundPlayer {
 						if (buffer.byteLength === 0 || buffer.byteLength % 4 !== 0) throw new Error("empty or corrupt audio");
 						if (buffer.byteLength / 4 > SAMPLE_RATE * MAX_SECONDS)
 							throw new Error(`clip exceeds ${MAX_SECONDS} seconds`);
-						clip = { samples: new Float32Array(buffer), stamp };
+						const samples = new Float32Array(buffer);
+						let peak = 0;
+						for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+						if (!Number.isFinite(peak)) throw new Error("non-finite audio samples");
+						clip = { samples, stamp, peak, trim: 1 };
 					} finally {
 						clearTimeout(timeout);
 						if (this.#decoder === process) this.#decoder = undefined;
@@ -191,7 +241,8 @@ export class EventSoundPlayer {
 				}
 				bytes += clip.samples.byteLength;
 				if (bytes > MAX_PCM_BYTES) throw new Error("selected PCM exceeds 32 MiB");
-				cache.set(filename, clip);
+				const relative = path.relative(archiveRoot, filename).split(path.sep).join("/");
+				cache.set(filename, { ...clip, trim: clipTrim(profile, relative, clip.peak) });
 			} catch (error) {
 				if (generation !== this.#generation) return;
 				this.#warn(`clip:${filename}`, `${filename}: ${String(error)}; skipped`);
@@ -237,9 +288,11 @@ export class EventSoundPlayer {
 		this.#priorityTimer.unref();
 		this.#releaseAudio = ownEventAudio(() => this.#stop());
 		const gain = this.options.gain();
-		player.setGain(Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 0.35);
+		const master = Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 0.35;
+		const clip = this.#mapping.get(id)!;
+		player.setGain(master * clip.trim);
 		player.start(SAMPLE_RATE);
-		player.write(this.#mapping.get(id)!.samples);
+		player.write(clip.samples);
 		void player
 			.end()
 			.catch(error => this.#warn("playback", `playback failed: ${String(error)}`))
