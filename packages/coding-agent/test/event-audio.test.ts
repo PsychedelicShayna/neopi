@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,6 +6,8 @@ import { AsyncJobManager } from "../src/async/job-manager";
 import { sessionAudioEvents } from "../src/event-audio/events";
 import { eventAudioPlaying, ownEventAudio, preemptEventAudio } from "../src/event-audio/activity";
 import { EventSoundPlayer } from "../src/event-audio/player";
+import { StreamingAudioPlayer } from "../src/tts/streaming-player";
+import { encodeWav } from "../src/tts/wav";
 
 const directories: string[] = [];
 const players: EventSoundPlayer[] = [];
@@ -106,6 +108,69 @@ describe("event audio classification", () => {
 });
 
 describe("curated mapping contract", () => {
+	test.skipIf(!Bun.which("ffmpeg"))(
+		"reloads trims independently of cached PCM and applies the master last",
+		async () => {
+			const key = "audio/group/cue.wav";
+			const mapping = await mappingFile({ [key]: { status: "assigned", events: ["tool.start"] } });
+			const directory = path.dirname(mapping);
+			const profile = path.join(directory, "normalization.json");
+			await Bun.write(path.join(directory, key), encodeWav(new Float32Array(240).fill(-0.25), 24_000));
+			const warnings: string[] = [];
+			const sounds = player(warnings);
+			sounds.setEnabled(true);
+			const start = spyOn(StreamingAudioPlayer.prototype, "start").mockImplementation(() => {});
+			const write = spyOn(StreamingAudioPlayer.prototype, "write").mockImplementation(() => {});
+			const gain = spyOn(StreamingAudioPlayer.prototype, "setGain");
+			let time = 0;
+			const clock = spyOn(performance, "now").mockImplementation(() => (time += 1000));
+			async function check(trim: number) {
+				await sounds.reload(mapping);
+				gain.mockClear();
+				sounds.play(["tool.start"]);
+				expect(gain).toHaveBeenCalledTimes(1);
+				expect(gain.mock.calls[0]![0]).toBeCloseTo(0.35 * trim, 6);
+				expect(write.mock.calls.at(-1)![0]).toBe(write.mock.calls[0]![0]);
+			}
+			async function setTrim(gainDb: number, peakDbtp: number | null, ceilingDbtp = -2) {
+				await Bun.write(
+					profile,
+					JSON.stringify({ version: 1, ceilingDbtp, clips: { [key]: { gainDb, peakDbtp } } }),
+				);
+			}
+			try {
+				await check(1);
+				await setTrim(6, -12);
+				await check(10 ** (6 / 20));
+				await setTrim(-8, -12);
+				await check(10 ** (-8 / 20));
+				await setTrim(12, -1);
+				await check(10 ** (-1 / 20));
+				await setTrim(60, -80);
+				await check(0.79 / 0.25);
+				await setTrim(60, -80, -6);
+				await check(10 ** (-6 / 20) / 0.25);
+				await setTrim(6, null);
+				await check(1);
+				expect(warnings).toHaveLength(0);
+				await Bun.write(profile, "{");
+				await check(1);
+				expect(warnings).toHaveLength(1);
+				expect(warnings[0]).toContain("ignoring normalization.json");
+				await setTrim(-6, -12);
+				await check(10 ** (-6 / 20));
+				await fs.unlink(profile);
+				await check(1);
+				expect(warnings).toHaveLength(1);
+			} finally {
+				clock.mockRestore();
+				gain.mockRestore();
+				write.mockRestore();
+				start.mockRestore();
+			}
+		},
+	);
+
 	test("does not resolve duplicate assignments by first or last clip", async () => {
 		const warnings: string[] = [];
 		const filename = await mappingFile({

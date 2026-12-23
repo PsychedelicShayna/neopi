@@ -244,6 +244,7 @@
 - Eval `completion()` accepts `provider/model[:effort]` and `@role[:effort]` selectors in addition to the `smol`, `default` and `slow` tiers; bad selectors fail before any request ([#230](https://github.com/PsychedelicShayna/neopi/issues/230)).
 ### Fixed
 
+- Event sounds now use per-clip loudness adjustments from the archive’s optional `normalization.json` during playback.
 - The IRC client in Tern no longer lags in conversations with hundreds of long messages: it lays out at most 100 messages at a time, with rows to show earlier or newer ones ([#1057](https://github.com/PsychedelicShayna/neopi/issues/1057)).
 - Cancelling a root's work no longer reports it settled while a subagent it interrupted during startup is still listed as running, including subagents placed on worker threads ([#1076](https://github.com/PsychedelicShayna/neopi/issues/1076)).
 - A deleted session stays deleted when a failed switch away from it rolls back, instead of being recreated by later writes ([#1067](https://github.com/PsychedelicShayna/neopi/issues/1067)).

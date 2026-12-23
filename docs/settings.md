@@ -1558,7 +1558,7 @@ always start off. No sounds are bundled or selected automatically.
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `eventAudio.mappingPath` | string | `~/.omp/sounds/trekcore/curation.json` | Curated version-1 mapping. Clip keys must be relative `audio/...` paths under this file's archive directory; absolute paths, traversal and escaping symlinks are rejected. |
-| `eventAudio.gain` | number | `0.35` | Native playback gain, clamped to 0–1. |
+| `eventAudio.gain` | number | `0.35` | Master gain after clip normalization, clamped to 0–1. |
 | `eventAudio.minIntervalMs` | number | `250` | Global minimum spacing between cues, clamped to 100–10000 ms. |
 | `eventAudio.streamIntervalMs` | number | `1200` | Additional shared spacing for deltas, progress, previews and raw child events, at least the global minimum and at most 60000 ms. |
 
@@ -1569,6 +1569,14 @@ silent. One clip may serve several events; an event assigned to multiple
 different clips is disabled with a warning, never silently resolved by file
 order. Unsupported IDs are skipped with a warning. Edit the curated mapping,
 then use `/sounds reload` to apply it. The harness never writes assignments.
+
+To level cues without editing the audio, place an optional `normalization.json`
+beside the mapping and use `/sounds reload`. For example,
+`{"version":1,"ceilingDbtp":-2,"clips":{"audio/computer/file.mp3":{"gainDb":3,"peakDbtp":-9}}}`
+boosts that clip by 3 dB. The player limits the boost using the recorded true
+peak and caps decoded peaks at the lower of the ceiling and 0.79 before
+applying `eventAudio.gain`. Missing or invalid trims leave clips at their
+original level. An unreadable or invalid profile warns without disabling cues.
 
 Selected local files decode serially through `ffmpeg` to 24 kHz mono float PCM,
 once per unchanged selected file, and play through the existing native
