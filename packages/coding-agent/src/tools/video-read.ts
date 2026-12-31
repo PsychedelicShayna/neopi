@@ -411,7 +411,11 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			if (failure.unavailable) {
 				this.#hostedUnavailable = { reason: failure.reason, until: Date.now() + HOSTED_RETRY_MS };
 			}
-			logger.debug("hosted video read failed; reading locally", { reason: failure.reason, error: String(error) });
+			logger.debug("hosted video read failed; reading locally", {
+				reason: failure.reason,
+				error: String(error),
+				cause: error instanceof Error ? error.cause : undefined,
+			});
 			return { fallback: failure.reason };
 		}
 	}
@@ -444,6 +448,10 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 					? readAudio(file, compress, start, audioEnd, { signal })
 					: client.view(video, { start, end: audioEnd, modality: "audio" }, signal),
 		]);
+		// The service skips intervals of a few hundredths of a second, which ffmpeg can still play.
+		if (sound && "audio" in sound && sound.audio.length === 0 && hasMediaTools()) {
+			throw new HostedVideoError("The video service returned no sound for this interval.");
+		}
 		const encoded = await Promise.all(
 			(picture?.frames ?? []).map(async (frame): Promise<ShownFrame> => {
 				const shown = { shownAtSeconds: frame.atSeconds, label: `t=${seconds(frame.atSeconds)}` };

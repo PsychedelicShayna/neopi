@@ -180,8 +180,19 @@ describe("video_read", () => {
 	it("does not call missing sound silence", async () => {
 		mockHosted();
 		vi.spyOn(hosted.HostedVideoClient.prototype, "view").mockResolvedValue({ frames: [], audio: [] });
-		const result = await tool().execute("call", { path: "clip.mp4", modalities: ["audio"] });
-		expect(headerOf(result.content)).toContain("returned no sound");
+		const readAudio = vi.spyOn(media, "readAudio").mockResolvedValue({
+			pieces: [piece(1, 1.02)],
+			durationSeconds: 0.02,
+			paddedHeadSeconds: 0,
+			paddedTailSeconds: 0,
+			silent: false,
+		});
+		const args = { path: "clip.mp4", modalities: ["audio" as const], start_seconds: 1, end_seconds: 1.02 };
+		expect((await tool().execute("call", args)).details?.source).toBe("local");
+		expect(readAudio).toHaveBeenCalledTimes(1);
+
+		vi.spyOn(media, "hasMediaTools").mockReturnValue(false);
+		expect(headerOf((await tool().execute("call", args)).content)).toContain("returned no sound");
 	});
 
 	it("says what a long read left out and how to continue", async () => {

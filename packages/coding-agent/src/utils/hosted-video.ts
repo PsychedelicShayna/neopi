@@ -392,8 +392,11 @@ export class HostedVideoClient {
 		if (!isRecord(result) || !Array.isArray(result.content)) {
 			throw new HostedVideoError("The video service sent an unreadable reply.");
 		}
-		if (result.isError === true)
-			throw new HostedVideoError("The video service could not read this window.", false, true);
+		if (result.isError === true) {
+			const refused = new HostedVideoError("The video service could not read this window.", false, true);
+			refused.cause = textBlocks(result.content).join(" ").slice(0, 300);
+			throw refused;
+		}
 		return { content: result.content, structuredContent: result.structuredContent };
 	}
 }
