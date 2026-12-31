@@ -19,6 +19,7 @@
 
 ### Added
 
+- GPT-6.3 Astra can watch and listen to local recordings with `video_read`: timestamped frames and original sound for any interval, including precise follow-ups. **Video Reader** in `/settings` picks OpenAI's hosted reader, which uploads the file as Codex does, or `ffmpeg` on this machine. `@voice.wav` attaches the recording itself.
 - `/login` accepts API-key provider IDs regardless of case or spaces, including `/login Eleven Labs`.
 
 - Auto effort can use native decision models such as JEV and Luna Decisions in the `effort` role and its fallback chain, independently of `judge` ([#1074](https://github.com/PsychedelicShayna/neopi/issues/1074)).

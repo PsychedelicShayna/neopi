@@ -21,6 +21,7 @@ import type { AskItemNote, AskToolDetails, QuestionResult } from "@oh-my-pi/pi-t
 import { type as arkType } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type ImageContent, type TextContent, type ToolExample, validateToolArguments } from "@oh-my-pi/pi-ai";
+import { withoutAudio } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { replaceTabs, TERMINAL, truncateToWidth } from "@oh-my-pi/pi-tui";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -655,7 +656,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		}
 		const blocks: Array<TextContent | ImageContent> = [];
 		for (const [index, image] of images.entries()) {
-			const notice = renderAttachmentSourceNotice(image, index + 1, { askAnswer: true });
+			const notice = renderAttachmentSourceNotice(image, index + 1, {
+				askAnswer: true,
+				videoRead: this.session.isToolActive?.("video_read"),
+			});
 			if (notice) blocks.push({ type: "text", text: notice.content });
 			// Keep the source tag: `attachment://N` resolves this result's images to their files.
 			blocks.push(image);
@@ -751,7 +755,10 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		void answering
 			.then(
 				result =>
-					this.session.sendUserMessage?.([{ type: "text", text: ASK_LATE_ANSWERS_HEADER }, ...result.content]),
+					this.session.sendUserMessage?.([
+						{ type: "text", text: ASK_LATE_ANSWERS_HEADER },
+						...withoutAudio(result.content),
+					]),
 				// Cancelled, replaced by a newer ask, or closed with the session: nothing to send.
 				() => undefined,
 			)

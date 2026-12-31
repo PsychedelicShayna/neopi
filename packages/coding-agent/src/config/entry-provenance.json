@@ -245,7 +245,9 @@
 				"sidebar.agents.filters",
 				"sidebar.agents.order",
 				"sidebar.width.columns",
-				"task.definitionGenerationConversationTtlMs"
+				"task.definitionGenerationConversationTtlMs",
+				"video_read.enabled",
+				"video_read.source"
 			],
 			"commands": [
 				"advisor restart",

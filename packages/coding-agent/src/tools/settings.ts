@@ -967,6 +967,41 @@ export const cfgWebSearchEnabled = register({
 	},
 });
 
+export const cfgVideoReadEnabled = register({
+	id: "video_read.enabled",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Native Video & Audio",
+		description:
+			"Let models that hear audio watch and listen to local recordings with video_read. Off also stops audio attachments.",
+	},
+});
+
+export const cfgVideoReadSource = register({
+	id: "video_read.source",
+	type: "enum",
+	values: ["auto", "local"] as const,
+	default: "auto",
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "Video Reader",
+		description: "Who takes the frames and sound from a recording for video_read",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description:
+					"Upload it to OpenAI's video service, as Codex does; use ffmpeg here when that is not possible",
+			},
+			{ value: "local", label: "Local", description: "Use ffmpeg here and never upload the file" },
+		],
+	},
+});
+
 export const cfgSecurityEnabled = register({
 	id: "security.enabled",
 	type: "boolean",

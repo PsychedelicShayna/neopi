@@ -100,6 +100,7 @@ import { ReadTool } from "./read";
 import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
+import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { TodoTool } from "./todo";
 import type { ToolUnavailableReason } from "./tool-availability";
@@ -125,6 +126,7 @@ import {
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
+	cfgVideoReadEnabled,
 	cfgWebSearchEnabled,
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
@@ -741,6 +743,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
+	video_read: s => new VideoReadTool(s),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
 };
@@ -791,6 +794,7 @@ export async function resolveBuiltinToolPlan(
 	const activeModel = session.getActiveModel?.();
 	const externalThinkingActive =
 		modelVariantSetting(activeModel, cfgExternalThinking, session.settings) && supportsExternalThinking(activeModel);
+	const videoReadActive = cfgVideoReadEnabled.get(session.settings) && supportsVideoRead(activeModel);
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -874,6 +878,9 @@ export async function resolveBuiltinToolPlan(
 		if (externalThinkingActive && !requestedTools.includes("think")) {
 			requestedTools.push("think");
 		}
+		if (videoReadActive && requestedTools.includes("read") && !requestedTools.includes("video_read")) {
+			requestedTools.push("video_read");
+		}
 		// Auto-learn tools are gated by `autolearn.enabled` but, like the memory
 		// tools above, must also be force-included into an explicit requestedTools
 		// list so a restricted top-level session whose controller/guidance is
@@ -924,6 +931,7 @@ export async function resolveBuiltinToolPlan(
 		if (name === "web_search") return switchGate(cfgWebSearchEnabled.get(session.settings));
 		if (name === "security_scan") return switchGate(cfgSecurityEnabled.get(session.settings));
 		if (name === "think") return externalThinkingActive;
+		if (name === "video_read") return videoReadActive;
 		if (name === "ask") return switchGate(cfgAskEnabled.get(session.settings));
 		if (name === "context_notes" || name === "new_context")
 			return switchGate(cfgCompactionExperimentalContextManagement.get(session.settings));
@@ -982,6 +990,7 @@ export async function resolveBuiltinToolPlan(
 	) ?? [
 		...Object.keys(BUILTIN_TOOLS).filter(isToolAllowed),
 		...(externalThinkingActive ? ["think"] : []),
+		...(videoReadActive ? ["video_read"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
 	];
