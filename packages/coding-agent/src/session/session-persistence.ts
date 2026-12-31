@@ -5,6 +5,7 @@ import {
 	type BlobStore,
 	externalizeImageDataSync,
 	externalizeImageDataUrlSync,
+	isAudioDataUrl,
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
@@ -15,6 +16,8 @@ const TRUNCATION_NOTICE = "\n\n[Session persistence truncated large content]";
 /** Minimum base64 length to externalize to blob store (skip tiny inline images) */
 const BLOB_EXTERNALIZE_THRESHOLD = 1024;
 const TEXT_CONTENT_KEY = "content";
+/** A file mention keeps its recording under `files[].audio`. */
+const FILE_AUDIO_KEY = "audio";
 /** Parent key under which snapcompact persists its base64 PNG frame archive
  *  (`preserveData.snapcompact.frames[]`). Frame objects are image payloads, so
  *  their base64 must externalize to the blob store rather than fall through to
@@ -64,26 +67,32 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 	);
 }
 
+function isAudioBlock(value: unknown): value is { type: "audio"; data: string; mimeType?: string } {
+	return isRecord(value) && value.type === "audio" && typeof value.data === "string";
+}
+
 /**
- * True when an image payload sits in a persistence position whose base64 is
+ * True when a media payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
- * `content` image block, an `images[]` entry, or a snapcompact frame under
- * `frames[]`. The eager load path uses the same position check but deliberately
- * leaves snapcompact frames as references for lazy context rebuilding.
+ * `content` image or audio block, a file mention's `audio`, an `images[]`
+ * entry, or a snapcompact frame under `frames[]`. The eager load path uses the
+ * same position check but deliberately leaves snapcompact frames as references
+ * for lazy context rebuilding.
  */
-export function isExternalizableImagePosition(
+export function isExternalizableMediaPosition(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
+	if (isAudioBlock(value)) return key === TEXT_CONTENT_KEY || key === FILE_AUDIO_KEY;
 	if (!isImageDataPayload(value)) return false;
 	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
 }
 
-function shouldExternalizeImagePayload(
+function shouldExternalizeMediaPayload(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
-	if (!isExternalizableImagePosition(value, key)) return false;
+	if (!isExternalizableMediaPosition(value, key)) return false;
 	if (isBlobRef(value.data) || value.data.length < BLOB_EXTERNALIZE_THRESHOLD) return false;
 	return true;
 }
@@ -167,7 +176,7 @@ function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: 
  * Recursively truncate large strings in an object for session persistence.
  * - Truncates oversized string fields (key-agnostic), except signed/encrypted
  *   blocks and signature keys, which persist verbatim
- * - Externalizes oversized image payloads to blob refs
+ * - Externalizes oversized image and audio payloads to blob refs
  * - Updates lineCount when content is truncated
  * - Returns original object if no changes needed (structural sharing)
  *
@@ -180,7 +189,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	// Leaves first: every check below applies to objects only, and most nodes are scalars.
 	if (typeof obj !== "object") {
 		if (typeof obj !== "string") return obj;
-		if (key === "image_url" && isImageDataUrl(obj)) {
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -208,7 +217,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	) {
 		return { ...obj, result: externalizeImagePayloadSync(blobStore, obj, obj.result, undefined) };
 	}
-	if (shouldExternalizeImagePayload(obj, key)) {
+	if (shouldExternalizeMediaPayload(obj, key)) {
 		return { ...obj, data: externalizeImagePayloadSync(blobStore, obj, obj.data, obj.mimeType) };
 	}
 	// Signed content is bound to its exact bytes: a truncated `thinking`/`text`/

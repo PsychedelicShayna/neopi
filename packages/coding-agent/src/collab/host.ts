@@ -152,7 +152,7 @@ interface SnapshotEntryText {
 }
 
 /**
- * Strip images from one welcome snapshot entry, never mutating the live entry.
+ * Strip images and recordings from one welcome snapshot entry, never mutating the live entry.
  * `json` is pass 1's serialization: `null` when the entry threw, `undefined`
  * when pass 1 stopped before reaching it.
  *
@@ -170,7 +170,7 @@ function stripSnapshotEntryImages(
 ): SnapshotEntryText {
 	if (entry.type !== "message") return { source: entry, json: json ?? null, bytes, removed: 0 };
 	if (json === undefined && liveFieldMatchesJson(entry, "type") && liveFieldMatchesJson(entry, "message")) {
-		const live = stripImagesFromMessageCopy(entry.message);
+		const live = stripImagesFromMessageCopy(entry.message, true);
 		if (live) {
 			// Serialize the copy even when nothing was removed: copying already
 			// read its getters, and reading them again could ship another value.
@@ -192,13 +192,14 @@ function stripSnapshotEntryImages(
 		text = measured?.json ?? null;
 		textBytes = measured?.bytes ?? 0;
 	}
-	// `"image` covers every image carrier the stripper handles: `image`
-	// content blocks, `images` arrays, and file-mention `image` fields.
-	if (text !== null && !text.includes('"image')) return { source: entry, json: text, bytes: textBytes, removed: 0 };
+	// `"image` and `"audio` cover every carrier the stripper handles: `image` and `audio`
+	// content blocks, `images` arrays, and file-mention `image` and `audio` fields.
+	if (text !== null && !text.includes('"image') && !text.includes('"audio'))
+		return { source: entry, json: text, bytes: textBytes, removed: 0 };
 	// The JSON round-trip is exactly what a guest would receive; an entry
 	// that does not serialize goes through the depth-bounded walk instead.
 	const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-	const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
+	const removed = copy.type === "message" ? stripImagesFromMessage(copy.message, true) : 0;
 	if (removed === 0) return { source: entry, json: text, bytes: textBytes, removed: 0 };
 	return { source: copy, json: null, bytes: 0, removed };
 }

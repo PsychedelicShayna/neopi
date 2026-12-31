@@ -132,6 +132,7 @@ function appendTextContent(lines: string[], content: string | readonly { type: s
 	for (const block of content) {
 		if (block.type === "text" && typeof block.text === "string") lines.push(block.text);
 		else if (block.type === "image") lines.push("[image]");
+		else if (block.type === "audio") lines.push("[audio]");
 	}
 }
 
@@ -244,6 +245,7 @@ function appendRawMessage(lines: string[], message: AgentMessage): void {
 				lines.push(`<file path="${file.path}">`);
 				if (file.content) lines.push(file.content);
 				if (file.image) lines.push("[image]");
+				if (file.audio) lines.push("[audio]");
 				lines.push("</file>");
 			}
 			return;

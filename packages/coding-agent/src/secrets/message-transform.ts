@@ -3,10 +3,10 @@ import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	ProviderPayload,
 	TextContent,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { mapAssistantText } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -513,14 +513,14 @@ export function obfuscateNativeReplay<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
-/** Obfuscate `text` blocks of a content array; image and other blocks pass through. */
+/** Obfuscate `text` blocks of a content array; images, recordings and other blocks pass through. */
 function obfuscateTextBlocks(
 	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
+	content: UserContentBlock[],
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): (TextContent | ImageContent)[] {
+): UserContentBlock[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): UserContentBlock => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
 		if (text === block.text) return block;
@@ -530,13 +530,13 @@ function obfuscateTextBlocks(
 	return changed ? result : content;
 }
 
-/** Restore placeholders in `text` blocks of a content array; image and other blocks pass through. */
-function deobfuscateTextBlocks(
+/** Restore placeholders in `text` blocks of a content array; images, recordings and other blocks pass through. */
+function deobfuscateTextBlocks<T extends UserContentBlock>(
 	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
-): (TextContent | ImageContent)[] {
+	content: (T | TextContent)[],
+): (T | TextContent)[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): T | TextContent => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.deobfuscate(block.text);
 		if (text === block.text) return block;

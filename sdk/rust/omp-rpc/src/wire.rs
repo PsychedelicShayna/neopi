@@ -339,6 +339,64 @@ impl<'de> Deserialize<'de> for ImageContent {
 	}
 }
 
+/// Inline recording in a user message or tool result.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioContent {
+	/// Base64-encoded audio bytes.
+	pub data: Option<String>,
+	pub mime_type: Option<String>,
+	pub duration_seconds: Option<f64>,
+	/// What the recording is and how to hear it again.
+	pub source: Option<String>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for AudioContent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.data {
+			map.serialize_entry("data", value)?;
+		}
+		if let Some(value) = &self.mime_type {
+			map.serialize_entry("mimeType", value)?;
+		}
+		if let Some(value) = &self.duration_seconds {
+			map.serialize_entry("durationSeconds", value)?;
+		}
+		if let Some(value) = &self.source {
+			map.serialize_entry("source", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"data" if self.data.is_some() => continue,
+				"mimeType" if self.mime_type.is_some() => continue,
+				"durationSeconds" if self.duration_seconds.is_some() => continue,
+				"source" if self.source.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for AudioContent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			data: take(&mut extra, "data"),
+			mime_type: take(&mut extra, "mimeType"),
+			duration_seconds: take(&mut extra, "durationSeconds"),
+			source: take(&mut extra, "source"),
+			extra,
+		})
+	}
+}
+
 ///
 /// Open record: declared fields are decoded leniently (a value that does not fit stays
 /// in `extra`) and every other key is kept in `extra`.
@@ -510,6 +568,8 @@ pub enum UserContent {
 	Text(TextContent),
 	/// Inline image; also the shape hosts send with prompts.
 	Image(ImageContent),
+	/// Inline recording in a user message or tool result.
+	Audio(AudioContent),
 }
 
 impl UserContent {
@@ -518,6 +578,7 @@ impl UserContent {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
 			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
+			Some("audio") => |value| serde_json::from_value(value).map(Self::Audio),
 			other => {
 				return Err(serde_json::Error::custom(format!("unknown UserContent type {other:?}")));
 			}
@@ -531,6 +592,7 @@ impl Serialize for UserContent {
 		match self {
 			Self::Text(member) => serialize_tagged(member, &[("type", "text")], serializer),
 			Self::Image(member) => serialize_tagged(member, &[("type", "image")], serializer),
+			Self::Audio(member) => serialize_tagged(member, &[("type", "audio")], serializer),
 		}
 	}
 }
@@ -2747,7 +2809,7 @@ pub struct ModelInfo {
 	#[serde(rename = "baseUrl")]
 	pub base_url: String,
 	pub reasoning: bool,
-	/// Accepted input modalities, e.g. `text`, `image`.
+	/// Accepted input modalities, e.g. `text`, `image`, `audio`.
 	pub input: Vec<String>,
 	pub cost: ModelCost,
 	/// Null when the provider does not report a limit.

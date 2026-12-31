@@ -36,6 +36,17 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+/** Inline recording in a user message or tool result. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	mimeType: string;
+	durationSeconds?: number;
+	/** What the recording is and how to hear it again. */
+	source?: string;
+}
+
 export interface ToolCall {
 	type: "toolCall";
 	id: string;
@@ -60,7 +71,7 @@ export interface AnthropicServerToolContent {
 	block: Record<string, unknown>;
 }
 
-export type UserContent = TextContent | ImageContent;
+export type UserContent = TextContent | ImageContent | AudioContent;
 
 /** Message content: plain text or content blocks. */
 export type MessageContent = string | UserContent[];
@@ -378,7 +389,7 @@ export interface ModelInfo {
 	provider: string;
 	baseUrl: string;
 	reasoning: boolean;
-	/** Accepted input modalities, e.g. `text`, `image`. */
+	/** Accepted input modalities, e.g. `text`, `image`, `audio`. */
 	input: string[];
 	cost: ModelCost;
 	/** Null when the provider does not report a limit. */

@@ -40,6 +40,16 @@ export const messageDefs = {
 		},
 		"Inline image; also the shape hosts send with prompts.",
 	),
+	AudioContent: doc(
+		{
+			type: "'audio'",
+			data: doc("string", "Base64-encoded audio bytes."),
+			mimeType: "string",
+			"durationSeconds?": "number",
+			"source?": doc("string", "What the recording is and how to hear it again."),
+		},
+		"Inline recording in a user message or tool result.",
+	),
 	ToolCall: {
 		type: "'toolCall'",
 		id: "string",
@@ -56,7 +66,7 @@ export const messageDefs = {
 		"Anthropic server-side fallback boundary marker; consumers other than Anthropic ignore it.",
 	),
 	AnthropicServerToolContent: { type: "'anthropicServerTool'", block: JSON_OBJECT },
-	UserContent: "TextContent | ImageContent",
+	UserContent: "TextContent | ImageContent | AudioContent",
 	MessageContent: doc("string | UserContent[]", "Message content: plain text or content blocks."),
 	AssistantContent:
 		"TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall",
@@ -320,7 +330,7 @@ export const modelDefs = {
 			provider: "string",
 			baseUrl: "string",
 			reasoning: "boolean",
-			input: doc("string[]", "Accepted input modalities, e.g. `text`, `image`."),
+			input: doc("string[]", "Accepted input modalities, e.g. `text`, `image`, `audio`."),
 			cost: "ModelCost",
 			contextWindow: doc("number.integer | null", "Null when the provider does not report a limit."),
 			maxTokens: doc("number.integer | null", "Null when the provider does not report a limit."),

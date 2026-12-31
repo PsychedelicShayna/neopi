@@ -18,7 +18,8 @@ let bundlePath: string;
 const dependencyStubs: Record<string, string> = {
 	"@oh-my-pi/omp-stats/trace":
 		'export const buildSessionTraceFromSnapshots = () => { throw new Error("Trace assembly is outside the template probe"); };',
-	"@oh-my-pi/pi-utils": 'export const APP_NAME = "npi"; export const isEnoent = err => err?.code === "ENOENT";',
+	"@oh-my-pi/pi-utils":
+		'export const APP_NAME = "npi"; export const isEnoent = err => err?.code === "ENOENT"; export const isRecord = value => typeof value === "object" && value !== null;',
 	"@oh-my-pi/pi-tui/theme":
 		"export const getResolvedThemeColors = async () => ({}); export const getThemeExportColors = async () => ({});",
 	"../../session/sub-sessions": "export const collectSubSessions = async () => ({});",

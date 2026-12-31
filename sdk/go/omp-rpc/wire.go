@@ -209,6 +209,44 @@ func (v *ImageContentDetail) UnmarshalJSON(data []byte) error {
 	return unknownValue("ImageContentDetail", s)
 }
 
+// Inline recording in a user message or tool result.
+type AudioContent struct {
+	// Base64-encoded audio bytes.
+	Data            string   `json:"data"`
+	MimeType        string   `json:"mimeType"`
+	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
+	// What the recording is and how to hear it again.
+	Source *string `json:"source,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AudioContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AudioContent", v.decodeFrom)
+}
+
+func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AudioContent
+	d := fieldDecoder{raw: raw, owner: "AudioContent", open: true}
+	d.constant("type", "audio")
+	d.required("data", &out.Data)
+	d.required("mimeType", &out.MimeType)
+	d.optional("durationSeconds", &out.DurationSeconds)
+	d.optional("source", &out.Source)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AudioContent) MarshalJSON() ([]byte, error) {
+	type plain AudioContent
+	return encodeObject(plain(v), `"type":"audio"`, v.Extra)
+}
+
 type ToolCall struct {
 	ID               string                     `json:"id"`
 	Name             string                     `json:"name"`
@@ -325,6 +363,7 @@ type UserContentVariant interface {
 
 func (TextContent) isUserContent()  {}
 func (ImageContent) isUserContent() {}
+func (AudioContent) isUserContent() {}
 
 func (v UserContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("UserContent", v.Value)
@@ -345,6 +384,8 @@ func (v *UserContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TextContent](raw)
 	case "image":
 		value, err = decodeVariant[ImageContent](raw)
+	case "audio":
+		value, err = decodeVariant[AudioContent](raw)
 	default:
 		return unknownValue("UserContent.type", tag)
 	}
@@ -1916,7 +1957,7 @@ type ModelInfo struct {
 	Provider  string `json:"provider"`
 	BaseURL   string `json:"baseUrl"`
 	Reasoning bool   `json:"reasoning"`
-	// Accepted input modalities, e.g. `text`, `image`.
+	// Accepted input modalities, e.g. `text`, `image`, `audio`.
 	Input []string  `json:"input"`
 	Cost  ModelCost `json:"cost"`
 	// Null when the provider does not report a limit.

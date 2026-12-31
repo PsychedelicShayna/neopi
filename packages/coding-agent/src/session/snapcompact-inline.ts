@@ -16,7 +16,15 @@
 
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { messageEstimateVersion } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Context, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	Context,
+	ImageContent,
+	Message,
+	Model,
+	TextContent,
+	UserMessage,
+	UserContentBlock,
+} from "@oh-my-pi/pi-ai";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -958,7 +966,7 @@ export class SnapcompactInlineTransformer {
 			}
 			const frames = cached.frames;
 			const original = messages[userIndex] as UserMessage;
-			const originalContent: (TextContent | ImageContent)[] =
+			const originalContent: UserContentBlock[] =
 				typeof original.content === "string" ? [{ type: "text", text: original.content }] : original.content;
 			messages[userIndex] = {
 				...original,
