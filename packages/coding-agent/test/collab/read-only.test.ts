@@ -348,6 +348,17 @@ describe("collab read-only links", () => {
 			expect(reply.newSize).toBe(Buffer.byteLength(text));
 			expect(reply.text).toContain("[audio not included]");
 			expect(reply.text).not.toContain(sound);
+
+			guest.socket.send({ t: "fetch-transcript", reqId: 2, agentId: id, fromByte: text.indexOf(sound) });
+			const inside = await guest.nextFrame();
+			if (inside.t !== "transcript") throw new Error(`expected transcript, got ${inside.t}`);
+			expect(inside.text.trim()).toBe("");
+
+			// A line cut inside a character is held back by its real size.
+			await Bun.write(file, Buffer.concat([Buffer.from(text), Buffer.from('{"text":"é').subarray(0, -1)]));
+			guest.socket.send({ t: "fetch-transcript", reqId: 3, agentId: id, fromByte: Buffer.byteLength(text) });
+			const cut = await guest.nextFrame();
+			expect(cut).toMatchObject({ t: "transcript", text: "", newSize: Buffer.byteLength(text) });
 		} finally {
 			registry.unregister(id, ref);
 		}

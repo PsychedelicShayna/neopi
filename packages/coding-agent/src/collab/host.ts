@@ -1580,8 +1580,13 @@ export class CollabHost {
 		}
 		try {
 			const slice = await readTranscriptSlice(ref.sessionFile, fromByte, TRANSCRIPT_READ_CAP);
-			const { text, heldBytes } = withoutRecordingsJsonl(slice.text);
-			reply(text, slice.newSize - heldBytes, slice.error);
+			const { text, heldFrom } = withoutRecordingsJsonl(slice.text);
+			// Counted up to the held line, because a character cut at the end of the file decodes to another length.
+			const newSize =
+				heldFrom === undefined
+					? slice.newSize
+					: fromByte + Buffer.byteLength(slice.text.slice(0, heldFrom), "utf8");
+			reply(text, Math.min(newSize, slice.newSize), slice.error);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));

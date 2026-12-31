@@ -50,24 +50,24 @@ export function withoutRecordingsJson(json: string): string {
 }
 
 /**
- * {@link withoutRecordings} for a slice of a session file. A last line still being written cannot be checked, so
- * it is held back; `heldBytes` says how much of the file the next read has to cover again.
+ * {@link withoutRecordings} for a slice of a session file. The reader picks where a slice starts, so a first line
+ * that is only the rest of a longer one is blanked: it may be sound without its label. A last line still being
+ * written cannot be checked either; `heldFrom` is where it starts in `text`, for the next read to cover again.
  */
-export function withoutRecordingsJsonl(text: string): { text: string; heldBytes: number } {
+export function withoutRecordingsJsonl(text: string): { text: string; heldFrom?: number } {
 	const lines = text.split("\n");
 	const last = lines.length - 1;
-	let heldBytes = 0;
+	let heldFrom: number | undefined;
 	const clean = lines.map((line, index) => {
-		if (index < last && !mayHoldRecording(line)) return line;
-		if (line === "") return line;
+		if (line === "" || (index > 0 && index < last && !mayHoldRecording(line))) return line;
 		try {
 			const value: unknown = JSON.parse(line);
 			const kept = withoutRecordings(value);
 			return kept === value ? line : JSON.stringify(kept);
 		} catch {
-			if (index === last) heldBytes = Buffer.byteLength(line, "utf8");
+			if (index === last) heldFrom = text.length - line.length;
 			return "";
 		}
 	});
-	return { text: clean.join("\n"), heldBytes };
+	return { text: clean.join("\n"), heldFrom };
 }

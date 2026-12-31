@@ -34,9 +34,13 @@ it("cleans a session file slice and holds back an unfinished line", () => {
 	expect(slice.text).not.toContain(DATA);
 	expect(slice.text.split("\n")).toHaveLength(3);
 	expect(slice.text.startsWith(`${plain}\n`)).toBe(true);
-	expect(slice.heldBytes).toBe(Buffer.byteLength(unfinished));
+	expect(slice.heldFrom).toBe(plain.length + heard.length + 2);
+
+	// A reader that starts inside the recording gets none of that line, and the next one intact.
+	const inside = heard.slice(heard.indexOf(DATA));
+	expect(withoutRecordingsJsonl(`${inside}\n${plain}\n`).text).toBe(`\n${plain}\n`);
 
 	const whole = `${plain}\n`;
-	expect(withoutRecordingsJsonl(whole)).toEqual({ text: whole, heldBytes: 0 });
-	expect(withoutRecordingsJsonl(plain)).toEqual({ text: plain, heldBytes: 0 });
+	expect(withoutRecordingsJsonl(whole)).toEqual({ text: whole, heldFrom: undefined });
+	expect(withoutRecordingsJsonl(plain)).toEqual({ text: plain, heldFrom: undefined });
 });
