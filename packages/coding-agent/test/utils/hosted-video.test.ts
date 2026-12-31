@@ -35,12 +35,14 @@ describe("HostedVideoClient", () => {
 	let dir: TempDir;
 	let file: string;
 	let seen: Seen[];
+	let storageStatus: number;
 
 	beforeEach(async () => {
 		dir = await TempDir.create("@hosted-video-test-");
 		file = dir.join("Private name.mp4");
 		await Bun.write(file, "video bytes");
 		seen = [];
+		storageStatus = 201;
 	});
 	afterEach(() => dir.remove());
 
@@ -50,7 +52,7 @@ describe("HostedVideoClient", () => {
 			const body = init?.body instanceof Blob ? await init.body.text() : String(init?.body ?? "");
 			seen.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body });
 			if (url.endsWith("/files")) return Response.json({ file_id: "file_1", upload_url: UPLOAD_URL });
-			if (url === UPLOAD_URL) return new Response(null, { status: 201 });
+			if (url === UPLOAD_URL) return new Response(null, { status: storageStatus });
 			if (url.endsWith("/uploaded")) {
 				return Response.json({ status: "success", download_url: "https://blob.example.test/download" });
 			}
@@ -93,14 +95,14 @@ describe("HostedVideoClient", () => {
 		const hosted = client(() => {
 			if (block) {
 				block = false;
-				first.abort();
+				first.abort("changed my mind");
 				throw first.signal.reason;
 			}
 			return rpcResult({ content: [], structuredContent: FACTS });
 		});
 		const cancelled = hosted.open(file, "rev1", first.signal).catch(error => error);
 		const [second, third] = await Promise.all([hosted.open(file, "rev1"), hosted.open(file, "rev1")]);
-		expect((await cancelled).name).toBe("AbortError");
+		expect(await cancelled).toBe("changed my mind");
 		expect(second).toBe(third);
 		expect(hosted.holds(file, "rev1")).toBe(true);
 		expect(seen.filter(call => call.url === UPLOAD_URL)).toHaveLength(2);
@@ -136,6 +138,21 @@ describe("HostedVideoClient", () => {
 		expect(hostedFailure(await failed.open(file, "r").catch(error => error)).unavailable).toBe(false);
 		const busy = client(() => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "no" } }));
 		expect(hostedFailure(await busy.open(file, "r").catch(error => error)).unavailable).toBe(false);
+	});
+
+	it("keeps the service on when storage or one view refuses", async () => {
+		const stale = client(name =>
+			name.endsWith("get_metadata")
+				? rpcResult({ content: [], structuredContent: FACTS })
+				: Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "no" } }),
+		);
+		const video = await stale.open(file, "r");
+		const refused = await stale.view(video, { start: 0, end: 1, modality: "audio" }).catch(error => error);
+		expect(refused).toMatchObject({ unavailable: false, rejected: true });
+
+		storageStatus = 403;
+		const blocked = client(() => rpcResult({ content: [] }));
+		expect(hostedFailure(await blocked.open(file, "r").catch(error => error)).unavailable).toBe(false);
 	});
 
 	it("does not call the service without a ChatGPT login", async () => {

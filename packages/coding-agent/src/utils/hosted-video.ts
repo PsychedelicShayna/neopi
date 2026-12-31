@@ -28,6 +28,8 @@ const UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const FINALIZE_TIMEOUT_MS = 30_000;
 const FINALIZE_DELAY_MS = 250;
 const MAX_PAGES = 48;
+/** Goes to storage, whose refusals say nothing about access to the service. */
+const UPLOAD_STEP = "Uploading the file";
 
 const HOSTED_EXTENSIONS: ReadonlySet<string> = new Set([".mp4", ".m4v", ".webm"]);
 
@@ -158,6 +160,8 @@ export interface HostedVideoClientOptions {
 
 interface Upload {
 	opening: Promise<HostedVideo>;
+	/** Of the read that started the upload. */
+	signal?: AbortSignal;
 	video?: HostedVideo;
 }
 
@@ -180,11 +184,11 @@ export class HostedVideoClient {
 				return await untilAborted(signal, known.opening);
 			} catch (error) {
 				// Another read owned this upload. If that read was only cancelled, this one still needs the file.
-				if (signal?.aborted || !(error instanceof Error && error.name === "AbortError")) throw error;
+				if (signal?.aborted || !known.signal?.aborted) throw error;
 				if (this.#videos.get(key) === known) this.#videos.delete(key);
 			}
 		}
-		const upload: Upload = { opening: this.#open(file, signal) };
+		const upload: Upload = { opening: this.#open(file, signal), signal };
 		this.#videos.set(key, upload);
 		try {
 			upload.video = await upload.opening;
@@ -330,7 +334,7 @@ export class HostedVideoClient {
 			for (const [name, value] of Object.entries(created.upload_headers)) uploadHeaders.set(name, String(value));
 		}
 		await this.#send(
-			"Uploading the file",
+			UPLOAD_STEP,
 			created.upload_url,
 			{ method: "PUT", headers: uploadHeaders, body: Bun.file(file) },
 			UPLOAD_TIMEOUT_MS,
@@ -382,6 +386,10 @@ export class HostedVideoClient {
 		}, signal);
 		const reply = rpcReply(await response.text(), response.headers.get("content-type"));
 		if (isRecord(reply?.error)) {
+			// Metadata comes first, so once it worked, invalid arguments mean the upload is no longer known.
+			if (reply.error.code === -32602 && tool === VIEW_TOOL) {
+				throw new HostedVideoError("The video service could not read this window.", false, true);
+			}
 			// Unknown method or tool: the connector is not offered to this account. Other codes are passing faults.
 			if (reply.error.code === -32601 || reply.error.code === -32602) {
 				throw new HostedVideoError("This account has no hosted video service.", true);
@@ -405,7 +413,10 @@ export class HostedVideoClient {
 export function hostedFailure(error: unknown): { reason: string; unavailable: boolean } {
 	if (error instanceof HostedVideoError) return { reason: error.message, unavailable: error.unavailable };
 	if (error instanceof HostedHttpError) {
-		return { reason: `${error.message}.`, unavailable: error.status === 403 || error.status === 404 };
+		return {
+			reason: `${error.message}.`,
+			unavailable: error.step !== UPLOAD_STEP && (error.status === 403 || error.status === 404),
+		};
 	}
 	return { reason: "The video service could not be used.", unavailable: false };
 }
