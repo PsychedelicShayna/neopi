@@ -329,6 +329,41 @@ describe("collab read-only links", () => {
 		});
 	}
 
+	it("serves a transcript without its recordings", async () => {
+		await using dir = await TempDir.create("@pi-collab-transcript-audio-");
+		const id = `transcript-audio-${crypto.randomUUID()}`;
+		const sound = "UklGRg".repeat(8);
+		const text = `${JSON.stringify({ type: "message", content: [{ type: "audio", data: sound, mimeType: "audio/wav" }] })}\n`;
+		const file = dir.join("session.jsonl");
+		await Bun.write(file, text);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile: file });
+		try {
+			const guest = await joinAsGuest(host.viewLink, "reader-audio");
+			guestCleanups.push(() => guest.socket.close());
+			await guest.nextFrame();
+			guest.socket.send({ t: "fetch-transcript", reqId: 1, agentId: id, fromByte: 0 });
+			const reply = await guest.nextFrame();
+			if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
+			expect(reply.newSize).toBe(Buffer.byteLength(text));
+			expect(reply.text).toContain("[audio not included]");
+			expect(reply.text).not.toContain(sound);
+
+			guest.socket.send({ t: "fetch-transcript", reqId: 2, agentId: id, fromByte: text.indexOf(sound) });
+			const inside = await guest.nextFrame();
+			if (inside.t !== "transcript") throw new Error(`expected transcript, got ${inside.t}`);
+			expect(inside.text.trim()).toBe("");
+
+			// A line cut inside a character is held back by its real size.
+			await Bun.write(file, Buffer.concat([Buffer.from(text), Buffer.from('{"text":"é').subarray(0, -1)]));
+			guest.socket.send({ t: "fetch-transcript", reqId: 3, agentId: id, fromByte: Buffer.byteLength(text) });
+			const cut = await guest.nextFrame();
+			expect(cut).toMatchObject({ t: "transcript", text: "", newSize: Buffer.byteLength(text) });
+		} finally {
+			registry.unregister(id, ref);
+		}
+	});
+
 	it("welcomes view-link guests read-only and refuses their mutating frames", async () => {
 		const { prompts, aborts, resumes } = harness;
 		expect(host.viewLink).not.toBe(host.link);

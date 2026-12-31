@@ -22,11 +22,12 @@ export interface AttachmentSourceNotice {
 /**
  * Render the notice for attachment `[Image #index]` / `[Video #index]` so the model can `read`,
  * copy, or upload its file. Undefined when no file backs the attachment.
+ * `videoRead` says the session has `video_read`, so the notice points a video there.
  */
 export function renderAttachmentSourceNotice(
 	image: ImageContent,
 	index: number,
-	options?: { askAnswer?: boolean },
+	options?: { askAnswer?: boolean; videoRead?: boolean },
 ): AttachmentSourceNotice | undefined {
 	const source = imageAttachmentSource(image);
 	if (!source) return undefined;
@@ -41,6 +42,7 @@ export function renderAttachmentSourceNotice(
 				index: String(index),
 				path: source.path,
 				askAnswer: options?.askAnswer === true,
+				videoRead: options?.videoRead === true,
 			},
 		),
 		details: { index, path: source.path },

@@ -249,6 +249,7 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 				for (const c of msg.content) {
 					if (c.type === "text") lines.push(c.text);
 					else if (c.type === "image") lines.push("[Image]");
+					else lines.push("[Audio]");
 				}
 			}
 			lines.push("\n");
@@ -264,8 +265,8 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 					lines.push("```");
 					lines.push(c.text);
 					lines.push("```");
-				} else if (c.type === "image") {
-					lines.push("[Image output]");
+				} else {
+					lines.push(c.type === "image" ? "[Image output]" : "[Audio output]");
 				}
 			}
 			lines.push("");
@@ -306,6 +307,7 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 				lines.push(`<file path="${file.path}">`);
 				if (file.content) lines.push(file.content);
 				if (file.image) lines.push("[Image attached]");
+				if (file.audio) lines.push("[Audio attached]");
 				lines.push("</file>\n");
 			}
 			lines.push("\n");

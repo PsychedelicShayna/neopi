@@ -1386,6 +1386,35 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioContent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "audio"
+				},
+				"data": {
+					"type": "string",
+					"description": "Base64-encoded audio bytes."
+				},
+				"mimeType": {
+					"type": "string"
+				},
+				"durationSeconds": {
+					"type": "number"
+				},
+				"source": {
+					"type": "string",
+					"description": "What the recording is and how to hear it again."
+				}
+			},
+			"required": [
+				"type",
+				"data",
+				"mimeType"
+			],
+			"description": "Inline recording in a user message or tool result.",
+			"x-open": true
+		},
 		"ToolCall": {
 			"type": "object",
 			"properties": {
@@ -1479,6 +1508,9 @@
 				},
 				{
 					"$ref": "#/$defs/ImageContent"
+				},
+				{
+					"$ref": "#/$defs/AudioContent"
 				}
 			]
 		},
@@ -2121,6 +2153,9 @@
 				},
 				"image": {
 					"$ref": "#/$defs/ImageContent"
+				},
+				"audio": {
+					"$ref": "#/$defs/AudioContent"
 				}
 			},
 			"required": [
@@ -2686,7 +2721,7 @@
 					"items": {
 						"type": "string"
 					},
-					"description": "Accepted input modalities, e.g. `text`, `image`."
+					"description": "Accepted input modalities, e.g. `text`, `image`, `audio`."
 				},
 				"cost": {
 					"$ref": "#/$defs/ModelCost"

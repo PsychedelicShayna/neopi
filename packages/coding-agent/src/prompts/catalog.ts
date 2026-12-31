@@ -390,6 +390,7 @@ import asset374 from "./tools/vibe-send.md" with { type: "text" };
 import asset375 from "./tools/vibe-spawn.md" with { type: "text" };
 import asset376 from "./tools/vibe-turn-result.md" with { type: "text" };
 import asset377 from "./tools/vibe-wait.md" with { type: "text" };
+import asset390 from "./tools/video-read.md" with { type: "text" };
 import asset378 from "./tools/wait.md" with { type: "text" };
 import asset379 from "./tools/web-search.md" with { type: "text" };
 import asset380 from "./tools/workpool-batch.md" with { type: "text" };
@@ -7125,8 +7126,14 @@ export const promptAssets: readonly PromptAsset[] = [
 			{ path: "index", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "path", type: "string", required: true, resolution: "session-dependent" },
 			{ path: "askAnswer", type: "unknown", required: true, resolution: "session-dependent" },
+			{ path: "videoRead", type: "boolean", required: false, resolution: "session-dependent" },
 		],
-		fixture: { index: "Example index", path: "/workspace/example", askAnswer: "Example askAnswer" },
+		fixture: {
+			index: "Example index",
+			path: "/workspace/example",
+			askAnswer: "Example askAnswer",
+			videoRead: true,
+		},
 		consumerHints: [
 			"packages/coding-agent/src/prompts/system/video-attachment.md",
 			"packages/coding-agent/src/session/attachment-source-notice.ts",
@@ -8828,6 +8835,23 @@ export const promptAssets: readonly PromptAsset[] = [
 		consumerHints: [
 			"packages/coding-agent/src/prompts/tools/wait-idle.md",
 			"packages/coding-agent/src/tools/wait.ts",
+		],
+	},
+	{
+		id: "tools/video-read.md",
+		relPath: "tools/video-read.md",
+		bundled: asset390,
+		scope: "tool:video-read",
+		group: "core",
+		keys: [
+			{ path: "autoFrames", type: "number", required: true, resolution: "session-dependent" },
+			{ path: "maxFrames", type: "number", required: true, resolution: "session-dependent" },
+			{ path: "maxAudioMinutes", type: "number", required: true, resolution: "session-dependent" },
+		],
+		fixture: { autoFrames: 24, maxFrames: 96, maxAudioMinutes: 20 },
+		consumerHints: [
+			"packages/coding-agent/src/prompts/tools/video-read.md",
+			"packages/coding-agent/src/tools/video-read.ts",
 		],
 	},
 	{

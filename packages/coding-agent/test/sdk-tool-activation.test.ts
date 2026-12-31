@@ -33,6 +33,7 @@ import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgVideoReadEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 const toolActivationExtension: ExtensionFactory = pi => {
@@ -150,7 +151,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 	});
 
-	const requireBundledModel = (provider: "anthropic" | "google" | "openai" | "xai", id: string): Model => {
+	const requireBundledModel = (
+		provider: "anthropic" | "google" | "openai" | "openai-codex" | "xai",
+		id: string,
+	): Model => {
 		const bundled = getBundledModel(provider, id);
 		if (!bundled) throw new Error(`Expected ${provider}/${id} model to exist`);
 		return bundled;
@@ -338,6 +342,80 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect(session.getActiveToolNames()).not.toContain("think");
 		} finally {
 			await session.dispose();
+		}
+	});
+
+	it("offers video_read only while the setting is on and the model hears tool audio", async () => {
+		const tempDir = makeTempDir();
+		const settings = Settings.isolated();
+		const astra = requireBundledModel("openai-codex", "gpt-6.3-astra");
+		const { session } = await createAgentSession({ ...baseOptions(tempDir), settings, model: astra });
+		const authStorage = session.modelRegistry.authStorage;
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai-codex", "test-key");
+
+		try {
+			expect(session.getActiveToolNames()).toContain("video_read");
+			expect(session.getToolCommandEntries().map(entry => entry.name)).not.toContain("video_read");
+
+			await session.setModel(requireBundledModel("anthropic", "claude-fable-5"));
+			expect(session.getActiveToolNames()).not.toContain("video_read");
+
+			await session.setModel(astra);
+			expect(session.getActiveToolNames()).toContain("video_read");
+
+			cfgVideoReadEnabled.set(settings, false);
+			await Promise.resolve();
+			await session.refreshBaseSystemPrompt();
+			expect(session.getActiveToolNames()).not.toContain("video_read");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("gives video_read to an explicit tool list only with read", async () => {
+		const astra = requireBundledModel("openai-codex", "gpt-6.3-astra");
+		for (const [toolNames, offered] of [
+			[["read"], true],
+			[["grep"], false],
+		] as const) {
+			const settings = Settings.isolated();
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				settings,
+				model: astra,
+				toolNames: [...toolNames],
+			});
+			session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
+			session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+			try {
+				expect(session.getActiveToolNames().includes("video_read")).toBe(offered);
+				await session.setModel(requireBundledModel("anthropic", "claude-fable-5"));
+				expect(session.getActiveToolNames()).not.toContain("video_read");
+				await session.setModel(astra);
+				expect(session.getActiveToolNames().includes("video_read")).toBe(offered);
+			} finally {
+				await session.dispose();
+			}
+		}
+	});
+
+	it("does not add video_read to a restricted session", async () => {
+		const astra = requireBundledModel("openai-codex", "gpt-6.3-astra");
+		for (const toolNames of [["read"], undefined]) {
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				model: requireBundledModel("anthropic", "claude-fable-5"),
+				...(toolNames ? { toolNames } : {}),
+				restrictToolNames: true,
+			});
+			session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+			try {
+				await session.setModel(astra);
+				expect(session.getActiveToolNames()).not.toContain("video_read");
+			} finally {
+				await session.dispose();
+			}
 		}
 	});
 

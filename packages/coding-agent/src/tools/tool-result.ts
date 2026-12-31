@@ -1,18 +1,16 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { OutputSummary, TruncationResult } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import type { MinimizedMeta, OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions, TruncationTextOptions } from "./output-meta";
 import { outputMeta } from "./output-meta";
-
-type ToolContent = Array<TextContent | ImageContent>;
 
 type DetailsWithMeta = { meta?: OutputMeta };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 	#details: TDetails;
 	#meta = outputMeta();
-	#content: ToolContent = [];
+	#content: UserContentBlock[] = [];
 	#isError = false;
 	#useless = false;
 
@@ -25,7 +23,7 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	content(content: ToolContent): this {
+	content(content: UserContentBlock[]): this {
 		this.#content = content;
 		return this;
 	}

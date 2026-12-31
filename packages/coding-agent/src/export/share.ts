@@ -20,7 +20,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, AgentState } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { dropToolCallReasoningDetail } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { $which, logger } from "@oh-my-pi/pi-utils";
@@ -118,7 +118,8 @@ export function buildShareSnapshot(sm: SessionManager, options?: ShareSessionOpt
  * Redact secrets from a share snapshot. A share blob leaves the machine, so
  * every text-bearing field is rewritten through the obfuscator. The walk is
  * typed end-to-end (no generic object traversal): inline image bytes are left
- * intact (size-trimmed later by {@link stripImagePayloads}) and opaque,
+ * intact (size-trimmed later by {@link stripImagePayloads}), recordings are
+ * already notes ({@link buildSessionData}) and opaque,
  * untyped payloads we cannot redact field-by-field (`compaction.preserveData`,
  * extension `details`/`data`, `mode_change.data`, structured output schemas)
  * are dropped so they cannot leak.
@@ -374,11 +375,11 @@ function redactShareEntry(
 	}
 }
 
-function redactShareContent(
+function redactShareContent<T extends UserContentBlock>(
 	o: SecretObfuscator,
-	content: string | (TextContent | ImageContent)[],
+	content: string | T[],
 	sharedRegexSecretValues: ReadonlySet<string>,
-): string | (TextContent | ImageContent)[] {
+): string | T[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
 	return content.map(block =>
 		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,

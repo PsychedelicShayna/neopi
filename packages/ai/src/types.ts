@@ -1065,6 +1065,25 @@ export interface ProviderFileReference {
 	expiresAt?: number;
 }
 
+/**
+ * One recording in a user message or tool result. Only models whose `input` lists `audio` receive it; every
+ * other serializer sends a placeholder note in its place (`withoutAudio`).
+ */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	/** Audio media type the Responses API decodes, e.g. `audio/wav` or `audio/ogg`. */
+	mimeType: string;
+	/** Length of the recording. Prices it and charges the decoded-audio budget. */
+	durationSeconds?: number;
+	/** What the recording is and how to hear it again, named when a budget drops it. */
+	source?: string;
+}
+
+/** Content blocks permitted inside user, developer, and tool-result messages. */
+export type UserContentBlock = TextContent | ImageContent | AudioContent;
+
 export interface ImageContent {
 	type: "image";
 	data: string; // base64 encoded image data
@@ -1339,7 +1358,7 @@ export interface ProviderInputTransformation {
 
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
 	parentIrc?: { from: string; body: string };
 	/** True if the message was injected by the system (e.g., auto-continue). */
@@ -1361,7 +1380,7 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1536,7 +1555,7 @@ export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: (TextContent | ImageContent)[]; // Supports text and images
+	content: UserContentBlock[];
 	details?: TDetails;
 	isError: boolean;
 	/** Who initiated this message for billing/attribution semantics. */

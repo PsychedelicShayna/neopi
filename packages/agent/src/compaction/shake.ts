@@ -3,7 +3,8 @@
  *
  * `shake` drops heavy content out of the live context mechanically:
  * tool-result text and large fenced/XML blocks are replaced with short
- * placeholders while non-text tool-result content is preserved. This module
+ * placeholders while non-text tool-result content is preserved, except that a
+ * `video_read` result goes as a whole. This module
  * is the pure layer — region detection and in-place
  * mutation only. Artifact offload, persistence, and provider-session teardown
  * are orchestrated by the caller (`AgentSession.shake`).
@@ -24,6 +25,7 @@ import {
 	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
+import { isVideoRead, videoReadElidedNote } from "./video-read";
 
 export interface ShakeConfig {
 	/** Keep the most recent context tokens (across all entries) intact. */
@@ -82,9 +84,11 @@ const PLACEHOLDER_TOKEN_ESTIMATE = 16;
 export interface ToolResultShakeRegion {
 	kind: "toolResult";
 	entry: SessionMessageEntry;
-	/** Estimated tokens in the removable text only; retained images are excluded. */
+	/** Estimated tokens in the removable content only; retained images are excluded. */
 	tokens: number;
 	originalText: string;
+	/** Set when the whole result goes, media included: this note leads the placeholder. */
+	wholeResultNote?: string;
 	/** Human label for the offload doc (tool name). */
 	label: string;
 }
@@ -346,6 +350,17 @@ export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenize
 			if (isProtectedToolResult(toolResult, toolCallsById.get(toolResult.toolCallId), config.protectedTools))
 				continue;
 			const text = toolResultText(toolResult, tokenizer);
+			if (isVideoRead(toolResult)) {
+				regions.push({
+					kind: "toolResult",
+					entry: entry as SessionMessageEntry,
+					tokens: tokenizer.countMessage(toolResult as AgentMessage),
+					originalText: text?.originalText ?? "",
+					wholeResultNote: videoReadElidedNote(toolResult, toolCallsById.get(toolResult.toolCallId)),
+					label: toolResult.toolName,
+				});
+				continue;
+			}
 			if (!text) continue;
 			regions.push({
 				kind: "toolResult",
@@ -422,7 +437,8 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
  *
  * Tool-result: replaces its first non-empty text block with the placeholder,
  * removes its other text blocks, preserves every non-text block, and stamps
- * `prunedAt`. Block: splices `replacement` (`replacementTokens` long) over
+ * `prunedAt`; with a `wholeResultNote`, that note and the placeholder are all
+ * that is left. Block: splices `replacement` (`replacementTokens` long) over
  * `[start, end)` of the target text block, and on an assistant turn adds the
  * tokens removed to `elidedOutputTokens`. When several block regions share one
  * text block they MUST be applied highest-start-first so earlier offsets stay
@@ -431,6 +447,13 @@ function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, block
 export function applyShakeRegion(region: ShakeRegion, replacement: string, replacementTokens: number): void {
 	if (region.kind === "toolResult") {
 		const message = region.entry.message as ToolResultMessage;
+		if (region.wholeResultNote !== undefined) {
+			const text = replacement ? `${region.wholeResultNote}\n${replacement}` : region.wholeResultNote;
+			message.content = [{ type: "text", text }];
+			message.prunedAt = Date.now();
+			invalidateMessageCache(message as AgentMessage);
+			return;
+		}
 		const replacementIndex = message.content.findIndex(block => block.type === "text" && block.text.length > 0);
 		if (replacementIndex < 0) return;
 		const kept: typeof message.content = [];

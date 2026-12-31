@@ -1,7 +1,35 @@
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Api, ImageContent, Model, TextContent } from "../types";
+import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "../types";
 
 export const NON_VISION_IMAGE_PLACEHOLDER = "[image omitted: model does not support vision]";
+export const NON_AUDIO_PLACEHOLDER = "[audio omitted: this model cannot hear audio]";
+
+/** Tool-result content for a wire that cannot carry sound: each recording becomes a note, in place. */
+export function withoutAudio(content: readonly UserContentBlock[]): (TextContent | ImageContent)[] {
+	return content.map(block => (block.type === "audio" ? { type: "text", text: NON_AUDIO_PLACEHOLDER } : block));
+}
+
+/**
+ * Whether `model`'s serializer sends recordings in tool results. The Codex backend accepts `input_audio`
+ * inside `function_call_output`; the public Responses API documents it for messages only.
+ */
+export function sendsToolAudioOnWire(model: Model<Api>): boolean {
+	return model.api === "openai-codex-responses" && model.input.includes("audio");
+}
+
+/** `messages` as `model`'s wire can carry them: recordings stay only where {@link sendsToolAudioOnWire} holds. */
+export function withoutUnsupportedAudio(messages: Message[], model: Model<Api>): Message[] {
+	if (sendsToolAudioOnWire(model)) return messages;
+	let output: Message[] | undefined;
+	for (const [index, message] of messages.entries()) {
+		if (message.role === "assistant" || typeof message.content === "string") continue;
+		if (!message.content.some(block => block.type === "audio")) continue;
+		output ??= messages.slice();
+		output[index] = { ...message, content: withoutAudio(message.content) };
+	}
+	return output ?? messages;
+}
+
 export function partitionVisionContent(
 	content: ReadonlyArray<TextContent | ImageContent>,
 	supportsImages: boolean,

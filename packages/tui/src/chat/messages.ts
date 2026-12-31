@@ -1,5 +1,12 @@
 import { t } from "@oh-my-pi/pi-utils/i18n";
-import type { AssistantMessage, ImageContent, MessageAttribution, MessageOrigin, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	MessageAttribution,
+	MessageOrigin,
+	TextContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../tools/output-meta";
@@ -292,6 +299,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		/** Original recording, present only when the model that got the mention hears audio. */
+		audio?: AudioContent;
 	}>;
 	timestamp: number;
 }

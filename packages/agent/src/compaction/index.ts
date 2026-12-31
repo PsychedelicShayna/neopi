@@ -3,6 +3,7 @@
  */
 
 export * from "./anthropic";
+export * from "./audio-budget";
 export * from "./branch-summarization";
 export * from "./compaction";
 export * from "./entries";

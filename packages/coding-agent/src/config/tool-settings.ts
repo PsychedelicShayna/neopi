@@ -38,6 +38,7 @@ const builtinLinks = {
 	manage_skill: "autolearn.enabled",
 	ctl: "control.enabled",
 	think: "externalThinking",
+	video_read: "video_read.enabled",
 	goal: "goal.enabled",
 	yield: "task.structured",
 } satisfies Record<BuiltinToolName | HiddenToolName, string>;

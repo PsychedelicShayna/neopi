@@ -38,6 +38,7 @@ import {
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import { estimateInputAudioTokens } from "../audio-tokens";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -815,6 +816,10 @@ function messageContentTokenCount(item: Record<string, unknown>): number {
 			tokens += IMAGE_TOKEN_ESTIMATE;
 			continue;
 		}
+		if (part.type === "input_audio") {
+			tokens += estimateInputAudioTokens(part);
+			continue;
+		}
 		if (part.type === "input_text" || part.type === "output_text") {
 			tokens += approxTokenCount(stringField(part, "text") ?? "");
 		}
@@ -835,6 +840,13 @@ function truncateMessageTextToTokenBudget(
 			if (remaining < IMAGE_TOKEN_ESTIMATE) continue;
 			truncatedContent.push(part);
 			remaining = Math.max(0, remaining - IMAGE_TOKEN_ESTIMATE);
+			continue;
+		}
+		if (part.type === "input_audio") {
+			const audioTokens = estimateInputAudioTokens(part);
+			if (remaining < audioTokens) continue;
+			truncatedContent.push(part);
+			remaining -= audioTokens;
 			continue;
 		}
 		if (part.type !== "input_text" && part.type !== "output_text") continue;

@@ -86,6 +86,7 @@ import type {
 	ReasoningEffort,
 	ResponseCreateParamsStreaming,
 	ResponseInput,
+	ResponseInputAudioURL,
 	ResponseInputContent,
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
@@ -1679,14 +1680,16 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 		: stream;
 };
 
-function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {
+type ResponsesPromptCacheableContentBlock = Exclude<ResponseInputContent, ResponseInputAudioURL>;
+
+function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponsesPromptCacheableContentBlock {
 	if (typeof block !== "object" || block === null || !("type" in block)) return false;
 	return block.type === "input_text" || block.type === "input_image" || block.type === "input_file";
 }
 
 type ResponsesPromptCacheableMessage = {
 	role: "assistant" | "developer" | "system" | "user";
-	content: ResponseInputContent[];
+	content: ResponsesPromptCacheableContentBlock[];
 };
 
 function isResponsesPromptCacheableMessage(item: unknown): item is ResponsesPromptCacheableMessage {

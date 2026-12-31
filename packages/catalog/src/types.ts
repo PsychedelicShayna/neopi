@@ -1806,7 +1806,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than NeoPi's general image pipeline. `stb` local backends reject WebP.

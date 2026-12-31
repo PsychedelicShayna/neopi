@@ -1,8 +1,20 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
 import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
+import {
+	type CompactionPreparation,
+	clampCompactionAudio,
+	OPENAI_REMOTE_COMPACTION_PRESERVE_KEY,
+} from "@oh-my-pi/pi-agent-core/compaction";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	TextContent,
+	UserContentBlock,
+} from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { ModelRegistry } from "../config/model-registry";
@@ -12,6 +24,7 @@ import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
+import { cfgVideoReadEnabled } from "../tools/settings";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
@@ -24,6 +37,7 @@ import {
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { CostGateApi } from "./cost-gate";
+import { clampProviderContextAudio } from "./provider-audio-budget";
 import type { SessionManager } from "./session-manager";
 
 import {
@@ -35,7 +49,7 @@ import {
 	validateProviderMaxInFlightRequests,
 } from "./settings";
 
-type NormalizableContentBlock = AssistantMessage["content"][number] | TextContent | ImageContent;
+type NormalizableContentBlock = AssistantMessage["content"][number] | UserContentBlock;
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {
@@ -188,8 +202,27 @@ export class SessionProviderBoundary {
 		return obfuscator.obfuscate(text);
 	}
 
+	/** Earlier native history without its recordings while audio is turned off; compaction only clamps by model. */
+	#withoutDisabledAudio(preparation: CompactionPreparation): CompactionPreparation {
+		const model = this.#host.model();
+		const preserveData = preparation.previousPreserveData;
+		const slot = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
+		if (!model || !isRecord(slot) || !Array.isArray(slot.replacementHistory)) return preparation;
+		if (cfgVideoReadEnabled.get(this.#host.settings)) return preparation;
+		const { history } = clampCompactionAudio(slot.replacementHistory, [], model, false);
+		if (history === slot.replacementHistory) return preparation;
+		return {
+			...preparation,
+			previousPreserveData: {
+				...preserveData,
+				[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY]: { ...slot, replacementHistory: history },
+			},
+		};
+	}
+
 	/** Obfuscates summaries and snapcompact plaintext carried into compaction. */
-	obfuscateCompactionPreparation(preparation: CompactionPreparation): CompactionPreparation {
+	obfuscateCompactionPreparation(original: CompactionPreparation): CompactionPreparation {
+		const preparation = this.#withoutDisabledAudio(original);
 		if (!this.#host.obfuscator()?.obfuscates()) return preparation;
 		const previousSummary = this.obfuscateText(preparation.previousSummary);
 		const previousPreserveData = this.#obfuscatePreservedArchiveText(preparation.previousPreserveData);
@@ -216,11 +249,18 @@ export class SessionProviderBoundary {
 		return stripPendingSecretPlaceholderSuffix(deobfuscated);
 	}
 
-	/** Converts side-request messages through the session's secret boundary. */
-	convertToLlmForSideRequest(messages: AgentMessage[]): Message[] {
+	/**
+	 * Converts side-request messages through the session's secret boundary, with only the recordings `model` can take.
+	 * Requests to another model than the active one clamp again for that model (compaction and the provider-context
+	 * transform do), so the default never sends it more than the active model may hear.
+	 */
+	convertToLlmForSideRequest(messages: AgentMessage[], model = this.#host.model()): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#host.obfuscator();
-		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
+		const safe = obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
+		if (!model) return safe;
+		return clampProviderContextAudio({ messages: safe }, model, cfgVideoReadEnabled.get(this.#host.settings))
+			.messages;
 	}
 
 	/** Converts session messages using the configured pre-LLM pipeline. */

@@ -66,6 +66,7 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 	type Usage,
+	type UserContentBlock,
 } from "../types";
 import { mergeHeaders } from "./anthropic-headers";
 import { resolveCopilotRequestIdentity } from "./github-copilot-headers";
@@ -123,6 +124,7 @@ import type {
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
 	ResponseInput,
+	ResponseInputAudioURL,
 	ResponseInputContent,
 	ResponseInputImage,
 	ResponseInputItem,
@@ -140,7 +142,14 @@ import {
 	setHeaderIfAbsent,
 } from "./inference-headers";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
-import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
+import {
+	joinTextWithImagePlaceholder,
+	NON_AUDIO_PLACEHOLDER,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	partitionVisionContent,
+	sendsToolAudioOnWire,
+	withoutAudio,
+} from "./vision-guard";
 
 export interface OpenAIModelIdentity {
 	provider: string;
@@ -1936,11 +1945,48 @@ function convertResponsesInputImage(image: ImageContent, supportsImageDetailOrig
 	};
 }
 
+/** One block at its own position in an ordered Responses content array. */
+function convertResponsesContentBlock(
+	block: UserContentBlock,
+	supportsImages: boolean,
+	supportsImageDetailOriginal: boolean,
+	escapeControlTokens: boolean,
+): ResponseInputText | ResponseInputImage | ResponseInputAudioURL {
+	if (block.type === "audio") {
+		return { type: "input_audio", audio_url: `data:${block.mimeType};base64,${block.data}` };
+	}
+	if (block.type === "image" && supportsImages) return convertResponsesInputImage(block, supportsImageDetailOriginal);
+	const text = (block.type === "image" ? NON_VISION_IMAGE_PLACEHOLDER : block.text).toWellFormed();
+	return { type: "input_text", text: escapeControlTokens ? escapeHarmonyControlTokens(text) : text };
+}
+
+/** Replayed native items for a model that cannot hear: each recording becomes a note, in place. */
+export function withoutReplayedAudio(items: ResponseInput): ResponseInput {
+	const strip = <T extends { type: string }>(parts: T[]): (T | ResponseInputText)[] =>
+		parts.map(part => (part.type === "input_audio" ? { type: "input_text", text: NON_AUDIO_PLACEHOLDER } : part));
+	return items.map((item): ResponseInput[number] => {
+		if (item.type === "function_call_output") {
+			return Array.isArray(item.output) ? { ...item, output: strip(item.output) } : item;
+		}
+		if (item.type === "custom_tool_call_output") {
+			return Array.isArray(item.output) ? { ...item, output: strip(item.output) } : item;
+		}
+		if ((item.type !== "message" && item.type !== undefined) || !("content" in item)) return item;
+		if (item.role === "assistant" || !Array.isArray(item.content)) return item;
+		return { ...item, content: strip(item.content) };
+	});
+}
+
+/**
+ * Converts one user or developer message. Text precedes images, except that a message with recordings the model
+ * accepts keeps its own order, so labels stay next to the media they describe.
+ */
 export function convertResponsesInputContent(
-	content: string | Array<TextContent | ImageContent>,
+	content: string | readonly UserContentBlock[],
 	supportsImages: boolean,
 	supportsImageDetailOriginal: boolean,
 	escapeControlTokens = false,
+	supportsAudio = false,
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -1953,7 +1999,15 @@ export function convertResponsesInputContent(
 		];
 	}
 
-	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
+	if (supportsAudio && content.some(block => block.type === "audio")) {
+		return content
+			.filter(block => block.type !== "text" || block.text.trim().length > 0)
+			.map(block =>
+				convertResponsesContentBlock(block, supportsImages, supportsImageDetailOriginal, escapeControlTokens),
+			);
+	}
+
+	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(withoutAudio(content), supportsImages);
 	const normalizedContent: ResponseInputContent[] = [];
 	for (const item of textBlocks) {
 		const raw = item.text.toWellFormed();
@@ -2924,8 +2978,9 @@ export interface ResponsesToolResultOutputEncoding {
 /**
  * Encodes one canonical tool result for OpenAI Responses replay.
  *
- * Image-capable models receive an ordered native content array; text-only
- * models and callers without images receive the compatible string form.
+ * Results with images or recordings the model accepts become an ordered native
+ * content array, so labels stay next to the media they describe. Everything
+ * else is the compatible string form.
  */
 export function encodeResponsesToolResultOutput<TApi extends Api>(
 	toolResult: ToolResultMessage,
@@ -2933,11 +2988,14 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	supportsImageDetailOriginal: boolean,
 ): ResponsesToolResultOutputEncoding {
 	const supportsImages = model.input.includes("image");
-	const textResult = toolResult.content
+	const supportsAudio = sendsToolAudioOnWire(model);
+	const content = supportsAudio ? toolResult.content : withoutAudio(toolResult.content);
+	const textResult = content
 		.filter((block): block is TextContent => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
+	const hasImages = content.some(block => block.type === "image");
+	const hasAudio = content.some(block => block.type === "audio");
 	const omittedImages = hasImages && !supportsImages;
 	const rawOutput = (
 		omittedImages
@@ -2946,7 +3004,9 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 				? textResult
 				: hasImages
 					? "(see attached image)"
-					: ""
+					: hasAudio
+						? "(see attached audio)"
+						: ""
 	).toWellFormed();
 	const escapeControlTokens = isHarmonyDialectModel(model);
 	// Harmony-server models reject reserved control-token spellings even as tool
@@ -2954,15 +3014,10 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	// session (#6913). Covers every downstream branch that consumes `output`.
 	const outputText = escapeControlTokens ? escapeHarmonyControlTokens(rawOutput) : rawOutput;
 	const output: string | ResponseInputContent[] =
-		hasImages && supportsImages
-			? toolResult.content.map((block): ResponseInputContent => {
-					if (block.type === "image") return convertResponsesInputImage(block, supportsImageDetailOriginal);
-					const text = block.text.toWellFormed();
-					return {
-						type: "input_text",
-						text: escapeControlTokens ? escapeHarmonyControlTokens(text) : text,
-					};
-				})
+		(hasImages && supportsImages) || hasAudio
+			? content.map(block =>
+					convertResponsesContentBlock(block, supportsImages, supportsImageDetailOriginal, escapeControlTokens),
+				)
 			: outputText;
 	return { output, outputText };
 }

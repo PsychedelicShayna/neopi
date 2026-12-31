@@ -24,6 +24,7 @@ import {
 	type SyntheticUserCarrier,
 } from "../utils/block-symbols";
 import { dropReasoningDetailsEnvelopes } from "../utils/reasoning-source";
+import { withoutUnsupportedAudio } from "./vision-guard";
 
 const enum ToolCallStatus {
 	/** A tool result has already been emitted for this tool call; later duplicates must be skipped. */
@@ -524,7 +525,7 @@ export function isReplayTurnBoundary(msg: Message): boolean {
 	if (msg.role === "assistant" || msg.role === "toolResult") return false;
 	if (hasAnthropicMessageControls(msg)) return true;
 	if (typeof msg.content === "string") return msg.content.trim().length > 0;
-	return msg.content.some(block => (block.type === "text" && block.text.trim().length > 0) || block.type === "image");
+	return msg.content.some(block => block.type !== "text" || block.text.trim().length > 0);
 }
 
 function getLatestSurvivingAssistantIndex(messages: readonly Message[], model: Model): number {
@@ -942,6 +943,8 @@ export function transformMessages<TApi extends Api>(
 	// the host opted in via `configureCredentialRedaction` — prevents security
 	// block errors from LLM providers (e.g. invalid_prompt).
 	messages = redactSensitiveCredentialsInMessages(messages);
+
+	messages = withoutUnsupportedAudio(messages, model);
 
 	// Drop assistant `toolCall` blocks whose id or name the target cannot replay
 	// (and their matched `toolResult` messages) before anything else looks at

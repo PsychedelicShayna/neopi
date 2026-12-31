@@ -195,3 +195,27 @@ it("registers nothing for a join whose welcome the queue refused", async () => {
 	expect(settled).toEqual({ kind: "unavailable" });
 	refused.close();
 }, 120_000);
+
+it("sends no recording to a guest, in the snapshot or live", async () => {
+	const sound = "QUJD".repeat(4096);
+	const heard = (id: string): SessionEntry => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "2026-09-09T00:00:00Z",
+		message: { role: "user", content: [{ type: "audio", data: sound, mimeType: "audio/wav" }], timestamp: 0 },
+	});
+	const snapshot: Snapshot = {
+		header: { type: "session", id: "sess-audio", timestamp: "2026-09-09T00:00:00Z", cwd: "/tmp" },
+		entries: [heard("stored")],
+	};
+	const { appendEntry, parsed, key } = await startHost(snapshot, { notices: [], participantCounts: [] });
+	const guest = joinGuest(parsed.wsUrl, key, "listener");
+	await waitFor(() => guest.frames.some(frame => frame.t === "snapshot-chunk"), "no snapshot");
+	appendEntry(heard("live"));
+	await waitFor(() => guest.frames.some(frame => frame.t === "entry"), "no live entry");
+	const received = JSON.stringify(guest.frames);
+	expect(received).toContain("[audio not included]");
+	expect(received).toContain('"live"');
+	expect(received).not.toContain(sound);
+});

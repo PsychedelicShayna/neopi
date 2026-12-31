@@ -3,7 +3,7 @@ export { type HookMessageRenderOptions, type HookMessageRenderer } from "@oh-my-
 import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
-import type { ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Component, TUI } from "@oh-my-pi/pi-tui";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
@@ -328,8 +328,8 @@ interface ToolResultEventBase {
 	toolCallId: string;
 	/** Tool input parameters */
 	input: Record<string, unknown>;
-	/** Full content array (text and images) */
-	content: (TextContent | ImageContent)[];
+	/** Full content array (text, images and recordings) */
+	content: UserContentBlock[];
 	/** Whether the tool execution was an error */
 	isError?: boolean;
 }

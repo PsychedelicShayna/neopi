@@ -15,7 +15,7 @@ import type {
 	ToolSpeculationExecutionContext,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	hasFsCode,
@@ -184,6 +184,8 @@ import {
 } from "../spotlight";
 import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
+import { isAudioPath } from "../utils/audio-attachment";
+import { VIDEO_READ_HINT } from "../utils/file-mentions";
 import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
 import { parseJsonSelector, readJson, resolveJsonReadPath, splitJsonQueryTarget } from "./read-json";
 import {
@@ -992,8 +994,8 @@ function joinReadList(
 	list: ReadList,
 	resultOf: (part: ShapePart<ReadToolDetails>) => AgentToolResult<ReadToolDetails>,
 	hints?: ReadonlyMap<ShapePart<ReadToolDetails>, string>,
-): { content: Array<TextContent | ImageContent>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
-	const content: Array<TextContent | ImageContent> = [];
+): { content: UserContentBlock[]; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
+	const content: UserContentBlock[] = [];
 	const layout: (string | number)[] = [];
 	const parts: ShapePart<ReadToolDetails>[] = [];
 	let block: (string | number)[] = [];
@@ -1654,6 +1656,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
 				png = sheet.png;
 				label = `Video preview grid: ${resolvedDisplayPath} (${sheet.thumbs} frames, ${sheet.cols}x${sheet.rows})`;
+				if (this.session.isToolActive?.("video_read")) label += `\n${VIDEO_READ_HINT}`;
 			}
 		} catch (error) {
 			if (error instanceof VideoError) throw new ToolError(error.message);
@@ -2801,6 +2804,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				(wholeFileBytes
 					? isProbablyBinaryHeader(wholeFileBytes.subarray(0, BINARY_SNIFF_BYTES))
 					: await isProbablyBinary(absolutePath));
+			if (looksBinary && isAudioPath(absolutePath) && this.session.isToolActive?.("video_read")) {
+				throw new ToolError(`'${resolvedDisplayPath}' is a recording. Listen to it with video_read.`);
+			}
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {

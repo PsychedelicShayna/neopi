@@ -47,6 +47,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import { getPremiumServiceTierRequests, parseServiceTier } from "../types";
 import {
@@ -163,6 +164,7 @@ import {
 	promoteResponsesToolUseStopReason,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
+	withoutReplayedAudio,
 } from "./openai-shared";
 import {
 	isResponsesWebSocketProgressEvent,
@@ -170,6 +172,7 @@ import {
 	ResponsesWebSocketTransportError,
 } from "./responses-websocket-connection";
 import { normalizeToolCallId, redactSensitiveInObject, transformMessages } from "./transform-messages";
+import { sendsToolAudioOnWire } from "./vision-guard";
 
 export interface OpenAICodexResponsesOptions extends StreamOptions {
 	reasoning?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -4375,7 +4378,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 					{ keepItemStatus: true },
 				);
 				const clampedHistoryItems = clampOpenAIResponsesImageDetailForReplay(
-					sanitizedHistoryItems,
+					sendsToolAudioOnWire(model) ? sanitizedHistoryItems : withoutReplayedAudio(sanitizedHistoryItems),
 					model.compat.supportsImageDetailOriginal,
 				);
 				const replayItems =
@@ -4508,9 +4511,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 
 function normalizeInputMessageContent(
 	model: Model<"openai-codex-responses">,
-	content:
-		| string
-		| Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string; url?: string }>,
+	content: string | readonly UserContentBlock[],
 ): ResponseInputContent[] {
 	// gpt-5.x codex rejects reserved Harmony control-token spellings in input
 	// data; escape the transport copy of untrusted user text so ordinary docs or
@@ -4528,6 +4529,7 @@ function normalizeInputMessageContent(
 			model.input.includes("image"),
 			model.compat.supportsImageDetailOriginal,
 			escapeControlTokens,
+			sendsToolAudioOnWire(model),
 		) ?? []
 	);
 }

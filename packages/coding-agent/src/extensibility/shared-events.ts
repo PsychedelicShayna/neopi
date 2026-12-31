@@ -14,7 +14,7 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import type { GoalModeState } from "../goals/state";
@@ -416,8 +416,8 @@ export function buildAggregatedToolCallResult(
  * Allows handlers to modify tool results and attach passive context.
  */
 export interface ToolResultEventResult {
-	/** Replacement content array (text and images) */
-	content?: (TextContent | ImageContent)[];
+	/** Replacement content array (text, images and recordings) */
+	content?: UserContentBlock[];
 	/** Replacement details */
 	details?: unknown;
 	/** Override isError flag */

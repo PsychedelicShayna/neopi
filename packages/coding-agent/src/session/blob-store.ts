@@ -319,6 +319,26 @@ export function isImageDataUrl(data: string): boolean {
 	return data.startsWith("data:image/") && data.includes(";base64,");
 }
 
+/** {@link isImageDataUrl} for the `audio_url` of a native `input_audio` part. */
+export function isAudioDataUrl(data: string): boolean {
+	return data.startsWith("data:audio/") && data.includes(";base64,");
+}
+
+const AUDIO_EXTENSIONS: Readonly<Record<string, string>> = {
+	"audio/wav": "wav",
+	"audio/x-wav": "wav",
+	"audio/ogg": "ogg",
+	"audio/mpeg": "mp3",
+	"audio/mp3": "mp3",
+	"audio/mp4": "m4a",
+	"audio/webm": "webm",
+};
+
+function blobExtensionForMimeType(mimeType: string | undefined): string | undefined {
+	const audio = mimeType && AUDIO_EXTENSIONS[mimeType.split(";")[0]!.trim().toLowerCase()];
+	return audio || blobExtensionForImageMimeType(mimeType);
+}
+
 /**
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
@@ -336,7 +356,7 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
 }
 
 /**
- * Externalize an image's base64 data to the blob store, returning a blob reference.
+ * Externalize an image's or recording's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
  */
 export async function externalizeImageData(
@@ -347,7 +367,7 @@ export async function externalizeImageData(
 	if (isBlobRef(base64Data)) return base64Data;
 	const buffer = Buffer.from(base64Data, "base64");
 	const { ref } = await blobStore.put(buffer, {
-		extension: blobExtensionForImageMimeType(mimeType),
+		extension: blobExtensionForMimeType(mimeType),
 	});
 	return ref;
 }
@@ -356,7 +376,7 @@ export async function externalizeImageData(
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
-		extension: blobExtensionForImageMimeType(mimeType),
+		extension: blobExtensionForMimeType(mimeType),
 	}).ref;
 }
 

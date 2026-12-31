@@ -155,7 +155,7 @@ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { NON_VISION_IMAGE_PLACEHOLDER, withoutAudio } from "./vision-guard";
 import {
 	injectedClientBaseUrl,
 	resolvesToOfficialAnthropicEndpoint,
@@ -5868,7 +5868,7 @@ function buildToolResultBlock(
 	msg: ToolResultMessage,
 	hoistedImages: ContentBlockParam[],
 ): ContentBlockParam {
-	let content = convertContentBlocks(msg.content, { supportsImages: model.input.includes("image") });
+	let content = convertContentBlocks(withoutAudio(msg.content), { supportsImages: model.input.includes("image") });
 	// Anthropic rejects images inside error tool results ("all content must be
 	// type `text` if `is_error` is true") — keep the text in the block and
 	// hoist the images after the message's tool_result run.
@@ -6183,7 +6183,7 @@ function encodeAnthropicMessages(
 					content = msg.content.toWellFormed();
 				}
 			} else {
-				const contentBlocks = convertContentBlocks(msg.content, {
+				const contentBlocks = convertContentBlocks(withoutAudio(msg.content), {
 					supportsImages: model.input.includes("image"),
 					rejectUnsupportedMedia: i === unansweredUserIndex,
 				});

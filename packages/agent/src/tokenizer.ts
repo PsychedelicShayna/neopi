@@ -20,6 +20,7 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { estimateAudioTokens } from "./audio-tokens";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
@@ -483,7 +484,7 @@ export class Tokenizer {
 		switch (message.role) {
 			case "user":
 			case "developer": {
-				// Both roles carry `string | (TextContent | ImageContent)[]` and both are
+				// Both roles carry `string | UserContentBlock[]` and both are
 				// sent to the provider -- convertMessageToLlm handles developer alongside
 				// user -- so they are counted alike. Without the developer case the switch
 				// fell through to `default: return 0`, and the old annotation narrowed the
@@ -497,6 +498,8 @@ export class Tokenizer {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
 							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+						} else if (block.type === "audio") {
+							extra += estimateAudioTokens(block);
 						}
 					}
 				}
@@ -648,6 +651,8 @@ export class Tokenizer {
 							fragments.push(block.text);
 						} else if (block.type === "image") {
 							extra += this.imageTokens(base64ImageSize(block.data), block.detail);
+						} else if (block.type === "audio") {
+							extra += estimateAudioTokens(block);
 						}
 					}
 				}

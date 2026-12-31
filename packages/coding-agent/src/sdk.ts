@@ -276,6 +276,7 @@ import {
 	clampProviderContextImages,
 	dropUnreadableContextImages,
 } from "./session/provider-image-budget";
+import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -459,6 +460,7 @@ import {
 	cfgSessionToolGates,
 	intentTracingActive,
 	cfgTodoBackend,
+	cfgVideoReadEnabled,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled } from "./autolearn/settings";
@@ -1704,7 +1706,7 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
-const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
+const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context", "video_read"];
 
 let sshCleanupRegistered = false;
 
@@ -5486,6 +5488,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 			transformed = capArchiveFrameBytes(transformed, transformModel);
 			transformed = await snapcompactInline.transform(transformed, transformModel);
+			transformed = clampProviderContextAudio(transformed, transformModel, cfgVideoReadEnabled.get(settings));
 			transformed = clampProviderContextImages(transformed, transformModel);
 			transformed = await normalizeProviderContextImagesForModel(transformed, transformModel);
 			// After the model-specific normalizers: they carry better wording for the
@@ -6274,6 +6277,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createThinkTool:
 				!restrictToolNames || explicitlyRequestedToolNames?.includes("think")
 					? async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null
+					: undefined,
+			createVideoReadTool:
+				explicitlyRequestedToolNames?.includes("video_read") ||
+				(!restrictToolNames && (explicitlyRequestedToolNames?.includes("read") ?? true))
+					? async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null
 					: undefined,
 			createVibeTools:
 				!restrictToolNames && (options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix

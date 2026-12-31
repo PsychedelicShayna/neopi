@@ -59,7 +59,15 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, getSummaryContextPromptCacheKey } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { AssistantMessage, ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Message,
+	TextContent,
+	UserContentBlock,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -482,6 +490,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 					path: file.path,
 					content: file.content,
 					image: file.image,
+					audio: file.audio,
 				})),
 			};
 		default:
@@ -793,7 +802,7 @@ function renderSteeringEnvelope(message: string): string {
 	return renderPromptAsset("steering/user-interjection.md", userInterjectionTemplate, { message }, { kind: "notice" });
 }
 
-function getArrayContentText(content: (TextContent | ImageContent)[]): string {
+function getArrayContentText(content: readonly UserContentBlock[]): string {
 	let firstText: string | undefined;
 	let textParts: string[] | undefined;
 	for (const part of content) {
@@ -810,14 +819,8 @@ function getArrayContentText(content: (TextContent | ImageContent)[]): string {
 	return textParts === undefined ? (firstText ?? "") : textParts.join("\n");
 }
 
-function getArrayContentImages(content: (TextContent | ImageContent)[]): ImageContent[] {
-	let images: ImageContent[] | undefined;
-	for (const part of content) {
-		if (part.type !== "image") continue;
-		if (images === undefined) images = [];
-		images.push(part);
-	}
-	return images ?? [];
+function getArrayContentMedia(content: readonly UserContentBlock[]): (ImageContent | AudioContent)[] {
+	return content.filter(part => part.type === "image" || part.type === "audio");
 }
 
 function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
@@ -838,8 +841,10 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 
 	const text = getArrayContentText(message.content);
 	if (text.length === 0) return message.role === "user" ? message : userMessage;
-	const content: (TextContent | ImageContent)[] = [{ type: "text", text: renderSteeringEnvelope(text) }];
-	content.push(...getArrayContentImages(message.content));
+	const content: UserContentBlock[] = [
+		{ type: "text", text: renderSteeringEnvelope(text) },
+		...getArrayContentMedia(message.content),
+	];
 	return { ...userMessage, content };
 }
 
@@ -873,17 +878,20 @@ export function wrapSteeringForModel(messages: AgentMessage[]): AgentMessage[] {
 	return wrappedMessages ?? messages;
 }
 
-/** Result of filtering image blocks out of a `(TextContent | ImageContent)[]` array. */
-interface StripContentResult {
-	content: (TextContent | ImageContent)[];
+/** Result of filtering image blocks, and recordings where asked, out of a content array. */
+interface StripContentResult<T extends UserContentBlock> {
+	content: (T | TextContent)[];
 	removed: number;
 }
 
-function stripImagesFromArrayContent(content: (TextContent | ImageContent)[]): StripContentResult {
+function stripImagesFromArrayContent<T extends UserContentBlock>(
+	content: T[],
+	includeAudio: boolean,
+): StripContentResult<T> {
 	let removed = 0;
-	const kept: (TextContent | ImageContent)[] = [];
+	const kept: (T | TextContent)[] = [];
 	for (const part of content) {
-		if (part.type === "image") {
+		if (part.type === "image" || (includeAudio && part.type === "audio")) {
 			removed++;
 		} else {
 			kept.push(part);
@@ -895,7 +903,10 @@ function stripImagesFromArrayContent(content: (TextContent | ImageContent)[]): S
 	// Avoid emitting an empty `content` array — providers reject zero-block user/tool
 	// messages and the LLM still needs to see *something* where the image used to be.
 	if (kept.length === 0) {
-		kept.push({ type: "text", text: "[image removed]" });
+		kept.push({
+			type: "text",
+			text: content.some(part => part.type === "image") ? "[image removed]" : "[audio removed]",
+		});
 	}
 	return { content: kept, removed };
 }
@@ -907,17 +918,18 @@ function stripImagesFromArrayContent(content: (TextContent | ImageContent)[]): S
  * entries (`SessionManager.rewriteEntries`) and replay them through
  * `Agent.replaceMessages` afterwards so persisted state and provider-side
  * caches stay aligned with the mutated tree — `stripImagesFromMessage` is a
- * pure local mutation and intentionally does neither.
+ * pure local mutation and intentionally does neither. `includeAudio` also
+ * removes and counts recordings, for a copy whose reader cannot play them.
  */
-export function stripImagesFromMessage(message: AgentMessage): number {
-	const removed = stripImagesFromMessageContent(message);
+export function stripImagesFromMessage(message: AgentMessage, includeAudio = false): number {
+	const removed = stripImagesFromMessageContent(message, includeAudio);
 	// The mutated message keeps its identity across context rebuilds, so drop its
 	// cached estimate/convert before the next pass counts/converts the new shape.
 	if (removed > 0) invalidateMessageCache(message);
 	return removed;
 }
 
-function stripImagesFromMessageContent(message: AgentMessage): number {
+function stripImagesFromMessageContent(message: AgentMessage, includeAudio: boolean): number {
 	switch (message.role) {
 		case "bashExecution": {
 			const removed = message.images?.length ?? 0;
@@ -929,7 +941,7 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 		case "custom":
 		case "hookMessage": {
 			if (typeof message.content === "string") return 0;
-			const { content, removed } = stripImagesFromArrayContent(message.content);
+			const { content, removed } = stripImagesFromArrayContent<UserContentBlock>(message.content, includeAudio);
 			if (removed > 0) {
 				// All four roles type `content` as `string | (TextContent | ImageContent)[]`;
 				// TypeScript can't narrow the assignment across the union, so cast once.
@@ -939,7 +951,10 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 		}
 		case "toolResult": {
 			let removed = 0;
-			const { content, removed: contentRemoved } = stripImagesFromArrayContent(message.content);
+			const { content, removed: contentRemoved } = stripImagesFromArrayContent<UserContentBlock>(
+				message.content,
+				includeAudio,
+			);
 			if (contentRemoved > 0) {
 				message.content = content;
 				removed += contentRemoved;
@@ -968,6 +983,10 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 			for (const file of message.files) {
 				if (file.image) {
 					file.image = undefined;
+					removed++;
+				}
+				if (includeAudio && file.audio) {
+					file.audio = undefined;
 					removed++;
 				}
 			}
@@ -1020,7 +1039,10 @@ export interface StrippedMessageCopy<T extends AgentMessage> {
  * carry — a `toJSON` projection, or an inherited, hidden or accessor-backed
  * field. The caller must then strip a parsed copy of the JSON instead.
  */
-export function stripImagesFromMessageCopy<T extends AgentMessage>(original: T): StrippedMessageCopy<T> | undefined {
+export function stripImagesFromMessageCopy<T extends AgentMessage>(
+	original: T,
+	includeAudio = false,
+): StrippedMessageCopy<T> | undefined {
 	const message: AgentMessage = original;
 	if (!liveFieldMatchesJson(message, "role")) return undefined;
 	let copy: AgentMessage;
@@ -1056,13 +1078,19 @@ export function stripImagesFromMessageCopy<T extends AgentMessage>(original: T):
 			break;
 		}
 		case "fileMention":
-			if (!liveFieldMatchesJson(message, "files") || !liveItemsMatchJson(message.files, "image")) return undefined;
+			if (
+				!liveFieldMatchesJson(message, "files") ||
+				!liveItemsMatchJson(message.files, "image") ||
+				!liveItemsMatchJson(message.files, "audio")
+			) {
+				return undefined;
+			}
 			copy = { ...message, files: message.files.map(file => (isRecord(file) ? { ...file } : file)) };
 			break;
 		default:
 			return { message: original, removed: 0 };
 	}
-	const removed = stripImagesFromMessageContent(copy);
+	const removed = stripImagesFromMessageContent(copy, includeAudio);
 	// Same shape as `original`: only the image carriers the stripper rewrote differ.
 	const stripped = copy as T;
 	return { message: stripped, removed };
@@ -1089,7 +1117,7 @@ export function replaceLlmImagesWithText(messages: Message[], placeholder: strin
 		if (msg.role !== "user" && msg.role !== "developer" && msg.role !== "toolResult") continue;
 		const content = msg.content;
 		if (!Array.isArray(content) || !content.some(part => part.type === "image")) continue;
-		const replaced: (TextContent | ImageContent)[] = [];
+		const replaced: UserContentBlock[] = [];
 		for (const part of content) {
 			if (part.type !== "image") {
 				replaced.push(part);
@@ -1300,13 +1328,13 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, cwd: string): Mes
 			// the higher-priority `developer` slot while routing image attachments
 			// through `user`, the only Responses content slot that legitimately accepts
 			// `input_image` (Codex chatgpt.com /codex/responses rejects everything else
-			// with `Invalid value: 'input_image'`, #3443).
+			// with `Invalid value: 'input_image'`, #3443). Recordings follow the same rule.
 			const wrap = (file: FileMentionMessage["files"][number]): string => {
 				const inner = file.content ? `\n${file.content}\n` : "\n";
 				return `<file path="${file.path}">${inner}</file>`;
 			};
-			const textFiles = m.files.filter(file => !file.image);
-			const imageFiles = m.files.filter(file => file.image);
+			const textFiles = m.files.filter(file => !file.image && !file.audio);
+			const mediaFiles = m.files.filter(file => file.image || file.audio);
 			const out: Message[] = [];
 			if (textFiles.length > 0) {
 				out.push({
@@ -1316,12 +1344,11 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, cwd: string): Mes
 					timestamp: m.timestamp,
 				});
 			}
-			if (imageFiles.length > 0) {
-				const content: (TextContent | ImageContent)[] = [
-					{ type: "text" as const, text: imageFiles.map(wrap).join("\n") },
-				];
-				for (const file of imageFiles) {
+			if (mediaFiles.length > 0) {
+				const content: UserContentBlock[] = [{ type: "text" as const, text: mediaFiles.map(wrap).join("\n") }];
+				for (const file of mediaFiles) {
 					if (file.image) content.push(file.image);
+					if (file.audio) content.push(file.audio);
 				}
 				out.push({
 					role: "user",

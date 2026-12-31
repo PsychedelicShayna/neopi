@@ -6,6 +6,7 @@ import {
 	applyModelVariantRequest,
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type AudioContent,
 	type ApiKeyResolution,
 	type ComputerAction,
 	type ComputerSafetyCheck,
@@ -600,7 +601,7 @@ const EMPTY_ERROR_TOOL_RESULT_TEXT = "Tool failed with no output.";
 
 function hasSubstantiveToolResultContent(content: AgentToolResult["content"]): boolean {
 	for (const block of content) {
-		if (block.type === "image") return true;
+		if (block.type === "image" || block.type === "audio") return true;
 		if (block.type === "text" && block.text.trim().length > 0) return true;
 	}
 	return false;
@@ -648,6 +649,12 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			typeof (block as { mimeType?: unknown }).mimeType === "string"
 		) {
 			content.push(block as { type: "image"; data: string; mimeType: string });
+		} else if (
+			block.type === "audio" &&
+			typeof (block as { data?: unknown }).data === "string" &&
+			typeof (block as { mimeType?: unknown }).mimeType === "string"
+		) {
+			content.push(block as AudioContent);
 		} else {
 			invalidBlocks++;
 		}
@@ -2137,7 +2144,7 @@ function openLiveSteering(
 				const userMessages: UserMessage[] = [];
 				for (const message of converted) {
 					if (message.role !== "user") return undefined;
-					if (typeof message.content !== "string" && message.content.some(part => part.type === "image")) {
+					if (typeof message.content !== "string" && message.content.some(part => part.type !== "text")) {
 						return undefined;
 					}
 					userMessages.push(message);

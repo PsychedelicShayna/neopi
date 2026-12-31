@@ -7,10 +7,11 @@ import type {
 	DeveloperMessage,
 	ImageContent,
 	Message,
-	TextContent,
 	ToolResultMessage,
 	UserMessage,
+	UserContentBlock,
 } from "../../types";
+import { NON_AUDIO_PLACEHOLDER, withoutAudio } from "../vision-guard";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
@@ -107,6 +108,9 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 						case "image":
 							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
 							break;
+						case "audio":
+							blocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+							break;
 						case "thinking":
 							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 							break;
@@ -172,9 +176,9 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly (TextContent | ImageContent)[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return content.map(part =>
+	return withoutAudio(content).map(part =>
 		part.type === "text"
 			? { type: "text", text: part.text }
 			: { type: "image", data: part.data, mimeType: part.mimeType },
@@ -191,6 +195,8 @@ function messageContent(message: Message): unknown {
 							return [{ type: part.type, text: part.text }];
 						case "image":
 							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
+						case "audio":
+							return [{ type: "text", text: NON_AUDIO_PLACEHOLDER }];
 						case "thinking":
 							return [{ type: part.type, thinking: part.thinking }];
 						case "toolCall":

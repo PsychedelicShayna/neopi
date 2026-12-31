@@ -33,9 +33,11 @@ provider "openai-codex" {
 	prompt-cache-persistent #true
 
 	seed api="openai-codex-responses" base-url="https://chatgpt.com/backend-api" bundle="always" {
+		// Audio input is live on the subscription route (`input_modalities` in
+		// Codex discovery) and is accepted inside tool results.
 		model "gpt-6.3-astra" name="GPT-6.3 Astra" {
 			reasoning #true
-			input "text" "image"
+			input "text" "image" "audio"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=272000 max-tokens=128000
 		}

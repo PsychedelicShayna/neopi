@@ -7,6 +7,7 @@ import { APP_NAME, isEnoent } from "@oh-my-pi/pi-utils";
 import { getCatalog, getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/theme";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
+import { withoutRecordings } from "../without-recordings";
 import { SessionManager } from "../../session/session-manager";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
@@ -209,7 +210,7 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 export function buildSessionData(sm: SessionManager, state?: AgentState): SessionData {
 	return {
 		header: sessionHeaderForExport(sm.getHeader()),
-		entries: sm.getEntries(),
+		entries: withoutRecordings(sm.getEntries()),
 		leafId: sm.getLeafId(),
 		systemPrompt: state?.systemPrompt.join("\n\n"),
 		tools: state?.tools?.map(t => ({ name: t.name, description: t.description })),
@@ -219,7 +220,10 @@ export function buildSessionData(sm: SessionManager, state?: AgentState): Sessio
 /** All trace transcripts next to `sessionFile`, with export-only header fields stripped. */
 async function collectExportSubSessions(sessionFile: string): Promise<Record<string, SubSession>> {
 	const subSessions = await collectSubSessions(sessionFile, { includeAdvisors: true, includeCompressed: true });
-	for (const sub of Object.values(subSessions)) sub.header = sessionHeaderForExport(sub.header);
+	for (const sub of Object.values(subSessions)) {
+		sub.header = sessionHeaderForExport(sub.header);
+		sub.entries = withoutRecordings(sub.entries);
+	}
 	return subSessions;
 }
 

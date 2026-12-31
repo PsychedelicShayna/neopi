@@ -84,6 +84,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	UsageReport,
+	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
@@ -379,6 +380,7 @@ import { parseCommandArgs } from "../utils/command-args";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
+import { supportsVideoRead } from "../tools/video-read";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { TokenRateMeter } from "../utils/token-rate";
 import { resumeCommand } from "../utils/resume-command";
@@ -748,6 +750,7 @@ import {
 	cfgDevAutoqaConsent,
 	cfgTodoBackend,
 	cfgTodoEnabled,
+	cfgVideoReadEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
 	cfgToolsApprovalMode,
@@ -3228,6 +3231,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolRegistry: config.toolRegistry,
 			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
+			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
@@ -4009,6 +4013,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#tools.reconcileThinkTool();
 			} catch (error) {
 				this.emitNotice("error", `Failed to apply external thinking: ${error}`);
+			}
+		});
+		cfgVideoReadEnabled.listen(this, async () => {
+			try {
+				await this.#tools.reconcileVideoReadTool();
+			} catch (error) {
+				this.emitNotice("error", `Failed to apply native video and audio: ${error}`);
 			}
 		});
 		this.#skillfulApplied = cfgSkillful.get(this.settings);
@@ -10353,9 +10364,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#createAttachmentSourceNotices(images: readonly ImageContent[] | undefined, timestamp: number): CustomMessage[] {
 		if (!images?.length) return [];
+		const videoRead = this.getEnabledToolNames().includes("video_read");
 		const notices: CustomMessage[] = [];
 		for (let index = 0; index < images.length; index++) {
-			const notice = renderAttachmentSourceNotice(images[index]!, index + 1);
+			const notice = renderAttachmentSourceNotice(images[index]!, index + 1, { videoRead });
 			if (!notice) continue;
 			notices.push({
 				role: "custom",
@@ -11612,6 +11624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					snapshotStore: this.#evalToolSession
 						? getEditStore(this.#evalToolSession)
 						: (this.editStore ??= new EditStore()),
+					nativeAudio: cfgVideoReadEnabled.get(this.settings) && supportsVideoRead(this.model),
 					signal: setupAbort.signal,
 				});
 				for (const fileMentionMessage of fileMentionMessages) {
@@ -15876,6 +15889,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("think tool reconcile after model change failed", { error: String(error) });
 		}
+
+		try {
+			await this.#tools.reconcileVideoReadTool();
+		} catch (error) {
+			logger.warn("video_read tool reconcile after model change failed", { error: String(error) });
+		}
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
@@ -18119,7 +18138,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  positional markers resolvable on resubmit. */
 	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
 		if (!Array.isArray(content)) return [];
-		return content.filter((c): c is ImageContent => c.type === "image");
+		const blocks: readonly UserContentBlock[] = content;
+		return blocks.filter((c): c is ImageContent => c.type === "image");
 	}
 
 	/**

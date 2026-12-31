@@ -175,10 +175,10 @@ function parseCost(node: KdlNodeView): TokenCost & { speech?: SpeechUnitCost } {
 	return { input, output, cacheRead, cacheWrite, ...(Object.keys(speech).length > 0 && { speech }) };
 }
 
-function parseInput(node: KdlNodeView): ("text" | "image")[] {
-	const input: ("text" | "image")[] = [];
+function parseInput(node: KdlNodeView): ("text" | "image" | "audio")[] {
+	const input: ("text" | "image" | "audio")[] = [];
 	for (const value of stringList(node)) {
-		if ((value !== "text" && value !== "image") || input.includes(value)) malformed(node);
+		if ((value !== "text" && value !== "image" && value !== "audio") || input.includes(value)) malformed(node);
 		input.push(value);
 	}
 	return input;
@@ -197,7 +197,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 	const records = API_COMPAT_RECORDS[api] ?? [];
 
 	let reasoning: boolean | undefined;
-	let input: ("text" | "image")[] | undefined;
+	let input: ("text" | "image" | "audio")[] | undefined;
 	let cost: (TokenCost & { speech?: SpeechUnitCost }) | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;

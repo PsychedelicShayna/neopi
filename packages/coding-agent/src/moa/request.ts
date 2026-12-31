@@ -6,6 +6,7 @@
  * cursor is consulted, whether or not the previous response was committed.
  */
 import type { ImageContent, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { withoutAudio } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { ConsumptionBoundary, MixtureRun } from "./types";
 
 function digest(value: string): string {
@@ -67,7 +68,7 @@ export function assistantText(message: Message): string {
 function userText(message: Message): string {
 	if (message.role !== "user" && message.role !== "developer") return "";
 	if (typeof message.content === "string") return message.content;
-	return message.content
+	return withoutAudio(message.content)
 		.flatMap(block => (block.type === "text" ? [block.text] : []))
 		.join("\n")
 		.trim();

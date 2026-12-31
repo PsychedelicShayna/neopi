@@ -8,6 +8,7 @@ import { getProjectDir, isEnoent, readImageMetadata } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "@oh-my-pi/pi-utils/i18n";
 import { resolveReadPath } from "../tools/path-utils";
+import { isAudioPath } from "../utils/audio-attachment";
 import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
@@ -74,6 +75,12 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				const reason = error instanceof VideoError ? error.message : "video preview failed";
 				text += `<file name="${absolutePath}">(skipped: ${reason})</file>\n`;
 			}
+			continue;
+		}
+		if (!mimeType && isAudioPath(absolutePath)) {
+			// Which model answers is not settled yet, so leave a mention for the prompt to attach or skip.
+			const quote = absolutePath.includes('"') ? "'" : '"';
+			text += `@${quote}${absolutePath}${quote}\n`;
 			continue;
 		}
 		const maxBytes = mimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;

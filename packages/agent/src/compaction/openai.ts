@@ -67,8 +67,10 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isRecord, logger, ptree, stringifyJson, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
+import { estimateInputAudioTokens } from "../audio-tokens";
 import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
+import { clampCompactionAudio } from "./audio-budget";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 import {
@@ -124,7 +126,8 @@ const TOOL_RESULT_IMAGE_ATTACHMENT_TEXT = "Attached image(s) from tool result:";
 interface RemoteEstimateParts {
 	fragments: string[];
 	framing: string[];
-	imageTokens: number;
+	/** Images and recordings, priced by their size and length instead of their base64. */
+	mediaTokens: number;
 }
 
 function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, parts: RemoteEstimateParts): void {
@@ -155,7 +158,11 @@ function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, p
 			};
 			remoteImageTokenCache.set(record, cached);
 		}
-		parts.imageTokens += cached.tokens;
+		parts.mediaTokens += cached.tokens;
+		return;
+	}
+	if (record.type === "input_audio") {
+		parts.mediaTokens += estimateInputAudioTokens(record);
 		return;
 	}
 	for (const key in record) {
@@ -170,28 +177,28 @@ function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, p
 }
 
 /**
- * Text fragments and image tokens for `value`. Strings count decoded: JSON
+ * Text fragments and media tokens for `value`. Strings count decoded: JSON
  * escaping inflates quote-, backslash- and newline-dense text (code,
  * disassembly) well past what the model reads.
  */
 function remoteCompactionEstimateParts(
 	value: unknown,
 	tokenizer: Tokenizer,
-): { fragments: string[]; imageTokens: number } {
-	const parts: RemoteEstimateParts = { fragments: [], framing: [], imageTokens: 0 };
+): { fragments: string[]; mediaTokens: number } {
+	const parts: RemoteEstimateParts = { fragments: [], framing: [], mediaTokens: 0 };
 	collectRemoteCompactionEstimate(value, tokenizer, parts);
 	if (parts.framing.length > 0) parts.fragments.push(parts.framing.join(" "));
-	return { fragments: parts.fragments, imageTokens: parts.imageTokens };
+	return { fragments: parts.fragments, mediaTokens: parts.mediaTokens };
 }
 
 /**
- * Tokens of stored Responses replacement history. Retained `input_image` parts
- * count at their image estimate, not their base64 size. Opaque encrypted state
+ * Tokens of stored Responses replacement history. Retained `input_image` and
+ * `input_audio` parts count at their media estimate, not their base64 size. Opaque encrypted state
  * stays excluded, matching ordinary message estimates and remote fit checks.
  */
 export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokenizer): number {
-	const { fragments, imageTokens } = remoteCompactionEstimateParts(items, tokenizer);
-	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + imageTokens;
+	const { fragments, mediaTokens } = remoteCompactionEstimateParts(items, tokenizer);
+	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + mediaTokens;
 }
 
 export interface TrimRemoteCompactionInputResult {
@@ -201,7 +208,7 @@ export interface TrimRemoteCompactionInputResult {
 	estimatedTokensAfter: number;
 	/**
 	 * Whether `input` may be sent; false means it must not be. True when the
-	 * full estimate fits, or when only the image estimate pushes it over (image
+	 * full estimate fits, or when only the media estimate pushes it over (media
 	 * pricing is a guess; the provider's own accounting decides).
 	 */
 	fits: boolean;
@@ -213,13 +220,13 @@ interface RemoteCompactionBudgetProbe {
 	tokens: number;
 	/** Whether the request fits the window. Always true when no window is known. */
 	fits: boolean;
-	/** Whether the request minus its image estimate fits the window. */
+	/** Whether the request minus its media estimate fits the window. */
 	textFits: boolean;
 }
 
 /**
- * Cheap-first sizing of a remote-compaction request. Images (priced from their
- * dimensions) and the request frame come off the budget rather than through
+ * Cheap-first sizing of a remote-compaction request. Media (images priced from
+ * their dimensions, recordings from their length) and the request frame come off the budget rather than through
  * the tokenizer; opaque `encrypted_content` payloads are excluded. The decoded
  * request text is then probed with {@link Tokenizer.checkTokenBudget}, which
  * only pays for an exact count when the byte bound cannot already prove the
@@ -232,11 +239,11 @@ function probeRemoteCompactionInputBudget(
 	tools: unknown[] | undefined,
 	contextWindow: number | null | undefined,
 ): RemoteCompactionBudgetProbe {
-	const { fragments, imageTokens } = remoteCompactionEstimateParts(
+	const { fragments, mediaTokens } = remoteCompactionEstimateParts(
 		{ instructions, input, ...(tools ? { tools } : {}) },
 		tokenizer,
 	);
-	const flatTokens = imageTokens + REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS;
+	const flatTokens = mediaTokens + REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS;
 	if (!contextWindow || contextWindow <= 0) {
 		return { tokens: tokenizer.countTokens(fragments, "upperbound") + flatTokens, fits: true, textFits: true };
 	}
@@ -292,8 +299,8 @@ export interface TrimRemoteCompactionOptions {
  * remote compaction request beyond the model window. Replacing only those
  * outputs keeps call/result pairing and all earlier assistant/reasoning history,
  * matching Codex's recovery path for oversized tool turns. A request whose text
- * fits but whose image estimate does not is still sendable: refusing it on an
- * image guess would skip native compaction the provider would have accepted.
+ * fits but whose media estimate does not is still sendable: refusing it on a
+ * media guess would skip native compaction the provider would have accepted.
  */
 export function trimRemoteCompactionInputToContextWindow(
 	input: Array<Record<string, unknown>>,
@@ -630,10 +637,13 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
-	const input: Array<Record<string, unknown>> = previousReplacementHistory
-		? adaptComputerHistoryForCompaction([...previousReplacementHistory], model.supportsComputerUse === true)
+	const clamped = clampCompactionAudio(previousReplacementHistory, messages, model);
+	const input: Array<Record<string, unknown>> = clamped.history
+		? adaptComputerHistoryForCompaction([...clamped.history], model.supportsComputerUse === true)
 		: [];
-	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
+	const transformedMessages = transformMessages(clamped.messages, model, id =>
+		normalizeOpenAiCompactionToolCallId(id),
+	);
 
 	let msgIndex = 0;
 	const knownCallIds = new Set<string>();
@@ -681,7 +691,12 @@ export function buildOpenAiNativeHistory(
 							detail: "auto",
 							image_url: `data:${block.mimeType};base64,${block.data}`,
 						});
+						continue;
 					}
+					contentBlocks.push({
+						type: "input_audio",
+						audio_url: `data:${block.mimeType};base64,${block.data}`,
+					});
 				}
 			}
 			if (contentBlocks.length > 0) {

@@ -6,6 +6,8 @@ import type {
 	TextContent,
 	ToolCall,
 	ToolResultMessage,
+	UserContentBlock,
+	AudioContent,
 } from "../types";
 import { getDialectDefinition } from "./factory";
 import type { Dialect, DialectDefinition, DialectToolResult, InbandTool } from "./types";
@@ -57,13 +59,13 @@ function encodeAssistantMessage(
 
 function encodeToolResults(results: readonly ToolResultMessage[], definition: DialectDefinition): Message {
 	const dialectResults: DialectToolResult[] = [];
-	const images: ImageContent[] = [];
+	const media: (ImageContent | AudioContent)[] = [];
 	for (let index = 0; index < results.length; index++) {
 		const result = results[index]!;
 		let text = "";
 		for (const block of result.content) {
 			if (block.type === "text") text += block.text;
-			else if (block.type === "image") images.push(block);
+			else media.push(block);
 		}
 		dialectResults.push({
 			id: result.toolCallId,
@@ -73,9 +75,6 @@ function encodeToolResults(results: readonly ToolResultMessage[], definition: Di
 			isError: result.isError,
 		});
 	}
-	const content: (TextContent | ImageContent)[] = [
-		{ type: "text", text: definition.renderToolResults(dialectResults) },
-		...images,
-	];
+	const content: UserContentBlock[] = [{ type: "text", text: definition.renderToolResults(dialectResults) }, ...media];
 	return { role: "user", content, timestamp: results[0]?.timestamp ?? Date.now() };
 }

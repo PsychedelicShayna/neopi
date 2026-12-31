@@ -351,7 +351,8 @@ function mixtureModelDefinition(mixture: ResolvedMixture): MixtureModelDefinitio
 		id: definition.name,
 		name: definition.description ?? definition.name,
 		reasoning: true,
-		input: entryModel ? [...entryModel.input] : ["text"],
+		// The mixture route has no way to forward recordings to its members.
+		input: entryModel ? entryModel.input.filter(modality => modality !== "audio") : ["text"],
 		supportsTools: models.some(member => member.toolPolicy !== false),
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: entryModel?.contextWindow ?? 0,

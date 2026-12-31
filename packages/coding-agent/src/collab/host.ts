@@ -24,6 +24,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { canReviveAgent, isAgentTranscriptReadOnly } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { withoutRecordings, withoutRecordingsJson, withoutRecordingsJsonl } from "../export/without-recordings";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import {
@@ -152,7 +153,7 @@ interface SnapshotEntryText {
 }
 
 /**
- * Strip images from one welcome snapshot entry, never mutating the live entry.
+ * Strip images and recordings from one welcome snapshot entry, never mutating the live entry.
  * `json` is pass 1's serialization: `null` when the entry threw, `undefined`
  * when pass 1 stopped before reaching it.
  *
@@ -170,7 +171,7 @@ function stripSnapshotEntryImages(
 ): SnapshotEntryText {
 	if (entry.type !== "message") return { source: entry, json: json ?? null, bytes, removed: 0 };
 	if (json === undefined && liveFieldMatchesJson(entry, "type") && liveFieldMatchesJson(entry, "message")) {
-		const live = stripImagesFromMessageCopy(entry.message);
+		const live = stripImagesFromMessageCopy(entry.message, true);
 		if (live) {
 			// Serialize the copy even when nothing was removed: copying already
 			// read its getters, and reading them again could ship another value.
@@ -192,13 +193,14 @@ function stripSnapshotEntryImages(
 		text = measured?.json ?? null;
 		textBytes = measured?.bytes ?? 0;
 	}
-	// `"image` covers every image carrier the stripper handles: `image`
-	// content blocks, `images` arrays, and file-mention `image` fields.
-	if (text !== null && !text.includes('"image')) return { source: entry, json: text, bytes: textBytes, removed: 0 };
+	// `"image` and `"audio` cover every carrier the stripper handles: `image` and `audio`
+	// content blocks, `images` arrays, and file-mention `image` and `audio` fields.
+	if (text !== null && !text.includes('"image') && !text.includes('"audio'))
+		return { source: entry, json: text, bytes: textBytes, removed: 0 };
 	// The JSON round-trip is exactly what a guest would receive; an entry
 	// that does not serialize goes through the depth-bounded walk instead.
 	const copy: ReplicatedEntry = text === null ? copyForReplication(entry) : JSON.parse(text);
-	const removed = copy.type === "message" ? stripImagesFromMessage(copy.message) : 0;
+	const removed = copy.type === "message" ? stripImagesFromMessage(copy.message, true) : 0;
 	if (removed === 0) return { source: entry, json: text, bytes: textBytes, removed: 0 };
 	return { source: copy, json: null, bytes: 0, removed };
 }
@@ -637,8 +639,9 @@ export class CollabHost {
 		if (observabilityBus) {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
-					observabilityBus.on(channel, data => {
+					observabilityBus.on(channel, update => {
 						if (!this.#broadcastAllowed()) return;
+						const data = withoutRecordings(update);
 						// A progress frame is the subagent's whole progress so far, so a newer one
 						// supersedes any still queued for the same subagent (as message_update does):
 						// a busy host's subagents can't fill the queue behind a slow welcome.
@@ -661,7 +664,7 @@ export class CollabHost {
 					// (PR #11999 review). Notices never enter agent state.
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
-				this.#socket?.send(encodeEntryFrame(bounded.json));
+				this.#socket?.send(encodeEntryFrame(withoutRecordingsJson(bounded.json)));
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -894,7 +897,7 @@ export class CollabHost {
 	#broadcastEvent(event: AgentSessionEvent): void {
 		if (event.type === "message_start") this.#messageSeq++;
 		if (!this.#broadcastAllowed()) return;
-		const frame = encodeEventFrame(serializeReplicatedEvent(event).json);
+		const frame = encodeEventFrame(withoutRecordingsJson(serializeReplicatedEvent(event).json));
 		// Each update carries the whole message so far, so a newer one supersedes
 		// any still queued for the same message (#16956). Keyed per message so the
 		// last update of one message is never superseded by the next one's.
@@ -1084,10 +1087,13 @@ export class CollabHost {
 		let unserializable = false;
 		for (const entry of entries) {
 			const measured = measureJson(entry);
-			raw.push(measured?.json ?? null);
-			bytes.push(measured?.bytes ?? 0);
+			const text = measured && withoutRecordingsJson(measured.json);
+			const size =
+				measured && text !== measured.json ? Buffer.byteLength(text ?? "", "utf8") : (measured?.bytes ?? 0);
+			raw.push(text);
+			bytes.push(size);
 			if (measured === null) unserializable = true;
-			else total += measured.bytes;
+			else total += size;
 			if (unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD) break;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
@@ -1112,8 +1118,9 @@ export class CollabHost {
 				text = serializeReplicatedEntry(source).json;
 				entryBytes = Buffer.byteLength(text, "utf8");
 			}
-			json.push(text);
-			bytes[i] = entryBytes;
+			const clean = withoutRecordingsJson(text);
+			json.push(clean);
+			bytes[i] = clean === text ? entryBytes : Buffer.byteLength(clean, "utf8");
 		}
 		if (stripImages) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
 		return { json, bytes };
@@ -1573,7 +1580,13 @@ export class CollabHost {
 		}
 		try {
 			const slice = await readTranscriptSlice(ref.sessionFile, fromByte, TRANSCRIPT_READ_CAP);
-			reply(slice.text, slice.newSize, slice.error);
+			const { text, heldFrom } = withoutRecordingsJsonl(slice.text);
+			// Counted up to the held line, because a character cut at the end of the file decodes to another length.
+			const newSize =
+				heldFrom === undefined
+					? slice.newSize
+					: fromByte + Buffer.byteLength(slice.text.slice(0, heldFrom), "utf8");
+			reply(text, Math.min(newSize, slice.newSize), slice.error);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));

@@ -55,6 +55,7 @@ import { getApprovalGrants } from "../tools/approval-cache";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
+import { supportsVideoRead } from "../tools/video-read";
 import type { ToolUnavailableReason } from "../tools/tool-availability";
 import type { ToolInventoryRegistration } from "../tools/tool-catalog";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -103,6 +104,7 @@ import {
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
 	cfgToolsCommandNotices,
+	cfgVideoReadEnabled,
 } from "../tools/settings";
 
 /**
@@ -207,6 +209,7 @@ interface SessionToolsOptions {
 	createVibeTools?: () => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
+	createVideoReadTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
@@ -454,6 +457,7 @@ export class SessionTools {
 	#toolRegistry: Map<string, AgentTool>;
 	#createVibeTools: (() => AgentTool[]) | undefined;
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
+	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
 	#installedVibeToolNames = new Set<string>();
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
@@ -609,6 +613,7 @@ export class SessionTools {
 		this.toolUnavailableReasons = options.toolUnavailableReasons ?? new Map();
 		this.#createVibeTools = options.createVibeTools;
 		this.#createThinkTool = options.createThinkTool;
+		this.#createVideoReadTool = options.createVideoReadTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
@@ -2623,29 +2628,44 @@ export class SessionTools {
 	 */
 	reconcileThinkTool(): Promise<boolean> {
 		const model = this.#host.model();
-		return this.#setThinkToolActive(
+		return this.#setGatedToolActive(
+			"think",
 			modelVariantSetting(model, cfgExternalThinking, this.#host.settings) && supportsExternalThinking(model),
+			this.#createThinkTool,
 		);
 	}
 
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
+	/** Reconciles `video_read` with its setting and whether the active model hears tool audio. */
+	reconcileVideoReadTool(): Promise<boolean> {
+		return this.#setGatedToolActive(
+			"video_read",
+			cfgVideoReadEnabled.get(this.#host.settings) && supportsVideoRead(this.#host.model()),
+			this.#createVideoReadTool,
+		);
+	}
+
+	#setGatedToolActive(
+		name: "think" | "video_read",
+		enabled: boolean,
+		create: (() => Promise<AgentTool | null>) | undefined,
+	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
-				if (active.includes("think")) {
-					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
+				if (active.includes(name)) {
+					await this.#applyActiveToolsByName(active.filter(activeName => activeName !== name));
 				}
 				return true;
 			}
-			if (!this.#toolRegistry.has("think")) {
-				const tool = await this.#createThinkTool?.();
-				if (tool?.name !== "think") return false;
+			if (!this.#toolRegistry.has(name)) {
+				const tool = await create?.();
+				if (tool?.name !== name) return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
-			if (!active.includes("think")) {
-				await this.#applyActiveToolsByName([...active, "think"]);
+			if (!active.includes(name)) {
+				await this.#applyActiveToolsByName([...active, name]);
 			}
 			return true;
 		});

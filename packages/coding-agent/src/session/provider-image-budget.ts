@@ -1,4 +1,5 @@
 import type {
+	AssistantMessage,
 	Context,
 	DeveloperMessage,
 	ImageContent,
@@ -8,6 +9,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	ToolResultProviderMetadata,
+	UserContentBlock,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
@@ -137,12 +139,38 @@ function needsImageDrop(state: ImageBudgetState): boolean {
 	return state.remainingDrops > 0 || state.inlineBytes > state.byteBudget;
 }
 
+const FRAME_LABEL = /^t=(\d+(?:\.\d+)?)/;
+
+function frameTime(label: UserContentBlock | undefined): number | undefined {
+	const match = label?.type === "text" ? FRAME_LABEL.exec(label.text) : null;
+	return match ? Number(match[1]) : undefined;
+}
+
+/** Says which moments of a `video_read` result are gone. */
+function omittedFrames(count: number, times: readonly number[]): TextContent {
+	const span =
+		times.length === 0
+			? ""
+			: times.length === 1
+				? ` t=${times[0]!.toFixed(3)} s;`
+				: ` t=${Math.min(...times).toFixed(3)} to ${Math.max(...times).toFixed(3)} s;`;
+	const [frames, them] = count === 1 ? ["frame", "it"] : ["frames", "them"];
+	return {
+		type: "text",
+		text: `[${count} earlier ${frames} omitted: provider image limit;${span} call video_read again to see ${them}]`,
+	};
+}
+
+/** `labelledFrames`: each image follows a `t=` label that goes with it, and a note at the gap names the lost times. */
 function clampContent(
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly UserContentBlock[],
 	state: ImageBudgetState,
-): (TextContent | ImageContent)[] | undefined {
-	let clamped: (TextContent | ImageContent)[] | undefined;
+	labelledFrames = false,
+): UserContentBlock[] | undefined {
+	let clamped: UserContentBlock[] | undefined;
 	let dropped = 0;
+	let gapIndex = 0;
+	const lostTimes: number[] = [];
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type === "image" && needsImageDrop(state)) {
@@ -151,6 +179,14 @@ function clampContent(
 				clamped ??= content.slice(0, index);
 				if (state.remainingDrops > 0) state.remainingDrops--;
 				state.inlineBytes -= bytes;
+				if (labelledFrames) {
+					const time = frameTime(clamped.at(-1));
+					if (time !== undefined) {
+						clamped.pop();
+						lostTimes.push(time);
+					}
+					if (dropped === 0) gapIndex = clamped.length;
+				}
 				dropped++;
 				continue;
 			}
@@ -158,6 +194,7 @@ function clampContent(
 		clamped?.push(part);
 	}
 	if (!clamped) return undefined;
+	if (labelledFrames) return clamped.toSpliced(gapIndex, 0, omittedFrames(dropped, lostTimes));
 	// An image-only message would otherwise go out empty; converters skip
 	// zero-block messages, silently losing the turn (e.g. an oversized pasted image).
 	if (clamped.length === 0) return [IMAGE_OMISSION];
@@ -196,7 +233,7 @@ function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetSt
 	if (!needsImageDrop(state)) return message;
 	const screenshot = sentScreenshotBytes(message, state.metadataWire);
 	if (screenshot === undefined) {
-		const content = clampContent(message.content, state);
+		const content = clampContent(message.content, state, message.toolName === "video_read");
 		return content ? { ...message, content } : message;
 	}
 	const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : screenshot;
@@ -347,7 +384,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			return { ...message, details: undefined, content: [], providerMetadata: { ...metadata, screenshot } };
 		}
 		const content = Array.isArray(message.content)
-			? measuredContent(message.content, stringArguments)
+			? measuredContent<AssistantMessage["content"][number] | UserContentBlock>(message.content, stringArguments)
 			: message.content;
 		const payload = message.providerPayload;
 		if (!payload) return { ...message, content };
@@ -442,8 +479,11 @@ export function capArchiveFrameBytes(context: Context, model: Model): Context {
 		if (message.role !== "user" || message.historyRewriteAt === undefined || !Array.isArray(message.content)) {
 			continue;
 		}
-		const content = capFrameDataBytes(message.content, budget);
-		if (content === message.content) continue;
+		// An archive is text and frames only; summaries never carry a recording.
+		const blocks = message.content.filter(block => block.type !== "audio");
+		if (blocks.length !== message.content.length) continue;
+		const content = capFrameDataBytes(blocks, budget);
+		if (content === blocks) continue;
 		messages ??= context.messages.slice();
 		messages[index] = { ...message, content };
 	}
@@ -550,10 +590,10 @@ function inlineImageFromDataUri(imageUrl: unknown): ImageContent | undefined {
 
 /** `undefined` when every image decodes, so callers can keep the original array. */
 async function replaceUnreadableContent(
-	content: readonly (TextContent | ImageContent)[],
+	content: readonly UserContentBlock[],
 	model: Model,
-): Promise<(TextContent | ImageContent)[] | undefined> {
-	let replaced: (TextContent | ImageContent)[] | undefined;
+): Promise<UserContentBlock[] | undefined> {
+	let replaced: UserContentBlock[] | undefined;
 	for (let index = 0; index < content.length; index++) {
 		const part = content[index];
 		if (part.type !== "image" || !sendsInlineImageBytes(part, model)) continue;
