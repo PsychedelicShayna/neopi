@@ -61,6 +61,7 @@ import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } fr
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
 import { transformMessages } from "./transform-messages";
+import { withoutAudio } from "./vision-guard";
 
 /**
  * Headers SigV4 generates for itself. A caller cannot be allowed to supply these:
@@ -1364,7 +1365,7 @@ function buildToolResultBlock(
 	// rule sets it). Mirrors anthropic.ts buildToolResultBlock. Re-serializing a
 	// previously-persisted poisoned result on a later turn repairs it in place.
 	const hoistImages = message.isError || model.requiresToolResultImageHoisting;
-	for (const block of message.content) {
+	for (const block of withoutAudio(message.content)) {
 		if (block.type === "image") {
 			const image: ImageBlockWire = { image: createImageBlock(block.mimeType, block.data) };
 			if (hoistImages) {
@@ -1406,7 +1407,7 @@ function convertMessages(
 					result.push({ role: "user", content: [{ text: m.content.toWellFormed() }] });
 				} else {
 					const contentBlocks: UserContent[] = [];
-					for (const c of m.content) {
+					for (const c of withoutAudio(m.content)) {
 						switch (c.type) {
 							case "text": {
 								const text = c.text.toWellFormed();

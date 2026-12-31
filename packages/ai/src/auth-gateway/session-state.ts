@@ -224,6 +224,7 @@ function hashMessage(message: Message, seed: number | bigint): number | bigint {
 				break;
 			}
 			case "image":
+			case "audio":
 			case "redactedThinking": {
 				const { data, ...rest } = part;
 				hash = Bun.hash(JSON.stringify(rest), Bun.hash(data, hash));

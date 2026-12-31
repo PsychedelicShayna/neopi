@@ -213,6 +213,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import {
@@ -269,6 +270,7 @@ import {
 } from "./cursor/exec-modern";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
+import { withoutAudio } from "./vision-guard";
 
 export const CURSOR_API_URL = CURSOR_DEFAULT_BASE_URL;
 export { CURSOR_CLIENT_VERSION };
@@ -4245,7 +4247,9 @@ async function applyToolResultHandler(
 }
 
 function toolResultToText(toolResult: ToolResultMessage): string {
-	return toolResult.content.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`)).join("\n");
+	return withoutAudio(toolResult.content)
+		.map(item => (item.type === "text" ? item.text : `[${item.mimeType} image]`))
+		.join("\n");
 }
 
 /**
@@ -5552,7 +5556,7 @@ function buildMcpResultFromToolResult(_mcpCall: CursorMcpCall, toolResult: ToolR
 	if (toolResult.isError) {
 		return buildMcpErrorResult(toolResultToText(toolResult) || "MCP tool failed");
 	}
-	const content = toolResult.content.map(item => {
+	const content = withoutAudio(toolResult.content).map(item => {
 		if (item.type === "image") {
 			return create(McpToolResultContentItemSchema, {
 				content: {
@@ -6302,10 +6306,7 @@ interface CursorTurnBinding {
 }
 
 /** Chains `Bun.hash` over message parts from `seed`, without copying them. */
-function hashCursorParts(
-	parts: string | readonly (TextContent | ImageContent)[],
-	seed: number | bigint,
-): number | bigint {
+function hashCursorParts(parts: string | readonly UserContentBlock[], seed: number | bigint): number | bigint {
 	if (typeof parts === "string") return Bun.hash(parts, seed);
 	let hash = seed;
 	for (const item of parts) {
@@ -6554,11 +6555,7 @@ function extractUserMessageText(msg: Message): string {
 	if (msg.role !== "user" && msg.role !== "developer") return "";
 	const content = msg.content;
 	if (typeof content === "string") return content.trim();
-	const text = content
-		.filter((c): c is TextContent => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-	return text.trim();
+	return extractText(withoutAudio(content)).trim();
 }
 
 function hasUserMessageImages(msg: Message): boolean {
@@ -6571,13 +6568,13 @@ function hasUserMessageImages(msg: Message): boolean {
 
 type CursorRootPromptContentPart = { type: "text"; text: string } | { type: "image"; image: string; mediaType: string };
 
-function buildCursorRootPromptContent(content: string | (TextContent | ImageContent)[]): CursorRootPromptContentPart[] {
+function buildCursorRootPromptContent(content: string | readonly UserContentBlock[]): CursorRootPromptContentPart[] {
 	if (typeof content === "string") {
 		const text = content.trim();
 		return text ? [{ type: "text", text }] : [];
 	}
 	const parts: CursorRootPromptContentPart[] = [];
-	for (const item of content) {
+	for (const item of withoutAudio(content)) {
 		if (item.type === "text") {
 			const text = item.text.trim();
 			if (text) {
@@ -6590,7 +6587,7 @@ function buildCursorRootPromptContent(content: string | (TextContent | ImageCont
 	return parts;
 }
 
-function cursorUserContentKey(content: string | (TextContent | ImageContent)[]): string {
+function cursorUserContentKey(content: string | readonly UserContentBlock[]): string {
 	if (typeof content === "string") {
 		return content.trim();
 	}
@@ -7172,7 +7169,7 @@ export function buildCursorHistoryForTest(
 	return { rootPromptMessagesJson, turnUserMessagesJson, turnStepMessagesJson };
 }
 function createCursorUserMessage(
-	content: string | (TextContent | ImageContent)[],
+	content: string | readonly UserContentBlock[],
 	text: string,
 	messageId = crypto.randomUUID(),
 ) {
@@ -7190,7 +7187,7 @@ function createCursorUserMessage(
 	});
 }
 
-function extractImages(content: (TextContent | ImageContent)[]) {
+function extractImages(content: readonly UserContentBlock[]) {
 	return content
 		.filter((item): item is ImageContent => item.type === "image")
 		.map(image =>
@@ -7360,7 +7357,7 @@ async function buildGrpcRequestForWireMode(
 	const activeUserMessage =
 		!state.resume && (lastMessage?.role === "user" || lastMessage?.role === "developer") ? lastMessage : undefined;
 	const historyEndIndex = activeUserMessage ? context.messages.length - 1 : -1;
-	let userContent: string | (TextContent | ImageContent)[] | undefined;
+	let userContent: string | readonly UserContentBlock[] | undefined;
 	let userText = "";
 	let hasUserImages = false;
 	if (activeUserMessage) {
@@ -7368,7 +7365,7 @@ async function buildGrpcRequestForWireMode(
 		if (typeof userContent === "string") {
 			userText = userContent.trim();
 		} else {
-			userText = extractText(userContent);
+			userText = extractText(withoutAudio(userContent));
 			hasUserImages = hasImages(userContent);
 		}
 	}
@@ -7608,7 +7605,7 @@ export async function buildGrpcRequest(
 	return buildGrpcRequestForWireMode(model, withPromptLast(context), options, state, "normalized");
 }
 
-function hasImages(content: (TextContent | ImageContent)[]): boolean {
+function hasImages(content: readonly UserContentBlock[]): boolean {
 	return content.some(item => item.type === "image");
 }
 function extractText(content: (TextContent | ImageContent)[]): string {

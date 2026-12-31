@@ -27,6 +27,7 @@ import type {
 } from "../../types";
 import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
+import { withoutAudio } from "../vision-guard";
 import agentDefinition from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
@@ -970,7 +971,7 @@ function toMcpTool(tool: Tool): McpToolDefinition {
 }
 
 function toMcpOutput(result: ToolResultMessage): McpToolOutput {
-	const content = result.content.flatMap(part =>
+	const content = withoutAudio(result.content).flatMap(part =>
 		part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
 	);
 	if (result.content.some(part => part.type === "image")) {

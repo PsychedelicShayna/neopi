@@ -38,6 +38,7 @@ import {
 } from "../utils/idle-iterator";
 import { normalizeProviderResponse } from "../utils/provider-response";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { withoutUnsupportedAudio } from "./vision-guard";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -218,7 +219,7 @@ export function streamPiNative<TApi extends Api>(
 			bearer = /^Bearer\s+(.+)$/i.exec(getHeaderCaseInsensitive(headers, "Authorization") ?? "")?.[1];
 			const body = JSON.stringify({
 				modelId: model.gatewayModelId ?? `${model.provider}/${model.id}`,
-				context,
+				context: { ...context, messages: withoutUnsupportedAudio(context.messages, model) },
 				options: buildWireOptions(options),
 				stream: true,
 			});

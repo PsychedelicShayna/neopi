@@ -205,7 +205,10 @@ function orphanFunctionOutputToMessage(item: InputItem, callId: string): InputIt
 	let text = "";
 	try {
 		const output = itemRecord.output;
-		text = typeof output === "string" ? output : JSON.stringify(output);
+		text =
+			typeof output === "string"
+				? output
+				: JSON.stringify(output, (key, value) => (key === "audio_url" ? "[audio omitted]" : value));
 	} catch {
 		text = String(itemRecord.output ?? "");
 	}
