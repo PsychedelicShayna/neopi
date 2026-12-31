@@ -496,7 +496,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image"] },
+	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",
@@ -543,6 +543,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * `inline-image-byte-budget` while they fit that room.
 	 */
 	"request-body-byte-limit": { key: "requestBodyByteLimit", set: "catalog", shape: "scalar" },
+	/**
+	 * Most decoded audio one request may carry, in bytes, across every recording in context, tool results
+	 * included. Set by the model line's audio decoder, not the host, so it applies on every route. The coding
+	 * agent drops the oldest recordings past it. Unassigned: no audio budget.
+	 */
+	"decoded-audio-byte-budget": { key: "decodedAudioByteBudget", set: "catalog", shape: "scalar" },
+	/** Decoded bytes one second of audio costs against `decoded-audio-byte-budget`, whatever its rate and channels. */
+	"decoded-audio-bytes-per-second": { key: "decodedAudioBytesPerSecond", set: "catalog", shape: "scalar" },
 	/**
 	 * Opt-in: the host budgets above apply whenever the request reaches the provider's own catalog endpoint
 	 * (`endpoint-hosts`, or an unset `baseUrl`), for a hosted gateway whose compat names no official endpoint.

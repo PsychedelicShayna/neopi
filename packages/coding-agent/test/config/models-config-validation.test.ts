@@ -310,7 +310,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		// A models.yml naming a modality the catalog does not know must not take
 		// the whole config down: the file loads with the modality dropped, and
 		// the warning names that modality plus the catalog's own vocabulary.
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
+		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, audio, video" }]);
 		const config = ModelsConfigFile.relocate(file);
 		const result = config.tryLoad();
 		expect(result.status).toBe("ok");
@@ -329,7 +329,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		// The default models.yml handle is one ConfigFile for the process, and
 		// tryLoad returns its cached result. Findings live on that result, so a
 		// second registry reports the same modality warning.
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
+		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, audio, video" }]);
 		const config = ModelsConfigFile.relocate(file);
 		const first = config.tryLoad();
 		const second = config.tryLoad();
@@ -377,7 +377,7 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 	});
 
 	test("the registry loads the model and reports the dropped modality once", async () => {
-		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, video" }]);
+		const file = writeModelsFile([{ id: "some/video-capable-model", input: "text, image, audio, video" }]);
 		const authStorage = await AuthStorage.create(":memory:");
 		try {
 			const registry = new ModelRegistry(authStorage, file);
