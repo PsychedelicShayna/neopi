@@ -26,6 +26,8 @@ interface Recording {
 	data: string | undefined;
 	durationSeconds?: number;
 	source?: string;
+	/** Index of the message that holds it. */
+	message?: number;
 }
 
 /** Returns the note that replaces a recording, or `undefined` to keep it. */
@@ -135,7 +137,8 @@ function note(reason: string, seconds: number | undefined, source: string | unde
 /**
  * Walks the recordings in order and, whenever the running total passes the budget, drops the oldest until it is
  * back at {@link EVICTION_TARGET}. Each verdict depends only on the recordings up to the one that overflowed, so
- * later requests repeat it until the next overflow. The newest recording always stays.
+ * later requests repeat it until the next overflow. The overflowing message, usually the read the model just asked
+ * for, loses recordings only when it alone passes the budget; its newest recording always stays.
  */
 function budgetNotes(recordings: readonly Recording[], budget: DecodedAudioBudget | undefined): (string | undefined)[] {
 	const notes: (string | undefined)[] = [];
@@ -167,6 +170,7 @@ function budgetNotes(recordings: readonly Recording[], budget: DecodedAudioBudge
 		for (; oldest < index && kept > budget.byteBudget * EVICTION_TARGET; oldest++) {
 			if (notes[oldest] !== undefined) continue;
 			const dropped = recordings[oldest]!;
+			if (kept <= budget.byteBudget && dropped.message === recordings[index]!.message) break;
 			const droppedSeconds = audioSeconds({ data: dropped.data ?? "", durationSeconds: dropped.durationSeconds });
 			notes[oldest] = note("audio omitted: provider audio limit", droppedSeconds, dropped.source);
 			kept -= sizes[oldest]!;
@@ -183,10 +187,12 @@ export function clampMessagesAudio(messages: Message[], model: Model, enabled = 
 	if (!enabled) return mapRecordings(messages, model, () => AUDIO_DISABLED, false);
 	if (!sendsToolAudioOnWire(model)) return mapRecordings(messages, model, () => NON_AUDIO_PLACEHOLDER);
 	const recordings: Recording[] = [];
-	mapRecordings(messages, model, recording => {
-		recordings.push(recording);
-		return undefined;
-	});
+	for (const [index, message] of messages.entries()) {
+		mapRecordings([message], model, recording => {
+			recordings.push({ ...recording, message: index });
+			return undefined;
+		});
+	}
 	if (recordings.length === 0) return messages;
 	const notes = budgetNotes(recordings, resolveDecodedAudioBudget(model));
 	if (notes.every(text => text === undefined)) return messages;

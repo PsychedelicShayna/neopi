@@ -153,6 +153,14 @@ describe("clampMessagesAudio", () => {
 		expect(seven.at(-1)).toBe("audio");
 	});
 
+	test("keeps a long read whole when dropping older recordings is enough", () => {
+		const pieces = Array.from({ length: 12 }, (_, i) => audio(100, `piece-${i}`));
+		const messages = [toolResult("a", [audio(120, "a")]), toolResult("b", pieces)];
+		const kept = slots(clampMessagesAudio(messages, HEARING));
+		expect(kept[0]).toContain("source: a");
+		expect(kept.slice(1)).toEqual(pieces.map(() => "audio"));
+	});
+
 	test("keeps the newest recording even when it nearly fills the budget", () => {
 		const messages = [toolResult("a", [audio(200, "a")]), toolResult("b", [audio(1200, "b")])];
 		expect(slots(clampMessagesAudio(messages, HEARING))[1]).toBe("audio");
