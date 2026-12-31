@@ -1706,7 +1706,7 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
-const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
+const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context", "video_read"];
 
 let sshCleanupRegistered = false;
 
@@ -6279,7 +6279,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null
 					: undefined,
 			createVideoReadTool:
-				!restrictToolNames || explicitlyRequestedToolNames?.includes("video_read")
+				!explicitlyRequestedToolNames ||
+				explicitlyRequestedToolNames.includes("video_read") ||
+				(!restrictToolNames && explicitlyRequestedToolNames.includes("read"))
 					? async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null
 					: undefined,
 			createVibeTools:
