@@ -51,6 +51,8 @@ A header states the interval, the number of frames, the longest stretch without 
 - the call crops the picture or picks one of several audio tracks
 - the account has no access, or the service fails
 
+After the service says the account has no access, reads stay local for ten minutes before it is tried again.
+
 For intervals over two minutes, `auto` takes the frames from the service and compresses the sound locally. The service only sends uncompressed WAV.
 
 OpenAI enables the hosted service per account and has not published it as an API, so it can change or disappear. How long OpenAI keeps an uploaded file is not documented there.
@@ -66,7 +68,7 @@ OpenAI enables the hosted service per account and has not published it as an API
 | Frames per call | 24 automatic, 96 at a chosen rate | NeoPi |
 | Encoded frames per call | 8 MiB | NeoPi |
 
-When a request passes the sound limit, the oldest pieces become notes that name the file and interval, so the model can read them again. Saved sessions keep the media. Shared sessions and HTML exports leave out recordings.
+When a request passes the sound limit, the oldest pieces become notes that name the file and interval, so the model can read them again. Saved sessions keep the media. Shared sessions, HTML exports and collab guests never get recordings; a note stands in for them.
 
 ## Attached recordings
 

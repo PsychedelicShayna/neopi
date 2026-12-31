@@ -359,6 +359,24 @@ describe.skipIf(!available)("media-read", () => {
 		);
 
 		it(
+			"returns no frame before a late picture instead of failing the read",
+			async () => {
+				const path = await fixture("late-picture.mp4", [
+					...beeps(4, [0.5]),
+					"-itsoffset",
+					"2",
+					...numbered(2),
+					...X264,
+					"-c:a",
+					"aac",
+				]);
+				expect(await read(path, 0, 1, request(5))).toEqual([]);
+				expect((await read(path, 2.5, 3, request(5))).length).toBeGreaterThan(0);
+			},
+			TIMEOUT,
+		);
+
+		it(
 			"pads a track that starts late or ends early, and reports it",
 			async () => {
 				const path = await fixture("late.mp4", [

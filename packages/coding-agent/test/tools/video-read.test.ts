@@ -144,9 +144,54 @@ describe("video_read", () => {
 		expect(hosted.HostedVideoClient.prototype.open).toHaveBeenCalledTimes(1);
 	});
 
+	it("uploads again only when the service refuses an earlier upload", async () => {
+		mockHosted();
+		const view = vi.spyOn(hosted.HostedVideoClient.prototype, "view");
+		vi.spyOn(media, "readFrames").mockResolvedValue({ frames: [], droppedForBytes: 0 });
+		vi.spyOn(media, "readAudio").mockResolvedValue({
+			pieces: [piece(0, 10)],
+			durationSeconds: 10,
+			paddedHeadSeconds: 0,
+			paddedTailSeconds: 0,
+			silent: false,
+		});
+		const open = vi.spyOn(hosted.HostedVideoClient.prototype, "open");
+		const holds = vi.spyOn(hosted.HostedVideoClient.prototype, "holds").mockReturnValue(true);
+		const refused = new hosted.HostedVideoError("refused", false, true);
+
+		view.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
+		expect((await tool().execute("call", { path: "clip.mp4" })).details?.source).toBe("hosted");
+		expect(open).toHaveBeenCalledTimes(2);
+
+		open.mockClear();
+		view.mockRejectedValue(new Error("HTTP 429"));
+		expect((await tool().execute("call", { path: "clip.mp4" })).details?.source).toBe("local");
+		expect(open).toHaveBeenCalledTimes(1);
+
+		open.mockClear();
+		holds.mockReturnValue(false);
+		view.mockRejectedValue(refused);
+		const fresh = await tool().execute("call", { path: "clip.mp4" });
+		expect(fresh.details?.source).toBe("local");
+		expect(headerOf(fresh.content)).toContain("Frames: none in this interval.");
+		expect(open).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not call missing sound silence", async () => {
+		mockHosted();
+		vi.spyOn(hosted.HostedVideoClient.prototype, "view").mockResolvedValue({ frames: [], audio: [] });
+		const result = await tool().execute("call", { path: "clip.mp4", modalities: ["audio"] });
+		expect(headerOf(result.content)).toContain("returned no sound");
+	});
+
 	it("says what a long read left out and how to continue", async () => {
 		vi.spyOn(media, "probeMedia").mockResolvedValue({ ...INFO, durationSeconds: 3600 });
-		vi.spyOn(media, "readFrames").mockResolvedValue({ frames: [], droppedForBytes: 0 });
+		vi.spyOn(media, "readFrames").mockResolvedValue({
+			frames: [
+				{ data: "QUJD", mimeType: "image/jpeg", shownAtSeconds: 0, sourceSeconds: 0, width: 640, height: 360 },
+			],
+			droppedForBytes: 0,
+		});
 		vi.spyOn(media, "readAudio").mockResolvedValue({
 			pieces: [piece(0, 1200)],
 			durationSeconds: 1200,

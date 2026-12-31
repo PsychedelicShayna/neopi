@@ -10,7 +10,13 @@ import { hasFsCode, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import { InternalUrlRouter } from "../internal-urls";
 import videoReadDescription from "../prompts/tools/video-read.md" with { type: "text" };
-import { hostedFailure, type HostedVideo, HostedVideoClient, isHostedVideoPath } from "../utils/hosted-video";
+import {
+	hostedFailure,
+	type HostedVideo,
+	HostedVideoClient,
+	HostedVideoError,
+	isHostedVideoPath,
+} from "../utils/hosted-video";
 import {
 	type AudioPiece,
 	hasMediaTools,
@@ -39,6 +45,8 @@ const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 export const VIDEO_READ_MAX_AUDIO_SECONDS = 20 * 60;
 /** Longest sound taken from the hosted service, which sends uncompressed audio, while ffmpeg can compress it here. */
 const HOSTED_AUDIO_SECONDS = 120;
+/** How long to read locally after the service said this account does not have it. */
+const HOSTED_RETRY_MS = 10 * 60_000;
 /** The same without ffmpeg: about 19 MB of base64. */
 const HOSTED_ONLY_AUDIO_SECONDS = 300;
 const MAX_FRAME_SIDE = 2048;
@@ -154,6 +162,8 @@ interface MediaRead {
 	frames: ShownFrame[];
 	droppedFrames: number;
 	audio: AudioPiece[];
+	/** The sound was decoded here and is silent, rather than missing. */
+	silent: boolean;
 	audioEnd: number;
 	audioNotes: string[];
 	sourceNotes: string[];
@@ -270,7 +280,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 	readonly loadMode = "essential";
 	#hosted: { model: string; client: HostedVideoClient } | undefined;
 	/** Set once the service says this account has no access, so later reads go straight to ffmpeg. */
-	#hostedUnavailable: string | undefined;
+	#hostedUnavailable: { reason: string; until: number } | undefined;
 
 	constructor(private readonly session: ToolSession) {}
 
@@ -356,7 +366,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 	/** The hosted client, or why this read cannot use one. */
 	#hostedClient(file: string, params: VideoReadParams): HostedVideoClient | string | undefined {
 		if (cfgVideoReadSource.get(this.session.settings) !== "auto") return undefined;
-		if (this.#hostedUnavailable) return this.#hostedUnavailable;
+		if (this.#hostedUnavailable && Date.now() < this.#hostedUnavailable.until) return this.#hostedUnavailable.reason;
 		const model: Model<Api> | undefined = this.session.getActiveModel?.();
 		const registry = this.session.modelRegistry;
 		if (!model || !registry || model.provider !== "openai-codex" || !isOfficialCodexApiUrl(model.baseUrl)) {
@@ -383,21 +393,25 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		const client = this.#hostedClient(file, params);
 		if (client === undefined || typeof client === "string") return { fallback: client };
 		try {
+			const reused = client.holds(file, revision);
 			const video = await client.open(file, revision, signal);
 			try {
 				return { read: await this.#viewHosted(client, file, video, params, info, signal) };
 			} catch (error) {
-				if (signal?.aborted || !hostedFailure(error)) throw error;
-				// The reference may have expired or belong to another account: upload once more.
+				if (signal?.aborted || !reused || !(error instanceof HostedVideoError && error.rejected)) throw error;
+				// An earlier upload may have expired or belong to another account: upload once more.
 				client.forget(video);
 				const fresh = await client.open(file, revision, signal);
 				return { read: await this.#viewHosted(client, file, fresh, params, info, signal) };
 			}
 		} catch (error) {
-			const failure = signal?.aborted ? undefined : hostedFailure(error);
-			if (!failure) throw error;
-			if (failure.unavailable) this.#hostedUnavailable = failure.reason;
-			logger.debug("hosted video read failed; reading locally", { reason: failure.reason });
+			// A bad interval or a local decoding error would fail the same way again.
+			if (signal?.aborted || error instanceof ToolError || error instanceof MediaReadError) throw error;
+			const failure = hostedFailure(error);
+			if (failure.unavailable) {
+				this.#hostedUnavailable = { reason: failure.reason, until: Date.now() + HOSTED_RETRY_MS };
+			}
+			logger.debug("hosted video read failed; reading locally", { reason: failure.reason, error: String(error) });
 			return { fallback: failure.reason };
 		}
 	}
@@ -452,6 +466,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			frames: kept,
 			droppedFrames: encoded.length - kept.length,
 			audio: sound ? ("pieces" in sound ? (sound.silent ? [] : sound.pieces) : sound.audio) : [],
+			silent: sound !== undefined && "pieces" in sound && sound.silent,
 			audioEnd,
 			audioNotes: sound && "pieces" in sound ? paddingNotes(sound) : [],
 			sourceNotes: [
@@ -504,6 +519,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			frames: (picture?.frames ?? []).map(localFrame),
 			droppedFrames: picture?.droppedForBytes ?? 0,
 			audio: sound && !sound.silent ? sound.pieces : [],
+			silent: sound?.silent === true,
 			audioEnd,
 			audioNotes: sound ? paddingNotes(sound) : [],
 			sourceNotes: [
@@ -533,6 +549,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 
 		if (!wants.has("frames")) header.push("Frames: not requested.");
 		else if (!read.picture) header.push("Frames: none, this file has no video track.");
+		else if (frames.length === 0) header.push("Frames: none in this interval. The picture may start later.");
 		else {
 			const gap = largestFrameGap(frames, start, end);
 			header.push(
@@ -550,7 +567,12 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		if (!wants.has("audio")) header.push("Audio: not requested.");
 		else if (!read.hasAudio) header.push("Audio: none, this file has no audio track.");
 		else if (audio.length === 0) {
-			header.push(`Audio: ${seconds(start)} to ${seconds(audioEnd)} is silent, so no sound is attached.`);
+			const interval = `${seconds(start)} to ${seconds(audioEnd)}`;
+			header.push(
+				read.silent
+					? `Audio: ${interval} is silent, so no sound is attached.`
+					: `Audio: the video service returned no sound for ${interval}. That does not mean it is silent.`,
+			);
 		} else {
 			header.push(["Audio: " + `${seconds(start)} to ${seconds(audioEnd)}`, ...read.audioNotes].join("; ") + ".");
 		}

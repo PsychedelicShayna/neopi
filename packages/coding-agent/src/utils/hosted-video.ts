@@ -15,7 +15,7 @@ import {
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
-import { isRecord, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { isRecord, untilAborted, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { type AudioPiece, padShortWav } from "./media-read";
 
 const CONNECTOR_ID = "connector_openai_video_tool";
@@ -31,11 +31,15 @@ const MAX_PAGES = 48;
 
 const HOSTED_EXTENSIONS: ReadonlySet<string> = new Set([".mp4", ".m4v", ".webm"]);
 
-/** The hosted route could not serve a read. `unavailable` means this account does not have it at all. */
+/**
+ * The hosted route could not serve a read. `unavailable` means this account does not have it at all. `rejected`
+ * means the service answered and refused the arguments, which is what an expired upload looks like.
+ */
 export class HostedVideoError extends Error {
 	constructor(
 		message: string,
 		readonly unavailable = false,
+		readonly rejected = false,
 	) {
 		super(message);
 	}
@@ -152,11 +156,16 @@ export interface HostedVideoClientOptions {
 	fetch?: typeof fetch;
 }
 
+interface Upload {
+	opening: Promise<HostedVideo>;
+	video?: HostedVideo;
+}
+
 /** One session's access to the service. Uploads each file revision once and reuses the reference. */
 export class HostedVideoClient {
 	readonly #options: HostedVideoClientOptions;
 	readonly #fetch: typeof fetch;
-	readonly #videos = new Map<string, HostedVideo>();
+	readonly #videos = new Map<string, Upload>();
 
 	constructor(options: HostedVideoClientOptions) {
 		this.#options = options;
@@ -166,8 +175,32 @@ export class HostedVideoClient {
 	/** Upload `file` unless this revision is already there, and return its facts. */
 	async open(file: string, revision: string, signal?: AbortSignal): Promise<HostedVideo> {
 		const key = `${revision}:${file}`;
-		const known = this.#videos.get(key);
-		if (known) return known;
+		for (let known = this.#videos.get(key); known; known = this.#videos.get(key)) {
+			try {
+				return await untilAborted(signal, known.opening);
+			} catch (error) {
+				// Another read owned this upload. If that read was only cancelled, this one still needs the file.
+				if (signal?.aborted || !(error instanceof Error && error.name === "AbortError")) throw error;
+				if (this.#videos.get(key) === known) this.#videos.delete(key);
+			}
+		}
+		const upload: Upload = { opening: this.#open(file, signal) };
+		this.#videos.set(key, upload);
+		try {
+			upload.video = await upload.opening;
+			return upload.video;
+		} catch (error) {
+			if (this.#videos.get(key) === upload) this.#videos.delete(key);
+			throw error;
+		}
+	}
+
+	/** Whether {@link open} would reuse an upload that is already complete. */
+	holds(file: string, revision: string): boolean {
+		return this.#videos.get(`${revision}:${file}`)?.video !== undefined;
+	}
+
+	async #open(file: string, signal?: AbortSignal): Promise<HostedVideo> {
 		const { size } = await fs.stat(file);
 		if (size > MAX_UPLOAD_BYTES) throw new HostedVideoError("The file is larger than the 512 MiB upload limit.");
 		const uploaded = await this.#authorized(headers => this.#upload(file, size, headers, signal), signal);
@@ -183,20 +216,18 @@ export class HostedVideoClient {
 		) {
 			throw new HostedVideoError("The video service did not describe the uploaded file.");
 		}
-		const video: HostedVideo = {
+		return {
 			sourceRef: facts.source_ref,
 			durationSeconds: facts.duration_seconds,
 			width: facts.width,
 			height: facts.height,
 			hasAudio: facts.has_audio === true,
 		};
-		this.#videos.set(key, video);
-		return video;
 	}
 
 	/** Drop a reference the service no longer accepts, so the next {@link open} uploads again. */
 	forget(video: HostedVideo): void {
-		for (const [key, known] of this.#videos) if (known === video) this.#videos.delete(key);
+		for (const [key, known] of this.#videos) if (known.video === video) this.#videos.delete(key);
 	}
 
 	/** Every page of one window. */
@@ -254,6 +285,8 @@ export class HostedVideoClient {
 		const timeout = AbortSignal.timeout(timeoutMs);
 		const response = await this.#fetch(url, {
 			...init,
+			// None of these endpoints redirects, and a redirect would carry the account id or the file elsewhere.
+			redirect: "error",
 			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 		});
 		if (!response.ok) {
@@ -283,8 +316,12 @@ export class HostedVideoClient {
 			REQUEST_TIMEOUT_MS,
 			signal,
 		);
-		const created: unknown = await create.json();
-		if (!isRecord(created) || typeof created.upload_url !== "string" || typeof created.file_id !== "string") {
+		const created = parseRecord(await create.text());
+		if (
+			typeof created?.upload_url !== "string" ||
+			!created.upload_url.startsWith("https://") ||
+			typeof created.file_id !== "string"
+		) {
 			throw new HostedVideoError("The upload could not be created.");
 		}
 		// The upload URL carries its own authorization, so the login must not go with it.
@@ -308,11 +345,11 @@ export class HostedVideoClient {
 				REQUEST_TIMEOUT_MS,
 				signal,
 			);
-			const state: unknown = await finalize.json();
-			if (isRecord(state) && state.status === "success" && typeof state.download_url === "string") {
+			const state = parseRecord(await finalize.text());
+			if (state?.status === "success" && typeof state.download_url === "string") {
 				return { download_url: state.download_url, file_id: created.file_id };
 			}
-			if (!isRecord(state) || state.status !== "retry" || Date.now() > deadline) {
+			if (state?.status !== "retry" || Date.now() > deadline) {
 				throw new HostedVideoError("The upload was not accepted.");
 			}
 			await Bun.sleep(FINALIZE_DELAY_MS);
@@ -344,25 +381,28 @@ export class HostedVideoClient {
 			);
 		}, signal);
 		const reply = rpcReply(await response.text(), response.headers.get("content-type"));
-		// A JSON-RPC error means the connector is not offered to this account; tool failures use `isError`.
-		if (isRecord(reply?.error)) throw new HostedVideoError("This account has no hosted video service.", true);
+		if (isRecord(reply?.error)) {
+			// Unknown method or tool: the connector is not offered to this account. Other codes are passing faults.
+			if (reply.error.code === -32601 || reply.error.code === -32602) {
+				throw new HostedVideoError("This account has no hosted video service.", true);
+			}
+			throw new HostedVideoError("The video service reported an error.");
+		}
 		const result = reply?.result;
 		if (!isRecord(result) || !Array.isArray(result.content)) {
 			throw new HostedVideoError("The video service sent an unreadable reply.");
 		}
-		if (result.isError === true) throw new HostedVideoError("The video service could not read this window.");
+		if (result.isError === true)
+			throw new HostedVideoError("The video service could not read this window.", false, true);
 		return { content: result.content, structuredContent: result.structuredContent };
 	}
 }
 
-/** Describe why a hosted read failed, or `undefined` for errors that are not the service's. */
-export function hostedFailure(error: unknown): { reason: string; unavailable: boolean } | undefined {
+/** Describe why a hosted read failed. */
+export function hostedFailure(error: unknown): { reason: string; unavailable: boolean } {
 	if (error instanceof HostedVideoError) return { reason: error.message, unavailable: error.unavailable };
 	if (error instanceof HostedHttpError) {
 		return { reason: `${error.message}.`, unavailable: error.status === 403 || error.status === 404 };
 	}
-	if (error instanceof TypeError || (error instanceof DOMException && error.name === "TimeoutError")) {
-		return { reason: "The video service could not be reached.", unavailable: false };
-	}
-	return undefined;
+	return { reason: "The video service could not be used.", unavailable: false };
 }

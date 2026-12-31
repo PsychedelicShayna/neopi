@@ -730,9 +730,7 @@ export async function readFrames(
 				if (frame && frame.pts !== planned.at(-1)?.pts) planned.push({ ...frame, shownAt: instants(k) });
 			}
 		}
-		if (planned.length === 0) {
-			throw new MediaReadError("No frame is on screen in this interval. The video may start later.");
-		}
+		if (planned.length === 0) return { frames: [], droppedForBytes: 0 };
 		if (planned.length > maxFrames) throw tooManyFrames(planned.length, maxFrames);
 		return await loadFrames(planned, picture, maxBytes, dir, abort.signal);
 	} catch (error) {

@@ -87,6 +87,25 @@ describe("HostedVideoClient", () => {
 		expect(seen.filter(call => call.url === UPLOAD_URL)).toHaveLength(2);
 	});
 
+	it("shares one upload between parallel reads, and survives the first one being cancelled", async () => {
+		const first = new AbortController();
+		let block = true;
+		const hosted = client(() => {
+			if (block) {
+				block = false;
+				first.abort();
+				throw first.signal.reason;
+			}
+			return rpcResult({ content: [], structuredContent: FACTS });
+		});
+		const cancelled = hosted.open(file, "rev1", first.signal).catch(error => error);
+		const [second, third] = await Promise.all([hosted.open(file, "rev1"), hosted.open(file, "rev1")]);
+		expect((await cancelled).name).toBe("AbortError");
+		expect(second).toBe(third);
+		expect(hosted.holds(file, "rev1")).toBe(true);
+		expect(seen.filter(call => call.url === UPLOAD_URL)).toHaveLength(2);
+	});
+
 	it("follows cursors and keeps every page's media", async () => {
 		const cursors: unknown[] = [];
 		const hosted = client((name, args) => {
@@ -110,17 +129,18 @@ describe("HostedVideoClient", () => {
 
 	it("tells a missing service from a failed read", async () => {
 		const missing = client(() => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "no" } }));
-		expect(hostedFailure(await missing.open(file, "r").catch(error => error))?.unavailable).toBe(true);
+		expect(hostedFailure(await missing.open(file, "r").catch(error => error)).unavailable).toBe(true);
 		const refused = client(() => new Response("no", { status: 403 }));
-		expect(hostedFailure(await refused.open(file, "r").catch(error => error))?.unavailable).toBe(true);
+		expect(hostedFailure(await refused.open(file, "r").catch(error => error)).unavailable).toBe(true);
 		const failed = client(() => rpcResult({ isError: true, content: [{ type: "text", text: "bad" }] }));
-		expect(hostedFailure(await failed.open(file, "r").catch(error => error))?.unavailable).toBe(false);
-		expect(hostedFailure(new Error("a bug"))).toBeUndefined();
+		expect(hostedFailure(await failed.open(file, "r").catch(error => error)).unavailable).toBe(false);
+		const busy = client(() => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "no" } }));
+		expect(hostedFailure(await busy.open(file, "r").catch(error => error)).unavailable).toBe(false);
 	});
 
 	it("does not call the service without a ChatGPT login", async () => {
 		const hosted = new HostedVideoClient({ apiKey: "sk-api-key", model: "gpt-6.3-astra" });
-		expect(hostedFailure(await hosted.open(file, "r").catch(error => error))?.unavailable).toBe(true);
+		expect(hostedFailure(await hosted.open(file, "r").catch(error => error)).unavailable).toBe(true);
 		expect(path.extname(file)).toBe(".mp4");
 	});
 });
