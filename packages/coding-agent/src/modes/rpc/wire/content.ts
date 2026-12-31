@@ -224,6 +224,7 @@ export const messageDefs = {
 		"byteSize?": "number.integer",
 		"skippedReason?": "'tooLarge' | 'binary'",
 		"image?": "ImageContent",
+		"audio?": "AudioContent",
 	},
 	FileMentionMessage: { role: "'fileMention'", files: "FileMentionItem[]", timestamp: "number" },
 	AgentMessage: doc(

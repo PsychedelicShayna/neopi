@@ -523,6 +523,7 @@ class FileMentionItem(TypedDict):
     byteSize: NotRequired[int]
     skippedReason: NotRequired[Literal["tooLarge", "binary"]]
     image: NotRequired[ImageContent]
+    audio: NotRequired[AudioContent]
 
 
 class FileMentionMessage(TypedDict):

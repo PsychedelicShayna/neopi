@@ -1095,6 +1095,7 @@ type FileMentionItem struct {
 	ByteSize      *int64                        `json:"byteSize,omitempty"`
 	SkippedReason *FileMentionItemSkippedReason `json:"skippedReason,omitempty"`
 	Image         *ImageContent                 `json:"image,omitempty"`
+	Audio         *AudioContent                 `json:"audio,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -1113,6 +1114,7 @@ func (v *FileMentionItem) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("byteSize", &out.ByteSize)
 	d.optional("skippedReason", &out.SkippedReason)
 	d.optional("image", &out.Image)
+	d.optional("audio", &out.Audio)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err

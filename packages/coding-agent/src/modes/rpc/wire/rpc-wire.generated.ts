@@ -252,6 +252,7 @@ export interface FileMentionItem {
 	byteSize?: number;
 	skippedReason?: "tooLarge" | "binary";
 	image?: ImageContent;
+	audio?: AudioContent;
 }
 
 export interface FileMentionMessage {

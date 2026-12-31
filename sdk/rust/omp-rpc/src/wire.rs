@@ -345,6 +345,7 @@ impl<'de> Deserialize<'de> for ImageContent {
 /// in `extra`) and every other key is kept in `extra`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioContent {
+	pub r#type: Option<LitAudio>,
 	/// Base64-encoded audio bytes.
 	pub data: Option<String>,
 	pub mime_type: Option<String>,
@@ -358,6 +359,9 @@ pub struct AudioContent {
 impl Serialize for AudioContent {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.r#type {
+			map.serialize_entry("type", value)?;
+		}
 		if let Some(value) = &self.data {
 			map.serialize_entry("data", value)?;
 		}
@@ -372,6 +376,7 @@ impl Serialize for AudioContent {
 		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
+				"type" if self.r#type.is_some() => continue,
 				"data" if self.data.is_some() => continue,
 				"mimeType" if self.mime_type.is_some() => continue,
 				"durationSeconds" if self.duration_seconds.is_some() => continue,
@@ -388,6 +393,7 @@ impl<'de> Deserialize<'de> for AudioContent {
 	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
 		Ok(Self {
+			r#type: take(&mut extra, "type"),
 			data: take(&mut extra, "data"),
 			mime_type: take(&mut extra, "mimeType"),
 			duration_seconds: take(&mut extra, "durationSeconds"),
@@ -1797,6 +1803,7 @@ pub struct FileMentionItem {
 	pub byte_size: Option<i64>,
 	pub skipped_reason: Option<FileMentionItemSkippedReason>,
 	pub image: Option<ImageContent>,
+	pub audio: Option<AudioContent>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -1822,6 +1829,9 @@ impl Serialize for FileMentionItem {
 		if let Some(value) = &self.image {
 			map.serialize_entry("image", value)?;
 		}
+		if let Some(value) = &self.audio {
+			map.serialize_entry("audio", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"path" if self.path.is_some() => continue,
@@ -1830,6 +1840,7 @@ impl Serialize for FileMentionItem {
 				"byteSize" if self.byte_size.is_some() => continue,
 				"skippedReason" if self.skipped_reason.is_some() => continue,
 				"image" if self.image.is_some() => continue,
+				"audio" if self.audio.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -1848,6 +1859,7 @@ impl<'de> Deserialize<'de> for FileMentionItem {
 			byte_size: take(&mut extra, "byteSize"),
 			skipped_reason: take(&mut extra, "skippedReason"),
 			image: take(&mut extra, "image"),
+			audio: take(&mut extra, "audio"),
 			extra,
 		})
 	}
@@ -8314,6 +8326,27 @@ impl ImageContentDetail {
 			Self::Low => "low",
 			Self::High => "high",
 			Self::Original => "original",
+		}
+	}
+}
+
+/// The constant `"audio"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitAudio;
+
+impl Serialize for LitAudio {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("audio")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitAudio {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("audio") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"audio\", got {value}")))
 		}
 	}
 }

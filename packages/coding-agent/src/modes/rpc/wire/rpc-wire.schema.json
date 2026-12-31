@@ -2153,6 +2153,9 @@
 				},
 				"image": {
 					"$ref": "#/$defs/ImageContent"
+				},
+				"audio": {
+					"$ref": "#/$defs/AudioContent"
 				}
 			},
 			"required": [
