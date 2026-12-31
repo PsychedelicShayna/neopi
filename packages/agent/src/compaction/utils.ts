@@ -9,6 +9,7 @@ import { stringifyJson } from "@oh-my-pi/pi-utils";
 import { renderPromptAsset } from "@oh-my-pi/pi-utils/prompt-assets";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AgentMessage } from "../types";
+import { describeAudio } from "./audio-budget";
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
 /** Error text for a summarization call that hit its output limit (`stopReason: "length"`): partial text is never used. */
@@ -143,6 +144,13 @@ export function serializeConversationForSummary(messages: Message[], dialect?: D
 	return escapeSummaryBoundaryTags(escaped);
 }
 
+/** Text cannot carry a recording: say that there was one. */
+function describeMessageAudio(message: Message): Message {
+	if (message.role === "assistant" || typeof message.content === "string") return message;
+	if (!message.content.some(block => block.type === "audio")) return message;
+	return { ...message, content: describeAudio(message.content) };
+}
+
 /**
  * Serialize LLM messages to transcript text.
  * Call convertToLlm() first to handle custom message types.
@@ -151,7 +159,8 @@ export function serializeConversationForSummary(messages: Message[], dialect?: D
  * classifier refuses inputs that reproduce the model's own reasoning as text,
  * "reasoning_extraction"). Reasoning is ephemeral and low-signal for a summary.
  */
-export function serializeConversation(messages: Message[], dialect?: Dialect, dropThinking = false): string {
+export function serializeConversation(source: Message[], dialect?: Dialect, dropThinking = false): string {
+	const messages = source.map(describeMessageAudio);
 	// Tool results flagged contextually useless (and their paired calls) are
 	// dropped from the serialized text: the source region is discarded after
 	// summarization anyway, so excluding them costs nothing and keeps garbage

@@ -15,6 +15,7 @@ import {
 	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
+import { isVideoRead, videoReadElidedNote } from "./video-read";
 import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
@@ -542,7 +543,7 @@ export function pruneToolOutputs(
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 
-	const candidates: Array<{ entry: SessionMessageEntry; tokens: number; superseded: boolean; useless: boolean }> = [];
+	const candidates: Array<{ entry: SessionMessageEntry; tokens: number; notice: string }> = [];
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
@@ -633,19 +634,19 @@ export function pruneToolOutputs(
 			continue;
 		}
 
-		candidates.push({ entry: entry as SessionMessageEntry, tokens, superseded, useless });
+		const notice = superseded
+			? SUPERSEDED_NOTICE
+			: useless
+				? USELESS_NOTICE
+				: isVideoRead(message)
+					? videoReadElidedNote(message, toolCalls.get(message.toolCallId))
+					: createPrunedNotice(tokens);
+		candidates.push({ entry: entry as SessionMessageEntry, tokens, notice });
 		accumulatedTokens += tokens;
 	}
 
 	for (const candidate of candidates) {
-		tokensSaved += estimatePrunedSavings(
-			candidate.tokens,
-			candidate.superseded
-				? SUPERSEDED_NOTICE
-				: candidate.useless
-					? USELESS_NOTICE
-					: createPrunedNotice(candidate.tokens),
-		);
+		tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
 	}
 
 	if (tokensSaved < config.minimumSavings || candidates.length === 0) {
@@ -653,14 +654,9 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
-	const steps = candidates.map(candidate => {
-		const notice = candidate.superseded
-			? SUPERSEDED_NOTICE
-			: candidate.useless
-				? USELESS_NOTICE
-				: createPrunedNotice(candidate.tokens);
-		return blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
-	});
+	const steps = candidates.map(candidate =>
+		blankToolResult(candidate.entry.message as ToolResultMessage, candidate.notice, prunedAt),
+	);
 
 	return { prunedCount: candidates.length, tokensSaved, undo: undoAll(steps) };
 }

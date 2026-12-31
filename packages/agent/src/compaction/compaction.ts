@@ -56,6 +56,7 @@ import {
 	shouldUseAnthropicNativeCompaction,
 	withAnthropicCompactionPreserveData,
 } from "./anthropic";
+import { clampCompactionAudio, clampContextAudio, clampMessagesAudio } from "./audio-budget";
 import {
 	buildCompactionV2Request,
 	buildCompactionV2RequestFromBody,
@@ -1296,7 +1297,11 @@ export async function generateHandoff(
 	];
 
 	return generateHandoffFromContext(
-		{ systemPrompt: options.systemPrompt, messages: requestMessages, tools: options.tools },
+		{
+			systemPrompt: options.systemPrompt,
+			messages: clampMessagesAudio(requestMessages, model),
+			tools: options.tools,
+		},
 		model,
 		{
 			streamOptions: {
@@ -2029,13 +2034,22 @@ export async function compact(
 			getSummarizationSystemPrompt(summaryOptions.cwd),
 		];
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
-			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
-			const userMessages = convertToLlm(
-				[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
-					isUserAuthored,
-				),
+			const { history: previousHistory, messages } = clampCompactionAudio(
+				previousReplacementHistory,
+				convertToLlm(includeTail ? remoteMessages : remotePrefixMessages),
+				model,
 			);
-			const retainedUserItems: unknown[] = [...(previousReplacementHistory ?? [])];
+			const retainedAudio = clampCompactionAudio(
+				previousReplacementHistory,
+				convertToLlm(
+					[...messagesToSummarize, ...turnPrefixMessages, ...(includeTail ? recentMessages : [])].filter(
+						isUserAuthored,
+					),
+				),
+				model,
+			);
+			const userMessages = retainedAudio.messages;
+			const retainedUserItems: unknown[] = [...(retainedAudio.history ?? [])];
 			let codexBody: OpenAICodexCompactionBody | undefined;
 			let remoteHistory: Array<Record<string, unknown>>;
 			if (isCodexResponsesModel(model)) {
@@ -2043,7 +2057,7 @@ export async function compact(
 				const { buildTransformedCodexRequestBody } =
 					await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 				const previousCodexInput: CodexInputItem[] = [];
-				for (const item of previousReplacementHistory ?? []) {
+				for (const item of previousHistory ?? []) {
 					if (!isCodexInputItem(item)) {
 						throw new Error("Stored Codex V2 compaction history contains an invalid input item");
 					}
@@ -2089,7 +2103,7 @@ export async function compact(
 					retainedUserItems.push(...(userBody.input ?? []));
 				}
 			} else {
-				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousReplacementHistory);
+				remoteHistory = buildOpenAiResponsesCompactionInput(messages, model, previousHistory);
 				for (const message of userMessages) {
 					retainedUserItems.push(...buildOpenAiResponsesCompactionInput([message], model, undefined));
 				}
@@ -2387,7 +2401,7 @@ export async function compact(
 				model,
 				apiKey,
 				{
-					context,
+					context: clampContextAudio(context, model),
 					filesDueBefore,
 					instructions: buildAnthropicCompactionInstructions(
 						summaryOptions.promptOverride ??
