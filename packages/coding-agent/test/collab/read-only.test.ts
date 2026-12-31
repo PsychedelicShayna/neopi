@@ -329,6 +329,30 @@ describe("collab read-only links", () => {
 		});
 	}
 
+	it("serves a transcript without its recordings", async () => {
+		await using dir = await TempDir.create("@pi-collab-transcript-audio-");
+		const id = `transcript-audio-${crypto.randomUUID()}`;
+		const sound = "UklGRg".repeat(8);
+		const text = `${JSON.stringify({ type: "message", content: [{ type: "audio", data: sound, mimeType: "audio/wav" }] })}\n`;
+		const file = dir.join("session.jsonl");
+		await Bun.write(file, text);
+		const registry = AgentRegistry.global();
+		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile: file });
+		try {
+			const guest = await joinAsGuest(host.viewLink, "reader-audio");
+			guestCleanups.push(() => guest.socket.close());
+			await guest.nextFrame();
+			guest.socket.send({ t: "fetch-transcript", reqId: 1, agentId: id, fromByte: 0 });
+			const reply = await guest.nextFrame();
+			if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
+			expect(reply.newSize).toBe(Buffer.byteLength(text));
+			expect(reply.text).toContain("[audio not included]");
+			expect(reply.text).not.toContain(sound);
+		} finally {
+			registry.unregister(id, ref);
+		}
+	});
+
 	it("welcomes view-link guests read-only and refuses their mutating frames", async () => {
 		const { prompts, aborts, resumes } = harness;
 		expect(host.viewLink).not.toBe(host.link);

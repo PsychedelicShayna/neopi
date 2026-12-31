@@ -248,7 +248,8 @@ describe("sharing", () => {
 		});
 		const shared = JSON.stringify(buildShareSnapshot(sm));
 		expect(shared).not.toContain(clip.data.slice(0, 200));
-		expect(shared.split("[audio not included in this export]")).toHaveLength(4);
+		// The mention drops its recording without a note: its own text already describes the file.
+		expect(shared.split("[audio not included]")).toHaveLength(3);
 		expect(shared).toContain("header");
 		// The session itself keeps the recording.
 		expect(JSON.stringify(sm.getEntries())).toContain(clip.data);

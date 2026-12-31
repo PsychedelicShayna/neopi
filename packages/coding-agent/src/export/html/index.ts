@@ -3,10 +3,11 @@ import * as path from "node:path";
 import { buildSessionTraceFromSnapshots } from "@oh-my-pi/omp-stats/trace";
 import type { SessionTrace } from "@oh-my-pi/omp-stats/types";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
-import { APP_NAME, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { APP_NAME, isEnoent } from "@oh-my-pi/pi-utils";
 import { getCatalog, getLocale, type Locale, t } from "@oh-my-pi/pi-utils/i18n";
 import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/theme";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
+import { withoutRecordings } from "../without-recordings";
 import { SessionManager } from "../../session/session-manager";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
@@ -203,37 +204,6 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 	delete exported.providerPromptCacheKey;
 	delete exported.taskPromptCacheKey;
 	return exported;
-}
-
-const AUDIO_NOT_EXPORTED = "[audio not included in this export]";
-
-/**
- * `value` with every recording replaced by a note, copied only along changed paths. Exports and shares never
- * carry them: the viewer cannot play them, and a voice cannot be redacted like text.
- */
-function withoutRecordings<T>(value: T): T;
-function withoutRecordings(value: unknown): unknown {
-	if (Array.isArray(value)) {
-		let copy: unknown[] | undefined;
-		for (let i = 0; i < value.length; i++) {
-			const next = withoutRecordings(value[i]);
-			if (next === value[i]) continue;
-			copy ??= value.slice();
-			copy[i] = next;
-		}
-		return copy ?? value;
-	}
-	if (!isRecord(value)) return value;
-	if (value.type === "audio" && typeof value.data === "string") return { type: "text", text: AUDIO_NOT_EXPORTED };
-	if (value.type === "input_audio") return { type: "input_text", text: AUDIO_NOT_EXPORTED };
-	let copy: Record<string, unknown> | undefined;
-	for (const key in value) {
-		const next = withoutRecordings(value[key]);
-		if (next === value[key]) continue;
-		copy ??= { ...value };
-		copy[key] = next;
-	}
-	return copy ?? value;
 }
 
 /** Snapshot the session (plus optional agent state) into the JSON shape the viewer renders. */

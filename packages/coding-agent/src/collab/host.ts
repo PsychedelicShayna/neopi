@@ -24,6 +24,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import { canReviveAgent, isAgentTranscriptReadOnly } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { withoutRecordings, withoutRecordingsJson, withoutRecordingsJsonl } from "../export/without-recordings";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import {
@@ -638,8 +639,9 @@ export class CollabHost {
 		if (observabilityBus) {
 			for (const channel of COLLAB_BUS_CHANNELS) {
 				this.#busUnsubscribers.push(
-					observabilityBus.on(channel, data => {
+					observabilityBus.on(channel, update => {
 						if (!this.#broadcastAllowed()) return;
+						const data = withoutRecordings(update);
 						// A progress frame is the subagent's whole progress so far, so a newer one
 						// supersedes any still queued for the same subagent (as message_update does):
 						// a busy host's subagents can't fill the queue behind a slow welcome.
@@ -662,7 +664,7 @@ export class CollabHost {
 					// (PR #11999 review). Notices never enter agent state.
 					this.#send({ t: "event", event: oversizedEntryNotice(entry.type) });
 				}
-				this.#socket?.send(encodeEntryFrame(bounded.json));
+				this.#socket?.send(encodeEntryFrame(withoutRecordingsJson(bounded.json)));
 			}
 			// Model/thinking/title changes land as entries while idle; refresh
 			// guest state promptly (debounce + JSON diff dedupe).
@@ -895,7 +897,7 @@ export class CollabHost {
 	#broadcastEvent(event: AgentSessionEvent): void {
 		if (event.type === "message_start") this.#messageSeq++;
 		if (!this.#broadcastAllowed()) return;
-		const frame = encodeEventFrame(serializeReplicatedEvent(event).json);
+		const frame = encodeEventFrame(withoutRecordingsJson(serializeReplicatedEvent(event).json));
 		// Each update carries the whole message so far, so a newer one supersedes
 		// any still queued for the same message (#16956). Keyed per message so the
 		// last update of one message is never superseded by the next one's.
@@ -1085,10 +1087,13 @@ export class CollabHost {
 		let unserializable = false;
 		for (const entry of entries) {
 			const measured = measureJson(entry);
-			raw.push(measured?.json ?? null);
-			bytes.push(measured?.bytes ?? 0);
+			const text = measured && withoutRecordingsJson(measured.json);
+			const size =
+				measured && text !== measured.json ? Buffer.byteLength(text ?? "", "utf8") : (measured?.bytes ?? 0);
+			raw.push(text);
+			bytes.push(size);
 			if (measured === null) unserializable = true;
-			else total += measured.bytes;
+			else total += size;
 			if (unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD) break;
 		}
 		const stripImages = unserializable || total > WELCOME_IMAGE_STRIP_THRESHOLD;
@@ -1113,8 +1118,9 @@ export class CollabHost {
 				text = serializeReplicatedEntry(source).json;
 				entryBytes = Buffer.byteLength(text, "utf8");
 			}
-			json.push(text);
-			bytes[i] = entryBytes;
+			const clean = withoutRecordingsJson(text);
+			json.push(clean);
+			bytes[i] = clean === text ? entryBytes : Buffer.byteLength(clean, "utf8");
 		}
 		if (stripImages) logger.info("collab welcome exceeded size threshold; stripped images", { stripped });
 		return { json, bytes };
@@ -1574,7 +1580,8 @@ export class CollabHost {
 		}
 		try {
 			const slice = await readTranscriptSlice(ref.sessionFile, fromByte, TRANSCRIPT_READ_CAP);
-			reply(slice.text, slice.newSize, slice.error);
+			const { text, heldBytes } = withoutRecordingsJsonl(slice.text);
+			reply(text, slice.newSize - heldBytes, slice.error);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));
