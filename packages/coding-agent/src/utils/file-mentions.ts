@@ -24,6 +24,7 @@ import {
 	truncateHeadBytes,
 } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveReadPath } from "../tools/path-utils";
+import { isAudioPath, loadAudioAttachment } from "./audio-attachment";
 import { formatDimensionNote, resizeImage } from "./image-resize";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
@@ -202,6 +203,10 @@ export function extractFileMentions(text: string, excludeUnquoted?: readonly str
 	return [...new Set(mentions)];
 }
 
+/** Tells a model with `video_read` that a contact sheet is only a thumbnail. */
+export const VIDEO_READ_HINT =
+	"This grid is only a thumbnail, without sound or exact times. Use video_read on this path to watch and listen.";
+
 /**
  * Generate a FileMentionMessage containing the contents of mentioned files.
  * Returns empty array if no files could be read.
@@ -210,6 +215,8 @@ export interface FileMentionOptions {
 	autoResizeImages?: boolean;
 	useHashLines?: boolean;
 	snapshotStore?: EditStore;
+	/** The active model hears audio: attach recordings instead of skipping them. */
+	nativeAudio?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -278,6 +285,12 @@ export async function generateFileMentionMessages(
 				continue;
 			}
 
+			if (options?.nativeAudio && isAudioPath(absolutePath)) {
+				const attachment = await loadAudioAttachment(absolutePath, resolvedPath, stat.size, options.signal);
+				files.push({ path: resolvedPath, content: attachment.note, byteSize: stat.size, audio: attachment.audio });
+				continue;
+			}
+
 			if (isVideoPath(absolutePath)) {
 				try {
 					const meta = await probeVideo(absolutePath);
@@ -296,7 +309,7 @@ export async function generateFileMentionMessages(
 					const details = formatVideoDetails(resolvedPath, meta, stat.size, videoMimeForPath(absolutePath));
 					files.push({
 						path: resolvedPath,
-						content: `${details}\nPreview grid: ${sheet.thumbs} frames (${sheet.cols}x${sheet.rows})${dimensionNote ? `\n${dimensionNote}` : ""}`,
+						content: `${details}\nPreview grid: ${sheet.thumbs} frames (${sheet.cols}x${sheet.rows})${dimensionNote ? `\n${dimensionNote}` : ""}${options?.nativeAudio ? `\n${VIDEO_READ_HINT}` : ""}`,
 						image: createVideoPreviewImage(image, absolutePath),
 					});
 				} catch (error) {
