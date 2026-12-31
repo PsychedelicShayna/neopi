@@ -400,18 +400,22 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
-	it("does not add video_read to a restricted tool list", async () => {
-		const tempDir = makeTempDir();
-		const { session } = await createAgentSession({
-			...baseOptions(tempDir),
-			model: requireBundledModel("openai-codex", "gpt-6.3-astra"),
-			toolNames: ["read"],
-			restrictToolNames: true,
-		});
-		try {
-			expect(session.getActiveToolNames()).not.toContain("video_read");
-		} finally {
-			await session.dispose();
+	it("does not add video_read to a restricted session", async () => {
+		const astra = requireBundledModel("openai-codex", "gpt-6.3-astra");
+		for (const toolNames of [["read"], undefined]) {
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				model: requireBundledModel("anthropic", "claude-fable-5"),
+				...(toolNames ? { toolNames } : {}),
+				restrictToolNames: true,
+			});
+			session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+			try {
+				await session.setModel(astra);
+				expect(session.getActiveToolNames()).not.toContain("video_read");
+			} finally {
+				await session.dispose();
+			}
 		}
 	});
 

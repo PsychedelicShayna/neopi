@@ -6279,9 +6279,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null
 					: undefined,
 			createVideoReadTool:
-				!explicitlyRequestedToolNames ||
-				explicitlyRequestedToolNames.includes("video_read") ||
-				(!restrictToolNames && explicitlyRequestedToolNames.includes("read"))
+				explicitlyRequestedToolNames?.includes("video_read") ||
+				(!restrictToolNames && (explicitlyRequestedToolNames?.includes("read") ?? true))
 					? async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null
 					: undefined,
 			createVibeTools:
